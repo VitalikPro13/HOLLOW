@@ -511,3 +511,92 @@ fn a_held_add_lands_when_an_older_removal_arrives_at_the_tail() {
         assert!(s.op_log.iter().any(|o| o.hlc == late_add.hlc), "the held {what} stayed held after an older removal freed its room");
     }
 }
+
+// b-planned015
+/// HOL-SEC-263: the emote, label and per-member label caps are judged at each op's own
+/// point in the fold, so replicas taking the same ops in any order (one by one, reversed,
+/// one batch, or the removal that frees room last, at the tail) keep the same emotes,
+/// labels and assignments and the same log.
+#[test]
+fn two_replicas_agree_on_emotes_and_labels_in_different_orders() {
+    let (kp, oid, pk) = keys(1);
+    let (_, founding) = ServerState::found("S".into(), oid, kp, pk);
+    let sid = founding.server_id.clone();
+    let t = founding.hlc.physical_ms;
+    let (mkp, m, _) = keys(5);
+    let ask = crate::crdt::operations::JoinAsk::sign(&sid, 1, &mkp);
+    let admitted = signed_at(&sid, t + 1, CrdtPayload::MemberAdded { peer_id: m.clone(), display_name: "m".into(), follow: None, ask: Some(ask) });
+    let at = |ms: u64, payload: CrdtPayload| signed_at(&sid, t + ms, payload);
+    let replica = |tag: u8| {
+        let (kp, id, pk) = keys(tag);
+        let mut s = ServerState::skeleton(sid.clone());
+        s.set_hlc(crate::crdt::hlc::Hlc::new(id));
+        s.set_signer(kp, pk);
+        s
+    };
+    let log_keys = |s: &ServerState| s.op_log.iter().map(|o| (o.author.clone(), o.hlc.clone())).collect::<Vec<_>>();
+    let folded = |s: &ServerState, op: &CrdtOp| s.op_log.iter().any(|o| o.author == op.author && o.hlc == op.hlc);
+
+    // Each family fills its cap, then a removal, an add that fits only once the removal
+    // folds, and one more past the cap: (history, the family's ops, its removal, its over-cap add).
+    let mut emote_ops: Vec<CrdtOp> = (0..MAX_SERVER_EMOTES).map(|i| at(10 + i as u64, emote(&format!("e{i}")))).collect();
+    let emote_cut = at(100, CrdtPayload::EmojiRemoved { name: "e0".into() });
+    let emote_over = at(102, emote("over"));
+    emote_ops.extend([emote_cut.clone(), at(101, emote("fits")), emote_over.clone()]);
+    let mut label_ops: Vec<CrdtOp> = (0..MAX_LABELS).map(|i| at(200 + i as u64, label(i))).collect();
+    let label_cut = at(400, CrdtPayload::LabelDeleted { label_id: lbl(0) });
+    let label_over = at(402, label(MAX_LABELS + 1));
+    label_ops.extend([label_cut.clone(), at(401, label(MAX_LABELS)), label_over.clone()]);
+    let per = limits::MAX_LABELS_PER_MEMBER;
+    let made: Vec<CrdtOp> = (0..per + 3).map(|i| at(200 + i as u64, label(i))).collect();
+    let mut assign_ops: Vec<CrdtOp> = (1..=per).map(|i| at(500 + i as u64, assign(&lbl(i), &m))).collect();
+    let assign_cut = at(600, unassign(&lbl(1), &m));
+    let assign_over = at(602, assign(&lbl(per + 2), &m));
+    assign_ops.extend([assign_cut.clone(), at(601, assign(&lbl(per + 1), &m)), assign_over.clone()]);
+    let base = vec![founding.clone(), admitted.clone()];
+    let with_labels: Vec<CrdtOp> = base.iter().chain(&made).cloned().collect();
+    let families = [
+        ("emotes", base.clone(), emote_ops, emote_cut, emote_over),
+        ("labels", base.clone(), label_ops, label_cut, label_over),
+        ("assignments", with_labels, assign_ops, assign_cut, assign_over),
+    ];
+
+    for (family, history, ops, cut, over) in families {
+        let one_by_one = |order: &[CrdtOp]| {
+            let mut s = replica(9);
+            s.ingest_remote(&history);
+            for op in order {
+                s.ingest_remote(std::slice::from_ref(op));
+            }
+            s
+        };
+        let in_order = ops.clone();
+        let mut reversed = ops.clone();
+        reversed.reverse();
+        let mut cut_last: Vec<CrdtOp> = ops.iter().filter(|o| o.hlc != cut.hlc).cloned().collect();
+        cut_last.push(cut.clone());
+        let a = one_by_one(&in_order);
+        let b = one_by_one(&reversed);
+        let c = one_by_one(&cut_last);
+        let mut d = replica(7);
+        d.ingest_remote(&history.iter().chain(&ops).cloned().collect::<Vec<_>>());
+        let view = |s: &ServerState| {
+            let mut emotes: Vec<String> = s.emotes.keys().cloned().collect();
+            emotes.sort();
+            let mut labels: Vec<String> = s.labels.keys().cloned().collect();
+            labels.sort();
+            (emotes, labels, s.label_assignments.get(&m).cloned().unwrap_or_default())
+        };
+        for (order, s) in [("reversed", &b), ("removal last", &c), ("one batch", &d)] {
+            assert_eq!(view(s), view(&a), "{family}, {order}: the replicas differ");
+            assert_eq!(log_keys(s), log_keys(&a), "{family}, {order}: a different op log");
+            assert!(!folded(s, &over), "{family}, {order}: the add past the cap folded");
+        }
+        let (emotes, labels, held) = view(&a);
+        match family {
+            "emotes" => assert!(emotes.len() == MAX_SERVER_EMOTES && emotes.contains(&"fits".to_string()) && !emotes.contains(&"e0".to_string())),
+            "labels" => assert!(labels.len() == MAX_LABELS && labels.contains(&lbl(MAX_LABELS)) && !labels.contains(&lbl(0))),
+            _ => assert!(held.len() == per && held.contains(&lbl(per + 1)) && !held.contains(&lbl(1)), "{held:?}"),
+        }
+    }
+}

@@ -114,8 +114,26 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   every signature in front of the repo's text files); a failed check falls back to the
   by-name answer. An ISO movie is SOUND when every track is `soun`/`text` (damaged: the
   handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its tags and loses
-  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A GIF is never cut
-  (a broken block or junk past `;` refuses), a Motion JPEG keeps every frame, a PSB
+  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A sound walk that FAILS
+  REFUSES (a key list or `meta` that parses to no handler too): the byte scan
+  `names_a_place` (`©xyz`/`loci` headers, any location key) is a second guard, never what
+  lets a file through; a `moov` past the end makes a CUT movie (`known_box`, as `mdat` did;
+  the walk refuses it) and a sound name over unclaimed bytes refuses (not `.aac`); the only cut
+  read as whole is a last `mdat` past the end AFTER a walked `moov`, sent untouched only when
+  the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
+  (a broken block or junk past `;` refuses), a JPEG keeps an ALLOWLIST of blocks
+  (`keeps_jpeg_segment`: SOFn, DHT, DAC, DQT, DRI, SOS, DNL, JFIF/AVI1 APP0, ICC APP2,
+  Adobe APP14): tables and headers exactly as long as their fields say (`jpeg_segment_fits`,
+  libjpeg's own checks), JFIF/AVI1/Adobe CUT to their fields (`jpeg_fields_len`; a damaged
+  length otherwise carries the next block out; Apple's `AMPF` stays), ICC chunks add up
+  (`IccChunks`), no `METADATA_MARKS` in a kept APPn; drops other APPn (JFXX too)/COM, and
+  REFUSES any other marker, `FF D8` inside a picture included (`jpeg_segment_judged`,
+  picture walk AND `embedded_jpeg`, which zeroes instead of cutting). `jpeg_header` tells a
+  JPEG by its first payload whatever its marker bytes; a picture without EOI whose last scan
+  run holds a trailer mark refuses (HOL-SEC-289). A Motion JPEG keeps every frame (a later frame
+  whose walk FAILS ends the stream where the walk stopped if a kept kind was cut, goes on at
+  the next picture if one starts there (HOL-SEC-289); any other failure refuses; unwalked
+  bytes never leave, HOL-SEC-287), a PSB
   cleans like a PSD, a file ending in Insta360's trailer magic refuses. A video
   keeps every byte position (metadata becomes `free`/Void/JUNK padding), so the file id
   and `vthumb.size` still match. A timed GPS track goes with its
@@ -159,7 +177,10 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   (`media_strip::REFUSED`), never sent raw; other files keep their bytes. Harness
   `dm_video_send_strips_location_before_it_leaves`. The strip parses a stranger's
   bytes (a received file sent on): it never panics, never recurses or walks a table
-  without a bound, holds nothing per sample (HOL-SEC-267..269, 301, 302), and an honest file's output stays byte for byte
+  without a bound, holds nothing per sample (HOL-SEC-267..269, 301, 302), never adds
+  an offset or size the file chose without a check (a 64-bit box size wrapped `known_box`
+  in release; a `moov`/`mdat` size is never summed; reads go through `bytes_at`, sums through `checked_add`, and a sum past the
+  end of memory is damage, on 32-bit arm too: `offset_sums` tests), and an honest file's output stays byte for byte
   what it was (`strip_answers_as_0_14_did` digests every answer; change it only with
   a reason).
 - A received file reaches NO decoder before a tap (C-FILES-02): `VideoMessageBubble` cuts

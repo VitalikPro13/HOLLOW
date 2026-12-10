@@ -25,7 +25,7 @@ const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", 
 /// Photos, including the ones Hollow shows as a file card: the HEIF family,
 /// TIFF, DNG (and GoPro's raw, a DNG), JPEG XL and Photoshop (PSD, PSB).
 const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "hif", "avif", "tif", "tiff", "dng", "gpr", "jxl", "psd", "psb",
+    "jpg", "jpeg", "jfif", "jpe", "jif", "pjpeg", "pjp", "png", "gif", "bmp", "webp", "heic", "heif", "hif", "avif", "tif", "tiff", "dng", "gpr", "jxl", "psd", "psb",
 ];
 
 /// True for an extension that names a photo or a video.
@@ -88,7 +88,7 @@ fn content_of(d: &[u8]) -> Option<Content> {
             None
         };
     }
-    let image = if at(0, &[0xFF, 0xD8, 0xFF]) {
+    let image = if at(0, &[0xFF, 0xD8]) {
         jpeg_header(d)
     } else if at(0, b"\x89PNG\r\n\x1a\n") {
         be32(d, 8) == Ok(13) && at(12, b"IHDR")
@@ -158,30 +158,36 @@ fn content_of(d: &[u8]) -> Option<Content> {
 
 /// A JPEG's first segment: a marker, then a length the file holds and the
 /// next marker after it, or an Exif, JFIF, XMP, ICC or MPF payload a cut
-/// file still shows.
+/// file still shows. The payload alone tells a JPEG whose marker bytes are
+/// damaged: its walk refuses it, where unclaimed bytes would leave as they
+/// are (HOL-SEC-289).
 fn jpeg_header(d: &[u8]) -> bool {
-    let (Some(&marker), Ok(len)) = (d.get(3), be16(d, 4)) else { return false };
-    if !(0xC0..=0xFE).contains(&marker) || (0xD0..=0xD9).contains(&marker) || len < 2 {
-        return false;
+    let payload = d.get(6..).unwrap_or_default();
+    if [&b"Exif\0"[..], b"JFIF\0", b"JFXX\0", b"http://ns.adobe.com/xap/1.0/\0", b"ICC_PROFILE\0", b"MPF\0"]
+        .iter()
+        .any(|m| payload.starts_with(m))
+    {
+        return true;
     }
-    let payload = &d[6..];
-    d.get(4 + len as usize) == Some(&0xFF)
-        || [&b"Exif\0"[..], b"JFIF\0", b"JFXX\0", b"http://ns.adobe.com/xap/1.0/\0", b"ICC_PROFILE\0", b"MPF\0"]
-            .iter()
-            .any(|m| payload.starts_with(m))
+    let (Some(0xFF), Some(&marker), Ok(len)) = (d.get(2), d.get(3), be16(d, 4)) else { return false };
+    (0xC0..=0xFE).contains(&marker) && !(0xD0..=0xD9).contains(&marker) && len >= 2 && d.get(4 + len as usize) == Some(&0xFF)
 }
 
-/// A box header at `i` of one of `kinds` whose size fits the file; a movie's
-/// `mdat` may run past a cut file's end.
+/// A box header at `i` of one of `kinds` whose size fits the file. A movie's
+/// `moov` or `mdat` may run past a cut file's end: still a movie, which its
+/// walk refuses (HOL-SEC-287); any other kind past the end is no box (a text
+/// reading "for free" after an `ftyp`).
 fn known_box(d: &[u8], i: usize, kinds: &[&[u8; 4]]) -> bool {
-    let Some(kind) = d.get(i + 4..i + 8) else { return false };
+    let Some(kind) = i.checked_add(8).and_then(|end| d.get(end - 4..end)) else { return false };
     if !kinds.iter().any(|k| &k[..] == kind) {
         return false;
     }
+    // A size the sum would wrap past is no box that fits.
+    let fits = |n: u64| kind == b"moov" || kind == b"mdat" || (i as u64).checked_add(n).is_some_and(|end| end <= d.len() as u64);
     match be32(d, i) {
         Ok(0) => true,
-        Ok(1) => be_sized(d, i + 8, 8).is_ok_and(|n| n >= 16 && (kind == b"mdat" || i as u64 + n <= d.len() as u64)),
-        Ok(n) => n >= 8 && (kind == b"mdat" || i + n as usize <= d.len()),
+        Ok(1) => be_sized(d, i + 8, 8).is_ok_and(|n| n >= 16 && fits(n)),
+        Ok(n) => n >= 8 && fits(u64::from(n)),
         Err(_) => false,
     }
 }
@@ -251,7 +257,7 @@ fn raf_preview(d: &[u8]) -> bool {
 /// A Canon CRW heap whose last word places its directory inside it.
 fn crw_directory(d: &[u8]) -> bool {
     let Some(last) = d.len().checked_sub(4) else { return false };
-    le32(d, last).is_ok_and(|off| 26usize.checked_add(off as usize).is_some_and(|dir| dir + 2 <= last))
+    le32(d, last).is_ok_and(|off| 26usize.checked_add(off as usize).and_then(|dir| dir.checked_add(2)).is_some_and(|end| end <= last))
 }
 
 /// A Sigma X3F version: major 2 to 5, minor under 10.
@@ -335,6 +341,9 @@ pub(crate) fn strip_for_send(ext: &str, mut data: Vec<u8>) -> Result<Vec<u8>, St
             strip_video(&mut data)?;
             Ok(data)
         }
+        // A movie of sound no format claims is damage (HOL-SEC-287); a raw
+        // AAC stream (ADTS) is no movie.
+        None if SOUND_EXTS.contains(&ext.as_str()) && ext != "aac" => Err("a sound file this cannot read".into()),
         // A bare JPEG XL codestream has nowhere to keep metadata. Under any
         // other photo's name those bytes are damage, and refused.
         None if ext == "jxl" && data.starts_with(&[0xFF, 0x0A]) => Ok(data),
@@ -397,26 +406,26 @@ pub(crate) fn strip_image(data: Vec<u8>) -> Result<Vec<u8>, String> {
 
 // ── byte helpers ────────────────────────────────────────────────────────────
 
+/// The `n` bytes at `i`, where `i` may be an offset the file chose.
+fn bytes_at(d: &[u8], i: usize, n: usize) -> Result<&[u8], String> {
+    i.checked_add(n).and_then(|end| d.get(i..end)).ok_or_else(|| "truncated".into())
+}
+
 fn be16(d: &[u8], i: usize) -> Result<u16, String> {
-    d.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]])).ok_or_else(|| "truncated".into())
+    bytes_at(d, i, 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 
 fn be32(d: &[u8], i: usize) -> Result<u32, String> {
-    d.get(i..i + 4)
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| "truncated".into())
+    bytes_at(d, i, 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn le32(d: &[u8], i: usize) -> Result<u32, String> {
-    d.get(i..i + 4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| "truncated".into())
+    bytes_at(d, i, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// A big-endian unsigned field of 0, 4 or 8 bytes, as `iloc` sizes them.
 fn be_sized(d: &[u8], i: usize, n: usize) -> Result<u64, String> {
-    let b = d.get(i..i + n).ok_or("truncated")?;
-    Ok(b.iter().fold(0u64, |v, x| (v << 8) | *x as u64))
+    Ok(bytes_at(d, i, n)?.iter().fold(0u64, |v, x| (v << 8) | *x as u64))
 }
 
 fn zero(d: &mut [u8], r: Range<usize>) -> Result<(), String> {
@@ -577,17 +586,19 @@ fn strip_isobmff_video(d: &mut [u8]) -> Result<(), String> {
 /// Strips a movie of sound of where and when it was recorded and on what:
 /// `©xyz` and 3GPP `loci` user data, and in QuickTime's key list (`mdta`) the
 /// location, capture date, make and model keys. Its tags (title, artist,
-/// cover) stay as 0.14 sent them. Whatever does not parse keeps its bytes
-/// unless a location is left, which refuses the file (HOL-SEC-283).
+/// cover) stay as 0.14 sent them. A walk that fails refuses the file: past
+/// the failure it cannot tell what is left (HOL-SEC-287). A recording cut
+/// short in its `mdat` keeps its bytes only while it names no place.
 fn strip_sound(d: &mut [u8]) -> Result<(), String> {
-    if let Ok(found) = sound_places(d) {
-        for b in found {
-            if &b.kind == b"meta" {
-                // A key list that does not parse is judged by what it leaves.
-                let _ = strip_capture_keys(d, &b);
-            } else {
-                to_free(d, &b);
-            }
+    let (found, cut_short) = sound_places(d)?;
+    if cut_short && !found.is_empty() {
+        return Err("a recording cut short names a place".into());
+    }
+    for b in found {
+        if &b.kind == b"meta" {
+            strip_capture_keys(d, &b)?;
+        } else {
+            to_free(d, &b);
         }
     }
     if names_a_place(d) {
@@ -596,46 +607,81 @@ fn strip_sound(d: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The boxes a movie of sound names a place in.
+const SOUND_PLACES: &[&[u8; 4]] = &[b"\xA9xyz", b"loci"];
+
 /// The `©xyz` and `loci` boxes and the `mdta` key lists of a movie of sound,
-/// read before any is changed.
-fn sound_places(d: &[u8]) -> Result<Vec<Bx>, String> {
+/// read before any is changed, and whether its last box is an `mdat` cut
+/// short (a recording stopped mid-write): the walk never reads a sound's
+/// samples, so it is still whole.
+fn sound_places(d: &[u8]) -> Result<(Vec<Bx>, bool), String> {
+    let (top, cut_short) = match boxes(d, 0..d.len(), true) {
+        Ok(top) => (top, false),
+        Err(e) => {
+            let at = each_box(d, 0..d.len(), true).map_while(Result::ok).last().map_or(0, |b| b.end);
+            if !cut_mdat(d, at) {
+                return Err(e);
+            }
+            // Only a movie walked before the cut proves the rest is samples.
+            let top = boxes(d, 0..at, true)?;
+            if find(&top, b"moov").is_none() {
+                return Err(e);
+            }
+            (top, true)
+        }
+    };
     let mut found = Vec::new();
-    for moov in boxes(d, 0..d.len(), true)?.iter().filter(|b| &b.kind == b"moov") {
+    // User data at the top level too, which a video's walk frees.
+    let mut holders: Vec<Bx> = top.iter().filter(|b| user_data(&b.kind)).collect();
+    for moov in top.iter().filter(|b| &b.kind == b"moov") {
         let kids = boxes(d, moov.body..moov.end, false)?;
-        let mut holders: Vec<Bx> = kids.iter().filter(|b| user_data(&b.kind)).collect();
+        holders.extend(kids.iter().filter(|b| user_data(&b.kind)));
         for trak in kids.iter().filter(|b| &b.kind == b"trak") {
             holders.extend(boxes(d, trak.body..trak.end, false)?.iter().filter(|b| user_data(&b.kind)));
         }
-        for h in holders {
-            if &h.kind == b"meta" {
-                if recorder_keys(d, &h).is_some() {
-                    found.push(h);
-                }
-                continue;
+    }
+    for h in holders {
+        if &h.kind == b"meta" {
+            if recorder_keys(d, &h)?.is_some() {
+                found.push(h);
             }
-            // `top`: QuickTime ends a `udta` with a 32-bit zero.
-            for k in boxes(d, h.body..h.end, true)?.iter() {
-                match &k.kind {
-                    b"\xA9xyz" | b"loci" => found.push(k),
-                    b"meta" if recorder_keys(d, &k).is_some() => found.push(k),
-                    _ => {}
-                }
+            continue;
+        }
+        // `top`: QuickTime ends a `udta` with a 32-bit zero.
+        for k in boxes(d, h.body..h.end, true)?.iter() {
+            match &k.kind {
+                kind if SOUND_PLACES.contains(&kind) => found.push(k),
+                b"meta" if recorder_keys(d, &k)?.is_some() => found.push(k),
+                _ => {}
             }
         }
     }
-    Ok(found)
+    Ok((found, cut_short))
+}
+
+/// Whether the box at `at` is an `mdat` whose size runs past the file's end.
+fn cut_mdat(d: &[u8], at: usize) -> bool {
+    let size = match be32(d, at) {
+        Ok(1) => be_sized(d, at + 8, 8),
+        Ok(s) => Ok(s as u64),
+        Err(e) => Err(e),
+    };
+    d.get(at + 4..at + 8) == Some(b"mdat") && size.is_ok_and(|s| s > (d.len() - at) as u64)
 }
 
 /// A key a recorder writes about the capture rather than the recording.
 fn capture_key(name: &[u8]) -> bool {
     let apple = name.strip_prefix(b"com.apple.quicktime.").unwrap_or(b"");
+    location_key(name) || [&b"creationdate"[..], b"make", b"model"].contains(&apple)
+}
+
+fn location_key(name: &[u8]) -> bool {
     name.windows(8).any(|w| w == b"location")
-        || [&b"creationdate"[..], b"make", b"model"].contains(&apple)
 }
 
 /// Blanks the capture keys of an `mdta` key list and frees their values.
 fn strip_capture_keys(d: &mut [u8], m: &Bx) -> Result<(), String> {
-    let kids = recorder_keys(d, m).ok_or("no key list")?;
+    let kids = recorder_keys(d, m)?.ok_or("no key list")?;
     let keys = find(&kids, b"keys").ok_or("no keys")?;
     let count = be32(d, keys.body + 4)?;
     let mut gone = Vec::new();
@@ -649,11 +695,18 @@ fn strip_capture_keys(d: &mut [u8], m: &Bx) -> Result<(), String> {
         }
         at = end;
     }
-    if let Some(ilst) = find(&kids, b"ilst") {
-        for item in boxes(d, ilst.body..ilst.end, false)?.iter() {
-            if gone.contains(&u32::from_be_bytes(item.kind)) {
-                to_free(d, &item);
-            }
+    // Blanked names whose values cannot be found, or a value naming no key,
+    // would leave a value the walk cannot place.
+    let Some(ilst) = find(&kids, b"ilst") else {
+        return if gone.is_empty() { Ok(()) } else { Err("capture keys without their values".into()) };
+    };
+    for item in boxes(d, ilst.body..ilst.end, false)?.iter() {
+        let index = u32::from_be_bytes(item.kind);
+        if !(1..=count).contains(&index) {
+            return Err("a value naming no key".into());
+        }
+        if gone.contains(&index) {
+            to_free(d, &item);
         }
     }
     Ok(())
@@ -661,20 +714,37 @@ fn strip_capture_keys(d: &mut [u8], m: &Bx) -> Result<(), String> {
 
 /// The children of a `meta` holding QuickTime's key list (`mdta`), laid out
 /// as ISO or as QuickTime writes it; iTunes tags (`mdir`) are no recorder's.
-fn recorder_keys(d: &[u8], m: &Bx) -> Option<Boxes> {
-    [m.body + 4, m.body].into_iter().find_map(|from| {
-        let kids = boxes(d, from.min(m.end)..m.end, false).ok()?;
-        let hdlr = find(&kids, b"hdlr")?;
-        (d.get(hdlr.body + 8..hdlr.body + 12) == Some(b"mdta")).then_some(kids)
-    })
+/// An error when no layout parses to a handler: what it holds is unknown
+/// (a size of 0 lets either layout parse whatever follows).
+fn recorder_keys(d: &[u8], m: &Bx) -> Result<Option<Boxes>, String> {
+    let mut known = false;
+    for from in [m.body + 4, m.body] {
+        let Ok(kids) = boxes(d, from.min(m.end)..m.end, false) else { continue };
+        let Some(hdlr) = find(&kids, b"hdlr") else { continue };
+        if d.get(hdlr.body + 8..hdlr.body + 12) == Some(b"mdta") {
+            return Ok(Some(kids));
+        }
+        known = true;
+    }
+    if known { Ok(None) } else { Err("a meta box without a readable handler".into()) }
 }
 
-/// Whether a movie of sound still names a place: Apple's ISO 6709 key or a
-/// `©xyz` box header.
+/// Whether a movie of sound still names a place anywhere in its bytes:
+/// Apple's ISO 6709 key, a `©xyz` or `loci` box header, or a key list entry
+/// (`mdta`) naming a location. A second guard behind the walk, never in its
+/// place.
 fn names_a_place(d: &[u8]) -> bool {
     const APPLE_LOCATION: &[u8] = b"com.apple.quicktime.location";
-    d.windows(APPLE_LOCATION.len()).any(|w| w == APPLE_LOCATION)
-        || d.windows(8).any(|w| &w[4..] == b"\xA9xyz" && (12..=256).contains(&u32::from_be_bytes([w[0], w[1], w[2], w[3]])))
+    d.windows(APPLE_LOCATION.len()).any(|w| w == APPLE_LOCATION) || d.windows(8).enumerate().any(|(i, w)| {
+        let size = u32::from_be_bytes([w[0], w[1], w[2], w[3]]) as usize;
+        let kind: &[u8] = &w[4..];
+        match kind {
+            b"\xA9xyz" => (12..=256).contains(&size),
+            b"loci" => (12..=0x1_0000).contains(&size),
+            b"mdta" => (9..=256).contains(&size) && d.get(i + 8..i + size).is_some_and(location_key),
+            _ => false,
+        }
+    })
 }
 
 /// Strips a movie laid out from the start of `d`, a whole file or a motion
@@ -879,7 +949,7 @@ fn fragment_runs(
                 let size_at = q + if tflags & 0x100 != 0 { 4 } else { 0 };
                 let mut sum = 0u64;
                 for k in 0..count {
-                    sum += u64::from(be32(m, size_at + k * record)?);
+                    sum = sum.checked_add(u64::from(be32(m, size_at + k * record)?)).ok_or("run past the file")?;
                 }
                 Some(sum)
             } else {
@@ -1606,15 +1676,9 @@ fn exif_orientation(tiff: &[u8]) -> Option<u16> {
         b"MM" => false,
         _ => return None,
     };
-    let rd16 = |o: usize| {
-        tiff.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
-    };
-    let rd32 = |o: usize| {
-        tiff.get(o..o + 4).map(|b| {
-            let a = [b[0], b[1], b[2], b[3]];
-            if le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }
-        })
-    };
+    let t = Tiff { d: tiff, le };
+    let rd16 = |o: usize| t.u16(o).ok();
+    let rd32 = |o: usize| t.u32(o).ok();
     if rd16(2)? != 42 {
         return None;
     }
@@ -1644,16 +1708,132 @@ fn exif_tiff(payload: &[u8]) -> &[u8] {
     payload.strip_prefix(b"Exif\0\0").unwrap_or(payload)
 }
 
-/// Which JPEG marker segments survive.
+/// Which JPEG marker segments survive: an allowlist of what a decoder reads.
+/// A segment neither kept nor [dropped](drops_jpeg_segment) refuses the file
+/// (HOL-SEC-289).
 fn keeps_jpeg_segment(marker: u8, payload: &[u8]) -> bool {
     match marker {
-        // JFIF.
-        0xE0 => true,
+        // Frame headers (baseline to lossless, Huffman and arithmetic), DHT,
+        // DAC, scan, DQT, DNL, DRI.
+        0xC0..=0xC7 | 0xC9..=0xCF | 0xDA..=0xDD => true,
+        // JFIF and the field layout of a Motion JPEG frame. JFXX goes: no
+        // decoder reads it, and its thumbnail is a JPEG no walk cleans.
+        0xE0 => payload.starts_with(b"JFIF\0") || payload.starts_with(b"AVI1"),
         0xE2 => payload.starts_with(b"ICC_PROFILE\0"),
         // Adobe's colour transform, which CMYK pictures need to decode.
-        0xEE => true,
-        // Exif, XMP, IPTC, maker blocks, comments.
-        0xE1 | 0xE3..=0xED | 0xEF | 0xFE => false,
+        0xEE => payload.starts_with(b"Adobe"),
+        _ => false,
+    }
+}
+
+/// JPEG marker segments that leave the file: application blocks (Exif, XMP,
+/// IPTC, maker data, MPF) and comments. Reserved kinds, hierarchical and
+/// extension markers are neither kept nor dropped: libjpeg refuses them too,
+/// and a damaged Exif or comment marker lands there.
+fn drops_jpeg_segment(marker: u8) -> bool {
+    matches!(marker, 0xE0..=0xEF | 0xFE)
+}
+
+/// What a sent JPEG keeps of a segment: the first `n` bytes of its payload,
+/// or nothing. Any other kind, a kept one unlike its own fields, or a kept
+/// application block holding metadata refuses the file.
+fn jpeg_segment_judged(marker: u8, payload: &[u8]) -> Result<Option<usize>, String> {
+    if !keeps_jpeg_segment(marker, payload) {
+        return if drops_jpeg_segment(marker) { Ok(None) } else { Err(format!("a JPEG marker 0x{marker:02X} no sent picture holds")) };
+    }
+    if !jpeg_segment_fits(marker, payload) {
+        return Err(format!("a JPEG 0x{marker:02X} block of the wrong length"));
+    }
+    let kept = &payload[..jpeg_fields_len(marker, payload)];
+    if (0xE0..=0xEF).contains(&marker) && metadata_left(kept) {
+        return Err("a kept JPEG block holds metadata".into());
+    }
+    Ok(Some(kept.len()))
+}
+
+/// How much of a kept application block its own fields define: JFIF and its
+/// thumbnail (with Apple's `AMPF` after it), a Motion JPEG field layout,
+/// Adobe's colour transform. The rest, encoder padding or what a damaged
+/// length swallowed, is cut.
+fn jpeg_fields_len(marker: u8, p: &[u8]) -> usize {
+    let n = match marker {
+        0xE0 if p.starts_with(b"JFIF\0") => match p.get(12..14) {
+            Some(&[x, y]) => {
+                let n = 14 + 3 * x as usize * y as usize;
+                n + if p.get(n..).is_some_and(|r| r.starts_with(b"AMPF")) { 4 } else { 0 }
+            }
+            _ => p.len(),
+        },
+        0xE0 => 14,
+        0xEE => 12,
+        _ => p.len(),
+    };
+    n.min(p.len())
+}
+
+/// The ICC profile a JPEG's APP2 chunks carry: what its header declares and
+/// what the chunks hold. A set that does not add up refuses the file, since
+/// a damaged chunk length swallows the blocks after it.
+#[derive(Default)]
+struct IccChunks {
+    declared: Option<usize>,
+    held: usize,
+}
+
+impl IccChunks {
+    fn add(&mut self, marker: u8, payload: &[u8]) {
+        if marker != 0xE2 {
+            return;
+        }
+        let data = payload.get(14..).unwrap_or_default();
+        if payload.get(12) == Some(&1) {
+            self.declared = Some(data.get(..4).map_or(usize::MAX, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize));
+        }
+        self.held += data.len();
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.held > 0 && self.declared != Some(self.held) {
+            return Err("ICC profile chunks that do not add up".into());
+        }
+        Ok(())
+    }
+}
+
+/// Whether a kept segment holds what its own fields say and nothing more,
+/// as libjpeg demands: a block whose marker was damaged into a kept kind
+/// fails here.
+fn jpeg_segment_fits(marker: u8, p: &[u8]) -> bool {
+    let tables = |size: &dyn Fn(&[u8]) -> Option<usize>| {
+        let mut i = 0;
+        while i < p.len() {
+            match size(&p[i..]) {
+                Some(n) => i += n,
+                None => return false,
+            }
+        }
+        i == p.len()
+    };
+    match marker {
+        // Precision, height, width, then three bytes per component.
+        0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => p.get(5).is_some_and(|&n| n > 0 && p.len() == 6 + 3 * n as usize),
+        0xDA => p.first().is_some_and(|&n| n <= 4 && p.len() == 4 + 2 * n as usize),
+        0xDC | 0xDD => p.len() == 2,
+        // Table and value pairs: a DC pair's lower bound under its upper, an
+        // AC pair's value 1 to 63.
+        0xCC => p.len().is_multiple_of(2) && p.chunks(2).all(|c| c[0] < 0x20 && if c[0] < 0x10 { (c[1] & 0x0F) <= (c[1] >> 4) } else { (1..=63).contains(&c[1]) }),
+        // Tables of 8 or 16 bit values, numbered 0 to 3.
+        0xDB => tables(&|t| match t[0] {
+            0x00..=0x03 => Some(65),
+            0x10..=0x13 => Some(129),
+            _ => None,
+        }),
+        // Class 0 or 1, tables 0 to 3, then sixteen code counts and the codes.
+        0xC4 => tables(&|t| {
+            let counts = t.get(1..17).filter(|_| matches!(t[0], 0x00..=0x03 | 0x10..=0x13))?;
+            let codes = counts.iter().map(|&n| n as usize).sum::<usize>();
+            (codes <= 256).then_some(17 + codes)
+        }),
         _ => true,
     }
 }
@@ -1682,16 +1862,19 @@ fn jpeg_orientation(d: &[u8]) -> Option<u16> {
 
 /// A JPEG, or a Motion JPEG stream: pictures laid end to end, each cleaned,
 /// none dropped; a later picture that does not parse (a recording cut short)
-/// keeps its bytes unless they hold metadata, which refuses the stream
-/// (HOL-SEC-283). A multi-picture file (MPF: a second view, a gain map) leaves
-/// as its first picture; any other trailer, or a block holding no picture,
-/// goes. Each carries metadata of its own.
+/// ends the stream where its walk stopped when the file's end cut a segment
+/// of a kind a sent JPEG keeps, and goes on at the next picture when one
+/// starts there (HOL-SEC-289); any other failed walk refuses the stream. Nothing the walk did not read leaves
+/// (HOL-SEC-283, HOL-SEC-287). A multi-picture file (MPF: a second view, a
+/// gain map) leaves as its first picture; any other trailer, or a block
+/// holding no picture, goes. Each carries metadata of its own.
 fn strip_jpeg(d: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(d.len());
-    let (mut at, mut multi_picture, _) = strip_jpeg_picture(d, &mut out)?;
+    let (mut at, mut multi_picture, _) = strip_jpeg_picture(d, &mut out, &mut 0, false)?;
     while !multi_picture && d[at..].starts_with(&[0xFF, 0xD8, 0xFF]) {
         let kept = out.len();
-        match strip_jpeg_picture(&d[at..], &mut out) {
+        let mut walked = 0;
+        match strip_jpeg_picture(&d[at..], &mut out, &mut walked, true) {
             Ok((end, mpf, true)) => {
                 at += end;
                 multi_picture = mpf;
@@ -1700,14 +1883,16 @@ fn strip_jpeg(d: &[u8]) -> Result<Vec<u8>, String> {
                 out.truncate(kept);
                 break;
             }
-            // A stream cut inside a picture keeps that picture's bytes as
-            // they are, unless they hold metadata.
             Err(e) => {
-                out.truncate(kept);
-                if metadata_left(&d[at..]) {
+                let tail = &d[at + walked..];
+                if !cut_segment_kept(tail) {
                     return Err(e);
                 }
-                out.extend_from_slice(&d[at..]);
+                // A frame without its end: the next starts where its walk stopped.
+                if tail.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                    at += walked;
+                    continue;
+                }
                 break;
             }
         }
@@ -1715,16 +1900,39 @@ fn strip_jpeg(d: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Whether `tail`, where a later picture's walk failed, is a cut that ends a
+/// stream cleanly: one segment the file's end cut, of a kind a sent JPEG
+/// keeps, or the next picture. Damage (a length under 2, no marker, a block
+/// a sent JPEG drops) refuses.
+fn cut_segment_kept(tail: &[u8]) -> bool {
+    match tail {
+        [] | [0xFF] | [0xFF, 0xD8, ..] => true,
+        [0xFF, marker, rest @ ..] => {
+            let cut = match rest {
+                [a, b, ..] => 2 + u16::from_be_bytes([*a, *b]) as usize > tail.len(),
+                _ => true,
+            };
+            cut && keeps_jpeg_segment(*marker, tail.get(4..).unwrap_or_default())
+        }
+        _ => false,
+    }
+}
+
 /// Cleans the picture `d` starts with into `out`: where it ends, whether it
-/// names further pictures (MPF), and whether it holds image data.
-fn strip_jpeg_picture(d: &[u8], out: &mut Vec<u8>) -> Result<(usize, bool, bool), String> {
+/// names further pictures (MPF), and whether it holds image data. `walked`
+/// is where its walk stopped: everything before it is in `out`, cleaned. In
+/// a `later` picture of a stream a picture start is no segment.
+fn strip_jpeg_picture(d: &[u8], out: &mut Vec<u8>, walked: &mut usize, later: bool) -> Result<(usize, bool, bool), String> {
     let orientation = jpeg_orientation(d);
     out.extend_from_slice(&[0xFF, 0xD8]);
     let mut placed = false;
     let mut saw_scan = false;
     let mut multi_picture = false;
+    let mut icc = IccChunks::default();
+    let mut scan_data = 0;
     let mut i = 2;
     while i < d.len() {
+        *walked = i;
         if d[i] != 0xFF {
             return Err("expected a JPEG marker".into());
         }
@@ -1735,6 +1943,7 @@ fn strip_jpeg_picture(d: &[u8], out: &mut Vec<u8>) -> Result<(usize, bool, bool)
                 continue;
             }
             0xD9 => {
+                icc.check()?;
                 out.extend_from_slice(&[0xFF, 0xD9]);
                 return Ok((i + 2, multi_picture, saw_scan));
             }
@@ -1743,6 +1952,7 @@ fn strip_jpeg_picture(d: &[u8], out: &mut Vec<u8>) -> Result<(usize, bool, bool)
                 i += 2;
                 continue;
             }
+            0xD8 if later => return Err("a picture starts inside a picture".into()),
             _ => {}
         }
         let len = be16(d, i + 2)? as usize;
@@ -1761,17 +1971,29 @@ fn strip_jpeg_picture(d: &[u8], out: &mut Vec<u8>) -> Result<(usize, bool, bool)
             }
         }
         multi_picture |= marker == 0xE2 && d[i + 4..end].starts_with(b"MPF\0");
-        if keeps_jpeg_segment(marker, &d[i + 4..end]) {
-            out.extend_from_slice(&d[i..end]);
+        if let Some(n) = jpeg_segment_judged(marker, &d[i + 4..end])? {
+            icc.add(marker, &d[i + 4..end]);
+            out.extend_from_slice(&[0xFF, marker]);
+            out.extend_from_slice(&((n + 2) as u16).to_be_bytes());
+            out.extend_from_slice(&d[i + 4..i + 4 + n]);
         }
         i = end;
         if marker == 0xDA {
             saw_scan = true;
+            scan_data = i;
             let j = entropy_end(d, i);
             out.extend_from_slice(&d[i..j]);
             i = j;
         }
     }
+    *walked = i;
+    // A picture without its end: what ran on as scan data may be a trailer
+    // whose start was damaged (a motion photo's clip, Samsung's capture data).
+    if saw_scan && (metadata_left(&d[scan_data..]) || [b"SEFH", b"SEFT", b"ftyp"].iter().any(|m| d[scan_data..].windows(4).any(|w| w == *m))) {
+        *walked = scan_data;
+        return Err("a picture without its end holds a trailer".into());
+    }
+    icc.check()?;
     if saw_scan { Ok((d.len(), multi_picture, true)) } else { Err("no image data".into()) }
 }
 
@@ -2081,6 +2303,7 @@ fn embedded_jpeg(d: &[u8], r: Range<usize>, blank: &mut ByteSet) -> Result<Range
     if !s.starts_with(&[0xFF, 0xD8]) {
         return Err("a JPEG picture that does not start as one".into());
     }
+    let mut icc = IccChunks::default();
     let mut i = 2;
     loop {
         if *s.get(i).ok_or("a JPEG picture cut before its scan")? != 0xFF {
@@ -2092,7 +2315,7 @@ fn embedded_jpeg(d: &[u8], r: Range<usize>, blank: &mut ByteSet) -> Result<Range
                 i += 1;
                 continue;
             }
-            0xD9 => return Ok(r.start..r.start + i + 2),
+            0xD9 => return icc.check().map(|_| r.start..r.start + i + 2),
             0x01 | 0xD0..=0xD7 => {
                 i += 2;
                 continue;
@@ -2106,11 +2329,14 @@ fn embedded_jpeg(d: &[u8], r: Range<usize>, blank: &mut ByteSet) -> Result<Range
             return Err("JPEG segment overruns its picture".into());
         }
         if marker == 0xDA {
-            return Ok(r.start..r.start + end);
+            return icc.check().map(|_| r.start..r.start + end);
         }
-        if !keeps_jpeg_segment(marker, &s[i + 4..end]) {
-            blank.add(r.start + i + 4..r.start + end);
+        // Nothing moves here: what a sent JPEG would not copy becomes zeros.
+        let kept = jpeg_segment_judged(marker, &s[i + 4..end])?;
+        if kept.is_some() {
+            icc.add(marker, &s[i + 4..end]);
         }
+        blank.add(r.start + i + 4 + kept.unwrap_or(0)..r.start + end);
         i = end;
     }
 }
@@ -2704,7 +2930,8 @@ fn strip_psd(d: &[u8]) -> Result<Vec<u8>, String> {
         _ => return Err("an unknown Photoshop version".into()),
     };
     let res_at = 30usize.checked_add(be32(d, 26)? as usize).ok_or("truncated")?;
-    let res_end = (res_at + 4).checked_add(be32(d, res_at)? as usize).filter(|e| *e <= d.len()).ok_or("resources overrun the file")?;
+    let res_len = be32(d, res_at)? as usize;
+    let res_end = res_at.checked_add(4).and_then(|a| a.checked_add(res_len)).filter(|e| *e <= d.len()).ok_or("resources overrun the file")?;
     let mut kept = Vec::new();
     let mut i = res_at + 4;
     while i < res_end {
@@ -3880,8 +4107,18 @@ mod tests {
     /// files by their bytes (HOL-SEC-283) changes only damaged GIF and JPEG
     /// copies: a GIF cut inside a block or holding a byte that starts none is
     /// refused where 0.14 sent what it had copied, and a JPEG whose damaged
-    /// trailing picture still holds Exif is refused where 0.14 dropped it (one
-    /// cut before its Exif keeps the cut bytes). The first
+    /// trailing picture still holds Exif is refused where 0.14 dropped it.
+    /// HOL-SEC-287 changed 32 answers, all in the honest JPEGs' Exif-only
+    /// trailing picture: cut inside its Exif block's header it is refused (it
+    /// left raw), with its EOI cut or damaged it leaves cleaned to the cut (it
+    /// was refused for the raw Exif), and nothing past a later picture's walk
+    /// leaves. The JPEG allowlist
+    /// (HOL-SEC-289) changes only damaged JPEG copies: a damaged Exif or comment
+    /// marker (18 copies 0.14 sent with the place) or a damaged marker or field
+    /// in a kept block refuses, a damaged JFIF signature drops its APP0, and
+    /// the Exif-only trailing picture with a damaged Exif or end marker is
+    /// refused where HOL-SEC-287 sent the pictures before it; nothing 0.14
+    /// refused is sent. The first
     /// two rules' digest was taken on 0.14.3's base 4232da60. A Matroska file
     /// is not damaged byte by byte here: a changed media type turns a kept font
     /// into a voided file (HOL-SEC-306).
@@ -3948,7 +4185,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(hex::encode(sha2::Digest::finalize(h)), "b6d8936867d5e5b2eaa8e54ccb7dc0b3c959cb96c1be3e6762a16d6660bb2396");
+        assert_eq!(hex::encode(sha2::Digest::finalize(h)), "23cc4d069a157f44966f59a107dbd9462e49020171d5f181e65cebdc429b65e7");
     }
 
     /// A GPS track whose chunks hold two, none, one and no samples.
@@ -4829,9 +5066,9 @@ mod tests {
         assert!(strip_for_send("bin", jpeg[..40].to_vec()).is_err());
         // One whose first segment is no APP segment is told by the marker
         // after it.
-        let tables = [0xFF, 0xDB, 0, 4, 0, 0];
+        let tables = [&[0xFF, 0xDB, 0, 67, 0][..], &[1; 64]].concat();
         let exif = [&[0xFF, 0xE1][..], &((LOCATION.len() + 8) as u16).to_be_bytes(), b"Exif\0\0", LOCATION].concat();
-        let plain = [&[0xFF, 0xD8][..], &tables, &exif, &[0xFF, 0xDA, 0, 2, 1, 2, 0xFF, 0xD9]].concat();
+        let plain = [&[0xFF, 0xD8][..], &tables, &exif, &[0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 1, 2, 0xFF, 0xD9]].concat();
         assert!(strip_for_send("bin", plain).is_ok_and(|o| !holds(&o, LOCATION)));
         // A camera raw this cannot clean, under any name.
         let mut raf = b"FUJIFILMCCD-RAW 0201FF129502X100V".to_vec();
@@ -4845,7 +5082,8 @@ mod tests {
     }
 
     /// A file holding no photo or video keeps its bytes whatever it is named,
-    /// as before; under a photo's or video's name it is refused, as before.
+    /// as before; under a photo's or video's name it is refused, as before,
+    /// and under a sound movie's name since 0.15 (HOL-SEC-287).
     #[test]
     fn a_file_that_holds_no_photo_or_video_keeps_its_bytes() {
         let m4a = sound_with_tags(b"M4A ", false);
@@ -4862,12 +5100,18 @@ mod tests {
             &m4a,
         ];
         for d in files {
-            for name in ["", "bin", "txt", "heics", "heifs", "avifs", "jfif", "jpe", "jif", "mpo", "qt", "lrv", "insv", "360", "m4a"] {
+            for name in ["", "bin", "txt", "heics", "heifs", "avifs", "mpo", "qt", "lrv", "insv", "360", "aac"] {
                 assert_eq!(strip_for_send(name, d.to_vec()).as_deref(), Ok(d), "{:?} named .{name}", &d[..8]);
             }
+            let as_sound = strip_for_send("m4a", d.to_vec());
+            assert_eq!(as_sound.is_ok(), d == m4a.as_slice(), "{:?} named .m4a", &d[..8]);
         }
         assert!(strip_for_send("mp4", files[0].to_vec()).is_err(), "a PDF named .mp4 is refused, as before");
         assert!(strip_for_send("heic", files[1].to_vec()).is_err(), "a zip named .heic is refused, as before");
+        // JPEG's other names are photo names (HOL-SEC-289).
+        for name in ["jfif", "jpe", "jif", "pjpeg", "pjp"] {
+            assert!(strip_for_send(name, files[0].to_vec()).is_err(), "a PDF named .{name} is refused");
+        }
         assert!(strip_for_send("mp4", m4a).is_ok(), "an m4a named .mp4 strips as a video, as before");
     }
 
@@ -5041,29 +5285,32 @@ mod tests {
         let song = cut(sound_with_tags(b"M4A ", false));
         assert_eq!(strip_for_send("m4a", song.clone()), Ok(song));
         assert!(strip_for_send("m4a", cut(sound_with_tags(b"M4A ", true))).is_err());
-        // A movie whose track overruns still shows its sound handlers.
+        // A movie whose track overruns still shows its sound handlers, and
+        // is refused: its walk cannot see past the track (HOL-SEC-287).
         let mut broken = sound_with_tags(b"isom", false);
         let trak = broken.windows(4).position(|w| w == b"trak").expect("trak") - 4;
         broken[trak..trak + 4].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
-        assert_eq!(strip_for_send("bin", broken.clone()), Ok(broken));
+        assert_eq!(content_of(&broken), Some(Content::Sound));
+        assert!(strip_for_send("bin", broken).is_err());
         // A movie holding a sound track beside a GPS track is a video.
         let mut both = mp4_with_location();
         let vide = both.windows(4).position(|w| w == b"vide").expect("vide");
         both[vide..vide + 4].copy_from_slice(b"soun");
         assert!(!holds(&strip_for_send("m4a", both).expect("cleans"), LOCATION));
-        // A movie cut before any track shows: its name tells sound from video.
+        // A movie cut before any track shows is refused under every name.
+        // Changed in 0.15 (HOL-SEC-287): a sound name sent it whole, though no
+        // walked movie proved the rest was samples.
         let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isommp41");
         let lost = [ftyp, bx(b"mdat", &[0x21; 64])[..40].to_vec()].concat();
-        for name in ["m4a", "aac", "m4b"] {
-            assert_eq!(strip_for_send(name, lost.clone()).as_deref(), Ok(lost.as_slice()), ".{name}");
-        }
-        for name in ["bin", "", "mp4"] {
+        for name in ["m4a", "aac", "m4b", "bin", "", "mp4"] {
             assert!(strip_for_send(name, lost.clone()).is_err(), ".{name}");
         }
-        // With a sound brand it is sound under any name but a video's.
+        // With a sound brand it is sound under any name but a video's, and
+        // refused too.
         let mut lost = lost;
         lost[8..12].copy_from_slice(b"M4A ");
-        assert_eq!(strip_for_send("bin", lost.clone()), Ok(lost));
+        assert_eq!(content_of(&lost), Some(Content::Sound));
+        assert!(strip_for_send("bin", lost).is_err());
         // A place where the walk does not look.
         let mut hidden = sound_with_tags(b"isom", false);
         hidden.extend(bx(b"free", &bx(b"\xA9xyz", LOCATION)));
@@ -5093,8 +5340,8 @@ mod tests {
     }
 
     /// A Motion JPEG stream keeps every picture, each cleaned, never cut short;
-    /// a later picture that does not parse keeps its bytes unless they hold
-    /// metadata. A multi-picture file (MPF) leaves as its first picture (L3).
+    /// a later picture cut short leaves as far as its walk cleaned it. A
+    /// multi-picture file (MPF) leaves as its first picture (L3).
     #[test]
     fn a_motion_jpeg_keeps_every_picture() {
         let pictures = |d: &[u8]| d.windows(3).filter(|w| *w == [0xFF, 0xD8, 0xFF]).count();
@@ -5111,17 +5358,20 @@ mod tests {
             assert!(!holds(&out, LOCATION), ".{name}");
             assert_eq!(out, [frame(1), frame(6), frame(3)].map(|p| strip_jpeg(&p).unwrap()).concat());
         }
-        // A stream cut inside a later picture keeps that picture's bytes,
-        // unless they hold metadata.
+        // A stream cut inside a later picture's tables leaves that picture
+        // cleaned up to the cut. Changed in 0.15 (HOL-SEC-287): the cut
+        // picture's raw bytes were refused here for holding Exif.
         let cut = frame(6);
         let cut = &cut[..cut.len() / 2];
         assert!(holds(cut, b"Exif\0"));
-        assert!(strip_for_send("mjpeg", [frame(1), cut.to_vec()].concat()).is_err());
+        let out = strip_for_send("mjpeg", [frame(1), cut.to_vec()].concat()).expect("a cut stream, cleaned");
+        assert!(!holds(&out, LOCATION) && pictures(&out) == 2);
         let clean = strip_jpeg(&frame(1)).unwrap();
         let cut = &clean[..clean.len() / 2];
         assert!(!metadata_left(cut));
         let out = strip_for_send("mjpeg", [frame(1), cut.to_vec()].concat()).expect("a cut stream");
-        assert_eq!(out, [strip_jpeg(&frame(1)).unwrap(), cut.to_vec()].concat());
+        let first = strip_jpeg(&frame(1)).unwrap();
+        assert!(out.starts_with(&first) && out.len() > first.len() + 2 && cut.starts_with(&out[first.len()..]));
         let real = fixture("stream_two_frames.mjpeg");
         let out = strip_for_send("mjpeg", real.clone()).expect("real");
         assert_eq!(pictures(&out), pictures(&real));
@@ -6050,7 +6300,7 @@ pub(crate) mod hol277 {
     /// it must leave, those payloads zeroed in place.
     pub(crate) fn jpeg_with_its_own_exif() -> (Vec<u8>, Vec<u8>) {
         let jfif = b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0".as_slice();
-        let icc = b"ICC_PROFILE\0\x01\x01ICCPROFILE".as_slice();
+        let icc = b"ICC_PROFILE\0\x01\x01\0\0\0\x0APROF00".as_slice();
         let dropped = [
             (0xE1, [b"Exif\0\0GPS ".as_slice(), LOCATION].concat()),
             (0xE1, [b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>".as_slice(), LOCATION].concat()),
@@ -6086,7 +6336,7 @@ pub(crate) mod hol277 {
     /// (one of them sparse), 2 a DNG's lossy JPEG tiles, 3 JPEG tables, 4 a
     /// preview beside uncompressed pixels, 5 old-style JPEG strips. Returns the
     /// file and where each JPEG sits with what it must become.
-    fn tiff_with_jpeg(kind: u8) -> (Vec<u8>, Vec<(usize, Vec<u8>)>) {
+    pub(crate) fn tiff_with_jpeg(kind: u8) -> (Vec<u8>, Vec<(usize, Vec<u8>)>) {
         let (jpg, want) = jpeg_with_its_own_exif();
         let n = jpg.len() as u32;
         let mut w = TiffW::new(kind.is_multiple_of(2));
@@ -6981,3 +7231,774 @@ pub(crate) mod hol278 {
     }
 }
 
+
+/// Offsets and sizes a file chooses never wrap a sum: a box or field that
+/// would reach past the end of memory is no box, and the file is judged as
+/// damage.
+#[cfg(test)]
+mod offset_sums {
+    use super::*;
+
+    /// An `ftyp`, a `moov` claiming `size` bytes in a 64-bit size field, then
+    /// a sound track's handler where a damaged movie's scan finds it.
+    fn ftyp_then_huge_box(size: u64) -> Vec<u8> {
+        let mut d = 16u32.to_be_bytes().to_vec();
+        d.extend_from_slice(b"ftypisom\0\0\0\0");
+        d.extend_from_slice(&1u32.to_be_bytes());
+        d.extend_from_slice(b"moov");
+        d.extend_from_slice(&size.to_be_bytes());
+        d.extend_from_slice(b"hdlr\0\0\0\0\0\0\0\0soun");
+        d
+    }
+
+    /// A box past the file's end is a movie cut short, never summed: its walk
+    /// refuses it under every name. Changed in 0.15 (HOL-SEC-287): such bytes
+    /// were claimed by no format and left whole under a name like `.bin`.
+    #[test]
+    fn a_box_with_a_64_bit_size_past_u64_is_refused() {
+        let len = ftyp_then_huge_box(0).len() as u64;
+        // The first three wrapped the old `i + n` to under the file's length.
+        for size in [u64::MAX, u64::MAX - 7, u64::MAX - 15, 1 << 63] {
+            let d = ftyp_then_huge_box(size);
+            assert!(known_box(&d, 16, AFTER_FTYP), "{size:#x}: a movie cut short");
+            assert_eq!(content_of(&d), Some(Content::Sound), "{size:#x}");
+            for ext in ["bin", "m4a", "jpg", "mp4", ""] {
+                assert!(strip_for_send(ext, d.clone()).is_err(), "{size:#x} .{ext}: refused");
+            }
+            // A QuickTime movie without `ftyp` reads its second box the same way.
+            let mut qt = 8u32.to_be_bytes().to_vec();
+            qt.extend_from_slice(b"wide");
+            qt.extend_from_slice(&d[16..]);
+            assert!(known_box(&qt, 8, QUICKTIME_FIRST), "{size:#x}: QuickTime");
+            assert!(strip_for_send("bin", qt).is_err(), "{size:#x}: QuickTime");
+        }
+        let fits = ftyp_then_huge_box(len - 16);
+        assert!(known_box(&fits, 16, AFTER_FTYP));
+        // Any other kind must fit, and a size that wraps the sum never does.
+        for size in [u64::MAX, u64::MAX - 7, u64::MAX - 15, 1 << 63, len - 15] {
+            let mut free = ftyp_then_huge_box(size);
+            free[20..24].copy_from_slice(b"free");
+            assert!(!known_box(&free, 16, AFTER_FTYP), "{size:#x}: free");
+            assert_eq!(content_of(&free), None, "{size:#x}: free");
+        }
+        // A size under its own header is no box.
+        let mut short = ftyp_then_huge_box(15);
+        assert!(!known_box(&short, 16, AFTER_FTYP));
+        short[16..20].copy_from_slice(&7u32.to_be_bytes());
+        assert!(!known_box(&short, 16, AFTER_FTYP));
+    }
+
+    #[test]
+    fn a_read_at_the_end_of_the_address_space_is_truncated() {
+        let d = ftyp_then_huge_box(64);
+        for back in 0..=16 {
+            let i = usize::MAX - back;
+            assert!(!known_box(&d, i, AFTER_FTYP), "known_box at MAX-{back}");
+            assert!(be16(&d, i).is_err() && be32(&d, i).is_err() && le32(&d, i).is_err(), "MAX-{back}");
+            assert!(be_sized(&d, i, 8).is_err(), "be_sized at MAX-{back}");
+        }
+    }
+
+    /// Offsets read as 32 bits sum past `usize` only on a 32-bit build (the
+    /// arm32 Android library): there each must read as damage too.
+    #[test]
+    fn a_32_bit_offset_at_its_limit_reads_as_damage() {
+        for off in [u32::MAX, u32::MAX - 1, u32::MAX - 3, u32::MAX - 26, u32::MAX - 27, u32::MAX - 29] {
+            // An Exif IFD at the top of the range holds no orientation.
+            let mut tiff = b"MM\0\x2A".to_vec();
+            tiff.extend_from_slice(&off.to_be_bytes());
+            tiff.extend_from_slice(&[0; 16]);
+            assert_eq!(exif_orientation(&tiff), None, "Exif IFD at {off:#x}");
+            // A CRW heap whose directory would end past the end of memory.
+            let mut crw = b"II\x1a\0\0\0HEAPCCDR".to_vec();
+            crw.extend_from_slice(&[0; 32]);
+            crw.extend_from_slice(&off.to_le_bytes());
+            assert!(!crw_directory(&crw), "CRW directory at {off:#x}");
+            assert_eq!(strip_for_send("bin", crw.clone()).as_deref(), Ok(crw.as_slice()), "CRW at {off:#x}");
+            // A Photoshop file whose resources start there.
+            let mut psd = b"8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x10\0\0\0\x10\0\x08\0\x03".to_vec();
+            psd.extend_from_slice(&off.to_be_bytes());
+            psd.extend_from_slice(&[0; 16]);
+            assert!(strip_psd(&psd).is_err(), "PSD resources at {off:#x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hol287 {
+    //! HOL-SEC-287: a movie of sound whose walk fails is refused unless the
+    //! walk still proves it clean.
+    use super::fixtures::{bx, full, sound_with_tags, LOCATION, SONG_TITLE};
+    use super::hol277::holds;
+    use super::*;
+
+    /// A 3GPP `loci` box naming `LOCATION`.
+    fn loci() -> Vec<u8> {
+        full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0, 0], &[0x00, 0x25, 0x00, 0x00], &[0xFF, 0x85, 0x00, 0x00], &[0; 4], b"earth\0\0"].concat())
+    }
+
+    /// The box of `kind` at its `nth` header in `d`.
+    fn at(d: &[u8], kind: &[u8; 4], nth: usize) -> Range<usize> {
+        let k = d.windows(4).enumerate().filter(|(_, w)| w == kind).nth(nth).expect("box").0 - 4;
+        k..k + u32::from_be_bytes(d[k..k + 4].try_into().unwrap()) as usize
+    }
+
+    /// `extra` appended inside the box `path` names (outermost first, each
+    /// the first of its kind after the one before), every size on the way
+    /// grown to hold it.
+    fn put_in(d: &[u8], path: &[&[u8; 4]], extra: &[u8]) -> Vec<u8> {
+        let mut spans = Vec::new();
+        let mut from = 0;
+        for kind in path {
+            let r = at(&d[from..], kind, 0);
+            let r = from + r.start..from + r.end;
+            from = r.start + 8;
+            spans.push(r);
+        }
+        let end = spans.last().expect("path").end;
+        let mut out = [&d[..end], extra, &d[end..]].concat();
+        for r in spans {
+            let size = (r.len() + extra.len()) as u32;
+            out[r.start..r.start + 4].copy_from_slice(&size.to_be_bytes());
+        }
+        out
+    }
+
+    /// A healthy song with a `loci` in `moov`'s `udta`.
+    fn located_song() -> Vec<u8> {
+        put_in(&sound_with_tags(b"M4A ", false), &[b"moov", b"udta"], &loci())
+    }
+
+    fn cut(d: &[u8], n: usize) -> Vec<u8> {
+        d[..d.len() - n].to_vec()
+    }
+
+    fn leaks(out: &Result<Vec<u8>, String>) -> bool {
+        out.as_ref().is_ok_and(|b| holds(b, LOCATION) || holds(b, b"loci"))
+    }
+
+    /// The headline: a recording written `moov` first and stopped mid-`mdat`
+    /// kept its `loci`, as it did with the `loci` in a track's `udta`.
+    #[test]
+    fn a_damaged_movie_of_sound_holding_loci_is_refused() {
+        let song = located_song();
+        assert!(!leaks(&strip_for_send("m4a", song.clone())), "precondition: a whole song loses its loci");
+        let in_track = put_in(&sound_with_tags(b"M4A ", false), &[b"moov", b"trak"], &bx(b"udta", &loci()));
+        for (what, d) in [("moov udta", song), ("track udta", in_track)] {
+            for name in ["m4a", "", "bin", "3ga"] {
+                let out = strip_for_send(name, cut(&d, 5));
+                assert!(out.is_err(), "{what} .{name}: a recording cut in its mdat, loci left: {}", leaks(&out));
+            }
+        }
+    }
+
+    /// A real ffmpeg recording (`mdat` first) cut inside its `moov`: the walk
+    /// fails, and the `loci` near its end left with the file.
+    #[test]
+    fn a_real_recording_cut_inside_its_movie_is_refused() {
+        let d = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/image_check_fixtures/sound_isom_cover.m4a")).expect("fixture");
+        let loci_at = d.windows(4).position(|w| w == b"loci").expect("loci") - 4;
+        for keep in [loci_at + 8, loci_at + 20, d.len() - 1] {
+            let out = strip_for_send("m4a", d[..keep].to_vec());
+            assert!(out.as_ref().is_err(), "cut at {keep}: {:?}", out.as_ref().map(|b| holds(b, b"loci")));
+        }
+    }
+
+    /// A recorder key list naming a location under a name too long for the
+    /// marker scan; `broken` leaves it in neither layout.
+    fn long_key_meta(broken: bool) -> Vec<u8> {
+        let name = [&b"com.example.location."[..], &[b'x'; 300]].concat();
+        let keys = full(b"keys", 0, &[&[0, 0, 0, 1][..], &bx(b"mdta", &name)].concat());
+        let ilst = bx(b"ilst", &bx(&[0, 0, 0, 1], &bx(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], LOCATION].concat())));
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"mdta", &[0; 13]].concat());
+        let junk = if broken { vec![1, 2, 3] } else { Vec::new() };
+        full(b"meta", 0, &[hdlr, keys, ilst, junk].concat())
+    }
+
+    /// A movie whose walk fails inside `moov` (a track overrunning it, or a
+    /// `moov` cut short after its `mdat`) cannot show what lies past the
+    /// failure: refused, whatever it holds.
+    #[test]
+    fn a_movie_of_sound_whose_walk_fails_is_refused() {
+        let mut d = located_song();
+        let trak = at(&d, b"trak", 0).start;
+        d[trak..trak + 4].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        for name in ["m4a", "bin"] {
+            assert!(strip_for_send(name, d.clone()).is_err(), ".{name}");
+        }
+        // `mdat` first, the `moov` after it cut short: no `mdat` is cut.
+        let song = put_in(&sound_with_tags(b"M4A ", false), &[b"moov"], &long_key_meta(false));
+        let (ftyp, moov, mdat) = (at(&song, b"ftyp", 0), at(&song, b"moov", 0), at(&song, b"mdat", 0));
+        let late = [&song[ftyp], &song[mdat], &song[moov]].concat();
+        assert!(strip_for_send("m4a", late.clone()).is_ok_and(|b| !holds(&b, LOCATION)), "precondition: whole, it cleans");
+        let out = strip_for_send("m4a", cut(&late, 5));
+        assert!(out.is_err(), "the coordinates leave: {}", out.as_ref().is_ok_and(|b| holds(b, LOCATION)));
+    }
+
+    /// A recorder key list whose item list does not parse: the location key's
+    /// name was blanked, its value stayed, and nothing then named a place.
+    #[test]
+    fn a_key_list_that_does_not_parse_is_refused() {
+        let mut d = sound_with_tags(b"M4A ", true);
+        // The recorder's `ilst` follows the iTunes one; its first item overruns.
+        let ilst = at(&d, b"ilst", 1);
+        d[ilst.start + 8..ilst.start + 12].copy_from_slice(&0x7FFFu32.to_be_bytes());
+        let out = strip_for_send("m4a", d);
+        assert!(out.is_err(), "the coordinates leave: {}", out.as_ref().is_ok_and(|b| holds(b, LOCATION)));
+    }
+
+    /// A `loci` or a recorder's location key where the walk does not look
+    /// refuses the file, as a `©xyz` there did; top-level user data is walked.
+    #[test]
+    fn a_place_where_the_sound_walk_does_not_look_is_refused() {
+        let song = sound_with_tags(b"M4A ", false);
+        let key = full(b"keys", 0, &[&[0, 0, 0, 1][..], &bx(b"mdta", b"com.example.capture.location")].concat());
+        for hidden in [bx(b"free", &loci()), bx(b"free", &key)] {
+            let d = [song.clone(), hidden].concat();
+            assert!(strip_for_send("m4a", d).is_err());
+        }
+        let out = strip_for_send("m4a", [song.clone(), bx(b"udta", &loci())].concat());
+        assert!(out.is_ok_and(|b| !holds(&b, LOCATION)), "a loci in a top-level udta");
+        let d = put_in(&song, &[b"moov", b"trak", b"mdia"], &bx(b"udta", &loci()));
+        assert!(strip_for_send("m4a", d).is_err(), "a loci in a track's media box");
+    }
+
+    /// A `meta` beside the tags that parses to no handler hides what it
+    /// holds: a key list naming a location under a long name left with it.
+    #[test]
+    fn a_meta_box_that_does_not_parse_is_refused() {
+        let d = put_in(&sound_with_tags(b"M4A ", false), &[b"moov"], &long_key_meta(true));
+        let out = strip_for_send("m4a", d);
+        assert!(out.is_err(), "the coordinates leave: {}", out.as_ref().is_ok_and(|b| holds(b, LOCATION)));
+    }
+
+    /// A Motion JPEG cut inside a later picture's header kept that picture's
+    /// bytes whole when they held no Exif or XMP: its comment and maker
+    /// blocks (GoPro's GPS sits in APP6) left with it.
+    #[test]
+    fn a_motion_jpeg_cut_inside_a_later_picture_loses_its_metadata() {
+        let first = super::fixtures::jpeg_with_gps(1);
+        let first = &first[..first.windows(4).position(|w| w == [0xFF, 0xD9, 0xFF, 0xD8]).expect("eoi") + 2];
+        let seg = |m: u8, p: &[u8]| [&[0xFF, m][..], &((p.len() + 2) as u16).to_be_bytes(), p].concat();
+        let plain = &first[first.windows(2).position(|w| w == [0xFF, 0xE0]).expect("jfif")..];
+        let jfif = 2 + u16::from_be_bytes([plain[2], plain[3]]) as usize;
+        let later = |cut: usize| {
+            let head = [&[0xFF, 0xD8][..], &plain[..jfif], &seg(0xFE, &[b"shot at ", LOCATION].concat()), &seg(0xE6, &[b"GoPro\0", LOCATION].concat())].concat();
+            [head, plain[jfif..jfif + cut].to_vec()].concat()
+        };
+        for cut in [0, 1, 2, 3, 10] {
+            let out = strip_for_send("mjpeg", [first.to_vec(), later(cut)].concat());
+            assert!(out.as_ref().is_ok_and(|b| !holds(b, LOCATION)), "cut {cut}: {:?}", out.as_ref().map(|b| holds(b, LOCATION)));
+        }
+        // Cut inside a block a sent JPEG drops: refused.
+        let cut = [first.to_vec(), [&[0xFF, 0xD8][..], &plain[..jfif], &[0xFF, 0xFE, 0, 40], b"shot at "].concat()].concat();
+        assert!(strip_for_send("mjpeg", cut).is_err());
+        // Damaged rather than cut, before blocks a sent JPEG drops: a kept
+        // kind's length under 2, or no marker where one belongs. Refused.
+        let rest = [seg(0xFE, &[b"shot at ", LOCATION].concat()), seg(0xE6, &[b"GoPro\0", LOCATION].concat()), plain[jfif..].to_vec()].concat();
+        for damage in [&[0xFF, 0xDB, 0, 0][..], &[0xFF, 0xDB, 0, 1], &[0x00]] {
+            let later = [&[0xFF, 0xD8][..], &plain[..jfif], damage, &rest].concat();
+            let out = strip_for_send("mjpeg", [first.to_vec(), later].concat());
+            assert!(out.is_err(), "damage {damage:?}: {:?}", out.as_ref().map(|b| holds(b, LOCATION)));
+        }
+        // A kept kind cut short ends the stream: nothing past the walk leaves.
+        let icc = [&[0xFF, 0xE2, 0x10, 0][..], b"ICC_PROFILE\0<?xpacket ", LOCATION].concat();
+        let cut = [first.to_vec(), [&[0xFF, 0xD8][..], &plain[..jfif], &icc].concat()].concat();
+        let out = strip_for_send("mjpeg", cut).expect("a cut stream");
+        assert!(!holds(&out, LOCATION) && !holds(&out, b"ICC_PROFILE"));
+    }
+
+    /// A minimal picture after its SOI: tables, frame, scan, data, EOI.
+    fn tables_and_scan() -> Vec<u8> {
+        let seg = |m: u8, p: &[u8]| [&[0xFF, m][..], &((p.len() + 2) as u16).to_be_bytes(), p].concat();
+        let dqt = seg(0xDB, &[0u8; 65]);
+        let sof = seg(0xC0, &[8, 0, 8, 0, 16, 1, 1, 0x11, 0]);
+        let dht = seg(0xC4, &[0u8; 17]);
+        let sos = seg(0xDA, &[1, 1, 0, 0, 63, 0]);
+        [dqt, sof, dht, sos, vec![0x12, 0x34, 0xFF, 0x00, 0x56, 0x78, 0xFF, 0xD9]].concat()
+    }
+
+    fn jpeg_seg(m: u8, p: &[u8]) -> Vec<u8> {
+        [&[0xFF, m][..], &((p.len() + 2) as u16).to_be_bytes(), p].concat()
+    }
+
+    fn clean_picture() -> Vec<u8> {
+        [vec![0xFF, 0xD8], jpeg_seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"), tables_and_scan()].concat()
+    }
+
+    /// A picture whose comment and GoPro block name `LOCATION`; no Exif or XMP.
+    fn gopro_picture() -> Vec<u8> {
+        let head = [jpeg_seg(0xFE, &[b"shot at ", LOCATION].concat()), jpeg_seg(0xE6, &[b"GoPro\0", LOCATION].concat())].concat();
+        [vec![0xFF, 0xD8], jpeg_seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"), head, tables_and_scan()].concat()
+    }
+
+    /// A later picture whose walk stops before its end: a kept block's length
+    /// raised past the file's end, or a missing EOI before the next picture.
+    /// What the walk did not read never leaves (review M3).
+    #[test]
+    fn a_motion_jpeg_damaged_inside_a_later_picture_sends_nothing_unwalked() {
+        for bad in [0x0100u16, 0x1010, 0x8010, 0xFFF0] {
+            let mut p2 = gopro_picture();
+            p2[4..6].copy_from_slice(&bad.to_be_bytes());
+            for d in [[clean_picture(), p2.clone()].concat(), [clean_picture(), p2, clean_picture()].concat()] {
+                let out = strip_for_send("mjpeg", d);
+                assert!(!out.as_ref().is_ok_and(|b| holds(b, LOCATION)), "JFIF length {bad:#x}");
+            }
+        }
+        let jfif = jpeg_seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        let mut dqt = jpeg_seg(0xDB, &[0u8; 65]);
+        dqt[2..4].copy_from_slice(&0x4000u16.to_be_bytes());
+        let p2 = [vec![0xFF, 0xD8], jfif, dqt, gopro_picture()[2..].to_vec()].concat();
+        let out = strip_for_send("mjpeg", [clean_picture(), p2].concat());
+        assert!(out.is_ok_and(|b| !holds(&b, LOCATION)), "DQT length");
+        // A picture without its EOI, then a picture with metadata of its own,
+        // short or longer than a block length reaches.
+        let no_eoi = clean_picture()[..clean_picture().len() - 2].to_vec();
+        let mut long = gopro_picture();
+        let n = long.len() - 2;
+        long.splice(n..n, std::iter::repeat_n(0x11, 70_000));
+        for next in [gopro_picture(), long] {
+            for ext in ["jpg", "mjpeg", ""] {
+                let out = strip_for_send(ext, [clean_picture(), no_eoi.clone(), next.clone()].concat());
+                assert!(out.is_ok_and(|b| !holds(&b, LOCATION)), "missing EOI .{ext}, next {}", next.len());
+            }
+        }
+    }
+
+    /// An honest recording cut short with no place keeps its bytes, and a
+    /// healthy one still loses only its place.
+    #[test]
+    fn a_clean_recording_cut_short_keeps_its_bytes() {
+        let song = cut(&sound_with_tags(b"M4A ", false), 5);
+        assert_eq!(strip_for_send("m4a", song.clone()), Ok(song));
+        let d = located_song();
+        let out = strip_for_send("m4a", d.clone()).expect("cleans");
+        assert!(!holds(&out, LOCATION) && holds(&out, SONG_TITLE) && out.len() == d.len());
+    }
+
+    /// Every damaged copy of a located recording (each cut, five values at
+    /// each byte) leaves without its place, under a sound name or none. Only
+    /// damage to the place's own name (the `©xyz` kind, the word "location"
+    /// in its key) unnames it; under `.bin` a damaged `ftyp` or `moov` header
+    /// is bytes no format claims (review H1, L5).
+    #[test]
+    fn every_damaged_copy_of_a_located_recording_is_refused_or_clean() {
+        let d = sound_with_tags(b"M4A ", true);
+        let xyz = d.windows(4).position(|w| w == b"\xA9xyz").expect("xyz");
+        let word = d.windows(8).position(|w| w == b"location").expect("key");
+        let moov = d.windows(4).position(|w| w == b"moov").expect("moov");
+        let named = |k: usize| (xyz..xyz + 4).contains(&k) || (word..word + 8).contains(&k);
+        for ext in ["m4a", "3ga", "bin"] {
+            let unclaimed = |k: usize| ext == "bin" && (k < 8 || (moov..moov + 4).contains(&k));
+            for k in 0..d.len() {
+                let mut copies = vec![d[..k].to_vec()];
+                for v in [0x00, 0x01, 0x7F, 0xFF, d[k] ^ 0x80] {
+                    if v != d[k] {
+                        let mut c = d.clone();
+                        c[k] = v;
+                        copies.push(c);
+                    }
+                }
+                for c in copies {
+                    let out = strip_for_send(ext, c);
+                    if !named(k) && !unclaimed(k) {
+                        assert!(!out.as_ref().is_ok_and(|b| holds(b, LOCATION)), ".{ext} damaged at {k}");
+                    }
+                }
+            }
+            // Cut anywhere inside its movie: refused.
+            let end = moov - 4 + u32::from_be_bytes(d[moov - 4..moov].try_into().unwrap()) as usize;
+            for k in moov + 4..end {
+                assert!(strip_for_send(ext, d[..k].to_vec()).is_err(), ".{ext} cut at {k}");
+            }
+        }
+        // QuickTime without `ftyp`, its movie first and cut inside it: bytes no
+        // format claims, refused under a sound name.
+        let qt = d[moov - 4..].to_vec();
+        for k in 8..end_of_moov(&qt) {
+            assert!(strip_for_send("m4a", qt[..k].to_vec()).is_err(), "QuickTime cut at {k}");
+        }
+        // A sound name over bytes no format claims is damage; a raw AAC stream is not.
+        assert!(strip_for_send("m4a", b"not a recording at all".to_vec()).is_err());
+        let adts = vec![0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 1, 2, 3];
+        assert_eq!(strip_for_send("aac", adts.clone()), Ok(adts));
+    }
+
+    fn end_of_moov(d: &[u8]) -> usize {
+        u32::from_be_bytes(d[..4].try_into().unwrap()) as usize
+    }
+
+    /// A recording laid out `mdat` first whose `mdat` size runs past the end
+    /// hides its whole movie: nothing was walked, so it is refused (review M2).
+    #[test]
+    fn an_mdat_first_recording_whose_mdat_runs_past_the_end_is_refused() {
+        let song = sound_with_tags(b"M4A ", false);
+        let span = |kind: &[u8; 4]| at(&song, kind, 0);
+        let (f, m, md) = (span(b"ftyp"), span(b"moov"), span(b"mdat"));
+        let whole = [&song[f.clone()], &song[md], &song[m]].concat();
+        assert!(strip_for_send("m4a", whole.clone()).is_ok());
+        let mut damaged = whole;
+        damaged[f.end..f.end + 4].copy_from_slice(&0x0010_0000u32.to_be_bytes());
+        assert!(strip_for_send("m4a", damaged).is_err());
+        // Moov first and cut in its samples stays the one cut read as whole.
+        let clean = cut(&song, 5);
+        assert_eq!(strip_for_send("m4a", clean.clone()), Ok(clean));
+    }
+
+    /// User data at the top level is walked as a sound's own (review L6).
+    #[test]
+    fn a_place_in_top_level_user_data_is_cleaned() {
+        let song = sound_with_tags(b"M4A ", false);
+        let big_loci = full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0; 14], b"earth\0", &vec![b'n'; 70_000], b"\0"].concat());
+        for extra in [long_key_meta(false), bx(b"udta", &long_key_meta(false)), bx(b"udta", &big_loci)] {
+            let out = strip_for_send("m4a", [song.clone(), extra].concat());
+            assert!(out.as_ref().is_ok_and(|b| !holds(b, LOCATION)), "{:?}", out.map(|b| holds(&b, LOCATION)));
+        }
+        // Cut short, it is no `mdat` cut in its samples: refused.
+        let d = [song, bx(b"udta", &long_key_meta(false))].concat();
+        assert!(strip_for_send("m4a", cut(&d, 5)).is_err());
+    }
+
+    /// Capture keys whose values cannot be placed refuse the recording: no
+    /// item list after blanked names, or a value naming no key (review L5).
+    #[test]
+    fn capture_keys_whose_values_cannot_be_placed_are_refused() {
+        let keys = full(b"keys", 0, &[&[0, 0, 0, 1][..], &bx(b"mdta", b"com.apple.quicktime.location.ISO6709")].concat());
+        let item = |k: u32| bx(&k.to_be_bytes(), &bx(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], LOCATION].concat()));
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"mdta", &[0; 13]].concat());
+        let meta = |tail: Vec<u8>| full(b"meta", 0, &[hdlr.clone(), keys.clone(), tail].concat());
+        let song = |m: Vec<u8>| put_in(&sound_with_tags(b"M4A ", false), &[b"moov", b"udta"], &m);
+        assert!(strip_for_send("m4a", song(meta(bx(b"ilst", &item(1))))).is_ok_and(|b| !holds(&b, LOCATION)));
+        assert!(strip_for_send("m4a", song(meta(bx(b"free", &item(1))))).is_err(), "no ilst");
+        for k in [0, 2, 0x8000_0001] {
+            assert!(strip_for_send("m4a", song(meta(bx(b"ilst", &item(k))))).is_err(), "index {k}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hol289 {
+    //! HOL-SEC-289: a JPEG keeps only the marker segments a decoder reads;
+    //! any other kind refuses the file.
+    use super::fixtures::LOCATION;
+    use super::*;
+
+    fn holds(d: &[u8], needle: &[u8]) -> bool {
+        d.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn leaks(r: &Result<Vec<u8>, String>) -> bool {
+        r.as_ref().is_ok_and(|b| holds(b, LOCATION) || holds(b, b"shot at"))
+    }
+
+    fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+        [&[0xFF, marker][..], &((payload.len() + 2) as u16).to_be_bytes(), payload].concat()
+    }
+
+    /// An Exif block whose GPS latitude names [`LOCATION`].
+    fn exif() -> Vec<u8> {
+        let mut t = b"Exif\0\0II\x2A\0\x08\0\0\0\x01\0\x25\x88\x04\0\x01\0\0\0\x1A\0\0\0\0\0\0\0".to_vec();
+        t.extend_from_slice(&[1, 0, 2, 0, 2, 0, LOCATION.len() as u8, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0]);
+        t.extend_from_slice(LOCATION);
+        t
+    }
+
+    fn jfif() -> Vec<u8> {
+        seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0")
+    }
+
+    /// Tables, frame and scan of a one-component picture, through its end.
+    fn body() -> Vec<u8> {
+        let dht = [&[0x00, 1][..], &[0; 15], &[0]].concat();
+        [
+            seg(0xDB, &[[0u8].as_slice(), &[1; 64]].concat()),
+            seg(0xC0, &[8, 0, 8, 0, 8, 1, 1, 0x11, 0]),
+            seg(0xC4, &dht),
+            seg(0xDA, &[1, 1, 0, 0, 63, 0]),
+            vec![0x12, 0x34, 0xFF, 0x00, 0x56, 0xFF, 0xD9],
+        ]
+        .concat()
+    }
+
+    /// A picture with an Exif block and a comment naming a place, and where
+    /// their marker bytes sit.
+    fn located() -> (Vec<u8>, usize, usize) {
+        let head = [vec![0xFF, 0xD8], jfif()].concat();
+        let app1 = seg(0xE1, &exif());
+        let com = seg(0xFE, &[b"shot at ".as_slice(), LOCATION].concat());
+        let (at_app1, at_com) = (head.len() + 1, head.len() + app1.len() + 1);
+        ([head, app1, com, body()].concat(), at_app1, at_com)
+    }
+
+    /// One damaged byte in the Exif or comment marker, to any value, never
+    /// lets the block out: libjpeg's reserved and extension kinds refuse, a
+    /// kind a decoder reads must have its own length and shape.
+    #[test]
+    fn a_damaged_exif_or_comment_marker_never_keeps_its_block() {
+        let (d, at_app1, at_com) = located();
+        assert!(!leaks(&strip_for_send("jpg", d.clone())), "precondition: the whole picture cleans");
+        for at in [at_app1 - 1, at_app1, at_com - 1, at_com] {
+            for v in 0..=255u8 {
+                let mut bad = d.clone();
+                bad[at] = v;
+                for ext in ["jpg", "bin"] {
+                    let out = strip_for_send(ext, bad.clone());
+                    assert!(!leaks(&out), "byte {at} set to 0x{v:02X} under .{ext} keeps the place");
+                }
+            }
+        }
+    }
+
+    /// A segment of a kind no decoder reads (reserved, hierarchical, JPEG
+    /// extensions, a stray 0x00) refuses the picture.
+    #[test]
+    fn a_reserved_or_extension_marker_refuses_the_picture() {
+        let kinds = (0x00..=0xBFu8).filter(|m| *m != 0x01).chain([0xC8, 0xD8, 0xDE, 0xDF]).chain(0xF0..=0xFD);
+        for m in kinds {
+            let d = [vec![0xFF, 0xD8], jfif(), seg(m, b"held block"), body()].concat();
+            assert!(strip_for_send("jpg", d).is_err(), "marker 0x{m:02X} is sent");
+        }
+    }
+
+    /// Every kind a decoder reads, in the shapes encoders write, leaves as it
+    /// came; application blocks that are not JFIF, ICC or Adobe go.
+    #[test]
+    fn a_well_formed_picture_keeps_every_block_a_decoder_reads() {
+        let icc = [seg(0xE2, b"ICC_PROFILE\0\x01\x02\0\0\0\x0APR"), seg(0xE2, b"ICC_PROFILE\0\x02\x02OF00")].concat();
+        let adobe = seg(0xEE, b"Adobe\0\x64\0\0\0\0\x01");
+        let dqt = seg(0xDB, &[[0x00u8].as_slice(), &[1; 64], &[0x11], &[0; 128]].concat());
+        let dht = seg(0xC4, &[&[0x00, 0, 2][..], &[0; 14], &[3, 4], &[0x13, 1], &[0; 15], &[9]].concat());
+        let dac = seg(0xCC, &[0x00, 0x10, 0x10, 5]);
+        let frame = |kind: u8| seg(kind, &[8, 0, 8, 0, 8, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        let dri = seg(0xDD, &[0, 4]);
+        let scan = seg(0xDA, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
+        let data = vec![0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56, 0xFF, 0xD1, 0x78];
+        let pass2 = seg(0xDA, &[1, 1, 0x00, 1, 63, 0x10]);
+        let dnl = seg(0xDC, &[0, 8]);
+        for kind in [0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF] {
+            let kept = [
+                [vec![0xFF, 0xD8], jfif(), icc.clone(), adobe.clone(), dqt.clone(), frame(kind), dht.clone(), dac.clone(), dri.clone()].concat(),
+                [scan.clone(), data.clone(), dnl.clone(), pass2.clone(), data.clone(), vec![0xFF, 0xD9]].concat(),
+            ];
+            let dropped = [seg(0xE1, &exif()), seg(0xE0, b"Kodak\0held"), seg(0xE0, b"JFXX\0\x10held"), seg(0xEE, b"Other held"), seg(0xED, b"Photoshop 3.0\0held")];
+            let d = [kept[0].clone(), dropped.concat(), kept[1].clone()].concat();
+            assert_eq!(strip_for_send("jpg", d).unwrap(), kept.concat(), "frame 0x{kind:02X}");
+        }
+        // A Motion JPEG frame's field layout.
+        let avi = [vec![0xFF, 0xD8], seg(0xE0, b"AVI1\0\0\0\0\0\0\0\0\0\0"), body()].concat();
+        assert_eq!(strip_for_send("jpg", avi.clone()).unwrap(), avi);
+    }
+
+    /// A kept kind holding more (or less) than its own fields say refuses the
+    /// picture: it may be a metadata block whose marker was damaged.
+    #[test]
+    fn a_block_unlike_its_own_fields_refuses_the_picture() {
+        let dht = [&[0x00, 1][..], &[0; 15], &[0]].concat();
+        let bad: &[(u8, Vec<u8>)] = &[
+            (0xC0, vec![8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0]),
+            (0xC2, vec![8, 0, 8, 0, 8, 0]),
+            (0xDA, vec![1, 1, 0, 0, 63, 0, 0]),
+            (0xDA, vec![5, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 0, 63, 0]),
+            (0xDD, vec![0, 4, 0]),
+            (0xDC, vec![0]),
+            (0xCC, vec![0x00, 0x10, 0x10]),
+            (0xCC, vec![0x20, 0x10]),
+            (0xCC, vec![0x00, 0x12]),
+            (0xCC, vec![0x10, 0]),
+            (0xDB, [[0u8].as_slice(), &[1; 64], &[0]].concat()),
+            (0xDB, [[0x10u8].as_slice(), &[1; 64]].concat()),
+            (0xDB, [[0x04u8].as_slice(), &[1; 64]].concat()),
+            (0xDB, [[0x20u8].as_slice(), &[1; 64]].concat()),
+            (0xC4, [dht.as_slice(), &[0]].concat()),
+            (0xC4, [&[0x04, 1][..], &[0; 15], &[0]].concat()),
+            (0xC4, [&[0x00][..], &[0xFF; 16], &[0; 16 * 255]].concat()),
+        ];
+        for (kind, payload) in bad {
+            let d = [vec![0xFF, 0xD8], jfif(), seg(*kind, payload), body()].concat();
+            assert!(strip_for_send("jpg", d).is_err(), "0x{kind:02X} {payload:02X?} is sent");
+        }
+    }
+
+    /// A picture start inside a picture is an error, never a block: a picture
+    /// with no end followed by one whose end lands where the start's "length"
+    /// points kept that picture's comment and Exif.
+    #[test]
+    fn a_picture_start_inside_a_picture_refuses_it() {
+        let d = [vec![0xFF, 0xD8], jfif(), vec![0xFF, 0xD8, 0, 4, 0xAA, 0xBB], body()].concat();
+        assert!(strip_for_send("jpg", d).is_err());
+        let head = [vec![0xFF, 0xD8], seg(0xFE, &[b"shot at ".as_slice(), LOCATION].concat()), seg(0xE1, &exif())].concat();
+        let mut rest = body();
+        let pad = 0x10000 - head.len() - (rest.len() - 2);
+        rest.splice(rest.len() - 2..rest.len() - 2, std::iter::repeat_n(0x11, pad));
+        let later = [head, rest].concat();
+        assert_eq!(&later[0x10000..], &[0xFF, 0xD9]);
+        let first = [vec![0xFF, 0xD8], jfif(), body()].concat();
+        let d = [&first[..first.len() - 2], &later].concat();
+        for ext in ["jpg", "mjpeg", "bin"] {
+            assert!(!leaks(&strip_for_send(ext, d.clone())), ".{ext} keeps the later picture's place");
+        }
+    }
+
+    /// A kept application block leaves as long as its own fields say: a
+    /// damaged length that swallows the Exif or comment after it carries
+    /// neither out, and an ICC set that does not add up refuses.
+    #[test]
+    fn a_damaged_length_never_lets_a_kept_block_carry_metadata() {
+        let head = [vec![0xFF, 0xD8], jfif()].concat();
+        let mut ex = exif();
+        ex.resize(252, 0);
+        let d = [head.clone(), seg(0xE1, &ex), body()].concat();
+        let mut bad = d.clone();
+        bad[4] = 0x01;
+        assert!(!leaks(&strip_for_send("jpg", bad)), "JFIF length 0x0010 -> 0x0110");
+        let (app1, com) = (seg(0xE1, &exif()), seg(0xFE, &[b"shot at ".as_slice(), LOCATION].concat()));
+        let d = [head.clone(), app1.clone(), com.clone(), body()].concat();
+        let mut bad = d.clone();
+        bad[5] = (16 + app1.len() + com.len()) as u8;
+        assert!(!leaks(&strip_for_send("jpg", bad)), "JFIF length low byte");
+        let mut bad = [head.clone(), com.clone(), body()].concat();
+        bad[5] = (16 + com.len()) as u8;
+        assert!(!leaks(&strip_for_send("jpg", bad)), "JFIF length over a comment alone");
+        let adobe = seg(0xEE, b"Adobe\0\x64\0\0\0\0\x01");
+        let d = [head.clone(), adobe, com.clone(), body()].concat();
+        let mut bad = d.clone();
+        bad[head.len() + 3] = (14 + com.len()) as u8;
+        assert!(!leaks(&strip_for_send("jpg", bad)), "Adobe length");
+        let avi = seg(0xE0, b"AVI1\0\0\0\0\0\0\0\0\0\0");
+        let mut bad = [vec![0xFF, 0xD8], avi, com.clone(), body()].concat();
+        bad[5] = (16 + com.len()) as u8;
+        assert!(!leaks(&strip_for_send("mjpeg", bad)), "AVI1 length");
+        let icc = seg(0xE2, b"ICC_PROFILE\0\x01\x01\0\0\0\x0APROF00");
+        let d = [head.clone(), icc.clone(), com.clone(), body()].concat();
+        assert!(strip_for_send("jpg", d.clone()).is_ok_and(|o| holds(&o, &icc)), "a whole profile stays");
+        let mut bad = d.clone();
+        bad[head.len() + 3] = (icc.len() - 2 + com.len()) as u8;
+        assert!(strip_for_send("jpg", bad).is_err(), "ICC length");
+        let half = seg(0xE2, b"ICC_PROFILE\0\x01\x02\0\0\0\x0APR");
+        assert!(strip_for_send("jpg", [head.clone(), half, body()].concat()).is_err(), "half a profile");
+    }
+
+    /// What encoders put past a kept block's fields is cut, never refused:
+    /// Apple's `AMPF` stays, Photoshop's padded Adobe block keeps its twelve
+    /// bytes, a JFXX thumbnail goes; metadata inside a kept block refuses.
+    #[test]
+    fn kept_blocks_leave_as_their_fields_define() {
+        let apple = [vec![0xFF, 0xD8], seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0AMPF"), body()].concat();
+        assert_eq!(strip_for_send("jpg", apple.clone()).unwrap(), apple);
+        let padded = seg(0xEE, &[b"Adobe\0\x64\0\0\0\0\x01".as_slice(), b"\x03\0\x15\x04\x03\x06\n\r", &[0; 16]].concat());
+        let d = [vec![0xFF, 0xD8], jfif(), padded, body()].concat();
+        let want = [vec![0xFF, 0xD8], jfif(), seg(0xEE, b"Adobe\0\x64\0\0\0\0\x01"), body()].concat();
+        assert_eq!(strip_for_send("jpg", d).unwrap(), want);
+        // A thumbnail it claims and does not hold: the block stays as it is.
+        let short = [vec![0xFF, 0xD8], seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\x02\x01\x10"), body()].concat();
+        assert_eq!(strip_for_send("jpg", short.clone()).unwrap(), short);
+        let thumb = seg(0xE0, &[b"JFIF\0\x01\x01\0\0\x01\0\x01\x02\x01".as_slice(), b"Exif\0\0"].concat());
+        assert!(strip_for_send("jpg", [vec![0xFF, 0xD8], thumb, body()].concat()).is_err(), "Exif in a thumbnail");
+        let icc = seg(0xE2, &[b"ICC_PROFILE\0\x01\x01\0\0\0\x24".as_slice(), b"http://ns.adobe.com/xap/1.0/"].concat());
+        assert!(strip_for_send("jpg", [vec![0xFF, 0xD8], icc, body()].concat()).is_err(), "XMP in a profile");
+    }
+
+    /// A later picture of a stream with a damaged comment marker keeps
+    /// nothing of the comment: its walk fails and refuses the stream.
+    #[test]
+    fn a_later_picture_with_a_damaged_comment_marker_keeps_no_metadata() {
+        let first = [vec![0xFF, 0xD8], jfif(), body()].concat();
+        let mut later = [vec![0xFF, 0xD8], jfif(), seg(0xFE, &[b"shot at ".as_slice(), LOCATION].concat()), body()].concat();
+        let at = 2 + jfif().len() + 1;
+        for v in [0x00u8, 0x61, 0x7F, 0xF7, 0xC8] {
+            later[at] = v;
+            for ext in ["mjpeg", "jpg", "bin"] {
+                assert!(!leaks(&strip_for_send(ext, [first.clone(), later.clone()].concat())), "0x{v:02X} .{ext}");
+            }
+        }
+    }
+
+    /// A camera JPEG whose first marker byte is damaged is still told as a
+    /// JPEG by its payload, under any name, and refused, never sent as it is.
+    #[test]
+    fn a_damaged_first_marker_is_still_a_jpeg_under_any_name() {
+        let d = [vec![0xFF, 0xD8], seg(0xE1, &exif()), seg(0xFE, &[b"shot at ".as_slice(), LOCATION].concat()), body()].concat();
+        for at in [2, 3] {
+            for v in 0..=255u8 {
+                let mut bad = d.clone();
+                bad[at] = v;
+                for ext in ["jpg", "jfif", "jpe", "jif", "pjpeg", "pjp", "bin", ""] {
+                    assert!(!leaks(&strip_for_send(ext, bad.clone())), "byte {at} set to 0x{v:02X} under .{ext}");
+                }
+            }
+        }
+        // Tables first, no payload to tell it by: every JPEG name refuses it.
+        let mut tables_first = [vec![0xFF, 0xD8], body()].concat();
+        tables_first.splice(2 + 4 + 65..2 + 4 + 65, seg(0xFE, &[b"shot at ".as_slice(), LOCATION].concat()));
+        tables_first[3] = 0x7F;
+        for ext in ["jpg", "jfif", "jpe", "jif", "pjpeg", "pjp"] {
+            assert!(strip_for_send(ext, tables_first.clone()).is_err(), ".{ext}");
+        }
+    }
+
+    /// A picture whose end was damaged runs on as scan data; a trailer past
+    /// it (Samsung's capture data, a motion photo's clip, Exif) refuses it.
+    #[test]
+    fn a_picture_without_its_end_keeps_no_trailer() {
+        let pic = [vec![0xFF, 0xD8], jfif(), body()].concat();
+        let n = pic.len();
+        for trailer in [&b"SEFH\0\0\0\0MCC_Data shot at "[..], b"\0\0\0\x18ftypisom shot at ", b"\0\0Exif\0\0MM shot at "] {
+            for end in [0xD0, 0x00] {
+                let mut d = pic.clone();
+                d[n - 1] = end;
+                d.extend_from_slice(trailer);
+                d.extend_from_slice(LOCATION);
+                for ext in ["jpg", "mjpeg"] {
+                    assert!(!leaks(&strip_for_send(ext, d.clone())), "{:?} after FF {end:02X} .{ext}", String::from_utf8_lossy(&trailer[..8]));
+                }
+                let stream = [pic.clone(), d.clone()].concat();
+                assert!(!leaks(&strip_for_send("mjpeg", stream)), "as a later frame");
+            }
+        }
+        // A picture cut short with nothing after it still leaves.
+        assert!(strip_for_send("jpg", pic[..n - 4].to_vec()).is_ok());
+    }
+
+    /// A Motion JPEG frame without its end keeps every frame after it.
+    #[test]
+    fn a_frame_without_its_end_keeps_the_frames_after_it() {
+        let pic = [vec![0xFF, 0xD8], jfif(), body()].concat();
+        let commented = [vec![0xFF, 0xD8], jfif(), seg(0xFE, &[b"shot at ".as_slice(), LOCATION].concat()), body()].concat();
+        let d = [pic.clone(), pic[..pic.len() - 2].to_vec(), commented, pic.clone()].concat();
+        let out = strip_for_send("mjpeg", d).expect("a stream");
+        assert!(!leaks(&Ok(out.clone())));
+        assert_eq!(out, [pic.clone(), pic[..pic.len() - 2].to_vec(), pic.clone(), pic].concat());
+    }
+
+    // hol289-tiff
+    /// A JPEG a TIFF keeps is judged by the same rule: its damaged Exif
+    /// marker or a table unlike its fields refuses the file.
+    #[test]
+    fn a_jpeg_inside_a_tiff_with_a_damaged_marker_is_refused() {
+        let (tiff, placed) = super::hol277::tiff_with_jpeg(0);
+        let at = placed[0].0;
+        let app1 = at + tiff[at..].windows(2).position(|w| w == [0xFF, 0xE1]).expect("its Exif") + 1;
+        let dqt = at + tiff[at..].windows(2).position(|w| w == [0xFF, 0xDB]).expect("its tables") + 4;
+        for (pos, v) in [(app1, 0x7F), (app1, 0x61), (app1, 0xF7), (app1, 0xC8), (app1, 0x00), (dqt, 0x11)] {
+            let mut bad = tiff.clone();
+            bad[pos] = v;
+            let out = strip_for_send("tif", bad);
+            assert!(out.is_err(), "byte {pos} set to 0x{v:02X} is sent");
+        }
+        // Its JFIF block's length damaged to swallow the Exif after it: the
+        // bytes past the JFIF fields are zeroed with the rest.
+        let jfif_len = at + 5;
+        assert_eq!(&tiff[jfif_len - 3..jfif_len + 1], &[0xFF, 0xE0, 0, 16]);
+        let swallow = app1 - 1 - (at + 4) + 2 + u16::from_be_bytes([tiff[app1 + 1], tiff[app1 + 2]]) as usize;
+        let mut bad = tiff.clone();
+        bad[jfif_len - 1..jfif_len + 1].copy_from_slice(&(swallow as u16).to_be_bytes());
+        let out = strip_for_send("tif", bad).expect("cleans");
+        assert!(!holds(&out, LOCATION), "the swallowed Exif leaves");
+        // An ICC chunk whose length runs over the tables after it refuses.
+        let icc = at + tiff[at..].windows(2).position(|w| w == [0xFF, 0xE2]).expect("its profile") + 3;
+        assert_eq!(&tiff[icc + 25..icc + 27], &[0xFF, 0xDB]);
+        let mut bad = tiff.clone();
+        bad[icc] += 69;
+        assert!(strip_for_send("tif", bad).is_err(), "a profile that does not add up");
+    }
+}
