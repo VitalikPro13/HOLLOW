@@ -77,6 +77,18 @@ NS_ASSUME_NONNULL_BEGIN
  *  Polled several times a second during a call — two atomic loads, nothing
  *  else attached, which is why it is not part of noiseSuppressAiStatus. */
 - (NSDictionary<NSString *, NSNumber *> *)captureLevel;
+/** Manual input threshold (#160), as the C++ port's SetInputGate: on, the
+ *  capture leaves as silence until a 2.5 ms block of it, as it reaches this
+ *  processor (after VPIO's echo canceller, before the denoiser and the
+ *  chain), rises to [thresholdDb] dBFS, and closes once a 400 ms hold runs
+ *  out; off, the audio is never touched once a gate switched off has ramped
+ *  back to full sound. captureLevel also carries gateOpen (YES while off)
+ *  and inputDb (the judged level, -100 while off). Thread-safe, live. */
+- (void)setInputGate:(BOOL)enabled thresholdDb:(float)thresholdDb;
+/** Whether the gate passed the last frame (YES while it is off). */
+- (BOOL)inputGateOpen;
+/** Decaying peak-hold of the level the gate judges, dBFS (-100 while off). */
+- (float)inputGateLevelDb;
 
 @end
 

@@ -42,11 +42,9 @@ bool showsLostDevices(AsyncValue<dp.RefoldReviews> reviews,
     hasRefoldReviews(reviews.valueOrNull) ||
     (role == 'owner' && reviews.hasError && !reviews.hasValue);
 
-/// The chosen item keys and put-back channel ids someone changed since, which
-/// therefore stay.
+/// The chosen item keys someone changed since, which therefore stay.
 extension RefoldAppliedStays on dp.RefoldApplied {
   List<String> get itemsChangedSince => _changedSince(items);
-  List<String> get putBackChangedSince => _changedSince(putBack);
 }
 
 List<String> _changedSince(List<dp.RefoldItemOutcome> all) => [

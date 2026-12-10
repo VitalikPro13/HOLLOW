@@ -28,7 +28,13 @@ pub(crate) fn view_for(store: &MessageStore, db_path: &str, state: &ServerState,
 fn entry_for(store: &MessageStore, db_path: &str, state: &ServerState, master: &str, co_members: CoMemberRosters<'_>) -> ViewEntry {
     let (pinned, carried) = candidates(store, db_path, state, master, co_members);
     let (pinned, carried): (Vec<&Roster>, Vec<&Roster>) = (pinned.iter().collect(), carried.iter().collect());
-    authority::judge_held(master, &authority::key_rule(state, master), &pinned, &carried)
+    let mut entry = authority::judge_held(master, &authority::key_rule(state, master), &pinned, &carried);
+    // Only our own identity's bases have a cut-off record here: a lost removal's cut
+    // reaches the view through it alone, since a removal carries no time (HOL-SEC-235).
+    if let Some(auth) = entry.auth.as_mut() {
+        auth.cut_ms = auth.cut_ms.max(super::roster_book::cut_record_ms(store, &auth.base));
+    }
+    entry
 }
 
 /// The rosters a view judges `master` by: pinned (book, then co-member rosters) and
@@ -222,6 +228,9 @@ impl ViewDirty {
     /// it, and return the servers to rebuild now (each at most once per `REBUILD_GAP`, at
     /// most `REBUILDS_PER_TICK` of them).
     pub(crate) fn due(&mut self, states: &mut HashMap<String, ServerState>, db_path: &str, db_passphrase: &str) -> Vec<String> {
+        if rebuilds_held_for_test(db_path) {
+            return Vec::new();
+        }
         if self.key.is_none() {
             self.key = MessageStore::lease(db_path, db_passphrase).ok().and_then(|s| s.db_path());
         }
@@ -251,6 +260,30 @@ impl ViewDirty {
         self.last_rebuild.retain(|_, at| now.duration_since(*at) < REBUILD_GAP);
         due
     }
+}
+
+#[cfg(test)]
+static REBUILDS_HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Harness: the node at `db_path` takes no saved roster into its views and rebuilds
+/// nothing for one (a busy event loop's `REBUILD_GAP`, stretched) until released.
+#[cfg(test)]
+pub(crate) fn hold_rebuilds_for_test(db_path: &str, held: bool) {
+    let mut h = REBUILDS_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    h.retain(|p| p != db_path);
+    if held {
+        h.push(db_path.to_string());
+    }
+}
+
+#[cfg(test)]
+fn rebuilds_held_for_test(db_path: &str) -> bool {
+    REBUILDS_HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == db_path)
+}
+
+#[cfg(not(test))]
+fn rebuilds_held_for_test(_db_path: &str) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -408,6 +441,28 @@ mod tests {
         for sid in ["a", "b"] {
             assert_eq!(states[sid].authority.device_verdict(&m_id, &phone_id), DeviceVerdict::Counted, "{sid} counts the saved device");
         }
+    }
+
+    /// HOL-SEC-235: an entry's cut is its roster's newest recovery, raised by the cut-off
+    /// record this device keeps for that base (a lost removal carries no time).
+    #[test]
+    fn an_entrys_cut_is_the_recovery_raised_by_our_own_record() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("view.db").to_str().unwrap().to_string();
+        let pass = "ab".repeat(32);
+        MessageStore::migrate_auto_vacuum_once(&db, &pass).unwrap();
+        let store = MessageStore::open(&db, &pass).unwrap();
+        let (member, m_id, _) = keys(31);
+        let at = super::super::roster_book::now_ms() - 60_000;
+        let roster = Roster::genesis(&member, &keys(33).0, &keys(32).0, at);
+        super::super::roster_book::merge_for_test(&store, &roster, &keys(34).1, &keys(35).1);
+        let state = ServerState::skeleton("s".into());
+        let cut = |store: &MessageStore| entry_for(store, &db, &state, &m_id, &|_| Vec::new()).auth.and_then(|a| a.cut_ms);
+        assert_eq!(cut(&store), Some(at), "the roster's recovery");
+        super::super::roster_book::note_cut_for_test(&store, &roster.base(), &keys(36).1, at + 5_000);
+        assert_eq!(cut(&store), Some(at + 5_000), "our record's newer cut");
+        super::super::roster_book::note_cut_for_test(&store, "another base", &keys(37).1, at + 9_000);
+        assert_eq!(cut(&store), Some(at + 5_000), "another base's record");
     }
 
     /// Section 8.1: a change typed here is judged by the roster from before it until

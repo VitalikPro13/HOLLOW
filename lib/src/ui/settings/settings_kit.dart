@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -277,7 +278,8 @@ class SettingsRow extends StatelessWidget {
   final Color? titleColor;
 
   /// Pins [trailing] beside the title instead of centring it, so a control
-  /// whose explanation changes length never moves.
+  /// whose explanation changes length never moves; [leading] stays on the
+  /// title's line too.
   final bool trailingTop;
 
   const SettingsRow({
@@ -377,6 +379,9 @@ class SettingsRow extends StatelessWidget {
                     lead: leading == null
                         ? text
                         : Row(
+                            crossAxisAlignment: trailingTop
+                                ? CrossAxisAlignment.start
+                                : CrossAxisAlignment.center,
                             children: [
                               leading!,
                               const SizedBox(width: HollowSpacing.md),
@@ -516,6 +521,9 @@ class SettingsSliderRow extends StatelessWidget {
   /// Beside the title, as on [SettingsRow].
   final Widget? titleTrailing;
 
+  /// A live level drawn as the track ([HollowSlider.meter]).
+  final ValueListenable<double>? meter;
+
   const SettingsSliderRow({
     super.key,
     required this.title,
@@ -530,6 +538,7 @@ class SettingsSliderRow extends StatelessWidget {
     this.onChangeEnd,
     this.sliderWidth = 200,
     this.titleTrailing,
+    this.meter,
   });
 
   @override
@@ -545,6 +554,7 @@ class SettingsSliderRow extends StatelessWidget {
       onChanged: onChanged,
       onChangeStart: onChangeStart,
       onChangeEnd: onChangeEnd,
+      meter: meter,
     );
     final readout = SizedBox(
       width: 64,

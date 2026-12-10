@@ -59,7 +59,7 @@ pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 ///
 /// The animated profile kinds ship as a PAIR: the animation rides the asset rail and
 /// the still rides the pushed profile blob, so a pack carrying only the animation
-/// would leave old clients and the guest thumb with no face.
+/// would leave old clients with no face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     /// Still avatar, `process_avatar_image` (512 square ceiling).

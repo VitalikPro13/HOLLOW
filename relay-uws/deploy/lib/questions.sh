@@ -289,10 +289,10 @@ ask_public_stats() {
     ui_menu public_stats "The public stats page" \
 "Your relay serves a small stats page that anyone who knows its address can open. It shows how many people are online, how much traffic the relay carries and how much memory it uses. The app's relay card shows the same figures.
 
-We recommend on. With it off, the page leaves out the online count and the traffic and rounds the memory to whole percent. The app's relay card then shows only memory.
+On a relay for a small group, the online count and the traffic can tell an outsider when its people are around.
 
-On a relay for a small group, the online count can tell an outsider when its people are around. Choose off if that matters to you." \
-        "$(public_stats_norm "${CFG_PUBLIC_STATS:-on}")" on "On (recommended)" off "Off"
+With it off, the page leaves out the online count and the traffic and rounds the memory to whole percent. The app's relay card then shows only memory, so your members can't see how busy the relay is." \
+        "$(public_stats_norm "${CFG_PUBLIC_STATS:-on}")" on "On" off "Off"
     CFG_PUBLIC_STATS=$UI_REPLY
 }
 

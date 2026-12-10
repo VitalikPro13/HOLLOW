@@ -475,15 +475,14 @@ class _AutoDownloadRow extends ConsumerWidget {
     final key = 'server:$serverId';
     final value =
         (ref.watch(autoDownloadOverridesProvider).valueOrNull ?? const {})[key];
-    final threshold = ref.watch(autoDownloadThresholdProvider).valueOrNull;
+    final on = ref.watch(autoDownloadOnProvider).valueOrNull ?? true;
     final subtitle = switch (value) {
       true => 'Every file from this server downloads by itself.',
       false => 'Files wait for a click. Voice messages always play.',
       null =>
-        threshold == 0
-            ? 'Follows Settings, where it is off.'
-            : 'Follows Settings, so files up to '
-                  '${_mbLabel(threshold ?? 169)} download by themselves.',
+        on
+            ? 'Follows Settings, where it is on.'
+            : 'Follows Settings, where it is off.',
     };
     return _ChoiceRow<bool?>(
       title: 'Download automatically',

@@ -14,6 +14,7 @@ Boundary:    TB-4 (own devices)
 Traces to:   HOL-SEC-113 residual (section 2 follow-up 3b)
 Attacker:    none (the removed friend keeps what it had)
 Found:       2026-10-03 (HOL-SEC-113 fix)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

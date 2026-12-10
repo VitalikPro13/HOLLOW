@@ -95,7 +95,12 @@ class HollowMenuNote extends HollowMenuEntry {
 /// is available from its context.
 class HollowMenuCustom extends HollowMenuEntry {
   final Widget child;
-  const HollowMenuCustom(this.child);
+
+  /// Pads the child the way an item pads its content, so a panel of controls
+  /// between items starts and ends on the items' edges.
+  final bool alignToRows;
+
+  const HollowMenuCustom(this.child, {this.alignToRows = false});
 }
 
 /// Lets a [HollowMenuCustom] child close the menu it lives in.
@@ -491,9 +496,14 @@ class _HollowMenuHostState extends State<_HollowMenuHost> {
             ),
           ),
         );
-      case HollowMenuCustom(:final child):
+      case HollowMenuCustom(:final child, :final alignToRows):
         return Padding(
-          padding: const EdgeInsets.only(bottom: HollowSpacing.xs),
+          padding: alignToRows
+              ? const EdgeInsets.symmetric(
+                  horizontal: _kMenuRowPadding,
+                  vertical: HollowSpacing.sm,
+                )
+              : const EdgeInsets.only(bottom: HollowSpacing.xs),
           child: child,
         );
       case HollowMenuItem():

@@ -27,6 +27,25 @@ List<String>? emojiFontFallbackFor({required bool windows, required bool linux})
   return linux ? const ['NotoColorEmoji'] : null;
 }
 
+/// How far, in em, an emoji drawn by `EmojiGlyph` (one evenly led line of
+/// height 1) moves up so its picture sits in the middle of its box (#183).
+/// Each platform's emoji face places its picture differently against its own
+/// ascent and descent: Apple's sits wholly above the baseline (high), Segoe
+/// UI Emoji's hangs low, Noto's fills the line box exactly.
+final double kEmojiInkLift = kIsWeb
+    ? 0
+    : emojiInkLiftFor(
+        windows: Platform.isWindows,
+        apple: Platform.isMacOS || Platform.isIOS,
+      );
+
+@visibleForTesting
+double emojiInkLiftFor({required bool windows, required bool apple}) {
+  if (apple) return -0.156;
+  if (windows) return 0.07;
+  return 0;
+}
+
 /// Hollow typography: Onest for the interface, Geist Mono for the console
 /// voice (ids, hashes, versions), both bundled variable fonts so the app reads
 /// the same on every OS. Every style defaults to textPrimary; override the

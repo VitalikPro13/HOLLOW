@@ -1410,10 +1410,15 @@ static void test_guests() {
     check("claims no nickname", !got(*g, typed("nickname_claimed")) && !got(*g, typed("nickname_error")));
     check("claims no link code", !got(*g, typed("link_code_claimed")));
     check("and resolves none", !got(*g, typed("link_code_resolved")) && !got(*g, typed("link_code_error")));
-    check("a member files a report", ask(*n, report, "report_ack").has_value());
+    auto filed = ask(*n, report, "report_ack");
+    check("a member files a report", filed.has_value());
+    check("and its ack names the report", filed && filed->value("target", "") == m->id.peer &&
+                                              filed->value("category", "") == "spam");
     json block_count = report;
     block_count["category"] = "blocked";
-    check("and the count a block sends", ask(*n, block_count, "report_ack").has_value());
+    auto blocked_ack = ask(*n, block_count, "report_ack");
+    check("and the count a block sends", blocked_ack.has_value());
+    check("each ack naming its own", blocked_ack && blocked_ack->value("category", "") == "blocked");
     json unknown = report;
     unknown["category"] = "muted";
     n->send(unknown);
@@ -7000,6 +7005,7 @@ static void test_denylist() {
 #include "live_push_default.inc"
 #include "live_old_clients.inc"
 #include "live_people.inc"
+#include "live_license.inc"
 
 int main(int argc, char** argv) {
     if (argc != 3) {
@@ -7133,6 +7139,33 @@ int main(int argc, char** argv) {
     if (only && std::string(only) == "people") {
         test_people_online();
         test_people_pending();
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =license: access-key seats against a members-only relay of its own (#153).
+    if (only && std::string(only) == "license") {
+        const char* keys = getenv("RELAY_LIVE_KEYS");
+        g_keys_file = keys ? keys : "";
+        test_license_seats();
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =license_grace: sessions in grace across keys.json reloads (HOL-SEC-220).
+    if (only && std::string(only) == "license_grace") {
+        const char* keys = getenv("RELAY_LIVE_KEYS");
+        g_keys_file = keys ? keys : "";
+        test_license_grace();
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =license_unread: a members-only relay whose keys.json does not read (HOL-SEC-220).
+    if (only && std::string(only) == "license_unread") {
+        const char* keys = getenv("RELAY_LIVE_KEYS");
+        g_keys_file = keys ? keys : "";
+        test_license_unread();
         SSL_CTX_free(g_ctx);
         if (failures) printf("%d FAILED\n", failures);
         return failures ? 1 : 0;

@@ -223,7 +223,7 @@ class _OverlayLookEditorState extends ConsumerState<OverlayLookEditor> {
     final field = ref.watch(shownNameColorProvider(widget.master));
     final colour = _local
         ? namePaintFor(widget.master, obsTheme, field: field).color
-        : chosenNamePaint(obsTheme, field, self: true)?.color ??
+        : chosenNamePaint(obsTheme, field)?.color ??
             obsTheme.accentText;
     final hasAvatar = ref.watch(avatarProvider
             .select((a) => a[widget.master]?.isNotEmpty ?? false)) ||

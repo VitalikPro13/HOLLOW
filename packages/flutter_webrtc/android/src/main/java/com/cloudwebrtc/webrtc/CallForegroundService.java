@@ -27,19 +27,27 @@ import android.util.Log;
  *
  * Started from {@link com.cloudwebrtc.webrtc.audio.AudioSwitchManager#start()}
  * (fires on mic acquisition for every DM call / voice channel) and stopped
- * from its {@code stop()} (call teardown / plugin detach). The service does no
+ * once no mic track or audio-carrying peer connection holds call audio
+ * ({@code AudioSwitchManager.release}) or the plugin detaches. The service does no
  * work; it only holds the foreground state and the "Ongoing call"
  * notification, which taps back into the app.
+ *
+ * Hollow (#154): an app that runs its own call service for the whole OS call
+ * session (Hollow's HollowCallService, begin to end) sets
+ * {@link #appOwnsCallService} and this one stands down.
  */
 public class CallForegroundService extends Service {
     private static final String TAG = FlutterWebRTCPlugin.TAG;
     private static final String CHANNEL_ID = "flutter_webrtc_ongoing_call";
     private static final int NOTIFICATION_ID = 0x43414C4C; // 'CALL'
 
-    private static volatile boolean running;
+    private static final ForegroundServiceGate gate = new ForegroundServiceGate();
+
+    /** Hollow fork (#154): set by the app while its own call service covers every call. */
+    public static volatile boolean appOwnsCallService;
 
     public static void start(Context context) {
-        if (running) return;
+        if (appOwnsCallService || !gate.shouldStart()) return;
         Intent intent = new Intent(context, CallForegroundService.class);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -55,8 +63,9 @@ public class CallForegroundService extends Service {
         }
     }
 
+    // Never gated on appOwnsCallService: a service started before the app took over must still end.
     public static void stop(Context context) {
-        if (!running) return;
+        if (!gate.stopRequested()) return;
         context.stopService(new Intent(context, CallForegroundService.class));
     }
 
@@ -71,7 +80,7 @@ public class CallForegroundService extends Service {
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
-            running = true;
+            gate.started();
         } catch (Exception e) {
             // MissingForegroundServiceTypeException / start-not-allowed edge
             // cases: never take the call down over the keep-alive.
@@ -83,7 +92,7 @@ public class CallForegroundService extends Service {
 
     @Override
     public void onDestroy() {
-        running = false;
+        gate.destroyed();
         super.onDestroy();
     }
 

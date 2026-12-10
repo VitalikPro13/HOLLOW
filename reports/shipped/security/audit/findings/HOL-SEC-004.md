@@ -15,6 +15,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-17; plan section 2.2 class 1; candidates B1, B2, B9 (sync half), channel S14; authz rows A-CH02, A-DM-20
 Attacker:    P-04 friend, P-05 server member, P-01 through any session it holds
 Found:       2026-09-26, phase B channel and DM enumeration passes, confirmed by reading and test
+Affected:    every release through 0.11.1
 ```
 
 ## Description

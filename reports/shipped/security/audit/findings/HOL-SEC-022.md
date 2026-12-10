@@ -16,6 +16,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-12, C-17; candidates H1, H2, H3, H4, H5, H6, H7, H18 (evidence files:F1-1..F1-6, F2-1, F2-2, F5-1)
 Attacker:    P-04 friend, P-05 server member, P-03 room peer (guest pulls)
 Found:       2026-09-26, phase B files pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

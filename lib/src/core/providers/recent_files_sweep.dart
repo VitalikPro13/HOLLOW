@@ -46,8 +46,6 @@ List<RecentFileAsk> selectRecentFilesToFetch(
   final picked = <(int, RecentFileAsk)>[];
   for (final f in missing) {
     if (f.completedAt != null || f.expiredAt != null) continue;
-    // A share-backed file is pulled through its swarm, never a FileRequest.
-    if (f.shareRootHash != null) continue;
     if (busy(f.fileId)) continue;
     // Our own siblings would answer for them, past the node's block guard.
     if (f.contextType != 'dm') continue;
@@ -117,7 +115,7 @@ class RecentFilesSweep {
     // Nobody taps anything here, so a setting not yet read (or unreadable) must not
     // fall back to the permissive default the gate's readers use.
     try {
-      await _ref.read(autoDownloadThresholdProvider.future);
+      await _ref.read(autoDownloadOnProvider.future);
       await _ref.read(autoDownloadOverridesProvider.future);
     } catch (_) {
       return;

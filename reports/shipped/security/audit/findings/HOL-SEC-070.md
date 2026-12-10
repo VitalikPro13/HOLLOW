@@ -16,6 +16,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-25; candidates I3, I9 (AR-07); the A-D4 residual "sybil churn of the ring cap"
 Attacker:    P-06 any authenticated socket, with as many identities as it likes
 Found:       2026-09-26 (I3, I9); 2026-09-29 (session 18, the ring cap and the 512 MB budget)
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

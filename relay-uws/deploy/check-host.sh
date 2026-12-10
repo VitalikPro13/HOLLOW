@@ -354,6 +354,21 @@ if [[ " ${units[*]} " == *" hollow-relay "* ]]; then
             bad "$deny does not read ($out): the relay keeps its previous list until it does"
         fi
     fi
+    # Access keys (SELF_HOSTING.md "Members-only relay"): a keys.json that is there but does
+    # not read shuts the relay to everyone until it does (HOL-SEC-220). No file = open relay.
+    echo "Access keys"
+    keys=$(grep -oE -- '--keys-file [^ ;]+' <<<"$relay_exec" | head -n 1 | cut -d' ' -f2)
+    if [ -z "$keys" ] || [ ! -e "$keys" ]; then
+        ok "no keys file: the relay is open to everyone"
+    elif [ -n "$relay_user" ] && ! sudo -u "$relay_user" test -r "$keys" 2>/dev/null; then
+        bad "the relay cannot read $keys, so it refuses every login: make it 640 root:${relay_group:-hollow-relay}"
+    elif [ -z "$relay_bin" ] || [ ! -x "$relay_bin" ]; then
+        bad "the relay's program is not there to read $keys"
+    elif out=$("$relay_bin" --check-keys "$keys" 2>&1); then
+        ok "$keys reads: $(head -1 <<<"${out#ok: }")"
+    else
+        bad "$keys does not read, so the relay refuses every login until it does (${out#unreadable: })"
+    fi
 fi
 # The connection limits, breaker mode and old-app setting the relay's environment sets
 # (SELF_HOSTING.md "Connection limits"): read the way the relay reads them, numbers only.
@@ -407,6 +422,27 @@ if [ -z "$old_report_keys" ]; then
 else
     bad "a report key on the disk lets a copy of it test who reported whom: $(echo "$old_report_keys" | tr '\n' ' ')"
 fi
+# report_copies <dir>: copies of the reports the relay leaves for the operator. A damaged file
+# kept aside still holds counts and fingerprints until someone deletes it, and a backup with
+# no reports file beside it is a reset the relay finishes only at its next start. Each fails
+# on purpose: both are the operator's to look at, and neither is there on a clean box.
+report_copies() {
+    local damaged orphans="" b
+    damaged=$(find "$1" -maxdepth 2 -name 'reports*.damaged-*' 2>/dev/null)
+    while IFS= read -r b; do
+        [ -n "$b" ] && [ ! -e "${b%.bak}" ] && orphans="$orphans$b "
+    done < <(find "$1" -maxdepth 2 -name 'reports*.bak' 2>/dev/null)
+    if [ -n "$damaged" ]; then
+        bad "a damaged reports file was kept aside; look at it, then delete it: $(echo "$damaged" | tr '\n' ' ')"
+    fi
+    if [ -n "$orphans" ]; then
+        bad "a reports backup is left without its reports file; restart the relay or delete it: $orphans"
+    fi
+    if [ -z "$damaged" ] && [ -z "$orphans" ]; then
+        ok "no copy of the reports left aside"
+    fi
+}
+report_copies /var/lib/hollow-relay
 if [ -d /etc/letsencrypt/renewal-hooks ] && grep -rqE 'chmod[^;]*(644|o\+r|a\+r)' /etc/letsencrypt/renewal-hooks 2>/dev/null; then
     bad "a certbot renewal hook makes certificate files readable by everyone again"
 fi

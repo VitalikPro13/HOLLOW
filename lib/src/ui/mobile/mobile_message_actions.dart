@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:hollow/src/ui/components/emoji_glyph.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -397,8 +398,7 @@ class _QuickReactionsRow extends StatelessWidget {
             cell(
               label: 'React ${kQuickReactionEmojis[i]}',
               onTap: () => onReaction(kQuickReactionEmojis[i]),
-              child: Text(kQuickReactionEmojis[i],
-                  style: HollowTypography.heading),
+              child: EmojiGlyph(kQuickReactionEmojis[i], size: 20),
             ),
           cell(
             label: 'More reactions',

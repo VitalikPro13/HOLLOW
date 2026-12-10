@@ -137,16 +137,11 @@ security updates from the base's security archive, which one of the system's
 software sources has to serve (the check says when none does). Removing the
 relay takes that update setting back out.
 
-On Ubuntu 26.10 the ready-made relay can't run. It is built for libsodium
-1.0.18 (`libsodium.so.23`), and 26.10 only offers a newer one. The setup checks
-the download before it installs anything. It installs the ready-made media
-forwarder, which runs there, and builds only the relay from your copy of the
-repository, which takes a few minutes. It does that only when the relay's
-sources in your copy are exactly the release's, with no changes of your own.
-Otherwise it builds both programs here, and the forwarder takes up to an hour
-or two. Updates on 26.10 come from your copy too, as in [Updates](#updates).
-Until a release newer than 0.14.2 is out, use the main branch on 26.10, as in
-[On Ubuntu 26.10](#on-ubuntu-2610).
+From 0.14.3, the ready-made relay and media forwarder also run on Ubuntu 26.10.
+The relay has libsodium built in, so it no longer asks for `libsodium.so.23`,
+which 26.10 doesn't offer. The relay in 0.14.2 and older asks for it and can't
+run there, and the setup in 0.14.2 and older stops on 26.10 before it installs
+anything.
 
 We recommend Debian 12 or 13, because it is lighter. On the same small test
 machine (1 CPU, 2 GB), a fresh Debian 13 used about 80 MB less memory than a
@@ -205,13 +200,13 @@ work. Then:
 sudo apt install git
 git clone --recurse-submodules https://github.com/VitalikPro13/HOLLOW.git
 cd HOLLOW
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.2-beta
-git checkout v0.14.2-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
+git checkout v0.14.4-beta
 git submodule update --init --recursive
 sudo bash relay-uws/install.sh
 ```
 
-Use the newest release tag in place of `v0.14.2-beta`. The newest is at the top
+Use the newest release tag in place of `v0.14.4-beta`. The newest is at the top
 of the project's Releases page, and tags before 0.14.0 are not signed.
 `verify-tag` should print a line that starts with `Good "git" signature` and
 names the release key, `SHA256:S474PF7v/QSTHwpXexCX4EzKFsNfDajUtcfP71jO+R4`. If
@@ -233,35 +228,6 @@ If you started on the server's own console instead (a VirtualBox window or your
 provider's web console), the setup says so and suggests stopping to connect over
 SSH. Pasting rarely works on those consoles, and the DuckDNS token is long. If
 you stay, it can read the token from a file instead.
-
-#### On Ubuntu 26.10
-
-The setup in `v0.14.2-beta` and older stops on Ubuntu 26.10 before it installs
-anything. Until a newer release tag is out, run it from the main branch instead
-of a tag. A fresh clone is on main already, so leave out the `verify-tag` and
-`checkout` lines:
-
-```bash
-sudo apt install git
-git clone --recurse-submodules https://github.com/VitalikPro13/HOLLOW.git
-cd HOLLOW
-sudo bash relay-uws/install.sh
-```
-
-If your copy is on a release tag already, move it to main:
-
-```bash
-cd HOLLOW
-git fetch origin
-git checkout origin/main
-git submodule update --init --recursive
-sudo bash relay-uws/install.sh
-```
-
-Git then says your copy is in "detached HEAD" state, which is expected. The main
-branch is not a signed release, so `verify-tag` has nothing to check there.
-Clone only from the address above. Once a release newer than 0.14.2 is out,
-update to its tag as in [Updates](#updates).
 
 ### What it asks
 
@@ -302,7 +268,7 @@ the programs yourself.
    share it under. See [Fair share of the upload](#fair-share-of-the-upload).
 10. **Who may connect.** Open to anyone with the address (recommended), or
     members-only with keys. See [Members-only relay](#members-only-relay).
-11. **The public stats page**, recommended on. See [Public stats](#public-stats).
+11. **The public stats page**, on or off. See [Public stats](#public-stats).
 12. **Waiting for dropped connections**, 120 seconds unless you change it. See
     [Dropped connections](#dropped-connections).
 13. **Log in with a key instead of a password**, recommended yes. See
@@ -459,13 +425,13 @@ newest release:
 ```bash
 cd HOLLOW
 git fetch --tags
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.2-beta
-git checkout v0.14.2-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
+git checkout v0.14.4-beta
 git submodule update --init --recursive
 sudo bash relay-uws/install.sh
 ```
 
-Use the newest release tag in place of `v0.14.2-beta`, as in [Updates](#updates).
+Use the newest release tag in place of `v0.14.4-beta`, as in [Updates](#updates).
 
 It finds the relay, changes nothing, and shows **A relay is already here** with
 what it found: how it runs, the address, the certificate and how it renews,
@@ -625,15 +591,15 @@ again. Put the id in `.env` as `FORWARDER_PEER_ID`, then run
 ```bash
 cd HOLLOW
 git fetch --tags
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.2-beta
-git checkout v0.14.2-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
+git checkout v0.14.4-beta
 git submodule update --init --recursive
 cd relay-uws
 docker compose build
 docker compose up -d
 ```
 
-Use the newest release tag in place of `v0.14.2-beta`, as in [Updates](#updates).
+Use the newest release tag in place of `v0.14.4-beta`, as in [Updates](#updates).
 
 This restarts the relay, which drops what it holds in memory, so pick a quiet
 moment.
@@ -839,8 +805,8 @@ program and the scripts, and restart:
 ```bash
 cd HOLLOW
 git fetch --tags
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.2-beta
-git checkout v0.14.2-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
+git checkout v0.14.4-beta
 git submodule update --init --recursive
 cmake --build relay-uws/build -j"$(nproc)"
 sudo install -m 0755 relay-uws/build/hollow-relay /usr/local/bin/hollow-relay
@@ -848,7 +814,7 @@ sudo cp -R relay-uws/deploy /usr/local/lib/hollow-relay/installer/
 sudo systemctl restart hollow-relay
 ```
 
-Use the newest release tag in place of `v0.14.2-beta`, as in [Updates](#updates).
+Use the newest release tag in place of `v0.14.4-beta`, as in [Updates](#updates).
 
 Messages waiting for offline people survive this restart, and connected apps
 pick up where they were within about 10 seconds. If `push-sidecar` changed, copy
@@ -864,12 +830,21 @@ networks. The call's audio and video then flow through your server, so those
 calls cost its bandwidth. It opens TCP and UDP ports 3478 and 5349, and UDP ports
 49152 to 65535.
 
-Without TURN, calls need a direct route between the two people, which works
-most of the time. When a call fails for that reason, the app says so, and
-Settings > Network marks the relay with **No TURN server**. Someone who turned
-on **Always relay calls** (Settings > Security) can't call at all on a relay
-without TURN, and the app tells them before the call starts. Hollow Share never
-used TURN, so it is unaffected.
+The apps relay every call, voice channel, meeting and file transfer between
+people who aren't friends, so on a relay without TURN those fail unless both
+people turn on **Direct connections with non-friends** (Settings > Security).
+Friends need a direct route between them, which works most of the time. While
+someone who isn't your friend is in a voice channel or meeting with you, a line
+on the call screen says so; once you have turned the setting on, it says
+the other person needs it too. A call that fails says why. Settings > Network
+marks the relay with **No TURN server**. Someone who turned on **Always relay calls**
+can't call at all on a relay without TURN, and the app tells them before the
+call starts, or on the call screen if they turn it on during one.
+
+The apps find a direct route with STUN on the same coturn, port 3478, and use
+no other STUN server. A relay without TURN runs no coturn, so there the apps
+find a direct route only when no NAT sits between the two people, for example
+on the same network or with IPv6 at both ends.
 
 TURN may relay only to this machine's own address, but coturn has no setting
 for which ports on it a call may reach. So whenever TURN is on, the setup adds
@@ -968,8 +943,14 @@ the screen.
 It costs your server upload for every viewer, roughly 1 to 3 Mbit/s each, and
 opens UDP ports 40000 to 40199. We recommend it if the server has a fast
 connection and your group shares screens. Without it, screen shares still work:
-a viewer's own app can pass the stream on, or the person sharing sends a copy to
-each viewer.
+a viewer's app can pass the stream on to its friends, and everyone else gets a
+copy of their own from the person sharing, through TURN for people who aren't
+friends. That costs the person sharing one upload per such viewer, and your
+server carries each copy through TURN anyway.
+
+The forwarder sees the address each app connects from, as the relay does, and
+any public IPv6 address of that device. The apps never send it their private
+home or office addresses.
 
 The forwarder has an identity of its own, kept in `forwarder.key` and
 `forwarder.db`. Viewers' apps learn it, so keep it across reinstalls (see
@@ -986,8 +967,9 @@ access key**.
 
 The setup makes the keys for you and shows them at the end. Run it again to see
 them, add one or remove one. One key admits up to 5 devices at a time, so a
-person's phone and desktop share one key. Removing a key disconnects whoever uses
-it within 30 seconds.
+person's phone and desktop share one key. Give each person a key of their own: a
+key the whole group shares runs out of seats, and the sixth device can't connect.
+Removing a key disconnects every device that uses it within 30 seconds.
 
 By hand, the keys live in `keys.json` (`relay-uws/keys/keys.json` under Docker,
 `/etc/hollow-relay/keys.json` under systemd):
@@ -1001,7 +983,12 @@ By hand, the keys live in `keys.json` (`relay-uws/keys/keys.json` under Docker,
 
 A key is four groups of four characters, each `A-Z` or `0-9`, with hyphens
 between them. The relay reads the file every 30 seconds, so changes need no
-restart. Under Docker the file is mounted read-only and is gitignored, so you
+restart. If `keys.json` exists but can't be read when the relay starts (a typo in
+the JSON, or the wrong permissions), the relay refuses every login until it can,
+and its log says so. Fix the file and the relay picks it up within 30 seconds;
+`check-host.sh` fails while the relay can't read it. Turning `enabled` from false
+to true disconnects everyone who got in without a key, and they need one to come
+back. Turning it from true to false disconnects nobody. Under Docker the file is mounted read-only and is gitignored, so you
 can't commit it by accident.
 
 ### Public stats
@@ -1013,11 +1000,11 @@ same figures.
 
 Turned off, the page leaves out the online count and the traffic, rounds the
 memory to whole percent, and the relay card shows only memory. On a relay for a
-small group, the online count can tell an outsider when your friends are around,
-so turn it off if that matters to you. The setup asks. By hand, it is
-`PUBLIC_STATS=off` in `.env` under Docker or in `/etc/hollow-relay/relay.env`
-under systemd. Empty means on, and any value the relay doesn't know counts as
-off.
+small group, the online count and the traffic can tell an outsider when your
+friends are around, so turn it off if that matters to you. The setup asks. By
+hand, it is `PUBLIC_STATS=off` in `.env` under Docker or in
+`/etc/hollow-relay/relay.env` under systemd. Empty means on, and any value the
+relay doesn't know counts as off.
 
 ### Dropped connections
 
@@ -1149,8 +1136,10 @@ On desktop, open Settings, then Network. Under Relay, choose **Change**, then
 **Add a relay**, type your relay's address and choose **Add**. Then choose
 **Switch and restart**. The app comes back connected to your relay.
 
-On a phone it is the same, except the button says **Switch and close**. Open
-Hollow again and it connects to your relay.
+On Android it is the same, except the button says **Switch and close**. Open
+Hollow again and it connects to your relay. On an iPhone the button says
+**Switch relay**, because iOS does not let an app close itself. Close Hollow
+from the app switcher, then open it again, and it connects to your relay.
 
 On a fresh install, before an identity exists, the welcome screen has a button
 showing the relay's address (`relay.anonlisten.com`). It opens a **Relay
@@ -1215,24 +1204,26 @@ repository and run the setup from it:
 ```bash
 cd HOLLOW
 git fetch --tags
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.2-beta
-git checkout v0.14.2-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
+git checkout v0.14.4-beta
 git submodule update --init --recursive
 sudo bash relay-uws/install.sh
 ```
 
-Use the newest release tag in place of `v0.14.2-beta` and check what `verify-tag`
+Use the newest release tag in place of `v0.14.4-beta` and check what `verify-tag`
 prints, as in [Get the repository](#get-the-repository). Your copy sits on a
 release tag, not on a branch, so `git pull` stops there with an error.
 `git fetch --tags` brings in the tags made since you cloned. Without it,
-`verify-tag` and `git checkout` don't find the new tag. On Ubuntu 26.10, until a
-release newer than 0.14.2 is out, update from main as in
-[On Ubuntu 26.10](#on-ubuntu-2610).
+`verify-tag` and `git checkout` don't find the new tag.
 
-Where the setup builds only the relay, as on Ubuntu 26.10, run updates from your
-copy with the commands above. **Update to version …** in
-`sudo hollow-relay-setup` has no relay sources to build from, so it stops
-without installing anything and says so.
+Before 0.14.3, the main branch's setup on Ubuntu 26.10 installed the ready-made
+forwarder and built only the relay beside it. On such a relay, **Update to
+version …** in `sudo hollow-relay-setup` installs the ready-made relay and
+forwarder of 0.14.3 or newer together, since that relay runs on 26.10. From then
+on updates work as they do everywhere else. An update to a release whose relay
+can't run on your system has to come from your copy with the commands above.
+The menu's copy has no relay sources to build from, so it stops without
+installing anything and says so.
 
 The status screen then offers the rebuild. A Docker rebuild restarts the relay
 container, which drops what it holds in memory.
@@ -1240,7 +1231,10 @@ container, which drops what it holds in memory.
 System packages update themselves through the automatic security updates the
 setup turned on. A kernel update still needs a reboot now and then, and a reboot
 empties everything the relay holds in memory, since none of it is ever written
-to the disk.
+to the disk. The ready-made relay is the exception for one library. It has its
+own copy of libsodium built in, so a libsodium fix reaches it only with the next
+relay release, which you install as above. A relay built here uses the system's
+libsodium, which the security updates keep current.
 
 ### Backups
 
@@ -1282,11 +1276,9 @@ setup waits for them for up to 15 minutes and says so.
 **The forwarder's build stopped at the very end** with `the build left
 /var/cache/hollow-build/target/release/hollow-forwarder as something other than
 a plain file of its own`. The setup in 0.14.2 and older stops there after the
-whole build. Until a newer release is out, move your copy to the main branch as
-in [On Ubuntu 26.10](#on-ubuntu-2610) and run the setup again. On Ubuntu 26.10 it
-then installs the ready-made forwarder and builds only the relay. Elsewhere it
-builds the forwarder again and reuses what the first build compiled, so that
-build is shorter.
+whole build, and 0.14.3 doesn't. Move your copy to the newest release tag as in
+[Updates](#updates) and run the setup again. It builds the forwarder again and
+reuses what the first build compiled, so that build is shorter.
 
 **check-host says a program cannot start.** The line names the library the
 program can't find, such as `libsodium.so.23`. A release upgrade of the system
@@ -1361,6 +1353,19 @@ connected to, and the relay accepts only its own address (`RELAY_HOST`, or
 `--domain` under systemd). Everyone has to type that address. A second name that
 points at the same server won't sign in.
 
+**Members see Access key full.** One access key lets in 5 devices at once. A
+sixth is turned away, and its app says **Access key full** until a seat frees up.
+A seat comes back as soon as the device holding it closes Hollow. A device that
+lost its network keeps its seat until the relay notices, within about 45 seconds.
+Give each person a key of their own rather than one key for the group. The relay notes these
+refusals in its log at most once a minute, without saying who, as a line that
+says every device seat of an access key was taken. Run
+`sudo journalctl -u hollow-relay` (under Docker,
+`sudo docker compose -p hollow-relay logs relay`) within the hour, since the
+journal keeps only the last hour. While `PUBLIC_STATS` is on, `/server-stats`
+also counts these refusals as `seats_full` under `license`; with
+`PUBLIC_STATS=off` it leaves them out.
+
 **The app says the relay has no TURN server.** TURN is off, or coturn isn't
 running. Check `systemctl status hollow-coturn`, or `docker compose ps` and
 `COMPOSE_PROFILES=turn` in `.env`. coturn keeps no log at all, because a TURN log
@@ -1414,6 +1419,7 @@ own firewall in front of the server, open them there too.
 |---|---|
 | The programs | `/usr/local/bin/hollow-relay`, `/usr/local/bin/hollow-forwarder` |
 | The setup's own copy | `/usr/local/lib/hollow-relay/installer`, run as `sudo hollow-relay-setup` |
+| License notices for what the ready-made programs have built in | `/usr/local/lib/hollow-relay/THIRD_PARTY_NOTICES.txt` (the relay) and `THIRD_PARTY_NOTICES_FORWARDER.txt` (the media forwarder) |
 | Your answers, no secrets | `/etc/hollow-relay/install.conf` |
 | Relay settings, keys, the denylist and secrets | `/etc/hollow-relay/` |
 | TURN, push, forwarder, DuckDNS settings | `/etc/hollow-turn/`, `/etc/hollow-push/`, `/etc/hollow-forwarder/`, `/etc/hollow-duckdns/` |
@@ -1555,6 +1561,15 @@ the counts, so a repeat of an old report counts once more. Relays before 0.13
 kept the key in `reports.json.key`, and the first start of a newer relay
 overwrites that file with zeros and deletes it.
 
+A new report reaches the file within a few seconds, and the save before it stays
+beside it as `reports.json.bak`. If `reports.json` ever can't be read, say after
+a disk fault or a hand edit, the relay keeps it as `reports.json.damaged-<time>`
+and writes the reports from `reports.json.bak` back into `reports.json` before
+anyone can connect. The damaged copy can still hold counts and fingerprints, so
+look at it, then delete it. `check-host.sh` names any it finds. To start the
+counts over, stop the relay and delete `reports.json`. At its next start the
+relay sees the file is gone and deletes `reports.json.bak` as well.
+
 ## Operator changelog
 
 Notes for people who already run a relay, newest first.
@@ -1575,17 +1590,40 @@ Notes for people who already run a relay, newest first.
   `--forwarder-peer-id` under systemd), which the setup already writes. Without it the
   relay takes the forwarder for an old app and turns it away.
 
-### 0.14
+### 0.14.3
 
-- The setup runs on Ubuntu 25.10, 26.04 and 26.10. On 26.10 it installs the
-  ready-made forwarder and builds only the relay, because the ready-made relay
-  can't load its libsodium.
+- A device the relay turned away right after checking its access key, because it
+  was paused or its address had no connection left, kept a seat of that key until
+  it connected again, so a shared key could fill up with nobody on it. Every seat
+  now goes back the moment its connection closes, and removing a key also
+  disconnects the phones that were only fetching notifications (#153).
+- The log says, at most once a minute, when logins are refused because a key is
+  full, a device is paused or an address has no connection left, with counts and
+  nothing about who. While `PUBLIC_STATS` is on, `/server-stats` counts full-key
+  refusals.
+- A members-only relay whose `keys.json` couldn't be read when it started let
+  everyone in, and fixing the file later left those connections in place. It now
+  refuses every login until the file reads, and `check-host.sh` fails while it
+  doesn't. Turning `enabled` on in `keys.json` disconnects everyone who got in
+  without a key; turning it off disconnects nobody. Removing a key also ends the
+  sessions its devices left waiting to reconnect.
+- The setup runs on Ubuntu 25.10, 26.04 and 26.10. The setup in 0.14.2 stops on
+  26.10.
+- The ready-made relay has libsodium built in, so it runs on 26.10 too, where
+  the one in 0.14.2 can't load its libsodium. A relay the main branch's setup
+  built beside the ready-made forwarder on 26.10 turns into the ready-made pair
+  at the next update from the menu. The license notices of what the ready-made
+  relay and forwarder have built in come with each release and sit beside the
+  programs in `/usr/local/lib/hollow-relay/`.
 - A forwarder built from source installs again. The setup in 0.14.2 stopped at
   the end of that build.
 - check-host says when the relay or the forwarder is missing a library, and the
   next run of the setup installs it again when the system still offers it.
 - check-host fails when `sshd -T` gives it no settings, instead of passing the
   root login check.
+
+### 0.14
+
 - The connection limits are settings now, with new defaults. Each IPv4 address
   may hold 512 connections and open 120 new ones a minute, up from 34 and 10, so
   everyone behind one mobile network or school address can reconnect at once.

@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <algorithm>
 #include <fstream>
 #include <optional>
@@ -49,8 +50,31 @@ std::string ReportsState::secret_path_for(const std::string& reports_path) {
     return reports_path + ".key";
 }
 
-// Owner-only from creation (never a umask-wide window), then renamed into place.
-static bool write_private_file(const std::string& path, const void* data, size_t size) {
+// Owner-only, whatever mode the file came with; never follows a link.
+static void make_private(const std::string& path) {
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    ::fchmod(fd, 0600);
+    ::close(fd);
+}
+
+// `path` as it stands becomes `backup` in one rename: a hard link swapped in, so there is
+// never a moment without either name.
+static void keep_as_backup(const std::string& path, const std::string& backup) {
+    const std::string tmp = backup + ".tmp";
+    ::unlink(tmp.c_str());
+    if (::link(path.c_str(), tmp.c_str()) != 0) return;
+    if (::rename(tmp.c_str(), backup.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return;
+    }
+    make_private(backup);
+}
+
+// Owner-only from creation (never a umask-wide window), then renamed into place; with
+// `backup`, the file it replaces is kept there first.
+static bool write_private_file(const std::string& path, const void* data, size_t size,
+                               const std::string* backup = nullptr) {
     std::string tmp = path + ".tmp";
     ::unlink(tmp.c_str());
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -66,6 +90,7 @@ static bool write_private_file(const std::string& path, const void* data, size_t
     }
     if (ok) ok = ::fsync(fd) == 0;
     ::close(fd);
+    if (ok && backup) keep_as_backup(path, *backup);
     if (ok) ok = ::rename(tmp.c_str(), path.c_str()) == 0;
     if (!ok) ::unlink(tmp.c_str());
     return ok;
@@ -96,6 +121,43 @@ static void erase_old_key_file(const std::string& path) {
         fprintf(stderr, "[reports] Erased the report key an older relay kept on disk; report dedup starts over\n");
     } else if (errno != ENOENT) {
         fprintf(stderr, "[reports] Cannot remove the old report key file %s\n", path.c_str());
+    }
+}
+
+// A file that did not parse is kept as `<path>.damaged-<unix secs>[-n]`, owner-only, never
+// over an earlier copy: the operator may want its counts back, and only a disk fault or a
+// hand edit makes one, never a report. A link, so `path` keeps its name until the caller
+// replaces or removes it. False when no copy could be kept.
+static bool keep_damaged(const std::string& path) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    const std::string base = path + ".damaged-" + std::to_string(static_cast<long long>(::time(nullptr)));
+    for (int i = 0; i < 64; i++) {
+        const std::string aside = i == 0 ? base : base + "-" + std::to_string(i);
+        if (::link(path.c_str(), aside.c_str()) == 0) {
+            make_private(aside);
+            fprintf(stderr, "[reports] %s did not parse; kept it as %s\n", path.c_str(), aside.c_str());
+            return true;
+        }
+        if (errno != EEXIST) break;
+    }
+    fprintf(stderr, "[reports] %s did not parse and could not be kept aside\n", path.c_str());
+    return false;
+}
+
+// A reports file the operator deleted is a reset, so no copy beside it may keep what it
+// held. Only a file that is really gone: one this account cannot open is not a reset.
+static void remove_reset_copies(const std::string& path) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) == 0 || errno != ENOENT) return;
+    const std::string backup = ReportsState::backup_path_for(path);
+    bool removed = false;
+    for (const std::string& copy : {backup, backup + ".tmp", path + ".tmp"}) {
+        if (::unlink(copy.c_str()) == 0) removed = true;
+    }
+    if (removed) {
+        fprintf(stderr, "[reports] %s is gone, so the copies beside it were removed too; the counts start over\n",
+                path.c_str());
     }
 }
 
@@ -182,19 +244,18 @@ void ReportsState::trim_carried() {
     dirty = true;
 }
 
-bool ReportsState::load_from_file(const std::string& path) {
-    file_path = path;  // set even when absent so the first save creates it
-    ensure_key();
-    erase_old_key_file(secret_path_for(path));
+void ReportsState::clear_tables() {
+    held.clear();
+    ledger = FairShare<std::string>();
+    counts.clear();
+    carried.clear();
+}
 
+ReportsState::Read ReportsState::read_file(const std::string& path, size_t& dropped) {
     std::ifstream f(path);
-    if (!f.is_open()) {
-        adopted_shares.clear();
-        return false;
-    }
+    if (!f.is_open()) return Read::Missing;
     std::stringstream buf;
     buf << f.rdbuf();
-    size_t dropped = 0;
     // Counting down: every report weighs the same and the highest share gives way
     // first, so a load past the budget sheds its oldest.
     uint64_t own = ~OWN_SHARE;
@@ -203,7 +264,6 @@ bool ReportsState::load_from_file(const std::string& path) {
         return it != adopted_shares.end() ? it->second : (OWN_SHARE | own--);
     };
     // Counts whose fingerprints this key cannot read, one carried entry per pair.
-    carried.clear();
     auto carry = [&](const std::string& target, const std::string& category, uint64_t n) {
         if (n == 0 || target.empty() || !is_category(category)) return;
         carried.try_emplace(carried_key(target, category), Held{target, category, 0}).first->second.n += n;
@@ -253,19 +313,50 @@ bool ReportsState::load_from_file(const std::string& path) {
             }
         }
     } catch (...) {
-        fprintf(stderr, "[reports] Failed to parse %s\n", path.c_str());
-        adopted_shares.clear();
-        carried.clear();
-        return false;
+        clear_tables();
+        dropped = 0;
+        return Read::Damaged;
     }
     for (const auto& [key, c] : carried) count(c, true);
+    return Read::Loaded;
+}
+
+bool ReportsState::load_from_file(const std::string& path) {
+    file_path = path;  // set even when absent so the first save creates it
+    ensure_key();
+    erase_old_key_file(secret_path_for(path));
+    clear_tables();
+    size_t dropped = 0;
+    Read got = read_file(path, dropped);
+    file_is_ours = got == Read::Loaded;
+    if (got == Read::Missing) remove_reset_copies(path);
+    bool recovered = false;
+    if (got == Read::Damaged) {
+        // The damaged file keeps its name until the recovered table replaces it, so a stop
+        // before that write finds the damage and the backup again, never a reset.
+        const bool kept = keep_damaged(path);
+        const std::string backup = backup_path_for(path);
+        got = read_file(backup, dropped);
+        if (got == Read::Damaged && keep_damaged(backup)) ::unlink(backup.c_str());
+        if (got == Read::Loaded) {
+            fprintf(stderr, "[reports] Took the reports back from %s\n", backup.c_str());
+            recovered = true;
+        } else if (kept) {
+            ::unlink(path.c_str());
+        }
+    }
     adopted_shares.clear();
+    if (got != Read::Loaded) return false;
     trim_carried();
     trim(nullptr);
-    if (dropped > 0) {
-        // Rewritten at once, so fingerprints no key here can read leave the disk now.
+    if (recovered || dropped > 0) {
+        // Written before the relay serves anyone: a recovered table is on disk under its own
+        // name (the backup untouched) before anything can stop the process, and fingerprints
+        // no key here can read leave the disk now, the backup's with them.
         dirty = true;
-        save_if_dirty();
+        if (write_file(false) && dropped > 0) ::unlink(backup_path_for(path).c_str());
+    }
+    if (dropped > 0) {
         fprintf(stderr, "[reports] Dropped %zu report fingerprint(s) not made with this relay's "
                         "report key; counts kept, a repeat of one of those reports counts again\n",
                 dropped);
@@ -277,6 +368,25 @@ bool ReportsState::load_from_file(const std::string& path) {
 
 void ReportsState::save_if_dirty() {
     if (!dirty || file_path.empty()) return;
+    write_file(file_is_ours);
+}
+
+uint64_t ReportsState::flush_gap_ms(size_t bytes) {
+    const uint64_t paced = static_cast<uint64_t>(bytes / FLUSH_BYTES_PER_SEC) * 1000 +
+                           static_cast<uint64_t>(bytes % FLUSH_BYTES_PER_SEC) * 1000 / FLUSH_BYTES_PER_SEC;
+    return std::min(FLUSH_MAX_GAP_MS, std::max(FLUSH_MIN_GAP_MS, paced));
+}
+
+void ReportsState::flush_if_due(uint64_t now_ms) {
+    if (!dirty || file_path.empty()) return;
+    if (writes_tried > 0 && now_ms - last_write_ms < flush_gap_ms(last_write_bytes)) return;
+    last_write_ms = now_ms;
+    save_if_dirty();
+}
+
+bool ReportsState::write_file(bool keep_backup) {
+    // Counted before the dump, so even a throw waits out the gap.
+    writes_tried++;
     std::vector<std::pair<uint64_t, const std::string*>> order;
     order.reserve(held.size());
     for (const auto& [key, h] : held) order.push_back({ledger.last_use(key), &key});
@@ -300,20 +410,23 @@ void ReportsState::save_if_dirty() {
     j["counts"] = std::move(c);
 
     const std::string body = j.dump(2);
-    const bool ok = write_private_file(file_path, body.data(), body.size());
+    const std::string backup = backup_path_for(file_path);
+    last_write_bytes = body.size();
+    const bool ok = write_private_file(file_path, body.data(), body.size(), keep_backup ? &backup : nullptr);
     if (!ok) {
-        // Stays dirty, so a path that becomes writable still saves. The line
-        // is logged once because the flush runs every five minutes.
+        // Stays dirty, so a path that becomes writable still saves; logged once.
         if (!save_failed_logged) {
             fprintf(stderr, "[reports] Cannot write %s, keeping reports in memory only\n",
                     file_path.c_str());
             save_failed_logged = true;
         }
-        return;
+        return false;
     }
     save_failed_logged = false;
     dirty = false;
+    file_is_ours = true;
     // No content logging — the file itself is the operator's view.
+    return true;
 }
 
 bool ReportsState::is_category(const std::string& category) {

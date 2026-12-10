@@ -366,6 +366,31 @@ pub(crate) fn blind_for_test(observer: &str, device: &str) {
     changed();
 }
 
+/// Harness only: (observer, device) pairs blinded until a roster naming the device
+/// reaches the observer's node, as in the field.
+#[cfg(test)]
+static BLIND_UNTIL_ROSTER: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+
+/// Make the node of `observer` unable to place `device` until it folds a roster
+/// counting it ([`learned_for_test`]).
+#[cfg(test)]
+pub(crate) fn blind_until_roster_for_test(observer: &str, device: &str) {
+    if let Ok(mut b) = BLIND_UNTIL_ROSTER.write() {
+        b.push((observer.to_string(), device.to_string()));
+    }
+    changed();
+}
+
+/// The node of `observer` followed a roster counting `devices`.
+#[cfg(test)]
+pub(crate) fn learned_for_test<'a>(observer: &str, devices: impl IntoIterator<Item = &'a str>) {
+    let devices: Vec<&str> = devices.into_iter().collect();
+    if let Ok(mut b) = BLIND_UNTIL_ROSTER.write() {
+        b.retain(|(o, d)| !(o == observer && devices.contains(&d.as_str())));
+    }
+    changed();
+}
+
 /// Let the node of `observer` place `device` again, as its roster arriving would.
 #[cfg(test)]
 pub(crate) fn unblind_for_test(observer: &str, device: &str) {
@@ -383,18 +408,22 @@ fn blind(_: &str) -> bool {
 
 #[cfg(test)]
 fn blind(peer_id: &str) -> bool {
-    let Ok(b) = BLIND.read() else { return false };
-    if b.is_empty() || !b.iter().any(|(_, d)| d == peer_id) {
+    let listed = |b: &[(String, String)]| b.iter().any(|(_, d)| d == peer_id);
+    let (Ok(b), Ok(r)) = (BLIND.read(), BLIND_UNTIL_ROSTER.read()) else { return false };
+    if !listed(&b) && !listed(&r) {
         return false;
     }
     let Some(me) = super::lock_keeper::loop_device_id() else { return false };
-    b.iter().any(|(o, d)| *o == me && d == peer_id)
+    b.iter().chain(r.iter()).any(|(o, d)| *o == me && d == peer_id)
 }
 
 /// Clear the in-memory resolver between tests.
 #[cfg(test)]
 pub(crate) fn clear_all() {
     if let Ok(mut b) = BLIND.write() {
+        b.clear();
+    }
+    if let Ok(mut b) = BLIND_UNTIL_ROSTER.write() {
         b.clear();
     }
     if let Ok(mut map) = links().write() {

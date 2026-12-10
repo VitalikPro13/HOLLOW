@@ -9,6 +9,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-01, C-02; class 1 of the plan's section 2.2
 Attacker:    P-03 stranger, P-04 friend, P-05 server member, P-01 relay operator with its own keys
 Found:       2026-09-26, answering "can the relay trigger a wipe?"
+Affected:    every release through 0.11.1
 ```
 
 ## Description

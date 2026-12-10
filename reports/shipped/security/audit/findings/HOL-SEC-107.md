@@ -12,6 +12,7 @@ Boundary:    TB-2 (contacts)
 Traces to:   phase B re-check transport A-T06
 Attacker:    a friend
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -27,7 +27,7 @@ Future<void> _openInvite(WidgetTester tester, crdt_api.ServerCapacityFfi? capaci
       })),
     ),
   ));
-  showInviteDialog(_ctx, 'https://hollow.chat/join#server=srv1', 'srv1');
+  showInviteDialog(_ctx, 'srv1');
   await tester.pumpAndSettle();
 }
 

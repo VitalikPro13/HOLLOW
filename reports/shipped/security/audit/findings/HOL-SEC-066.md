@@ -20,6 +20,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-25; candidates A18, A26, J5, J7; relay inventory D, E.9, E.10, F
 Attacker:    P-01 malicious relay; P-06 a nickname squatter
 Found:       2026-09-26 (phase B: A18), 2026-09-27 (design A inventory: A26, J5, J7)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

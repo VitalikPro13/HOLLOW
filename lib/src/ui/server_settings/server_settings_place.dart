@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/device_proof_provider.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/server_settings_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -84,11 +85,15 @@ class _ServerSettingsPlaceState extends ConsumerState<ServerSettingsPlace> {
         ? wanted
         : defaultServerSettingsPage(access.perms);
 
+    final noticeDot = ref.watch(ownerNoticeDotProvider(sid));
     Widget item(ServerSettingsPage p) => SettingsRailItem(
           icon: p.icon,
           label: p.label,
           selected: p == page,
           onTap: () => _go(p),
+          attention: p == ServerSettingsPage.access && noticeDot
+              ? kOwnerNoticeDotLabel
+              : null,
         );
 
     return SettingsPlaceFrame(

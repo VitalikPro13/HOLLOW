@@ -17,27 +17,30 @@ final _rawDecode = RegExp(
   r'|\b(?:Image\s*\.\s*(?:memory|network)|FadeInImage\s*\.\s*memory\w*'
   r'|instantiateImageCodec\w*|decodeImageFromList'
   r'|ImmutableBuffer\s*\.\s*from\w+|ImageDescriptor\s*\.\s*\w+'
-  r'|showGameCardDialog|showcaseImageStats)\b'
+  r'|showGameCardDialog|showcaseImageStats|renderOsCallAvatar)\b'
   r'|\bimageBytes\s*:'
-  r'|\.\s*(?:setAvatar|seed|applyLocalWrite)\s*\('
-  r'|\bguestServer\w*Provider\s*\.\s*notifier\s*\)\s*\.\s*'
-  r'(?:state\s*=(?!=)|update\s*\()',
+  r'|\.\s*(?:setAvatar|seed|applyLocalWrite)\s*\(',
 );
 
 /// Gated = the bytes passed `image_gate` (`shown`, `rail_blob_shown`,
-/// `read_at_rest_image`, `judge_for_ffi`, `guest_event_checked`, the catalog and
-/// shop fetches) or Rust's own re-encode (`peer_thumb_for_display`). Own = bytes
-/// this device picked, captured or encoded. A catalog our own search asked is
+/// `read_at_rest_image`, `judge_for_ffi`, the catalog and shop fetches) or
+/// Rust's own re-encode (`peer_thumb_for_display`). Own = bytes this device
+/// picked, captured or encoded. A catalog our own search asked is
 /// gated too: its art comes from strangers upstream.
 const _allowed = <String, (int, String)>{
-  'lib/src/core/providers/event_provider.dart': (3,
-      'gated: guest server icon, banner and sender avatars (guest_event_checked)'),
   'lib/src/core/providers/owned_art_provider.dart':
       (4, 'gated: worn shop art via get_emote_bytes (rail_blob_shown)'),
   'lib/src/core/providers/profile_draft_provider.dart':
       (1, 'own: our animation as process_and_store re-encoded it'),
   'lib/src/core/providers/background_provider.dart':
       (3, 'own: the chat background the user picked'),
+  'lib/src/core/services/os_call_avatar.dart':
+      (3, 'the draw itself (renderOsCallAvatar): what its callers pass'),
+  'lib/src/core/services/os_call_service.dart': (
+    2,
+    'gated: the call face via get_avatar and the room picture via '
+        'get_server_avatar (both shown), the only reads the file makes'
+  ),
   'lib/src/ui/chat/dm_profile_panel.dart':
       (1, 'gated: banner via get_banner, its animation via rail_blob_shown'),
   'lib/src/ui/chat/emoji_picker.dart':
@@ -90,8 +93,6 @@ const _allowed = <String, (int, String)>{
       (3, 'own: the editor draft (own assets and own processed picks)'),
   'lib/src/ui/dialogs/showcase_editor_phone.dart':
       (2, 'own: the editor draft (own assets and own processed picks)'),
-  'lib/src/ui/guest/guest_server_sidebar.dart':
-      (2, 'gated: guest_event_checked, else the member caches above'),
   'lib/src/ui/media/media_strip.dart':
       (1, 'gated: the poster is re-encoded by peer_thumb_for_display'),
   'lib/src/ui/media/media_video_page.dart':
@@ -110,6 +111,8 @@ const _allowed = <String, (int, String)>{
       (2, 'gated: overlay_image_bytes (shown)'),
   'lib/src/ui/shell/channel_sidebar.dart':
       (1, 'gated: the server banner via get_server_banner (rail)'),
+  'lib/src/ui/mobile/server/mobile_server_route.dart':
+      (1, 'gated: the server banner via get_server_banner (rail), as the sidebar'),
   'lib/src/ui/components/wallpaper_backdrop.dart':
       (1, 'own: the chat background the user picked'),
   'lib/src/ui/shop/hollowpack_import.dart':
@@ -120,14 +123,122 @@ const _allowed = <String, (int, String)>{
       (6, 'gated: shop art, its seeded frame and the artist face via fetch_shop_art (image_shown) and our banner'),
 };
 
+/// The FFI reads in [source] other than the log line, as `module.function`;
+/// comment lines are left out.
+Set<String> callPictureReads(String source) => {
+      for (final m in RegExp(r'\b(\w+_api)\s*\.\s*(\w+)\s*\(')
+          .allMatches(_code(source)))
+        if ('${m[1]}.${m[2]}' != 'network_api.logFromDart') '${m[1]}.${m[2]}',
+    };
+
+/// Byte sources in [source] that bypass the FFI getters: a file read or a
+/// decoded setting string.
+List<String> callPictureLeaks(String source) => [
+      for (final m in RegExp(
+              r"\bbase64Decode\b|\bbase64\s*\.\s*decode\b|\breadAsBytes\w*"
+              r"|\bFile\s*\(|import\s+'dart:io'|\bgetServerSetting\b")
+          .allMatches(_code(source)))
+        m[0]!,
+    ];
+
+String _code(String source) => source
+    .replaceAll('\r\n', '\n')
+    .split('\n')
+    .where((l) => !l.trimLeft().startsWith('//'))
+    .join('\n');
+
+String _read(String path) => File(path).readAsStringSync();
+
 /// Raw-decode sites in [source], comment lines left out; a call may span lines.
-int rawDecodeSites(String source) => _rawDecode
+int rawDecodeSites(String source) => _sites(_rawDecode, source);
+
+int _sites(RegExp pattern, String source) => pattern
     .allMatches(source
         .replaceAll('\r\n', '\n')
         .split('\n')
         .where((l) => !l.trimLeft().startsWith('//'))
         .join('\n'))
     .length;
+
+/// Every way lib/ hands image bytes or an image file to an OS notification, whose
+/// native decoder (BitmapFactory, ImageIO, the Windows shell) parses them.
+final _osNotificationImage = RegExp(
+  r'\b(?:ByteArrayAndroidBitmap|ByteArrayAndroidIcon|FilePathAndroidBitmap'
+  r'|BitmapFilePathAndroidIcon|ContentUriAndroidIcon|BigPictureStyleInformation'
+  r'|DarwinNotificationAttachment|WindowsImage|ByteDataLinuxIcon'
+  r'|FilePathLinuxIcon)\s*(?:\(|\.\s*new\b)',
+);
+
+/// Each site with where its bytes come from. A peer's avatar reaches one only as
+/// `get_push_profile` returns it: a PNG Rust drew from the checked avatar's first
+/// frame (`notification_icon`), never the bytes the peer sent.
+const _osNotificationImageSites = <String, (int, String)>{
+  'lib/src/core/services/push_notification_service.dart':
+      (2, 'ours: the large icon and the iOS attachment are get_push_profile\'s PNG'),
+  'lib/src/core/services/desktop_notification_service.dart':
+      (2, 'ours: the macOS attachment and Windows logo are get_push_profile\'s PNG'),
+};
+
+/// The files that build OS notifications (the iOS push hints feed the
+/// Notification Service Extension's attachment).
+const _osNotificationFiles = [
+  'lib/src/core/services/push_notification_service.dart',
+  'lib/src/core/services/desktop_notification_service.dart',
+  'lib/src/core/services/linux_notifier.dart',
+  'lib/src/core/providers/system_notification_provider.dart',
+  'lib/src/core/services/push_hints_cache.dart',
+];
+
+/// The only image-carrying calls a notification file may make: our PNG of a
+/// checked avatar (`getPushProfile`, `getNotificationAvatar`), and in the push
+/// hints a name read whose profile Rust sends with no image bytes.
+const _notificationImageCalls = {'getPushProfile', 'getNotificationAvatar'};
+const _notificationImageCallsIn = {
+  'lib/src/core/services/push_hints_cache.dart': {'getProfileLight'},
+};
+
+/// A bare call or one on a generated FFI module (`storage_api.`), never a method
+/// on some other object (`file.readAsBytes`).
+final _imageCall = RegExp(
+    r'(?:(?<=\b\w+_api\s*\.\s*)|(?<![\w.$]))((?:get|read|load|fetch)\w*(?:Avatar|Banner|Image|Images|Icon|Picture'
+    r'|Bytes|Profile|Profiles|Blob|Emote|Showcase|Thumb)\w*|readAtRest\w*'
+    r'|overlayImageBytes)\s*\(');
+final _imageProvider =
+    RegExp(r'\b\w*(?:[aA]vatar|[bB]anner|[iI]mage|[eE]mote)\w*Provider\b');
+final _imageField =
+    RegExp(r'([A-Za-z_]\w*|[\)\]])\s*\??\.\s*(?:avatarBytes|bannerBytes)\b');
+
+/// Ways [source] could hand an OS notification an image that is not our PNG: an
+/// image call off the allow-list, an image provider, or an `avatarBytes` /
+/// `bannerBytes` read from anything but a `getPushProfile` result. Comment lines
+/// are left out.
+List<String> notificationImageLeaks(String source,
+    {Set<String> alsoAllowed = const {}}) {
+  final code = source
+      .replaceAll('\r\n', '\n')
+      .split('\n')
+      .where((l) => !l.trimLeft().startsWith('//'))
+      .join('\n');
+  final leaks = <String>[];
+  for (final m in _imageCall.allMatches(code)) {
+    final name = m.group(1)!;
+    if (!_notificationImageCalls.contains(name) &&
+        !alsoAllowed.contains(name)) {
+      leaks.add('$name(');
+    }
+  }
+  for (final m in _imageProvider.allMatches(code)) {
+    leaks.add(m.group(0)!);
+  }
+  for (final m in _imageField.allMatches(code)) {
+    final on = m.group(1)!;
+    final bound = RegExp('\\b${RegExp.escape(on)}\\s*=\\s*await\\s+\\w+_api\\s*\\.'
+            '\\s*getPushProfile\\s*\\(')
+        .hasMatch(code);
+    if (!bound) leaks.add(m.group(0)!);
+  }
+  return leaks;
+}
 
 void main() {
   test('no widget decodes a file straight from disk', () {
@@ -179,6 +290,7 @@ void main() {
     expect(rawDecodeSites('ui.ImageDescriptor.encoded(buf)'), 1);
     expect(rawDecodeSites('AnimatedGifImage(bytes: b)'), 1);
     expect(rawDecodeSites('HollowAvatar(peerId: p, imageBytes: b)'), 1);
+    expect(rawDecodeSites('return renderOsCallAvatar(bytes);'), 1);
     expect(rawDecodeSites('// Image.memory(b)\n  /// AnimatedGifImage(bytes: b)'), 0);
     expect(rawDecodeSites('Image(image: AtRestImageProvider(p))'), 0);
     expect(rawDecodeSites('AttachmentImage(path: p)\r\nChatAssetImage(hash: h)'), 0);
@@ -199,13 +311,125 @@ void main() {
       'items.map(Image.memory)',
       'ref.read(profileAnimProvider.notifier).seed(hash, bytes)',
       'ref.read(serverBannerProvider.notifier).applyLocalWrite(sid, bytes)',
-      'ref.read(guestServerAvatarProvider.notifier).state = map',
-      'ref.read(guestServerBannerProvider.notifier).update((m) => m)',
     ]) {
       expect(rawDecodeSites(site), 1, reason: site);
     }
-    expect(rawDecodeSites('if (ref.read(guestServerAvatarProvider.notifier).state == m) {}'),
-        0);
+  });
+
+  test('a push banner icon is never the peer\'s encoded bytes', () {
+    final found = <String, int>{};
+    for (final f in Directory('lib').listSync(recursive: true).whereType<File>()) {
+      final path = f.path.replaceAll(r'\', '/');
+      if (!path.endsWith('.dart') || path.startsWith('lib/src/rust/')) continue;
+      final n = _sites(_osNotificationImage, f.readAsStringSync());
+      if (n > 0) found[path] = n;
+    }
+    final drift = <String>[
+      for (final e in found.entries)
+        if (_osNotificationImageSites[e.key]?.$1 != e.value)
+          '${e.key}: ${e.value} site(s), listed '
+              '${_osNotificationImageSites[e.key]?.$1 ?? 0}',
+      for (final path in _osNotificationImageSites.keys)
+        if (!found.containsKey(path)) '$path: listed but has no site now',
+    ];
+    expect(drift, isEmpty,
+        reason: 'An OS decoder never parses a peer\'s bytes: hand it only '
+            'getPushProfile\'s avatar (Rust notification_icon), then list the '
+            'site here.');
+
+    for (final path in _osNotificationFiles) {
+      expect(
+          notificationImageLeaks(File(path).readAsStringSync(),
+              alsoAllowed: _notificationImageCallsIn[path] ?? const {}),
+          isEmpty,
+          reason: '$path may hand an OS notification only our PNG: '
+              'getPushProfile\'s avatarBytes or getNotificationAvatar');
+    }
+    expect(
+        File('lib/src/core/providers/system_notification_provider.dart')
+            .readAsStringSync(),
+        contains('getPushProfile('));
+    expect(
+        File('lib/src/core/services/push_hints_cache.dart').readAsStringSync(),
+        contains('getNotificationAvatar('));
+  });
+
+  test('the notification allow-list sees every way around it', () {
+    for (final leak in [
+      'final b = (await storage_api.getProfile(peerId: id))?.avatarBytes;',
+      'final p = await storage_api.getProfileLight(peerId: id);\nuse(p?.avatarBytes);',
+      'use(ref.read(profileProvider)[id]?.avatarBytes);',
+      'final all = await storage_api.getAllProfiles();',
+      'await storage_api.getAvatar(peerId: id)',
+      'await at_rest_api.readAtRestImage(path: p)',
+      'await overlay_api.overlayImageBytes(hash: h)',
+      'ref.watch(avatarProvider)',
+      'final b = await storage_api.getBanner(peerId: id);',
+    ]) {
+      expect(notificationImageLeaks(leak), isNotEmpty, reason: leak);
+    }
+    for (final ok in [
+      'final profile = await network_api.getPushProfile(peerId: s, withAvatar: true);\n'
+          'use(profile?.avatarBytes);',
+      'final profile =\n    await network_api.getPushProfile(peerId: s, withAvatar: true);\n'
+          'use(profile?.avatarBytes != null);',
+      'final b = await storage_api.getNotificationAvatar(peerId: p);',
+      '// final b = await storage_api.getAvatar(peerId: p);',
+      'push.showLocalDmNotification(avatarBytes: avatarBytes);',
+    ]) {
+      expect(notificationImageLeaks(ok), isEmpty, reason: ok);
+    }
+    expect(
+        notificationImageLeaks('await storage_api.getProfileLight(peerId: p)',
+            alsoAllowed: {'getProfileLight'}),
+        isEmpty);
+  });
+
+  test('the notification scan sees each form and skips comments', () {
+    for (final site in [
+      'largeIcon = ByteArrayAndroidBitmap(bytes)',
+      'ByteArrayAndroidIcon.new(bytes)',
+      'FilePathAndroidBitmap(path)',
+      'BigPictureStyleInformation(FilePathAndroidBitmap.new(p))',
+      '[DarwinNotificationAttachment(path, identifier: "a")]',
+      'WindowsImage(\n  uri, altText: "a")',
+    ]) {
+      expect(_sites(_osNotificationImage, site), greaterThanOrEqualTo(1),
+          reason: site);
+    }
+    expect(_sites(_osNotificationImage, '// ByteArrayAndroidBitmap(b)'), 0);
+    expect(_sites(_osNotificationImage, 'final images = <WindowsImage>[];'), 0);
+  });
+
+  // The Android call notification draws whatever the OS call service hands
+  // renderOsCallAvatar, so that file may read image bytes only through the two
+  // gated getters (AR-28; HOL-SEC-155 rides on the same pictures).
+  test('the call notification pictures come only from the gated getters', () {
+    expect(callPictureReads(_read('lib/src/core/services/os_call_service.dart')),
+        {'storage_api.getAvatar', 'crdt_api.getServerAvatar'});
+    expect(
+        callPictureLeaks(_read('lib/src/core/services/os_call_service.dart')),
+        isEmpty);
+  });
+
+  test('the call picture scan sees a swapped or extra byte source', () {
+    const gated = '''
+      final b = await storage_api.getAvatar(peerId: m);
+      network_api.logFromDart(message: l);
+      return await crdt_api.getServerAvatar(serverId: s);
+    ''';
+    expect(callPictureReads(gated),
+        {'storage_api.getAvatar', 'crdt_api.getServerAvatar'});
+    expect(callPictureLeaks(gated), isEmpty);
+    const swapped = '''
+      (sid) async => base64Decode(
+          await crdt_api.getServerSetting(serverId: sid, key: 'server_avatar'))
+    ''';
+    expect(callPictureReads(swapped), {'crdt_api.getServerSetting'});
+    expect(callPictureLeaks(swapped), isNotEmpty);
+    expect(callPictureLeaks("import 'dart:io';"), isNotEmpty);
+    expect(callPictureLeaks('await File(p).readAsBytes()'), isNotEmpty);
+    expect(callPictureReads('// storage_api.getBanner(peerId: m)'), isEmpty);
   });
 
   test('every raw-bytes decode site is listed with where its bytes come from',

@@ -46,7 +46,6 @@ Top-level function:
    - `invisibleModeProvider.notifier.load()` — UI-only sync of invisible mode toggle.
    - `offlineInboxRetentionProvider` → `offlineInboxProvider`: offline delivery inbox.
    - `serverAvatarProvider` / `serverAvatarAnimProvider` / `serverBannerProvider` `.loadAll(serverIds)`: server imagery.
-   - `shareTabProvider.notifier.loadAll()` — share entries for `hollow://share` cards.
    - `favouriteFriendsProvider.notifier.load()` — favourite friends ordering.
    - `hiddenArchiveDmsProvider.notifier.load()` — hidden archive DMs.
    - `blockedUsersProvider.notifier.load()` / `verifiedPeersProvider.notifier.load()` / `securityAlertsProvider.notifier.load()`.
@@ -95,7 +94,6 @@ The `build()` method of `_HollowShellState` reads these providers every frame:
 Additional providers read within layout builders:
 - `splitViewProvider` — read in dock layout for split view state
 - `voiceChannelProvider` — read in both layouts for voice channel full-bleed detection
-- `shareTabOpenProvider` — read for share dashboard display
 - `archiveTabOpenProvider` — read for archive dashboard display
 
 ## Responsive Breakpoints and Layout Dispatch
@@ -156,11 +154,11 @@ Column
       └── HelpPanelSlider
 ```
 
-**Reachability:** the `ServerStrip` is Classic's only permanent rail, so it carries Browse Public Channels, Conferences and Help alongside Home / Share / Archive / servers. Those three otherwise live only on the dock's `BottomBar`, which Classic never renders, so without them the features had no entry point at all in this layout (issue #58 sweep). Full rail order in `ui_server_strip.md`.
+**Reachability:** the `ServerStrip` is Classic's only permanent rail, so it carries Conferences and Help alongside Home / Archive / servers. Those two otherwise live only on the dock's `BottomBar`, which Classic never renders, so without them the features had no entry point at all in this layout (issue #58 sweep). Full rail order in `ui_server_strip.md`.
 
 **Voice channel full-bleed detection:** When the selected channel is a voice channel AND the user is in that channel AND screen share or camera is active, the member panel is hidden (`vcScreenShareFullBleed = true`). This gives the video content maximum width.
 
-**Main pane keying:** `_mainPaneKey()` names what the pane shows: `'guest'`, `'share'`, `'archive'`, `'conference'`, `'shop'`, `'settings-{serverId}'`, else `selectedChannelId ?? selectedPeerId ?? 'empty'`. The `Container`'s `ValueKey` resets the pane's state per view. Switching is instant, with no cross-fade.
+**Main pane keying:** `_mainPaneKey()` names what the pane shows: `'archive'`, `'conference'`, `'shop'`, `'settings-{serverId}'`, else `selectedChannelId ?? selectedPeerId ?? 'empty'`. The `Container`'s `ValueKey` resets the pane's state per view. Switching is instant, with no cross-fade.
 
 ## Dock Layout Mode
 
@@ -201,15 +199,18 @@ Mobile layout is fully decoupled from the desktop shell. When `width < 600px`, `
 
 **MobileShell**: a `Stack` with one `Offstage` per tab. Switching tabs is instant; every tab stays mounted so its scroll and state survive the switch.
 
-**MobileNavBar** (`ConsumerWidget`): 56px, `hollow.surface` bg, top border. 4 tabs:
-- **Tab 0 (Chats):** `LucideIcons.messageCircle`. Badge: total DM + channel unread count.
-- **Tab 1 (Friends):** `LucideIcons.users`. Badge: pending incoming friend request count.
-- **Tab 2 (Archive):** `LucideIcons.archive`. No badge.
-- **Tab 3 (Settings):** `LucideIcons.settings`. No badge.
+**MobileNavBar** (`ConsumerWidget`): 56px, `hollow.surface` bg, top border. Five slots since #154 (0.14.3), tabs named by the `MobileTab` enum:
+- **Chats:** `LucideIcons.messageCircle`. Badge: DM unread (`dmUnreadBadgeProvider`).
+- **Servers:** `LucideIcons.layoutGrid`. Badge: channel mentions (red `@N`), else channel unread, across listed, unmuted servers (`mobileServersBadgeProvider`).
+- **centre +:** Add a server (`showCreateServerDialog`), no tab.
+- **Friends:** `LucideIcons.users`. Badge: pending incoming friend request count.
+- **Settings:** `LucideIcons.settings`. No badge.
 
-Active tab: `hollow.accent` + w600. Inactive: `hollow.textSecondary` + w400. Badge: red pill (top-right of icon), shows count or "99+".
+Active tab: `accentText`, one weight, and the sliding 32 x 2 accent bar. Badge: `HollowCountBadge` (top-right of icon), shows count or "99+".
 
-**MobileChatsTab** (`ConsumerStatefulWidget`): Telegram-style unified list mixing DMs and servers. DMs show avatar + status dot + name + last message preview + timestamp + unread dot. Servers show icon + name + member count + unread badge pill + expand chevron. Tap DM → push `MobileChatRoute`. Tap server → animated accordion with channels loaded on demand via `ChannelListNotifier.fetchChannels()`. The nav bar's centre "+" ("Add a server") opens `showCreateServerDialog`, the desktop Add a server dialog; add friend lives on the Friends tab. See `ui_mobile.md`.
+**MobileChatsTab** (`ConsumerStatefulWidget`): the Home inbox: DMs, Saved messages, mention rows (under Mentions), Active Now. The header carries Conferences, Archive (opens `MobileArchivePage`) and New message. Tap DM → push `MobileChatRoute`. No servers since #154.
+
+**MobileServersTab**: the servers in dock order (folders as section headers), parked joins, badges; tap opens the server's own page (`mobile/server/`), long press its actions sheet. See `ui_mobile.md`.
 
 **MobileFriendsTab**: search + Add friend button, then Received / Sent / Favourites / All friends sections (tap → push chat route, long press = the person sheet). See `ui_mobile.md`.
 
@@ -226,7 +227,7 @@ Active tab: `hollow.accent` + w600. Inactive: `hollow.textSecondary` + w400. Bad
 - `_ProfileSheet`: bottom sheet with 180px banner (AnimatedGifImage for GIFs, gradient fallback), avatar overlapping banner, name, online status, bio text.
 - File sending via `network_api.sendFile()` with `file_picker` and 34MB DM limit.
 
-**Provider:** `mobileTabProvider` (StateProvider<int>, default 0, defined in `mobile_nav.dart`) is reused.
+**Provider:** `mobileTabProvider` (`StateProvider<MobileTab>`, default `MobileTab.chats`, defined in `mobile_nav.dart`); never write a bare index.
 
 ## Split View System
 
@@ -303,28 +304,27 @@ The zoom trio ignores Shift on `+`/`-` (on most layouts `+` IS Shift+`=`) and ac
 
 `_buildChatOrEmpty()` determines what to show in the main chat area. Resolution order:
 
-1. `guestTabOpenProvider == true` → `PublicChannelBrowser` (public channel browser panel)
-2. `shareTabOpenProvider == true` → `ShareDashboard`
-3. `archiveTabOpenProvider == true` → `ArchiveDashboard`
-4. `conferenceTabOpenProvider == true` → `ConferenceDashboard`
-5. `selectedChannelId != null`:
+1. `archiveTabOpenProvider == true` → `ArchiveDashboard`
+2. `conferenceTabOpenProvider == true` → `ConferenceDashboard`
+2b. The open server is held out (`heldOutPaneForOpenServer`: `serverHeldOutProvider`, our own fold no longer counts us) → `HeldOutServerPane`, whatever channel was open ("You may no longer be a member of X" + Leave; wiki `providers_server`). The channel sidebar then lists nothing and drops its invite button (`ChannelSidebar` reads `selectedServer.heldOut`), the member panel slot stays closed in Classic and Dock, and the rail menu drops Invite people. Split view's panes still show the chat, with the `held-out-banner` strip and a closed composer. `test/widget/held_out_shell_test.dart` pumps the real HollowShell (identity on disk, unlock pending) for both layouts.
+3. `selectedChannelId != null`:
    - If `channel.channelType == ChannelType.voice` → `VoiceChannelPane` (keyed by `'vc:$channelId'`)
    - Otherwise → `ChannelChatPane` (keyed by `'ch:$channelId'`)
    - Fallback → `_buildChannelPlaceholder()` (shows `#channelName` header + placeholder text)
-6. `selectedPeerId == null`:
+4. `selectedPeerId == null`:
    - Dock mode → `HomeDashboard`
    - Classic mode → a `HollowEmptyState` ("Select a peer to start chatting")
 
    **The Home dashboard is a DOCK surface and stays one.** Classic's centre pane is a blank slate that only ever shows what the left panels select; dropping the dock's Home tab into it makes the two layouts bleed into each other. The consequence is deliberate: everything that lives only on the dashboard, the Network column included, is Dock-only by design, and the answer for a Classic user who wants it is "switch to Dock", not "render the dock's Home tab inside Classic".
-7. `selectedPeerId != null` → `ChatPane` (keyed by peer ID)
+5. `selectedPeerId != null` → `ChatPane` (keyed by peer ID)
 
-**Steps 1–4 (plus the Hollow Shop tab, `ShellTab.shop` / `shopTabOpenProvider`, checked after Conferences since 2026-09-02, and Settings, `ShellTab.settings` / `settingsTabOpenProvider` since 2026-09-24, which replaces the whole centre row and keeps the selection underneath) are ONE exclusive selection spread across six booleans.** Because the first open tab wins, a navigation site that clears three of them leaves the fourth covering whatever it just selected — that was issue #28 (Conferences over a freshly selected server channel). Switch them ONLY through `setShellTab(ref.read, ShellTab.x)` / `setShellTab(ref.read, null)` (`lib/src/core/providers/shell_tab.dart`), which is the one place that knows the full list; watch `anyShellTabOpenProvider` for "something is covering the chat" (the Home button's selected state). A source-scan guard in `test/shell_tab_test.dart` fails if any file outside `shell_tab.dart` writes a `*TabOpenProvider.notifier`.
+**Steps 1–2 (plus the Hollow Shop tab, `ShellTab.shop` / `shopTabOpenProvider`, checked after Conferences since 2026-09-02, and Settings, `ShellTab.settings` / `settingsTabOpenProvider` since 2026-09-24, which replaces the whole centre row and keeps the selection underneath) are ONE exclusive selection spread across six booleans.** Because the first open tab wins, a navigation site that clears three of them leaves the fourth covering whatever it just selected — that was issue #28 (Conferences over a freshly selected server channel). Switch them ONLY through `setShellTab(ref.read, ShellTab.x)` / `setShellTab(ref.read, null)` (`lib/src/core/providers/shell_tab.dart`), which is the one place that knows the full list; watch `anyShellTabOpenProvider` for "something is covering the chat" (the Home button's selected state). A source-scan guard in `test/shell_tab_test.dart` fails if any file outside `shell_tab.dart` writes a `*TabOpenProvider.notifier`.
 
 ## Channel Sidebar Builder
 
 `_buildChannelSidebar()` constructs a `ChannelSidebar` with all necessary callbacks:
 
-**onPeerSelected:** Clears share/archive tab state, sets `selectedPeerProvider`, marks DM as read via `unreadProvider`, switches to chat tab on mobile.
+**onPeerSelected:** Clears archive tab state, sets `selectedPeerProvider`, marks DM as read via `unreadProvider`, switches to chat tab on mobile.
 
 **onChannelSelected:** Sets `selectedChannelProvider`, remembers last channel for current server in `lastChannelPerServerProvider`, marks channel as read via `unreadProvider`, switches to chat tab on mobile.
 
@@ -484,3 +484,5 @@ While `fullscreenProvider` is true the wrapper STAYS MOUNTED with `enableResizeE
 ## Fullscreen (2026-09-14)
 
 `fullscreenProvider` (`lib/src/core/services/window_fullscreen.dart`, sync `Notifier<bool>`): `enter`/`exit`/`toggle`, serialized, fails closed, exits on `appLockedProvider`. Backend by platform: Windows = the runner's own `hollow/window` method channel (`windows/runner/flutter_window.cpp`; `windowManager.setFullScreen` is a silent no-op for a frameless window and its exit path is the squished restore, memory `feedback_annotation_window_management`), macOS/Linux = `windowManager.setFullScreen`, mobile = none. `test/window_fullscreen_test.dart` confines `setFullScreen(` and the channel name to that one file. F11 = `AppShortcut.toggleFullscreen`, app-wide and rebindable, handled in `_handleGlobalKey`. The window chrome (title bar or floating controls) hides on `annotation || fullscreen` in `DesktopWindowFrame` (`app.dart`). The video fullscreen view uses the same provider (wiki `ui_message_bubbles`, VideoMessageBubble).
+
+**Entering and leaving draw no in-between frame (#170, Nov 28, redone Dec 3).** `fullscreenProvider` flips at the window's OWN resize (`_ResizeWatch`, a `WidgetsBindingObserver` inside `enter`/`exit`): `didChangeMetrics` runs before the frame drawn at the new size is built, so everything keyed on the flag (the call stage, the title bar, the resize edges) changes in exactly that frame. Without a resize it flips when the platform answers; window_manager (macOS, Linux) answers before the window has resized, so there the notifier waits up to 1 s for it (`waitsForResize`), and only when the state actually changes (an exit of a boxed window, every app lock, never waits). That wait is a gap a surface must survive: a lock in it pushes no stage (`openCallFullscreen` refuses while `appLockedProvider` is true and the notifier's own lock listener hands the window back; a stage that finds itself locked draws no call and leaves), a stage whose window fell back before it built its listener leaves at `initState`, and a surface closed while its enter is pending undoes that enter once it lands (`FullscreenMediaChrome._pendingEnter`). Tests `test/widget/fullscreen_wait_test.dart`. The call stage (`openCallFullscreen`) has NO route transition and goes up when the flag turns true, and `_CallFullscreenRouteState.leave` (Escape, double click, the bar button, `OverlayHosts`) hands the window back and pops when the flag turns false. Nov 28 only reordered the exit; the stage still faded 150 ms each way, so people saw it blend with the shell going in and coming out (Vitalik's Windows 11 check Dec 3), plus a frame of the stage in the boxed window on the way in and on the way out. On Windows the runner's `ExitFullscreen` goes straight from the monitor rect to the maximized rect (`ShowWindow(SW_SHOWMAXIMIZED)` before `SetWindowPlacement`) when the window was maximized: given a window that is not zoomed, `SetWindowPlacement` alone moved it to its normal rect for a frame first. The media viewer still hands the window back first (`FullscreenMediaChrome.handWindowBackFirst`) and then closes with its own fade. Tests: `test/widget/call_fullscreen_frames_test.dart` (every frame is the pane at the window size or the opaque stage at the monitor size; the flag flips at the resize), `call_fullscreen_exit_test.dart`, `media_viewer_test` "hands the window back first"; fleet `fs170_fullscreen.json` (`frame_shots`).

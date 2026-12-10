@@ -12,6 +12,7 @@ Boundary:    TB-2, TB-1
 Traces to:   AS-11 availability, C-29; candidates G1..G4, H17
 Attacker:    P-03 stranger (any room, the victim's inbox room included), P-05 member, P-01
 Found:       2026-09-26, phase B identity and files passes, confirmed by reading and test
+Affected:    every release through 0.11.1
 ```
 
 ## Description

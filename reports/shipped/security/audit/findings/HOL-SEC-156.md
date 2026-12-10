@@ -9,6 +9,7 @@ Boundary:    TB-4, TB-6
 Traces to:   phase E+F local C-LOCAL-05, -07; relay_push C-RP-02, -09; identity C-IDENTITY-03; claims C-02, C-07
 Attacker:    P-09 coercer or forensic examiner
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

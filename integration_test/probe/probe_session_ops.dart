@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
+import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage;
@@ -67,6 +68,7 @@ class SessionOps {
     'stream_stop',
     'stream_stats',
     'link_state',
+    'call_rebuild',
     ...linkSeedOps,
     ...siblingOps,
   };
@@ -102,6 +104,8 @@ class SessionOps {
         return _streamStats(step, extra);
       case 'link_state':
         return linkStateOp(tester, _container, step, extra);
+      case 'call_rebuild':
+        return _callRebuild();
     }
     if (linkSeedOps.contains(op)) {
       return linkSeedOp(op, tester, _container, step, extra);
@@ -199,6 +203,15 @@ class SessionOps {
           avatarBytes: avatar,
         ));
     return 'profile $name${avatar == null ? '' : ' + avatar (${avatar.length} bytes)'}';
+  }
+
+  /// Rebuilds the live DM call's media session, as a link lost past its hold
+  /// would.
+  Future<String> _callRebuild() async {
+    final call = _container.read(callProvider);
+    if (call.status != CallStatus.active) throw SessionOpFailure('call_rebuild needs an active call');
+    await _container.read(callProvider.notifier).debugRebuildMediaSession();
+    return 'rebuilt call ${call.callId}';
   }
 
   /// The DM history in the database, where every delivery path ends (live, a

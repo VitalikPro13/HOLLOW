@@ -1,5 +1,5 @@
 use super::*;
-use crate::node::types::{DmSyncItem, FileHeaderPayload, PublicFileMeta, PublicSyncItem, SyncFileMetaItem, SyncMessageItem};
+use crate::node::types::{DmSyncItem, FileHeaderPayload, SyncFileMetaItem};
 use crate::storage::messages::{BlobBind, RowV4};
 use crate::storage::MessageStore;
 
@@ -212,33 +212,18 @@ fn s5_the_key_never_prints() {
     assert!(!printed.contains(r.key.as_str()) && !printed.contains(&r.id) && !printed.contains("secret-pass"), "{printed}");
 }
 
+/// Public channels are gone (0.14.4): an old client's guest page, whatever file card and blob
+/// slot it carries, parses as the retired frame and is dropped by its lane before any reader.
 #[test]
-fn s5_relay_lane_carriers_cannot_hold_a_blob() {
+fn s5_a_retired_public_page_reads_no_blob() {
     let (r, _) = sealed_ref(b"public");
-    let card: SyncFileMetaItem = serde_json::from_value(card_json(json_of(&r))).unwrap();
-    assert!(card.blob.is_some());
-    let public = PublicFileMeta::from(card);
-    assert!(public.blob.is_none());
-    assert!(!serde_json::to_string(&public).unwrap().contains("\"blob\""));
-    // An injected key on a Relay frame parses to nothing.
-    let injected: PublicFileMeta = serde_json::from_value(card_json(json_of(&r))).unwrap();
-    assert!(injected.blob.is_none());
-    let item: SyncMessageItem = serde_json::from_value(serde_json::json!({
-        "s": AUTHOR, "t": "", "ts": 1, "file_meta": card_json(json_of(&r)),
-    })).unwrap();
-    assert!(item.file_meta.as_ref().unwrap().blob.is_some());
-    let public = PublicSyncItem::from(item.clone());
-    assert!(public.file_meta.as_ref().unwrap().blob.is_none());
-    let wire = serde_json::to_string(&public).unwrap();
-    assert!(!wire.contains(&r.id) && !wire.contains(r.key.as_str()));
-    let injected: PublicSyncItem = serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
-    assert!(injected.file_meta.as_ref().unwrap().blob.is_none());
-    // A guest sync response built from member items carries none.
-    let resp = crate::node::types::HavenMessage::PublicChannelSyncResponse {
-        server_id: "s".into(), channel_id: "c".into(), messages: vec![item.into()], has_more: false, sender_cards: Default::default(),
-    };
-    let wire = serde_json::to_string(&resp).unwrap();
-    assert!(!wire.contains(&r.id) && !wire.contains(&r.salt), "{wire}");
+    let page = serde_json::json!({
+        "type": "pub_ch_sync_resp", "server_id": "s", "channel_id": "c", "has_more": false,
+        "messages": [{"s": AUTHOR, "t": "", "ts": 1, "file_meta": card_json(json_of(&r))}],
+    });
+    let msg: crate::node::types::HavenMessage = serde_json::from_value(page).unwrap();
+    assert!(matches!(msg, crate::node::types::HavenMessage::RetiredPublic {}));
+    assert_eq!(msg.lane(), crate::node::types::Lane::Retired);
 }
 
 fn src(rel: &str) -> String {
@@ -247,21 +232,6 @@ fn src(rel: &str) -> String {
         .replace("\r\n", "\n")
 }
 
-#[test]
-fn s5_public_types_offer_no_way_to_write_a_blob() {
-    let types = src("node/types.rs");
-    for t in ["PublicFileMeta", "PublicSyncItem"] {
-        assert!(types.contains(&format!("pub(crate) struct {t}(Sync")), "{t}: its inner field stays private");
-        assert!(!types.contains(&format!("DerefMut for {t}")), "{t}: no DerefMut");
-        assert!(!types.contains(&format!("Default for {t}")), "{t}: no Default");
-        assert!(!types.contains(&format!("From<{t}>")), "{t}: no way back to the inner");
-    }
-    assert!(!types.contains("fn into_inner"), "no into_inner");
-    assert!(!types.contains("#[serde(transparent)]\npub(crate) struct Public"), "no transparent serde on the newtypes");
-    let header = &types[types.find("PublicFileHeader {").unwrap()..];
-    let header = &header[..header.find("},").unwrap()];
-    assert!(!header.contains("blob"), "PublicFileHeader never carries a blob ref");
-}
 
 #[test]
 fn s5_only_bound_blob_reads_blob_json() {
@@ -666,13 +636,13 @@ fn s5_a_node_backed_card_over_the_limit_lands_without_bytes() {
     assert!(!node_backed(&None, None, over));
     let none = std::collections::HashMap::new();
     let refused = |node_backed: bool, sid: Option<&str>| {
-        crate::node::file_handler::header_size_refused(&none, sid, over, false, node_backed, 0)
+        crate::node::file_handler::header_size_refused(&none, sid, over, node_backed, 0, false)
     };
     assert_eq!(refused(true, None), None, "the card lands");
     assert!(refused(false, None).is_some(), "no ref: refused as before");
     assert!(refused(true, Some("srv")).is_some(), "a channel header never takes the exemption");
     assert!(
-        crate::node::file_handler::header_size_refused(&none, None, over, false, true, usize::MAX / 8).is_some(),
+        crate::node::file_handler::header_size_refused(&none, None, over, true, usize::MAX / 8, false).is_some(),
         "inline bytes stay capped"
     );
     // Node-only is what a landing recorded, never the size alone.
@@ -681,8 +651,6 @@ fn s5_a_node_backed_card_over_the_limit_lands_without_bytes() {
     assert!(!node_only(&s, "big"), "an over-limit card no ref landed stays pullable");
     assert!(s.mark_file_node_only("big", crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE).unwrap());
     assert!(node_only(&s, "big"));
-    s.set_file_share_ref("big", &crate::node::ShareRef { root_hash: "ab".repeat(32), key: "cd".repeat(32) }).unwrap();
-    assert!(!node_only(&s, "big"), "Share delivers a card that has one");
     card(&s, "small", 10, MID, AUTHOR);
     assert!(!s.mark_file_node_only("small", crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE).unwrap());
     s.conn_for_test().execute("UPDATE files SET node_only = 1 WHERE file_id = 'small'", []).unwrap();
@@ -735,4 +703,214 @@ fn s5rev_a_malformed_slot_strips_inside_the_tagged_envelope_too() {
             .unwrap_or_else(|e| panic!("{what}: batch: {e}")) else { panic!("{what}: not a batch") };
         assert_eq!(messages[0].file_meta.as_ref().unwrap().blob.is_some(), what == "good", "{what}: batch card slot");
     }
+}
+
+// -- e16-m015: the refs 0.15 (W2) kept opaque --
+
+/// 0.15's W2 columns and triggers, as integ/0.15 (a86d1038) created them.
+pub(crate) const W2_DDL: &str = "ALTER TABLE files ADD COLUMN node_pinned INTEGER;
+    ALTER TABLE files ADD COLUMN held_blob_ref TEXT;
+    ALTER TABLE files ADD COLUMN held_blob_from TEXT;
+    CREATE TRIGGER IF NOT EXISTS held_ref_dies_on_hide AFTER UPDATE OF hidden_at ON messages
+      WHEN new.hidden_at IS NOT NULL BEGIN
+        UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL
+         WHERE message_id = new.message_id AND context_type = 'dm' AND held_blob_ref IS NOT NULL;
+      END;
+    CREATE TRIGGER IF NOT EXISTS held_ref_dies_with_row AFTER DELETE ON messages BEGIN
+        UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL
+         WHERE message_id = old.message_id AND context_type = 'dm' AND held_blob_ref IS NOT NULL;
+      END;
+    CREATE TRIGGER IF NOT EXISTS held_ref_dies_on_expiry AFTER UPDATE OF expired_at ON files
+      WHEN new.expired_at IS NOT NULL AND new.held_blob_ref IS NOT NULL BEGIN
+        UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL WHERE file_id = new.file_id;
+      END;";
+
+/// What 0.15's `pin_node_card` left on a card: the mark and the ref as it came.
+fn hold(s: &MessageStore, fid: &str, json: &str, from: &str) {
+    s.conn_for_test()
+        .execute(
+            "UPDATE files SET node_pinned = 1, held_blob_ref = ?2, held_blob_from = ?3 WHERE file_id = ?1",
+            rusqlite::params![fid, json, from],
+        )
+        .unwrap();
+}
+
+/// The author's over-limit DM post `mid`, its card, and its v4 row pinning `r` (or another ref).
+fn w2m_post(s: &MessageStore, author: &str, mid: &str, r: &BlobRef, pinned: bool) -> String {
+    let fid = committed_card(s, author, mid, r.size, author);
+    let pin = if pinned { r.pin().unwrap() } else { sized_ref(r.size).pin().unwrap() };
+    s.insert(author, "[file:x]", false, 2, Some("sig"), Some("pk"), Some(mid), None, None, Some(2_000), None, RowV4::new(Some(&pin), None))
+        .unwrap();
+    fid
+}
+
+#[test]
+fn w2m_a_held_ref_binds_through_the_live_rules() {
+    let _g = crate::node::node_offer::tests::guard();
+    let author = crate::node::node_offer::tests::Ident::new(10, 1);
+    let w = identity_world(&[&author]);
+    let (s, me, a) = (&w.store, w.me.master(), author.master());
+    s.conn_for_test().execute_batch(W2_DDL).unwrap();
+    let over = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let r = sized_ref(over);
+    let fid = w2m_post(s, &a, &"a1".repeat(16), &r, true);
+    hold(s, &fid, &serde_json::to_string(&r).unwrap(), &author.dev(0));
+    assert!(!node_only(s, &fid), "premise: 0.15's mark is not 0.16's");
+    assert_eq!(ingest_held_refs(s, &me), HeldOutcome { bound: 1, dropped: 0 });
+    assert_eq!(bound_blob(s, &me, &fid), Some(r), "the held ref is a typed, bound ref now");
+    assert!(node_only(s, &fid), "a bound synced ref marks its card node-only");
+    assert!(s.held_blob_refs().is_empty(), "the held copy is erased once judged");
+}
+
+#[test]
+fn w2m_a_held_ref_that_fails_any_rule_is_dropped() {
+    let _g = crate::node::node_offer::tests::guard();
+    let author = crate::node::node_offer::tests::Ident::new(10, 1);
+    let third = crate::node::node_offer::tests::Ident::new(50, 1);
+    let w = identity_world(&[&author, &third]);
+    let (s, me, a) = (&w.store, w.me.master(), author.master());
+    s.conn_for_test().execute_batch(W2_DDL).unwrap();
+    let over = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let mut fids = Vec::new();
+    let mut case = |n: u8, what: &'static str, pinned: bool, json: &dyn Fn(&BlobRef) -> String, from: String| {
+        let r = sized_ref(over);
+        let fid = w2m_post(s, &a, &format!("{n:02x}").repeat(16), &r, pinned);
+        hold(s, &fid, &json(&r), &from);
+        fids.push((fid, what));
+    };
+    let good = |r: &BlobRef| serde_json::to_string(r).unwrap();
+    case(1, "a ref the author's row does not pin", false, &good, author.dev(0));
+    case(2, "a third identity's device", true, &good, third.dev(0));
+    case(3, "no supplier", true, &good, String::new());
+    case(4, "the bare author master", true, &good, a.clone());
+    case(5, "a size that is not the card's", true, &|r: &BlobRef| { let mut o = r.clone(); o.size -= 1; serde_json::to_string(&o).unwrap() }, author.dev(0));
+    case(6, "a scope this build does not keep", true, &|r: &BlobRef| { let mut o = r.clone(); o.scope = "server".into(); serde_json::to_string(&o).unwrap() }, author.dev(0));
+    case(7, "not an object", true, &|_| "\"text\"".into(), author.dev(0));
+    case(8, "trailing bytes", true, &|r: &BlobRef| format!("{} {{}}", serde_json::to_string(r).unwrap()), author.dev(0));
+    case(9, "a field of the wrong type", true, &|r: &BlobRef| serde_json::to_string(r).unwrap().replace("\"personal\"", "7"), author.dev(0));
+    // A channel card: phase 1 keeps refs on DM carriers only.
+    let r = sized_ref(over);
+    let chan = w2m_post(s, &a, &"0a".repeat(16), &r, true);
+    s.conn_for_test().execute("UPDATE files SET context_type = 'channel', context_id = 'srv:ch' WHERE file_id = ?1", [&chan]).unwrap();
+    hold(s, &chan, &serde_json::to_string(&r).unwrap(), &author.dev(0));
+    fids.push((chan, "a channel card"));
+    let n = fids.len();
+    assert_eq!(ingest_held_refs(s, &me), HeldOutcome { bound: 0, dropped: n });
+    for (fid, what) in &fids {
+        assert!(bound_blob(s, &me, fid).is_none(), "{what}: bound");
+        assert!(!node_only(s, fid), "{what}: marked node-only");
+    }
+    assert!(s.held_blob_refs().is_empty(), "a dropped ref is erased, never kept for a later try");
+}
+
+#[test]
+fn w2m_the_migration_runs_once_and_keeps_the_database() {
+    let _g = crate::node::node_offer::tests::guard();
+    let author = crate::node::node_offer::tests::Ident::new(10, 1);
+    let w = identity_world(&[&author]);
+    let (s, me, a) = (&w.store, w.me.master(), author.master());
+    // A database 0.15 never opened: nothing to judge, no error.
+    assert_eq!(ingest_held_refs(s, &me), HeldOutcome::default());
+    s.conn_for_test().execute_batch(W2_DDL).unwrap();
+    let over = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let r = sized_ref(over);
+    let fid = w2m_post(s, &a, &"b1".repeat(16), &r, true);
+    hold(s, &fid, &serde_json::to_string(&r).unwrap(), &author.dev(0));
+    let plain = committed_card(s, &a, &"b2".repeat(16), 10, &a);
+    let before = s.get_file_metadata(&plain).unwrap().unwrap();
+    assert_eq!(ingest_held_refs(s, &me).bound, 1);
+    assert_eq!(ingest_held_refs(s, &me), HeldOutcome::default(), "a second run judges nothing");
+    assert_eq!(bound_blob(s, &me, &fid), Some(r), "and leaves the bound ref bound");
+    let after = s.get_file_metadata(&plain).unwrap().unwrap();
+    assert_eq!((after.size_bytes, after.message_id, after.context_id), (before.size_bytes, before.message_id, before.context_id));
+    let pinned: Option<i64> = s.conn_for_test().query_row("SELECT node_pinned FROM files WHERE file_id = ?1", [&fid], |r| r.get(0)).unwrap();
+    assert_eq!(pinned, None, "0.15's mark goes with the held ref");
+}
+
+/// Review LOW-2: a start cut after the bind and before the node-only mark leaves the ref
+/// bound and still held; the next start judges it again and must still mark its card.
+#[test]
+fn rv_a_ref_bound_before_a_crash_still_marks_its_card_node_only() {
+    let _g = crate::node::node_offer::tests::guard();
+    let author = crate::node::node_offer::tests::Ident::new(10, 1);
+    let w = identity_world(&[&author]);
+    let (s, me, a) = (&w.store, w.me.master(), author.master());
+    s.conn_for_test().execute_batch(W2_DDL).unwrap();
+    let over = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let r = sized_ref(over);
+    let fid = w2m_post(s, &a, &"c1".repeat(16), &r, true);
+    let json = serde_json::to_string(&r).unwrap();
+    hold(s, &fid, &json, &author.dev(0));
+    s.conn_for_test().execute("UPDATE files SET blob_json = ?1 WHERE file_id = ?2", [&json, &fid]).unwrap();
+    assert_eq!(bound_blob(s, &me, &fid), Some(r.clone()), "premise: the ref is bound");
+    assert!(!node_only(s, &fid), "premise: the crash came before the mark");
+    assert_eq!(ingest_held_refs(s, &me), HeldOutcome { bound: 1, dropped: 0 });
+    assert!(s.held_blob_refs().is_empty());
+    assert!(node_only(s, &fid), "a ref bound before a crash never marks its card node-only");
+}
+
+/// Review LOW-2: the bind, the node-only mark and the held copy's erasure land together. A
+/// mark that cannot land (a trigger aborts it) leaves the ref unbound and still held, for
+/// the next start to judge.
+#[test]
+fn w2m_a_held_refs_bind_mark_and_erase_are_one_write() {
+    let _g = crate::node::node_offer::tests::guard();
+    let author = crate::node::node_offer::tests::Ident::new(10, 1);
+    let w = identity_world(&[&author]);
+    let (s, me, a) = (&w.store, w.me.master(), author.master());
+    s.conn_for_test().execute_batch(W2_DDL).unwrap();
+    let over = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let r = sized_ref(over);
+    let fid = w2m_post(s, &a, &"c2".repeat(16), &r, true);
+    hold(s, &fid, &serde_json::to_string(&r).unwrap(), &author.dev(0));
+    s.conn_for_test()
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_mark BEFORE UPDATE OF node_only ON files BEGIN SELECT RAISE(ABORT, 'crash'); END;",
+        )
+        .unwrap();
+    let _ = ingest_held_refs(s, &me);
+    assert_eq!(bound_blob(s, &me, &fid), None, "a bind landed without its mark");
+    assert_eq!(s.held_blob_refs().len(), 1, "a write the store refused dropped the held ref");
+    s.conn_for_test().execute_batch("DROP TRIGGER no_mark;").unwrap();
+    assert_eq!(ingest_held_refs(s, &me), HeldOutcome { bound: 1, dropped: 0 });
+    assert!(node_only(s, &fid) && bound_blob(s, &me, &fid).is_some() && s.held_blob_refs().is_empty());
+}
+
+/// The part pages of a DM catch-up answer (gap and change) carry a card's ref for the device
+/// that asked, through `serve_for`: a page packed for no device carries none.
+#[test]
+fn s5_a_gap_page_carries_the_ref_for_the_device_that_asked() {
+    use crate::node::dm_change_asks::DmChangeAsks;
+    use crate::node::types::{GapDigest, MessageEnvelope, RowCursor};
+    const HOUR: i64 = 3_600_000;
+    let _g = crate::node::node_offer::tests::guard();
+    let p1 = crate::node::node_offer::tests::Ident::new(10, 1);
+    let w = identity_world(&[&p1]);
+    let (s, me) = (&w.store, w.me.master());
+    let t = crate::node::node_offer::tests::now();
+    let mid = "e5".repeat(16);
+    let (r, _) = sealed_ref(mid.as_bytes());
+    let fid = format!("{mid}{mid}");
+    s.insert_file_metadata(&fid, "a.bin", "bin", "x", r.size, 0, false, None, None, Some(&mid), "dm", &p1.master(), &me, true, 1, None, None, None)
+        .unwrap();
+    assert!(s.set_own_file_blob(&fid, &serde_json::to_string(&r).unwrap(), "aa", b"idx").unwrap());
+    s.insert(&p1.master(), "[file:x]", true, t - HOUR, Some("sig"), Some("pk"), Some(&mid), None, Some(&fid), Some((t - HOUR) * 1000), None, RowV4::new(Some(&r.pin().unwrap()), None))
+        .unwrap();
+    // A continuation naming only a gap cursor: the answer is the gap part alone.
+    let ask = crate::node::dm_sync::SiblingAsk {
+        per_convo_since: Vec::new(),
+        gaps: std::collections::HashMap::from([(p1.master(), GapDigest { rows_from: None, from: t - 2 * HOUR, until: t, days: Vec::new() })]),
+        changes: std::collections::HashMap::new(),
+        changes_after: std::collections::HashMap::new(),
+        gap_after: std::collections::HashMap::from([(p1.master(), RowCursor { ts: i64::MIN, mid: String::new() })]),
+        ask: None,
+    };
+    let pages = crate::node::dm_sync::answer_sibling(s, &mut DmChangeAsks::default(), &w.me.dev(1), &me, &ask, std::time::Instant::now());
+    let card = pages.iter().find_map(|p| match p {
+        MessageEnvelope::DmSiblingSyncBatch { messages, gap_seen: Some(_), .. } => messages.iter().find_map(|m| m.file_meta.clone()),
+        _ => None,
+    });
+    let card = card.expect("premise: the gap page serves the row");
+    assert_eq!(card.fid, fid);
+    assert_eq!(card.blob.as_deref(), Some(&r), "a gap page packed for no device");
 }

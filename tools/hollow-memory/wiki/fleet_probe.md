@@ -262,6 +262,44 @@ sends two captioned albums with the slow GIF between stills and both sides must 
 strip order with the caption visible. It is the journey that found items reordering by conversion
 time (the send stamp was minted after the image encode).
 
+**`hold`** (#159, 2026-11-22): `target`, `ms` (default 900), `shot` (a name: shot taken while
+still pressed), `mouse` (true = the left mouse button, else a finger), `frames`. Presses, waits,
+shoots, then lets go: for what shows only while held (the picker's hold-to-preview), which
+`long_press` cannot catch because it releases before the next step. `ui158_desktop.json` and
+`ui158_mobile.json` use it.
+
+**`drag_shots`** (#158 review, 2026-11-22): a start point (`of` + `align` + `dx`/`dy`, or `x`/`y`),
+`move_dx`/`move_dy`, `steps` (default 10), `shot` (name prefix: `<shot>-NN` after each move),
+`frames`. One MOUSE drag in steps with a shot after every move, then let go: a scrollbar thumb drag
+frame by frame. `drag_at` cannot do it: its `dx`/`dy` are both the start offset and the delta, and it
+shoots only at the end.
+
+**`frame_shots`** (#170, Dec 3): `action` (`tap`, `click`, `double_click` on `target`, or `escape`),
+then `count` frames (default 20) `step_ms` apart (default 8), each painted to `<shot>-NN.png`
+(`ratio` scales them). Every frame is painted first and encoded after the loop, so encoding does not
+widen the gaps; `<shot>.frames.txt` lists each frame's view size, `fullscreenProvider` and the
+fullscreen stage route's animation value (`stage=none`, `1.00`, or a fade in between). For the frames
+a transition draws, which a shot after `settle` never sees. Painted inside the app like every shot,
+so it shows Flutter's frames (a route fade, a step at the wrong size), not the OS window; a video
+texture may paint empty. `fleet/fs170_fullscreen.json` uses it.
+
+**`shot` crops** (#159 proof, 2026-11-22): `ratio` (pixel ratio, default 1) and `crops`, a map of
+region name to a list of targets (or `{targets, pad}`, pad default 12). Each region is the union of
+every on-stage match of its targets, padded and clamped, written in LOGICAL px of the shot to
+`<name>.crops.json` beside the PNG (null when nothing matched); `hold` and `drag_shots` pass both
+through to their own shots. A before|after sheet then cuts the part that matters from each frame
+(`type:NameColorEditor`, `type:ExpressionPanel` plus `type:_PreviewCard`, the rail's semantics)
+instead of shrinking whole windows to thumbnails. Copy the json files off with the PNGs.
+
+**`name_color`** (#140 review): `field` (`1:rrggbb[,rrggbb...]`) set on the profile draft as if
+picked; Settings > Profile's `text:Save` then saves it. The editor offers only its swatches and hue
+bar, so a reported colour such as #C92222 is reachable only this way.
+
+**`seed_sticker`** (`seed`) and **`seed_emote`** (`server`, `name`, a server we own) save a
+generated picture as Upload in the sticker tab and Server settings' Add emote do
+(`probe_link_seed.dart`), so a picker has a sticker and a server emote to hold without a file
+picker.
+
 **`drag_at`** (2026-09-24): `x`, `y`, `dx`, `dy`, `duration_ms` (default 400), `frames`. A timed drag
 (`tester.timedDragFrom`) from a fixed POINT rather than a target's centre, for gestures that care
 where they start: the iOS back swipe must begin in the 20 px strip on the screen's left edge. Also
@@ -308,6 +346,14 @@ scrim, which also works).
 
 ## Traps, each of which cost a run
 
+- **A second `enter_text` into the same field typed into nothing (fixed Nov 26, A16).** The
+  test binding asks for the keyboard only when `focusedEditable` changes, and on a live app no
+  mock text input clears it when the field loses focus (a button press), so typing into the field
+  it focused last went nowhere: F5 setup run 1's second friend request from an open Friends
+  manager "never left the node" (the field was empty and Send request returns silently on an empty
+  field). `enter_text` now resets `focusedEditable` first, so the field is focused again as a
+  click would. Also: with a dialog open, `semantics:Add friend` index 0 is the rail button under
+  the barrier (not hittable); tap the dialog's own tab instead.
 - **An in-app restart (`relaunchApp`, e.g. "Restart now" under Always relay calls) replays
   the peer's inbox** (t18, #146). The waiter relaunches the same probe exe with the same env,
   and the new probe re-runs `inbox.jsonl` from line 1: on 11-19 it re-toggled the setting and
@@ -364,6 +410,11 @@ scrim, which also works).
    the receiving peer never holds the label long enough for a `shot`. The label's placement is
    shot by `test/screenshots/typing_label_screenshot_test.dart` instead; a fleet scenario can only
    prove the idle case (nothing above the composer).
+11. **`open_channel` on a voice room only JOINS it (2026-11-22).** The sidebar's voice row joins on
+   the first tap and opens the room's stage (and its chat panel) only on a tap while joined, so the
+   main pane stays on the text channel and every wait for the room's chat times out. Open it twice
+   (`wait_for semantics:Leave the room` between, `type:CallStage` after), and again after Settings
+   closes: the shell goes back to the text channel it showed before.
 
 ## What the dump adds for a fleet
 
@@ -471,8 +522,8 @@ G1 friends + DM both ways; G2 b returns alone to a DM file, taps Download, the c
 offline sender, a returns and the bytes land with NO tap (the queued ask self-heals); G2b hover the
 row, `Stop waiting for this file` in the bar, the card is back to Download, ask again, re-queued;
 G3 a's own copy of file two is deleted from disk while a is closed, a returns, b's card reads
-`probe-a no longer has this file` (the chat-open sweep asks on its own under the default
-auto-download threshold, so the caption can appear BEFORE any tap: every download step waits for
+`probe-a no longer has this file` (the chat-open sweep asks on its own with auto-download
+on, the default, so the caption can appear BEFORE any tap: every download step waits for
 the control OR the caption); G4 the same round trip in #general with the channel wording; C the
 owner deletes the server. Files land on disk as `{file_id}.{ext}`, so copies are matched by
 size + SHA-256, never by name (the sender's `.stream_send_*.tmp` ciphertext has the right size and
@@ -533,8 +584,7 @@ widgets, not copy, wherever one exists:
   `type:_MemberRow` keyed `member:<master>`; device rows `type:_DeviceRow`.
 - link: 10-char code regex `([A-Z2-9](?: [A-Z2-9]){5} - [A-Z2-9](?: [A-Z2-9]){3})`, prompt
   `Add this device?` / `Add device`; destroy-everywhere also types the fixture phrase.
-- GIFs: `semantics:Emoji, GIFs and stickers` then `semantics:GIFs`; `reveal` a `type:_GifCell` index before its tap (the masonry fills column by column and the trending feed changes daily, so a tall first GIF puts index 1 under the panel's fold); a channel's Public
-  switch: Server settings > Channels > `semantics:<name>. Open its settings` > `semantics:Public`.
+- GIFs: `semantics:Emoji, GIFs and stickers` then `semantics:GIFs`; `reveal` a `type:_GifCell` index before its tap (the masonry fills column by column and the trending feed changes daily, so a tall first GIF puts index 1 under the panel's fold).
 - An edited message is ONE text `body (edited)`: wait with `contains:`, and a reply's quote
   repeats the original, so `contains:` on it hits the quote first.
 
@@ -549,7 +599,7 @@ wait `text:Waiting to join your identity`. a is asked (`text:A device wants to j
 `dialog > text:Later`) and Devices shows a `text:Waiting` row. The toggle sits under
 Security > `semantics:Show advanced settings` (collapsed again every time the page is
 left), `semantics:Let restored backups join on their own`, phrase into
-`dialog > hint:The 12 or 24 words, in order`, `dialog > text:Turn off` / `Turn on`. The
+`dialog > hint:Your 24 words, in order`, `dialog > text:Turn off` / `Turn on`. The
 relay keeps every recovery shown, so a later run on the same fixture starts from that
 state: `-Onboard -Fresh` the peer first. Driver and the phone batches: `build/fleet_out/kept/session26/helpers` (gitignored).
 
@@ -582,11 +632,13 @@ needs "no contacts yet" cannot share fixtures with friend_dm. `Stop-Fleet` waits
 for killed instances to exit (a still-locked `messages.db` broke the next reset once).
 
 **The regression scenarios (session 24, `fleet/regress_*.json`).** `regress_channels` (a,b,c:
-rename and delete reaching members, edit/react/reply/delete in a channel, pin, @mention marker,
-public channel), `regress_social` (fresh: profile audience while a request is pending, nickname
+rename and delete reaching members, edit/react/reply/delete in a channel, pin, @mention marker),
+`regress_social` (fresh: profile audience while a request is pending, nickname
 claim + lookup, block/unblock), `regress_media` (fresh, `-StepTimeoutSeconds 300`: video,
-auto-download gate at Off, a 40 MB share-backed file, a `Voice message.ogg` attachment that
-goes out as a voice note), `regress_voice3` (three in a voice channel, one leaves, screen-share
+the auto-download switch turned off holding back a 6 MiB file until b taps Download, a 40 MiB
+file over the 34 MiB send limit that a's attach refuses with the "is too big to send" notice
+and that never reaches b, a `Voice message.ogg` attachment that goes out as a voice note and
+arrives with the switch still off), `regress_voice3` (three in a voice channel, one leaves, screen-share
 watch opt-in). Fixtures: `python scripts/make_regress_fixtures.py` (needs an ffmpeg with
 libx264 and libopus; `C:/ffmpeg/bin` has both). `regress_app_lock` is NOT in fleet_all and
 must not run on Vitalik's Windows account: the app lock's unlock secret lives in
@@ -666,6 +718,10 @@ pwsh scripts/fleet.ps1 -Stop
 
 **What differs, and only this:**
 
+- **A simulator keeps whatever app was installed last, from ANY tree.** A BEFORE run on Nov 22
+  drove the AFTER build that way (two trees, one `hollow-r`). `Test-PeerStaged` now compares the
+  installed app's `kernel_blob.bin` and `hollow_core` with this tree's build
+  (`$SimStampFiles`) and reinstalls a stale one, as the macOS backend restages a stale copy.
 - **One simulator per peer**, named `hollow-<peer>`, created on first use from the newest iOS
   runtime (`FLEET_SIM_DEVICE` picks the type, default iPhone 17 Pro). `Stop-Fleet` terminates
   the app in every `hollow-*` device and nothing else.
@@ -740,6 +796,13 @@ notification, banner or on-screen check on an iOS sim is therefore blind: prove 
 emulator (`fleet.ps1` installs with `adb install -g`, which pre-grants POST_NOTIFICATIONS) or by
 hand. Answering it would need a tap on the Simulator window (input injection on the host, not
 allowed) or a third-party tool writing the sim's private permission store.
+It bit again on Nov 21: `archive_unopened_mobile` Phase 3 ("a mention in #second shows the
+banner over #general") failed on an iPhone peer and read like a product bug. A-MENTION (Nov 26)
+logged the gate on both platforms: the iPhone took the mention (`mention=true`, not muted, not
+viewing) and routed it to the OS because `bg=true`, and `xcrun simctl io <udid> screenshot`
+showed the alert over the app; the Android emulator showed the banner over #general.
+`mention_banner_mobile.json` is that proof on its own (plain post: no banner, mention: banner,
+muted channel: silent), receiver `a` on Android (`FLEET_ANDROID_PEERS`).
 
 **File fixtures are read where the PEER runs (t18-archive, 2026-11-19).** `attach_file` and
 `arm_file_pick` open the path inside the app's process: an Android emulator cannot see a Mac
@@ -1086,6 +1149,14 @@ looks and shots answered normally. Each instance is launched with `-NSAppSleepDi
 peer's timers. A GUI session must still be logged in at the console (`stat -f %Su /dev/console`
 = jabun); after a reboot nobody is (untested here, treat it like the simulators: ask Vitalik to
 log in).
+**Contradicted 2026-11-25 (deck screenshots):** after ~20 min with no input the mini locked
+(`IOConsoleLocked` true) and all three macOS peers stopped answering steps (even `wait`), CPU ~1%,
+main thread idle; Android emulators kept going and `caffeinate -u` after the lock did not revive
+them. Start `caffeinate -dimsu` (kill by PID after) BEFORE a long macOS run.
+**Shots:** the probe window is not frameless, so the desktop top bar keeps the inset the real app
+reserves for the traffic lights (friend icon and tabs start ~136 px in at ratio 2). For
+presentation shots, shift that left group to mirror the right margin and fill the bar colour
+(`#0B0C10`, flat).
 
 **Measured on the M4 mini (2026-10-09, session 43):**
 
@@ -1142,6 +1213,8 @@ answers with the reason toast, b hangs up and a's strip goes. 29 steps, 54 s, gr
   animation, so `wait_for gone text:Accept` fails on a device that really stopped ringing. The
   provider snapshot carries `callStatus` (idle / ringing / connecting / active) and
   `callElsewhere` (what a sibling is in: call / voice / meeting, or empty): wait on those.
+  `callSpeakerOn` (bool, #154) says whether the DM call is hands-free (speaker, or a headset
+  that beat it); `fleet/c154_speaker_default_mobile.json` (iOS peers j,k) waits on it.
 - **A Data sent dialog left open covers the incoming card**: tap `text:Done` after a link before
   anything rings, or the Accept tap reports "clipped, covered, or not hit-testable".
 - **Mixed desktop + phone identity** (driven by hand the same day, green): Windows a shows a code
@@ -1350,6 +1423,14 @@ Linux and the macOS desktop: pause/resume (`kill`) and the proxy route only; bac
   (`FLUTTER_RUNNER_WIN32_WINDOW`, `EnumWindows`). A minimized probe keeps drawing and stays
   `resumed` (no focus change, no engine lifecycle edge), so the probe delivers the edge a
   person's focus would make.
+- **A WINDOW share never starts on the Windows fleet; screens do (2026-11-29).** libwebrtc's
+  window capturer starts only after `FocusOnSelectedSource()` (`BringWindowToTop` +
+  `SetForegroundWindow` on the picked window, `RTCDesktopCapturerImpl::Start`), and a hidden,
+  task-launched peer driven by synthetic input may never set the foreground, so getDisplayMedia
+  fails with `desktop capture failed to start!` (a's log: `[HOLLOW-VC] Share capture did not
+  open`), Share audio on or off. A person's click on Share makes Hollow the foreground process, so
+  the app is unaffected. Fleet scenarios share `Screen 1` (a source switch = a new capture of
+  Screen 1); a test window is never worth it (a raise would also take the PC owner's foreground).
 - **A step's `peer` field is the routing key and never reaches the app** (`Send-FleetStep`
   strips it): the session ops name the other identity `contact`.
 - **The iOS Simulator and the desktops share their host's network stack**, so `net_off` there
@@ -1369,7 +1450,9 @@ or `inactive` only, the others stop the frames the probe answers with), `clock`,
 (`request`/`accept` through the provider), `autoreply` (answers `ping:` DMs with `pong:`),
 `health` (time to `connected`, then a DM round trip through an autoreplying friend, with
 device epochs), `stream_start` / `stream_stop` / `stream_stats` (a counted `soak:<tag>:<n>`
-DM stream; received = the DATABASE, where every delivery path ends).
+DM stream; received = the DATABASE, where every delivery path ends), `call_rebuild` (the
+live DM call rebuilds its media session the way a link lost past its hold does, since no run
+may cut a real network; `t7_dm_call_direct`).
 
 - `scripts/fleet_time_to_healthy.ps1 -Peers e,f -Trip background|net|pause -Repeats N
   [-Befriend]`: the first peer is sent away and back N times, p50/p95 of back-to-connected and
@@ -1556,7 +1639,24 @@ FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Stop -Peers e,windo
   Windows PowerShell 5.1 like the whole Windows fleet) starts through a one-shot scheduled task
   (`schtasks /create /it /sc once`, run, deleted at once) that runs `wscript` on a `start.vbs`
   with window style 0: it lands in Vitalik's desktop session 1, hidden, exactly where a fleet the
-  PC started itself runs, and its `FLEET_*` variables come from `env.txt`.
+  PC started itself runs, and its `FLEET_*` variables come from `env.txt`. The server runs under
+  `cmd /c` with its output in the agent log, and each Windows peer `AttachConsole`s to that hidden
+  console (`windows/runner/main.cpp`), so a debug peer's stderr lines go there.
+- **The agent runs at Normal priority (Dec 3, rt-stall).** A schtasks task runs at priority 7
+  (BelowNormal CPU class, Low I/O, memory priority 2), and every peer and build the server started
+  inherited it. The PC's CPU is hybrid (i7-13620H: 6 performance + 4 efficiency cores), and Windows
+  throttled the BelowNormal peers (a flat ceiling near 3.6 cores, the efficiency cores' count; which
+  cores ran them was not measured): a peer sharing Screen 1 used 3.6 cores instead of 0.9, with 10
+  to 15 threads Ready on a host 24% busy, and its tokio runtime and Dart
+  stalled 2 to 76 s (`[SENTINEL] runtime starvation`), failing i15 share steps. Peers set to Normal,
+  or opted out of power throttling, ran the same 6-minute share with no stall, and so did a run
+  with the agent fix and the sharer minimized for 4 of those minutes (share audio's worst arrival
+  gap at the watcher 6.8 s before, 32 ms after). So
+  `fleet_remote_agent.ps1` raises itself to Normal at start and logs it (`serving ... priority
+  Normal`); I/O and memory priority stay low (no effect seen). A stall on a Windows peer: read that
+  agent log line first, then thread states (`Get-Process` `.Threads`, `ThreadState` Ready = waiting
+  for a core) rather than a debugger: `cdb -pvr` on a peer takes 5 to 140 s and its load stretches
+  the stalls it is meant to catch.
 - **Never the foreground on the PC either.** A sampler in session 1 logged
   `GetForegroundWindow` every 150 ms through two full proofs (build, onboarding, friend_dm) and
   a `-Live`/`look`/`-Stop`: it never named a Hollow or fleet process (VS Code, then no foreground
@@ -1778,3 +1878,33 @@ Traps:
   void.
 - **Production cleanup** after a leak (a server or identity left there) is the lead's call; never
   run `fleet_relay_restart -AllowProduction` against it as a fix.
+
+## Strangers are relayed by default (HOL-SEC-237, t7-ip, 2026-11-27)
+
+Since HOL-SEC-237 a leg between two people who are not friends is relay-only on both ends
+unless each turned on Settings > Security > "Direct connections with non-friends". Fresh
+fleet peers are strangers, so a room or meeting of fresh peers says **Relayed**, never
+Direct, and no stranger serves as a forwarder for another (friends do, with no toggle). A
+scenario that needs direct legs between strangers turns the toggle on for every peer first,
+outside a call, so no restart dialog appears (`t14_route_badge_vc`, `t14_route_badge_mobile` do);
+friends (`t14_route_badge_dm`) need nothing. `t7_nonfriend_relay_vc` is the proof: three
+strangers in a room all say Relayed, then a and b befriend, rejoin and say Partly relayed
+while c still says Relayed. It needs the test relay's TURN (`hollowtest.duckdns.org`); a
+relay without TURN leaves strangers with no leg at all.
+
+## Leak soaks: `mem` and `voice_pref` (#176, 2026-11-28)
+
+- **`mem`** answers `mem {json}`: `rssMb`/`maxRssMb` (ProcessInfo), the Dart heap of every
+  isolate from the probe's OWN VM service after a GC (`heapUsedMb`, `heapCapMb`, `externalMb`;
+  `gc: false` skips the collection), `classes: N` = the top N Dart classes by retained bytes
+  (`name:instances:bytes`, the diff that names a Dart-side leak), and in a voice room `voice.legs`
+  = per leg `{transceivers, audioSenders, inAudioBytes}` (`VoiceChannelService.debugMediaCensus`;
+  `inAudioBytes` = inbound audio bytes so far, rising = the peer's voice still arrives). Native growth
+  = RSS minus the Dart heap.
+- **`voice_pref`** sets a voice setting through the same notifier the Settings page writes:
+  `key` = `noise_ai` | `noise_engine` (`rnnoise`/`dfn3`) | `enhance_strength` (percent) |
+  `mic_gain` | `enhance` | `enhance_dynamic`.
+- Several fleets in ONE worktree share its peer registry: letters registered as `windows:a..c`
+  route a bare `a` to the PC even under `FLEET_BACKEND=macos`. Give each concurrent fleet its own
+  letters, or run them one after another.
+

@@ -61,6 +61,21 @@ struct ReportsState {
     bool dirty = false;
     // One log line per unwritable path, not one every flush.
     bool save_failed_logged = false;
+    // The file at file_path is one this relay read or wrote, so a save may keep it as
+    // the backup; a damaged or foreign file never becomes one.
+    bool file_is_ours = false;
+
+    // Flush cadence. Any member can file reports at line rate and every save rewrites the
+    // whole file on the event loop, so the gap after a write grows with its size: disk and
+    // loop time stay near FLUSH_BYTES_PER_SEC however hard the table is driven, and a flood
+    // can at most slow every report's save back to the five-minute ceiling.
+    static constexpr uint64_t FLUSH_MIN_GAP_MS = 2000;
+    static constexpr uint64_t FLUSH_MAX_GAP_MS = 300000;
+    static constexpr size_t FLUSH_BYTES_PER_SEC = 512 * 1024;
+    // Monotonic ms of the last write tried, and its size; none yet while writes_tried is 0.
+    uint64_t last_write_ms = 0;
+    size_t last_write_bytes = 0;
+    size_t writes_tried = 0;
 
     // Only in memory and the restart snapshot (snapshot_codec.h), never on a disk, so
     // a copy of the disk cannot test a guessed pair; never logged.
@@ -79,11 +94,17 @@ struct ReportsState {
 
     // A fresh key unless one was adopted. Fingerprints made under another secret or
     // before the salt existed are dropped, counts kept. A key file an older relay left
-    // beside the reports is zeroed and removed, never read.
+    // beside the reports is zeroed and removed, never read. A damaged file is kept aside
+    // and the backup written over it before this returns; a missing one is the operator's
+    // reset and takes the backup with it.
     bool load_from_file(const std::string& path);
-    // Atomic write (tmp + rename); no-op unless dirty. Keeps dirty set on
-    // failure so the next flush retries.
+    // Atomic write (tmp + rename), keeping the file it replaces as `<file>.bak` when that
+    // file is ours; no-op unless dirty. Keeps dirty set on failure so the next flush retries.
     void save_if_dirty();
+    // save_if_dirty once the gap after the last write tried has passed; `now_ms` monotonic.
+    void flush_if_due(uint64_t now_ms);
+    static uint64_t flush_gap_ms(size_t bytes);
+    static std::string backup_path_for(const std::string& reports_path) { return reports_path + ".bak"; }
     // The categories a client may file. "blocked" is the count a block sends:
     // like every other category it adds to the blocked person's total only, so
     // the relay never holds anyone's block list.
@@ -109,6 +130,11 @@ struct ReportsState {
     static bool is_fingerprint(const std::string& key);
 
 private:
+    enum class Read { Missing, Damaged, Loaded };
+    // Applies one file; a Damaged read leaves the tables empty.
+    Read read_file(const std::string& path, size_t& dropped);
+    void clear_tables();
+    bool write_file(bool keep_backup);
     void ensure_key();
     // Names the secret in the reports file without revealing it, so a file
     // paired with a different secret is detected on load.

@@ -5,10 +5,10 @@ import 'dart:typed_data';
 /// end up inside a temp file name, so the parser IS the gate: anything outside
 /// the characters our own ids use is a hostile frame, and a `/../` there
 /// escapes the files directory on Windows, which normalises paths lexically
-/// before the filesystem sees them. Own ids are file and shard stream ids,
-/// `hex:index` share chunks, and `link_<code>` snapshots. Mirrors `parse_id` in
-/// `ws_stream_transfer.rs`.
-final RegExp _wireTransferIdPattern = RegExp(r'^[A-Za-z0-9:_-]{1,64}$');
+/// before the filesystem sees them. Own ids are file and shard stream ids and
+/// `link_<code>` snapshots; a colon is refused because it names an NTFS
+/// alternate data stream. Mirrors `parse_id` in `ws_stream_transfer.rs`.
+final RegExp _wireTransferIdPattern = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
 
 /// A file or shard stream id: 64 lowercase hex, one per transfer
 /// (`file_stream_id` / `shard_stream_id` in Rust).

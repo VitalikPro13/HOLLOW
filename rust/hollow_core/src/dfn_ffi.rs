@@ -16,12 +16,21 @@
 
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use hollow_dfn::{AdaptStatus, Adapter, EngineKind, FRAME};
 
 /// Bump on ANY signature/semantic change; ports refuse to bind on mismatch.
 pub const HOLLOW_DFN_ABI_VERSION: u32 = 3;
+
+/// Engines created and not yet freed, logged on every create and free so a log
+/// shows whether an engine swap left the old one behind (#176).
+static LIVE_ENGINES: AtomicUsize = AtomicUsize::new(0);
+
+/// Engines alive right now (created through this ABI, not yet freed).
+pub fn live_engines() -> usize {
+    LIVE_ENGINES.load(Ordering::Relaxed)
+}
 
 /// Sentinel bit-pattern for "no pending value", a quiet NaN never passed as a real
 /// parameter.
@@ -65,8 +74,9 @@ pub extern "C" fn hollow_dfn_create_engine(engine: i32) -> *mut c_void {
         Ok(Ok(adapter)) => {
             // Success is LOGGED on purpose: "engine silently working" and "engine
             // silently absent" must never look the same in hollow_debug.log.
+            let live = LIVE_ENGINES.fetch_add(1, Ordering::Relaxed) + 1;
             crate::hollow_log!(
-                "[dfn] engine {kind:?} ready in {} ms",
+                "[dfn] engine {kind:?} ready in {} ms (live engines {live})",
                 t0.elapsed().as_millis()
             );
             Box::into_raw(Box::new(DfnHandle {
@@ -225,6 +235,8 @@ pub unsafe extern "C" fn hollow_dfn_free(handle: *mut c_void) {
         return;
     }
     drop(unsafe { Box::from_raw(handle as *mut DfnHandle) });
+    let live = LIVE_ENGINES.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
+    crate::hollow_log!("[dfn] engine freed (live engines {live})");
 }
 
 // Android JNI bridge for com.cloudwebrtc.webrtc.audio.DfnBridge. That Java class

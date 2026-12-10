@@ -4,6 +4,10 @@
 // FLUTTER_BUILD_NAME/NUMBER for the two extensions, whose versions follow the app.
 #include? "Generated.xcconfig"
 HOLLOW_BUNDLE_ID = com.anonlisten.hollow
+// The team that owns the production ids.
+// The app and both extensions sign with it; LocalSigning.xcconfig may
+// override it for the app.
+HOLLOW_DEVELOPMENT_TEAM = XMTJT2AV6F
 HOLLOW_APP_GROUP = group.$(HOLLOW_BUNDLE_ID)
 HOLLOW_DISPLAY_NAME = Hollow
 HOLLOW_URL_SCHEME = hollow

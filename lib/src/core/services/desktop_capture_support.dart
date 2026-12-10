@@ -1,7 +1,11 @@
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+
+import 'x11_window_owner.dart';
 
 /// Which desktop capture source types the CURRENT session can actually produce.
 ///
@@ -55,6 +59,60 @@ class DesktopCaptureSupport {
     _portalGeneration++;
     portalGrantLikely = false;
   }
+
+  /// Whether [source] is one of Hollow's own windows, which the picker never
+  /// offers: its share audio would carry Hollow itself (the call's voices, a
+  /// watched share's sound). A window source's id is its handle on Windows and
+  /// its X11 window id on Linux; the capturer refuses such a window as well.
+  static bool isOwnWindow(DesktopCapturerSource source) {
+    if (source.type != SourceType.Window) return false;
+    final own = debugOwnPid ?? pid;
+    if (source.pid != 0 && source.pid == own) return true;
+    final id = int.tryParse(source.id);
+    if (id == null || id <= 0) return false;
+    final owner = (debugWindowPidOf ?? _windowPidOf)(id);
+    return owner != 0 && owner == own;
+  }
+
+  /// Test seams for [isOwnWindow]: this process's id and a window's owner.
+  @visibleForTesting
+  static int? debugOwnPid;
+  @visibleForTesting
+  static int Function(int hwnd)? debugWindowPidOf;
+
+  /// Test seam for the Linux owner lookup alone (an X11 window id to its
+  /// `_NET_WM_PID`).
+  @visibleForTesting
+  static int Function(int xid)? debugX11WindowPid;
+
+  static int Function(int, Pointer<Uint32>)? _getWindowThreadProcessId;
+  static bool _lookedUp = false;
+
+  static int _windowPidOf(int id) => switch (defaultTargetPlatform) {
+        TargetPlatform.windows => _win32WindowPid(id),
+        TargetPlatform.linux => (debugX11WindowPid ?? X11WindowOwner.pidOf)(id),
+        _ => 0,
+      };
+
+  static int _win32WindowPid(int hwnd) {
+    if (!Platform.isWindows) return 0;
+    if (!_lookedUp) {
+      _lookedUp = true;
+      try {
+        _getWindowThreadProcessId = DynamicLibrary.open('user32.dll')
+            .lookupFunction<Uint32 Function(IntPtr, Pointer<Uint32>),
+                int Function(int, Pointer<Uint32>)>('GetWindowThreadProcessId');
+      } catch (_) {}
+    }
+    final fn = _getWindowThreadProcessId;
+    if (fn == null) return 0;
+    final out = calloc<Uint32>();
+    try {
+      return fn(hwnd, out) == 0 ? 0 : out.value;
+    } finally {
+      calloc.free(out);
+    }
+  }
 }
 
 /// Our own share's capture and self-preview, shared by voice channels and
@@ -95,9 +153,11 @@ class ShareCapture {
       });
     } else {
       // A Wayland portal-first share MUST NOT re-enumerate: enumerating here
-      // would pop an extra xdg-desktop-portal dialog.
+      // would pop an extra xdg-desktop-portal dialog. A re-list only: a full
+      // listing also captures a thumbnail of every source, and on Windows the
+      // platform thread waits behind those (#172: minutes, while sharing).
       if (!DesktopCaptureSupport.isPortalSourceId(sourceId)) {
-        await desktopCapturer.getSources(
+        await desktopCapturer.updateSources(
           types: DesktopCaptureSupport.sourceTypes,
         );
       }
@@ -125,6 +185,24 @@ class ShareCapture {
     }
   }
 
+  /// The video track ids of the shares we are sending now, desktop or phone,
+  /// by owner; a call recording films one and follows it when the source
+  /// changes (#171, #172).
+  static final OwnShares ownShares = OwnShares._();
+
+  /// Called by [owner] whenever its live capture stream changes; null = it
+  /// shares nothing now. Never touches another owner's share.
+  static void noteOwnShare(ShareOwner owner, MediaStream? capture) {
+    String? id;
+    try {
+      final tracks = capture?.getVideoTracks() ?? const <MediaStreamTrack>[];
+      id = tracks.isEmpty ? null : tracks.first.id;
+    } catch (_) {
+      id = null;
+    }
+    ownShares.note(owner, id);
+  }
+
   static RTCVideoRenderer newPreview() =>
       debugRenderer?.call() ?? RTCVideoRenderer();
 
@@ -149,4 +227,29 @@ class ShareCapture {
       await capture.dispose();
     } catch (_) {}
   }
+}
+
+/// Who sends a share of ours: a voice room or meeting, or a DM call.
+enum ShareOwner { room, dmCall }
+
+/// Our live shares' video track ids, one per owner, so one owner ending (a DM
+/// ring cleaned up while a room share runs) never ends another's.
+class OwnShares extends ChangeNotifier {
+  OwnShares._();
+  final Map<ShareOwner, String> _tracks = {};
+
+  /// The owner whose share went live last; null while we share nothing.
+  ShareOwner? get newest => _tracks.isEmpty ? null : _tracks.keys.last;
+
+  String? trackOf(ShareOwner? owner) => owner == null ? null : _tracks[owner];
+
+  void note(ShareOwner owner, String? trackId) {
+    if (_tracks[owner] == trackId) return;
+    _tracks.remove(owner);
+    if (trackId != null) _tracks[owner] = trackId;
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  void debugReset() => _tracks.clear();
 }

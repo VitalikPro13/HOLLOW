@@ -15,6 +15,7 @@ Traces to:   session 31 follow-up b (a peer that left while watching and forward
              skipped its mesh teardown)
 Attacker:    a voice channel member whose share we watched
 Found:       2026-10-03 (follow-up b, fleet)
+Affected:    0.7.0 to 0.11.1
 ```
 
 ## Description

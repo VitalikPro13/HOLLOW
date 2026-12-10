@@ -27,7 +27,7 @@ fn s5_wants_blob_needs_the_floor_a_dm_a_whole_file_and_our_node() {
     let store = crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
     note_relay_floor(d, Some(V4_FLOOR));
     // No node configured: never, whatever else holds.
-    assert!(wants_blob(&store, "12D3KooWs5Master", d, true, false, 10).is_none());
+    assert!(wants_blob(&store, "12D3KooWs5Master", d, true, 10).is_none());
     note_relay_floor(d, None);
 }
 

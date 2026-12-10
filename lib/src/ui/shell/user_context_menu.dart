@@ -20,7 +20,6 @@ import 'package:hollow/src/core/providers/verified_peers_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/role_hierarchy.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
-import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/call/call_actions.dart';
@@ -124,8 +123,9 @@ List<HollowMenuEntry> userMenuEntries({
 
   final profile = menuRef.watch(profileProvider.select((p) => p[master]));
   final localNick = menuRef.watch(localNicknameProvider)[master];
-  final name = serverDisplayNameForPeer(profile, master,
-      nickname: nickname ?? '');
+  final name = nickname == null && serverId != null
+      ? menuRef.serverName(serverId, master)
+      : serverDisplayNameForPeer(profile, master, nickname: nickname ?? '');
 
   final entries = <HollowMenuEntry>[];
 
@@ -134,6 +134,7 @@ List<HollowMenuEntry> userMenuEntries({
   if (surface == UserMenuSurface.voice && !isSelf) {
     entries.add(HollowMenuCustom(
       _PeerVolumeRow(peerId: routablePeerId ?? peerId),
+      alignToRows: true,
     ));
     entries.add(const HollowMenuDivider());
   }
@@ -458,7 +459,6 @@ class _PeerVolumeRowState extends ConsumerState<_PeerVolumeRow> {
       value: '${(_volume * 100).round()} percent',
       child: Row(
         children: [
-          const SizedBox(width: HollowSpacing.xs),
           Icon(LucideIcons.volume2, size: 14, color: hollow.textSecondary),
           Expanded(
             child: HollowSlider(
@@ -482,7 +482,6 @@ class _PeerVolumeRowState extends ConsumerState<_PeerVolumeRow> {
               textAlign: TextAlign.right,
             ),
           ),
-          const SizedBox(width: HollowSpacing.xs),
         ],
       ),
     );

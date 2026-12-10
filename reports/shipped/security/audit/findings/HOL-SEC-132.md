@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   phase E+F mls C-MLS-01; design D principle 2; variant of HOL-SEC-042
 Attacker:    P-05 member
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    none (caught before release)
 ```
 
 ## Description

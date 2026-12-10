@@ -14,6 +14,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-25; RESUMABLE_SESSIONS_PLAN.md section 4 ("a session flood from one address")
 Attacker:    any authenticated socket; for the table, an attacker holding many address blocks
 Found:       2026-10-07 (wave 2 bounds review, measured with relay-uws/bench/session_cost.cpp)
+Affected:    none (caught before release)
 ```
 
 ## Description

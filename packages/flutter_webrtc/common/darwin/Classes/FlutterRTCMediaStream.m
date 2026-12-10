@@ -7,6 +7,9 @@
 #import "VideoProcessingAdapter.h"
 #import "LocalVideoTrack.h"
 #import "LocalAudioTrack.h"
+#if TARGET_OS_OSX
+#import "MacAdmDevices.h"
+#endif
 
 @implementation RTCMediaStreamTrack (Flutter)
 
@@ -150,8 +153,12 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
       rtcConstraints = [self parseMediaConstraints:[self defaultAudioConstraints]];
   }
 
-#if !defined(TARGET_OS_IPHONE)
-  if (audioDeviceId != nil) {
+#if TARGET_OS_OSX
+  // Hollow fork: TargetConditionals defines TARGET_OS_IPHONE (as 0) on macOS,
+  // so a guard testing whether it is defined never compiled this in and the
+  // picked mic was never applied. No id leaves the module's mic as it is
+  // (a settings probe asks for plain audio mid-call).
+  if (audioDeviceId.length > 0) {
     [self selectAudioInput:audioDeviceId result:nil];
   }
 #endif
@@ -749,16 +756,21 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
 
 - (void)selectAudioInput:(NSString*)deviceId result:(FlutterResult)result {
 #if TARGET_OS_OSX
+  // Hollow fork: Dart names the CoreAudio UID; the module takes its own id,
+  // refuses a change while recording and forgets it with its last peer
+  // connection, so MacAdmDevices maps, restarts and remembers the pick.
+  // The move runs off the platform thread (it blocks on the device).
   RTCAudioDeviceModule* audioDeviceModule = [self.peerConnectionFactory audioDeviceModule];
-  NSArray* inputDevices = [audioDeviceModule inputDevices];
-  for (RTCIODevice* device in inputDevices) {
-    if ([deviceId isEqualToString:device.deviceId]) {
-      [audioDeviceModule setInputDevice:device];
-      if (result)
-        result(nil);
-      return;
-    }
-  }
+  [MacAdmDevices pickInput:deviceId
+                        on:audioDeviceModule
+                completion:^(BOOL ok) {
+                  if (!result) return;
+                  result(ok ? nil
+                            : [FlutterError errorWithCode:@"selectAudioInputFailed"
+                                                  message:@"Error: the device did not take"
+                                                  details:nil]);
+                }];
+  return;
 #endif
 #if TARGET_OS_IPHONE
   RTCAudioSession* session = [RTCAudioSession sharedInstance];
@@ -786,15 +798,17 @@ typedef void (^NavigatorUserMediaSuccessCallback)(RTCMediaStream* mediaStream);
 
 - (void)selectAudioOutput:(NSString*)deviceId result:(FlutterResult)result {
 #if TARGET_OS_OSX
+  // Hollow fork: as selectAudioInput (UID mapping, restart while playing).
   RTCAudioDeviceModule* audioDeviceModule = [self.peerConnectionFactory audioDeviceModule];
-  NSArray* outputDevices = [audioDeviceModule outputDevices];
-  for (RTCIODevice* device in outputDevices) {
-    if ([deviceId isEqualToString:device.deviceId]) {
-      [audioDeviceModule setOutputDevice:device];
-      result(nil);
-      return;
-    }
-  }
+  [MacAdmDevices pickOutput:deviceId
+                         on:audioDeviceModule
+                 completion:^(BOOL ok) {
+                   result(ok ? nil
+                             : [FlutterError errorWithCode:@"selectAudioOutputFailed"
+                                                   message:@"Error: the device did not take"
+                                                   details:nil]);
+                 }];
+  return;
 #endif
 #if TARGET_OS_IPHONE
   RTCAudioSession* session = [RTCAudioSession sharedInstance];

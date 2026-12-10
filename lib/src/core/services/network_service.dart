@@ -42,6 +42,14 @@ class NetworkService {
     linkPreview: linkPreview,
   );
 
+  /// A new message id for a DM to [peerId] (the friend's master id): only our
+  /// identity can carry it there. Throws while the node is not running.
+  String mintDmMessageId(String peerId) => ffi.mintDmMessageId(peerId: peerId);
+
+  /// A new message id for a post in this channel; only our identity can carry it.
+  String mintChannelMessageId(String serverId, String channelId) =>
+      ffi.mintChannelMessageId(serverId: serverId, channelId: channelId);
+
   Future<void> joinRoom({required String roomCode}) =>
       ffi.joinRoom(roomCode: roomCode);
 

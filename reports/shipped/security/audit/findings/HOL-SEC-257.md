@@ -2,7 +2,8 @@
 
 ```
 ID:          HOL-SEC-257
-Status:      Fixed in the 0.15 history epic (embargoed, unreleased)
+Status:      Fixed in the 0.15 history epic (embargoed, unreleased); moot since 0.14.4,
+             which removed public channels and the guest view (HOL-SEC-272)
 Severity:    Medium (Impact M: the guest's event loop stalls for seconds per page,
              so its node stops reading and sending until the page is done;
              Exploitability M: needs only a device that can reach the guest room of a

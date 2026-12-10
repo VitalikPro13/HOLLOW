@@ -193,12 +193,18 @@ void main() {
     // `BLOCKED VC SDP offer from non-participant`, permanently silent channel.
     // Behaviour is pinned by `vc_reconnecting_peer_can_receive_signals_again`
     // in the harness (verified to FAIL when this block is disabled).
+    // The resumed-session twin is pinned by
+    // `vc_seat_returns_after_a_resumed_session`.
     final swarm = _read('rust/hollow_core/src/node/swarm.rs');
-    final announce = swarm.indexOf('Re-announcing our presence');
+    final joined = swarm.indexOf('WsEvent::PeerJoined { room, peer_id } =>');
+    expect(joined, greaterThan(-1),
+        reason: 'the PeerJoined arm moved; re-point this guard.');
+    final announce = swarm.indexOf('reannounce_voice_seats(', joined);
     expect(announce, greaterThan(-1),
         reason: 'the voice presence re-announce is gone. Without it a peer '
             'that reconnects can send VC signals but never receive them.');
-    final isNewGuard = swarm.indexOf('let is_new = synced_peers.insert');
+    final isNewGuard =
+        swarm.indexOf('let is_new = synced_peers.insert', joined);
     expect(isNewGuard, greaterThan(-1),
         reason: 'the is_new guard moved; re-point this guard.');
     expect(announce, lessThan(isNewGuard),

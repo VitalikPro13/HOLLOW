@@ -208,13 +208,16 @@ async fn a_future_dated_reaction_is_refused_live_and_by_sync() {
         post(&s, t - 60 * MIN, "t9-l", "a post");
     }
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    // A post's live change is judged against our copy of the server (HOL-SEC-272).
+    let state = crate::node::message_ops::test_member_state(SID, CID, &r.peer_id());
+    let st = &state;
     let live = |emoji: &'static str, ts: i64, frame: i64| {
         let (sig, pk) = sign_message(&r, &pk_b64(&r), &format!("reaction:t9-l:{emoji}:{ts}"));
         let (tx, path, pass, rp) = (tx.clone(), path.clone(), pass.clone(), r.peer_id());
         let kp = reactor();
         async move {
             crate::node::message_ops::handle_envelope_add_reaction(
-                &tx, &kp, None, &rp, "t9-l".into(), emoji.into(), ts, sig, pk,
+                &tx, &kp, Some(st), &rp, "t9-l".into(), emoji.into(), ts, sig, pk,
                 Some(SID.into()), Some(CID.into()), None, StampLimit::live(frame), &path, &pass,
             ).await;
         }
@@ -738,7 +741,7 @@ fn a_skipped_gap_span_echoes_not_compared() {
     }
     let mut req = ask_of(&m);
     if let HavenMessage::ChannelSyncRequest { gap, .. } = &mut req {
-        *gap = Some(GapDigest { from: 0, until: t, days: Vec::new() });
+        *gap = Some(GapDigest { rows_from: None, from: 0, until: t, days: Vec::new() });
     }
     let (_, _, gap_seen, _) = page_of(answer_request(&h, &req));
     assert_eq!(gap_seen, None, "a refused span echoed a compare");
@@ -829,7 +832,7 @@ fn a_full_compare_map_evicts_the_heaviest_asker() {
 }
 
 fn digest(days: &[(i64, u32, u64)]) -> GapDigest {
-    GapDigest { from: 0, until: 10 * DAY, days: days.iter().map(|&(d, n, h)| GapDay { d, n, h }).collect() }
+    GapDigest { rows_from: None, from: 0, until: 10 * DAY, days: days.iter().map(|&(d, n, h)| GapDay { d, n, h }).collect() }
 }
 
 #[test]
@@ -1034,7 +1037,8 @@ fn every_change_intake_names_its_limit() {
     // `dm_sync.rs` (HOL-SEC-247), which judges every synced item by it.
     assert_eq!(body.matches("StampLimit::stored").count(), 0, "a live swarm arm judges a change by the stored limit");
     assert!(include_str!("dm_sync.rs").contains("let limit = StampLimit::stored_now();"), "the DM sync landing lost its stored limit");
-    assert_eq!(body.matches("StampLimit::live(frame_ts_ms)").count(), 16, "a live change arm lost (or gained) its frame limit: update this count with the arm");
+    // 12 since 0.14.4 removed the four public-channel change arms (HOL-SEC-272).
+    assert_eq!(body.matches("StampLimit::live(frame_ts_ms)").count(), 12, "a live change arm lost (or gained) its frame limit: update this count with the arm");
     let ops = source(include_str!("message_ops.rs"));
     assert!(ops.contains("Some(sealed_at), StampLimit::live(sealed_at),"), "the live card lost its frame limit");
 }
@@ -1298,14 +1302,14 @@ fn a_change_echo_settles_only_days_of_the_digest_we_sent() {
 #[test]
 fn a_change_echo_past_its_digest_span_is_read_as_none() {
     use crate::node::channel_asks::{echo_fits, ECHO_DAYS_MAX};
-    let span = GapDigest { from: 10 * DAY, until: 40 * DAY, days: vec![GapDay { d: 12, n: 1, h: 1 }] };
+    let span = GapDigest { rows_from: None, from: 10 * DAY, until: 40 * DAY, days: vec![GapDay { d: 12, n: 1, h: 1 }] };
     let day = |d| GapDay { d, n: 1, h: 7 };
     assert!(echo_fits(&span, &[day(10), day(12), day(39)]), "an honest echo was refused");
     assert!(!echo_fits(&span, &[day(9)]), "a day before the span fit");
     assert!(!echo_fits(&span, &[day(40)]), "a day past the span fit");
     assert!(!echo_fits(&span, &[day(12), day(11)]), "an echo out of order fit");
     assert!(!echo_fits(&span, &[day(12), day(12)]), "a day echoed twice fit");
-    let wide = GapDigest { from: 0, until: 1000 * DAY, days: vec![] };
+    let wide = GapDigest { rows_from: None, from: 0, until: 1000 * DAY, days: vec![] };
     let long: Vec<GapDay> = (0..=ECHO_DAYS_MAX as i64).map(day).collect();
     assert!(!echo_fits(&wide, &long), "an echo past a month fit");
     // Through hear_compares: an echo that does not fit settles nothing and stamps nothing.
@@ -1393,35 +1397,6 @@ fn an_honest_page_of_busy_posts_fits_the_receivers_budget() {
         let end = if newest_first { "t9-busy-099" } else { "t9-busy-000" };
         assert!(mids.contains(&end), "the page left out the end its walk starts from (newest_first {newest_first})");
     }
-}
-
-/// F4 (HOL-SEC-257): a stranger's public page to a guest is bounded before any check:
-/// past PAGE_ITEMS_MAX it is refused whole, else capped as a member's page is.
-#[test]
-fn a_guests_public_page_is_bounded_before_any_check() {
-    use crate::node::sync_handler::{bound_guest_page, item_checks, ITEM_REACTIONS_MAX, PAGE_ITEMS_MAX, PAGE_VERIFY_BUDGET};
-    let s = open();
-    let t = now();
-    post(&s, t - 60 * MIN, "t9-guest", "a public post");
-    let r = reactor();
-    let one = signed_react(&r, "reaction", "t9-guest", "👍", t - MIN, &r.peer_id());
-    let item = item_of(&s, "t9-guest", (0..2 * ITEM_REACTIONS_MAX).map(|k| padded_react(&one, "👍", t - MIN, &format!("p{k}"))).collect(), vec![]);
-    let mut many = vec![item_of(&s, "t9-guest", vec![], vec![]); PAGE_ITEMS_MAX + 1];
-    assert_eq!(bound_guest_page(&mut many), None, "a page past the item cap was judged");
-    let mut padded = vec![item; 4];
-    assert_eq!(bound_guest_page(&mut padded), Some(true), "a padded page was not cut");
-    assert!(padded.iter().map(item_checks).sum::<usize>() <= PAGE_VERIFY_BUDGET);
-    assert!(padded.iter().all(|m| m.reactions.len() <= ITEM_REACTIONS_MAX));
-    let mut honest = vec![item_of(&s, "t9-guest", vec![one], vec![])];
-    assert_eq!(bound_guest_page(&mut honest), Some(false));
-    // The guest arm bounds its page before the first check.
-    let src = include_str!("swarm.rs").replace("\r\n", "\n");
-    let arm = &src[src.find("HavenMessage::PublicChannelSyncResponse { server_id, channel_id, messages, has_more, sender_cards }").expect("the guest arm")..];
-    let bound = arm.find("bound_guest_page(&mut messages)").expect("the guest arm bounds its page");
-    // The wire items are copied at most one past the cap, so an oversized page is refused whole.
-    let copy = arm.find(".take(super::sync_handler::PAGE_ITEMS_MAX + 1)").expect("the copy is bounded");
-    assert!(copy < bound, "the guest arm copies its page before it bounds it");
-    assert!(arm.find("guest_item_accepted(").is_some_and(|at| at > bound), "the guest arm checks before it bounds");
 }
 
 /// F8: a row whose change key cannot be read is written keyless and the rows behind it

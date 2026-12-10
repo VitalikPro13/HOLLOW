@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "share_audio_pick.h"
+
 // One active (or inactive) audio render session on the system.
 struct AudioSessionInfo {
   DWORD pid = 0;
@@ -38,19 +40,18 @@ std::vector<AudioSessionInfo> EnumerateRenderAudioSessions();
 // libwebrtc to populate a pid field (which it does NOT, reliably).
 DWORD PidForWindowHandle(unsigned long long hwnd_value);
 
-// Resolve a shared window's process id to the INCLUDE set of audio-rendering
-// process ids. Returns the pids to capture (process-loopback INCLUDE), or an
-// EMPTY vector if the window's app renders no audio (e.g. Notepad) — in which
-// case the caller must capture silence, NOT fall back to system audio.
-//
-// Resolution rule (union, most-specific first):
-//   * the window pid itself;
-//   * any audio session whose image name matches the window's image name
-//     (covers browser/Electron multi-process: every helper shares the exe name);
-//   * any audio session pid that is a descendant of the window pid OR of the
-//     window's top-level (non-shell) ancestor (covers an audio child with a
-//     DIFFERENT exe name, and the browser-root case where the window is a tab).
-std::vector<DWORD> ResolveWindowToAudioPids(DWORD window_pid);
+// Resolves a shared window's process id to the INCLUDE captures it needs, from
+// the audio sessions and process tree as they are NOW (share_audio_pick.h has
+// the rules: the window's own process, its image name, its subtree and its
+// root's; top process of each family only; never Hollow or above). `keep` =
+// pids already captured whose process lives. An EMPTY pick list is valid: the
+// app renders no audio yet, so the caller captures silence, NOT system audio,
+// and looks again later (#185: an app opens its session only when it first
+// plays). `verbose` logs every match (at share start); later looks log only
+// what the caller changes.
+share_audio::Selection ResolveWindowAudioSources(DWORD window_pid,
+                                                 const std::vector<DWORD>& keep,
+                                                 bool verbose);
 
 #endif  // _WIN32
 

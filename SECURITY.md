@@ -73,3 +73,5 @@ We follow coordinated disclosure. Once a fix is ready, we:
 1. Release a patched version
 2. Credit the reporter (unless they'd rather stay anonymous)
 3. Publish a short advisory describing the issue and the fix
+
+Our past advisories are in the [Internal Security Review](reports/shipped/security/SECURITY_AUDIT_2026_10.pdf), which also lists, separately, the flaws our reviews caught before they reached a release.

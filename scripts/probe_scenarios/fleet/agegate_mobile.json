@@ -1,7 +1,7 @@
 {
   "_": [
-    "Age-restricted servers (t14-agegate): c (macOS) owns a server with a public #general and flags it 18+;",
-    "the Public switch goes off and says why. b (macOS) joins with the 18+ consent and is offered the phones' setting once,",
+    "Age-restricted servers (t14-agegate): c (macOS) owns a server and flags it 18+;",
+    "b (macOS) joins with the 18+ consent and is offered the phones' setting once,",
     "which its Network settings hold. a (iPhone, gate closed) joins by the same invite: the age-restricted message,",
     "never the consent, and no server in Chats; its Network settings say nothing about it. Needs FRESH identities.",
     "run: FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Scenario agegate_mobile -Peers a=ios:<x>,b=<y>,c=<z>"
@@ -10,7 +10,7 @@
   "steps": [
     { "peer": "all", "op": "wait_for", "provider": "connection", "equals": "connected", "timeout_ms": 120000 },
 
-    { "peer": "c", "op": "log", "message": "PART 1: c makes the server, opens #general to guests, then flags it 18+" },
+    { "peer": "c", "op": "log", "message": "PART 1: c makes the server, then flags it 18+" },
     { "peer": "c", "op": "tap", "target": "semantics:Create a server" },
     { "peer": "c", "op": "wait_for", "target": "dialog > text:Add a server", "timeout_ms": 10000 },
     { "peer": "c", "op": "enter_text", "target": "hint:My Awesome Server", "value": "nsfwsrv-${RUN}" },
@@ -20,23 +20,11 @@
     { "peer": "c", "op": "wait_for", "target": "channel:general", "timeout_ms": 30000 },
     { "peer": "c", "op": "tap", "target": "semantics:Server settings", "index": 0 },
     { "peer": "c", "op": "wait_for", "target": "type:ServerSettingsPlace > type:SettingsRailItem > text:Channels", "timeout_ms": 15000 },
-    { "peer": "c", "op": "tap", "target": "type:ServerSettingsPlace > type:SettingsRailItem > text:Channels", "index": 0 },
-    { "peer": "c", "op": "wait_for", "target": "semantics:general. Open its settings", "timeout_ms": 10000 },
-    { "peer": "c", "op": "tap", "target": "semantics:general. Open its settings", "index": 0 },
-    { "peer": "c", "op": "wait_for", "target": "type:ServerSettingsPlace > semantics:Public", "timeout_ms": 5000 },
-    { "peer": "c", "op": "tap", "target": "type:ServerSettingsPlace > semantics:Public", "index": 0 },
-    { "peer": "c", "op": "wait_for", "target": "semantics:general, Public. Close its settings", "timeout_ms": 10000 },
-    { "peer": "c", "op": "shot", "name": "ag-01-c-public-before" },
     { "peer": "c", "op": "tap", "target": "type:ServerSettingsPlace > type:SettingsRailItem > text:Access", "index": 0 },
     { "peer": "c", "op": "wait_for", "target": "semantics:Adult content", "timeout_ms": 10000 },
     { "peer": "c", "op": "tap", "target": "semantics:Adult content", "index": 0 },
     { "peer": "c", "op": "wait", "ms": 2000 },
     { "peer": "c", "op": "shot", "name": "ag-02-c-adult-on" },
-    { "peer": "c", "op": "tap", "target": "type:ServerSettingsPlace > type:SettingsRailItem > text:Channels", "index": 0 },
-    { "peer": "c", "op": "wait_for", "target": "semantics:general. Open its settings", "timeout_ms": 10000 },
-    { "peer": "c", "op": "tap", "target": "semantics:general. Open its settings", "index": 0 },
-    { "peer": "c", "op": "wait_for", "target": "text:Public channels are off for age-restricted servers", "timeout_ms": 15000 },
-    { "peer": "c", "op": "shot", "name": "ag-03-c-public-off" },
     { "peer": "c", "op": "key", "value": "escape" },
     { "peer": "c", "op": "wait", "ms": 1000 },
     { "peer": "c", "op": "key", "value": "escape", "allowMiss": true },

@@ -480,27 +480,86 @@ fn s10_a_hold_expires_unless_refreshed() {
     forget_all();
 }
 
+/// Decision 4 (Dec 4): an old Share download a sender named in vault_cache/ is never
+/// counted, so never taken (no holder serves a file over the send limit, so a tap could never
+/// bring it back); a vault reconstruction named by its content id beside it is.
 #[test]
-fn s10_a_hidden_share_download_is_evicted_with_its_share() {
+fn s10_an_old_large_channel_download_is_not_counted() {
     let _g = guard();
     let f = fx();
     let s = f.store();
     s.save_setting(SETTING, "1").unwrap();
-    let root_hash = "ab".repeat(32);
     s.insert_file_metadata("shared", "Big Movie.mp4", "mp4", "video/mp4", 2048 * KB, 1, false, None, None,
         Some("m-shared"), CHAN.0, CHAN.1, "them", false, 1_000, None, None, None).unwrap();
-    s.set_file_share_ref("shared", &crate::node::ShareRef { root_hash: root_hash.clone(), key: "cd".repeat(32) }).unwrap();
-    s.upsert_share(&root_hash, "Big Movie", "mp4", "video/mp4", 2048 * KB, 1024, 2, "{}", &[0u8; 32], "", "complete", false, None, None, 1_000, None, None)
-        .expect("share row");
-    let p = f.root.join("vault_cache").join("Big Movie.mp4");
-    at_rest::write_all(&p, &vec![1u8; (2048 * KB) as usize]).unwrap();
-    s.mark_file_complete("shared", &p.to_string_lossy()).unwrap();
+    let old = f.root.join("vault_cache").join("Big Movie.mp4");
+    at_rest::write_all(&old, &vec![1u8; (2048 * KB) as usize]).unwrap();
+    s.mark_file_complete("shared", &old.to_string_lossy()).unwrap();
+    let cid = "c1".repeat(32);
+    s.insert_file_metadata("vaulted", "clip.mp4", "mp4", "video/mp4", 2048 * KB, 1, false, None, None,
+        Some("m-vaulted"), CHAN.0, CHAN.1, "them", false, 1_000, None, None, None).unwrap();
+    let recon = f.root.join("vault_cache").join(format!("{cid}.mp4"));
+    at_rest::write_all(&recon, &vec![2u8; (2048 * KB) as usize]).unwrap();
+    s.mark_file_complete("vaulted", &recon.to_string_lossy()).unwrap();
+    s.set_file_content_id("m-vaulted", &cid).unwrap();
+    let (used, _) = usage(&s, &f.root, ME).unwrap();
+    assert!((2048 * KB..4096 * KB).contains(&used), "the usage line counts only the reconstruction: {used}");
     let out = run_pass(&f.ctx(later())).unwrap();
-    assert_eq!(out.evicted, vec!["shared".to_string()]);
-    assert_eq!(out.share_roots, vec![root_hash.clone()]);
-    assert!(!p.exists());
-    assert!(s.load_share(&root_hash).unwrap().is_none(), "the stored share goes before its bytes");
-    assert!(refill_needs_tap(&s, "shared"));
+    assert_eq!(out.evicted, vec!["vaulted".to_string()], "{out:?}");
+    assert!(old.exists() && !s.file_evicted("shared"), "an old Share download was taken");
+    assert!(!recon.exists());
+}
+
+/// Review LOW-3: an old Share download its sender named by its SHA-256 (a content id's shape) in
+/// vault_cache/ is still not a reconstruction: only a row whose own content id names the file is.
+#[test]
+fn s10_a_download_named_like_a_content_id_is_not_counted() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    s.save_setting(SETTING, "1").unwrap();
+    s.insert_file_metadata("hashed", "movie.mp4", "mp4", "video/mp4", 2048 * KB, 1, false, None, None,
+        Some("m-hashed"), CHAN.0, CHAN.1, "them", false, 1_000, None, None, None).unwrap();
+    let old = f.root.join("vault_cache").join(format!("{}.mp4", "5a".repeat(32)));
+    at_rest::write_all(&old, &vec![1u8; (2048 * KB) as usize]).unwrap();
+    s.mark_file_complete("hashed", &old.to_string_lossy()).unwrap();
+    // Another row's content id is not this one's.
+    s.set_file_content_id("m-hashed", &"c1".repeat(32)).unwrap();
+    let (used, _) = usage(&s, &f.root, ME).unwrap();
+    assert_eq!(used, 0, "an old download named like a content id was counted");
+    let out = run_pass(&f.ctx(later())).unwrap();
+    assert!(out.evicted.is_empty() && old.exists() && !s.file_evicted("hashed"), "{out:?}");
+}
+
+/// 2.6: a Keep & Seed copy (a files/ row whose name is not `{file_id}.{ext}`) is never counted.
+#[test]
+fn s10_an_old_kept_copy_is_not_counted() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    s.save_setting(SETTING, "1").unwrap();
+    s.insert_file_metadata("kept", "Big Movie.mp4", "mp4", "video/mp4", 2048 * KB, 1, false, None, None,
+        Some("m-kept"), CHAN.0, CHAN.1, "them", false, 1_000, None, None, None).unwrap();
+    let kept = f.root.join("files").join("Big Movie.mp4");
+    at_rest::write_all(&kept, &vec![1u8; (2048 * KB) as usize]).unwrap();
+    s.mark_file_complete("kept", &kept.to_string_lossy()).unwrap();
+    let (used, _) = usage(&s, &f.root, ME).unwrap();
+    assert_eq!(used, 0, "an old kept copy was counted");
+    let out = run_pass(&f.ctx(later())).unwrap();
+    assert!(out.evicted.is_empty() && kept.exists() && !s.file_evicted("kept"), "{out:?}");
+}
+
+/// X4: Hollow Share's table is gone (0.14.4), so the referenced-path query names no table of it.
+#[test]
+fn s10_referenced_paths_need_no_share_table() {
+    let _g = guard();
+    let f = fx();
+    let s = f.store();
+    let has_shares: bool = s.conn_for_test()
+        .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shares')", [], |r| r.get(0))
+        .unwrap();
+    assert!(!has_shares, "premise: no shares table");
+    let p = f.file(&s, "named", CHAN, "them", false, KB);
+    assert_eq!(s.budget_referenced_paths().expect("the query runs"), vec![p.to_string_lossy().to_string()]);
 }
 
 #[test]
@@ -717,28 +776,10 @@ fn s10_a_failed_step_still_reports_what_the_pass_evicted() {
     let out = run_pass(&f.ctx(later()));
     assert!(!a.exists(), "the first file's bytes went");
     assert!(s.file_evicted("first"));
-    let out = out.expect("a pass that already removed files must still report them (MediaEvicted, share roots)");
+    let out = out.expect("a pass that already removed files must still report them (MediaEvicted)");
     assert_eq!(out.evicted, vec!["first".to_string()]);
 }
 
-#[test]
-fn s10_a_view_of_a_hidden_share_download_reaches_its_row() {
-    let _g = guard();
-    let f = fx();
-    let s = f.store();
-    s.insert_file_metadata("shared", "Movie.mp4", "mp4", "video/mp4", KB, 1, false, None, None,
-        Some("m-shared"), CHAN.0, CHAN.1, "them", false, 1_000, None, None, None).unwrap();
-    s.set_file_share_ref("shared", &crate::node::ShareRef { root_hash: "ab".repeat(32), key: "cd".repeat(32) }).unwrap();
-    let p = f.root.join("vault_cache").join("Movie.mp4");
-    at_rest::write_all(&p, &vec![1u8; KB as usize]).unwrap();
-    s.mark_file_complete("shared", &p.to_string_lossy()).unwrap();
-    attach(&f.root, &f.db, PASS);
-    note_view_in(&f.root, &p, 5_000);
-    flush_views(&f.root).unwrap();
-    let seen = marks(&s, "shared").0;
-    forget_all();
-    assert_eq!(seen, Some(5_000), "playing a hidden share download never stamped its row");
-}
 
 #[test]
 fn s10_the_usage_line_counts_only_what_the_budget_counts() {
@@ -774,7 +815,7 @@ fn s10_bytes_replaced_since_judged_keep_their_row() {
     at_rest::write_all(&p, &[9u8; 2000]).unwrap();
     let t = Taken {
         file_id: "again".into(), path: p.clone(), stored: p.to_string_lossy().to_string(),
-        share_root: None, uid: judged, completed_at: 1_000, bytes: KB,
+        uid: judged, completed_at: 1_000, bytes: KB,
     };
     let mut out = PassOutcome::default();
     assert!(evict_row(&s, t, later(), &mut out).is_err());
@@ -887,32 +928,6 @@ fn s10_a_stamp_book_with_no_store_stays_bounded() {
     assert_eq!(oldest_kept, (2 * STAMP_CAP - views.len()) as i64, "only the newest views stay");
 }
 
-#[test]
-fn s10_a_share_that_cannot_go_keeps_its_file() {
-    let _g = guard();
-    let f = fx();
-    let s = f.store();
-    s.save_setting(SETTING, "1").unwrap();
-    let root_hash = "ab".repeat(32);
-    s.insert_file_metadata("shared", "Big Movie.mp4", "mp4", "video/mp4", 2048 * KB, 1, false, None, None,
-        Some("m-shared"), CHAN.0, CHAN.1, "them", false, 1_000, None, None, None).unwrap();
-    s.set_file_share_ref("shared", &crate::node::ShareRef { root_hash: root_hash.clone(), key: "cd".repeat(32) }).unwrap();
-    s.upsert_share(&root_hash, "Big Movie", "mp4", "video/mp4", 2048 * KB, 1024, 2, "{}", &[0u8; 32], "", "complete", false, None, None, 1_000, None, None)
-        .expect("share row");
-    let p = f.root.join("vault_cache").join("Big Movie.mp4");
-    at_rest::write_all(&p, &vec![1u8; (2048 * KB) as usize]).unwrap();
-    s.mark_file_complete("shared", &p.to_string_lossy()).unwrap();
-    s.conn_for_test().execute_batch(
-        "CREATE TRIGGER stuck BEFORE DELETE ON shares BEGIN SELECT RAISE(ABORT, 'database is busy'); END;",
-    ).unwrap();
-    let out = run_pass(&f.ctx(later())).expect("one stuck step never fails the pass");
-    assert!(out.evicted.is_empty() && out.share_roots.is_empty(), "{out:?}");
-    assert!(p.exists(), "the bytes stay");
-    assert!(!s.file_evicted("shared"), "a row whose bytes stay is never marked evicted");
-    let row = s.get_file_metadata("shared").unwrap().unwrap();
-    assert_eq!(row.disk_path.as_deref(), Some(&*p.to_string_lossy()));
-    assert!(row.completed_at.is_some());
-}
 
 #[cfg(unix)]
 #[test]
@@ -953,7 +968,7 @@ fn s10_clearing_the_vault_cache_takes_only_reconstructions() {
     let temp = vc.join(format!("{cid}.mp4.0011223344556677.hfe.tmp"));
     std::fs::write(&temp, [0u8; 64]).unwrap();
     let mut dm = Vec::new();
-    for (fid, name) in [("dm-share", "Holiday.mp4".to_string()), ("dm-id", format!("{}.mp4", "d0".repeat(32)))] {
+    for (fid, name) in [("dm-named", "Holiday.mp4".to_string()), ("dm-id", format!("{}.mp4", "d0".repeat(32)))] {
         s.insert_file_metadata(fid, &name, "mp4", "video/mp4", 4096, 1, false, None, None, Some(fid),
             "dm", "them", "them", false, 1_000, None, None, None).unwrap();
         let p = vc.join(&name);
@@ -961,14 +976,10 @@ fn s10_clearing_the_vault_cache_takes_only_reconstructions() {
         s.mark_file_complete(fid, &p.to_string_lossy()).unwrap();
         dm.push(p);
     }
-    // A reconstruction a player holds, and a share download named like one.
+    // A reconstruction a player holds.
     let held = vc.join(format!("{}.mp4", "a1".repeat(32)));
     at_rest::write_all(&held, &[3u8; 4096]).unwrap();
     hold_in(&f.root, &held, true, now_ms());
-    let shared = vc.join(format!("{}.mp4", "b1".repeat(32)));
-    at_rest::write_all(&shared, &[4u8; 4096]).unwrap();
-    s.upsert_share(&"cc".repeat(32), "x", "mp4", "video/mp4", 4096, 1024, 4, "{}", &[0u8; 32], "", "complete", false,
-        Some(&shared.to_string_lossy()), None, 1_000, None, None).unwrap();
     let freed = crate::api::storage::clear_vault_cache();
     forget_all();
     unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
@@ -976,7 +987,6 @@ fn s10_clearing_the_vault_cache_takes_only_reconstructions() {
     assert!(!recon.exists(), "a reconstruction no row names goes");
     assert!(partial.exists() && temp.exists(), "a download in flight and a temp stay");
     assert!(held.exists(), "a file in use stays");
-    assert!(shared.exists(), "a file a stored share names stays");
     for p in &dm {
         assert!(p.exists(), "{p:?}: a file a DM row names stays");
     }

@@ -27,6 +27,8 @@ Initial state is an empty map `{}`.
 
 Called during bootstrap in `hollow_shell.dart:_bootstrap()` after profiles and local nicknames are loaded. Also called after every friend event — the provider does a full reload rather than incremental updates.
 
+After a successful load it also reads `storage_api.waitingFriendRequests()` into `waitingFriendRequestsProvider` (`StateProvider<int>`): how many requests Rust turned away because the pending incoming requests were at their limit (64, or 32 from people we share no server with). Above 0, the Requests list on both surfaces (desktop Friends manager Requests tab, phone Friends tab Received section) shows `kFriendRequestsWaitingNote` ("More requests are waiting. Accept or decline some to make room for them.") under the received rows, via the shared `FriendRequestsWaitingNote`; on desktop it replaces "No requests waiting" when no rows are left, on the phone it keeps the Received header up on its own. The count is Rust RAM only and clears once the share drains, so an answer's own `loadAll()` takes the line away.
+
 ### Request Handling
 
 All four operations follow the same pattern: call Rust FFI network command, then `loadAll()` to refresh local state from DB.
@@ -40,12 +42,13 @@ All four mutation methods catch, log, and **RETHROW** (2026-07-16 UX sweep) so c
 
 ### Friend Events (event_provider.dart dispatch)
 
-Four `NetworkEvent` variants trigger friend state updates. All four call `friendsProvider.notifier.loadAll()`:
+Five `NetworkEvent` variants trigger friend state updates. All five call `friendsProvider.notifier.loadAll()`:
 
 - `NetworkEvent_FriendRequestReceived` — incoming request from a peer
 - `NetworkEvent_FriendRequestAccepted` — peer accepted our outgoing request
 - `NetworkEvent_FriendRequestRejected` — peer rejected our outgoing request
 - `NetworkEvent_FriendRemoved` — peer removed the friendship
+- `NetworkEvent_FriendRequestsWaitingChanged` — a request was turned away for room after none were waiting, or a fresh relay session forgot the count
 
 On `FriendRemoved`, the event handler also clears the `selectedPeerProvider` if the removed friend was the active chat, and closes the split pane if it was showing the removed friend.
 
@@ -391,7 +394,7 @@ These are emitted from `swarm.rs` on `WsEvent::{Connected, Resumed, Suspended, S
 **File:** `lib/src/core/providers/connection_status_provider.dart`
 **Provider:** `overallConnectionProvider` — `Provider<OverallConnection>`
 
-Single source of truth for the TOP-LEVEL connection indicators (user bar, Home network card, the Home profile "Online/Offline" dot). Combines the LOCAL node lifecycle (`nodeProvider`) with the REAL `relayStatus`: node `error`/`loading`/`starting` wins (→ Error/Connecting…); once the node is up, the relay state decides. Enum `OverallConnection { loading, error, connecting, reconnecting, connected, offline }` with `.label` (human text) and `.isOnline` (true only when `connected` — the only state that renders green). `disconnected` relay maps to `offline` ("No connection"). Use this — NOT `nodeProvider.status` — for any "are we connected" indicator.
+Single source of truth for the TOP-LEVEL connection indicators (user bar, Home network card, the Home profile "Online/Offline" dot). Combines the LOCAL node lifecycle (`nodeProvider`) with the REAL `relayStatus`: node `error`/`loading`/`starting` wins (→ Error/Connecting…); once the node is up, the relay state decides. Enum `OverallConnection { loading, error, connecting, reconnecting, connected, offline, refused, keyFull }` with `.label` (human text) and `.isOnline` (true only when `connected` — the only state that renders green). `disconnected` relay maps to `offline` ("No connection"). While the relay is not connected, `relayLoginDenialProvider` set = `refused` ("Refused by this relay"), else `relayKeyFullProvider` true = `keyFull` ("Access key full", #153): the relay answers `license_key_in_use` (every device seat of our access key taken), the node keeps retrying, and `event_provider` sets the flag on that `LicenseError` and clears it on any other `LicenseError` reason, on `RelayConnected` or a new key (`LicenseKeyNotifier.setKey`). The node sends `license_key_not_full` (`kLicenseKeyNotFull`, ws_client `LICENSE_KEY_NOT_FULL`) once when a login after a busy answer fails for any other reason (network, refusal, cooldown, denial); it is no refusal, so it never reaches `licenseErrorProvider` (no prompt, no toast). `linkDownProvider` maps `keyFull` to `LinkDown.keyFull`, so the "you're offline" family of lines (`linkDownNote`) says "Your access key is full" instead. Copy lives in `license_key_provider.dart` (`kAccessKeyFull*`). Use this — NOT `nodeProvider.status` — for any "are we connected" indicator.
 
 ### Connection Stage Transitions (event mapping)
 
@@ -444,20 +447,34 @@ A `Timer`-based cleanup mechanism runs every 5 seconds (scheduled by `_scheduleC
 
 ### Initial State (STUN-only fallback)
 
-On `build()`, state is composed from the (empty) credential cache and the privacy toggle, which with the toggle off yields a STUN-only config (covers ~85-90% of peers):
+On `build()`, state is composed from the (empty) credential cache and the privacy toggle, which with the toggle off yields a STUN-only config. The ONLY STUN server is the relay's own coturn (HOL-SEC-237 dropped Google and Cloudflare: a third-party STUN server learns the address of every device that opens a direct leg); a relay without TURN runs no coturn, so its clients have no STUN at all:
 ```
 {
   'iceServers': [
     {'urls': 'stun:relay.anonlisten.com:3478'},
-    {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:stun.l.google.com:19302'},
   ]
 }
 ```
 
+`state` is the config for a TRUSTED peer (a friend or one of our devices). No lane builds a connection from it: every lane builds from `forPeer(peerId)` (next section), and `state` only feeds the service fallbacks and the VC listener that notices a credential refresh.
+
+### Per-peer policy: relay-only for non-friends (HOL-SEC-237, Nov 2026, embargoed)
+
+`IceConfigNotifier.forPeer(peerId)` composes the config for ONE leg from `relayOnlyWith(peerId)` = Dart's Always relay OR Rust's verdict (`peerLegRelayOnlyProvider` -> sync FFI `peer_leg_relay_only` -> `node/ice_privacy.rs::relay_only_in`; an FFI error = relay-only). Dart NEVER decides on its own (the reviewer's MEDIUM: a blocked friend at boot, a sibling's fresh block or a bare master id made Dart and Rust disagree, and a PC built `all` leaks through its checks whatever the Rust signal scrub drops). Rust: relay-only when Always relay is on, or the peer is blocked, or the peer is neither a friend nor one of our devices (a bare master id and a revoked device never are) and "Direct connections with non-friends" (key `direct_with_non_friends`, default OFF) is off. Trust is judged on the MASTER (`resolver::resolve`), so a friend's other device is a friend, and a device nobody places yet is a stranger (fails toward the relay).
+
+- **Every lane, offer AND answer side:** `WebRtcService.iceConfigFor` (data channels: `_dial` and `_answerOffer`), `VoiceService.iceConfigFor` (DM call, read in `_initPeerConnection`), `VoiceChannelService.iceConfigFor` (each VC/meeting leg in `_createPeerConnection`, so a mixed room picks per leg), and the DM/VC screen-share legs pass `forPeer(peer)` to `ScreenShareService`. A stranger's offer is answered relay-only, so it cannot pull our candidates.
+- **What leaves a relay-only leg:** `ice_privacy.candidateForLeg` drops every non-relay trickled candidate and zeroes a relay candidate's `raddr`/`rport`; `scrubSdpForRelayOnly` drops non-relay `a=candidate` lines and zeroes `c=`/`a=rtcp:` addresses in every SDP we send (offer, answer, renegotiation). The leg remembers it was built relay-only (`_PeerConn.relayOnly`, `_relayOnlyLegs`, `VoiceService._relayOnly`, `isRelayOnlyConfig(iceServers)`), and ICE repair never runs on such a leg.
+- **Incoming candidates are NOT filtered:** using a remote host candidate from our TURN allocation never reveals our address, and coturn's peer lock refuses it anyway (`rules_media_calls`, SetupFailureGrace).
+- **Rust signal scrub (a belt, not the gate):** `node/ice_privacy.rs::outgoing` strips the same lines from every outgoing general data-channel, DM call and VC signal (`handle_webrtc_send_signal`, `handle_call_send_signal`, `handle_voice_channel_send_signal`) with the same `relay_only_in`, reading the node's own store per signal (fails closed). Share (`share_*`) is not covered.
+- **Peer forwarders, each leg judged by both ends** (`voice_channel_provider.dart`): friends forward for each other with NO toggle. The watch carries `relay_with` (room members our verdict relays, capped 64; a hint: stale = permissive) and `fwd_capable` only toward a sharer we may connect directly; `relay_private` = Always relay only. The sharer's `_peerForwarderAllowed(f, viewer:)` = its own verdict on f AND neither `relay_with` names the other (both picks, the spread, the rebalance and its migration, `_assignViewerToForwarder`). The viewer refuses a `screen_assign` naming a peer forwarder it relays (the relay's own forwarder is always fine); the forwarder's NODE refuses a `FwdStreamRegister`/`FwdAttach` from a peer it relays (`fwd_serve_refusal`, `FwdError{not_authorized, relay_only}` -> the sharer reverts that branch / the viewer walks the ladder).
+- **Fan-out:** past `maxDirectShareCopies` a direct viewer goes to a promotable friend's branch, else the relay's forwarder, whose branch is STARTED if none serves yet (so the sharer uploads at most 2 copies). No relay forwarder + strangers = one TURN copy per relayed viewer (unavoidable, documented).
+- **Legs to the relay's forwarder** strip non-public candidates (`ice_privacy.sdpForForwarder`; Rust `fwd_envelope_for` for any forwarder that names no person, `strip_fwd_envelope` on a feed): str0m learns the client as peer-reflexive, proven by `forwarder::leg::tests::a_forwarder_leg_forms_without_any_lan_candidate_of_the_client`. Peer-forwarder legs keep LAN hosts (friends on one LAN).
+- **A toggle reaches the next leg at once** (read when the leg is built); open legs keep theirs, so a toggle flipped DURING a call offers a restart (no dialog otherwise). A block or an unfriend likewise reaches the next leg (Rust's blocklist is updated before Dart hears of a sibling's block).
+- Tests: `test/nonfriend_relay_only_test.dart`, `test/vc_forwarder_share_audio_test.dart` ("fan-out under the per-peer policy", stranger never promoted, stranger refused as forwarder, the watch's `relay_with`/`fwd_capable`), Rust `node::ice_privacy::tests`, harness `t7ip_*`.
+
 ### "Always relay calls" — the force-TURN chokepoint (2026-07-27)
 
-`IceConfigNotifier` is the single place the `alwaysRelayCallsProvider` privacy setting is applied, so no consumer can forget it. With the toggle ON, `_compose()` returns TURN entries only plus `'iceTransportPolicy': 'relay'`; the STUN entries are dropped because under that policy they cannot produce a usable candidate. The result: only relay candidates are gathered, so a co-participant never sees this device's address.
+`IceConfigNotifier` is the single place the `alwaysRelayCallsProvider` privacy setting is applied, so no consumer can forget it (since HOL-SEC-237 through `forPeer`, which treats Always relay as "every leg relay-only"). For a relay-only leg, `_compose(relayOnly: true)` returns TURN entries only plus `'iceTransportPolicy': 'relay'`; the STUN entries are dropped because under that policy they cannot produce a usable candidate. The result: only relay candidates are gathered, so a co-participant never sees this device's address.
 
 - **The credentials are cached in private fields** (`_turnUsername`, `_turnPassword`, `_turnUris`) so a toggle flip can recompose the map without waiting for the next 50-minute refresh.
 - **`build()` uses `ref.listen(alwaysRelayCallsProvider)`, never `ref.watch`.** Watching re-runs `build()`, which resets those fields and silently drops every later connection to STUN-only. This is the non-obvious trap in the file.
@@ -478,22 +495,8 @@ The provider no longer fetches anything itself. TURN credentials arrive over the
 
 ### Consumption by WebRTC Services
 
-The `iceConfigProvider` state is `ref.watch()`ed or `ref.read()` by WebRTC services when creating `RTCPeerConnection` instances for:
-- Voice calls (1:1 DM calls)
-- Voice channels (multi-peer)
-- File transfer data channels
-- Screen share connections
+Every `RTCPeerConnection` outside Share and the forwarder legs is built from `ref.read(iceConfigProvider.notifier).forPeer(peerId)`, handed to the services as their `iceConfigFor` callback (DM calls, voice channels and meetings, data channels) or passed per leg (screen shares). Never build a leg from the global `state`: it is the trusted-peer config, and `test/nonfriend_relay_only_test.dart` (wiring group) counts the global reads.
 
-These services pass the map directly as the RTCConfiguration to `createPeerConnection()`.
+### No STUN-only config any more
 
-### Share-Specific ICE Configs
-
-Two additional providers for Share (Phase 7A) traffic that MUST NOT use TURN:
-
-**`shareIceConfigProvider`** — `Provider<Map<String, dynamic>>` (simple computed, not a Notifier). Returns a const STUN-only config. Used for `RTCPeerConnection` calls whose room ID begins with `share:`. Rationale: Share traffic must not consume relay TURN bandwidth reserved for messaging and voice.
-
-**`streamIceConfigProvider`** — `Provider<Map<String, dynamic>>`. Delegates to `ref.watch(shareIceConfigProvider)`. Used for hidden Share connections (video streaming, large files). Also STUN-only.
-
-Both build their own server list rather than deriving from `iceConfigProvider`, which is what keeps them out of the "Always relay calls" chokepoint above. **Never add TURN entries or an `iceTransportPolicy` to either.**
-
-**The STUN-only guarantee is enforced by a dedicated transport (fixed 2026-08-03).** Share negotiates its OWN peer connection per peer (`ensureShareConnection` -> `connectShareToPeer`, `_Lane.share` in `webrtc_service.dart`) over the `rtc_share_*` envelopes, and never reuses the general `hollow-data` connection — which is TURN-capable and, with "Always relay calls" on, TURN-only. Remote `typ relay` candidates are refused locally too, so the guarantee does not depend on the peer's config. Previously the Share short-circuited onto the general connection whenever one existed (i.e. for anyone you chat with) and inherited its TURN candidates: memory `project_share_data_channel_reuse_turn`.
+Hollow Share and its STUN-only `shareIceConfigProvider` / `streamIceConfigProvider` were removed (Nov 2026, tmp7 item 13): every Dart peer connection reads `iceConfigProvider`, so "Always relay calls" covers every file transfer data channel too. `webrtc_service.dart` holds ONE connection per peer (the `hollow-data` channel); the old second Share lane (`_Lane.share`, `share_offer`/`share_answer`/`share_ice`, frame type `0x02`) is gone, and a `0x02` frame on the data channel matches no handler and drops.

@@ -92,8 +92,8 @@ fn migrate_old_caps(store: &MessageStore) -> Result<(), String> {
 pub(crate) enum MediaKey {
     /// `files/{file_id}.{ext}`
     File(String),
-    /// `vault_cache/{content_id}.{ext}`, a real content id (a sender names a hidden share
-    /// download, which is a `Path`)
+    /// `vault_cache/{content_id}.{ext}`, a real content id (an old Share download a sender
+    /// named is a `Path`)
     Content(String),
     /// Anything else, canonical.
     Path(PathBuf),
@@ -341,7 +341,7 @@ impl FlushJob {
             return Ok(());
         }
         let store = MessageStore::lease(&self.db, &self.pass)?;
-        write_views(&store, &self.root, views)
+        write_views(&store, views)
     }
 }
 
@@ -383,26 +383,15 @@ pub(crate) fn flush_views(root: &Path) -> Result<(), String> {
     job.run()
 }
 
-fn write_views(store: &MessageStore, root: &Path, views: HashMap<MediaKey, i64>) -> Result<(), String> {
+fn write_views(store: &MessageStore, views: HashMap<MediaKey, i64>) -> Result<(), String> {
     let mut by_file = Vec::new();
     let mut by_content = Vec::new();
-    let mut by_path: HashMap<PathBuf, i64> = HashMap::new();
     for (k, at) in views {
         match k {
             MediaKey::File(id) => by_file.push((id, at)),
             MediaKey::Content(id) => by_content.push((id, at)),
-            MediaKey::Path(p) => {
-                by_path.insert(p, at);
-            }
-        }
-    }
-    if !by_path.is_empty() {
-        for (fid, disk) in store.share_backed_paths()? {
-            if let MediaKey::Path(p) = key_for(root, Path::new(&disk))
-                && let Some(at) = by_path.get(&p)
-            {
-                by_file.push((fid, *at));
-            }
+            // Names no row the budget counts (an old Share download is never counted).
+            MediaKey::Path(_) => {}
         }
     }
     store.flush_media_views(&by_file, &by_content)
@@ -438,8 +427,8 @@ fn counted(row: &BudgetRow, own: &HashSet<String>) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Item {
-    /// A counted files row; `share_root` = a hidden share download's share.
-    Row { file_id: String, path: PathBuf, stored: String, share_root: Option<String>, uid: [u8; 16], completed_at: i64 },
+    /// A counted files row.
+    Row { file_id: String, path: PathBuf, stored: String, uid: [u8; 16], completed_at: i64 },
     /// A vault reconstruction no row points at.
     Cache { path: PathBuf },
 }
@@ -559,14 +548,15 @@ pub(crate) struct PassCtx {
 #[derive(Debug, Default)]
 pub(crate) struct PassOutcome {
     pub evicted: Vec<String>,
-    /// Hidden share downloads whose stored share is gone; the loop drops their RAM state.
-    pub share_roots: Vec<String>,
     pub freed: u64,
     pub more: bool,
 }
 
-/// Where a counted row's bytes may be removed from: a plain name in files/ (exactly
-/// `{file_id}.{ext}`), or a non-temp name under shares/ or vault_cache/.
+/// Where a counted row's bytes may be removed from: exactly `files/{file_id}.{ext}`, or a
+/// vault reconstruction `vault_cache/{content_id}.{ext}` named by THAT row's own content id.
+/// Any other name is never counted: an old Keep & Seed copy in files/ or an old Share download
+/// a sender named in vault_cache/, even by a hash shaped like a content id (no holder serves a
+/// file over the send limit, so a tap could never bring it back).
 fn removable_path(root: &Path, row: &BudgetRow) -> Option<PathBuf> {
     let p = canon(Path::new(&row.disk_path));
     let name = p.file_name()?.to_string_lossy().to_string();
@@ -574,9 +564,10 @@ fn removable_path(root: &Path, row: &BudgetRow) -> Option<PathBuf> {
     if parent == root.join("files") {
         return (name == format!("{}.{}", row.file_id, row.file_ext)).then_some(p);
     }
-    let in_cache = parent == root.join("vault_cache") || parent.starts_with(root.join("shares"));
-    let temp = name.starts_with('.') || name.ends_with(".partial") || name.ends_with(".tmp");
-    (in_cache && !temp).then_some(p)
+    let reconstruction = plain_name(&name).is_some_and(|(stem, ext)| {
+        is_content_id(stem) && row.content_id.as_deref() == Some(stem) && ext != "partial" && ext != "tmp"
+    });
+    (parent == root.join("vault_cache") && reconstruction).then_some(p)
 }
 
 fn mtime_ms(p: &Path) -> Option<i64> {
@@ -614,7 +605,7 @@ fn remove_judged(p: &Path) -> Result<bool, String> {
 }
 
 /// Everything the budget counts under `root` (canonical): counted rows whose sealed bytes
-/// are there, and vault reconstructions no row or share names. The pass and the usage
+/// are there, and vault reconstructions no row names. The pass and the usage
 /// line both count exactly this.
 fn candidates(store: &MessageStore, root: &Path, own: &HashSet<String>) -> Result<Vec<Candidate>, String> {
     let mut cands = Vec::new();
@@ -642,7 +633,6 @@ fn candidates(store: &MessageStore, root: &Path, own: &HashSet<String>) -> Resul
                 file_id: row.file_id,
                 path,
                 stored: row.disk_path,
-                share_root: row.share_root,
                 uid,
                 completed_at: row.completed_at,
             },
@@ -652,7 +642,7 @@ fn candidates(store: &MessageStore, root: &Path, own: &HashSet<String>) -> Resul
     Ok(cands)
 }
 
-/// `vault_cache/{content_id}.{ext}` files no row or share names: never a temp, a partial
+/// `vault_cache/{content_id}.{ext}` files no row names: never a temp, a partial
 /// or a name a sender chose.
 fn spare_reconstructions(store: &MessageStore, root: &Path) -> Result<Vec<Candidate>, String> {
     let referenced: HashSet<PathBuf> = store.budget_referenced_paths()?.iter().map(|p| canon(Path::new(p))).collect();
@@ -706,8 +696,8 @@ pub(crate) fn run_pass(ctx: &PassCtx) -> Result<PassOutcome, String> {
             return Ok(out);
         }
         let done = match c.item {
-            Item::Row { file_id, path, stored, share_root, uid, completed_at } => {
-                let row = Taken { file_id, path, stored, share_root, uid, completed_at, bytes: c.bytes };
+            Item::Row { file_id, path, stored, uid, completed_at } => {
+                let row = Taken { file_id, path, stored, uid, completed_at, bytes: c.bytes };
                 evict_row(&store, row, ctx.now_ms, &mut out)
             }
             Item::Cache { path } => remove_judged(&path).map(|gone| {
@@ -733,13 +723,12 @@ struct Taken {
     file_id: String,
     path: PathBuf,
     stored: String,
-    share_root: Option<String>,
     uid: [u8; 16],
     completed_at: i64,
     bytes: u64,
 }
 
-/// Mark the row, drop its share, remove its bytes. A row is reported evicted only once
+/// Mark the row, remove its bytes. A row is reported evicted only once
 /// its bytes are gone; bytes that stayed put the row back.
 fn evict_row(store: &MessageStore, t: Taken, now: i64, out: &mut PassOutcome) -> Result<(), String> {
     if !store.mark_file_evicted(&t.file_id, &t.stored, now)? {
@@ -749,12 +738,6 @@ fn evict_row(store: &MessageStore, t: Taken, now: i64, out: &mut PassOutcome) ->
         let _ = store.unmark_file_evicted(&t.file_id, &t.stored, t.completed_at, now);
         Err(e)
     };
-    if let Some(share) = &t.share_root {
-        if let Err(e) = store.delete_share(share) {
-            return put_back(e);
-        }
-        out.share_roots.push(share.clone());
-    }
     match super::at_rest::remove_if_uid(&t.path, &t.uid) {
         Ok(true) => out.freed += t.bytes,
         // A re-download replaced the bytes since they were judged (or they went by

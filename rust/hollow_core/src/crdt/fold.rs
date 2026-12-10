@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::dominance::Judge;
+use super::dominance::{Floors, Judge};
 use super::hlc::HlcTimestamp;
 use super::operations::{CrdtOp, CrdtPayload, OpReject};
 use super::server_state::{fold_order, Anchor, MemberSpan, ServerState};
@@ -26,8 +26,24 @@ const HELD_TTL: Duration = Duration::from_secs(600);
 const CHECKPOINT_AFTER_OPS: usize = 2000;
 pub(super) const CHECKPOINT_MIN_GAP_MS: u64 = 3600 * 1000;
 
+/// The generation of the rules a fold judges by (`op_allowed`, the apply rules, the
+/// whole-state trims). Bump it with every such change: it rides the saved print, so the
+/// first start of a build with new rules refolds every anchored server from its log once.
+/// 1 = HOL-SEC-258 (pins). 2 = a pin's post author (T5b F1). 3 = HOL-SEC-260..266 (caps,
+/// bounds, records, sanctions) and 0.14.4's rules (271 withdrawals, 272 openings, 275
+/// assignments), whose release line had no generation of its own.
+pub(crate) const FOLD_RULES: u32 = 3;
+
+fn rules_print(print: String) -> String {
+    format!("r{FOLD_RULES}/{print}")
+}
+
 /// How long a row a rebuild refuses stays stored, judged again at every rebuild.
 pub(crate) const PARK_MS: u64 = 30 * 24 * 3600 * 1000;
+
+/// HOL-SEC-222: founding ops of one id a replica holds at most: the one it founds on and
+/// the best of each other device the view lists, so a view change can choose again.
+pub(crate) const MAX_FOUNDING_KEPT: usize = 4;
 
 /// The bytes of ops a base leaves undecided that one server folds (H3). Shared max-min
 /// over the members of the anchor (the base, else the founding state), each with the tree
@@ -237,6 +253,10 @@ pub enum RowKind {
     /// devices for 30 days from its first domination (section 7, N6): what folds again
     /// after a step back. Never folded or served.
     Own,
+    /// A member's companion (T5b F1) its point refuses for what it names: compared and
+    /// served as a 0.14 replica's unread copy is, so the two digests agree; judged again
+    /// at every rebuild, within `UNFIT_OPS`.
+    Unfit,
 }
 
 impl RowKind {
@@ -244,6 +264,7 @@ impl RowKind {
     pub fn parked_until(&self) -> Option<u64> {
         match self {
             Self::Parked(until) => Some(*until),
+            Self::Unfit => Some(UNFIT_MARK),
             _ => None,
         }
     }
@@ -255,6 +276,13 @@ impl RowKind {
 }
 
 const DAY_MS: u64 = 86_400_000;
+
+/// The stored mark of a `RowKind::Unfit` row: no parked row is ever marked at epoch 0.
+pub(crate) const UNFIT_MARK: u64 = 0;
+/// Refused companions kept as rows, per server: the bound a 0.14 replica keeps its unread
+/// ops within (`node::crdt_resync`).
+pub(crate) const UNFIT_OPS: usize = if cfg!(test) { 16 } else { crate::node::crdt_resync::KEPT_OPS };
+pub(crate) const UNFIT_BYTES: usize = crate::node::crdt_resync::KEPT_BYTES;
 
 /// Section 7: of the checkpoints a replica folded as its base, `(index, first_fold_ms)`,
 /// the newest and the oldest first folded in each window of age: the last day, 1 to 7
@@ -287,6 +315,8 @@ pub struct Base {
     pub generation: u64,
     pub parent: Option<[u8; 32]>,
     pub state: Arc<ServerState>,
+    /// Its own floors until the fold links it to its parent ([`Floors::over`]).
+    pub floors: Floors,
 }
 
 impl Base {
@@ -301,6 +331,7 @@ impl Base {
             covers: (!self.state.cp_stamped).then_some(&self.covers),
             floor: self.state.cp_floor.as_ref(),
             parent_retired: &[],
+            floors: Some(&self.floors),
         }
     }
 
@@ -344,6 +375,17 @@ pub struct Restored {
     pub refolded: bool,
     /// Rows to delete: parked past their time, or over their group's bound.
     pub dropped: Vec<OpKey>,
+    /// A recovery the restart itself opened (HOL-SEC-232): the `floor_pending` row to save.
+    pub recovery: Option<String>,
+}
+
+/// Moves whenever a remote fold may have admitted a member, in any server of this
+/// process, so state derived from membership knows to look again.
+static ADMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The current [`ADMISSIONS`].
+pub(crate) fn admissions() -> u64 {
+    ADMISSIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What an ingest did.
@@ -729,6 +771,11 @@ impl ServerState {
     pub fn author_checked(&mut self, payload: CrdtPayload) -> Option<CrdtOp> {
         let me = self.hlc.as_ref().map(|h| h.actor().to_string()).unwrap_or_default();
         let payload = self.with_seen(payload, &me);
+        // A close must date after the opening it answers, which we refused and so never
+        // witnessed, or 0.14 replicas' LWW keeps the opening.
+        if let CrdtPayload::ChannelPublicChanged { channel_id, is_public: false } = &payload {
+            self.witness_public_writes(channel_id);
+        }
         let op = self.create_op(payload);
         let probe = op.clone();
         self.fill_view(std::iter::once(&probe));
@@ -783,7 +830,7 @@ impl ServerState {
     /// signed, and a try that is not kept waits `CHECKPOINT_MIN_GAP_MS` for the next.
     pub fn author_due_checkpoint(&mut self, me: &str, past_authors: &[String], now_ms: u64) -> Option<(CrdtOp, Ingested)> {
         let kept = self
-            .checkpoint_json(me, past_authors, now_ms)
+            .checkpoint_json_at(me, past_authors, now_ms, true)
             .filter(|json| checkpoint_fits(json))
             .and_then(|state| {
                 let covers = self.checkpoint_covers();
@@ -795,11 +842,21 @@ impl ServerState {
         kept
     }
 
+    /// Whether the checkpoint `me` would write now is past what one may hold: what keeps
+    /// `author_due_checkpoint` from writing one (HOL-SEC-260).
+    pub fn checkpoint_overflows(&self, me: &str, past_authors: &[String], now_ms: u64) -> bool {
+        self.checkpoint_json_at(me, past_authors, now_ms, true).is_some_and(|json| !checkpoint_fits(&json))
+    }
+
     /// Whether the owner (`me`) owes this server a checkpoint now: once to move it off
     /// the legacy anchor or off a base from before 0.14, then whenever its log has grown
-    /// past `CHECKPOINT_AFTER_OPS`, at most once an hour after the base's own clock.
+    /// past `CHECKPOINT_AFTER_OPS`, at most once an hour after the base's own clock. On a
+    /// cut server also soon after its first change (part C: members then hold a base the
+    /// 8.8 hold and floor protect), then hourly while authority changes arrive. Never
+    /// while a device of ours that proved a held op of ours waits for its settling: a
+    /// checkpoint then would bake the step back in (`settle_owed`).
     pub fn checkpoint_due(&self, me: &str, now_ms: u64) -> bool {
-        if self.deleted || now_ms < self.cp_retry_at_ms || self.current_owner().as_deref() != Some(me) {
+        if self.deleted || now_ms < self.cp_retry_at_ms || self.current_owner().as_deref() != Some(me) || self.settle_owed(me) {
             return false;
         }
         match self.anchor() {
@@ -809,8 +866,40 @@ impl ServerState {
                 (self.op_log.len() > CHECKPOINT_AFTER_OPS
                     && self.base.as_ref().is_none_or(|b| now_ms.saturating_sub(b.hlc.physical_ms) > CHECKPOINT_MIN_GAP_MS))
                     || self.refold_due(now_ms)
+                    || self.early_checkpoint_due(now_ms)
             }
         }
+    }
+
+    /// Part C (HOL-SEC-230): with the cut in force, the first checkpoint follows the
+    /// first change past the founding op, a later one an authority change past the base
+    /// once the base is an hour old. Only `cadence_op`s count: posts' pins, lock moves
+    /// and marks never checkpoint an idle server, so the 64-generation lineage spans the
+    /// server's authority history rather than its traffic.
+    fn early_checkpoint_due(&self, now_ms: u64) -> bool {
+        #[cfg(test)]
+        if self.anchor_owner().is_some_and(|o| EARLY_OFF_OWNERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&o)) {
+            return false;
+        }
+        if !self.cut {
+            return false;
+        }
+        match &self.base {
+            None => self.op_log.iter().any(|o| cadence_op(&o.payload)),
+            Some(b) => now_ms.saturating_sub(b.hlc.physical_ms) > CHECKPOINT_MIN_GAP_MS && self.op_log.iter().any(|o| o.hlc > b.hlc && cadence_op(&o.payload)),
+        }
+    }
+
+    /// A device of `me` that proved a held op of ours is uncounted and nothing decides it
+    /// (no counted retire of ours, no settling on the base's line drops it): our own
+    /// recovery still owes its settling here.
+    pub(crate) fn settle_owed(&self, me: &str) -> bool {
+        let all = || self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o));
+        let deciders = Self::deciders(all());
+        let mut seen: HashSet<&str> = HashSet::new();
+        all().filter(|o| o.author == me).filter_map(|o| o.proven_device()).any(|d| {
+            d != me && seen.insert(d) && !self.device_decided(&deciders, self.base.as_deref(), Some(me), me, d)
+        })
     }
 
     /// Writer rule (F1 mitigation a, M1): the owner checkpoints only once completed digest
@@ -825,6 +914,10 @@ impl ServerState {
             return true;
         }
         let others: Vec<&String> = self.members.keys().filter(|m| m.as_str() != me).collect();
+        // A fold that lists only us witnesses nothing: a stepped-back fold looks like it.
+        if others.is_empty() {
+            return false;
+        }
         if others.iter().all(|m| witnesses.contains(m.as_str())) {
             return true;
         }
@@ -904,7 +997,22 @@ impl ServerState {
     /// vouches for: every current member from the start, and every author of a channel
     /// post it holds up to now.
     pub fn checkpoint_json(&self, me: &str, past_authors: &[String], now_ms: u64) -> Option<String> {
+        self.checkpoint_json_at(me, past_authors, now_ms, false)
+    }
+
+    /// `checkpoint_json`; a `cadence` one (`author_due_checkpoint`) alone advances the
+    /// element floor and compacts the cosmetic tables: a settling carries its parent's
+    /// floors and stamps unchanged (HOL-SEC-260).
+    fn checkpoint_json_at(&self, me: &str, past_authors: &[String], now_ms: u64, cadence: bool) -> Option<String> {
         let mut base = self.lean_snapshot();
+        if cadence {
+            let lag = super::limits::elem_floor_lag_ms();
+            let clock = self.hlc.as_ref().map_or(now_ms, |h| h.latest().physical_ms).min(now_ms);
+            if let Some(ms) = clock.checked_sub(lag) {
+                super::dominance::raise(&mut base.cp_elem_floor, &HlcTimestamp { physical_ms: ms, counter: 0, actor: String::new() });
+            }
+            base.compact_removed();
+        }
         base.owner_pin = None;
         base.checkpoint_hlc = None;
         base.retained_print = None;
@@ -949,6 +1057,12 @@ impl ServerState {
                 }
             }
         }
+        // Public channels are removed. A 0.14 flag our fold still keeps stays until our close
+        // lands: 0.14 replicas serve the channel anyway, and a cleared flag reads as closed,
+        // so nobody would close it. A flag a re-fold put back from R never does.
+        for (id, channel) in base.channels.iter_mut() {
+            channel.is_public &= self.channels.get(id).is_some_and(|c| c.is_public);
+        }
         serde_json::to_string(&base).ok()
     }
 
@@ -983,6 +1097,9 @@ impl ServerState {
         snap.muted_members.clear();
         snap.label_assignments.clear();
         snap.channel_grants.clear();
+        // A member's snapshot names nobody's pin: pinners and post authors come from ops only.
+        snap.pinned_by.clear();
+        snap.pinned_post_author.clear();
         snap.retain_well_formed_channels();
         for channel in snap.channels.values_mut() {
             channel.is_public = false;
@@ -1000,6 +1117,7 @@ impl ServerState {
         snap.cp_parent = None;
         snap.cp_stamped = false;
         snap.cp_floor = None;
+        snap.cp_elem_floor = None;
         snap.retained_print = None;
         Ok(snap)
     }
@@ -1013,6 +1131,9 @@ impl ServerState {
             for op in &out.admitted {
                 hlc.witness(&op.hlc);
             }
+        }
+        if out.rebuilt || out.admitted.iter().any(|op| matches!(op.payload, CrdtPayload::MemberAdded { .. })) {
+            ADMISSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         out
     }
@@ -1037,9 +1158,9 @@ impl ServerState {
         // a stranger's op costs no store read and no entry (section 14).
         let judged = self.judged_authors(&passed);
         self.fill_view(judged.iter().map(|&i| &passed[i]));
+        let (passed, mut refold) = self.founded_once(passed, &mut out);
         let mut batch: HashMap<OpKey, (CrdtOp, [u8; 32])> = HashMap::new();
         let mut rival = false;
-        let mut refold = false;
         for op in passed {
             let key = (op.author.clone(), op.hlc.clone());
             let hash = op.content_hash();
@@ -1113,7 +1234,8 @@ impl ServerState {
         }
         // The tail: each op newer than everything folded, judged exactly as a rebuild of
         // the same set would judge it, or the rest of the batch rebuilds.
-        let mut enabling = false;
+        // The first op admitted here that can let others in.
+        let mut enabling: Option<usize> = None;
         for (i, op) in keep.iter().enumerate() {
             if !self.known_author(op) {
                 out.rejected += 1;
@@ -1138,7 +1260,13 @@ impl ServerState {
                     if self.voids_folded(op) {
                         return self.fold_all(keep[i..].to_vec(), out);
                     }
-                    enabling |= enables_others(&op.payload);
+                    let enables = match &op.payload {
+                        CrdtPayload::MessagePinned { .. } | CrdtPayload::MessageUnpinned { .. } => self.frees_a_held_pin(op),
+                        p => enables_others(p) || frees_room(p),
+                    };
+                    if enables {
+                        enabling.get_or_insert(i);
+                    }
                     self.cut |= genesis && commits_to_a_key(op, &self.server_id);
                     self.apply_payload(op);
                     self.log_admitted(op.clone());
@@ -1147,11 +1275,12 @@ impl ServerState {
                 }
                 Tail::Within => match self.device_refusal(op) {
                     Some(parkable) => self.park_refused(op, parkable, &mut out),
+                    None if self.keeps_unfit(op) => self.keep_unfit(op, &mut out),
                     None => self.hold(op.clone(), &mut out),
                 },
             }
         }
-        if enabling && !self.held.is_empty() {
+        if enabling.is_some_and(|i| !self.held.is_empty() || self.unfit_after(&keep[i])) {
             return self.fold_all(Vec::new(), out);
         }
         out
@@ -1209,6 +1338,107 @@ impl ServerState {
         (0..ops.len()).filter(|&i| admitted.contains(ops[i].author.as_str()) || self.known_author(&ops[i])).collect()
     }
 
+    /// HOL-SEC-222, the door of [`Self::founding_kept`]: a founding op it would not keep
+    /// drops unstored. True when the batch changes what is kept (a better founding op,
+    /// or an op refuting the one held), so the caller folds again.
+    fn founded_once(&self, ops: Vec<CrdtOp>, out: &mut Ingested) -> (Vec<CrdtOp>, bool) {
+        if !super::anchor::is_genesis_id(&self.server_id) {
+            return (ops, false);
+        }
+        let founding = ops.iter().any(|o| matches!(o.payload, CrdtPayload::ServerCreated { .. }));
+        // An op older than the founding op may refute it, which matters only with a
+        // runner-up to found on instead.
+        let refutes = || {
+            let floor = super::authority::founding_op(self).map(|f| &f.hlc);
+            floor.is_some_and(|f| ops.iter().any(|o| o.hlc < *f)) && self.stored.iter().any(|(o, _)| self.founds(o))
+        };
+        if !founding && !refutes() {
+            return (ops, false);
+        }
+        let held: Vec<&CrdtOp> = self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).chain(self.held.iter().map(|(o, _)| o)).collect();
+        let before: Vec<[u8; 32]> = self.founding_kept(&held).into_iter().map(CrdtOp::content_hash).collect();
+        let mut all = held;
+        all.extend(ops.iter());
+        let after: Vec<[u8; 32]> = self.founding_kept(&all).into_iter().map(CrdtOp::content_hash).collect();
+        let refold = before != after;
+        let ops = ops
+            .into_iter()
+            .filter(|o| {
+                let passes = !matches!(o.payload, CrdtPayload::ServerCreated { .. }) || after.contains(&o.content_hash());
+                if !passes {
+                    out.rejected += 1;
+                    log_refusal(o, &OpReject::NotAllowed);
+                }
+                passes
+            })
+            .collect();
+        (ops, refold)
+    }
+
+    /// An op founding this self-certifying id: its owner's, naming its nonce.
+    pub(crate) fn founds(&self, op: &CrdtOp) -> bool {
+        matches!(&op.payload, CrdtPayload::ServerCreated { owner_peer_id, nonce, .. }
+            if op.author == *owner_peer_id && super::anchor::derive_server_id(owner_peer_id, nonce) == self.server_id)
+    }
+
+    /// HOL-SEC-222: the founding ops of this id kept among `ops` (everything held and
+    /// arriving, which the owner's counted ops judge too), best first: the first founds
+    /// the server. Chosen by content and the view alone, never by arrival: a counted
+    /// device's first, then one the view lists, then the earliest clock, then the content
+    /// id. One clocked after a counted op of the owner's is refuted, since no honest op
+    /// predates its founding op. Besides the first, the best of each other listed device,
+    /// never a refuted one, up to `MAX_FOUNDING_KEPT`.
+    pub(crate) fn founding_kept<'a>(&self, ops: &[&'a CrdtOp]) -> Vec<&'a CrdtOp> {
+        if !super::anchor::is_genesis_id(&self.server_id) {
+            return Vec::new();
+        }
+        // One copy per key, the one the dedup keeps.
+        let mut by_key: HashMap<(&str, &HlcTimestamp), &'a CrdtOp> = HashMap::new();
+        for &o in ops.iter().filter(|o| self.founds(o)) {
+            let held = by_key.entry((o.author.as_str(), &o.hlc)).or_insert(o);
+            if self.copy_rank(o, o.content_hash()) < self.copy_rank(held, held.content_hash()) {
+                *held = o;
+            }
+        }
+        let mut found: Vec<&'a CrdtOp> = by_key.into_values().collect();
+        if found.len() < 2 {
+            return found;
+        }
+        let owner = found[0].author.as_str();
+        let counted = |o: &CrdtOp| self.verdict(o) == super::authority::Verdict::Counted;
+        let evidence = ops
+            .iter()
+            .filter(|o| o.author == owner && !matches!(o.payload, CrdtPayload::ServerCreated { .. } | CrdtPayload::ServerCheckpoint { .. }))
+            .filter(|o| counted(o))
+            .map(|o| &o.hlc)
+            .min();
+        let refuted = |o: &CrdtOp| evidence.is_some_and(|e| *e < o.hlc);
+        found.sort_by_cached_key(|o| (refuted(o), !counted(o), !self.lists_device(o), o.hlc.clone(), o.content_hash()));
+        let mut slots: HashSet<&str> = HashSet::new();
+        let mut kept = Vec::new();
+        for (i, o) in found.into_iter().enumerate() {
+            if kept.len() == MAX_FOUNDING_KEPT {
+                break;
+            }
+            let slot = o.dev.as_deref().map_or("~", |d| d.device.as_str());
+            if (i > 0 && (refuted(o) || !self.lists_device(o))) || !slots.insert(slot) {
+                continue;
+            }
+            kept.push(o);
+        }
+        kept
+    }
+
+    /// Whether the view lists the device `op`'s proof names for its author (counted or
+    /// removed); a proofless op, or an author the view holds no statements for, passes.
+    fn lists_device(&self, op: &CrdtOp) -> bool {
+        let Some(dev) = op.dev.as_deref() else { return true };
+        self.authority
+            .entry(&op.author)
+            .and_then(|e| e.auth.as_ref())
+            .is_none_or(|a| a.counts(&dev.device) || a.removed.contains_key(&dev.device))
+    }
+
     pub(super) fn known_author(&self, op: &CrdtOp) -> bool {
         matches!(op.payload, CrdtPayload::ServerCreated { .. } | CrdtPayload::ServerCheckpoint { .. })
             || self.member_record.contains_key(&op.author)
@@ -1219,6 +1449,12 @@ impl ServerState {
             })
     }
 
+    /// Whether a part A hold keeps `op`'s row: a floor may decide it, never drop it, so
+    /// the record settling still finds it (HOL-SEC-260).
+    fn part_a_keeps(&self, op: &CrdtOp) -> bool {
+        self.recovery.as_ref().is_some_and(|r| r.keeps(op))
+    }
+
     /// Where the base sends a live op that is not a checkpoint: to the fold, stored
     /// unfolded (decided by the base, not by its parent), or nowhere.
     fn door(&self, op: &CrdtOp, genesis: bool) -> Class {
@@ -1227,7 +1463,7 @@ impl ServerState {
             return Class::Fold;
         }
         match &self.parent {
-            Some(parent) if parent.judge().dominates(op, genesis) => Class::Drop,
+            Some(parent) if parent.judge().dominates(op, genesis) && !self.part_a_keeps(op) => Class::Drop,
             _ => Class::Row(RowKind::Dormant),
         }
     }
@@ -1326,14 +1562,20 @@ impl ServerState {
             .filter(|(_, reg)| *reg.read() == super::operations::MemberRole::Owner)
             .map(|(id, _)| id)
             .collect();
-        if parsed.server_id != self.server_id || parsed.deleted || owners != [&op.author] || parsed.cp_floor.as_ref().is_some_and(|f| f > covers) {
+        if parsed.server_id != self.server_id
+            || parsed.deleted
+            || owners != [&op.author]
+            || parsed.cp_floor.as_ref().is_some_and(|f| f > covers)
+            || !floors_behind(&parsed, &op.hlc)
+        {
             return None;
         }
         let parent = match &parsed.cp_parent {
             None => None,
             Some(text) => Some(<[u8; 32]>::try_from(hex::decode(text).ok()?).ok()?),
         };
-        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, state: parsed })
+        let floors = Floors::of(&parsed);
+        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, state: parsed, floors })
     }
 
     /// An op the device clause refused at the tail: parked as a row when the rules admit it
@@ -1823,14 +2065,23 @@ impl ServerState {
         }
         let base = bases.iter().filter(|(_, b)| eligible.contains(&b.hash)).max_by(|a, b| a.1.key().cmp(&b.1.key())).cloned();
         let parent = base.as_ref().and_then(|(_, b)| b.parent).and_then(|p| bases.iter().find(|(_, q)| q.hash == p).cloned());
+        // One effective floor per base: the door, the digest and the voids read the same.
+        let base = base.map(|(i, mut b)| {
+            if let Some((_, p)) = &parent {
+                b.floors = std::mem::take(&mut b.floors).over(&p.floors);
+            }
+            (i, b)
+        });
 
         let refold_pins = base.as_ref().map(|(_, b)| refold_pins(&b.state, now_ms)).unwrap_or_default();
         let rivals = self.rival_settlings(&all, &bases, base.as_ref().map(|(_, b)| b), owner.as_deref());
         let me: Option<String> = self.hlc.as_ref().map(|h| h.actor().to_string());
+        let founding: Vec<(String, HlcTimestamp)> =
+            self.founding_kept(&all.iter().map(|e| &e.0).collect::<Vec<_>>()).into_iter().map(|o| (o.author.clone(), o.hlc.clone())).collect();
         let base_at = base.as_ref().map(|(i, _)| *i);
         let parent_at = parent.as_ref().map(|(i, _)| *i);
         for (i, entry) in all.iter_mut().enumerate() {
-            let parked = matches!(entry.2, Class::Row(RowKind::Parked(_)));
+            let parked = matches!(entry.2, Class::Row(RowKind::Parked(_) | RowKind::Unfit));
             let op = &entry.0;
             let class = if Some(i) == base_at {
                 Class::Base
@@ -1847,7 +2098,11 @@ impl ServerState {
                     },
                 }
             } else if genesis && matches!(op.payload, CrdtPayload::ServerCreated { .. }) {
-                Class::Founding
+                match founding.iter().position(|(a, h)| *a == op.author && *h == op.hlc) {
+                    Some(0) => Class::Founding,
+                    Some(_) => Class::Row(RowKind::Dormant),
+                    None => Class::Drop,
+                }
             } else if matches!(op.payload, CrdtPayload::SettleSign { .. }) {
                 if marks.kept.contains(&i) { Class::Row(RowKind::SettleSign) } else { Class::Drop }
             } else if matches!(op.payload, CrdtPayload::FloorMark { .. }) {
@@ -1856,7 +2111,13 @@ impl ServerState {
                 match &base {
                     Some((_, b)) if b.judge_over(parent.as_ref().map(|(_, p)| p)).dominates(op, genesis) => match &parent {
                         Some((_, p)) if p.judge().dominates(op, genesis) => {
-                            if me.as_deref() == Some(op.author.as_str()) { Class::Row(RowKind::Own) } else { Class::Drop }
+                            if me.as_deref() == Some(op.author.as_str()) {
+                                Class::Row(RowKind::Own)
+                            } else if self.part_a_keeps(op) {
+                                Class::Row(RowKind::Dormant)
+                            } else {
+                                Class::Drop
+                            }
                         }
                         _ => Class::Row(RowKind::Dormant),
                     },
@@ -1973,7 +2234,7 @@ impl ServerState {
             .ops
             .iter()
             .enumerate()
-            .filter(|(_, e)| matches!(e.2, Class::Fold | Class::Row(RowKind::Parked(_))))
+            .filter(|(_, e)| matches!(e.2, Class::Fold | Class::Row(RowKind::Parked(_) | RowKind::Unfit)))
             .map(|(i, _)| i)
             .collect();
         undecided.sort_by(|&a, &b| fold_order(&plan.ops[a].0, &plan.ops[b].0).then(plan.ops[a].1.cmp(&plan.ops[b].1)));
@@ -2106,11 +2367,12 @@ impl ServerState {
             {
                 r.floor_b = r.base_op.clone();
                 let mark = self.create_op(CrdtPayload::FloorMark { cp });
-                let mut fresh = fresh;
+                let mut fresh = fresh.clone();
                 fresh.push(mark);
                 plan = self.plan(fresh, now_ms);
             }
         }
+        let candidates = if trigger.is_none() && self.may_keep() { on_big_stack(|| self.kept_candidates()) } else { None };
         // The view never changes inside a rebuild, so an op it refuses now stays refused
         // (dropped or parked) until a roster arrives.
         for (op, _, class, _) in &plan.ops {
@@ -2126,9 +2388,10 @@ impl ServerState {
         if let Some(r) = trigger {
             out.recovery = r.to_json().map(Some);
             self.recovery = Some(Arc::new(r));
+        } else if let Some(c) = candidates {
+            on_big_stack(|| self.kept_after_install(c, settled, now_ms, &mut out));
         } else if self.recovery_ends(settled) {
-            self.recovery = None;
-            out.recovery = Some(None);
+            on_big_stack(|| self.end_recovery(now_ms, &mut out));
         }
 
         // What changed in the store, against what it held when this rebuild began.
@@ -2166,6 +2429,37 @@ impl ServerState {
         out.base = self.base.as_ref().map(|b| b.hash_hex());
         out.seen_keep = Some(self.first_folds.keys().cloned().collect());
         out
+    }
+
+    /// Part A after a rebuild that may have dropped `c`: open (or grow) the hold and fold
+    /// again with what the fold held still counted, else end a recovery that ends. Its
+    /// own frame: `fold_all` runs on 2 MiB debug workers.
+    #[inline(never)]
+    fn kept_after_install(&mut self, c: super::hold::KeptCandidates, settled: bool, now_ms: u64, out: &mut Ingested) {
+        match self.kept_trigger(c) {
+            Some(r) => {
+                out.recovery = r.to_json().map(Some);
+                self.recovery = Some(Arc::new(r));
+                let again = self.plan(Vec::new(), now_ms);
+                let more = self.install(again, now_ms);
+                out.own_since.extend(more);
+            }
+            None if self.recovery_ends(settled) => self.end_recovery(now_ms, out),
+            None => {}
+        }
+    }
+
+    /// End the recovery; what only a part A hold still counted is judged again without it.
+    #[inline(never)]
+    fn end_recovery(&mut self, now_ms: u64, out: &mut Ingested) {
+        let kept = self.recovery.as_ref().is_some_and(|r| r.keeps_fold());
+        self.recovery = None;
+        out.recovery = Some(None);
+        if kept {
+            let again = self.plan(Vec::new(), now_ms);
+            let more = self.install(again, now_ms);
+            out.own_since.extend(more);
+        }
     }
 
     /// Fold a plan into this state: what `fold_all` and a restart that cannot trust its
@@ -2220,6 +2514,7 @@ impl ServerState {
             refused.extend(unfolded);
         }
         self.cap_parked();
+        let _ = self.cap_unfit();
         self.trim_held();
         own_changes
     }
@@ -2272,12 +2567,26 @@ impl ServerState {
                             let at = held_since.get(&key).copied().unwrap_or(now);
                             self.held.push((op, at));
                         }
+                    } else if self.keeps_unfit(&op) {
+                        self.op_log_dedup.insert(key, hash);
+                        self.stored.push((op, RowKind::Unfit));
                     } else if *was_row {
                         self.op_log_dedup.insert(key, hash);
                         self.stored.push((op, RowKind::Parked(now_ms.saturating_add(PARK_MS))));
                     } else {
                         let at = held_since.get(&key).copied().unwrap_or(now);
                         self.held.push((op, at));
+                    }
+                }
+                Class::Row(RowKind::Unfit) => {
+                    self.op_log_dedup.insert(key, hash);
+                    if self.op_allowed(&op) {
+                        self.apply_payload(&op);
+                        self.op_log.push(op);
+                    } else if self.device_refusal(&op).is_none() && self.keeps_unfit(&op) {
+                        self.stored.push((op, RowKind::Unfit));
+                    } else {
+                        self.stored.push((op, RowKind::Parked(now_ms.saturating_add(PARK_MS))));
                     }
                 }
                 Class::Row(RowKind::Parked(until)) => {
@@ -2377,9 +2686,16 @@ impl ServerState {
     pub(super) fn restore_rows(&mut self, rows: Vec<(CrdtOp, Option<u64>)>) -> Restored {
         let now_ms = super::hlc::wall_clock_ms();
         let had: Vec<OpKey> = rows.iter().map(|(o, _)| (o.author.clone(), o.hlc.clone())).collect();
+        let had_recovery = self.recovery.clone();
         let refolded = self.restore_classified(rows, now_ms);
         let dropped = had.into_iter().filter(|k| !self.op_log_dedup.contains_key(k)).collect();
-        Restored { refolded, dropped }
+        let opened = match (&had_recovery, &self.recovery) {
+            (None, Some(_)) => true,
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b) && b.keeps_fold(),
+            _ => false,
+        };
+        let recovery = opened.then(|| self.recovery.as_ref().and_then(|r| r.to_json())).flatten();
+        Restored { refolded, dropped, recovery }
     }
 
     fn restore_classified(&mut self, rows: Vec<(CrdtOp, Option<u64>)>, now_ms: u64) -> bool {
@@ -2391,6 +2707,7 @@ impl ServerState {
         for (op, parked) in rows {
             self.op_log_dedup.insert((op.author.clone(), op.hlc.clone()), op.content_hash());
             match parked {
+                Some(UNFIT_MARK) => self.stored.push((op, RowKind::Unfit)),
                 Some(until) => self.stored.push((op, RowKind::Parked(until))),
                 None => self.op_log.push(op),
             }
@@ -2402,6 +2719,11 @@ impl ServerState {
             for gone in self.op_log.drain(..excess) {
                 self.op_log_dedup.remove(&(gone.author, gone.hlc));
             }
+            // A legacy state is never folded again: it is trimmed as a base is.
+            self.retain_foldable_pins();
+            self.retain_bounded();
+            let owner = self.anchor_owner().unwrap_or_default();
+            self.join_lock.rebound(&owner);
             return false;
         }
         if checkpointed && self.owner_pin.is_none() {
@@ -2414,8 +2736,10 @@ impl ServerState {
             plan = self.plan(Vec::new(), now_ms);
         }
         let folds = |c: &Class| matches!(c, Class::Founding | Class::Base | Class::Fold);
-        let print = print_of(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| &e.1))
-            + &self.view_print(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| e.0.author.as_str()));
+        let print = rules_print(
+            print_of(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| &e.1))
+                + &self.view_print(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| e.0.author.as_str())),
+        );
         if self.retained_print.as_deref() == Some(print.as_str()) && plan.base.is_some() == self.checkpoint_hlc.is_some() {
             let Plan { mut ops, base, parent, quota, cut, rivals, .. } = plan;
             self.rival_settles = Arc::new(rivals);
@@ -2449,8 +2773,48 @@ impl ServerState {
             self.cap_parked();
             return false;
         }
+        // HOL-SEC-232: a roster stored while the node was down (the push fetch keeps
+        // removals, or a crash between the roster save and the rebuild) meets the saved
+        // rows here, never in `fold_all`: judge both triggers against what they folded.
+        if let Some(r) = self.restore_trigger(&mut plan, now_ms) {
+            let _ = self.install(plan, now_ms);
+            self.recovery = Some(Arc::new(r));
+            return true;
+        }
+        let candidates = self.kept_candidates();
         let _ = self.install(plan, now_ms);
+        if let Some(r) = candidates.and_then(|c| self.kept_trigger(c)) {
+            self.recovery = Some(Arc::new(r));
+            let again = self.plan(Vec::new(), now_ms);
+            let _ = self.install(again, now_ms);
+        }
         true
+    }
+
+    /// The 8.8 trigger at a restart that refolds: the base the saved rows folded on
+    /// (the folded checkpoint the saved state's `checkpoint_hlc` names) stands for the
+    /// base before the view changed. On a trigger `plan` becomes the plan that judged it.
+    fn restore_trigger(&mut self, plan: &mut Plan, now_ms: u64) -> Option<super::hold::Recovery> {
+        if self.recovery.is_some() {
+            return None;
+        }
+        let covers = self.checkpoint_hlc.clone()?;
+        let old = self
+            .op_log
+            .iter()
+            .filter(|o| matches!(&o.payload, CrdtPayload::ServerCheckpoint { covers: c, .. } if *c == covers))
+            .filter_map(|o| self.base_of_content(o))
+            .max_by(|a, b| a.hlc.cmp(&b.hlc))?;
+        self.base = Some(Box::new(old));
+        let judged = self.plan(Vec::new(), now_ms);
+        let owner = self.fold_owner(&judged.ops);
+        let new_base = judged.base.as_ref().map(Base::hash_hex);
+        let trigger = self.recovery_trigger(new_base.as_deref(), judged.old_eligible, judged.settled, owner.as_deref());
+        self.base = None;
+        if trigger.is_some() {
+            *plan = judged;
+        }
+        trigger
     }
 
     /// Every row a whole-log page serves, in fold order: the folded log and the rows
@@ -2469,7 +2833,8 @@ impl ServerState {
     /// authority closure of the joiner's admission (every admission its admitters' spans
     /// rest on back to the base, and the role changes of those members), then the newest
     /// other ops while they fit in `budget` bytes; the base and the closure are outside the
-    /// budget. The joiner's paced digest catch-up pulls the rest. Fold order.
+    /// budget. The joiner's paced digest catch-up pulls the rest. Fold order. Nothing
+    /// [`Self::may_hand`] withholds from the joiner (HOL-SEC-234).
     pub fn join_answer(&self, joiner: &str, budget: usize) -> Vec<&CrdtOp> {
         let mut pick: Vec<&CrdtOp> = Vec::new();
         let mut taken: HashSet<OpKey> = HashSet::new();
@@ -2517,6 +2882,7 @@ impl ServerState {
             bytes += serde_json::to_string(op).map_or(0, |j| j.len());
             take(op, &mut pick, &mut taken);
         }
+        pick.retain(|op| self.may_hand(op, joiner));
         pick.sort_by(|a, b| fold_order(a, b));
         pick
     }
@@ -2524,7 +2890,7 @@ impl ServerState {
     /// The fingerprint of the folded log, saved with the state (`lean_snapshot`).
     pub(crate) fn current_print(&self) -> String {
         let hashes: Vec<[u8; 32]> = self.op_log.iter().map(|o| self.content_of(o)).collect();
-        print_of(hashes.iter()) + &self.view_print(self.op_log.iter().map(|o| o.author.as_str()))
+        rules_print(print_of(hashes.iter()) + &self.view_print(self.op_log.iter().map(|o| o.author.as_str())))
     }
 
     /// What the view said about the authors of the folded set (section 10): a restart
@@ -2539,11 +2905,13 @@ impl ServerState {
     /// B of a floor round (8.8 item 1): the previous view's pick by the base order over
     /// what this replica held at the trigger and the answered `floor_base`s. A
     /// checkpoint first held after the trigger by a writer the new view does not count
-    /// is no candidate unless an answer carried it (RC32-2).
+    /// is no candidate unless an answer carried it (RC32-2). Every op is matched by its
+    /// own content id: an answered one may share its key with a variant held here
+    /// (HOL-SEC-225).
     pub(super) fn floor_pick(&self, round: &super::hold::Round, answered: &[CrdtOp], now_ms: u64) -> Option<CrdtOp> {
         let carried: HashSet<[u8; 32]> = answered.iter().map(CrdtOp::content_hash).collect();
         let late = |o: &CrdtOp| {
-            let h = self.content_of(o);
+            let h = o.content_hash();
             matches!(o.payload, CrdtPayload::ServerCheckpoint { .. })
                 && !round.held_at_trigger.contains(&h)
                 && !carried.contains(&h)
@@ -2558,7 +2926,7 @@ impl ServerState {
             .chain(self.stored.iter().map(|(o, _)| o))
             .filter(|o| !late(o))
             .chain(answered.iter())
-            .find(|o| matches!(o.payload, CrdtPayload::ServerCheckpoint { .. }) && self.content_of(o) == b.hash)
+            .find(|o| matches!(o.payload, CrdtPayload::ServerCheckpoint { .. }) && o.content_hash() == b.hash)
             .cloned()
     }
 
@@ -2593,6 +2961,109 @@ impl ServerState {
     /// Rebase on `base`: replace everything materialized with its state.
     fn apply_base(&mut self, base: &Base, author: &str) {
         self.rebase_on((*base.state).clone(), author, &base.covers);
+        base.floors.write_into(self);
+    }
+
+    /// Whether this pin op can let in a held one of its channel: an unpin frees room for a
+    /// pin, a pin gives an unpin its target (HOL-SEC-258) and a companion its pin (T5b F1).
+    fn frees_a_held_pin(&self, op: &CrdtOp) -> bool {
+        let (channel, unpin) = match &op.payload {
+            CrdtPayload::MessagePinned { channel_id, .. } => (channel_id, false),
+            CrdtPayload::MessageUnpinned { channel_id, .. } => (channel_id, true),
+            _ => return false,
+        };
+        let unfit = self.stored.iter().filter(|(_, k)| *k == RowKind::Unfit).map(|(o, _)| o);
+        self.held.iter().map(|(h, _)| h).chain(unfit).any(|h| match &h.payload {
+            CrdtPayload::MessagePinned { channel_id, .. } => unpin && channel_id == channel,
+            CrdtPayload::MessageUnpinned { channel_id, .. } | CrdtPayload::PinnedPostAuthor { channel_id, .. } => !unpin && channel_id == channel,
+            _ => false,
+        })
+    }
+
+    /// Whether a refused op is a member's companion kept as a `RowKind::Unfit` row: one
+    /// refused for what it names, not for who signed it, as a 0.14 replica would keep it.
+    fn keeps_unfit(&self, op: &CrdtOp) -> bool {
+        matches!(op.payload, CrdtPayload::PinnedPostAuthor { .. })
+            && self.refused_for_its_payload(op)
+            && op_size(op) <= crate::node::crdt_resync::KEPT_OP_BYTES
+    }
+
+    /// Whether a `RowKind::Unfit` row folds after `op`. Its verdict reads only the state
+    /// at its own point, so an op folding after every such row cannot change one and
+    /// needs no rebuild to judge them again.
+    fn unfit_after(&self, op: &CrdtOp) -> bool {
+        self.stored.iter().any(|(o, k)| *k == RowKind::Unfit && fold_order(op, o) == std::cmp::Ordering::Less)
+    }
+
+    /// A refused companion `keeps_unfit` takes at the tail: a served row, within the bound.
+    fn keep_unfit(&mut self, op: &CrdtOp, out: &mut Ingested) {
+        out.rejected += 1;
+        log_refusal(op, &OpReject::NotAllowed);
+        self.op_log_dedup.insert((op.author.clone(), op.hlc.clone()), op.content_hash());
+        self.stored.push((op.clone(), RowKind::Unfit));
+        out.rows.push((op.clone(), Some(UNFIT_MARK)));
+        for gone in self.cap_unfit() {
+            self.quota.forget(&gone);
+            let key = (gone.author, gone.hlc);
+            out.rows.retain(|(o, _)| !(o.author == key.0 && o.hlc == key.1));
+            out.dropped.push(key);
+        }
+    }
+
+    /// Keep the `RowKind::Unfit` rows within `UNFIT_OPS` and `UNFIT_BYTES` as a 0.14 replica
+    /// keeps its unread ops: the author holding the most of what is over (ops or bytes)
+    /// gives up its oldest first. The rows given up.
+    pub(super) fn cap_unfit(&mut self) -> Vec<CrdtOp> {
+        let mut rows: Vec<(usize, usize)> =
+            self.stored.iter().enumerate().filter(|(_, (_, k))| *k == RowKind::Unfit).map(|(i, (o, _))| (i, op_size(o))).collect();
+        let (mut count, mut bytes) = (rows.len(), rows.iter().map(|r| r.1).sum::<usize>());
+        if count <= UNFIT_OPS && bytes <= UNFIT_BYTES {
+            return Vec::new();
+        }
+        // One sort and a heap of shares: a rebuild can find many more rows than the bound
+        // keeps, and one pass over every row per row given up would be quadratic.
+        rows.sort_by(|a, b| self.stored[a.0].0.hlc.cmp(&self.stored[b.0].0.hlc));
+        // An author's rows oldest first, its row count and its bytes.
+        type Share = (std::collections::VecDeque<(usize, usize)>, usize, usize);
+        let mut shares: HashMap<&str, Share> = HashMap::new();
+        for (i, size) in rows {
+            let share = shares.entry(self.stored[i].0.author.as_str()).or_default();
+            share.0.push_back((i, size));
+            share.1 += 1;
+            share.2 += size;
+        }
+        let mut gone: HashSet<usize> = HashSet::new();
+        for by_count in [true, false] {
+            let weight = |&(_, n, b): &Share| if by_count { (n, b) } else { (b, n) };
+            let mut heaviest: std::collections::BTreeSet<((usize, usize), &str)> =
+                shares.iter().filter(|(_, s)| s.1 > 0).map(|(a, s)| (weight(s), *a)).collect();
+            while if by_count { count > UNFIT_OPS } else { bytes > UNFIT_BYTES } {
+                let Some((_, author)) = heaviest.pop_last() else { break };
+                let Some(share) = shares.get_mut(author) else { break };
+                let Some((i, size)) = share.0.pop_front() else { break };
+                share.1 -= 1;
+                share.2 -= size;
+                count -= 1;
+                bytes -= size;
+                gone.insert(i);
+                if share.1 > 0 {
+                    heaviest.insert((weight(share), author));
+                }
+            }
+        }
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (i, (op, kind)) in std::mem::take(&mut self.stored).into_iter().enumerate() {
+            if gone.contains(&i) {
+                self.op_log_dedup.remove(&(op.author.clone(), op.hlc.clone()));
+                out.push(op);
+            } else {
+                self.stored.push((op, kind));
+            }
+        }
+        out
     }
 
     /// Drop held ops past their time.
@@ -2650,6 +3121,39 @@ impl ServerState {
 /// Ancestors a stamped checkpoint carries (section 7).
 pub(crate) const LINEAGE: usize = 64;
 
+/// Part A's extra rebuild and snapshot run here: a whole state's clone and a second plan
+/// on a node task's 2 MiB debug stack overflow it (as `parse_state`). Inline when the
+/// thread cannot start.
+fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let slot = std::sync::Mutex::new(Some(f));
+    let ran = std::thread::scope(|scope| {
+        let job = || slot.lock().ok().and_then(|mut g| g.take()).map(|j| j());
+        std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, job).ok().and_then(|h| h.join().ok()).flatten()
+    });
+    match ran {
+        Some(v) => v,
+        None => match slot.into_inner().ok().flatten() {
+            Some(j) => j(),
+            None => std::panic::resume_unwind(Box::new("part A's rebuild panicked")),
+        },
+    }
+}
+
+/// Harness switch, per owner: an owner without part C (0.14.2, or one that has not
+/// checkpointed yet), for tests of what members do on a server with no checkpoint.
+#[cfg(test)]
+pub(crate) static EARLY_OFF_OWNERS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// An op that moves part C's cadence: an authority change, never a pin, mark, lock move,
+/// checkpoint or the founding op.
+fn cadence_op(p: &CrdtPayload) -> bool {
+    match p {
+        CrdtPayload::MessagePinned { .. } | CrdtPayload::MessageUnpinned { .. } => false,
+        CrdtPayload::JoinKeySet { .. } | CrdtPayload::DeviceRetired { .. } => true,
+        _ => super::refold::payload_kind(p) == super::refold::PayloadKind::Writes,
+    }
+}
+
 /// The `cp_lineage` of a child of `parent`: the parent, then its own lineage.
 pub(super) fn lineage_after(parent: &Base) -> Vec<String> {
     std::iter::once(parent.hash_hex()).chain(parent.state.cp_lineage.iter().take(LINEAGE - 1).cloned()).collect()
@@ -2678,6 +3182,15 @@ pub(super) fn cut_after(parent: &Base) -> Option<HlcTimestamp> {
 
 /// Whether stamped `child` agrees with its held `parent` on what it copies (section 7):
 /// else it is no base.
+/// Whether a checkpoint's floors stand where its writer at `clock` could put them: the
+/// element floor at least the lag behind, a count floor (a stamp it dropped) not ahead.
+fn floors_behind(state: &ServerState, clock: &HlcTimestamp) -> bool {
+    let lag = super::limits::elem_floor_lag_ms();
+    let st = &state.stamps;
+    state.cp_elem_floor.as_ref().is_none_or(|f| f.physical_ms.saturating_add(lag) <= clock.physical_ms)
+        && st.pin_floor.values().chain(&st.emote_floor).chain(&st.sticker_floor).all(|f| f <= clock)
+}
+
 fn agrees_with_parent(child: &Base, parent: &Base) -> bool {
     // A settling names itself; any other checkpoint copies its parent's.
     let settles_here = child.state.cp_settles.as_ref().is_some_and(|s| {
@@ -2714,7 +3227,9 @@ fn print_of<'a>(hashes: impl Iterator<Item = &'a [u8; 32]>) -> String {
 }
 
 /// Ops that can make a held op valid: an admission, a grant, a lock link the next one
-/// extends, the join key an ask names, or the anchor itself.
+/// extends, the join key an ask names, an unpin that frees a capped channel or a pin an
+/// unpin needs, or the anchor itself. The tail rebuilds on a pin op only for a held one of
+/// its channel (`frees_a_held_pin`).
 pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
     matches!(
         payload,
@@ -2726,10 +3241,26 @@ pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
             | CrdtPayload::LabelCreated { .. }
             | CrdtPayload::LabelUpdated { .. }
             | CrdtPayload::ChannelAdded { .. }
+            | CrdtPayload::MessagePinned { .. }
+            | CrdtPayload::MessageUnpinned { .. }
             | CrdtPayload::ServerSettingChanged { .. }
             | CrdtPayload::JoinKeySet { .. }
             | CrdtPayload::ServerCreated { .. }
             | CrdtPayload::ServerCheckpoint { .. }
+    )
+}
+
+/// Removals that free room under a cap (HOL-SEC-260, -263): an add held at the cap may fit
+/// once one folds at the tail. Kept out of `enables_others`, which also decides what waits
+/// for a roster.
+fn frees_room(payload: &CrdtPayload) -> bool {
+    matches!(
+        payload,
+        CrdtPayload::ChannelRemoved { .. }
+            | CrdtPayload::EmojiRemoved { .. }
+            | CrdtPayload::StickerRemoved { .. }
+            | CrdtPayload::LabelDeleted { .. }
+            | CrdtPayload::LabelUnassigned { .. }
     )
 }
 
@@ -2855,6 +3386,231 @@ mod tests {
         }
     }
 
+    /// tmp7-8: an admission on an ask its joiner withdrew counts for nothing when the
+    /// withdrawal folds before it, in whatever order the two arrive; one that folds first
+    /// stands, a withdrawal while the joiner is in is refused, and only the joiner's own
+    /// signature withdraws anything, recorded by a member who may kick it (HOL-SEC-271).
+    #[test]
+    fn a_withdrawn_ask_admits_nobody_after_the_withdrawal_in_any_order() {
+        let (s, founding) = founded(1);
+        let sid = s.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let key = crate::node::sealed_box::key_to_text(&[9; 32]);
+        let ask_at = (t - 5) as i64;
+        let admit = |tag: u8, at: i64| P::MemberAdded {
+            peer_id: id(tag), display_name: "m".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, at, &keys(tag).0)),
+        };
+        let withdraw = |tag: u8, signer: u8, at: i64| P::JoinWithdrawn {
+            joiner: id(tag),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(&sid, at, &key, &keys(signer).0).unwrap()),
+        };
+        let add2 = op_at(1, &sid, t + 1, add(&sid, 2));
+        let withdrawn = op_at(1, &sid, t + 2, withdraw(3, 3, ask_at));
+        let w4 = op_at(1, &sid, t + 3, withdraw(4, 4, ask_at));
+        let after = op_at(2, &sid, t + 4, admit(3, ask_at));
+        let earlier_ask = op_at(2, &sid, t + 5, admit(4, ask_at - 1));
+        let base = [founding.clone(), add2.clone()];
+
+        let mut in_order = joiner(&sid, 9);
+        let _ = in_order.ingest_remote(&[base.as_slice(), &[withdrawn.clone(), w4.clone(), after.clone(), earlier_ask.clone()]].concat());
+        let mut withdrawal_last = joiner(&sid, 9);
+        let _ = withdrawal_last.ingest_remote(&[base.as_slice(), &[after.clone(), earlier_ask.clone()]].concat());
+        assert!(withdrawal_last.is_member(&id(3)), "precondition: with no withdrawal held, the ask admits");
+        let _ = withdrawal_last.ingest_remote(&[withdrawn.clone(), w4.clone()]);
+        for s in [&in_order, &withdrawal_last] {
+            assert!(!s.is_member(&id(3)), "an admission after its ask was withdrawn counts");
+            assert!(!s.is_member(&id(4)), "an older ask a withdrawal covers counts");
+            assert!(s.ask_withdrawn(&id(3), ask_at) && !s.ask_withdrawn(&id(3), ask_at + 1));
+        }
+        // A newer ask of the same joiner is not the one withdrawn.
+        let newer = op_at(2, &sid, t + 6, admit(3, ask_at + 1));
+        let _ = in_order.ingest_remote(std::slice::from_ref(&newer));
+        assert!(in_order.is_member(&id(3)), "a withdrawal spent a newer ask of its joiner");
+
+        // An admission that folds first stands, and a withdrawal while in is refused.
+        let before = op_at(2, &sid, t + 2, admit(5, ask_at));
+        let late = op_at(1, &sid, t + 3, withdraw(5, 5, ask_at));
+        let mut first = joiner(&sid, 9);
+        let _ = first.ingest_remote(&[base.as_slice(), std::slice::from_ref(&late)].concat());
+        let _ = first.ingest_remote(std::slice::from_ref(&before));
+        assert!(first.is_member(&id(5)), "a withdrawal after the admission removed the member");
+        assert!(!first.ask_withdrawn(&id(5), ask_at), "a withdrawal while in was kept");
+
+        // Only the joiner's own key withdraws its ask.
+        let forged = op_at(1, &sid, t + 2, withdraw(6, 7, ask_at));
+        let mut f = joiner(&sid, 9);
+        let _ = f.ingest_remote(&[base.as_slice(), &[forged, op_at(2, &sid, t + 3, admit(6, ask_at))]].concat());
+        assert!(f.is_member(&id(6)), "someone else's signature withdrew an ask");
+        // Nor an ask named past the op's own clock, not by a millisecond (it would spend the
+        // joiner's next asks); one at it is kept.
+        let ahead = op_at(1, &sid, t + 2, withdraw(7, 7, (t + 3) as i64));
+        let at_clock = op_at(1, &sid, t + 4, withdraw(8, 8, (t + 4) as i64));
+        let mut g = joiner(&sid, 9);
+        let _ = g.ingest_remote(&[base.as_slice(), &[ahead, at_clock]].concat());
+        assert!(!g.ask_withdrawn(&id(7), i64::MIN), "a withdrawal naming a future ask was kept");
+        assert!(g.ask_withdrawn(&id(8), (t + 4) as i64), "a withdrawal at the op's own clock was refused");
+        // A member who may not kick the joiner records nothing: its point is its own pick.
+        let plain = op_at(2, &sid, t + 2, withdraw(9, 9, ask_at));
+        let mut p = joiner(&sid, 9);
+        let _ = p.ingest_remote(&[base.as_slice(), &[plain, op_at(1, &sid, t + 3, admit(9, ask_at))]].concat());
+        assert!(!p.ask_withdrawn(&id(9), ask_at) && p.is_member(&id(9)), "a plain member's record spent an ask");
+    }
+
+    /// tmp7-8: a checkpoint carries the withdrawals it folded: a joiner's replica built on
+    /// it refuses the withdrawn ask, and the withdrawal op itself is decided by it.
+    #[test]
+    fn a_checkpoint_carries_the_withdrawals_it_folded() {
+        let (mut owner, history, t) = staffed();
+        let sid = owner.server_id.clone();
+        let key = crate::node::sealed_box::key_to_text(&[9; 32]);
+        let ask_at = (t - 5) as i64;
+        // Distinct stamps: ops of one author at the same HLC do not both fold.
+        let withdraw = |tag: u8| op_at(2, &sid, t + u64::from(tag) + 4, P::JoinWithdrawn {
+            joiner: id(tag),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(&sid, ask_at, &key, &keys(tag).0).unwrap()),
+        });
+        let w = withdraw(6);
+        let _ = owner.ingest_remote(&[w.clone(), withdraw(7)]);
+        assert!(owner.ask_withdrawn(&id(7), ask_at), "precondition: the owner folded both withdrawals");
+        assert!(owner.ask_withdrawn(&id(6), ask_at), "precondition: the owner folded the withdrawal");
+        let cp = checkpoint(&mut owner);
+        let mut r = joiner(&sid, 9);
+        let _ = r.ingest_remote(&history[..1]);
+        let _ = r.ingest_remote(std::slice::from_ref(&cp));
+        assert!(r.ask_withdrawn(&id(6), ask_at), "the checkpoint lost the withdrawal");
+        let judge = super::super::dominance::Judge { state: &r, covers: None, floor: None, parent_retired: &[], floors: None };
+        assert!(judge.dominates(&w, true), "the base does not decide the withdrawal it carries");
+        let admit = op_at(2, &sid, t + 20, P::MemberAdded {
+            peer_id: id(6), display_name: "m".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, ask_at, &keys(6).0)),
+        });
+        let _ = r.ingest_remote(std::slice::from_ref(&admit));
+        assert!(!r.is_member(&id(6)), "an admission after a checkpointed withdrawal counts");
+        // An admission the owner never saw, from before the withdrawal, folds on top of
+        // the base at its own clock and stands.
+        let earlier = op_at(2, &sid, t + 9, P::MemberAdded {
+            peer_id: id(7), display_name: "m".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, ask_at, &keys(7).0)),
+        });
+        let _ = r.ingest_remote(std::slice::from_ref(&earlier));
+        assert!(r.is_member(&id(7)), "a checkpointed withdrawal spent an admission from before it");
+    }
+
+    /// REVIEW: one plain member who holds the joiner's master signature (the joiner
+    /// colluding, or any device holding the master key, a removed one included) voids a
+    /// standing admission by backdating its record, and with it every admission the
+    /// voided member made afterwards.
+    #[test]
+    fn rev_a_backdated_record_voids_a_standing_admission_and_its_cascade() {
+        let (s, founding) = founded(1);
+        let sid = s.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let key = crate::node::sealed_box::key_to_text(&[9; 32]);
+        let ask_at = (t + 2) as i64;
+        let admit_j = op_at(1, &sid, t + 5, P::MemberAdded {
+            peer_id: id(5), display_name: "j".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, ask_at, &keys(5).0)),
+        });
+        let mut log = vec![
+            founding.clone(),
+            op_at(1, &sid, t + 1, add(&sid, 2)),
+            admit_j,
+            op_at(1, &sid, t + 6, P::RoleChanged { peer_id: id(5), role: MemberRole::Admin, priority: 3 }),
+            op_at(5, &sid, t + 7, P::MemberAdded {
+                peer_id: id(6), display_name: "k".into(), follow: None,
+                ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, (t + 6) as i64, &keys(6).0)),
+            }),
+        ];
+        let mut r = joiner(&sid, 9);
+        let _ = r.ingest_remote(&log);
+        assert!(r.is_member(&id(5)) && r.is_member(&id(6)), "precondition: J admitted, J admitted K");
+        // Member 2 records, backdated to before J's admission, a withdrawal signed by J's master.
+        let backdated = op_at(2, &sid, t + 4, P::JoinWithdrawn {
+            joiner: id(5),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(&sid, ask_at, &key, &keys(5).0).unwrap()),
+        });
+        let _ = r.ingest_remote(std::slice::from_ref(&backdated));
+        log.push(backdated);
+        let mut fresh = joiner(&sid, 9);
+        let _ = fresh.ingest_remote(&log);
+        assert!(r.is_member(&id(5)), "a backdated withdrawal record voided J's standing admission");
+        assert!(r.is_member(&id(6)), "a backdated withdrawal record voided K, whom J admitted");
+    }
+
+    /// REVIEW: replicas holding the same ops (a full-log replica and one built on the
+    /// owner's checkpoint) must agree after a late withdrawal record backdated before an
+    /// admission the checkpoint decided.
+    #[test]
+    fn rev_a_backdated_record_converges_across_checkpoint_and_log_replicas() {
+        let (mut owner, history, t) = staffed();
+        let sid = owner.server_id.clone();
+        let key = crate::node::sealed_box::key_to_text(&[9; 32]);
+        let ask_at = (t + 6) as i64;
+        let admit_j = op_at(1, &sid, t + 10, P::MemberAdded {
+            peer_id: id(5), display_name: "j".into(), follow: None,
+            ask: Some(crate::crdt::operations::JoinAsk::sign(&sid, ask_at, &keys(5).0)),
+        });
+        let _ = owner.ingest_remote(std::slice::from_ref(&admit_j));
+        let mut full = joiner(&sid, 9);
+        let _ = full.ingest_remote(&[history.clone(), vec![admit_j.clone()]].concat());
+        let cp = checkpoint(&mut owner);
+        let mut based = joiner(&sid, 8);
+        let _ = based.ingest_remote(&history[..1]);
+        let _ = based.ingest_remote(std::slice::from_ref(&cp));
+        assert!(full.is_member(&id(5)) && based.is_member(&id(5)), "precondition: both count J");
+        let backdated = op_at(4, &sid, t + 9, P::JoinWithdrawn {
+            joiner: id(5),
+            withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(&sid, ask_at, &key, &keys(5).0).unwrap()),
+        });
+        // full: the record first, the checkpoint after; based: checkpoint first, the record after.
+        let _ = full.ingest_remote(std::slice::from_ref(&backdated));
+        let full_after_record = full.is_member(&id(5));
+        let _ = full.ingest_remote(std::slice::from_ref(&cp));
+        let _ = based.ingest_remote(std::slice::from_ref(&backdated));
+        let _ = owner.ingest_remote(std::slice::from_ref(&backdated));
+        let _ = full_after_record;
+        assert_eq!(full.is_member(&id(5)), based.is_member(&id(5)), "replicas holding the same ops disagree on J");
+        assert_eq!(owner.is_member(&id(5)), based.is_member(&id(5)), "owner and checkpoint replica disagree on J");
+    }
+
+    /// The withdrawals kept per joiner stay bounded, each still spending what no later
+    /// one covers.
+    #[test]
+    fn withdrawals_per_joiner_stay_bounded() {
+        let mut stamps = super::super::dominance::Stamps::default();
+        let at = |ms: u64| HlcTimestamp { physical_ms: ms, counter: 0, actor: "a".into() };
+        for i in 0..20u64 {
+            stamps.withdraw("j", i as i64, &at(100 + i), "a");
+        }
+        assert_eq!(stamps.withdrawn["j"].len(), super::super::dominance::WITHDRAWN_PER_JOINER);
+        assert!(stamps.spends("j", 19, None) && !stamps.spends("j", 20, None));
+        assert!(!stamps.spends("j", 19, Some(&at(119))), "a withdrawal spent an admission folded before it");
+        stamps.withdraw("j", 30, &at(40), "a");
+        assert_eq!(stamps.withdrawn["j"].len(), 1, "a withdrawal that covers every other kept them all");
+        stamps.withdraw("j", 3, &at(60), "a");
+        assert_eq!(stamps.withdrawn["j"].len(), 1, "a withdrawal another covers was kept");
+        assert!(stamps.spends("j", 30, Some(&at(41))) && !stamps.spends("j", 30, Some(&at(40))));
+    }
+
+    /// HOL-SEC-271: the withdrawals kept across joiners stay bounded, and past the bound
+    /// the member that recorded the most gives way, never another's.
+    #[test]
+    fn t7w_withdrawals_across_joiners_stay_bounded_and_a_flooding_recorder_pays() {
+        use super::super::dominance::WITHDRAWN_MAX;
+        let mut stamps = super::super::dominance::Stamps::default();
+        let at = |ms: u64| HlcTimestamp { physical_ms: ms, counter: 0, actor: "a".into() };
+        stamps.withdraw("honest-joiner", 5, &at(10), "owner");
+        for i in 0..(WITHDRAWN_MAX as u64 * 2) {
+            stamps.withdraw(&format!("j{i}"), 10 + i as i64, &at(20 + i), "flooder");
+            assert!(stamps.withdrawn.values().map(Vec::len).sum::<usize>() <= WITHDRAWN_MAX, "the bound across joiners");
+        }
+        assert!(stamps.spends("honest-joiner", 5, None), "another recorder's withdrawal gave way to a flood");
+        let last = WITHDRAWN_MAX as u64 * 2 - 1;
+        assert!(stamps.spends(&format!("j{last}"), 10 + last as i64, None), "the flood's newest is kept");
+        assert!(!stamps.spends("j0", 10, None), "the flood's oldest ask is what gives way");
+    }
+
     /// A member's legacy join snapshot brings the newest eight retired keys and never the
     /// current one: a joiner folds no reset, and each key costs every later join box an open.
     #[test]
@@ -2923,8 +3679,8 @@ mod tests {
             founding.clone(),
             op_at(1, &sid, t + 1, add(&sid, 2)),
             op_at(1, &sid, t + 2, P::RoleChanged { peer_id: id(2), role: MemberRole::Admin, priority: 2 }),
-            op_at(2, &sid, t + 3, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true }),
-            op_at(1, &sid, t + 4, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }),
+            op_at(2, &sid, t + 3, P::ChannelPostingChanged { channel_id: ch.clone(), posting: "admin".into() }),
+            op_at(1, &sid, t + 4, P::ChannelPostingChanged { channel_id: ch.clone(), posting: "everyone".into() }),
             op_at(2, &sid, t + 5, P::ChannelRenamed { channel_id: ch.clone(), new_name: "before".into() }),
             op_at(1, &sid, t + 6, P::RoleChanged { peer_id: id(2), role: MemberRole::Member, priority: 3 }),
             op_at(2, &sid, t + 7, P::ChannelRenamed { channel_id: ch.clone(), new_name: "after".into() }),
@@ -2942,7 +3698,7 @@ mod tests {
         }
         for s in [&in_order, &shuffled] {
             let c = &s.channels[&ch];
-            assert!(!c.is_public, "the owner's later write wins");
+            assert_eq!(c.posting, crate::crdt::server_state::ChannelPosting::Everyone, "the owner's later write wins");
             assert_eq!(c.name, "before", "the admin's pre-demotion rename stands, the later one never");
             assert_eq!(s.get_role(&id(2)), MemberRole::Member);
         }
@@ -2972,7 +3728,7 @@ mod tests {
     }
 
     /// E3, E15: an old op replayed after far more than the old 1000-op window changes
-    /// nothing: a kicked member is not re-admitted, a closed channel does not reopen,
+    /// nothing: a kicked member is not re-admitted, a channel's posting rule does not go back,
     /// and the founding op does not reset the name.
     #[test]
     fn authz_a_replayed_old_op_never_undoes_a_later_one() {
@@ -2980,13 +3736,13 @@ mod tests {
         let sid = owner.server_id.clone();
         let ch = general(&owner);
         let t = founding.hlc.physical_ms;
-        let opened = op_at(1, &sid, t + 2, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let opened = op_at(1, &sid, t + 2, P::ChannelPostingChanged { channel_id: ch.clone(), posting: "admin".into() });
         let admitted = op_at(1, &sid, t + 1, add(&sid, 2));
         let mut ops = vec![
             founding.clone(),
             admitted.clone(),
             opened.clone(),
-            op_at(1, &sid, t + 3, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }),
+            op_at(1, &sid, t + 3, P::ChannelPostingChanged { channel_id: ch.clone(), posting: "everyone".into() }),
             op_at(1, &sid, t + 4, P::MemberRemoved { peer_id: id(2), seen: None }),
             op_at(1, &sid, t + 5, P::ServerRenamed { new_name: "Renamed".into() }),
         ];
@@ -2998,8 +3754,20 @@ mod tests {
         let replay = r.ingest_remote(&[admitted, opened, founding]);
         assert!(replay.admitted.is_empty() && !replay.rebuilt, "a replay is a duplicate, however old");
         assert!(!r.is_member(&id(2)), "the kicked member stays out");
-        assert!(!r.channels[&ch].is_public, "the closed channel stays closed");
+        assert_eq!(r.channels[&ch].posting, crate::crdt::server_state::ChannelPosting::Everyone, "the reopened channel stays open");
         assert_eq!(r.name(), "Renamed", "the founding op does not reset the name");
+    }
+
+    /// HOL-SEC-222's one founding op per id judges self-certifying ids only: a legacy id's
+    /// founding op, which no id proves, still founds a fresh replica.
+    #[test]
+    fn a_legacy_founding_op_still_founds_a_fresh_replica() {
+        let sid = "s-legacy";
+        let founding = op_at(1, sid, super::super::hlc::wall_clock_ms(), P::ServerCreated { name: "Old".into(), owner_peer_id: id(1), nonce: String::new() });
+        let mut r = joiner(sid, 9);
+        r.ingest_remote(std::slice::from_ref(&founding));
+        assert_eq!(r.current_owner(), Some(id(1)), "the legacy founding op founded nothing");
+        assert_eq!(r.name(), "Old");
     }
 
     /// E1, E2: a self-certifying id is founded only by the key that hashes to it, so a
@@ -3497,7 +4265,9 @@ mod tests {
         let sid = owner.server_id.clone();
         let unban = op_at(1, &sid, t + 40, P::MemberUnbanned { peer_id: id(3) });
         let ban = op_at(1, &sid, t + 30, P::MemberBanned { peer_id: id(3), seen: None });
-        owner.ingest_remote(std::slice::from_ref(&unban));
+        // An unban needs its ban at its point (HOL-SEC-264): the owner held both; the
+        // ban's copy below arrives again, late.
+        owner.ingest_remote(&[ban.clone(), unban]);
         let cp = checkpoint(&mut owner);
         let uncovered = vec![
             op_at(4, &sid, t + 20, P::MemberRemoved { peer_id: id(4), seen: None }),
@@ -4480,7 +5250,19 @@ mod tests {
             32 => P::LabelUnassigned { label_id: label, peer_id: id(target) },
             33 => P::EmojiAdded { name: format!("e{}", next(3)), hash: format!("{:064x}", next(3)), animated: false },
             34 => P::EmojiRemoved { name: format!("e{}", next(3)) },
-            _ => match next(7) {
+            _ => match next(9) {
+                8 => P::PinnedPostAuthor {
+                    channel_id: c,
+                    message_id: format!("m{}", next(3)),
+                    pin: crate::crdt::hlc::HlcTimestamp { physical_ms: at.saturating_sub(next(3)), counter: 0, actor: id(target) },
+                    author: id(target),
+                },
+                7 => P::JoinWithdrawn {
+                    joiner: id(target),
+                    withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(
+                        sid, at as i64 - next(3) as i64 * 5, &crate::node::sealed_box::key_to_text(&[9; 32]), &keys(target).0,
+                    ).unwrap()),
+                },
                 6 => P::FloorMark { cp: format!("{:064x}", next(3)) },
                 5 => P::SettleSign {
                     stamp: crate::crdt::operations::SettleStamp {
@@ -4733,13 +5515,10 @@ mod tests {
         assert!(small.checkpoint_witnessed(&id(1), &w(&[2])), "a two-member server can checkpoint");
     }
 
-    /// U2 for every element kind the base dates with its own stamp: channels, the public
-    /// flag, pins, emotes and label assignments. An admin's ops the owner never saw land
-    /// on every replica as history folds them; an assignment older than the label's
-    /// deletion stays gone after the label is made again, and a restriction older than a
-    /// later visibility write still takes the channel off the public list (HOL-SEC-094),
-    /// also when it held its field across the owner's later `public` write, and not when
-    /// the owner's own visibility write ended it before that.
+    /// U2 for every element kind the base dates with its own stamp: channels, visibility,
+    /// pins, emotes and label assignments. An admin's ops the owner never saw land on
+    /// every replica as history folds them, and an assignment older than the label's
+    /// deletion stays gone after the label is made again.
     #[test]
     fn a_checkpoint_keeps_late_writes_to_every_stamped_element() {
         let (mut owner, mut history, t) = staffed();
@@ -4748,23 +5527,18 @@ mod tests {
         let [c2, c3, c4, c5] = ["c2", "c3", "c4", "c5"].map(|c| format!("{}-{c}", &sid[..8]));
         let text = |c: &str| P::ChannelAdded { channel_id: c.into(), name: "c".into(), category: None, channel_type: "text".into() };
         let vis = |c: &str, v: &str| P::ChannelVisibilityChanged { channel_id: c.into(), visibility: v.into() };
-        let public = |c: &str| P::ChannelPublicChanged { channel_id: c.into(), is_public: true };
         let seen = vec![
             op_at(1, &sid, t + 6, text(&c2)),
             op_at(1, &sid, t + 7, text(&c3)),
             op_at(1, &sid, t + 8, text(&c4)),
             op_at(1, &sid, t + 9, vis(&c4, "everyone")),
             op_at(1, &sid, t + 10, text(&c5)),
-            op_at(1, &sid, t + 27, public(&c5)),
             op_at(1, &sid, t + 36, P::ChannelVisibilityLabelsChanged { channel_id: c5.clone(), labels: vec![] }),
             op_at(1, &sid, t + 35, vis(&c3, "everyone")),
-            op_at(1, &sid, t + 40, public(&c3)),
-            op_at(1, &sid, t + 41, public(&c4)),
             op_at(1, &sid, t + 50, vis(&c4, "everyone")),
             op_at(1, &sid, t + 20, P::LabelCreated { label_id: "l1".into(), name: "L".into(), color: "#fff".into(), access: false }),
             op_at(1, &sid, t + 24, P::LabelDeleted { label_id: "l1".into() }),
             op_at(1, &sid, t + 26, P::LabelCreated { label_id: "l1".into(), name: "L".into(), color: "#fff".into(), access: false }),
-            op_at(1, &sid, t + 30, P::ChannelPublicChanged { channel_id: c2.clone(), is_public: true }),
             op_at(1, &sid, t + 32, P::ChannelVisibilityChanged { channel_id: c2.clone(), visibility: "everyone".into() }),
         ];
         owner.ingest_remote(&seen);
@@ -4772,7 +5546,6 @@ mod tests {
         let c1 = format!("{}-c1", &sid[..8]);
         let unseen = vec![
             op_at(2, &sid, t + 11, P::ChannelAdded { channel_id: c1.clone(), name: "c1".into(), category: None, channel_type: "text".into() }),
-            op_at(2, &sid, t + 12, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true }),
             op_at(2, &sid, t + 13, P::MessagePinned { channel_id: ch.clone(), message_id: "m1".into() }),
             op_at(2, &sid, t + 14, P::EmojiAdded { name: "e1".into(), hash: format!("{:064x}", 7), animated: false }),
             op_at(2, &sid, t + 22, P::LabelAssigned { label_id: "l1".into(), peer_id: id(4) }),
@@ -4794,7 +5567,7 @@ mod tests {
         let mut fresh = joiner(&sid, 6);
         fresh.ingest_remote(&[history[0].clone(), cp.clone()]);
         fresh.ingest_remote(&unseen);
-        let late_assignment = &unseen[4];
+        let late_assignment = &unseen[3];
         assert!(after.base.as_ref().unwrap().judge().dominates(late_assignment, true), "the label's deletion decides the late assignment");
         assert!(!after.op_log.iter().any(|o| o.hlc == late_assignment.hlc), "a decided assignment never folds");
         let mut oracle = joiner(&sid, 7);
@@ -4802,14 +5575,9 @@ mod tests {
         oracle.ingest_remote(&unseen);
         for (who, s) in [("history", &oracle), ("before", &before), ("after", &after), ("owner", &owner), ("fresh", &fresh)] {
             assert!(s.channels.contains_key(&c1), "{who}: the admin's channel lands");
-            assert!(s.channels[&ch].is_public, "{who}: the admin's public flag lands");
             assert_eq!(s.pinned_messages.get(&ch).map(Vec::as_slice), Some(&["m1".to_string()][..]), "{who}: the admin's pin lands");
             assert!(s.emotes.contains_key("e1"), "{who}: the admin's emote lands");
             assert!(s.label_assignments.get(&id(4)).is_none_or(|l| l.is_empty()), "{who}: the deletion took the label back");
-            assert!(!s.channels[&c2].is_public, "{who}: the restriction closed the channel for good");
-            assert!(s.channels[&c3].is_public, "{who}: a restriction ended before the public write closes nothing");
-            assert!(!s.channels[&c4].is_public, "{who}: a restriction held across the public write closed it");
-            assert!(!s.channels[&c5].is_public, "{who}: a label gate closes it like a visibility tier");
             assert_eq!(view(s), view(&oracle), "{who}: the rebase equals the fold from history");
         }
     }
@@ -5106,7 +5874,8 @@ mod tests {
             op_at(1, &sid, t + 31, text(&c3)),
             op_at(1, &sid, t + 32, P::ChannelRemoved { channel_id: c4.clone() }),
             op_at(1, &sid, t + 33, P::MessagePinned { channel_id: ch.clone(), message_id: "m2".into() }),
-            op_at(1, &sid, t + 34, P::LabelAssigned { label_id: "l3".into(), peer_id: id(4) }),
+            // After the re-admission: the removal before it takes the member's labels.
+            op_at(1, &sid, t + 41, P::LabelAssigned { label_id: "l3".into(), peer_id: id(4) }),
             op_at(1, &sid, t + 35, P::LabelDeleted { label_id: "l4".into() }),
             op_at(1, &sid, t + 36, P::EmojiAdded { name: "e2".into(), hash: format!("{:064x}", 9), animated: false }),
             op_at(1, &sid, t + 37, layout(2)),
@@ -5174,6 +5943,9 @@ mod tests {
     /// moderator keeps every op beside twenty puppets flooding.
     #[test]
     fn a_puppet_tree_charges_the_member_who_started_it() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let cp = checkpoint(&mut owner);
@@ -5409,6 +6181,9 @@ mod tests {
     /// checkpoint has a bound of its own, far above a 512-identity state.
     #[test]
     fn an_op_past_its_byte_bound_is_refused() {
+        // A name the HOL-SEC-262 bound refuses: this measures the byte door alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let mut r = joiner(&sid, 9);
@@ -5433,6 +6208,9 @@ mod tests {
     /// same trees as one that folded everything at once.
     #[test]
     fn a_joiner_built_op_by_op_charges_as_a_whole_rebuild_does() {
+        // Bulk filler the HOL-SEC-261/262 bounds refuse: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (_owner, history, t) = staffed();
         let sid = history[0].server_id.clone();
         let mut all = history.clone();
@@ -5477,6 +6255,9 @@ mod tests {
     /// those acts come first now, as a whole rebuild of the same set has them.
     #[test]
     fn an_owner_promotion_at_the_bound_counts_parked_staff_acts() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, mut history, t) = staffed();
         let sid = owner.server_id.clone();
         let admit5 = op_at(1, &sid, t + 6, add(&sid, 5));
@@ -5564,6 +6345,9 @@ mod tests {
     /// `PARK_GROUP_BYTES` of it, the oldest first.
     #[test]
     fn a_group_keeps_its_parked_rows_within_their_bound() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let cp = checkpoint(&mut owner);
@@ -6436,5 +7220,260 @@ mod tests {
         r.ingest_remote(&[founding.clone(), cp.clone()]);
         r.ingest_remote(std::slice::from_ref(&evil));
         assert_eq!(r.home_relay(), None, "a 0.14.2 replica took the admin's home relay from a 0.14.1 owner's checkpoint");
+    }
+
+    // t7-pubch2
+    /// F1: public channels are removed, but a 0.14 member still serves a channel its fold
+    /// holds as public. The update's rebuild refuses the 0.14 opening op (parked), so the
+    /// flag is gone from our fold, yet the channel is still named for the close; once a
+    /// close is folded it is named no more, across a restart too.
+    #[test]
+    fn t7_b_an_upgraded_replica_names_a_channel_old_clients_serve_until_it_is_closed() {
+        let (s, _) = founded(1);
+        let mut s = s;
+        let ch = s.channels.keys().next().expect("a founded server has a channel").clone();
+        let opened = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let rows_of = |s: &ServerState| -> Vec<(CrdtOp, Option<u64>)> {
+            s.op_log
+                .iter()
+                .map(|o| (o.clone(), None))
+                .chain(s.stored.iter().filter_map(|(o, k)| k.parked_until().map(|u| (o.clone(), Some(u)))))
+                .collect()
+        };
+        let mut rows = rows_of(&s);
+        rows.push((opened, None));
+        let mut upgraded = s.clone();
+        upgraded.restore_op_log(rows);
+        assert!(!upgraded.channels[&ch].is_public, "precondition: the rebuild folded the refused opening");
+        assert_eq!(upgraded.channels_old_clients_serve(), vec![ch.clone()], "a channel 0.14 members serve is not named");
+        let close = upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false });
+        let close = close.expect("the owner may not close it");
+        // F3: the close is served as a 0.14 replica serves it, so their digests agree on it;
+        // the refused opening is never served.
+        let served = upgraded.served_log();
+        assert!(served.iter().any(|o| o.author == close.author && o.hlc == close.hlc), "the close is not served");
+        assert!(!served.iter().any(|o| matches!(&o.payload, P::ChannelPublicChanged { is_public: true, .. })), "the opening is served");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "a closed channel is named again");
+        let mut restarted = upgraded.clone();
+        restarted.restore_op_log(rows_of(&upgraded));
+        assert!(
+            restarted.stored.iter().any(|(o, _)| matches!(&o.payload, P::ChannelPublicChanged { is_public: true, .. })),
+            "precondition: the restart keeps the refused opening",
+        );
+        assert!(restarted.channels_old_clients_serve().is_empty(), "a restart names a closed channel again");
+    }
+
+    // review2 (T7-PUBCH2/3 hostile review)
+    fn review2_rows_of(s: &ServerState) -> Vec<(CrdtOp, Option<u64>)> {
+        s.op_log
+            .iter()
+            .map(|o| (o.clone(), None))
+            .chain(s.stored.iter().filter_map(|(o, k)| k.parked_until().map(|u| (o.clone(), Some(u)))))
+            .collect()
+    }
+
+    /// A 0.14 history that closed a channel and then opened it again: a 0.14 replica folds
+    /// the newest write (the reopening) and serves the channel to guests; the upgraded
+    /// replica must still name it for the close.
+    #[test]
+    fn review2_a_channel_reopened_after_an_older_close_is_still_named() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let open1 = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let close = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false });
+        let open2 = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        assert!(open1.hlc < close.hlc && close.hlc < open2.hlc, "precondition: open, close, open in clock order");
+        let mut rows = review2_rows_of(&s);
+        rows.extend([open1, close, open2].into_iter().map(|o| (o, None)));
+        let mut upgraded = s.clone();
+        upgraded.restore_op_log(rows);
+        assert_eq!(
+            upgraded.channels_old_clients_serve(),
+            vec![ch.clone()],
+            "REVIEW2-A: a channel 0.14 replicas hold public (newest write = the reopening) is never closed",
+        );
+    }
+
+    /// An opening dated ahead of our clock (inside the drift bound): our close must date
+    /// after it, or a 0.14 replica's LWW on `public` keeps the opening.
+    #[test]
+    fn review2_the_close_dates_after_the_opening_it_answers() {
+        let (s, _) = founded(1);
+        let sid = s.server_id.clone();
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let ahead = crate::crdt::hlc::wall_clock_ms() + 120_000;
+        let opened = op_at(1, &sid, ahead, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut rows = review2_rows_of(&s);
+        rows.push((opened.clone(), None));
+        let mut upgraded = s.clone();
+        upgraded.restore_op_log(rows);
+        assert_eq!(upgraded.channels_old_clients_serve(), vec![ch.clone()], "precondition: named");
+        let close = upgraded
+            .author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false })
+            .expect("the owner may close");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "precondition: our fold counts it closed");
+        assert!(
+            close.hlc > opened.hlc,
+            "REVIEW2-B: the close {:?} dates before the opening {:?}, so 0.14 replicas keep the channel public while we count it closed",
+            close.hlc, opened.hlc,
+        );
+    }
+
+    /// Once the owner's checkpoint covers the close, the channel is not named again.
+    #[test]
+    fn review2_a_checkpoint_over_the_close_names_the_channel_no_more() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let opened = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut rows = review2_rows_of(&s);
+        rows.push((opened, None));
+        let mut upgraded = s.clone();
+        upgraded.restore_op_log(rows);
+        upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "precondition: closed");
+        let _cp = checkpoint(&mut upgraded);
+        let close_in_log = upgraded.op_log.iter().any(|o| matches!(&o.payload, P::ChannelPublicChanged { is_public: false, .. }));
+        let open_kept = upgraded.every_held().any(|o| matches!(&o.payload, P::ChannelPublicChanged { is_public: true, .. }));
+        assert!(
+            upgraded.channels_old_clients_serve().is_empty(),
+            "REVIEW2-C: after the owner's checkpoint the closed channel is named again (close in op_log={close_in_log}, opening still held={open_kept})",
+        );
+        let mut restarted = upgraded.clone();
+        restarted.restore_op_log(review2_rows_of(&upgraded));
+        assert!(restarted.channels_old_clients_serve().is_empty(), "REVIEW2-C: a restart after the checkpoint names the channel again");
+    }
+
+    // t7-pubch4
+    fn t7c_named_after(rows_from: &ServerState, extra: Vec<CrdtOp>) -> ServerState {
+        let mut rows = review2_rows_of(rows_from);
+        rows.extend(extra.into_iter().map(|o| (o, None)));
+        let mut upgraded = rows_from.clone();
+        upgraded.restore_op_log(rows);
+        upgraded
+    }
+
+    /// A 0.14 admin reopens a channel after our close: the reopening arrives live, is
+    /// refused and held, names the channel again, and our next close dates after it and
+    /// ends it; one close per opening, never one per tick.
+    #[test]
+    fn t7_c_a_reopening_after_our_close_is_closed_again_once() {
+        let (s, _) = founded(1);
+        let (sid, ch) = (s.server_id.clone(), s.channels.keys().next().expect("a channel").clone());
+        let mut s = s;
+        let open1 = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut upgraded = t7c_named_after(&s, vec![open1]);
+        let close1 = upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "precondition: closed");
+        let reopen = op_at(1, &sid, close1.hlc.physical_ms + 60_000, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        upgraded.ingest_remote(std::slice::from_ref(&reopen));
+        assert!(upgraded.every_held().any(|o| o.hlc == reopen.hlc), "precondition: the refused reopening is held");
+        assert_eq!(upgraded.channels_old_clients_serve(), vec![ch.clone()], "a reopening after our close is not named");
+        let close2 = upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed again");
+        assert!(close2.hlc > reopen.hlc, "the second close dates before the reopening");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "a second close does not end the reopening");
+    }
+
+    /// Once a close exists, an opening by a member who may not manage channels (0.14
+    /// refuses it too) names nothing, so no member can make every admin write closes.
+    /// Before any close, every held opening counts (the first close).
+    #[test]
+    fn t7_c_after_a_close_only_a_channel_managers_opening_counts() {
+        let (mut s, founding) = founded(1);
+        let (sid, ch) = (s.server_id.clone(), s.channels.keys().next().expect("a channel").clone());
+        let t = founding.hlc.physical_ms + 10_000;
+        s.ingest_remote(&[op_at(1, &sid, t - 5_000, add(&sid, 2))]);
+        assert!(s.members.contains_key(&id(2)), "precondition: a member");
+        assert!(!s.has_permission(&id(2), crate::crdt::operations::Permission::MANAGE_CHANNELS), "precondition: a plain member");
+        let first = op_at(2, &sid, t, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut upgraded = t7c_named_after(&s, vec![first]);
+        assert_eq!(upgraded.channels_old_clients_serve(), vec![ch.clone()], "before any close a held opening is not named");
+        let close = upgraded.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        let later = op_at(2, &sid, close.hlc.physical_ms + 1_000, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        upgraded.ingest_remote(std::slice::from_ref(&later));
+        assert!(upgraded.every_held().any(|o| o.hlc == later.hlc), "precondition: held");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "a plain member's opening after a close names the channel");
+    }
+
+    /// An opening dated past the drift bound waits: our clock cannot pass it, so a close
+    /// now would lose on 0.14 and be written again every tick.
+    #[test]
+    fn t7_c_an_opening_past_the_drift_bound_is_not_named_yet() {
+        let (s, _) = founded(1);
+        let (sid, ch) = (s.server_id.clone(), s.channels.keys().next().expect("a channel").clone());
+        let far = crate::crdt::hlc::wall_clock_ms() + crate::crdt::hlc::MAX_DRIFT_MS + 60_000;
+        let upgraded = t7c_named_after(&s, vec![op_at(1, &sid, far, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true })]);
+        assert!(upgraded.every_held().any(|o| o.hlc.physical_ms == far), "precondition: held");
+        assert!(upgraded.channels_old_clients_serve().is_empty(), "an opening past the drift bound is named");
+    }
+
+    /// A flag a checkpoint cleared (a re-fold's put-back keeps R's stamps): its `set` stamp
+    /// is then the opening's own and no close, even when the opener may no longer manage channels.
+    #[test]
+    fn t7_c_a_flag_our_checkpoint_cleared_is_no_close() {
+        let (mut s, founding) = founded(1);
+        let (sid, ch) = (s.server_id.clone(), s.channels.keys().next().expect("a channel").clone());
+        let t = founding.hlc.physical_ms + 10_000;
+        s.ingest_remote(&[op_at(1, &sid, t - 5_000, add(&sid, 2))]);
+        assert!(s.members.contains_key(&id(2)), "precondition: a member");
+        let opened = op_at(2, &sid, t, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+        let mut carried = t7c_named_after(&s, vec![opened.clone()]);
+        carried.stamps.channels.entry(ch.clone()).or_default().set = Some(opened.hlc.clone());
+        assert!(!carried.channels[&ch].is_public, "precondition: the flag is off");
+        assert_eq!(carried.channels_old_clients_serve(), vec![ch.clone()], "the cleared flag's own stamp counts as a close");
+    }
+
+    /// The close dates after the channel's `public` stamp too (a base can carry it ahead of
+    /// our clock): else our own fold refuses the close and names the channel every tick.
+    #[test]
+    fn t7_c_the_close_dates_after_the_channels_public_stamp() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let ahead = HlcTimestamp { physical_ms: crate::crdt::hlc::wall_clock_ms() + 120_000, counter: 0, actor: id(1) };
+        s.channels.get_mut(&ch).unwrap().is_public = true;
+        s.stamps.channels.entry(ch.clone()).or_default().public = Some(ahead.clone());
+        assert_eq!(s.channels_old_clients_serve(), vec![ch.clone()], "precondition: named");
+        let close = s.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        assert!(close.hlc > ahead, "the close dates before the public stamp");
+        assert!(s.channels_old_clients_serve().is_empty(), "our own close did not land");
+    }
+
+    /// A close that did not land (a newer `public` stamp kept the flag) closes nothing:
+    /// while our fold keeps the flag the channel stays named.
+    #[test]
+    fn t7_c_a_close_that_did_not_land_leaves_the_channel_named() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let ahead = HlcTimestamp { physical_ms: crate::crdt::hlc::wall_clock_ms() + 120_000, counter: 0, actor: id(1) };
+        s.channels.get_mut(&ch).unwrap().is_public = true;
+        s.stamps.channels.entry(ch.clone()).or_default().public = Some(ahead);
+        let close = s.create_op(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false });
+        let _ = s.apply_op(&close);
+        assert!(s.channels[&ch].is_public && s.op_log.iter().any(|o| o.hlc == close.hlc), "precondition: folded, flag kept");
+        assert_eq!(s.channels_old_clients_serve(), vec![ch.clone()], "a close that did not land counts");
+    }
+
+    // t7-pubch5
+    /// A 0.14 owner checkpoint's flag that no close has answered (its opening op covered and
+    /// gone) survives our owner's checkpoint: 0.14 replicas serve the channel anyway, and a
+    /// cleared flag would read as closed and the channel go unclosed. After our close lands,
+    /// later checkpoints carry no flag.
+    #[test]
+    fn t7_c_our_checkpoint_before_the_close_keeps_the_channel_named() {
+        let (mut s, _) = founded(1);
+        let ch = s.channels.keys().next().expect("a channel").clone();
+        let was = HlcTimestamp { physical_ms: crate::crdt::hlc::wall_clock_ms() - 60_000, counter: 0, actor: id(1) };
+        s.channels.get_mut(&ch).unwrap().is_public = true;
+        let st = s.stamps.channels.entry(ch.clone()).or_default();
+        (st.public, st.set) = (Some(was.clone()), Some(was));
+        assert_eq!(s.channels_old_clients_serve(), vec![ch.clone()], "precondition: named");
+        checkpoint(&mut s);
+        let carried = |s: &ServerState| s.base.as_ref().expect("a base").state.channels[&ch].is_public;
+        assert!(carried(&s), "our checkpoint cleared a flag no close has answered");
+        assert_eq!(s.channels_old_clients_serve(), vec![ch.clone()], "our checkpoint before the close left the channel unnamed");
+        s.author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false }).expect("closed");
+        assert!(s.channels_old_clients_serve().is_empty(), "precondition: closed");
+        checkpoint(&mut s);
+        assert!(!carried(&s), "a checkpoint after the close carries the flag");
+        assert!(s.channels_old_clients_serve().is_empty(), "a checkpoint after the close names the channel again");
     }
 }

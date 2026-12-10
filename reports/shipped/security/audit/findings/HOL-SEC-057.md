@@ -12,6 +12,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-24; dm_identity inventory (ProfileRequest, ProfileRequestFor)
 Attacker:    P-06 stranger
 Found:       2026-09-27, design A inventories
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -522,6 +522,15 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
   void _dismiss() {
     if (_dismissed || !mounted) return;
     _dismissed = true;
+    if (enteredFullscreen) {
+      unawaited(handWindowBackFirst().then((_) => _popSelf()));
+      return;
+    }
+    _popSelf();
+  }
+
+  void _popSelf() {
+    if (!mounted) return;
     final route = ModalRoute.of(context);
     if (route == null) return;
     // A plain pop takes the TOP route, which on app lock is the cover pushed
@@ -539,6 +548,8 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     if (event is! KeyDownEvent) return false;
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return false;
     if (ref.read(keybindCaptureActiveProvider)) return false;
+    // A kept sticker preview over the viewer's reaction picker owns Escape.
+    if (OverlayHosts.keysHeld) return false;
     final hk = HardwareKeyboard.instance;
     final key = event.logicalKey;
 

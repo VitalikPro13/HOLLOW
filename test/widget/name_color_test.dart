@@ -27,6 +27,7 @@ import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/ui/settings/name_color_editor.dart';
 
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../helpers/test_app.dart';
 import '../helpers/test_data.dart';
 
@@ -121,11 +122,14 @@ void main() {
     );
   });
 
-  testWidgets('only your own name keeps a colour in the accent band',
+  // #168: a pick in the viewer's accent band is drawn as picked, for its
+  // owner and for everyone else alike.
+  testWidgets('a colour in the accent band reads the same to its owner and others',
       (tester) async {
     final t = HollowTheme.dark();
     final a = HSLColor.fromColor(t.accent).hue;
-    final teal = nameColorField([HSLColor.fromAHSL(1, a, 0.7, 0.5).toColor()]);
+    final pick = HSLColor.fromAHSL(1, a, 0.7, 0.5).toColor();
+    final teal = nameColorField([pick]);
     final shown = <String, Color>{};
     Future<void> pump(String own) async {
       final c = ProviderContainer(
@@ -140,6 +144,9 @@ void main() {
         child: Consumer(builder: (context, ref, _) {
           shown[own] = ref.chosenNamePaintOf(friend, t)!.color;
           shown['$own/namePaint'] = ref.namePaint(friend, t).color;
+          shown['$own/person'] = ref
+              .personNamePaint(friend, t, isSelf: own == friend)
+              .color;
           return const SizedBox();
         }),
       ));
@@ -147,17 +154,11 @@ void main() {
 
     await pump(friend);
     await pump('someone else');
-    double gap(Color c) {
-      final d = (HSLColor.fromColor(c).hue - a).abs() % 360;
-      return d > 180 ? 360 - d : d;
+    final drawn = namePaintFor(friend, t, field: teal).color;
+    expect(HSLColor.fromColor(drawn).hue, closeTo(a, 3));
+    for (final key in shown.keys) {
+      expect(shown[key], drawn, reason: key);
     }
-
-    expect(gap(shown[friend]!), lessThan(3), reason: 'your own name');
-    expect(gap(shown['$friend/namePaint']!), lessThan(3));
-    expect(gap(shown['someone else']!), greaterThanOrEqualTo(kNameAccentBand - 3),
-        reason: 'the same colour on someone else turns out of the band');
-    expect(gap(shown['someone else/namePaint']!),
-        greaterThanOrEqualTo(kNameAccentBand - 3));
   });
 
   testWidgets('a gradient paints through a shader, one colour does not',
@@ -293,7 +294,7 @@ void main() {
 
   testWidgets('the preview shows the name as everyone else sees it',
       (tester) async {
-    // A teal pick sits in the default accent band, so others see it turned.
+    // A teal pick sits in the default accent band and still shows as picked.
     for (final field in ['1:00bfa6', '1:c92222']) {
       for (final t in [HollowTheme.dark(), HollowTheme.light()]) {
         await tester.pumpWidget(MaterialApp(
@@ -313,9 +314,6 @@ void main() {
             reason: field);
       }
     }
-    expect(namePaintFor(kLocalPeerId, HollowTheme.light(), field: '1:00bfa6').color,
-        isNot(namePaintFor(kLocalPeerId, HollowTheme.light(), field: '1:00bfa6', self: true).color),
-        reason: 'the case this pins: others see a turned colour');
   });
 
   test('saving the draft sends the field, and only when it changed', () async {
@@ -335,5 +333,100 @@ void main() {
     draft.setNameColor('');
     await draft.save();
     expect(profiles.sentNameColors.last, '', reason: 'an explicit clear');
+  });
+
+  // #140, Vitalik Nov 22: the editor says when, and which way, the floor moves
+  // a pick, read off the same paint the previews draw.
+  group('the readability note', () {
+    Future<ProviderContainer> pumpEditor(WidgetTester tester, String saved) async {
+      tester.view.physicalSize = const Size(900, 1200);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final c = _container(_Profiles({kLocalPeerId: saved}));
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: MaterialApp(
+          theme: HollowThemeData.dark(),
+          home: const Scaffold(
+            body: SingleChildScrollView(
+                child: NameColorEditor(peerId: kLocalPeerId)),
+          ),
+        ),
+      ));
+      await tester.pump();
+      return c;
+    }
+
+    final note = find.textContaining('readable');
+    const indigo = Color(0xff4b0082); // design-ignore: a pick below the floor on dark
+    const nearBlack = Color(0xff141414); // design-ignore: a pick below the floor on dark
+    const yellow = Color(0xffffff00); // design-ignore: a pick below the floor on light
+    const reporterRed = Color(0xffc92222); // design-ignore: the reporter's pick
+
+    testWidgets('a pick drawn as picked says nothing', (tester) async {
+      for (final pick in [nameColorFromHue(0), reporterRed]) {
+        await pumpEditor(tester, nameColorField([pick]));
+        expect(note, findsNothing, reason: '$pick');
+      }
+    });
+
+    testWidgets('a pick lightened on dark says so', (tester) async {
+      for (final pick in [indigo, nearBlack]) {
+        await pumpEditor(tester, nameColorField([pick]));
+        expect(find.text('Lightened on dark so it stays readable.'),
+            findsOneWidget, reason: '$pick');
+        expect(find.byIcon(LucideIcons.triangleAlert), findsOneWidget);
+      }
+    });
+
+    testWidgets('a pick darkened on light says so', (tester) async {
+      await pumpEditor(tester, nameColorField([yellow]));
+      expect(find.text('Darkened on light so it stays readable.'),
+          findsOneWidget);
+    });
+
+    testWidgets('a gradient names the one colour that moved', (tester) async {
+      await pumpEditor(tester, nameColorField([nameColorFromHue(0), indigo]));
+      expect(find.text('Colour 2 is lightened on dark so it stays readable.'),
+          findsOneWidget);
+    });
+
+    test('the note names the theme, the way and the colours', () {
+      expect(nameColorShiftNote([0], [0]), isNull);
+      expect(nameColorShiftNote(null, null), isNull);
+      expect(nameColorShiftNote([1], [-1]),
+          'Lightened on dark and darkened on light so it stays readable.');
+      expect(nameColorShiftNote([0, 1, 1], [0, 0, 0]),
+          'Colours 2 and 3 are lightened on dark so they stay readable.');
+      expect(nameColorShiftNote([0, 1], [0, -1]),
+          'Colour 2 is lightened on dark and darkened on light so it stays '
+          'readable.');
+      expect(nameColorShiftNote([1, 0], [0, -1]),
+          'Colour 1 is lightened on dark and colour 2 is darkened on light so '
+          'they stay readable.');
+      expect(nameColorShiftNote([1, 1], [0, -1]),
+          'Every colour is lightened on dark and colour 2 is darkened on '
+          'light so they stay readable.');
+      for (final note in [
+        nameColorShiftNote([1], [-1])!,
+        nameColorShiftNote([1, 0], [0, -1])!,
+      ]) {
+        expect(note.contains('\u2014'), isFalse, reason: 'no em dash');
+      }
+    });
+
+    testWidgets('the note follows the pick as it changes', (tester) async {
+      final c = await pumpEditor(tester, nameColorField([nameColorFromHue(0)]));
+      expect(note, findsNothing);
+      c.read(profileDraftProvider.notifier).setNameColor(nameColorField([yellow]));
+      await tester.pump();
+      expect(find.text('Darkened on light so it stays readable.'),
+          findsOneWidget);
+      c
+          .read(profileDraftProvider.notifier)
+          .setNameColor(nameColorField([nameColorFromHue(0)]));
+      await tester.pump();
+      expect(note, findsNothing);
+    });
   });
 }

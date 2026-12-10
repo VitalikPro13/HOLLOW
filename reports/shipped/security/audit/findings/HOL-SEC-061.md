@@ -13,6 +13,7 @@ Boundary:    TB-2 (peer <-> peer), TB-1 (client <-> relay)
 Traces to:   C-22, C-25; server_mls inventory S-26, S-29..S-32 (candidates A15, A16, A27)
 Attacker:    P-05 / P-06 any identity in the room; P-01 relay with an identity of its own
 Found:       2026-09-26 (phase B), re-confirmed 2026-09-27 in the design A inventories
+Affected:    every release with meetings, 0.8.0 to 0.11.1
 ```
 
 ## Description

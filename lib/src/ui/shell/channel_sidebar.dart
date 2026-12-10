@@ -1,10 +1,10 @@
 import 'dart:math' as math;
 
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/ui/components/hollow_count_badge.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
-import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 
 import 'package:flutter/material.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
@@ -33,6 +33,7 @@ import 'package:hollow/src/core/providers/member_panel_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
@@ -63,7 +64,6 @@ import 'package:hollow/src/ui/shell/user_context_menu.dart';
 import 'package:hollow/src/ui/shell/voice_channel_panel.dart';
 import 'package:hollow/src/ui/sidebar/peer_card.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import 'package:hollow/src/core/providers/relay_domain_provider.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 
 /// Full height of the server banner header (issue #25) when the sidebar has
@@ -203,7 +203,11 @@ class ChannelSidebar extends StatelessWidget {
 
                 // Switching between Home and a server is instant.
                 Expanded(
-                  child: selectedServer != null
+                  // A server that no longer counts us, or one a restore holds us
+                  // in, shows no channels; the centre pane says why.
+                  child: selectedServer?.channelsWithheld ?? false
+                      ? const SizedBox.shrink()
+                      : selectedServer != null
                         ? _ServerContent(
                             key: ValueKey('server-${selectedServer!.serverId}'),
                             hollow: hollow,
@@ -286,10 +290,14 @@ class ChannelSidebar extends StatelessWidget {
             // over that column instead.
             clipBehavior: Clip.none,
             children: [
+              // The image stops short of the bottom: an edge that falls
+              // between physical pixels (a restored window, any display
+              // scale) is drawn half by the image and half by the scrim, so
+              // the image showed through as a bright line (#182).
               Positioned(
                 left: 0,
                 top: 0,
-                bottom: 0,
+                bottom: HollowSpacing.xs,
                 right: -1,
                 child: AnimatedGifImage(
                   bytes: banner.bytes,
@@ -371,6 +379,9 @@ class ChannelSidebar extends StatelessWidget {
             ),
           ),
           if (selectedServer != null) ...[
+            // A server that no longer counts us invites nobody: its key may be
+            // retired.
+            if (!selectedServer!.channelsWithheld)
             HollowTooltip(
               message: 'Invite people',
               child: Consumer(
@@ -379,10 +390,7 @@ class ChannelSidebar extends StatelessWidget {
                   onTap: () {
                     // Web form: clickable anywhere, since the browser bounces
                     // into the app, and new clients still render a Join card.
-                    final link = serverInviteLinkFor(selectedServer!.serverId,
-                        relay: ref.read(relayDomainProvider));
-                    showInviteDialog(
-                        context, link, selectedServer!.serverId);
+                    showInviteDialog(context, selectedServer!.serverId);
                   },
                   borderRadius: BorderRadius.circular(hollow.radiusMd),
                   padding: const EdgeInsets.all(HollowSpacing.xs),
@@ -414,17 +422,34 @@ class ChannelSidebar extends StatelessWidget {
             ),
             HollowTooltip(
               message: 'Server settings',
-              child: HollowPressable(
-                semanticLabel: 'Server settings',
-                onTap: onOpenSettings,
-                borderRadius: BorderRadius.circular(hollow.radiusMd),
-                padding: const EdgeInsets.all(HollowSpacing.xs),
-                child: Icon(
-                  LucideIcons.settings,
-                  size: 16,
-                  color: hollow.textSecondary,
-                ),
-              ),
+              child: Consumer(builder: (context, ref, _) {
+                final dot = ref
+                    .watch(ownerNoticeDotProvider(selectedServer!.serverId));
+                return HollowPressable(
+                  semanticLabel: dot
+                      ? 'Server settings. $kOwnerNoticeDotLabel'
+                      : 'Server settings',
+                  onTap: onOpenSettings,
+                  borderRadius: BorderRadius.circular(hollow.radiusMd),
+                  padding: const EdgeInsets.all(HollowSpacing.xs),
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Icon(
+                        LucideIcons.settings,
+                        size: 16,
+                        color: hollow.textSecondary,
+                      ),
+                      if (dot)
+                        const Positioned(
+                          right: -HollowSpacing.xs,
+                          top: -HollowSpacing.xs,
+                          child: HollowCountBadge.dot(),
+                        ),
+                    ],
+                  ),
+                );
+              }),
             ),
           ],
         ],
@@ -487,12 +512,12 @@ class _ServerContentState extends State<_ServerContent> {
     final widgets = <Widget>[];
     final layout = effectiveLayoutFrom(_getParsedLayout(), w.channels);
 
-    String? currentCategory;
+    int? currentCategory;
     for (var index = 0; index < layout.length; index++) {
       final item = layout[index];
       switch (item) {
         case CategoryItem(:final name):
-          currentCategory = name;
+          currentCategory = index;
           widgets.add(_CategoryHeader(
             hollow: w.hollow,
             name: name,
@@ -519,7 +544,9 @@ class _ServerContentState extends State<_ServerContent> {
           final channel = w.channels[channelId];
           if (channel == null) break;
           final collapsed = currentCategory != null &&
-              (_categoryCollapsedState[currentCategory] ?? false);
+              (_categoryCollapsedState[
+                      _categoryKey(w.serverId, currentCategory)] ??
+                  false);
           final Widget tile;
           if (channel.channelType == ChannelType.voice) {
             tile = _VoiceChannelTile(
@@ -601,9 +628,7 @@ class _ServerContentState extends State<_ServerContent> {
                 onOpenSettings: w.onOpenSettings,
                 onInvite: () {
                   // The same web-form link the header's invite button copies.
-                  final link = serverInviteLinkFor(w.serverId,
-                      relay: ref.read(relayDomainProvider));
-                  showInviteDialog(context, link, w.serverId);
+                  showInviteDialog(context, w.serverId);
                 },
                 anchor: anchor,
               ),
@@ -663,8 +688,12 @@ class _AnimatedChannelTile extends StatelessWidget {
   }
 }
 
-/// Top-level so a collapsed category survives a sidebar rebuild.
+/// Top-level so a collapsed category survives a sidebar rebuild. Keyed by
+/// server and layout index: two categories may share a name.
 final Map<String, bool> _categoryCollapsedState = {};
+
+String _categoryKey(String serverId, int layoutIndex) =>
+    '$serverId#$layoutIndex';
 
 /// Collapsible category header in the sidebar.
 class _CategoryHeader extends StatefulWidget {
@@ -694,10 +723,12 @@ class _CategoryHeader extends StatefulWidget {
 }
 
 class _CategoryHeaderState extends State<_CategoryHeader> {
-  bool get _collapsed => _categoryCollapsedState[widget.name] ?? false;
+  String get _key => _categoryKey(widget.serverId, widget.layoutIndex);
+
+  bool get _collapsed => _categoryCollapsedState[_key] ?? false;
 
   void _toggle() {
-    setState(() => _categoryCollapsedState[widget.name] = !_collapsed);
+    setState(() => _categoryCollapsedState[_key] = !_collapsed);
     widget.onToggle?.call();
   }
 
@@ -1208,19 +1239,6 @@ class _ChannelTile extends ConsumerWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
-            // Public indicator (#44): otherwise nothing tells a member which
-            // channels the public browser can read.
-            if (channel.isPublic) ...[
-              HollowTooltip(
-                message: 'Public: anyone can read this channel without joining',
-                child: Icon(
-                  LucideIcons.globe,
-                  size: 12,
-                  color: hollow.textTertiary,
-                ),
-              ),
-              const SizedBox(width: HollowSpacing.xs),
-            ],
             if (mentionCount > 0)
               HollowCountBadge(count: mentionCount, mention: true)
             else if (hasUnread)
@@ -1500,9 +1518,7 @@ class _VoiceParticipantRow extends ConsumerWidget {
     // Display (avatar, nickname, profile name) collapses to the MASTER, while
     // audio, speaking and volume state stay keyed by the routable id.
     final master = ref.watch(deviceLinkProvider).identityOf(peerId);
-    final peerProfile =
-        ref.watch(profileProvider.select((p) => p[master]));
-    final name = displayNameForPeer(peerProfile, master);
+    final name = ref.serverName(serverId, master);
     final hollow = HollowTheme.of(context);
     final vcState = ref.watch(voiceChannelProvider);
     final localPeerId = ref.watch(identityProvider).peerId ?? '';

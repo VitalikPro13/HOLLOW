@@ -13,6 +13,7 @@ Boundary:    TB-3 (own identity and its devices)
 Traces to:   CLAUDE.md rule "targeted sends route to their deterministic room"
 Attacker:    none needed
 Found:       2026-10-23 (wave g13, hostile review of the message-store track)
+Affected:    every release through 0.12.2
 ```
 
 ## Description

@@ -17,7 +17,12 @@ enum LocalShards {
     Done(String),
     /// `have` of the `need` shards a rebuild takes; each missing index with its holders
     /// (placement identity, shard key).
-    Need { have: usize, need: usize, missing: Vec<(u16, Vec<(String, String)>)> },
+    Need {
+        have: usize,
+        need: usize,
+        missing: Vec<(u16, Vec<(String, String)>)>,
+        manifest: Box<crate::vault::pipeline::VaultManifest>,
+    },
 }
 
 /// Rebuild `content_id` from the shards we hold, or say which to pull and from whom.
@@ -34,6 +39,15 @@ fn local_shards(
     let cs = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, vault_dir)?;
     let manifest = cs.load_manifest(content_id)?
         .ok_or_else(|| format!("Manifest not found for {content_id}"))?;
+    // A manifest stored before its shape was judged at ingest pulls nothing either.
+    if let Some(why) = manifest.shape_refused() {
+        hollow_log!("[HOLLOW-SECURITY] REFUSED download of vault content {content_id}: {why}");
+        return Err(if manifest.original_size > crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE {
+            "This file is too big to download. Hollow sends files up to 34 MB.".to_string()
+        } else {
+            "This file's vault record is damaged, so it can't be downloaded.".to_string()
+        });
+    }
     let ext = crate::vault::pipeline::ext_from_filename(&manifest.file_name);
     if let Some(cached_path) = crate::vault::pipeline::check_cache(content_id, &ext) {
         return Ok(LocalShards::Done(cached_path.to_string_lossy().to_string()));
@@ -92,7 +106,7 @@ fn local_shards(
             (idx as u16, holders)
         })
         .collect();
-    Ok(LocalShards::Need { have: packed.iter().flatten().count(), need, missing })
+    Ok(LocalShards::Need { have: packed.iter().flatten().count(), need, missing, manifest: Box::new(manifest) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -107,6 +121,7 @@ pub(crate) async fn handle_vault_download_file(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     bundle_keypair: &crate::identity::native_identity::NativeKeypair,
+    us: &str,
     server_id: String,
     content_id: String,
     // The person asked, so the download gets a fresh budget of pulls of its own.
@@ -127,7 +142,7 @@ pub(crate) async fn handle_vault_download_file(
                 server_id, content_id, disk_path,
             }).await;
         }
-        Ok(LocalShards::Need { have, need, missing }) => {
+        Ok(LocalShards::Need { have, need, missing, manifest }) => {
             let mut requested = 0usize;
             for (si, holders) in &missing {
                 if have + requested >= need { break; }
@@ -145,7 +160,7 @@ pub(crate) async fn handle_vault_download_file(
                     target: None,
                 };
                 let json = serde_json::to_string(&envelope).unwrap_or_default();
-                stamp_shard_ask(vault_shard_asks, &content_id, *si, &dev);
+                stamp_shard_ask(vault_shard_asks, &content_id, *si, &dev, us, Some(&manifest));
                 send_encrypted_message(
                     &mut *olm, crypto_store,
                     &dev, &json, event_tx,
@@ -202,6 +217,7 @@ pub(crate) async fn handle_vault_repull(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     bundle_keypair: &crate::identity::native_identity::NativeKeypair,
+    us: &str,
     repull: VaultRepull,
     db_path: &str,
     db_passphrase: &str,
@@ -222,7 +238,7 @@ pub(crate) async fn handle_vault_repull(
     hollow_log!("[HOLLOW-VAULT] Pulling the shards of {content_id} afresh");
     Box::pin(handle_vault_download_file(
         server_states, pending_vault_downloads, vault_shard_asks, olm, crypto_store, mls,
-        event_tx, ws_cmd_tx, ws_room_peers, bundle_keypair,
+        event_tx, ws_cmd_tx, ws_room_peers, bundle_keypair, us,
         server_id, content_id, false, db_path, db_passphrase,
     ))
     .await;
@@ -599,11 +615,14 @@ pub(crate) async fn handle_request_shard_from_peer(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     bundle_keypair: &crate::identity::native_identity::NativeKeypair,
+    us: &str,
     server_id: String,
     content_id: String,
     shard_index: u16,
     shard_key: String,
     target_peer: String,
+    db_path: &str,
+    db_passphrase: &str,
 ) {
     hollow_log!("[HOLLOW-VAULT] RequestShardFromPeer: cid={content_id} si={shard_index} from {target_peer}");
         // MASTER-keyed placement target → concrete online device (Olm sessions and
@@ -625,7 +644,11 @@ pub(crate) async fn handle_request_shard_from_peer(
                     target: None,
                 };
                 let json = serde_json::to_string(&envelope).unwrap_or_default();
-                stamp_shard_ask(vault_shard_asks, &content_id, shard_index, &dev);
+                let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+                let manifest = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir)
+                    .ok()
+                    .and_then(|cs| cs.load_manifest(&content_id).ok().flatten());
+                stamp_shard_ask(vault_shard_asks, &content_id, shard_index, &dev, us, manifest.as_ref());
                 send_encrypted_message(
                     &mut *olm, crypto_store,
                     &dev, &json, &event_tx,
@@ -1030,8 +1053,46 @@ const SHARD_ASK_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 /// Fresh pulls a download makes on its own after its shards fail their manifest.
 const MAX_VAULT_REPULLS: u8 = 3;
 
-/// Record that `device` was asked for shard `si` of `cid`.
-pub(crate) fn stamp_shard_ask(asks: &mut ShardAsks, cid: &str, si: u16, device: &str) {
+type AskedShardStreams = HashMap<String, (String, u64, std::time::Instant)>;
+
+/// What each shard pull of ours expects back, by the stream id its answer rides: the
+/// holder device asked and the most bytes its stream may declare. Process-wide, as
+/// Dart's data channel lane judges shard streams too; an entry only ever holds a stream
+/// from that holder to the size of that very shard, so it needs no expiry.
+fn asked_shard_streams() -> std::sync::MutexGuard<'static, AskedShardStreams> {
+    static BOOK: std::sync::LazyLock<std::sync::Mutex<AskedShardStreams>> = std::sync::LazyLock::new(Default::default);
+    BOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The most bytes shard stream `id` from device `from` may declare: the shard our pull
+/// of it expects, else the shard send limit (HOL-SEC-270).
+pub(crate) fn shard_stream_ceiling(id: &str, from: &str) -> u64 {
+    let most = super::file_handler::SHARD_STREAM_MAX;
+    asked_shard_streams()
+        .get(id)
+        .filter(|(holder, _, _)| holder == from)
+        .map_or(most, |(_, len, _)| (*len).min(most))
+}
+
+/// Record that `device` was asked for shard `si` of `cid` by our device `us`, and, when
+/// we hold its `manifest`, the size its answer may carry on either stream lane.
+pub(crate) fn stamp_shard_ask(
+    asks: &mut ShardAsks,
+    cid: &str,
+    si: u16,
+    device: &str,
+    us: &str,
+    manifest: Option<&crate::vault::pipeline::VaultManifest>,
+) {
+    if let Some(manifest) = manifest {
+        let mut book = asked_shard_streams();
+        let now = std::time::Instant::now();
+        book.insert(shard_stream_id(cid, si, device, us), (device.to_string(), manifest.shard_len_bound(si), now));
+        while book.len() > MAX_SHARD_ASKS {
+            let Some(oldest) = book.iter().min_by_key(|(_, (_, _, at))| *at).map(|(id, _)| id.clone()) else { break };
+            book.remove(&oldest);
+        }
+    }
     let asks = &mut asks.asks;
     asks.retain(|_, (_, at)| at.elapsed() < SHARD_ASK_TTL);
     asks.insert(format!("{cid}:{si}"), (device.to_string(), std::time::Instant::now()));
@@ -1102,6 +1163,9 @@ pub(crate) fn shard_bytes_refused(
     pulling: bool,
 ) -> Option<&'static str> {
     let manifest = cs.load_manifest(cid).ok().flatten();
+    if manifest.as_ref().is_some_and(|m| bytes.len() as u64 > m.shard_len_bound(si)) {
+        return Some("larger than the shard its manifest names");
+    }
     match manifest.as_ref().and_then(|m| m.shard_hash(si)) {
         Some(expected) => {
             (crate::vault::content_store::content_id(bytes) != expected).then_some("not the shard its manifest names")
@@ -1313,7 +1377,7 @@ pub(crate) fn ingest_vault_manifest(
     } else if manifest.channel_id != chid || !crate::vault::content_store::is_content_id(&manifest.content_id) {
         Some("malformed manifest")
     } else {
-        None
+        manifest.shape_refused()
     };
     if let Some(reason) = refusal {
         hollow_log!("[HOLLOW-SECURITY] REJECTED vault manifest {} from {sender_peer_id}: {reason}", manifest.content_id);
@@ -1421,7 +1485,7 @@ mod tests {
         let cid = "c1".repeat(32);
         let mut asks = ShardAsks::default();
         assert!(!take_shard_ask(&mut asks, &cid, 0, "bob"), "A-V6: an answer nobody asked for was taken");
-        stamp_shard_ask(&mut asks, &cid, 0, "bob");
+        stamp_shard_ask(&mut asks, &cid, 0, "bob", "us", None);
         assert!(!take_shard_ask(&mut asks, &cid, 0, "mallory"), "A-V6: another device answered for bob");
         assert!(!take_shard_ask(&mut asks, &cid, 1, "bob"), "A-V6: an answer for another shard was taken");
         assert!(take_shard_ask(&mut asks, &cid, 0, "bob"), "the device we asked was refused");
@@ -1431,7 +1495,7 @@ mod tests {
             assert!(!take_shard_ask(&mut asks, &cid, 2, "bob"), "an expired ask was answered");
         }
         for si in 0..(MAX_SHARD_ASKS as u16 + 8) {
-            stamp_shard_ask(&mut asks, &cid, si, "bob");
+            stamp_shard_ask(&mut asks, &cid, si, "bob", "us", None);
         }
         assert_eq!(asks.asks.len(), MAX_SHARD_ASKS);
     }
@@ -1497,6 +1561,81 @@ mod tests {
         assert!(shard_bytes_refused(&cs, &erasure, 1, &shards[2], true).is_some());
     }
 
+    /// HOL-SEC-270: a manifest's creator pins whatever bytes it likes, so a pinned copy
+    /// still lands only at the size the manifest's file makes of that shard.
+    #[test]
+    fn a_pinned_shard_larger_than_its_manifest_names_is_refused() {
+        let (tmp, db, pass) = temp_db();
+        let cs = ContentStore::open(&db, &pass, &tmp.path().join("vault")).unwrap();
+        let ciphertext = vec![7u8; 57];
+        let whole = crate::vault::content_store::content_id(&ciphertext);
+        cs.save_manifest("srv", "srv-general", &manifest_for(&whole, 0, 0, Vec::new())).unwrap();
+        assert_eq!(
+            shard_bytes_refused(&cs, &whole, 0, &ciphertext, false),
+            Some("larger than the shard its manifest names"),
+            "a replicated copy one byte past its file's ciphertext landed",
+        );
+
+        let erasure = "e4".repeat(32);
+        let bound = manifest_for(&erasure, 3, 2, Vec::new()).shard_len_bound(1) as usize;
+        let shards: Vec<Vec<u8>> = (0..5usize).map(|i| vec![i as u8; if i == 1 { bound + 1 } else { bound }]).collect();
+        let hashes = shards.iter().map(|s| crate::vault::content_store::content_id(s)).collect();
+        cs.save_manifest("srv", "srv-general", &manifest_for(&erasure, 3, 2, hashes)).unwrap();
+        for pulling in [false, true] {
+            assert_eq!(
+                shard_bytes_refused(&cs, &erasure, 1, &shards[1], pulling),
+                Some("larger than the shard its manifest names"),
+                "a pinned shard past its size landed",
+            );
+            assert_eq!(shard_bytes_refused(&cs, &erasure, 2, &shards[2], pulling), None, "a pinned shard at its size");
+        }
+    }
+
+    /// HOL-SEC-270: a shard stream answering our pull may declare only the size its
+    /// manifest names, on the stream lane and in what Dart's data channel lane asks.
+    #[test]
+    fn a_shard_stream_is_held_to_the_shard_our_pull_expects() {
+        let max = super::super::file_handler::SHARD_STREAM_MAX;
+        let cid = "c9".repeat(32);
+        let manifest = manifest_for(&cid, 3, 2, Vec::new());
+        let mut asks = ShardAsks::default();
+        stamp_shard_ask(&mut asks, &cid, 1, "bob", "us", Some(&manifest));
+        let bound = manifest.shard_len_bound(1);
+        assert!(bound < 1024, "{bound}");
+        assert_eq!(shard_stream_ceiling(&shard_stream_id(&cid, 1, "bob", "us"), "bob"), bound);
+        assert_eq!(shard_stream_ceiling(&shard_stream_id(&cid, 1, "bob", "us"), "mallory"), max, "another device's stream");
+        assert_eq!(shard_stream_ceiling(&shard_stream_id(&cid, 1, "bob", "sibling"), "bob"), max, "bob's stream to another device");
+        assert_eq!(shard_stream_ceiling(&shard_stream_id(&cid, 2, "bob", "us"), "bob"), max, "a shard we never asked for");
+        let ceiling = super::super::file_handler::stream_ceiling(
+            &super::super::ws_stream_transfer::StreamKind::Shard { shard_index: 1 },
+            &shard_stream_id(&cid, 1, "bob", "us"), "bob", "us",
+            &HashMap::new(), &HashMap::new(), &HashMap::new(),
+        );
+        assert_eq!(ceiling, bound, "the stream lane took no bound from the ask");
+
+        let unheld = "ca".repeat(32);
+        stamp_shard_ask(&mut asks, &unheld, 0, "bob", "us", None);
+        assert_eq!(shard_stream_ceiling(&shard_stream_id(&unheld, 0, "bob", "us"), "bob"), max, "a pull without its manifest");
+        let mut huge = manifest_for(&"cb".repeat(32), 0, 0, Vec::new());
+        huge.original_size = u64::MAX;
+        stamp_shard_ask(&mut asks, &huge.content_id, 0, "bob", "us", Some(&huge));
+        assert_eq!(shard_stream_ceiling(&shard_stream_id(&huge.content_id, 0, "bob", "us"), "bob"), max);
+    }
+
+    /// HOL-SEC-270: every shard pull that holds its manifest records the size its answer
+    /// may carry (the repair pulls in swarm.rs and the download here).
+    #[test]
+    fn every_shard_pull_with_its_manifest_records_its_size() {
+        let src = |file: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        let (swarm, ops) = (src("src/node/swarm.rs"), src("src/node/vault_ops.rs"));
+        let ops = &ops[..ops.find("#[cfg(test)]\nmod tests").expect("the tests module")];
+        let calls = |text: &str| text.match_indices("stamp_shard_ask(").map(|(at, _)| text[at..at + text[at..].find(';').unwrap()].to_string()).collect::<Vec<_>>();
+        let swarm_calls = calls(&swarm);
+        assert_eq!(swarm_calls.len(), 2, "{swarm_calls:?}");
+        assert!(swarm_calls.iter().all(|c| c.ends_with("Some(manifest))")), "a repair pull records no size: {swarm_calls:?}");
+        assert!(calls(ops).iter().any(|c| c.ends_with("Some(&manifest))")), "the download's pulls record no size");
+    }
+
     /// V5-2: a shard send's temp stays in its folder whatever id a member stored the
     /// shard under (the stream id it is named by is hex), and a multi-byte id never panics
     /// the node.
@@ -1541,7 +1680,7 @@ mod tests {
         let cid = "c1".repeat(32);
         let mut asks = ShardAsks::default();
         assert!(!pull_waiting(&asks, &cid));
-        stamp_shard_ask(&mut asks, &cid, 3, "bob");
+        stamp_shard_ask(&mut asks, &cid, 3, "bob", "us", None);
         assert!(pull_waiting(&asks, &cid), "HOL-SEC-117 residual: a waiting pull was not seen");
         assert!(!pull_waiting(&asks, &"c2".repeat(32)), "another content's pull counted");
         assert!(!pull_waiting(&asks, &cid[..63]), "a prefix of the id counted");
@@ -1615,7 +1754,7 @@ mod tests {
         cs.store_shard("srv", &cid, 2, 3, 2, 0, StorageTier::Standard, b"planted").unwrap();
         let planned = local_shards(&states, &vault, "srv", &cid, &local, &db, &pass);
         assert!(
-            matches!(&planned, Ok(LocalShards::Need { have: 0, need: 3, missing }) if missing.len() == 5),
+            matches!(&planned, Ok(LocalShards::Need { have: 0, need: 3, missing, .. }) if missing.len() == 5),
             "HOL-SEC-117: a failed rebuild kept the copies nothing vouches for: {:?}",
             planned.as_ref().err(),
         );
@@ -1663,7 +1802,7 @@ mod tests {
         assert!(held(0), "HOL-SEC-117 residual: a failed legacy rebuild deleted the copy we hold for others");
         assert!(!held(1) && !held(2), "the copies pulled or planted here were kept");
         assert!(
-            matches!(&planned, Ok(LocalShards::Need { have: 1, need: 3, missing }) if missing.len() == 4),
+            matches!(&planned, Ok(LocalShards::Need { have: 1, need: 3, missing, .. }) if missing.len() == 4),
             "a failed rebuild must pull everything but our own copy: {:?}",
             planned.as_ref().err(),
         );
@@ -1903,5 +2042,56 @@ mod tests {
         assert_eq!(store().get_content_id_for_file("f-bob").unwrap(), Some(bob_cid.clone()), "Bob's card relinked");
         ingest_vault_manifest(&states, &mallory, "srv", "srv-general", &manifest("..\\..\\x", &mallory, ""), &db, &pass);
         assert_eq!(home("..\\..\\x"), None, "a content id that is not a hash");
+    }
+
+    /// HOL-SEC-270: a download pulls the shards a manifest names, so a manifest for a
+    /// file over the send limit, or with a shard count no upload makes, never lands, even
+    /// from its own creator.
+    #[test]
+    fn a_vault_manifest_over_the_send_limit_never_lands() {
+        let _g = super::super::resolver::test_lock();
+        let (_tmp, db, pass) = temp_db();
+        let bob = keys(2).1;
+        let (states, _) = server_with(&[&bob], 0);
+        let home = |cid: &str| {
+            ContentStore::open(&db, &pass, std::path::Path::new("unused")).unwrap().manifest_home(cid).unwrap()
+        };
+        let limit = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
+        let shaped = |tag: char, size: u64, k: u16, m: u16, count: u16| {
+            let cid = tag.to_string().repeat(64);
+            let json = serde_json::to_string(&crate::vault::pipeline::VaultManifest {
+                content_id: cid.clone(),
+                encryption_key: "00".repeat(32),
+                nonce: "00".repeat(12),
+                original_size: size,
+                k,
+                m,
+                shard_count: count,
+                file_name: "big.mkv".into(),
+                mime_type: "video/x-matroska".into(),
+                storage_tier: "standard".into(),
+                created_at: 1,
+                creator_peer_id: bob.clone(),
+                channel_id: "srv-general".into(),
+                message_id: String::new(),
+                shard_hashes: Vec::new(),
+            })
+            .unwrap();
+            (cid, json)
+        };
+        for (tag, size, k, m, count, why) in [
+            ('a', limit + 1, 0, 0, 0, "a replicated file over the limit"),
+            ('b', limit + 1, 3, 2, 5, "an erasure-coded file over the limit"),
+            ('c', 1000, 3, 2, 9, "a shard count that is not k + m"),
+            ('d', 1000, 0, 5, 5, "parity with no data shards"),
+            ('e', 1000, 200, 50, 250, "more shards than any upload makes"),
+        ] {
+            let (cid, json) = shaped(tag, size, k, m, count);
+            ingest_vault_manifest(&states, &bob, "srv", "srv-general", &json, &db, &pass);
+            assert_eq!(home(&cid), None, "a manifest landed with {why}");
+        }
+        let (cid, json) = shaped('f', limit, 3, 2, 5);
+        ingest_vault_manifest(&states, &bob, "srv", "srv-general", &json, &db, &pass);
+        assert!(home(&cid).is_some(), "a manifest at the send limit was refused");
     }
 }

@@ -22,6 +22,7 @@ Boundary:    TB-1 (relay), TB-5 (push provider)
 Traces to:   C-14, C-18; candidates K1, K2, K3, C14, J4 (evidence transport:S-01, S-02, S-11, S-12, relay:A-22a)
 Attacker:    P-01 relay, P-02 stranger, P-05 server member, P-09 push sidecar
 Found:       2026-09-26, phase B transport pass; confirmed by reading 2026-09-27
+Affected:    every release with push through 0.11.1
 ```
 
 ## Description

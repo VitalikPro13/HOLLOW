@@ -14,6 +14,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-15, C-19; server_mls inventory (SiblingServerAnnounce, ServerStateSnapshot)
 Attacker:    P-05 member with a modified client (P-01 before HOL-SEC-053)
 Found:       2026-09-27, design A inventories
+Affected:    every release through 0.11.1
 ```
 
 ## Description

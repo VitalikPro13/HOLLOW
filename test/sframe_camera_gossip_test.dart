@@ -71,6 +71,73 @@ void main() {
       ], reason: 'a camera switch kept the cryptor on the dead sender');
     });
 
+    test('a sender added again under the same id gets a cryptor of its own',
+        () async {
+      final native = FakeFrameCryptorFactory();
+      final sframe = FrameCryptorService(factory: native);
+      await sframe.init();
+      expect(await sframe.rebindSender(_peer, FakeRtpSender('x'), kind: 'video'),
+          SframeBind.unkeyed);
+      await sframe.rotateKey(0, Uint8List(32));
+      final first = FakeRtpSender('cam-T');
+      expect(await sframe.rebindSender(_peer, first, kind: 'video'),
+          SframeBind.bound);
+      // libwebrtc names a sender after its track: the re-added camera's.
+      final again = FakeRtpSender('cam-T');
+      expect(sframe.encrypts(_peer, again, kind: 'video'), isFalse,
+          reason: 'an equal id is not the sender the cryptor sits on');
+      expect(
+          await sframe.rebindSender(_peer, again, kind: 'video', fresh: true),
+          SframeBind.moved);
+      expect(native.seals(again), isTrue);
+      expect(native.seals(first), isFalse);
+      expect(sframe.encrypts(_peer, again, kind: 'video'), isTrue);
+      expect(sframe.encrypts(_peer, first, kind: 'video'), isFalse);
+      native.calls.clear();
+      expect(
+          await sframe.rebindSender(_peer, again, kind: 'video', fresh: true),
+          SframeBind.kept);
+      expect(native.calls, isEmpty,
+          reason: 'the cryptor on this very sender was made again');
+    });
+
+    test('a cryptor that cannot be made leaves nothing claiming its sender',
+        () async {
+      final native = FakeFrameCryptorFactory();
+      final sframe = FrameCryptorService(factory: native);
+      await sframe.init();
+      await sframe.rotateKey(0, Uint8List(32));
+      final old = FakeRtpSender('cam-0');
+      await sframe.rebindSender(_peer, old, kind: 'video');
+      native.failSenders = true;
+      final s = FakeRtpSender('cam-1');
+      expect(await sframe.rebindSender(_peer, s, kind: 'video'),
+          SframeBind.failed);
+      expect(sframe.encrypts(_peer, s, kind: 'video'), isFalse);
+      expect(sframe.encrypts(_peer, old, kind: 'video'), isFalse);
+      native.failSenders = false;
+      expect(await sframe.rebindSender(_peer, s, kind: 'video'),
+          SframeBind.bound);
+      expect(sframe.encrypts(_peer, s, kind: 'video'), isTrue);
+    });
+
+    test('a decryptor is judged on the receiver it was made on', () async {
+      final native = FakeFrameCryptorFactory();
+      final sframe = FrameCryptorService(factory: native);
+      await sframe.init();
+      await sframe.rotateKey(0, Uint8List(32));
+      final r = FakeRtpReceiver('r1');
+      expect(await sframe.rebindReceiver(_peer, r, kind: 'video'),
+          SframeBind.bound);
+      expect(sframe.decrypts(_peer, r, kind: 'video'), isTrue);
+      expect(sframe.decrypts(_peer, FakeRtpReceiver('r1'), kind: 'video'),
+          isFalse);
+      expect(await sframe.rebindReceiver(_peer, FakeRtpReceiver('r2'),
+              kind: 'video'),
+          SframeBind.moved);
+      expect(sframe.decrypts(_peer, r, kind: 'video'), isFalse);
+    });
+
     test('a new inbound transceiver moves the decryptor', () async {
       final native = FakeFrameCryptorFactory();
       final sframe = FrameCryptorService(factory: native);
@@ -207,6 +274,17 @@ void main() {
           reason: 'a forward renegotiation ran the far camera net');
       expect(RegExp(r"case 'fwd_want':\s*_onForwardWant\(").hasMatch(src), isTrue);
     });
+
+    test('a forward taken off a leg leaves its section to be stopped', () {
+      final sync = _body(
+          _src('lib/src/core/services/voice_channel_service.dart'),
+          'Future<void> _syncForwards(');
+      final retire =
+          sync.indexOf('_sectionBook(pc).retired.add(e.value.sender.senderId)');
+      expect(retire, greaterThanOrEqualTo(0),
+          reason: 'every forward change would leave one more live section');
+      expect(retire, lessThan(sync.indexOf('pc.removeTrack(e.value.sender)')));
+    });
   });
 
   test('every camera sender and receiver of a 1:1 call is bound', () {
@@ -243,6 +321,8 @@ void main() {
         reason: 'a keyless forward leaves in clear');
     expect(forward.indexOf('rebindSender('),
         greaterThan(forward.indexOf('addTrack(')));
+    expect(forward, contains('rebindSender(leg, sender, kind: kind, fresh: true)'),
+        reason: 'a forward added again on the same track keeps the old cryptor');
     expect(forward.indexOf('_fwdReneg.touch('),
         greaterThan(forward.indexOf('rebindSender(')),
         reason: 'a renegotiation could carry a forward before its cryptor');
@@ -257,8 +337,10 @@ void main() {
         reason: 'a forwarded voice would take the forwarder\'s mic decryptor');
     expect("'sdp': _forPeer(".allMatches(src).length, 4,
         reason: 'an SDP leaves without its forwarded tracks marked');
+    expect(_body(src, 'void _noteRemoteSdp('),
+        contains('_fwdIn[peerId] = _forwardsIn(peerId, sdp);'));
     expect(
-        RegExp(r'_fwdIn\[peerId\] = _forwardsIn\(peerId, sdp\);\n\s*await pc\.setRemoteDescription')
+        RegExp(r'_noteRemoteSdp\(peerId, sdp\);\n(?:[^\n]*\n){0,3}?\s*await (?:pc\.setRemoteDescription|_applyRemote\(pc, sdp)')
             .allMatches(src)
             .length,
         4,

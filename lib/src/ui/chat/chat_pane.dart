@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'package:hollow/src/ui/components/overlay_anchor.dart';
 import 'package:flutter/services.dart';
 import 'package:hollow/src/core/album_grouping.dart';
 import 'package:hollow/src/ui/chat/album_bubble.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/chat/chat_drop_zone.dart';
 import 'package:hollow/src/ui/chat/staged_attachments.dart';
 import 'package:hollow/src/ui/chat/chat_input_shortcuts.dart';
@@ -65,7 +67,7 @@ import 'package:hollow/src/core/providers/verified_peers_provider.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/media/media_item.dart';
 import 'package:hollow/src/ui/media/media_viewer_scope.dart';
-import 'package:hollow/src/ui/components/large_file_share_dialog.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/ui/components/identity_destroyed_banner.dart';
 import 'package:hollow/src/ui/components/security_alert_banner.dart';
 import 'package:hollow/src/ui/dialogs/message_proof_dialog.dart';
@@ -549,8 +551,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     ]));
   }
 
-  /// Adds files to the composer's album. Over 34 MB they are offered as
-  /// Hollow Shares, one question for the whole batch.
+  /// Adds files to the composer's album; one over the send limit is left out
+  /// with a notice.
   Future<void> _stageFiles(List<StagedAttachment> incoming) async {
     if (!mounted || incoming.isEmpty) return;
     final accepted = await admitStagedAttachments(context,
@@ -590,15 +592,13 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       return;
     }
     final size = await file.length();
-    if (size > kLargeFileThresholdBytes) {
-      final ok = mounted &&
-          await confirmLargeFileShare(context,
-              fileName: 'Voice message.ogg', sizeBytes: size);
-      if (!ok) {
-        try { await file.delete(); } catch (_) {}
-        if (mounted) setState(() => _isRecordingVoice = false);
-        return;
-      }
+    if (fileTooLargeToSend(size)) {
+      try { await file.delete(); } catch (_) {}
+      if (!mounted) return;
+      setState(() => _isRecordingVoice = false);
+      HollowToast.show(context, kVoiceMessageTooLargeNotice,
+          type: HollowToastType.info);
+      return;
     }
     setState(() => _isRecordingVoice = false);
     await _sendFiles([
@@ -626,6 +626,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
+      mintId: () =>
+          ref.read(networkServiceProvider).mintDmMessageId(widget.peerId),
       addOptimistic: (item, messageId, text, albumId) {
         ref.read(chatProvider.notifier).addFileMessage(
               widget.peerId,
@@ -641,7 +643,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
-        await ref.read(fileTransferProvider.notifier).sendFile(
+        final read = await ref.read(fileTransferProvider.notifier).sendFile(
               peerId: widget.peerId,
               filePath: item.path,
               messageId: messageId,
@@ -651,7 +653,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
             );
-        if (item.name.endsWith('.ogg') && item.path.contains('temp')) {
+        // Only once the node has read it: a recording deleted first never
+        // sends (#181).
+        if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
       },
@@ -1721,7 +1725,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
 
   VoidCallback? _downloadFor(BuildContext context, ChatMessage msg) {
     final attachment = msg.fileAttachment;
-    if (attachment == null) return null;
+    if (attachment == null || !attachmentDownloadable(attachment)) {
+      return null;
+    }
     return () {
       final transfer = ref.read(fileTransferProvider)[attachment.fileId];
       if (transfer != null && transfer.isDownloading) {
@@ -1731,23 +1737,6 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       }
       if (attachment.diskPath != null) {
         _saveFile(attachment);
-      } else if (attachment.shareRootHash != null &&
-          attachment.shareKeyHex != null) {
-        // Share-backed (>34 MB): rejoin the swarm through the persisted ref,
-        // because a direct FileRequest response carries no share_ref and our own
-        // size cap rejects it (issue #41).
-        ref.read(eventStreamProvider.notifier).startManualShareDownload(
-              fileId: attachment.fileId,
-              rootHash: attachment.shareRootHash!,
-              keyHex: attachment.shareKeyHex!,
-              serverId: '',
-              sequential: false,
-            ).catchError((e) {
-          if (context.mounted) {
-            HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),
-                type: HollowToastType.error);
-          }
-        });
       } else {
         _requestFileFromPeer(attachment, widget.peerId);
       }

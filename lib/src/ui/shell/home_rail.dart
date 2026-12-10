@@ -547,10 +547,9 @@ class _HomeVoiceRoomTileState extends ConsumerState<HomeVoiceRoomTile> {
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
-    final profiles = ref.watch(profileProvider);
-    ref.watch(localNicknameProvider);
     final room = widget.room;
-    final names = room.people.map((p) => displayNameFor(profiles, p)).toList();
+    final names =
+        room.people.map((p) => ref.serverName(room.serverId, p)).toList();
     final who = switch (names.length) {
       1 => names.first,
       2 => '${names[0]} and ${names[1]}',

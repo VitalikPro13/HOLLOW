@@ -17,6 +17,7 @@ Traces to:   C-25, C-01, C-12, C-15, C-16, C-21; candidates A2..A13, A15, A16, N
              profile fields), S-20
 Attacker:    P-01 malicious relay
 Found:       2026-09-26, phase B; the server-delete path confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

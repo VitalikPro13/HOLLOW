@@ -15,6 +15,7 @@ Traces to:   AS-11; RESUMABLE_SESSIONS_PLAN.md section 9.4 (acks); the relay rul
              table a stranger can fill is bounded
 Attacker:    any client with a session
 Found:       2026-10-07 (wave 2 review of the resume handshake)
+Affected:    none (caught before release)
 ```
 
 ## Description

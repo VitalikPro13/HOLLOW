@@ -22,11 +22,11 @@ void main() {
     addTearDown(c.dispose);
     final notifier = c.read(fileTransferProvider.notifier);
     notifier.onFileHeaderReceived(fileId: 'log', fileName: 'crash.log',
-        sizeBytes: 99600, isImage: false, shareRootHash: 'share-hash');
+        sizeBytes: 99600, isImage: false);
     notifier.onFileProgress('log', 1, 1);
     final progressed = c.read(fileTransferProvider)['log']!;
     expect(progressed.totalChunks, 1);
-    expect(progressed.shareRootHash, 'share-hash');
+    expect(progressed.fileName, 'crash.log');
     expect(progressed.sizeBytes, 99600);
   });
 }

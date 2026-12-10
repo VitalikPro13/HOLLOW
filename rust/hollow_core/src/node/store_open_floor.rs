@@ -26,8 +26,6 @@ const KEPT: &[(&str, &str, usize)] = &[
     ("fetch.rs", "stored_server_state", 1),
     ("fetch.rs", "wake_age_hidden", 1),
     ("fetch.rs", "try_decrypt_dm", 1),
-    // A guest's in-memory store lives exactly as long as this one connection.
-    ("guest_view.rs", "enter", 1),
 ];
 
 /// `src` with every top-level `#[cfg(test)]` item, comment and literal blanked,

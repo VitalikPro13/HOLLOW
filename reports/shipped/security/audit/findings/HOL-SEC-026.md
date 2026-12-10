@@ -13,6 +13,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-12; candidate H16 (evidence files:R-1..R-7)
 Attacker:    P-03 peer sharing any room with us
 Found:       2026-09-26, phase B files pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -25,7 +25,7 @@ push=yes                 # native only; the Docker setup always runs it
 forwarder=yes
 members_only=no
 member_keys=5            # with members_only=yes
-public_stats=on          # on (recommended) | off: the online count and traffic on the public stats page
+public_stats=on          # on | off: the online count and traffic on the public stats page
 grace_secs=120           # 30 to 600
 # The fair-share shaper (CAKE): once the upload is full, every address this
 # machine sends to gets an equal share. It must sit under the line's real speed.

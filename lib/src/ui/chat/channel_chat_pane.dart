@@ -5,8 +5,10 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/ui/chat/relay_denied_notice.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
+import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
@@ -28,11 +30,11 @@ import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
 import 'package:hollow/src/core/providers/composer_focus_provider.dart';
 import 'package:hollow/src/core/providers/composer_insert_provider.dart';
 import 'package:hollow/src/core/providers/download_manager_provider.dart';
-import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
+import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
@@ -81,7 +83,7 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/media/media_item.dart';
 import 'package:hollow/src/ui/media/media_viewer_scope.dart';
-import 'package:hollow/src/ui/components/large_file_share_dialog.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 import 'package:hollow/src/ui/components/status_dot.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
@@ -521,7 +523,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       serverId: widget.serverId,
       channelId: widget.channelId,
       pinnedIds: pinnedIds,
-      messages: ref.read(channelChatProvider)[_stateKey] ?? const [],
       preview: (msg) => _messagePreviewText(msg, singleLine: false),
       onJump: _jumpToMessageId,
     );
@@ -1049,8 +1050,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   }
 
   /// Adds files to the composer's album. A media-only channel keeps only
-  /// media; over 34 MB they are offered as Hollow Shares, one question for
-  /// the whole batch.
+  /// media; a file over the send limit is left out with a notice.
   Future<void> _stageFiles(List<StagedAttachment> incoming) async {
     if (!mounted || incoming.isEmpty) return;
     final accepted = await admitStagedAttachments(context,
@@ -1097,15 +1097,13 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       return;
     }
     final size = await file.length();
-    if (size > kLargeFileThresholdBytes) {
-      final ok = mounted &&
-          await confirmLargeFileShare(context,
-              fileName: 'Voice message.ogg', sizeBytes: size);
-      if (!ok) {
-        try { await file.delete(); } catch (_) {}
-        if (mounted) setState(() => _isRecordingVoice = false);
-        return;
-      }
+    if (fileTooLargeToSend(size)) {
+      try { await file.delete(); } catch (_) {}
+      if (!mounted) return;
+      setState(() => _isRecordingVoice = false);
+      HollowToast.show(context, kVoiceMessageTooLargeNotice,
+          type: HollowToastType.info);
+      return;
     }
     setState(() => _isRecordingVoice = false);
     await _sendFiles([
@@ -1143,6 +1141,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
+      mintId: () => ref
+          .read(networkServiceProvider)
+          .mintChannelMessageId(widget.serverId, widget.channelId),
       addOptimistic: (item, messageId, text, albumId) {
         ref.read(channelChatProvider.notifier).addFileMessage(
               widget.serverId,
@@ -1159,7 +1160,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
-        await ref.read(fileTransferProvider.notifier).sendFile(
+        final read = await ref.read(fileTransferProvider.notifier).sendFile(
               serverId: widget.serverId,
               channelId: widget.channelId,
               filePath: item.path,
@@ -1171,7 +1172,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
             );
-        if (item.name.endsWith('.ogg') && item.path.contains('temp')) {
+        // Only once the node has read it: a recording deleted first never
+        // sends (#181).
+        if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
       },
@@ -1825,7 +1828,11 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     ref.read(chatSearchOpenProvider.notifier).state = false;
     _searchController.clear();
     setState(_search.clear);
-    if (idx != -1) _scrollToMessage(idx);
+    if (idx != -1) {
+      _scrollToMessage(idx);
+    } else if (msg.messageId != null) {
+      _jumpFar(msg.messageId!);
+    }
   }
 
   /// The message list area: permission gate, empty state, list and unread pill.
@@ -1979,12 +1986,28 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     return null;
   }
 
-  void _jumpToMessageId(String messageId) {
+  void _jumpToMessageId(String messageId, {bool far = true}) {
     final messages =
         _displayMessages(ref.read(channelChatProvider)[_stateKey] ?? []);
     final rowId = _albums.anchorIdByItemId[messageId] ?? messageId;
     final index = messages.indexWhere((m) => m.messageId == rowId);
-    if (index != -1) _scrollToMessage(index);
+    if (index != -1) {
+      _scrollToMessage(index);
+    } else if (far) {
+      _jumpFar(messageId);
+    }
+  }
+
+  /// A row this device keeps but the pane does not hold: move the window to it, then
+  /// scroll there once it is drawn.
+  Future<void> _jumpFar(String messageId) async {
+    final moved = await ref
+        .read(channelChatProvider.notifier)
+        .jumpTo(widget.serverId, widget.channelId, messageId);
+    if (!moved || !mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _jumpToMessageId(messageId, far: false);
+    });
   }
 
   /// One chat row. [revIndex] is the reversed builder index.
@@ -2048,7 +2071,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
           ? (emoji) => _toggleReaction(msg, emoji)
           : null,
       onPin: _pinFor(msg),
-      isPinned: _isPinned(msg),
+      isPinned: _pinAction(msg) == PinAction.unpin,
       // An album row's file actions would act on its first item only; the
       // viewer offers them per item instead.
       onDownload: isAlbum ? null : _downloadFor(context, msg),
@@ -2362,13 +2385,12 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     }
   }
 
-  /// Whether [msg] is pinned. Reads the same `pinnedProvider` entry the
-  /// pin-count button watches, so the row is already rebuilding when one flips.
-  bool _isPinned(ChannelChatMessage msg) {
+  /// [msg]'s pin action, from the node's verdict on this row: a row kept under a
+  /// pinned id that is not the pin offers none.
+  PinAction _pinAction(ChannelChatMessage msg) {
     final mid = msg.messageId;
-    if (mid == null) return false;
-    final pinKey = '${widget.serverId}:${widget.channelId}';
-    return (ref.watch(pinnedProvider)[pinKey] ?? const <String>[]).contains(mid);
+    if (mid == null) return PinAction.none;
+    return ref.watch(pinRowActionProvider(('${widget.serverId}:${widget.channelId}', mid)));
   }
 
   VoidCallback? _pinFor(ChannelChatMessage msg) {
@@ -2376,15 +2398,16 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     final canPin = ref.watch(myPermissionsProvider(widget.serverId)).whenOrNull(
             data: (perms) => (perms & Permission.manageChannels) != 0) ??
         false;
-    if (!canPin) return null;
+    if (!canPin || _pinAction(msg) == PinAction.none) return null;
     return () => _togglePin(msg.messageId!);
   }
 
   Future<void> _togglePin(String messageId) async {
-    final pins = ref.read(
-            pinnedProvider)['${widget.serverId}:${widget.channelId}'] ??
-        [];
-    final isPinned = pins.contains(messageId);
+    final action = await ref
+        .read(pinNotShownProvider.notifier)
+        .actionNow(widget.serverId, widget.channelId, messageId);
+    if (!mounted || action == PinAction.none) return;
+    final isPinned = action == PinAction.unpin;
     try {
       if (isPinned) {
         await crdt_api.unpinMessage(
@@ -2413,7 +2436,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
 
   VoidCallback? _downloadFor(BuildContext context, ChannelChatMessage msg) {
     final attachment = msg.fileAttachment;
-    if (attachment == null) return null;
+    if (attachment == null || !attachmentDownloadable(attachment)) {
+      return null;
+    }
     return () {
       final transfer = ref.read(fileTransferProvider)[attachment.fileId];
       if (transfer != null && transfer.isDownloading) {
@@ -2428,23 +2453,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         _vaultDownloadAndSaveVideo(attachment);
       } else if (attachment.diskPath != null) {
         _saveFile(attachment);
-      } else if (attachment.shareRootHash != null &&
-          attachment.shareKeyHex != null) {
-        // Share-backed (>34 MB): rejoin the swarm through the persisted ref,
-        // because a direct FileRequest response carries no share_ref and our own
-        // size cap rejects it (issue #41).
-        ref.read(eventStreamProvider.notifier).startManualShareDownload(
-              fileId: attachment.fileId,
-              rootHash: attachment.shareRootHash!,
-              keyHex: attachment.shareKeyHex!,
-              serverId: widget.serverId,
-              sequential: false,
-            ).catchError((e) {
-          if (context.mounted) {
-            HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),
-                type: HollowToastType.error);
-          }
-        });
       } else {
         // Under 6 members the server replicates fully, so the sender still has
         // the bytes; above that they come from the vault.
@@ -2832,7 +2840,9 @@ class _ChannelConnectionStatus extends ConsumerWidget {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            _SyncIndicator(serverId: serverId, channelId: channelId),
+            Flexible(
+                child:
+                    _SyncIndicator(serverId: serverId, channelId: channelId)),
             _VaultHealthIndicator(serverId: serverId),
           ],
         );
@@ -2876,22 +2886,29 @@ class _SyncIndicatorState extends ConsumerState<_SyncIndicator> {
     final hollow = HollowTheme.of(context);
     final syncStatus = ref.watch(serverSyncStatusProvider(widget.serverId));
     final progress = ref.watch(syncProgressProvider)[widget.serverId];
-    final older = progress?.olderChannels.contains(widget.channelId) ?? false;
+    final older = progress?.older[widget.channelId];
 
     Widget line(Widget mark, String label, Color color) => Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             mark,
             const SizedBox(width: HollowSpacing.xs),
-            Text(label, style: HollowTypography.caption.copyWith(color: color)),
+            Flexible(
+              child: Text(label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: HollowTypography.caption.copyWith(
+                      color: color,
+                      fontFeatures: const [FontFeature.tabularFigures()])),
+            ),
           ],
         );
 
-    if (older &&
+    if (older != null &&
         syncStatus != ServerSyncStatus.failed &&
         syncStatus != ServerSyncStatus.retrying) {
-      return line(
-          const HollowSpinner(), 'Loading older messages', hollow.textSecondary);
+      return OlderHistoryLine(progress: older);
     }
     switch (syncStatus) {
       case ServerSyncStatus.syncing:
@@ -2909,7 +2926,9 @@ class _SyncIndicatorState extends ConsumerState<_SyncIndicator> {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            line(StatusDot(color: hollow.error), 'Sync failed', hollow.error),
+            Flexible(
+                child: line(
+                    StatusDot(color: hollow.error), 'Sync failed', hollow.error)),
             const SizedBox(width: HollowSpacing.xs),
             HollowButton.ghost(
               compact: true,

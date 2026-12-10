@@ -5,6 +5,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -12,6 +13,7 @@ import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
+import 'package:hollow/src/core/services/window_fullscreen.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/call/call_person_tile.dart';
 import 'package:hollow/src/ui/call/call_stage.dart';
@@ -19,6 +21,7 @@ import 'package:hollow/src/ui/call/call_stage_bar.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/call/share_tile.dart';
+import 'package:hollow/src/ui/components/overlay_hosts.dart';
 import 'package:hollow/src/ui/mobile/mobile_call_chrome.dart';
 
 import '../helpers/test_app.dart';
@@ -98,6 +101,15 @@ _Host _roomHost(String name, String serverId, String channelId) => _Host(
           c.read(voiceChannelProvider.notifier).setFocusedSource(owner, 'screen'),
     );
 
+/// A window that goes fullscreen at once: the stage goes up when it has.
+class _Window extends FullscreenNotifier {
+  @override
+  Future<bool> applyWindow(bool on) async => on;
+
+  @override
+  bool get waitsForResize => false;
+}
+
 final _hosts = [
   _Host(
     'DM call',
@@ -132,7 +144,10 @@ Future<ProviderContainer> _pumpStage(
     tester.view.resetDevicePixelRatio();
   });
   final container = ProviderContainer(
-      overrides: hollowTestOverrides(extra: host.overrides(focusOwner)));
+      overrides: hollowTestOverrides(extra: [
+    ...host.overrides(focusOwner),
+    fullscreenProvider.overrideWith(_Window.new),
+  ]));
   addTearDown(container.dispose);
   await tester.pumpWidget(UncontrolledProviderScope(
     container: container,
@@ -152,7 +167,7 @@ Finder _shareTile({required bool mine, required CallTileSize size}) =>
     find.byWidgetPredicate((w) =>
         w is ShareTile && w.share.isMine == mine && w.size == size);
 
-/// A route change plus its 150 ms fade.
+/// A route change once the window has answered.
 Future<void> _settle(WidgetTester tester) async {
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 300));
@@ -231,6 +246,26 @@ void main() {
   }
 
   group('full screen', () {
+    // #159 review: Escape on a kept preview must not also leave full screen.
+    testWidgets('escape stays with a host that holds the keyboard',
+        (tester) async {
+      await _pumpStage(tester, _hosts.first, _mira);
+      await tester.tap(_fullscreenButton());
+      await _settle(tester);
+      expect(find.byType(CallFullscreenRoute), findsOneWidget);
+      final token = Object();
+      OverlayHosts.register(token, () {}, holdsKeys: true);
+      addTearDown(() => OverlayHosts.unregister(token));
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await _settle(tester);
+      expect(find.byType(CallFullscreenRoute), findsOneWidget);
+
+      OverlayHosts.unregister(token);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await _settle(tester);
+      expect(find.byType(CallFullscreenRoute), findsNothing);
+    });
+
     testWidgets("another person's strip share still takes focus",
         (tester) async {
       const kai = kFriendPeerId2;

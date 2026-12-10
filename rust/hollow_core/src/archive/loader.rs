@@ -156,7 +156,7 @@ fn attachment_landing<R: std::io::Read>(entry: &zip::read::ZipFile<'_, R>) -> Op
     match (parts.next(), parts.next(), parts.next()) {
         (Some(Component::Normal(dir)), Some(Component::Normal(leaf)), None) if dir == "files" => leaf
             .to_str()
-            .filter(|leaf| crate::node::share_handler::is_inert_file_name(leaf))
+            .filter(|leaf| crate::node::file_name::is_inert_file_name(leaf))
             .map(str::to_string),
         _ => None,
     }

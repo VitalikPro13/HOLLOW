@@ -44,17 +44,16 @@ pub(crate) fn sends_allowed(device: &str) -> bool {
 }
 
 /// The node a DM file post is sealed for, `None` when the post stays v2/v3: a DM (Saved
-/// messages too), our own node configured by a counted device, a whole file in hand (not
-/// Share-backed) of 1 byte to the blob cap, and the relay floor.
+/// messages too), our own node configured by a counted device, a whole file in hand of 1
+/// byte to the blob cap, and the relay floor.
 pub(crate) fn wants_blob(
     store: &crate::storage::MessageStore,
     local_master: &str,
     device: &str,
     dm: bool,
-    share_backed: bool,
     size: u64,
 ) -> Option<NodeAddr> {
-    if !dm || share_backed || size == 0 || size > blob::MAX_SIZE || !sends_allowed(device) {
+    if !dm || size == 0 || size > blob::MAX_SIZE || !sends_allowed(device) {
         return None;
     }
     let node = super::node_offer::own_node(store, local_master)?;

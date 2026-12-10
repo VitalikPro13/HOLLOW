@@ -27,7 +27,7 @@ Desktop builds ship a patched libwebrtc that encodes screen shares as screen con
 You need:
 
 - Visual Studio 2022 with the "Desktop development with C++" workload.
-- OpenSSL 3, 64-bit, installed at `C:\Program Files\OpenSSL-Win64` (the Win64 OpenSSL installer from slproweb.com puts it there). SQLCipher links against it, and the build copies `libcrypto-3-x64.dll` and `libssl-3-x64.dll` from that exact path next to `hollow.exe`. Point the Rust build at it with three system variables:
+- OpenSSL 3, 64-bit, installed at `C:\Program Files\OpenSSL-Win64` (the Win64 OpenSSL installer from slproweb.com puts it there). SQLCipher links against it, and the build copies `libcrypto-3-x64.dll` from that exact path next to `hollow.exe` (`libssl` is not shipped, since nothing in the app loads it). The build stops unless that DLL is the version pinned in `third_party/openssl/openssl_win64_pin.txt` (version and SHA-256). After an OpenSSL upgrade, write the new version and the DLL's SHA-256 there. Point the Rust build at it with three system variables:
 
   ```powershell
   # In an elevated PowerShell, then open a new terminal
@@ -44,7 +44,7 @@ If Strawberry Perl is installed, its `cmake` and `ninja` sit ahead of Visual Stu
 powershell -File scripts\flutter_win.ps1 run -d windows
 ```
 
-Two native helpers ship next to the app. Without them the build still succeeds, but video thumbnails and screen-share audio are off. Fetch and build them once:
+Two native helpers ship next to the app. Without them the build still succeeds, but video thumbnails and screen-share audio are off. Fetch and build them once. The ffmpeg fetch takes only the build pinned in `third_party/ffmpeg/ffmpeg_pins.txt` and deletes any download with another SHA-256, and the build stops if `vendor\ffmpeg` holds a different copy:
 
 ```powershell
 pwsh scripts\fetch_ffmpeg.ps1        # ffmpeg, for video thumbnails
@@ -134,6 +134,8 @@ flutter build apk --release        # one APK for every ABI, as releases ship
 ```
 
 If the Rust build fails, `flutter build apk` can still report success and package the `libhollow_core.so` left over from the previous build. Check the output for `error occurred in cc-rs` or `warning: build failed` before trusting an APK.
+
+Gradle checks the WebRTC library (`io.github.webrtc-sdk:android`) against the SHA-256 values in `android/gradle/verification-metadata.xml` and fails on any other file. When `packages/flutter_webrtc/android/build.gradle` moves to a new version, put the new version and its `.aar` and `.pom` digests in that file. Maven publishes a `.sha256` next to each file; check it against a fresh download. The `audioswitch` library is built from source kept in the repo (`packages/flutter_webrtc/android/third_party/audioswitch`), so the build fetches nothing from JitPack.
 
 ## iOS
 

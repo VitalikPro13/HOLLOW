@@ -2,18 +2,21 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/pending_join_info.dart';
+import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/models/strip_item.dart';
 import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/pending_join_ui.dart';
+import 'package:hollow/src/ui/mobile/mobile_nav_bar.dart';
 import 'package:hollow/src/ui/shell/server_strip.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../helpers/test_app.dart';
 
-/// The parked-join tile, on the Classic strip and in the mobile chats list.
+/// The parked-join tile, on the Classic strip and on the phone's Servers tab.
 ///
 /// The two things worth pinning: it is NOT selectable (there is no server
 /// behind it, so a click that navigated would open nothing), and it carries a
@@ -136,6 +139,10 @@ void main() {
                 )),
             awaitingSetupProvider
                 .overrideWith(() => _SeededAwaitingSetup(const {'srv-1'})),
+            // Admitted, so listed: the strip draws no tile for an unlisted id.
+            serverListProvider.overrideWith(() => _SeededServers(const {
+                  'srv-1': ServerInfo(serverId: 'srv-1', name: 'Admitted'),
+                })),
           ]),
           child: MaterialApp(
             debugShowCheckedModeBanner: false,
@@ -162,10 +169,48 @@ void main() {
     });
   });
 
+  // b15-joinfix: from the Join tap until Rust answers, the same tile and row say
+  // the join is under way.
+  group('joining', () {
+    testWidgets('the strip shows a joining tile from the tap, then the parked one',
+        (tester) async {
+      final container = await pumpStrip(tester);
+      container.read(pendingJoinsProvider.notifier).remove(pendingId);
+      await tester.pumpAndSettle();
+      container.read(pendingJoinsProvider.notifier).joining('server-new');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(HollowSpinner), findsOneWidget);
+      expect(find.bySemanticsLabel(RegExp('^$kJoiningTitle')), findsWidgets);
+
+      container.read(pendingJoinsProvider.notifier).park('server-new');
+      await tester.pumpAndSettle();
+      expect(find.byType(HollowSpinner), findsNothing);
+      expect(find.byIcon(LucideIcons.clock), findsOneWidget);
+    });
+
+    testWidgets('the phone shows a joining row that says what it waits for',
+        (tester) async {
+      await pumpHollowMobile(tester, extraOverrides: pendingOverrides());
+      await _openServers(tester);
+      final container = ProviderScope.containerOf(
+          tester.element(find.byType(MobileNavBar)));
+      container.read(pendingJoinsProvider.notifier).remove(pendingId);
+      container.read(pendingJoinsProvider.notifier).joining('server-new');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text(kJoiningTitle), findsOneWidget);
+      expect(find.text(kJoiningText), findsOneWidget);
+      expect(find.byType(HollowSpinner), findsOneWidget);
+      container.read(pendingJoinsProvider.notifier).endJoining('server-new');
+      await tester.pumpAndSettle();
+      expect(find.text(kJoiningTitle), findsNothing);
+    });
+  });
+
   group('mobile chats list', () {
     testWidgets('a pending join is a greyed row that says what it is',
         (tester) async {
       await pumpHollowMobile(tester, extraOverrides: pendingOverrides());
+      await _openServers(tester);
 
       expect(find.text('Join request pending'), findsOneWidget);
       expect(find.text('You will be added when a member comes online'),
@@ -182,6 +227,7 @@ void main() {
           reason: 'server_full:Night Shift:50',
         ),
       );
+      await _openServers(tester);
 
       expect(find.text('Join request declined'), findsOneWidget);
       expect(find.text('Night Shift is full'), findsOneWidget);
@@ -189,6 +235,7 @@ void main() {
 
     testWidgets('tapping the row opens the actions sheet', (tester) async {
       await pumpHollowMobile(tester, extraOverrides: pendingOverrides());
+      await _openServers(tester);
 
       await tester.tap(find.text('Join request pending'));
       await tester.pumpAndSettle();
@@ -197,6 +244,13 @@ void main() {
       expect(find.text('Discard request'), findsOneWidget);
     });
   });
+}
+
+/// Parked joins are servers, so they live on the Servers tab (#154).
+Future<void> _openServers(WidgetTester tester) async {
+  await tester.tap(find.descendant(
+      of: find.byType(MobileNavBar), matching: find.text('Servers')));
+  await tester.pumpAndSettle();
 }
 
 class _SeededLayout extends ServerStripLayoutNotifier {
@@ -221,4 +275,12 @@ class _SeededAwaitingSetup extends AwaitingSetupNotifier {
 
   @override
   Set<String> build() => seed;
+}
+
+class _SeededServers extends ServerListNotifier {
+  final Map<String, ServerInfo> seed;
+  _SeededServers(this.seed);
+
+  @override
+  Map<String, ServerInfo> build() => seed;
 }

@@ -14,6 +14,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-25; the A-D4 residual "sybil churn of the ring cap" (session 17)
 Attacker:    P-06 any authenticated socket
 Found:       2026-09-29 (session 18, reviewing the A-D4 leftover risks)
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

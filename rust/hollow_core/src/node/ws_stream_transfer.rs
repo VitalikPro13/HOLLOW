@@ -28,9 +28,6 @@ pub enum StreamKind {
     File,
     /// Vault shard transfer.
     Shard { shard_index: u16 },
-    /// Hollow Share encrypted chunk. `id` is the share's root_hash (hex);
-    /// `chunk_index` identifies which chunk this is.
-    ShareChunk { chunk_index: u32 },
     /// Multi-device link snapshot (full encrypted DB+identity bundle). `id` is the
     /// link session id (hex). Same wire shape as `File` — reassembled to a temp file,
     /// then decrypted+imported by `file_handler::handle_completed_stream`.
@@ -87,7 +84,9 @@ const WS_CHUNK_SIZE: usize = 256 * 1024;
 
 const TYPE_FILE: u8 = 0;
 const TYPE_SHARD: u8 = 1;
-const TYPE_SHARE_CHUNK: u8 = 2;
+/// A Hollow Share chunk's type before Share was removed: a frame of it never opens a stream.
+#[cfg(test)]
+const TYPE_RETIRED_SHARE_CHUNK: u8 = 2;
 const TYPE_LINK: u8 = 3;
 const TYPE_CONTINUATION: u8 = 0xFF;
 
@@ -135,8 +134,6 @@ const RELAY_STALL_CHECK: std::time::Duration = std::time::Duration::from_secs(5)
 /// are full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RelayRank {
-    /// A public-channel guest's ask: identities are free, so guests give way first.
-    Guest,
     /// A server member's or DM party's ask.
     Member,
     /// A send we started, or an ask from one of our own devices: outside every cap.
@@ -229,7 +226,11 @@ fn relay_rank(us: &str, target: &str, rank: RelayRank) -> RelayRank {
 fn relay_plan(streams: &[RelayEntry], id: &str, asker: &str, rank: RelayRank, bytes: u64) -> Result<Vec<u64>, RelayAdmit> {
     let mut displaced = Vec::new();
     if let Some(running) = streams.iter().find(|s| s.id == id) {
-        if !running.stale {
+        // A push of ours (`Own` to a device outside our identity) is what a peer asking
+        // for the file says it cannot use: it declined that push or lost its key, and
+        // only the answer's header gives it one. A running answer is the ask's own.
+        let our_push = running.rank == RelayRank::Own && rank != RelayRank::Own;
+        if !running.stale && !our_push {
             return Err(RelayAdmit::Running);
         }
         displaced.push(running.seq);
@@ -302,6 +303,20 @@ pub(crate) fn orphan_relay_streams_to(us: &str, device: &str) -> usize {
     orphaned
 }
 
+/// TEST-ONLY: every relay place `us` keeps for `target`'s identity, taken until dropped,
+/// so `target`'s next ask meets a busy sender.
+#[cfg(test)]
+pub(crate) struct HeldRelayPlaces(#[allow(dead_code)] Vec<RelayStart>);
+
+#[cfg(test)]
+pub(crate) fn hold_relay_places(us: &str, target: &str) -> HeldRelayPlaces {
+    HeldRelayPlaces(
+        (0..MAX_RELAY_STREAMS_PER_ASKER)
+            .filter_map(|n| start_relay_stream(us, target, &format!("{:064x}", n + 1), RelayRank::Member, 1).ok())
+            .collect(),
+    )
+}
+
 /// Streams of `us` that send nothing, by the newest sequence each pause holds.
 #[cfg(test)]
 static PAUSED: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
@@ -321,6 +336,14 @@ pub(crate) fn pause_relay_streams(us: &str, paused: bool) {
 #[cfg(test)]
 pub(crate) fn relay_streams_running(us: &str) -> usize {
     relay_senders().get(us).map_or(0, |s| s.streams.len())
+}
+
+/// TEST-ONLY: how many frames a file stream of `total_size` bytes takes over the relay.
+#[cfg(test)]
+pub(crate) fn file_stream_frames(total_size: u64) -> usize {
+    let first = (WS_CHUNK_SIZE - 73) as u64;
+    let rest = (WS_CHUNK_SIZE - 65) as u64;
+    1 + total_size.saturating_sub(first).div_ceil(rest) as usize
 }
 
 /// TEST-ONLY: keep holding the relay streams `us` runs now and let later ones go.
@@ -557,20 +580,17 @@ async fn send_relay_chunks(
     // First chunk: [type:1][id:64][size:8][extra...][data]
     //   File:       extra = (none)
     //   Shard:      extra = shard_index:u16 LE (2 bytes)
-    //   ShareChunk: extra = chunk_index:u32 LE (4 bytes)
     // Continuation: [0xFF][id:64][data]
     let id_padded = pad_id(id);
     let mut header = vec![match kind {
         StreamKind::File => TYPE_FILE,
         StreamKind::Shard { .. } => TYPE_SHARD,
-        StreamKind::ShareChunk { .. } => TYPE_SHARE_CHUNK,
         StreamKind::LinkSnapshot => TYPE_LINK,
     }];
     header.extend_from_slice(&id_padded);
     header.extend_from_slice(&total_size.to_le_bytes());
     match kind {
         StreamKind::Shard { shard_index } => header.extend_from_slice(&shard_index.to_le_bytes()),
-        StreamKind::ShareChunk { chunk_index } => header.extend_from_slice(&chunk_index.to_le_bytes()),
         StreamKind::File | StreamKind::LinkSnapshot => {}
     }
 
@@ -748,7 +768,7 @@ pub fn ws_stream_receive(
             return None;
         }
         append_frame(pending, &id, &data[65..])
-    } else if type_byte == TYPE_FILE || type_byte == TYPE_SHARD || type_byte == TYPE_SHARE_CHUNK || type_byte == TYPE_LINK {
+    } else if type_byte == TYPE_FILE || type_byte == TYPE_SHARD || type_byte == TYPE_LINK {
         // First chunk: [type][id:64][size:8][extra...][data]
         let min_len = 1 + 64 + 8;
         if data.len() < min_len {
@@ -767,13 +787,6 @@ pub fn ws_stream_receive(
                 }
                 let si = u16::from_le_bytes(data[73..75].try_into().unwrap_or([0; 2]));
                 (StreamKind::Shard { shard_index: si }, 75)
-            }
-            TYPE_SHARE_CHUNK => {
-                if data.len() < min_len + 4 {
-                    return None;
-                }
-                let ci = u32::from_le_bytes(data[73..77].try_into().unwrap_or([0; 4]));
-                (StreamKind::ShareChunk { chunk_index: ci }, 77)
             }
             TYPE_LINK => (StreamKind::LinkSnapshot, 73),
             _ => (StreamKind::File, 73),
@@ -894,14 +907,14 @@ fn pad_id(id: &str) -> [u8; 64] {
 /// Parse an ID from a 64-byte padded buffer (trailing zeroes stripped).
 ///
 /// The id becomes part of a temp file name (`.ws_recv_{id}.{n}.tmp`), so this is the
-/// gate: only the characters our own ids use pass (hex, `:` for the share-chunk
-/// suffix, `_` for link snapshots, `-`). A `..` or a separator would
+/// gate: only the characters our own ids use pass (hex, `_` for link snapshots, `-`).
+/// A `:` names an NTFS alternate data stream, and a `..` or a separator would
 /// walk out of the files directory on Windows, where `..` is collapsed lexically
 /// before the filesystem is consulted. Mirrors `parseWireTransferId` in Dart.
 pub(crate) fn parse_id(buf: &[u8]) -> Option<String> {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let id = std::str::from_utf8(&buf[..end]).ok()?;
-    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-');
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
     if id.is_empty() || !id.bytes().all(allowed) {
         return None;
     }
@@ -933,7 +946,7 @@ mod tests {
     #[test]
     fn test_parse_id_accepts_every_sender_shape() {
         let hex32 = "0123456789abcdef0123456789abcdef";
-        for id in [hex32, "0123456789abcdef0123456789abcdef:7", "link_ABC123", "a-b_c"] {
+        for id in [hex32, "link_ABC123", "a-b_c"] {
             assert_eq!(parse_id(&pad_id(id)).as_deref(), Some(id), "{id}");
         }
     }
@@ -941,7 +954,7 @@ mod tests {
     #[test]
     fn test_parse_id_rejects_path_characters() {
         // The id names `.ws_recv_{id}.{n}.tmp`; none of these may ever reach a path.
-        for id in ["/../../escaped", "../x", r"..\x", r"C:\x", "a/b", "a b", "a.b", ""] {
+        for id in ["/../../escaped", "../x", r"..\x", r"C:\x", "a/b", "a b", "a.b", "", "x:stream", "0123456789abcdef0123456789abcdef:7"] {
             assert_eq!(parse_id(&pad_id(id)), None, "{id}");
         }
         let mut not_utf8 = [0u8; 64];
@@ -1017,14 +1030,14 @@ mod tests {
     }
 
     /// A-F7: a stream may not declare more than we expect of it. With no header and no
-    /// ask of ours a file stream stays within the send limit, and a share chunk never
+    /// ask of ours a file stream stays within the send limit, and an old client's share chunk never
     /// rides this lane; a refused stream leaves no temp behind.
     #[test]
     fn a_stream_cannot_declare_past_its_ceiling() {
         use super::super::file_transfer::DEFAULT_MAX_FILE_SIZE;
         let ceiling = |kind: &StreamKind, id: &str| StreamExpect {
             ceiling: super::super::file_handler::stream_ceiling(
-                kind, id, "mallory", "us", &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(), &HashMap::new(),
+                kind, id, "mallory", "us", &HashMap::new(), &HashMap::new(), &HashMap::new(),
             ),
             file_id: None,
         };
@@ -1042,14 +1055,16 @@ mod tests {
         abandon(&mut pending, huge);
         assert!(!opened && !left, "A-F7: a stream declaring past the send limit was opened");
 
-        let mut share = vec![TYPE_SHARE_CHUNK];
-        share.extend_from_slice(&pad_id("f7_share"));
+        // Under a stream id, so only the retired type itself keeps it shut.
+        let share_id = &sid("f7_share");
+        let mut share = vec![TYPE_RETIRED_SHARE_CHUNK];
+        share.extend_from_slice(&pad_id(share_id));
         share.extend_from_slice(&64u64.to_le_bytes());
         share.extend_from_slice(&7u32.to_le_bytes());
         share.extend_from_slice(&[2u8; 8]);
         ws_stream_receive(&mut pending, "mallory", &share, ceiling);
-        let opened = pending.contains_key("f7_share");
-        abandon(&mut pending, "f7_share");
+        let opened = pending.contains_key(share_id);
+        abandon(&mut pending, share_id);
         assert!(!opened, "A-F7: a share chunk opened a stream on this lane");
 
         let within = &sid("f7_within_limit");
@@ -1333,6 +1348,25 @@ mod tests {
         super::super::file_handler::file_stream_id(&format!("{n}"), us, asker)
     }
 
+    /// A peer's ask for a file our push to it still streams replaces the push (its key
+    /// serves nobody who asks); a repeat of an answer still running starts nothing, and
+    /// neither does an ask from our own device while our send to it runs.
+    #[test]
+    fn an_ask_replaces_our_push_of_the_same_stream_but_not_an_answer() {
+        let us = "push_us";
+        let id = stream_of(us, "asker", 1);
+        let push = start_relay_stream(us, "asker", &id, RelayRank::Own, 10).expect("our push starts");
+        assert_eq!(relay_stream_admits(us, "asker", &id, RelayRank::Member, 10), RelayAdmit::Start, "the ask waits behind a push it cannot use");
+        let answer = start_relay_stream(us, "asker", &id, RelayRank::Member, 10).expect("the answer replaces the push");
+        assert_eq!(relay_streams_running(us), 1, "the push kept streaming beside its replacement");
+        assert_eq!(relay_stream_admits(us, "asker", &id, RelayRank::Member, 10), RelayAdmit::Running, "a repeat ask restarted its own answer");
+        drop((push, answer));
+
+        let own = stream_of(us, "sibling", 2);
+        let _mirror = start_relay_stream(us, "sibling", &own, RelayRank::Own, 10).expect("a send to our own device");
+        assert_eq!(relay_stream_admits(us, "sibling", &own, RelayRank::Own, 10), RelayAdmit::Running);
+    }
+
     /// One asker's relay streams are bounded, and a stream's place is free once it ends;
     /// our own sends stand outside every cap.
     #[test]
@@ -1356,41 +1390,33 @@ mod tests {
         !matches!(start.ended.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
     }
 
-    /// Four throwaway keys asking a big public file cannot fill a device: a newcomer takes
-    /// the newest place of the asker holding the most, and a member always finds room
-    /// among guests, while guests never displace members or one another's equal share.
+    /// Four askers cannot fill a device: a newcomer takes the newest place of the asker
+    /// holding the most, while equal shares never displace one another.
     #[test]
-    fn a_full_device_makes_room_from_the_heaviest_lowest_asker() {
+    fn a_full_device_makes_room_from_the_heaviest_asker() {
         let us = "fair_us";
-        let mut guests = Vec::new();
+        let mut askers = Vec::new();
         for g in 0..4 {
-            let asker = format!("guest{g}");
+            let asker = format!("asker{g}");
             for n in 0..MAX_RELAY_STREAMS / 4 {
-                guests.push(start_relay_stream(us, &asker, &stream_of(us, &asker, n), RelayRank::Guest, 1).expect("a free place"));
+                askers.push(start_relay_stream(us, &asker, &stream_of(us, &asker, n), RelayRank::Member, 1).expect("a free place"));
             }
         }
-        let mut fresh = start_relay_stream(us, "guest4", &stream_of(us, "guest4", 0), RelayRank::Guest, 1).expect("a fifth asker was locked out");
-        let ended: Vec<usize> = guests.iter_mut().enumerate().filter_map(|(i, s)| was_ended(s).then_some(i)).collect();
+        let mut fresh = start_relay_stream(us, "asker4", &stream_of(us, "asker4", 0), RelayRank::Member, 1).expect("a fifth asker was locked out");
+        let ended: Vec<usize> = askers.iter_mut().enumerate().filter_map(|(i, s)| was_ended(s).then_some(i)).collect();
         assert_eq!(ended, vec![MAX_RELAY_STREAMS - 1], "not the newest stream of the asker holding the most gave way");
         assert!(!was_ended(&mut fresh));
-        drop(guests);
+        drop(askers);
         drop(fresh);
 
         let us = "fair_us2";
         let mut held = Vec::new();
         for g in 0..MAX_RELAY_STREAMS {
             let asker = format!("one{g}");
-            held.push(start_relay_stream(us, &asker, &stream_of(us, &asker, 0), RelayRank::Guest, 1).expect("a free place"));
+            held.push(start_relay_stream(us, &asker, &stream_of(us, &asker, 0), RelayRank::Member, 1).expect("a free place"));
         }
-        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Guest, 1), RelayAdmit::Busy, "equal guests churned");
-        assert_eq!(relay_stream_admits(us, "member", &stream_of(us, "member", 0), RelayRank::Member, 1), RelayAdmit::Start, "a member found no room among guests");
-        let mut members = Vec::new();
-        for m in 0..MAX_RELAY_STREAMS {
-            let asker = format!("member{}", m / MAX_RELAY_STREAMS_PER_ASKER);
-            members.push(start_relay_stream(us, &asker, &stream_of(us, &asker, m), RelayRank::Member, 1).expect("a member was turned away"));
-        }
-        assert!(held.iter_mut().all(was_ended), "a guest outlasted the members that needed its place");
-        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Guest, 1), RelayAdmit::Busy, "a guest displaced a member");
+        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Member, 1), RelayAdmit::Busy, "equal askers churned");
+        assert!(!held.iter_mut().any(was_ended), "a refused newcomer displaced a stream");
         assert_eq!(relay_stream_admits(us, "us_sibling", &stream_of(us, "us_sibling", 0), RelayRank::Own, 1), RelayAdmit::Start);
     }
 
@@ -1403,12 +1429,10 @@ mod tests {
         let fits = (RELAY_STAGED_BYTES / BIG) as usize;
         let mut held = Vec::new();
         for g in 0..fits {
-            let asker = format!("guest{g}");
-            held.push(start_relay_stream(us, &asker, &stream_of(us, &asker, 0), RelayRank::Guest, BIG).expect("a free place"));
+            let asker = format!("asker{g}");
+            held.push(start_relay_stream(us, &asker, &stream_of(us, &asker, 0), RelayRank::Member, BIG).expect("a free place"));
         }
-        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Guest, BIG), RelayAdmit::Busy, "staged bytes past the budget");
-        let _member = start_relay_stream(us, "member", &stream_of(us, "member", 0), RelayRank::Member, BIG).expect("a member found no room among guests");
-        assert_eq!(held.iter_mut().map(was_ended).filter(|e| *e).count(), 1, "a member's file displaced more than it needed");
+        assert_eq!(relay_stream_admits(us, "late", &stream_of(us, "late", 0), RelayRank::Member, BIG), RelayAdmit::Busy, "staged bytes past the budget");
 
         let alone = "disk_alone";
         let _own = start_relay_stream(alone, "us_sibling", &stream_of(alone, "us_sibling", 0), RelayRank::Own, 4 * RELAY_STAGED_BYTES).unwrap();

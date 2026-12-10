@@ -53,7 +53,7 @@ Columns:
 | C-17 | Nobody can post, edit, delete or react as someone else, and mutes and bans are enforced by every receiving client. | P-01, P-05 | WP 15, moderation | Believed |
 | C-18 | A restricted channel's messages, live and historical, reach only the people allowed to see that channel. | P-01, P-05 | #32, backfill gate | Believed |
 | C-19 | Neither the relay nor any single member can add someone to a server's encryption group without the admission rules being met. | P-01, P-05 | WP 5 | Believed; see lead L-03 |
-| C-20 | A public channel's messages are signed by their authors and cannot be forged, even though they are not encrypted. | P-01, all peers | public channels | Believed |
+| C-20 | Retired in 0.14.4. Public channels were removed, so no current client sends a channel's messages unencrypted. A member on 0.14.3 or older that holds a channel as public keeps serving it to guests until the close (`ChannelPublicChanged` off, written once per channel by one admin device, harness `t7_b_a_channel_old_members_serve_as_public_is_closed_once`) reaches it, or until it updates; an admin on 0.14.3 or older can reopen it for older members only. (Was: a public channel's messages are signed by their authors and cannot be forged, even though they are not encrypted.) | P-01, all peers | WP 11.6 | Retired |
 
 ## Calls, voice and screen sharing
 
@@ -96,7 +96,7 @@ Columns:
 | C-35 | With App Lock on, no message content, name or notification is visible until unlock, and nothing appears above the lock screen. | P-09 | app lock | Fixed on local main (HOL-SEC-155: notifications showed content and a reply box, a link could open above the lock), retest at release |
 | C-36 | Someone who copies my locked phone's app data pays an Argon2id derivation for every App Lock PIN guess, and a new PIN has at least six digits; a passphrase puts guessing out of reach. | P-09 | WP 2.6 | Decided 2026-10-04 (Vitalii): six-digit minimum (HOL-SEC-159), offline guessing without hardware limits accepted as AR-24 |
 | C-37 | Logs never contain message content, keys, codes or passphrases. | P-09, support channels | logging rules | Fixed on local main (HOL-SEC-142: call keys reached the debug log; HOL-SEC-160: log lines and the support export held names and the link code), the C++ log filter checked in the regression pass |
-| C-38 | A post its author deleted stays only with the server's members, kept as evidence; Hollow never serves it to guests or anyone outside the server. Copies delivered before the deletion cannot be recalled. | P-03, P-04, P-06 (any non-member: guests, ex-members) | public channels, channel sync, file requests | Added 2026-11-05 (Vitalii, from HOL-SEC-194); fixed on local security/0.14 c7caff62 |
+| C-38 | A post its author deleted stays only with the server's members, kept as evidence; Hollow never serves it to guests or anyone outside the server. Copies delivered before the deletion cannot be recalled. | P-03, P-04, P-06 (any non-member: guests, ex-members) | channel sync, file requests | Added 2026-11-05 (Vitalii, from HOL-SEC-194); fixed on local security/0.14 c7caff62 |
 | C-39 | Clearing a channel's history on my device stays on my device: other members keep their copies, and what my device serves never shows when or whether I cleared it. | P-03, P-05 (any member or guest my device answers) | Settings > Storage, Clear messages | Added 2026-11-05 (Vitalii, from AR-39); holds on local security/0.14 e45c0bec; residuals in AR-39 |
 
 ## What we do not promise

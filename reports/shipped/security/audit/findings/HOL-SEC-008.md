@@ -17,6 +17,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-17; plan section 2.2 class 1; candidates B3..B8, C6, L5 (cards and reactions); authz rows A-DM-14..A-DM-18
 Attacker:    P-04 friend, P-05 server member (channel binding, reactions), a revoked sibling that still holds history (F5)
 Found:       2026-09-26, phase B DM, channel and transport passes; confirmed by reading and test 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -1,11 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/pending_join_info.dart';
 import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
+import 'package:hollow/src/core/providers/shell_tab.dart' show ProviderRead;
 import 'package:hollow/src/core/services/pending_join_ffi.dart'
     show listPendingJoins;
+import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/shell/mobile_nav.dart'
+    show MobileTab, mobileTabProvider;
 
 /// Every parked join we are holding, keyed by server id.
 ///
@@ -13,7 +19,16 @@ import 'package:hollow/src/ui/components/hollow_toast.dart';
 /// node starts: the strip watches it on the first frame (issue #58).
 class PendingJoinsNotifier extends Notifier<Map<String, PendingJoinInfo>> {
   @override
-  Map<String, PendingJoinInfo> build() => const {};
+  Map<String, PendingJoinInfo> build() {
+    ref.onDispose(() {
+      for (final cap in _caps.values) {
+        cap.cancel();
+      }
+    });
+    return const {};
+  }
+
+  final Map<String, Timer> _caps = {};
 
   /// Reads the persisted rows. Call from `_bootstrap` after `startNode`.
   ///
@@ -28,8 +43,38 @@ class PendingJoinsNotifier extends Notifier<Map<String, PendingJoinInfo>> {
     }
   }
 
+  /// The person tapped Join: the row shows at once, and Rust's answer replaces it
+  /// (the server, a parked or declined row). A row Rust already holds stays.
+  void joining(String serverId) {
+    if (state.containsKey(serverId)) return;
+    state = {
+      ...state,
+      serverId: PendingJoinInfo(
+        serverId: serverId,
+        requestedAt: DateTime.now().millisecondsSinceEpoch,
+        state: PendingJoinInfo.stateJoining,
+      ),
+    };
+    _syncStrip();
+    // Rust parks an unanswered join after 15 s; this only clears a row nothing
+    // answered at all (the node stopped, the request never left).
+    _caps[serverId]?.cancel();
+    _caps[serverId] = Timer(joiningCap, () {
+      _caps.remove(serverId);
+      endJoining(serverId);
+    });
+  }
+
+  static const joiningCap = Duration(seconds: 30);
+
+  /// The join we were showing as joining did not start or was refused outright.
+  void endJoining(String serverId) {
+    if (state[serverId]?.isJoining ?? false) remove(serverId);
+  }
+
   /// Rust parked a join we just made.
   void park(String serverId) {
+    _caps.remove(serverId)?.cancel();
     final existing = state[serverId];
     state = {
       ...state,
@@ -44,6 +89,7 @@ class PendingJoinsNotifier extends Notifier<Map<String, PendingJoinInfo>> {
 
   /// A member answered, and the answer was no.
   void markRejected(String serverId, String reason) {
+    _caps.remove(serverId)?.cancel();
     final existing = state[serverId];
     state = {
       ...state,
@@ -59,6 +105,7 @@ class PendingJoinsNotifier extends Notifier<Map<String, PendingJoinInfo>> {
 
   /// Back to pending after "Request again": a new nonce, no stale reason.
   void markRequestedAgain(String serverId) {
+    _caps.remove(serverId)?.cancel();
     state = {
       ...state,
       serverId: PendingJoinInfo(
@@ -71,6 +118,7 @@ class PendingJoinsNotifier extends Notifier<Map<String, PendingJoinInfo>> {
 
   /// The join completed, was discarded, or the row went away.
   void remove(String serverId) {
+    _caps.remove(serverId)?.cancel();
     if (!state.containsKey(serverId)) return;
     final next = Map<String, PendingJoinInfo>.from(state)..remove(serverId);
     state = next;
@@ -158,4 +206,37 @@ void _toast(String message, HollowToastType type) {
   final context = overlay?.context;
   if (overlay == null || context == null || !context.mounted) return;
   HollowToast.show(context, message, type: type, overlayState: overlay);
+}
+
+/// Stands in for Rust's `join_server` in widget tests.
+@visibleForTesting
+Future<void> Function(String serverId)? debugJoinServer;
+
+/// A join the person asked for from an invite (the chat card, a link, a paste):
+/// the "Joining server..." row shows from the tap, a phone lands on its Servers
+/// tab, and Rust's answer replaces the row. Rethrows when the join cannot start.
+Future<void> joinServerFromInvite(
+  ProviderRead read, {
+  required String serverId,
+  String? ownerPin,
+  String? joinKey,
+}) async {
+  read(pendingJoinsProvider.notifier).joining(serverId);
+  // The desktop shell never reads it.
+  read(mobileTabProvider.notifier).state = MobileTab.servers;
+  try {
+    final seam = debugJoinServer;
+    if (seam != null) {
+      await seam(serverId);
+    } else {
+      await crdt_api.joinServer(
+          serverId: serverId,
+          nsfwConfirmed: false,
+          ownerPin: ownerPin,
+          joinKey: joinKey);
+    }
+  } catch (_) {
+    read(pendingJoinsProvider.notifier).endJoining(serverId);
+    rethrow;
+  }
 }

@@ -93,7 +93,7 @@ fn review_b_a_keep_only_asker_is_served_only_when_the_view_counts_it() {
     pre.members.insert(member.clone(), pre.members[&owner].clone());
     state.recovery = Some(std::sync::Arc::new(crate::crdt::hold::Recovery {
         trigger_ms: 0, base: None, base_op: None, pre: std::sync::Arc::new(pre), removals: Default::default(),
-        leaves: None, shell: None, round: None, floor_b: None,
+        leaves: None, shell: None, round: None, floor_b: None, dropped: Vec::new(), kept: Default::default(), owner_at: None,
     }));
     let mut r = Roster::genesis(&mkp, &kp(161), &counted, super::super::types::now_ms());
     r.add_consent(sign_consent(&uncounted, &member));
@@ -204,6 +204,9 @@ fn a_named_base_we_lack_is_asked_for_and_a_sent_one_judged() {
         shell: None,
         round: None,
         floor_b: None,
+        dropped: Vec::new(),
+        kept: Default::default(),
+        owner_at: None,
     }));
     let reply = reply_ext(&node.db, &node.pass, &held, None, None, None);
     let offered = reply.floor_base.as_deref().and_then(super::super::sync_ext::read_base_op).map(|o| o.content_hash());
@@ -273,11 +276,14 @@ fn review_b_a_looping_roster_asker_gets_bounded_answers() {
     let ask = AskExt { rosters_wanted: vec![removed.master.clone()], ..Default::default() };
     let mut serve = RosterServe::default();
     let mut answered = 0usize;
+    let started = std::time::Instant::now();
     for _ in 0..2_000 {
         let reply = reply_ext_within(&node.db, &node.pass, &state, Some(&ask), None, None, Some((&mut serve, "looper")));
         answered += reply.rosters.len();
     }
-    let cap = (ROSTERS_ASKER.0 as usize) / super::super::server_rosters::ROSTER_MIN_CHARGE;
+    // The budget refills by wall clock, so a slow machine earns what the loop's own time refilled.
+    let refilled = started.elapsed().as_secs_f64() * ROSTERS_ASKER.1;
+    let cap = ((ROSTERS_ASKER.0 + refilled) as usize) / super::super::server_rosters::ROSTER_MIN_CHARGE;
     assert!(answered > 0, "control: the asker is answered at first");
     assert!(answered <= cap + 2, "a looping asker was handed {answered} rosters, past its budget of about {cap}");
     let other = reply_ext_within(&node.db, &node.pass, &state, Some(&ask), None, None, Some((&mut serve, "other")));

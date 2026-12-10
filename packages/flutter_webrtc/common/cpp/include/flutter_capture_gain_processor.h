@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -96,6 +97,31 @@ class FlutterCaptureGainProcessor
     servo_hold_.store(hold, std::memory_order_relaxed);
   }
 
+  // Manual input threshold (#160). On: the capture leaves as silence until a
+  // 2.5 ms block of it, measured as it reaches this processor (after the
+  // platform's echo canceller and WebRTC's own pre-processing, BEFORE the AI
+  // denoiser and the chain), rises to threshold_db (dBFS); it opens from that
+  // block over a short ramp and stays open for a hold after the last loud
+  // frame, then fades. Off: the buffer is never touched once a gate switched
+  // off has ramped back to full sound (within one frame). Thread-safe, live.
+  // The Settings bar outside a call reads the raw device instead, which can
+  // sit a few dB away from this level.
+  void SetInputGate(bool enabled, float threshold_db) {
+    input_gate_db_.store(threshold_db, std::memory_order_relaxed);
+    // Release: the audio thread that sees the switch sees its threshold.
+    input_gate_.store(enabled, std::memory_order_release);
+  }
+  // Whether the gate passed the last frame (true while the gate is off): the
+  // speaking indicator follows it while the gate is on.
+  bool InputGateOpen() const {
+    return input_gate_open_.load(std::memory_order_relaxed);
+  }
+  // Decaying peak-hold of the pre-denoiser frame RMS the gate judges, in
+  // dBFS; -100 while the gate is off. Feeds the Settings meter during a call.
+  float InputGateLevelDb() const {
+    return input_gate_level_db_.load(std::memory_order_relaxed);
+  }
+
   // AI noise suppression (RNNoise default / DFN3 optional, via hollow_core's
   // C ABI, HOLLOW_PLAN ~2008): runs at the HEAD of Process — after WebRTC's
   // APM AEC, before the enhancement chain. The Rust adapter behind the ABI
@@ -103,10 +129,10 @@ class FlutterCaptureGainProcessor
   // 3-band split) around the engine core; a shape it can't convert flips
   // the format flag for the status getter and passes through. The handle is
   // created on a background thread (DFN3's model load is 100-500 ms;
-  // RNNoise is instant), published here, and lives until an engine SWAP
-  // publishes a replacement (the old handle deliberately leaks — the audio
-  // thread may still be inside it) — the audio thread only ever does one
-  // relaxed pointer load per frame.
+  // RNNoise is instant) and published here. An engine SWAP publishes a
+  // replacement and frees the old handle once the audio thread is provably
+  // out of it (RetireDfnHandle): each leaked DFN3 engine held 12-17 MB
+  // (#176).
   void SetNoiseSuppressAi(bool enabled) {
     noise_suppress_ai_.store(enabled, std::memory_order_relaxed);
   }
@@ -114,18 +140,70 @@ class FlutterCaptureGainProcessor
   // latches and the watchdog counters: a new engine deserves a fresh
   // verdict (a DFN3 realtime bail must not condemn the RNNoise it was
   // swapped for).
-  void PublishDfnHandle(void* handle, int engine) {
+  // Returns the handle it replaced, which the caller hands to
+  // RetireDfnHandle; the create stays in flight until EndDfnCreate.
+  void* PublishDfnHandle(void* handle, int engine) {
     dfn_frames_.store(0, std::memory_order_relaxed);
     dfn_ms_ema_.store(0.0f, std::memory_order_relaxed);
     dfn_bailed_.store(false, std::memory_order_relaxed);
     dfn_format_ok_.store(true, std::memory_order_relaxed);
     dfn_engine_.store(engine, std::memory_order_relaxed);
-    dfn_handle_.store(handle, std::memory_order_release);
-    dfn_create_in_flight_.store(false, std::memory_order_release);
+    return dfn_handle_.exchange(handle, std::memory_order_seq_cst);
+  }
+  // Frees a handle PublishDfnHandle replaced, once no frame can still be
+  // inside it: the audio thread brackets its use with dfn_seq_ (odd while
+  // inside), so an even count read after the swap means every later frame
+  // loads the new handle. A frame stuck for 2 s keeps the old one (leaked,
+  // never freed under it). Background threads only.
+  void RetireDfnHandle(void* old);
+  // The engine Dart asked for last, with its parameters, and whether this
+  // call owns starting the background create (see TryBeginDfnCreate). A
+  // create that finishes for another engine starts the wanted one
+  // (NextDfnCreate): a quick RNNoise/DFN3/RNNoise flip otherwise kept
+  // whichever create was in flight. One lock orders the wanted engine
+  // against the in-flight flag, so neither side can miss the other.
+  struct DfnWant {
+    int engine = -1;
+    float atten_db = 100.0f;
+    float beta = 0.0f;
+  };
+  bool WantDfnEngine(const DfnWant& want) {
+    std::lock_guard<std::mutex> lock(dfn_want_mu_);
+    dfn_want_ = want;
+    return TryBeginDfnCreate(want.engine);
+  }
+  // After a create for `done` (false when it failed): true with the next
+  // engine to create when Dart wants another one meanwhile, the create
+  // staying in flight; false once the create is over. Past false the
+  // creating thread touches this processor no more.
+  bool NextDfnCreate(int done, bool created, DfnWant* next) {
+    std::lock_guard<std::mutex> lock(dfn_want_mu_);
+    if (created && dfn_want_.engine != done && dfn_want_.engine >= 0) {
+      *next = dfn_want_;
+      return true;
+    }
+    dfn_create_in_flight_.store(false, std::memory_order_seq_cst);
+    return false;
+  }
+  // Whether a background create still runs (the plugin's teardown leaves
+  // the processor alive then, rather than free it under that thread).
+  bool DfnCreateRunning() {
+    std::lock_guard<std::mutex> lock(dfn_want_mu_);
+    return dfn_create_in_flight_.load(std::memory_order_seq_cst);
+  }
+  // Live parameter update for the loaded engine; false when the loaded
+  // engine is not `engine` (or none is). Holds the retire lock, so the
+  // handle it stages into cannot be freed under it.
+  bool ApplyDfnParams(int engine, const float* atten_db, const float* beta);
+  // Engines this processor created and freed through RetireDfnHandle:
+  // a test hook proving a swap leaves one engine alive.
+  int RetiredDfnHandles() const {
+    return dfn_retired_.load(std::memory_order_relaxed);
   }
   // First caller wins and owns starting the background create. Returns
   // true when a create for `engine` should start: nothing loaded yet, or a
   // LIVE ENGINE SWAP (a handle exists but for a different engine).
+  // Callers hold dfn_want_mu_ (WantDfnEngine).
   bool TryBeginDfnCreate(int engine) {
     if (dfn_handle_.load(std::memory_order_acquire) != nullptr &&
         dfn_engine_.load(std::memory_order_relaxed) == engine) {
@@ -133,10 +211,6 @@ class FlutterCaptureGainProcessor
     }
     bool expected = false;
     return dfn_create_in_flight_.compare_exchange_strong(expected, true);
-  }
-  // Create failed — allow a later retry (next toggle/reconcile pass).
-  void EndDfnCreate() {
-    dfn_create_in_flight_.store(false, std::memory_order_release);
   }
   bool DfnReady() const {
     return dfn_handle_.load(std::memory_order_acquire) != nullptr;
@@ -205,11 +279,6 @@ class FlutterCaptureGainProcessor
   }
   int WorstGapMs() const {
     return worst_gap_ms_.load(std::memory_order_relaxed);
-  }
-  // For live parameter updates from the plugin (atten limit / post-filter);
-  // the FFI stages values atomically, so calling with a live handle is safe.
-  void* GetDfnHandle() const {
-    return dfn_handle_.load(std::memory_order_acquire);
   }
 
   // ── Mic-test capture recording (issue #40) ──
@@ -290,6 +359,16 @@ class FlutterCaptureGainProcessor
   // Frame RMS -> decaying peak-hold in level_db_ (see CaptureLevelDb).
   void MeasureCaptureLevel(int num_bands, int buffer_size,
                            const float* buffer);
+  // Input gate (SetInputGate): judge the incoming frame, then scale the
+  // processed one; Release ramps a gate switched off back to full sound.
+  // Audio thread only.
+  void MeasureInputGate(int num_bands, int buffer_size, const float* buffer);
+  void ApplyInputGate(int num_bands, int buffer_size, float* buffer);
+  void ReleaseInputGate(int num_bands, int buffer_size, float* buffer);
+  // The gate's view of a buffer: one segment per band of a split-band frame,
+  // else the whole buffer, and that segment's samples per millisecond.
+  void InputGateShape(int num_bands, int buffer_size, int* seg_len,
+                      int* segments, float* per_ms) const;
 
   std::atomic<float> gain_;
   std::atomic<bool> enhance_;
@@ -299,6 +378,14 @@ class FlutterCaptureGainProcessor
   std::atomic<bool> servo_hold_;
   std::atomic<bool> noise_suppress_ai_;
   std::atomic<void*> dfn_handle_;
+  // Audio-thread use counter around the handle (odd = inside a frame).
+  std::atomic<uint64_t> dfn_seq_{0};
+  std::mutex dfn_want_mu_;
+  DfnWant dfn_want_;
+  std::atomic<int> dfn_retired_{0};
+  // Serializes freeing a retired handle against platform-thread parameter
+  // staging into the loaded one. Never taken on the audio thread.
+  std::mutex dfn_retire_mu_;
   std::atomic<int> dfn_engine_;
   std::atomic<bool> dfn_create_in_flight_;
   std::atomic<bool> dfn_bailed_;
@@ -315,6 +402,21 @@ class FlutterCaptureGainProcessor
   // Capture level meter (see CaptureLevelDb). Audio thread is the single
   // writer; the platform thread reads it from the method channel.
   std::atomic<float> level_db_{-100.0f};
+  // Input gate settings (platform thread writes) and readouts (audio thread
+  // writes). The rest is audio-thread state: where this frame first crossed
+  // the line (-1 = nowhere), frames of hold left, the gain ramp, whether the
+  // gate ran last frame, and whether the stream has run any frame yet (a gate
+  // on from a stream's start opens from silence, one switched on mid-stream
+  // fades from full sound).
+  std::atomic<bool> input_gate_{false};
+  std::atomic<float> input_gate_db_{-50.0f};
+  std::atomic<bool> input_gate_open_{true};
+  std::atomic<float> input_gate_level_db_{-100.0f};
+  int input_gate_onset_ = -1;
+  int input_gate_hold_left_ = 0;
+  float input_gate_gain_ = 0.0f;
+  bool input_gate_ran_ = false;
+  bool input_gate_fresh_ = true;
   // -- Performance sentinel state (see Process()). Quiet by default: each
   // anomaly logs ONCE (latched bool); counters ride the status map. Atomics
   // because the status getter reads from the platform thread; the audio
@@ -399,7 +501,8 @@ bool RenderVoiceWavOffline(const std::string& in_path,
                            const std::string& out_path, float gain,
                            bool enhance, float makeup_db, bool dynamic_mode,
                            void* dfn_handle, int dfn_engine,
-                           std::string* error);
+                           std::string* error, bool input_gate = false,
+                           float input_gate_db = -50.0f);
 
 }  // namespace flutter_webrtc_plugin
 

@@ -56,7 +56,7 @@ double _compactTimeWidth(BuildContext context) {
 /// The compact display's widest name before it ellipsizes.
 const double _kCompactNameWidth = 160;
 
-/// The one message row, for DMs, channels, the archive and the guest view.
+/// The one message row, for DMs, channels and the archive.
 ///
 /// [serverId] makes it a channel row: the sender resolves to their MASTER
 /// with their server nickname, and mentions resolve against the members.
@@ -130,9 +130,9 @@ class MessageRow extends ConsumerWidget {
     final hollow = HollowTheme.of(context);
     final links = ref.watch(deviceLinkProvider);
     final localPeerId = ref.watch(identityProvider).peerId ?? '';
-    // A sender may be a per-DEVICE id: public channels store the raw frame
-    // author and older rows predate the Rust resolve. Everything keys on the
-    // MASTER, and watching keeps the row live when the link arrives late.
+    // A sender may be a per-DEVICE id: older rows predate the Rust resolve.
+    // Everything keys on the MASTER, and watching keeps the row live when the
+    // link arrives late.
     final sender = links.identityOf(senderId);
     final serverId = this.serverId;
     final profile = ref.watch(profileProvider.select((p) => p[sender]));

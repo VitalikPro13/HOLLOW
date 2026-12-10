@@ -8,10 +8,10 @@ import 'package:hollow/src/rust/frb_generated.dart';
 /// Two ends dialling each other at once keep exactly one data channel: the
 /// lower identity yields, whichever of the two crossings happens.
 ///
-/// On the fleet (session 40) a downloader started its own Share dial while it
-/// was still building the answer to the seeder's offer. Both connections were
-/// stored under the same key, the open one fell out of the map, and the lane
-/// timed out and redialled every 10 s until the transfer ended.
+/// On the fleet (session 40) a peer started its own dial while it was still
+/// building the answer to the other side's offer. Both connections were
+/// stored under the same key, the open one fell out of the map, and the link
+/// timed out and redialled every 10 s.
 void main() {
   final api = _Api();
   setUpAll(() => RustLib.initMock(api: api));
@@ -140,19 +140,15 @@ void main() {
 }
 
 enum _Lane {
-  general('offer', 'answer'),
-  share('share_offer', 'share_answer');
+  general('offer', 'answer');
 
   const _Lane(this.offer, this.answer);
   final String offer;
   final String answer;
 
-  Future<void> dial(WebRtcService s, String peer) => this == general
-      ? s.connectToPeer(peer)
-      : s.connectShareToPeer(peer, const {'iceServers': <Object>[]});
+  Future<void> dial(WebRtcService s, String peer) => s.connectToPeer(peer);
 
-  bool has(WebRtcService s, String peer) =>
-      this == general ? s.hasPeerChannel(peer) : s.hasShareChannel(peer);
+  bool has(WebRtcService s, String peer) => s.hasPeerChannel(peer);
 }
 
 /// A service whose peer connections are built only when the test says so.

@@ -24,9 +24,6 @@ EventStreamNotifier is the SINGLE funnel through which ALL Rust-to-Dart events f
 ### Internal State Maps
 
 - `_syncTimeouts: Map<String, Timer>` -- Per-server 10-second timers that clear stale sync status if no progress/completion arrives.
-- `_pendingAutoDownloads: Map<String, ({bool sequential, String link, String fileId})>` -- Keyed by share rootHash. Tracks share-backed files awaiting manifest before auto-download can begin.
-- `_shareToFileId: Map<String, String>` -- Maps share rootHash to file ID. Bridges Share progress/completion events to the file transfer provider so file cards show download state.
-- `_serverSyncDone: Set<String>` -- Servers that have completed initial message sync. Share-backed file auto-downloads are suppressed during sync burst to prevent cache thrash on reconnection.
 
 ### The _dispatch() Method -- Complete Event Routing
 
@@ -210,7 +207,6 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 - Starts a 10-second timeout timer. On expiration, clears status to `idle` and clears syncing peers.
 
 **`NetworkEvent_MessageSyncCompleted`** (serverId, newMessageCount)
-- Adds serverId to `_serverSyncDone` set (enables share auto-download for future messages).
 - Cancels sync timeout timer.
 - Clears syncing peers and sync progress for the server.
 - Sets sync status to `synced`.
@@ -261,13 +257,12 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 
 #### File Transfer Events
 
-**`NetworkEvent_FileHeaderReceived`** (fileId, fileName, sizeBytes, isImage, width, height, messageId, senderId, serverId, channelId, videoThumb, shareRootHash, shareKeyHex)
+**`NetworkEvent_FileHeaderReceived`** (fileId, fileName, sizeBytes, isImage, width, height, messageId, senderId, serverId, channelId, videoThumb, thumbB64)
 - Determines vault mode: `serverId != null && members >= 6`.
 - `fileTransferProvider.notifier.onFileHeaderReceived(...)` with isVaultMode flag.
 - Calls `_reloadChatForFile(fileId)` to update message UI.
-- If share-backed (shareRootHash + shareKeyHex present): `shareAutoDownloadScope()` picks the setting, `dm:<sender master>` for a DM (empty serverId, no catch-up to wait out) or `server:$serverId` once that server's sync is done (null = skip while it runs). Before session 24 a DM header waited for a server sync that DM sync never completes, so a DM file over 34 MB never auto-started; `test/share_auto_download_scope_test.dart`. Then it checks the EFFECTIVE auto-download threshold (per-conversation override then global; 0 = off, issue #41). If allowed and within threshold, initiates auto-download via `share_api.shareStartFromRef()`. Maps rootHash to fileId in `_shareToFileId` and stores pending download info in `_pendingAutoDownloads`. If sync not yet done, skips auto-download to prevent cache thrash.
 - `FileFailed` with the sentinel error `"auto_download_off"` routes to `fileTransferProvider.markDeclined()` (pins the bubble on its manual Download button; `onFileProgress` ignores pinned files from ANY source incl. the Dart WebRTC receive) instead of `onFileFailed`.
-- `startManualShareDownload()` (public, issue #41): manual restart of a share-backed download from the PERSISTED `files.share_ref_json` ref — registers the same `_shareToFileId`/`_pendingAutoDownloads` bridging as the auto path. Used by all Download buttons for share-backed files (a direct FileRequest response is share-less and rejected by our own size cap).
+- Hollow Share is gone (Nov 2026): headers carry no share ref, and Dart starts no download of its own; every pull is a FileRequest (or the vault), gated in Rust.
 
 **`NetworkEvent_FileProgress`** (fileId, chunksReceived, totalChunks)
 - `fileTransferProvider.notifier.onFileProgress(fileId, chunksReceived, totalChunks)`
@@ -401,39 +396,6 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 **`NetworkEvent_RecoveryPoolStopped`** (serverId)
 - `recoveryPoolProvider.notifier.onPoolStopped(serverId)`
 
-#### Hollow Share Events
-
-**`NetworkEvent_ShareManifestReady`** (rootHash, fileName, totalSize, chunkCount)
-- `shareTabProvider.notifier.handleShareManifestReady(rootHash, fileName, totalSize.toInt(), chunkCount)`
-- Checks `_pendingAutoDownloads` for this rootHash. If found, auto-starts download via `share_api.shareStartDownload()`.
-
-**`NetworkEvent_ShareProgress`** (rootHash, chunksHave, chunksTotal, seeders, leechers, bytesPerSec)
-- `shareTabProvider.notifier.handleShareProgress(...)`
-- If rootHash is mapped in `_shareToFileId`: bridges to `fileTransferProvider.notifier.onFileProgress()` and `onSeedersUpdate()`.
-
-**`NetworkEvent_ShareCompleted`** (rootHash, diskPath)
-- `shareTabProvider.notifier.handleShareCompleted(rootHash, diskPath)`
-- If rootHash is mapped in `_shareToFileId`: calls `storage_api.markFileComplete(fileId, diskPath)`, then `fileTransferProvider.notifier.onFileCompleted()`, then `_reloadChatForFile()`.
-
-**`NetworkEvent_ShareFailed`** (rootHash, error)
-- `shareTabProvider.notifier.handleShareFailed(rootHash, error)`
-
-**`NetworkEvent_ShareSeedingChanged`** (rootHash, seeding, seeders, leechers, bytesUploaded)
-- `shareTabProvider.notifier.handleShareSeedingChanged(...)`
-
-**`NetworkEvent_ShareCreated`** (rootHash, link, fileName, totalSize)
-- `shareTabProvider.notifier.handleShareCreated(rootHash, link, fileName, totalSize.toInt())`
-- `fileTransferProvider.notifier.onShareCreatedForFile(link, fileName, rootHash)`
-
-**`NetworkEvent_ShareCreatedHidden`** (rootHash, keyHex, fileName, totalSize)
-- Debug print only (hidden shares are internal, no UI tab entry needed).
-
-**`NetworkEvent_ShareList`** (entries)
-- `shareTabProvider.notifier.handleShareList(entries)`
-
-**`NetworkEvent_ShareNeedWebRtc`** (peerId, hidden)
-- `webRtcProvider.notifier.ensureShareConnection(peerId, config)` -- dials the DEDICATED STUN-only Share connection (never the general `hollow-data` one). Uses `streamIceConfigProvider` for hidden shares, `shareIceConfigProvider` for public shares.
-
 #### License and Budget Events
 
 **`NetworkEvent_LicenseError`** (reason)
@@ -443,7 +405,7 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 - Sets `roomBudgetProvider` state to `RoomBudget(joined: joined, limit: limit)`.
 
 **`NetworkEvent_RoomCapHit`** (room)
-- Shows a HollowToast error. Determines kind from room prefix: `'share:'` -> Share, `'inbox:'` -> Inbox, otherwise Connection.
+- Shows a HollowToast error. Determines kind from room prefix: `'inbox:'` -> Inbox, otherwise Connection; the line says "Try leaving unused servers."
 
 #### Twitch Events
 
@@ -544,7 +506,7 @@ Provider: `minimizeToTrayProvider` -- `AsyncNotifierProvider<MinimizeToTrayNotif
 File: `lib/src/core/providers/display_scale_provider.dart`. Both are synchronous `NotifierProvider<_, double>` loaded from `_bootstrap` (see the exception above), not `AsyncNotifier`s.
 
 - `uiScaleProvider` — key `'ui_scale'`, default 1.0. Range is form-factor dependent: `uiScaleMin`/`uiScaleMax` = 0.75–2.0 desktop, 0.9–1.5 mobile (a 360dp phone at 2.0x would lay out at 180dp — narrower than the Settings list needed to undo it). **Tablet auto-scale (0.14.1):** while the user never chose a scale (no or empty `ui_scale`), the default comes from the SCREEN on phones/tablets, computed ONCE when the provider builds from the first `PlatformDispatcher` display (it does not follow an external display, a fold or a display change later): `autoUiScaleFor(shortestSide)` = shortestSide / 690 (`kTabletScaleReference`) clamped 1.0..1.5 (13" iPad 1.48, 11" 1.21, iPad mini 1.08, phones 1.0; desktop never); the display's size, not the window's, so a split view keeps it. `build()` already returns it, so Welcome fits the tablet before `load()`. `isChosen`/`defaultScale` on the notifier; Settings' reset shows when the value differs from `defaultScale`. `setScale` moves state FIRST then persists (so Ctrl +/- lands next frame), marks the scale chosen even when it equals the default, and swallows write failures with a log; `nudge(steps)` walks the 5% grid; `reset()` returns to the screen default and saves an EMPTY `ui_scale` (read as never chosen). Test `test/display_scale_auto_test.dart`. Consumed by `UiScale` in `app.dart`'s builder, the title-bar `ZoomIndicator`, and `_handleGlobalKey`.
-- `chatTextScaleProvider` — key `'chat_text_scale'`, default 1.0, range 0.8–2.0. Consumed by `ChatTextScale` (message lists, both composers, archive viewer, guest viewer).
+- `chatTextScaleProvider` — key `'chat_text_scale'`, default 1.0, range 0.8–2.0. Consumed by `ChatTextScale` (message lists, both composers, archive viewer).
 
 Helpers exported alongside: `snapScale`, `scaleDivisions`, `scalePercentLabel`. The APPLIED interface scale is not necessarily the stored one — `effectiveUiScale()` (`ui_scale.dart`) reduces it when the window is too small to show the app at it.
 
@@ -658,19 +620,20 @@ Two synchronous `Notifier`s (the bootstrap-`load()` exception above), both mirro
 
 **Why statics instead of a `ref` read:** the sounds fire from inside `VoiceChannelNotifier` / `CallNotifier` / `SystemNotificationNotifier`, including teardown paths where re-entering the provider container is unsafe. The notifiers push their value out; `SoundService` never reads back. That also means the `load()` calls in `_bootstrap()` are load-bearing: skip them and the service keeps the compiled-in defaults for the whole session.
 
-### Auto-Download Threshold (issue #41)
-Provider: `autoDownloadThresholdProvider` -- `AsyncNotifierProvider<AutoDownloadThresholdNotifier, int>`
-- Key: `'auto_download_threshold_mb'`
-- Default: `169` MB. `0` = auto-download OFF. Otherwise [34, 2048] (sub-34 slider values snap to 0).
-- Gates ALL automatic file delivery: share-backed auto-starts (Dart), pushed streams (Rust receive gate), and the missing-file sweeps (DM/channel/guest — the sweeps ARE the auto-download for offline-sent files).
-- `setThreshold(int mb)` -- `mb <= 0 ? 0 : clamp(34, 2048)`; re-pushes the combined config to Rust.
+### Auto-Download On/Off (issue #41)
+Provider: `autoDownloadOnProvider` -- `AsyncNotifierProvider<AutoDownloadOnNotifier, bool>`. A plain switch since Nov 2026: Hollow Share is gone and nothing over `kMaxFileSendBytes` (34 MiB) can be sent, so a size to pick meant nothing.
+- Key: `'auto_download_threshold_mb'` (the old slider's key, kept). Reads: `'0'` = OFF, anything else or nothing stored = ON (the old default, 169, was on). An old slider value other than 34 (169, 2048) is rewritten to `'34'` on read, because the push fetch node reads this row itself.
+- Rust only ever gets `kAutoDownloadOnMb` (= `kMaxFileSendBytes ~/ 1 MiB`, never a literal) or `0`: `pushAutoDownloadConfig(on:, overrides:)` is the one place that turns the bool into MB, so an old 169 never reaches the node.
+- Gates ALL automatic file delivery: pushed streams (Rust receive gate), and the missing-file sweeps (DM/channel — the sweeps ARE the auto-download for offline-sent files). ON = everything sendable, OFF = nothing; voice notes exempt either way.
+- `setOn(bool)` saves `'34'`/`'0'` and re-pushes the combined config. `pushToNode()` pushes the saved config from `_bootstrap` (an unreadable setting pushes ON, Rust's own default).
+- UI: one `SettingsSwitchRow` "Download automatically" in Settings > Files & storage > Downloads, desktop and phone (`storage_settings_cards.dart`). Tests `test/auto_download_setting_test.dart` (migration), `test/widget/auto_download_switch_test.dart`.
 
 ### Auto-Download Overrides (issue #41)
 Provider: `autoDownloadOverridesProvider` -- `AsyncNotifierProvider<AutoDownloadOverridesNotifier, Map<String, bool>>`
-- Key: `'auto_download_overrides'` (one JSON object). Keys `dm:{master}` / `server:{server_id}`; `false` = never auto there, `true` = auto even when global is 0 (falls back to 169), absent = follow global.
+- Key: `'auto_download_overrides'` (one JSON object). Keys `dm:{master}` / `server:{server_id}`; `false` = never auto there, `true` = auto even when the switch is off (pulls up to the send limit), absent = follow global.
 - `setOverride(contextKey, bool?)` -- null removes; re-pushes config to Rust. UI: per-conversation menu on Files & storage rows (`_AutoDownloadOverrideButton`, server-level for channel rows).
-- Helpers `effectiveAutoDownloadMb(WidgetRef, key)` / `effectiveAutoDownloadMbRead(Ref, key)` mirror Rust's `effective_auto_download_mb` — keep in sync.
-- `pushAutoDownloadConfig(thresholdMb:, overrides:)` → `set_auto_download_config` FFI; pushed explicitly in `_bootstrap` next to `setRelayUrl` (never rely on lazy provider builds reaching Rust) and on every change.
+- Helpers `effectiveAutoDownloadMb(WidgetRef, key)` / `effectiveAutoDownloadMbRead(Ref, key)` return `kAutoDownloadOnMb` or 0 (a not-yet-loaded setting counts as ON) and mirror Rust's `effective_auto_download_mb` — keep in sync.
+- `pushAutoDownloadConfig(on:, overrides:)` → `set_auto_download_config` FFI (threshold 34 or 0); pushed explicitly in `_bootstrap` next to `setRelayUrl` (never rely on lazy provider builds reaching Rust) and on every change.
 
 ### Vault Cache Capacity
 Provider: `vaultCacheCapProvider` -- `AsyncNotifierProvider<VaultCacheCapNotifier, int>`
@@ -768,7 +731,7 @@ State is a list of up to 3 `NotificationCard` objects (in-app overlay cards).
 - Checks DM notification setting; resolves sender name from `profileProvider`.
 - **Mobile (Android/iOS):** routes by `appLifecycleProvider`. Backgrounded -> real OS notification via `push.showLocalDmNotification` (reuses the FCM push UI). Foreground -> in-app overlay card.
 - **Desktop:** the surface is chosen by `_useNativeToast()`. Native OS toast when the window is **hidden (tray) OR not provably focused**; the in-app overlay card ONLY when visible AND focused (focused-on-another-chat). When focused-on-this-exact-chat, `event_provider` never calls this (gated by `isViewingDm`).
-- Avatar bytes fetched + cached via `getPushProfile` (`_avatarFor`).
+- Avatar bytes fetched + cached via `getPushProfile` (`_avatarFor`): only the PNG Rust drew, never a peer's bytes. `ProfileUpdated` calls `forgetAvatar(peerId)` (drops every id of that person via `identityOf`), so a new picture shows on the next notification; a miss (no picture yet, Rust still drawing it, a failed read) stands only `avatarMissRetry` (30 s), then the next notification asks again; at most 256 people are kept (oldest first out). A read that started before a `forgetAvatar` stores nothing. `test/notification_avatar_cache_test.dart`.
 
 **Focus must be PROVEN, not assumed (`_isWindowFocused`).** Two independent sources exist and are read in different places: `windowFocusedProvider` (event-driven, window_manager `onWindowFocus`/`onWindowBlur` from `WM_NCACTIVATE`) drives the gate in `event_provider`, while `windowManager.isFocused()` (live `GetForegroundWindow` compare) is a direct query. `_isWindowFocused()` returns `nativeFocused && eventFocused`, and a query that THROWS counts as not focused. The branches are not symmetric -- a toast is always visible, an in-app card is invisible the moment another window is on top -- so ties go to the toast. On disagreement it logs and writes a native `false` back into `windowFocusedProvider` (one-way ONLY; a wrong native `true` is the failure being defended against and must never overwrite a correct `false`).
 
@@ -948,7 +911,7 @@ Provider: `roomBudgetProvider` -- `StateProvider<RoomBudget>`
 - `isNearLimit` -- `usage >= 0.9`.
 - `isAtLimit` -- `joined >= limit`.
 
-Updated by `NetworkEvent_RoomBudgetUpdate` from the event provider. The relay enforces a 2000 room cap per connection. Rooms include server rooms, inbox rooms, share rooms, and voice rooms.
+Updated by `NetworkEvent_RoomBudgetUpdate` from the event provider. The relay enforces a 2000 room cap per connection. Rooms include server rooms, inbox rooms and voice rooms.
 
 ---
 
@@ -1048,13 +1011,13 @@ File: `lib/src/core/providers/relay_domain_provider.dart`
 
 ### relayDomainProvider -- `NotifierProvider<RelayDomainNotifier, String>`
 - Active relay domain. Default: `relay.anonlisten.com` (`kDefaultRelayDomain` constant).
-- Persisted in SQLCipher as `relay_domain` setting.
-- `loadCached()` — reads from DB. Called in `_bootstrap()` after identity load.
+- Persisted in SQLCipher as `relay_domain` setting: the relay this install runs on, which the push fetch dials (HOL-SEC-204).
+- `loadCached()` — reads from DB. Called in `_bootstrap()` after identity load, before `setRelayUrl`. A switch saved for this launch (`relay_domain_next`) is moved to `relay_domain` first and cleared; returns true when it took one. The probe guard (`GuardedRelayDomainNotifier`) judges `saveForNextLaunch` like `setDomain` and restamps the fixture at the save, since `fleet.ps1` reads the stamp to judge what the next launch may dial.
 - `setDomain(String)` — writes to DB + updates state.
 - Read by all providers that build relay URLs (ICE config, relay status, relay stats).
 - Passed to Rust via `network_api.setRelayUrl(domain:)` before `start_node()`.
 - Values are normalised by `normalizeRelayHost()` (`hollow_link_utils.dart`, 2026-09-10): scheme and trailing `/ws` stripped, lowercased, `name` | IPv4 | `[ipv6]` with an optional `:port`. Both Settings add-relay fields and the welcome dialog refuse anything else.
-- A relay change exits through ONE path, `exitForRelaySwitch()` (`app_relaunch.dart`): desktop `relaunchApp()`, mobile notifyShutdown + `SystemNavigator.pop()`.
+- A relay change goes through ONE path, `switchRelay(read, domain)` (`app_relaunch.dart`), which branches on `relaySwitchEnd` (`debugRelaySwitchEnd` in tests): every branch first calls `saveForNextLaunch(domain)` (never `setDomain`: the push fetch must keep the old relay until a launch runs on the new one); desktop `restart` = `relaunchApp()`; Android `close` = `relaunchApp()` too (notifyShutdown, `exit(0)`): `SystemNavigator.pop()` only finished the activity, the process and its node on the OLD relay lived on, and the reopened app said "Node start error: Node is already running" with no connection (seen on the emulator Nov 22); iOS `closeByHand` = NOTHING ends: iOS has no sanctioned quit (`SystemNavigator.pop` does nothing there, `exit` reads as a crash), so the old path left "Switch and close" spinning forever (Nov 22). `saveForNextLaunch` writes `relay_domain_next` (`kNextRelaySettingKey`) but keeps `relayDomainProvider`'s state and `relay_domain` on the relay this process runs on (invite stamps, TURN, status, the push fetch all stay true) and sets `pendingRelayProvider`; saving the running relay again is a take-back: it clears `relay_domain_next`, `pendingRelayProvider` and the parked invite (`kPendingInviteAfterSwitchKey`, now in `relay_domain_provider.dart`), else a later switch to that relay would join the invite unasked. Every surface then says "Close Hollow from the app switcher and open it again" (`closeByHandText`). `endProcess: true` (a linking device's access-key prompt) still exits on every platform, iOS included.
 
 ### relayStatusProvider -- `NotifierProvider<RelayStatusNotifier, RelayStatus?>` (2026-09-10)
 - `relay_status_provider.dart`. What `/relay-status` said at boot: `licenseRequired`, `version`, `turn`, `forwarder` (the last three nullable = an old relay, treated as unknown, never as false). Fetched ONCE in `_bootstrap`, set right after the fetch.
@@ -1163,51 +1126,9 @@ State is null when no recovery pool is active.
 
 The recovery pool is also fed by `NetworkEvent_VaultDownloadComplete` in the event provider, which bridges vault reconstruction to the pool when it is active for the same server.
 
-## Guest / Public Channel Browser Providers
+## Guest / Public Channel Browser (removed)
 
-File: `lib/src/core/providers/guest_provider.dart`
-
-Providers managing the Public Channel Browser panel — a first-class shell panel (like Share/Archive) for browsing public channels on servers you're not a member of.
-
-### Panel & Selection State
-
-**`guestTabOpenProvider`** -- `StateProvider<bool>`, default `false`. Controls panel visibility. One of the four mutually exclusive centre tabs: written ONLY via `setShellTab()` in `lib/src/core/providers/shell_tab.dart` (guarded by `test/shell_tab_test.dart`), never directly. See `ui_shell_layout.md` → Chat Area Content Resolution.
-
-**`guestExpandedServerProvider`** -- `StateProvider<String?>`. Which server is expanded in the accordion sidebar.
-
-**`guestSelectedServerProvider`** -- `StateProvider<String?>`. Which server's channel is currently viewed.
-
-**`guestSelectedChannelProvider`** -- `StateProvider<String?>`. Which channel is displayed in the chat pane.
-
-### Per-Server/Channel State
-
-**`guestChannelMapProvider`** -- `StateNotifierProvider<GuestChannelMapNotifier, Map<String, List<GuestChannelEntry>>>`. Per-server channel lists (key: serverId). Updated by `PublicChannelListReceived` event.
-
-**`guestHasMoreProvider`** -- `StateProvider<Map<String, bool>>`. Per-channel pagination flag (key: `serverId:channelId`). Updated by `PublicChannelSyncReceived` event.
-
-**`guestLoadingProvider`** -- `StateProvider<Set<String>>`. Server IDs currently loading channel lists.
-
-**`guestServerAvatarProvider`** -- `StateProvider<Map<String, List<int>>>`. Server avatar bytes received from `PublicChannelListResponse`.
-
-**`guestSenderProfilesProvider`** -- `StateProvider<Map<String, GuestSenderProfile>>`. Guest sender profiles keyed by peer ID. Populated from `sender_profiles` map in `PublicChannelSyncResponse`. Model: `GuestSenderProfile { name, avatar }`. On receipt, profiles are also injected into `profileProvider` (as synthetic `UserProfile` entries) and `avatarProvider` so `ChannelMessageBubble` and `HollowAvatar` work without guest-specific code.
-
-### GuestChannelMapNotifier methods
-
-`setChannels(serverId, channels)`, `addChannel(serverId, channel)`, `removeChannel(serverId, channelId)`, `removeServer(serverId)`, `clear()`.
-
-### Persistence
-
-**`savedGuestServersProvider`** -- `AsyncNotifierProvider<SavedGuestServersNotifier, List<SavedGuestServer>>`. DB-backed via `app_settings` JSON key `guest_saved_servers`. Model: `SavedGuestServer { serverId, serverName, fetchMode, savedAt }`. Fetch modes: `GuestFetchMode.realtime` (max 7), `onLaunch`, `manual`, `periodic5m/15m/30m/1h`. Methods: `addServer`, `removeServer`, `updateFetchMode`, `updateServerName`.
-
-The guest sidebar's add field (`guest/guest_server_sidebar.dart` `_submitAdd`) accepts an invite link (`inviteFromInput`), a raw id or the legacy `?server=` / last-path-segment forms, then REFUSES anything that is not `isServerIdShape` (32 hex, `hollow_link_utils.dart`) with the toast "That isn't an invite link or server ID. Check what you pasted." and lower-cases the id. The Add a server dialog's Join half uses the same check (2026-09-25): a typo used to park a join no member could ever answer. A well-formed id of a server that never existed still parks, since the relay keeps no list of servers.
-
-### Startup
-
-`autoJoinGuestRooms(ref)` -- called from `node_provider.dart` after `eventStreamProvider.start()`. Joins WS rooms for all saved servers with `realtime` or `onLaunch` fetch mode.
-
-### Guest file attachments (0.9.1)
-
-Guest messages carry `FileAttachment` metadata (never bytes): sync builds it from `GuestSyncMessageFfi.file_meta` in `event_provider`; the LIVE public file path emits `FileHeaderReceived` right after the row and `channelChatProvider.attachFileMeta()` patches the RAM row (no-op if the row already has one — member rows reload from DB). The guest pane (`guest_chat_pane.dart`) auto-fetches IMAGES near the viewport (300 ms debounce, once per file per session) and exposes a Download hover action for other types — both via `crdt_api.requestPublicFile(serverId, fileId, peerHint)`, the GATED public-file path (Rust picks ONE room peer; see `security_write_gates.md` §7). Completion lights the card up through `fileTransferProvider`; a completed file offers Save As. Owner preview: the local sync branch includes `disk_path` from our own files row, so our own public channels render images instantly with zero fetching, and the local branch pages the LATEST 50 (it used to fetch the oldest 50 — cold-started owners landed at the top of history).
+Public channels were removed (Nov 2026, tmp7 item 6), and with them the Browse Public Channels tab: `guest_provider.dart`, `lib/src/ui/guest/`, `ShellTab.guest`, `SidebarItem.publicChannels`, the `PublicChannel*` event arms, `channelChatProvider.setGuestMessages`/`attachFileMeta` and the `requestPublicFile` download branch. A saved `guest_saved_servers` row in `app_settings` is left in place and never read; a saved `public_channels` entry in `sidebar_hidden_items` is kept as an unknown name (`HiddenSidebarItemsNotifier.unknownNames`).
 
 ## Duplicate-aware receive events + gated unread recompute (2026-07-03)
 

@@ -15,6 +15,7 @@ import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/shell/user_context_menu.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// The user context menu (issue #61, phase 3) and the keyboard route that
 /// makes every context menu reachable without a mouse.
@@ -139,6 +140,20 @@ void main() {
       .map((t) => t.data ?? '')
       .where((s) => s.isNotEmpty)
       .toList();
+
+  testWidgets('the voice volume row lines up with the menu items',
+      (tester) async {
+    await pumpMenuHost(tester, surface: UserMenuSurface.voice);
+    await rightClickTarget(tester);
+    final volume = tester.getRect(find.byIcon(LucideIcons.volume2));
+    final item = tester.getRect(find.byIcon(LucideIcons.user));
+    expect(volume.left, closeTo(item.left, 0.01),
+        reason: 'the slider row starts on the items\' icon edge');
+    final percent = tester.getRect(find.text('100%'));
+    final label = tester.getRect(find.text('Profile'));
+    expect(percent.right, closeTo(label.right, 0.01),
+        reason: 'and ends on their content edge');
+  });
 
   testWidgets('a plain peer with no server gets no moderation rows',
       (tester) async {

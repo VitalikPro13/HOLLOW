@@ -13,6 +13,7 @@ Boundary:    TB-1 (relay), TB-2 (contacts and strangers)
 Traces to:   C-13, C-24, C-26; HOL-SEC-035 (the channel-wake twin)
 Attacker:    a stranger, or the relay forging a wake
 Found:       2026-10-02 (phase B re-check, transport A-T12)
+Affected:    every Android release with DM push wakes through 0.11.1
 ```
 
 ## Description

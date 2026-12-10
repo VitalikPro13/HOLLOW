@@ -12,6 +12,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-02, C-03; relay inventory E.2
 Attacker:    P-06 anyone authenticated to the relay
 Found:       2026-09-27, design A inventories
+Affected:    none (caught before release)
 ```
 
 ## Description

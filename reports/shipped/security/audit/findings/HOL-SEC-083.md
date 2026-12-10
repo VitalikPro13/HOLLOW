@@ -17,6 +17,7 @@ Traces to:   C-01, C-03, C-08, C-09; HOL-SEC-077 (design ID-1)
 Attacker:    a holder of the master key whose device the roster does not count (a
              restored backup nobody approved, a removed device)
 Found:       2026-10-02 (phase B re-check, G1)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

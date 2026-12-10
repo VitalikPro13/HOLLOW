@@ -18,6 +18,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   C-25, C-12, C-15; candidates A14, A7, L6 (was AR-09), S-05..S-07 of server_mls
 Attacker:    P-01 malicious relay
 Found:       2026-09-27, design A inventories
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -128,6 +129,9 @@ Future<void> forgetPushRegistration({bool quiet = true}) async {
       final f = File('$dir/$name');
       if (f.existsSync()) f.deleteSync();
     }
+  } catch (_) {}
+  try {
+    await (await _bannerPictureDir()).delete(recursive: true);
   } catch (_) {}
 }
 
@@ -551,14 +555,15 @@ Future<bool> _dmPushMuted(String personKey) async {
 
 /// Resolves the cached display name, avatar and per-PERSON notification key
 /// for [sender]. Defaults to the truncated peer id, null and sender itself on
-/// any failure.
+/// any failure. While banners are hidden no avatar is read or decoded.
 Future<(String, Uint8List?, String)> _resolveDmPushProfile(
     String sender) async {
   String? chosenName;
   Uint8List? avatarBytes;
   String personKey = sender;
   try {
-    final profile = await network_api.getPushProfile(peerId: sender);
+    final profile = await network_api.getPushProfile(
+        peerId: sender, withAvatar: !await _bannersHidden());
     await _pushLog('getPushProfile: found=${profile != null}, '
         'hasAvatar=${profile?.avatarBytes != null}');
     if (profile != null && profile.displayName.isNotEmpty) {
@@ -683,8 +688,10 @@ Future<bool> _fetchAndShowDmContent(String sender, String personKey,
           .toList();
       final texts = await _accumulateLines(personKey, batch);
 
-      // iOS: swap the NSE banner for the populated one (see helper).
+      // iOS: swap the NSE banner for the populated one (see helper). The
+      // picture is written first, so the gap with no banner stays short.
       final iosReplace = Platform.isIOS;
+      final picture = (path: await _prepareBannerPicture(avatarBytes));
       if (iosReplace) {
         await _cancelIosDmApnsBanner(sender, personKey);
       }
@@ -699,6 +706,7 @@ Future<bool> _fetchAndShowDmContent(String sender, String personKey,
         avatarBytes: avatarBytes,
         // iOS content banner is silent (alert already sounded); Android alerts.
         silent: iosReplace,
+        prepared: picture,
       );
       await _pushLog(
           'Populated notification shown with ${texts.length} line(s)');
@@ -1059,7 +1067,8 @@ Future<String> _channelWakeNameOf(
   if (cached != null) return cached;
   var name = shortPeerLabel(peerId);
   try {
-    final profile = await network_api.getPushProfile(peerId: peerId);
+    final profile =
+        await network_api.getPushProfile(peerId: peerId, withAvatar: false);
     if (profile != null && profile.displayName.isNotEmpty) {
       name = profile.displayName;
     }
@@ -1067,6 +1076,15 @@ Future<String> _channelWakeNameOf(
   cache[peerId] = name;
   return name;
 }
+
+@visibleForTesting
+Future<(String, Uint8List?, String)> resolveDmPushProfileForTest(
+        String sender) =>
+    _resolveDmPushProfile(sender);
+
+@visibleForTesting
+Future<String> channelWakeNameForTest(String peerId) =>
+    _channelWakeNameOf(peerId, <String, String>{});
 
 /// Per-channel local level check: the replay burst may span channels the user
 /// muted individually. The triggering channel reuses the already-loaded
@@ -1273,6 +1291,120 @@ Future<void> _showGenericNotification() async {
   );
 }
 
+@visibleForTesting
+Future<void> showDmBannerForTest({
+  required String sender,
+  required String title,
+  required String body,
+  Uint8List? avatarBytes,
+  bool silent = false,
+  ({String? path})? prepared,
+}) => _showNotification(
+  sender: sender,
+  title: title,
+  body: body,
+  avatarBytes: avatarBytes,
+  silent: silent,
+  prepared: prepared,
+);
+
+@visibleForTesting
+Future<String?> prepareBannerPictureForTest(Uint8List? bytes) =>
+    _prepareBannerPicture(bytes);
+
+/// Where iOS banner pictures wait to be attached; null = the app's caches.
+@visibleForTesting
+String? bannerPictureDirOverride;
+
+/// A copy older than this was never attached (iOS moves the ones it takes).
+@visibleForTesting
+const kBannerPictureLeftoverAge = Duration(minutes: 5);
+
+const _pngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+bool _isPng(Uint8List b) {
+  if (b.length <= _pngSignature.length) return false;
+  for (var i = 0; i < _pngSignature.length; i++) {
+    if (b[i] != _pngSignature[i]) return false;
+  }
+  return true;
+}
+
+Future<Directory> _bannerPictureDir() async {
+  final override = bannerPictureDirOverride;
+  if (override != null) return Directory(override);
+  return Directory(
+    '${(await getTemporaryDirectory()).path}/hollow_banner_pictures',
+  );
+}
+
+/// A fresh file holding [bytes] for ONE iOS banner, or null for no picture.
+/// iOS moves an attached file into its own store, so no copy is ever shared;
+/// only our own PNG is written (the NSE's rule), so ImageIO never parses
+/// anything a peer chose.
+Future<String?> _writeBannerPicture(Uint8List? bytes) async {
+  if (bytes == null || !_isPng(bytes)) return null;
+  File? file;
+  try {
+    final dir = await _bannerPictureDir();
+    await dir.create(recursive: true);
+    await _sweepBannerPictures(dir);
+    // Exclusive: a name another isolate's copy holds is never written over
+    // (nor removed below).
+    final candidate = File(
+      '${dir.path}/${DateTime.now().microsecondsSinceEpoch}_'
+      '${Random().nextInt(1 << 32)}.png',
+    );
+    await candidate.create(exclusive: true);
+    file = candidate;
+    await file.writeAsBytes(bytes);
+    return file.path;
+  } catch (_) {
+    if (file != null) await _removeBannerPicture(file.path);
+    return null;
+  }
+}
+
+/// Copies a crash or a refused post left behind. Only old ones: another
+/// isolate's copy may be on its way to the OS right now.
+Future<void> _sweepBannerPictures(Directory dir) async {
+  final cutoff = DateTime.now().subtract(kBannerPictureLeftoverAge);
+  try {
+    await for (final e in dir.list(followLinks: false)) {
+      try {
+        final stat = await FileStat.stat(e.path);
+        if (stat.type == FileSystemEntityType.notFound ||
+            stat.modified.isBefore(cutoff)) {
+          await e.delete(recursive: true);
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+Future<void> _removeBannerPicture(String? path) async {
+  if (path == null) return;
+  try {
+    await File(path).delete();
+  } catch (_) {}
+}
+
+/// The iOS banner picture for [avatarBytes]; Android draws its large icon from
+/// the bytes themselves.
+Future<String?> _prepareBannerPicture(Uint8List? avatarBytes) async =>
+    defaultTargetPlatform == TargetPlatform.iOS
+    ? _writeBannerPicture(avatarBytes)
+    : null;
+
+/// Old copies a crash left with no later banner to sweep them.
+@visibleForTesting
+Future<void> sweepBannerPicturesAtLaunch() async {
+  try {
+    final dir = await _bannerPictureDir();
+    if (await dir.exists()) await _sweepBannerPictures(dir);
+  } catch (_) {}
+}
+
 Future<void> _showNotification({
   required String sender,
   required String title,
@@ -1280,9 +1412,16 @@ Future<void> _showNotification({
   List<String>? lines,
   Uint8List? avatarBytes,
   bool silent = false,
+  // A picture the caller wrote already ([_prepareBannerPicture]); its copy is
+  // this call's to post or delete.
+  ({String? path})? prepared,
 }) async {
-  if (!await _identityPresent()) return;
+  if (!await _identityPresent()) {
+    await _removeBannerPicture(prepared?.path);
+    return;
+  }
   if (await _bannersHidden()) {
+    await _removeBannerPicture(prepared?.path);
     await _showGenericNotification();
     return;
   }
@@ -1294,6 +1433,8 @@ Future<void> _showNotification({
   body = messagePreviewText(body);
   lines = lines?.map(messagePreviewText).toList();
 
+  // BitmapFactory decodes this, so it is only ever getPushProfile's avatar: a
+  // PNG Rust drew from the checked still, never the bytes the peer sent.
   AndroidBitmap<Object>? largeIcon;
   if (avatarBytes != null && avatarBytes.isNotEmpty) {
     largeIcon = ByteArrayAndroidBitmap(avatarBytes);
@@ -1323,43 +1464,84 @@ Future<void> _showNotification({
   // flag is reserved for in-place updates that must not re-buzz. Grouping: the
   // per-peer CHILD alerts so the message buzzes, while the summary posted
   // below stays silent, or both would alert.
-  await plugin.show(
-    sender.hashCode,
-    title,
-    body,
-    NotificationDetails(
-      android: AndroidNotificationDetails(
-        'hollow_messages',
-        'Messages',
-        channelDescription: 'Hollow message notifications',
-        importance: silent ? Importance.low : Importance.high,
-        priority: silent ? Priority.low : Priority.high,
-        icon: '@drawable/ic_stat_hollow',
-        largeIcon: largeIcon,
-        onlyAlertOnce: true,
-        silent: silent,
-        styleInformation: style,
-        number: lines != null && lines.length > 1 ? lines.length : null,
-        groupKey: _dmGroupKey,
-        setAsGroupSummary: false,
-        groupAlertBehavior: GroupAlertBehavior.children,
-      ),
-      iOS: DarwinNotificationDetails(
-        threadIdentifier: sender,
-        // CRITICAL iOS: `silent` means "do not re-buzz", NOT "do not show".
-        // On the happy path we cancel the NSE banner and post THIS one as
-        // the replacement, so it MUST still appear as a heads-up banner.
-        // Not .passive, which drops it into the list without a heads-up and
-        // makes the content swap invisible once the alert auto-dismisses.
-        presentSound: !silent,
-        presentBanner: true,
-        presentAlert: true,
-        interruptionLevel: InterruptionLevel.active,
-      ),
+  NotificationDetails details(String? picture) => NotificationDetails(
+    android: AndroidNotificationDetails(
+      'hollow_messages',
+      'Messages',
+      channelDescription: 'Hollow message notifications',
+      importance: silent ? Importance.low : Importance.high,
+      priority: silent ? Priority.low : Priority.high,
+      icon: '@drawable/ic_stat_hollow',
+      largeIcon: largeIcon,
+      onlyAlertOnce: true,
+      silent: silent,
+      styleInformation: style,
+      number: lines != null && lines.length > 1 ? lines.length : null,
+      groupKey: _dmGroupKey,
+      setAsGroupSummary: false,
+      groupAlertBehavior: GroupAlertBehavior.children,
     ),
-    // Tap target: the sender's DM chat.
-    payload: sender,
+    iOS: DarwinNotificationDetails(
+      threadIdentifier: sender,
+      // CRITICAL iOS: `silent` means "do not re-buzz", NOT "do not show".
+      // On the happy path we cancel the NSE banner and post THIS one as
+      // the replacement, so it MUST still appear as a heads-up banner.
+      // Not .passive, which drops it into the list without a heads-up and
+      // makes the content swap invisible once the alert auto-dismisses.
+      presentSound: !silent,
+      presentBanner: true,
+      presentAlert: true,
+      interruptionLevel: InterruptionLevel.active,
+      attachments: picture == null
+          ? null
+          : [DarwinNotificationAttachment(picture, identifier: 'avatar')],
+    ),
   );
+
+  // iOS draws a banner picture only from a file attachment; Android has
+  // its large icon above. The same Rust-drawn PNG either way.
+  var picture = prepared != null
+      ? prepared.path
+      : await _prepareBannerPicture(avatarBytes);
+  // A wipe may have run while the picture was written: nothing posts for an
+  // identity that is gone.
+  if (!await _identityPresent()) {
+    await _removeBannerPicture(picture);
+    return;
+  }
+  // The plugin replies twice to an attachment it cannot create (the error,
+  // then the post), so a copy gone since is no picture rather than a refusal.
+  if (picture != null && !File(picture).existsSync()) picture = null;
+  // Tap target: the sender's DM chat.
+  try {
+    await plugin.show(
+      sender.hashCode,
+      title,
+      body,
+      details(picture),
+      payload: sender,
+    );
+  } catch (e) {
+    // A refused attachment fails the whole post: the banner goes without it.
+    if (picture == null) rethrow;
+    await _removeBannerPicture(picture);
+    final why = e is PlatformException ? e.code : e.runtimeType;
+    await _pushLog('banner picture refused ($why), posting without it');
+    await plugin.show(
+      sender.hashCode,
+      title,
+      body,
+      details(null),
+      payload: sender,
+    );
+  }
+  // A wipe that ran during the post takes back the banner it could not see.
+  if (!await _identityPresent()) {
+    try {
+      await plugin.cancel(sender.hashCode);
+    } catch (_) {}
+    return;
+  }
 
   // Post or refresh the group SUMMARY. Android only visibly bundles at two or
   // more children, but posting unconditionally is harmless for one. SILENT,
@@ -1646,6 +1828,7 @@ class PushNotificationService {
     _initialized = true;
 
     await _initLocalNotifications();
+    if (Platform.isIOS) await sweepBannerPicturesAtLaunch();
 
     // Before the Firebase token, so a chosen distributor already owns the
     // relay's token slot when Firebase would register.

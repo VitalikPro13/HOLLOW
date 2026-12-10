@@ -1,0 +1,26 @@
+{
+  "note": "HOL-SEC-300 m1 message ids: mid = m1 || hex(nonce) || hex(SHA-256(\"hollow-mid1\" || u64le(len author) || author || u64le(len context) || context || u64le(12) || nonce)[..16]). Rust node/mid_commit.rs mints and judges; Dart only carries what the mint FFI returns.",
+  "vectors": [
+    {
+      "name": "channel",
+      "author": "12D3KooWJWEKvSFbben74C2HXK3KVc5FY3BJNp3NmWBQ3Z5eFqUu",
+      "context": "0123456789abcdef0123456789abcdef01234567:5f0e2a7c-1b3d-4e8f-9a6b-c4d2e1f0a9b8",
+      "nonce": "000102030405060708090a0b",
+      "mid": "m1000102030405060708090a0b3744130087ab8467aeb5185913aa56ac"
+    },
+    {
+      "name": "dm",
+      "author": "12D3KooWJWEKvSFbben74C2HXK3KVc5FY3BJNp3NmWBQ3Z5eFqUu",
+      "context": "12D3KooWQYhTNQdmr3ArTeUHRYzFg94BKyTkoWBDWez9kSCVe2Xo",
+      "nonce": "ffeeddccbbaa998877665544",
+      "mid": "m1ffeeddccbbaa99887766554499b72b2f270231c0be6467636d0bcf6a"
+    },
+    {
+      "name": "self-dm",
+      "author": "12D3KooWJWEKvSFbben74C2HXK3KVc5FY3BJNp3NmWBQ3Z5eFqUu",
+      "context": "12D3KooWJWEKvSFbben74C2HXK3KVc5FY3BJNp3NmWBQ3Z5eFqUu",
+      "nonce": "000000000000000000000001",
+      "mid": "m1000000000000000000000001e64346f4fdf3a000b07366348a3e7cb8"
+    }
+  ]
+}

@@ -13,6 +13,7 @@ Boundary:    TB-4 (server members), TB-2 (any Olm peer)
 Traces to:   C-15; HOL-SEC-020 (the clock bound)
 Attacker:    anyone who is not a member, with any key
 Found:       2026-10-02 (phase B re-check, crdt row 0.3)
+Affected:    none (caught before release)
 ```
 
 ## Description

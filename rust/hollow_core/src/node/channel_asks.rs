@@ -105,6 +105,8 @@ pub(crate) enum Shape {
     /// we held no row, hole or floor of the channel when the tail went out; `held_oldest`
     /// = the oldest row we held then (a tail's top must reach it).
     Desc { below: Option<Cursor>, kind: DescKind, contiguous: bool, held_nothing: bool, held_oldest: Option<i64>, limit: u16 },
+    /// HOL-SEC-300: posts the id sweep removed, asked for by id (an ask aside).
+    Ids { ids: Vec<String> },
 }
 
 /// One ask of ours waiting for its answer.
@@ -124,6 +126,19 @@ pub(crate) struct Asked {
     pub(crate) pages: u32,
     /// What a routine catch-up compared (HOL-SEC-245), for the settle and the check.
     pub(crate) check: Option<CheckAsk>,
+    /// A first catch-up's own rows (A2), counted when it was built.
+    pub(crate) held: Option<Held>,
+}
+
+/// What a first catch-up asked of rows this device holds, counted on our own store as
+/// the responder counts its `total` (A2): `rows` held of those asked; `from` its newest
+/// watermark (our newest row less the lookback) and `lowest` its lowest, the bounds a
+/// return's floor stays within whatever the first page says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) rows: u32,
+    pub(crate) from: i64,
+    pub(crate) lowest: i64,
 }
 
 /// What a catch-up ask sent for its compares, as recorded when it went out.
@@ -426,10 +441,94 @@ impl ChannelAsks {
     }
 
     /// Record what the catch-up ask `nonce` compared.
+    /// Whether `nonce` still names an ask of ours waiting for its answer.
+    pub(crate) fn is_asked(&self, nonce: u64) -> bool {
+        self.asked.contains_key(&nonce)
+    }
+
     pub(crate) fn set_check(&mut self, nonce: u64, check: CheckAsk) {
         if let Some(a) = self.asked.get_mut(&nonce) {
             a.check = Some(check);
         }
+    }
+
+    pub(crate) fn set_held(&mut self, nonce: u64, held: Held) {
+        if let Some(a) = self.asked.get_mut(&nonce) {
+            a.held = Some(held);
+        }
+    }
+
+    /// A2: the catch-up `device` holds ends at its first page though more follow: the rest
+    /// comes newest first. Counted as synced, like a whole answer.
+    pub(crate) fn end_catch_up(&mut self, server_id: &str, channel_id: &str, device: &str, now: Instant) {
+        let key = (server_id.to_string(), channel_id.to_string());
+        if self.asks.get(&key).is_some_and(|a| a.holder == device) {
+            self.asks.remove(&key);
+            self.note_synced(key, now);
+        }
+    }
+
+    fn note_synced(&mut self, key: Key, now: Instant) {
+        if self.synced_at.len() >= self.cap {
+            self.synced_at.retain(|_, at| now.saturating_duration_since(*at) < RECENTLY_SYNCED);
+        }
+        self.synced_at.insert(key, now);
+    }
+
+    /// An ask recorded but never sent: its record goes, and the slot it held ends, so the
+    /// channel is asked afresh rather than waiting on an answer that cannot come.
+    pub(crate) fn abandon(&mut self, nonce: u64) {
+        let Some(a) = self.asked.remove(&nonce) else { return };
+        let key = (a.sid, a.cid);
+        match a.slot {
+            Slot::Catch => match self.asks.get_mut(&key).filter(|x| x.current == Some(nonce)) {
+                // A stalled catch-up waits for the sweep to move it on, as before the ask.
+                Some(x) if x.stalled => x.current = None,
+                Some(_) => {
+                    self.asks.remove(&key);
+                }
+                None => {}
+            },
+            Slot::Fill => {
+                if let Some(f) = self.fills.get_mut(&key).filter(|f| f.current == Some(nonce)) {
+                    f.current = None;
+                    f.in_flight = false;
+                }
+            }
+            Slot::Aside => {
+                let k = (key.0, key.1, a.device);
+                if self.asides.get(&k) == Some(&nonce) {
+                    self.asides.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// An answered ask aside gives up its slot (an ask that never answers ages out).
+    pub(crate) fn end_aside(&mut self, taken: &Taken) {
+        if taken.asked.slot == Slot::Aside && taken.current {
+            self.asides.remove(&(taken.asked.sid.clone(), taken.asked.cid.clone(), taken.asked.device.clone()));
+        }
+    }
+
+    /// The ascending ask `nonce` went out naming `from_row` (built after it was recorded).
+    pub(crate) fn reshape_from_row(&mut self, nonce: u64, from_row: Option<i64>) {
+        if let Some(Asked { shape: Shape::Asc { from_row: f, .. }, .. }) = self.asked.get_mut(&nonce) {
+            *f = from_row;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asked_from_row_for_test(&self, nonce: u64) -> Option<Option<i64>> {
+        match self.asked.get(&nonce).map(|a| &a.shape) {
+            Some(Shape::Asc { from_row, .. }) => Some(*from_row),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catch_current_for_test(&self, server_id: &str, channel_id: &str) -> Option<Option<u64>> {
+        self.asks.get(&(server_id.to_string(), channel_id.to_string())).map(|a| a.current)
     }
 
     /// Size the asked-set from the channels we hold: a catch-up, a fill and room for
@@ -584,7 +683,7 @@ impl ChannelAsks {
             }
         }
         self.recorded = self.recorded.wrapping_add(1);
-        let asked = Asked { sid: key.0, cid: key.1, device: device.to_string(), slot, shape, sent_at: now, seq: self.recorded, began, pages, check: None };
+        let asked = Asked { sid: key.0, cid: key.1, device: device.to_string(), slot, shape, sent_at: now, seq: self.recorded, began, pages, check: None, held: None };
         self.asked.insert(nonce, asked);
         Some(nonce)
     }
@@ -691,10 +790,7 @@ impl ChannelAsks {
         match a.slot {
             Slot::Catch if taken.current => {
                 self.asks.remove(&key);
-                if self.synced_at.len() >= self.cap {
-                    self.synced_at.retain(|_, at| now.saturating_duration_since(*at) < RECENTLY_SYNCED);
-                }
-                self.synced_at.insert(key, now);
+                self.note_synced(key, now);
             }
             Slot::Aside if taken.current => {
                 self.asides.remove(&(key.0, key.1, a.device.clone()));
@@ -794,6 +890,7 @@ impl ChannelAsks {
             began: f.began,
             pages: f.pages,
             check: None,
+            held: None,
         })
     }
 
@@ -1162,7 +1259,43 @@ pub(crate) struct Compares {
     settled_order: std::collections::VecDeque<(SettledKey, Instant)>,
     parked: HashMap<DeviceKey, Parked>,
     wanted: std::collections::VecDeque<Key>,
+    /// Our asks recorded and waiting for their change digest, built off the event loop.
+    deferred: std::collections::VecDeque<DeferredAsk>,
+    /// When the blocking job building a batch of them started; one at a time.
+    digest_job: Option<Instant>,
 }
+
+/// A continuation's parked cursors, put on the ask the job builds.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ContParts {
+    pub(crate) gap_cursor: Option<crate::node::types::RowCursor>,
+    pub(crate) change_cursor: Option<crate::node::types::RowCursor>,
+}
+
+/// A catch-up ask of ours, recorded in the asked-set, that goes once a blocking job has
+/// built it: its watermarks, gap digest and change digest are store scans.
+#[derive(Clone, Debug)]
+pub(crate) struct DeferredAsk {
+    pub(crate) nonce: u64,
+    pub(crate) device: String,
+    pub(crate) sid: String,
+    pub(crate) cid: String,
+    /// The `from_row` the ask was recorded with; the build may move it.
+    pub(crate) from_row: Option<i64>,
+    /// A continuation's cursors; `None` = a first ask.
+    pub(crate) cont: Option<ContParts>,
+    /// Whether it carries a change compare (judged again when built).
+    pub(crate) changes: bool,
+    /// Paced through the frame budget, else carried.
+    pub(crate) paced: bool,
+}
+
+/// Asks waiting for their build; past it no new catch-up is asked until it drains.
+pub(crate) const DEFERRED_MAX: usize = 1_024;
+/// Asks one blocking job builds.
+pub(crate) const DIGESTS_PER_JOB: usize = 16;
+/// A job silent this long is taken for lost (its asks' records expire on their own).
+const DIGEST_JOB_LOST: Duration = Duration::from_secs(60);
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -1278,6 +1411,46 @@ impl Compares {
     #[cfg(test)]
     pub(crate) fn parked_for_test(&self, device: &str, sid: &str, cid: &str) -> bool {
         self.parked.contains_key(&(device.to_string(), sid.to_string(), cid.to_string()))
+    }
+
+    /// Whether no further ask fits the build queue.
+    pub(crate) fn deferred_full(&self) -> bool {
+        self.deferred.len() >= DEFERRED_MAX
+    }
+
+    /// Hold an ask until a blocking job builds it; a full queue hands it back.
+    pub(crate) fn defer(&mut self, ask: DeferredAsk) -> Result<(), Box<DeferredAsk>> {
+        if self.deferred_full() {
+            return Err(Box::new(ask));
+        }
+        self.deferred.push_back(ask);
+        Ok(())
+    }
+
+    /// The next batch for a blocking job, while none runs.
+    pub(crate) fn take_deferred(&mut self, now: Instant) -> Option<Vec<DeferredAsk>> {
+        if self.deferred.is_empty() || self.digest_job.is_some_and(|at| now.saturating_duration_since(at) < DIGEST_JOB_LOST) {
+            return None;
+        }
+        self.digest_job = Some(now);
+        let n = self.deferred.len().min(DIGESTS_PER_JOB);
+        Some(self.deferred.drain(..n).collect())
+    }
+
+    /// The running job delivered its batch.
+    pub(crate) fn digests_done(&mut self) {
+        self.digest_job = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_len_for_test(&self) -> usize {
+        self.deferred.len()
+    }
+
+    /// TEST-ONLY: the devices the deferred asks go to, taken from the queue.
+    #[cfg(test)]
+    pub(crate) fn take_deferred_devices_for_test(&mut self) -> Vec<String> {
+        self.deferred.drain(..).map(|d| d.device).collect()
     }
 
     /// A new catch-up of `sid/cid` asks `device`: its continuation count starts over.

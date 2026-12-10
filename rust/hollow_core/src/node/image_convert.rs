@@ -57,7 +57,7 @@ impl Default for WebpQuality {
 pub fn should_convert_to_webp(ext: &str) -> bool {
     matches!(
         ext.to_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "bmp" | "tiff" | "tif"
+        "png" | "jpg" | "jpeg" | "bmp"
     )
 }
 
@@ -75,24 +75,26 @@ pub fn strip_webp_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Strip EXIF and other metadata from a GIF without re-encoding, so animation
 /// survives. Rebuilt from the essential blocks only, which is safer than
-/// surgically removing individual chunks.
-pub fn strip_gif_metadata(data: &[u8]) -> Vec<u8> {
+/// surgically removing individual chunks. A GIF cut inside any block, or one
+/// holding more than zero padding past its trailer, is refused, never cut
+/// short (HOL-SEC-267, HOL-SEC-283).
+pub fn strip_gif_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
     // Everything is copied except Comment and Application Extension blocks;
     // NETSCAPE2.0 is the exception, it carries the animation loop count.
 
-    if data.len() < 13 || &data[0..3] != b"GIF" {
-        return data.to_vec(); // Not a GIF, return as-is.
+    if !data.starts_with(b"GIF") {
+        return Ok(data.to_vec()); // Not a GIF, return as-is.
+    }
+    // A GIF cut inside its header or colour table is refused like any other
+    // cut file: passing it on as it is sent whatever followed (HOL-SEC-304).
+    let lsd_end = 13;
+    if data.len() < lsd_end {
+        return Err("a GIF cut inside its header".into());
     }
 
     let mut out = Vec::with_capacity(data.len());
-    let mut i = 0;
-
-    let lsd_end = 13;
-    if data.len() < lsd_end {
-        return data.to_vec();
-    }
     out.extend_from_slice(&data[..lsd_end]);
-    i = lsd_end;
+    let mut i = lsd_end;
 
     let packed = data[10];
     let has_gct = (packed & 0x80) != 0;
@@ -100,7 +102,7 @@ pub fn strip_gif_metadata(data: &[u8]) -> Vec<u8> {
         let gct_size = 3 * (1 << ((packed & 0x07) + 1));
         let gct_end = i + gct_size as usize;
         if gct_end > data.len() {
-            return data.to_vec();
+            return Err("a GIF cut inside its colour table".into());
         }
         out.extend_from_slice(&data[i..gct_end]);
         i = gct_end;
@@ -109,118 +111,115 @@ pub fn strip_gif_metadata(data: &[u8]) -> Vec<u8> {
     while i < data.len() {
         match data[i] {
             0x3B => {
-                // Trailer — end of GIF.
-                out.push(0x3B);
-                break;
+                // Past the trailer only zero padding is kept: any other bytes
+                // refuse the file, which is never cut short (HOL-SEC-283).
+                if data[i + 1..].iter().any(|b| *b != 0) {
+                    return Err("bytes after the GIF's trailer".into());
+                }
+                out.extend_from_slice(&data[i..]);
+                return Ok(out);
             }
-            0x2C => {
-                let Some(next) = copy_gif_image_descriptor(data, i, &mut out) else { break; };
-                i = next;
-            }
-            0x21 => {
-                let Some(next) = copy_gif_extension(data, i, &mut out) else { break; };
-                i = next;
-            }
-            _ => {
-                out.push(data[i]);
-                i += 1;
-            }
+            0x2C => i = copy_gif_image_descriptor(data, i, &mut out).ok_or("a GIF cut inside a picture")?,
+            0x21 => i = copy_gif_extension(data, i, &mut out)?,
+            _ => return Err("a byte that starts no GIF block".into()),
         }
     }
-
-    out
+    // A GIF whose last block is whole but which lacks the trailer byte.
+    Ok(out)
 }
 
 /// Copy a GIF Image Descriptor block (0x2C) into `out`. Returns the new cursor,
-/// or `None` when the data is truncated and block processing must stop.
+/// or `None` when the data is cut inside it.
 fn copy_gif_image_descriptor(data: &[u8], mut i: usize, out: &mut Vec<u8>) -> Option<usize> {
-    if i + 10 > data.len() { return None; }
-    out.extend_from_slice(&data[i..i + 10]);
-    let img_packed = data[i + 9];
-    let has_lct = (img_packed & 0x80) != 0;
+    let descriptor = data.get(i..i + 10)?;
+    out.extend_from_slice(descriptor);
+    let img_packed = descriptor[9];
     i += 10;
-    if has_lct {
-        let lct_size = 3 * (1 << ((img_packed & 0x07) + 1));
-        let lct_end = i + lct_size as usize;
-        if lct_end > data.len() { return None; }
-        out.extend_from_slice(&data[i..lct_end]);
-        i = lct_end;
+    if (img_packed & 0x80) != 0 {
+        let lct_size = 3 * (1usize << ((img_packed & 0x07) + 1));
+        out.extend_from_slice(data.get(i..i + lct_size)?);
+        i += lct_size;
     }
-    // LZW Minimum Code Size byte.
-    if i >= data.len() { return None; }
-    out.push(data[i]);
+    // LZW Minimum Code Size byte, then the image's sub-blocks.
+    out.push(*data.get(i)?);
     i += 1;
-    while i < data.len() {
-        let block_size = data[i] as usize;
+    loop {
+        let block_size = *data.get(i)? as usize;
         out.push(data[i]);
         i += 1;
-        if block_size == 0 { break; }
-        if i + block_size > data.len() { break; }
-        out.extend_from_slice(&data[i..i + block_size]);
+        if block_size == 0 {
+            return Some(i);
+        }
+        out.extend_from_slice(data.get(i..i + block_size)?);
         i += block_size;
     }
-    Some(i)
 }
 
 /// Copy or strip a GIF extension block (0x21) depending on its label. Returns
-/// the new cursor, or `None` when the data is truncated.
-fn copy_gif_extension(data: &[u8], i: usize, out: &mut Vec<u8>) -> Option<usize> {
-    if i + 2 > data.len() { return None; }
-    let label = data[i + 1];
+/// the new cursor; a block cut short refuses the file.
+fn copy_gif_extension(data: &[u8], i: usize, out: &mut Vec<u8>) -> Result<usize, String> {
+    let label = *data.get(i + 1).ok_or("a GIF cut inside an extension")?;
     match label {
         0xF9 => {
             // Graphic Control Extension — always keep (animation timing).
             // Fixed size: 2 (introducer+label) + 1 (block size=4) + 4 + 1 (terminator) = 8
             let block_end = i + 8;
-            if block_end > data.len() { return None; }
-            out.extend_from_slice(&data[i..block_end]);
-            Some(block_end)
+            out.extend_from_slice(data.get(i..block_end).ok_or("a GIF cut inside an extension")?);
+            Ok(block_end)
         }
         0xFF => copy_gif_application_extension(data, i, out),
         0xFE => {
             // Comment Extension — skip entirely.
-            Some(skip_gif_sub_blocks(data, i + 2))
+            skip_gif_sub_blocks(data, i + 2)
         }
         _ => {
             // Unknown extension — keep it (could be essential).
-            let ext_start = i;
-            let end = skip_gif_sub_blocks(data, i + 2);
-            out.extend_from_slice(&data[ext_start..end]);
-            Some(end)
+            let end = skip_gif_sub_blocks(data, i + 2)?;
+            out.extend_from_slice(kept_gif_block(data, i, end)?);
+            Ok(end)
         }
     }
 }
 
 /// Application Extension (0xFF) — keep only NETSCAPE2.0 (animation loop).
-fn copy_gif_application_extension(data: &[u8], i: usize, out: &mut Vec<u8>) -> Option<usize> {
-    if i + 3 > data.len() { return None; }
-    let app_block_size = data[i + 2] as usize;
+fn copy_gif_application_extension(data: &[u8], i: usize, out: &mut Vec<u8>) -> Result<usize, String> {
+    let app_block_size = *data.get(i + 2).ok_or("a GIF cut inside an extension")? as usize;
     let app_id_end = i + 3 + app_block_size;
-    if app_id_end > data.len() { return None; }
+    if app_id_end > data.len() {
+        return Err("a GIF cut inside an extension".into());
+    }
 
     let is_netscape = app_block_size >= 11
         && &data[i + 3..i + 3 + 8] == b"NETSCAPE";
 
-    let ext_start = i;
-    let end = skip_gif_sub_blocks(data, app_id_end);
+    let end = skip_gif_sub_blocks(data, app_id_end)?;
 
     if is_netscape {
-        out.extend_from_slice(&data[ext_start..end]);
+        out.extend_from_slice(kept_gif_block(data, i, end)?);
     }
     // Otherwise: skip (strips EXIF, XMP, ICC, etc.)
-    Some(end)
+    Ok(end)
 }
 
-/// Advance past GIF data sub-blocks until the 0x00 terminator (or end of data).
-/// Returns the position just past the terminator.
-fn skip_gif_sub_blocks(data: &[u8], mut i: usize) -> usize {
-    while i < data.len() {
-        let sb = data[i] as usize;
+/// A block the strip keeps, from its introducer to past its sub-blocks. One
+/// whose sub-blocks claim more bytes than the file has is refused: copying
+/// what is there would send a block cut short (HOL-SEC-267).
+fn kept_gif_block(data: &[u8], start: usize, end: usize) -> Result<&[u8], String> {
+    data.get(start..end).ok_or_else(|| "a GIF block runs past the end of the file".to_string())
+}
+
+/// The position just past the 0x00 terminator of the GIF data sub-blocks at
+/// `i`; a run the file cuts before its terminator is refused, since what was
+/// skipped would otherwise end the copy early (HOL-SEC-283).
+fn skip_gif_sub_blocks(data: &[u8], mut i: usize) -> Result<usize, String> {
+    loop {
+        let sb = *data.get(i).ok_or("a GIF block runs past the end of the file")? as usize;
         i += 1;
-        if sb == 0 { break; }
+        if sb == 0 {
+            return Ok(i);
+        }
         i += sb;
     }
-    i
 }
 
 /// Convert ANY animated source (GIF, APNG, animated WebP) to animated WebP at
@@ -1648,6 +1647,30 @@ mod tests {
         assert!(err.contains("512 KB"), "got: {err}");
     }
 
+    #[test]
+    fn a_notification_icon_is_a_centred_square_png_never_upscaled() {
+        // Blue sides, green middle third.
+        let wide = image::RgbaImage::from_fn(600, 400, |x, _| {
+            if (200..400).contains(&x) { image::Rgba([0, 255, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }
+        });
+        let mut src = Vec::new();
+        wide.write_to(&mut Cursor::new(&mut src), ImageFormat::Png).unwrap();
+        let icon = notification_icon(&src).expect("decodes");
+        let drawn = image::load_from_memory_with_format(&icon, ImageFormat::Png).unwrap().to_rgba8();
+        assert_eq!(drawn.dimensions(), (NOTIFICATION_ICON_SIDE, NOTIFICATION_ICON_SIDE));
+        let px = |x: u32| drawn.get_pixel(x, NOTIFICATION_ICON_SIDE / 2).0;
+        assert!(px(NOTIFICATION_ICON_SIDE / 2)[1] > 200, "the centre is green");
+        assert!(px(8)[2] > 200 && px(8)[1] < 60, "the crop's edge is the blue side");
+        assert!(px(NOTIFICATION_ICON_SIDE - 8)[2] > 200, "and the other side");
+
+        let small = notification_icon(&make_test_png(64, 48)).expect("decodes");
+        let small = image::load_from_memory_with_format(&small, ImageFormat::Png).unwrap();
+        assert_eq!((small.width(), small.height()), (48, 48), "a small avatar is never upscaled");
+
+        assert_eq!(notification_icon(b"not an image"), None);
+        assert_eq!(notification_icon(&[]), None);
+    }
+
 }
 
 /// Convert a WebP file to another format (for "Save As").
@@ -1853,19 +1876,6 @@ fn process_still_square(
         "{label} is too large after processing (over {} KB)",
         max_bytes / 1000
     ))
-}
-
-/// Resize an existing avatar to a 64x64 thumbnail for public channel sync responses.
-pub fn process_sync_avatar(data: &[u8]) -> Result<Vec<u8>, String> {
-    let img = load_bounded(data)
-        .map_err(|e| format!("Failed to decode avatar for sync: {e}"))?;
-    let resized = img.resize_exact(64, 64, FilterType::Lanczos3);
-    let mut buf = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut buf);
-    resized
-        .write_to(&mut cursor, ImageFormat::WebP)
-        .map_err(|e| format!("Failed to encode sync avatar: {e}"))?;
-    Ok(buf)
 }
 
 /// Process an IGDB game cover for the showcase board: keep aspect (covers are
@@ -2094,29 +2104,6 @@ pub fn process_server_banner_image(data: &[u8]) -> Result<(Vec<u8>, bool), Strin
     Ok((buf, false))
 }
 
-/// Downscale a stored server banner to a 400x133 still thumbnail for the
-/// public-browse wire path (sent to strangers pre-join — never the full
-/// blob). Animated banners contribute their first frame.
-pub fn process_server_banner_thumb(data: &[u8]) -> Result<Vec<u8>, String> {
-    let img = load_bounded(data)
-        .map_err(|e| format!("Failed to decode banner for thumb: {e}"))?;
-    let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
-        return Err("Banner has zero dimensions".into());
-    }
-    // Same 3:1 center crop as authoring — a passthrough animated WebP may
-    // not be 3:1, and the thumb must match what BoxFit.cover shows.
-    let (cw, ch) = if w >= h * 3 { (h * 3, h) } else { (w, (w / 3).max(1)) };
-    let cropped = img.crop_imm((w - cw) / 2, (h - ch) / 2, cw, ch);
-    let resized = cropped.resize_exact(400, 133, FilterType::Lanczos3);
-    let rgba = resized.to_rgba8();
-    let buf = encode_lossy_webp_still(rgba.as_raw(), 400, 133, 75.0)?;
-    if buf.len() > 40_000 {
-        return Err("Banner thumb too large (>40KB)".into());
-    }
-    Ok(buf)
-}
-
 /// True when the raw bytes are an animated source: a GIF, a WebP whose VP8X
 /// header carries the animation flag, or a PNG carrying an `acTL` chunk (APNG).
 ///
@@ -2279,6 +2266,55 @@ pub(crate) fn peer_thumb_for_display(b64: &str) -> Option<(String, u32, u32)> {
         m.insert(key, out.clone());
     }
     out
+}
+
+/// Longest side of an OS notification's icon: Android draws its large icon at 64 dp
+/// (192 px at 3x), desktop toasts smaller.
+pub(crate) const NOTIFICATION_ICON_SIDE: u32 = 192;
+
+/// An avatar as an OS notification may carry it: the first frame, centre-cropped to a
+/// square of at most [`NOTIFICATION_ICON_SIDE`], encoded by us as PNG, so the OS's own
+/// image decoder only ever parses bytes we wrote. `None` when the bytes do not decode.
+/// A peer's bytes come here only after `image_gate` passed them.
+pub(crate) fn notification_icon(avatar: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageEncoder as _;
+    let img = load_bounded(avatar).ok()?;
+    let (w, h) = (img.width(), img.height());
+    let side = w.min(h);
+    if side == 0 {
+        return None;
+    }
+    let dim = side.min(NOTIFICATION_ICON_SIDE);
+    let rgba = square_thumbnail(&img, (w - side) / 2, (h - side) / 2, side, dim);
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(rgba.as_raw(), dim, dim, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(out)
+}
+
+/// The `side` square of `img` at (`x`, `y`), shrunk to `dim` through a view in the
+/// decoded pixel type and only then converted to RGBA8: the decode is the only
+/// full-size buffer (a 16-bit 4096 px canvas alone is 128 MiB).
+fn square_thumbnail(img: &image::DynamicImage, x: u32, y: u32, side: u32, dim: u32) -> image::RgbaImage {
+    use image::DynamicImage as D;
+    use image::imageops::{crop_imm, thumbnail};
+    macro_rules! shrink {
+        ($buf:expr) => {
+            D::from(thumbnail(&*crop_imm($buf, x, y, side, side), dim, dim)).into_rgba8()
+        };
+    }
+    match img {
+        D::ImageRgba8(b) => thumbnail(&*crop_imm(b, x, y, side, side), dim, dim),
+        D::ImageRgb8(b) => shrink!(b),
+        D::ImageLuma8(b) => shrink!(b),
+        D::ImageLumaA8(b) => shrink!(b),
+        D::ImageRgb16(b) => shrink!(b),
+        D::ImageRgba16(b) => shrink!(b),
+        D::ImageLuma16(b) => shrink!(b),
+        D::ImageLumaA16(b) => shrink!(b),
+        other => thumbnail(&*crop_imm(other, x, y, side, side), dim, dim),
+    }
 }
 
 /// Side of the avatar thumbnail a friend-request card carries, a ceiling on receive.

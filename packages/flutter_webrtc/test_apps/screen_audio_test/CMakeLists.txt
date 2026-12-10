@@ -58,6 +58,7 @@ if(WIN32)
     process_audio_capturer.cc
     multi_process_capturer.cc
     audio_session_enum.cc
+    share_audio_pick.cc
     ../../windows/wasapi_loopback_capturer.cc
     audio_player_win.cpp
   )
@@ -70,6 +71,7 @@ elseif(UNIX)
     audio_player_linux.cpp
     pulse_monitor_capturer.cc
     pulse_sink_input_capturer.cc
+    share_target_linux.cc
     x11_window_pid.cc
   )
 endif()

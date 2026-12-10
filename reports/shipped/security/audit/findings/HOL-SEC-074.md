@@ -14,6 +14,8 @@ Boundary:    the relay host (between local accounts)
 Traces to:   HOL-SEC-073
 Attacker:    code running as any other account on the relay host (a compromised coturn or proxy)
 Found:       2026-09-30 (session 19, surveying the box before sandboxing)
+Affected:    the official relay box before Sep 30, 2026, and self-hosted
+             relays
 ```
 
 ## Description

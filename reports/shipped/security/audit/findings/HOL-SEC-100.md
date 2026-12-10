@@ -12,6 +12,7 @@ Boundary:    TB-3 (server members)
 Traces to:   C-16; phase B re-check channel A-CH03, A-CH06
 Attacker:    a removed member
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

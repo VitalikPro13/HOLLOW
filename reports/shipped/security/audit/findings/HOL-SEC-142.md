@@ -9,6 +9,7 @@ Boundary:    TB-2, TB-4
 Traces to:   phase E+F media C-MEDIA-05, -06, -07; claim C-37
 Attacker:    P-05 call participant, P-09 log reader
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

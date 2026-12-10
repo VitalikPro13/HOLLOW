@@ -22,7 +22,15 @@ pub(crate) enum NoSession {
     /// Park it without encrypting it now: an Olm frame held back because the save of
     /// the session that encrypted it did not land. A live signal is lost instead.
     Park,
+    /// As `Queue`, and with no route seen to the device, the key request goes through the
+    /// pinned room (HOL-SEC-286: a member the relay hides and the owner device it asks
+    /// see no route to each other). At most one such request per device per
+    /// [`PINNED_KEY_REQUEST_GAP`].
+    Reach,
 }
+
+/// Between two key requests a [`NoSession::Reach`] carry sends through its pinned room.
+pub(crate) const PINNED_KEY_REQUEST_GAP: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// How long the sealing stage waits for the session save an Olm frame needs before it
 /// keeps the frame back.
@@ -420,7 +428,8 @@ impl<'a> OlmLane<'a> {
             .and_then(|ticket| WAITING.try_with(|waiting| waiting.borrow_mut().take(ticket)).ok().flatten())
             .and_then(|carry| carry.sealed);
         let online = super::crypto_handler::send_room_for_peer(self.ws_room_peers, device);
-        let room = room.map(str::to_string).or(online.clone());
+        let pinned = room.map(str::to_string);
+        let room = pinned.clone().or(online.clone());
         if self.olm.has_session(device)
             && let Some(room) = room
         {
@@ -436,11 +445,14 @@ impl<'a> OlmLane<'a> {
             return Vec::new();
         }
         self.park(device, json);
-        let fresh = self
-            .key_request_in_flight
-            .get(device)
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10));
-        match online {
+        let since = self.key_request_in_flight.get(device).map(|t| t.elapsed());
+        let fresh = since.is_some_and(|t| t < std::time::Duration::from_secs(10));
+        let key_room = match (online, pinned) {
+            (Some(room), _) => Some(room),
+            (None, Some(room)) if no_session == NoSession::Reach && since.is_none_or(|t| t >= PINNED_KEY_REQUEST_GAP) => Some(room),
+            _ => None,
+        };
+        match key_room {
             Some(room) if !fresh && !self.olm.has_session(device) => {
                 self.key_request_in_flight.insert(device.to_string(), Instant::now());
                 let request = super::crypto_handler::signed_key_request(self.device_keypair, self.device_peer_id, device);
@@ -517,6 +529,31 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// Reviewer scope (HOL-SEC-286 key requests): with no session and no route seen, only a
+    /// `Reach` carry asks for keys through its pinned room, at most once per device per
+    /// `PINNED_KEY_REQUEST_GAP`; a `Queue` carry never does.
+    #[tokio::test]
+    async fn a_reach_carry_asks_for_keys_through_its_pinned_room_once_per_gap() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("lane.db").to_string_lossy().into_owned();
+        let store = CryptoStore::open(path, "6d".repeat(32)).unwrap();
+        let mut olm = OlmManager::new();
+        let peers = WsRoomPeers::default();
+        let (mut pending, mut in_flight) = (HashMap::new(), HashMap::new());
+        let kp = NativeKeypair::from_secret_bytes(&[7u8; 32]);
+        let me = kp.peer_id();
+        let json = carried_json(&HavenMessage::StatusUpdate { status: "x".into() }).unwrap();
+        let mut lane = OlmLane::new(&mut olm, &store, &peers, &mut pending, &mut in_flight, &kp, &me);
+        let key_requests = |out: &[WsCommand]| out.iter().filter(|c| matches!(c, WsCommand::SendDirect { room_code, target_peer, .. } if room_code == "srv" && target_peer == "bob")).count();
+        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Queue, None)), 0, "a queued carry with no route asks nobody");
+        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Reach, None)), 1, "a reach carry asks through its pinned room");
+        lane.key_request_in_flight.insert("bob".into(), Instant::now() - std::time::Duration::from_secs(60));
+        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Reach, None)), 0, "not again within the gap");
+        lane.key_request_in_flight.insert("bob".into(), Instant::now() - PINNED_KEY_REQUEST_GAP - std::time::Duration::from_secs(1));
+        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Reach, None)), 1, "again once the gap passed");
+        assert_eq!(key_requests(&lane.deliver("carol", None, &json, NoSession::Reach, None)), 0, "nothing pinned, nothing reached");
     }
 
     const REFUSED: &str = "0123456789abcdef0123456789abcdef01234567";

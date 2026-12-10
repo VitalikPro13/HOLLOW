@@ -1209,6 +1209,8 @@ struct BuiltAnnounce {
     removed: HashSet<String>,
     /// The friend status of each master the in-memory state could not place.
     friend_status: HashMap<String, Option<String>>,
+    /// Those of them we asked to be friends (`social::card_lane`).
+    asked: HashSet<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1232,9 +1234,15 @@ fn build_announce(
         Some((roster, state)) => (Some(roster), state.removed.into_keys().collect()),
         None => (None, HashSet::new()),
     };
-    let friend_status = MessageStore::lease(db_path, db_passphrase)
-        .map(|st| unplaced.iter().map(|m| (m.clone(), st.get_friend_status(m).ok().flatten())).collect())
+    let rows: Vec<(String, Option<(String, String)>)> = MessageStore::lease(db_path, db_passphrase)
+        .map(|st| unplaced.iter().map(|m| (m.clone(), st.get_friend_status_direction(m).ok().flatten())).collect())
         .unwrap_or_default();
+    let asked = rows
+        .iter()
+        .filter(|(_, row)| row.as_ref().is_some_and(|(st, dir)| st == "pending" && dir == "outgoing"))
+        .map(|(m, _)| m.clone())
+        .collect();
+    let friend_status = rows.into_iter().map(|(m, row)| (m, row.map(|(st, _)| st))).collect();
     BuiltAnnounce {
         profile: super::social::own_profile_update(master_keypair, local_master, is_invisible, false, None, db_path, db_passphrase),
         card,
@@ -1242,26 +1250,31 @@ fn build_announce(
         roster,
         removed,
         friend_status,
+        asked,
     }
 }
 
 /// Who hears a field announce, and what: our own removed devices our roster, the rest
 /// what `social::profile_audience` lets them see. `None` for nothing.
-fn announce_for(peer: &str, known: Option<super::social::Audience>, built: &BuiltAnnounce) -> Option<HavenMessage> {
+/// The lane is how a carried copy may start a key exchange (`social::card_lane`).
+fn announce_for(
+    peer: &str,
+    known: Option<super::social::Audience>,
+    built: &BuiltAnnounce,
+) -> Option<(HavenMessage, super::olm_lane::NoSession)> {
     use super::social::Audience;
     if built.removed.contains(peer) {
-        return built.roster.clone().map(|roster| HavenMessage::RosterNotice { roster });
+        return built.roster.clone().map(|roster| (HavenMessage::RosterNotice { roster }, super::olm_lane::NoSession::Queue));
     }
     let audience = known.unwrap_or_else(|| {
         let status = built.friend_status.get(&super::resolver::resolve(peer)).cloned().flatten();
         super::social::audience_by_friend_status(status.as_deref())
     });
     match audience {
-        Audience::Full => built.profile.clone(),
-        Audience::Card => built.card.clone().map(|card| HavenMessage::ProfileCard {
-            card,
-            avatar_b64: String::new(),
-            device_list: built.roster.clone(),
+        Audience::Full => built.profile.clone().map(|msg| (msg, super::olm_lane::NoSession::Queue)),
+        Audience::Card => built.card.clone().map(|card| {
+            let card = HavenMessage::ProfileCard { card, avatar_b64: String::new(), device_list: built.roster.clone() };
+            (card, super::social::card_lane(built.asked.contains(&super::resolver::resolve(peer))))
         }),
         Audience::None => None,
     }
@@ -1299,10 +1312,10 @@ async fn announce_own_field(mls: Option<&mut crate::crypto::MlsManager>, cx: &Ti
         .unwrap_or_default();
     for (peer, known) in plan {
         match announce_for(&peer, known, &built) {
-            Some(msg @ HavenMessage::RosterNotice { .. }) => {
+            Some((msg @ HavenMessage::RosterNotice { .. }, _)) => {
                 super::crypto_handler::send_message_to_peer(cx.ws_cmd_tx, cx.ws_room_peers, &peer, msg)
             }
-            Some(msg) => super::olm_lane::carry(cx.ws_cmd_tx, &peer, None, &msg, super::olm_lane::NoSession::Queue),
+            Some((msg, lane)) => super::olm_lane::carry(cx.ws_cmd_tx, &peer, None, &msg, lane),
             None => {}
         }
     }
@@ -2175,22 +2188,53 @@ mod so_core_fix_tests {
             friend_status: [
                 ("pal".to_string(), Some("accepted".to_string())),
                 ("asking".to_string(), Some("pending".to_string())),
+                ("asked".to_string(), Some("pending".to_string())),
             ]
             .into(),
+            asked: ["asked".to_string()].into(),
             ..Default::default()
         };
+        let announce_for = |peer: &str, known| announce_for(peer, known, &built).map(|(msg, _)| msg);
+        let lane = |peer: &str| announce_for_lane(peer, &built);
         assert!(
-            matches!(announce_for("gone-dev", Some(Audience::Full), &built), Some(HavenMessage::RosterNotice { .. })),
+            matches!(announce_for("gone-dev", Some(Audience::Full)), Some(HavenMessage::RosterNotice { .. })),
             "a removed device hears only our roster"
         );
-        assert!(is_profile(announce_for("co-member", Some(Audience::Full), &built)));
-        assert!(announce_for("stranger", Some(Audience::None), &built).is_none());
-        assert!(is_profile(announce_for("pal", None, &built)), "an accepted friend the state could not place");
+        assert!(is_profile(announce_for("co-member", Some(Audience::Full))));
+        assert!(announce_for("stranger", Some(Audience::None)).is_none());
+        assert!(is_profile(announce_for("pal", None)), "an accepted friend the state could not place");
         assert!(
-            matches!(announce_for("asking", None, &built), Some(HavenMessage::ProfileCard { .. })),
+            matches!(announce_for("asking", None), Some(HavenMessage::ProfileCard { .. })),
             "a pending friend gets the card"
         );
-        assert!(announce_for("unknown", None, &built).is_none(), "no friend row, nothing");
+        assert!(announce_for("unknown", None).is_none(), "no friend row, nothing");
+        use super::super::olm_lane::NoSession;
+        assert!(matches!(lane("asked"), Some(NoSession::Queue)), "a card to someone we asked may start the exchange");
+        assert!(matches!(lane("asking"), Some(NoSession::Drop)), "a card to a stranger who asked us starts none (HOL-SEC-236)");
+        assert!(matches!(lane("pal"), Some(NoSession::Queue)));
+    }
+
+    /// Only a pending request of ours lands in the asked set, whatever other rows say.
+    #[test]
+    fn a_built_announce_counts_only_our_own_requests_as_asked() {
+        let (_tmp, db, pass) = file_store("asked.db");
+        {
+            let store = MessageStore::open(&db, &pass).unwrap();
+            store.save_friend("asked-m", "pending", "outgoing", 0).unwrap();
+            store.save_friend("asking-m", "pending", "incoming", 0).unwrap();
+            store.save_friend("pal-m", "accepted", "outgoing", 0).unwrap();
+        }
+        let me = keypair(73);
+        let unplaced = ["asked-m", "asking-m", "pal-m", "nobody-m"].map(str::to_string);
+        let built = build_announce(&me, &me.peer_id(), false, &unplaced, false, &db, &pass);
+        assert_eq!(built.asked, HashSet::from(["asked-m".to_string()]));
+        assert_eq!(built.friend_status.get("asking-m"), Some(&Some("pending".to_string())));
+        assert_eq!(built.friend_status.get("pal-m"), Some(&Some("accepted".to_string())));
+        assert_eq!(built.friend_status.get("nobody-m"), Some(&None));
+    }
+
+    fn announce_for_lane(peer: &str, built: &BuiltAnnounce) -> Option<super::super::olm_lane::NoSession> {
+        super::announce_for(peer, None, built).map(|(_, lane)| lane)
     }
 }
 

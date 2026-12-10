@@ -12,6 +12,7 @@
 #import "LocalVideoTrack.h"
 #if TARGET_OS_OSX
 #import "FlutterScreenCaptureKitCapturer.h"
+#import "MacShareableWindows.h"
 #endif
 
 #if TARGET_OS_OSX
@@ -413,18 +414,22 @@ NSArray<RTCDesktopSource*>* _captureSources;
     _screen = nil;
     _window = nil;
   }
+  // HOLLOW (#172): only a full listing re-captures every thumbnail; a periodic
+  // refresh re-lists, so slow thumbnails never pile up behind each other.
 
   if (captureWindow) {
     if (!_window)
       _window = [[RTCDesktopMediaList alloc] initWithType:RTCDesktopSourceTypeWindow delegate:self];
-    [_window UpdateSourceList:forceReload updateAllThumbnails:YES];
-    NSArray<RTCDesktopSource*>* sources = [_window getSources];
+    [_window UpdateSourceList:forceReload updateAllThumbnails:forceReload];
+    // HOLLOW: system UI (the recording pill) is never offered as a window.
+    NSArray<RTCDesktopSource*>* sources =
+        [MacShareableWindows shareableSources:[_window getSources] log:forceReload];
     _captureSources = [_captureSources arrayByAddingObjectsFromArray:sources];
   }
   if (captureScreen) {
     if (!_screen)
       _screen = [[RTCDesktopMediaList alloc] initWithType:RTCDesktopSourceTypeScreen delegate:self];
-    [_screen UpdateSourceList:forceReload updateAllThumbnails:YES];
+    [_screen UpdateSourceList:forceReload updateAllThumbnails:forceReload];
     NSArray<RTCDesktopSource*>* sources = [_screen getSources];
     _captureSources = [_captureSources arrayByAddingObjectsFromArray:sources];
   }
@@ -437,7 +442,7 @@ NSArray<RTCDesktopSource*>* _captureSources;
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
 - (void)didDesktopSourceAdded:(RTC_OBJC_TYPE(RTCDesktopSource) *)source {
   // NSLog(@"didDesktopSourceAdded: %@, id %@", source.name, source.sourceId);
-  if (self.eventSink) {
+  if (self.eventSink && [MacShareableWindows isShareableSource:source log:YES]) {
     NSImage* image = [source UpdateThumbnail];
     NSData* data = [[NSData alloc] init];
     if (image != nil) {

@@ -39,12 +39,12 @@ pub(crate) struct BudgetRow {
     pub disk_path: String,
     pub sender_id: String,
     pub disk_bytes: Option<u64>,
+    /// The vault content this row's bytes are a reconstruction of, if any.
+    pub content_id: Option<String>,
     /// When it landed (ms), for putting the row back.
     pub completed_at: i64,
     /// Last view, else when it landed, else when the row was made (ms).
     pub lru_ms: i64,
-    /// The share a hidden share download came from.
-    pub share_root: Option<String>,
 }
 
 /// One completed file, for the usage lines.
@@ -62,25 +62,21 @@ impl MessageStore {
     pub(crate) fn media_budget_rows(&self) -> Result<Vec<BudgetRow>, String> {
         let mut stmt = self.conn.prepare(
             "SELECT file_id, file_ext, disk_path, sender_id, disk_bytes,
-                    COALESCE(viewed_at, completed_at, created_at), share_ref_json, completed_at
+                    COALESCE(viewed_at, completed_at, created_at), completed_at, content_id
              FROM files
              WHERE context_type = 'channel' AND completed_at IS NOT NULL AND disk_path IS NOT NULL
                AND evicted_at IS NULL AND expired_at IS NULL AND is_mine = 0",
         ).map_err(|e| format!("Failed to prepare budget rows: {e}"))?;
         let rows = stmt.query_map([], |r| {
-            let share: Option<String> = r.get(6)?;
             Ok(BudgetRow {
                 file_id: r.get(0)?,
                 file_ext: r.get(1)?,
                 disk_path: r.get(2)?,
                 sender_id: r.get(3)?,
                 disk_bytes: r.get::<_, Option<i64>>(4)?.map(|n| n.max(0) as u64),
-                completed_at: r.get(7)?,
+                content_id: r.get(7)?,
+                completed_at: r.get(6)?,
                 lru_ms: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                share_root: share
-                    .and_then(|s| serde_json::from_str::<crate::node::ShareRef>(&s).ok())
-                    .map(|s| s.root_hash)
-                    .filter(|h| !h.is_empty()),
             })
         }).map_err(|e| format!("Failed to query budget rows: {e}"))?;
         Ok(rows.flatten().collect())
@@ -146,43 +142,15 @@ impl MessageStore {
         ).map(|n| n == 1).map_err(|e| format!("Failed to put back an evicted file: {e}"))
     }
 
-    /// Every path a files row (complete or not) or a stored share names: never a spare
-    /// reconstruction, whatever its name.
+    /// Every path a files row (complete or not) names: never a spare reconstruction,
+    /// whatever its name. (0.14.4 dropped Hollow Share's table, so no share names one.)
     pub(crate) fn budget_referenced_paths(&self) -> Result<Vec<String>, String> {
         let mut stmt = self.conn.prepare(
-            "SELECT disk_path FROM files WHERE disk_path IS NOT NULL
-             UNION SELECT disk_path FROM shares WHERE disk_path IS NOT NULL",
+            "SELECT disk_path FROM files WHERE disk_path IS NOT NULL",
         ).map_err(|e| format!("Failed to prepare referenced paths: {e}"))?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| format!("Failed to query referenced paths: {e}"))?;
         Ok(rows.flatten().collect())
-    }
-
-    /// `(file_id, disk_path)` of every row whose bytes came from the share `root_hash`.
-    pub(crate) fn share_file_rows(&self, root_hash: &str) -> Result<Vec<(String, String)>, String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT file_id, disk_path, share_ref_json FROM files
-             WHERE disk_path IS NOT NULL AND share_ref_json IS NOT NULL",
-        ).map_err(|e| format!("Failed to prepare share rows: {e}"))?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-            .map_err(|e| format!("Failed to query share rows: {e}"))?;
-        Ok(rows.flatten()
-            .filter(|(_, _, j)| serde_json::from_str::<crate::node::ShareRef>(j).is_ok_and(|s| s.root_hash == root_hash))
-            .map(|(f, p, _)| (f, p))
-            .collect())
-    }
-
-    /// Keep & Seed's rows as one change: the share names `to` and seeds, and each card
-    /// row in `cards` (`file_id`, the path it named) follows while it still names that path.
-    pub(crate) fn keep_share_rows(&self, root_hash: &str, to: &str, cards: &[(String, String)]) -> Result<(), String> {
-        let tx = self.conn.unchecked_transaction().map_err(|e| format!("Failed to begin keeping a share: {e}"))?;
-        tx.execute("UPDATE shares SET disk_path = ?2, seeding = 1 WHERE root_hash = ?1", params![root_hash, to])
-            .map_err(|e| format!("Failed to keep a share: {e}"))?;
-        for (fid, from) in cards {
-            tx.execute("UPDATE files SET disk_path = ?3 WHERE file_id = ?1 AND disk_path = ?2", params![fid, from, to])
-                .map_err(|e| format!("Failed to move a file's path: {e}"))?;
-        }
-        tx.commit().map_err(|e| format!("Failed to keep a share: {e}"))
     }
 
     /// Whether the budget took this file's bytes and they are not back.
@@ -200,18 +168,6 @@ impl MessageStore {
         ).map_err(|e| format!("Failed to prepare evicted files: {e}"))?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|e| format!("Failed to query evicted files: {e}"))?;
-        Ok(rows.flatten().collect())
-    }
-
-    /// `(file_id, disk_path)` of channel rows whose bytes live outside `files/` under a
-    /// name that is not an id (hidden share downloads), for matching a view by path.
-    pub(crate) fn share_backed_paths(&self) -> Result<Vec<(String, String)>, String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT file_id, disk_path FROM files
-             WHERE context_type = 'channel' AND disk_path IS NOT NULL AND share_ref_json IS NOT NULL",
-        ).map_err(|e| format!("Failed to prepare share paths: {e}"))?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|e| format!("Failed to query share paths: {e}"))?;
         Ok(rows.flatten().collect())
     }
 

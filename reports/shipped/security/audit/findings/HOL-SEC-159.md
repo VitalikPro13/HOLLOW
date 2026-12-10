@@ -9,6 +9,7 @@ Boundary:    TB-4
 Traces to:   phase E+F local C-LOCAL-04 (lead L-07), identity C-IDENTITY-12; claim C-36
 Attacker:    P-09 holder of a data copy
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

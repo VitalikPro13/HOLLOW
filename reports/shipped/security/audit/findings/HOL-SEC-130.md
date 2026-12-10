@@ -9,6 +9,7 @@ Boundary:    TB-3
 Traces to:   phase E+F identity part 2 C-IDENTITY-04; design ID-1; HOL-SEC-079/080
 Attacker:    P-08 thief holding the master key
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    the official relay until Oct 4, 2026; no released client used it
 ```
 
 ## Description

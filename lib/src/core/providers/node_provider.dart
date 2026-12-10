@@ -6,7 +6,6 @@ import 'package:hollow/src/core/models/node_status.dart';
 import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
-import 'package:hollow/src/core/providers/guest_provider.dart';
 import 'package:hollow/src/core/services/push_notification_service.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart'
     show holdingStorageTask;
@@ -58,9 +57,6 @@ class NodeNotifier extends Notifier<NodeState> {
       }
 
       ref.read(eventStreamProvider.notifier).start();
-
-      // Auto-join saved guest rooms (realtime + onLaunch).
-      autoJoinGuestRooms(ref);
 
       // Initialize push notifications on mobile. Both guards are needed: the
       // Firebase getters throw SYNCHRONOUSLY when no Firebase app exists, and a

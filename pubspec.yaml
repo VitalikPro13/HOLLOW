@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 0.14.2+63
+version: 0.14.4+65
 
 environment:
   sdk: ^3.10.4
@@ -79,7 +79,7 @@ dependencies:
   path: ^1.9.0
   # Pure-Dart WebP decode of ffmpeg's tiny sample frames, to pick a video
   # poster that is not black (the bundled minimal ffmpeg has no stats filter).
-  image: ^4.8.0
+  image: ^4.13.1
   # Deep links: receives hollow:// (and later https universal-link) URLs on all
   # platforms — cold-start initial link + live stream. Windows single-instance
   # forwarding rides SendAppLinkToInstance in windows/runner/main.cpp.
@@ -123,6 +123,8 @@ dev_dependencies:
   flutter_lints: ^6.0.0
   integration_test:
     sdk: flutter
+  # The fleet probe's `mem` op reads its own isolate's heap (leak soaks, #176).
+  vm_service: ^15.0.2
   freezed: ^4.0.3
   build_runner: ^2.17.1
   flutter_launcher_icons: ^0.14.4
@@ -139,6 +141,12 @@ dependency_overrides:
   # test/windows_audio_plugin_guard_test.dart.
   audioplayers_windows:
     path: packages/audioplayers_windows
+  # Fork of 0.8.4 whose Linux plugin asks the FileTransfer portal BEFORE the
+  # drop finishes (KDE ends the transfer with the drag; upstream asked from
+  # Dart afterwards, so Dolphin drops did nothing, #169).
+  # test/desktop_drop_linux_guard_test.dart.
+  desktop_drop:
+    path: packages/desktop_drop
 
 # Android launcher icons. Run scripts/make_app_icons.py first (it renders these
 # sources from assets/branding/hollow_mark.svg), then:

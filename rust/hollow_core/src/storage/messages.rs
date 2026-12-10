@@ -71,6 +71,15 @@ fn mid_hash(mid: &str) -> u64 {
     })
 }
 
+/// A Hollow Share download waiting to be unsealed (`share_unseal_pending`).
+pub(crate) struct ShareUnsealNote {
+    pub path: String,
+    pub partial: bool,
+    /// The key id its file had when noted; `None` when that could not be read.
+    pub uid: Option<[u8; 16]>,
+    pub tries: u32,
+}
+
 /// A user profile stored locally (ours or a peer's).
 #[derive(Default)]
 pub(crate) struct StoredProfile {
@@ -92,7 +101,7 @@ pub(crate) struct StoredProfile {
     pub avatar_frame: String,
     /// Content hash of this person's ANIMATED avatar, `""` for none. The bytes ride the
     /// asset rail; `avatar_bytes` above holds only the STILL companion, which is what
-    /// an old client and the guest thumb read.
+    /// an old client reads.
     pub avatar_anim: String,
     /// Content hash of this person's ANIMATED banner, or `""` for none. See
     /// [`StoredProfile::avatar_anim`].
@@ -228,6 +237,7 @@ pub(crate) struct MessageSigRow {
 }
 
 /// A channel message's place and claimed author, for the sync row-mutation guard.
+#[derive(Clone)]
 pub(crate) struct ChannelRowOwner {
     pub server_id: String,
     pub channel_id: String,
@@ -270,9 +280,6 @@ pub(crate) struct StoredFile {
     /// Link back to the underlying vault video when this file is its thumbnail,
     /// persisted as JSON.
     pub video_thumb: Option<crate::node::VideoThumbRef>,
-    /// Share back-reference for share-backed (>34 MB) files, persisted so a
-    /// manual download can rejoin the share swarm after a restart (issue #41).
-    pub share_ref: Option<crate::node::ShareRef>,
     /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
     /// the real bytes are gated or undownloaded.
     pub thumb_b64: Option<String>,
@@ -309,8 +316,11 @@ mod dm_change_keys;
 pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
 mod keep_window;
 pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
+mod mid_sweep;
 #[cfg(test)]
-pub(crate) use keep_window::{retention_arm, trust_clock_for_test};
+pub(crate) use mid_sweep::{no_reask_for_test, Swept, REASK_IDS_MAX};
+#[cfg(test)]
+pub(crate) use keep_window::{clock_trusted, peer_now, retention_arm, trust_clock_for_test};
 pub(crate) use change_keys::{differing as differing_change_days, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX, REFRESH_BATCH};
 
 /// Encrypted SQLite message store.
@@ -596,6 +606,9 @@ pub struct ChannelHole {
     pub claimed_by: Option<String>,
     /// An eager hole's mark: what came since we joined (or came to see the channel).
     pub live_from: Option<i64>,
+    /// Opened by a return taken newest first (A2): rows held below its floor are history
+    /// before a gap in the middle, never a later start.
+    pub returned: bool,
 }
 
 impl ChannelHole {
@@ -608,6 +621,19 @@ impl ChannelHole {
     pub fn top(&self) -> Option<(i64, Option<String>)> {
         (!self.eager()).then(|| (self.below, self.below_mid.clone().filter(|m| !m.is_empty())))
     }
+
+    /// Where a non-eager hole's device vouches from (`held_arm`'s hole mark).
+    pub fn top_mark(&self) -> Option<i64> {
+        self.top().map(|(below, mid)| if mid.is_some() { below.saturating_add(1) } else { below })
+    }
+}
+
+/// Whether an edit dated `edited_at` may replace a row last edited at `last_edit`: every
+/// edit is signed with its own time, so an older one replayed (the relay holds every
+/// plaintext copy, sync serves stale ones) would put back text its author already
+/// replaced (B10). Compared with the last edit only, never the row's own date.
+pub(crate) fn edit_supersedes(last_edit: Option<i64>, edited_at: i64) -> bool {
+    last_edit.is_none_or(|prev| edited_at > prev)
 }
 
 /// Why this device's history of a channel begins later than the channel's. A new reason
@@ -645,6 +671,9 @@ pub struct HistoryCoverage {
     pub from: Option<i64>,
     pub reason: HistoryReason,
 }
+
+/// Ids one by-id read names at most.
+pub const BY_ID_MAX: usize = 64;
 
 /// Rows one history-clear transaction deletes, so the node's writers never wait on
 /// the whole clear.
@@ -745,10 +774,169 @@ fn release_free_pages(conn: &Connection, pages: Option<u32>) {
     }
 }
 
+/// How long one step of [`release_free_pages_in_steps`] aims to hold the write lock.
+const FREE_STEP_HOLD: std::time::Duration = std::time::Duration::from_millis(150);
+/// The pause after each step: longer than the longest sleep of SQLite's busy handler
+/// between tries (100 ms), so a writer waiting on the lock always takes it in the pause.
+pub(crate) const WRITER_GAP: std::time::Duration = std::time::Duration::from_millis(110);
+
+/// [`release_free_pages`] of every free page, a bounded step per statement with the lock
+/// let go between steps: one statement over a big prune's pages held the write lock for
+/// seconds, and a write waiting longer than `busy_timeout` (4 s) failed as "database is
+/// locked". Stops when a step frees nothing (busy, or not `INCREMENTAL`).
+pub(crate) fn release_free_pages_in_steps(conn: &Connection) {
+    release_free_pages_paced(conn, &mut std::thread::sleep);
+}
+
+/// The next step's page count: doubled after a quick step, halved after one that held
+/// the lock past [`FREE_STEP_HOLD`], so a step holds it about that long on any device.
+pub(crate) fn next_free_step(pages: u32, took: std::time::Duration) -> u32 {
+    if took < FREE_STEP_HOLD / 4 {
+        pages.saturating_mul(2).min(16_384)
+    } else if took > FREE_STEP_HOLD {
+        (pages / 2).max(16)
+    } else {
+        pages
+    }
+}
+
+/// [`release_free_pages_in_steps`], each pause through `pause` (a test seam).
+pub(crate) fn release_free_pages_paced(conn: &Connection, pause: &mut dyn FnMut(std::time::Duration)) {
+    let mut release = FreePages::new();
+    while release.step(conn) {
+        pause(WRITER_GAP);
+    }
+}
+
+/// One stepped release of free pages, driven a step at a time, so a caller can let go of
+/// its own lock in each pause.
+pub(crate) struct FreePages {
+    pages: u32,
+    left: Option<i64>,
+}
+
+impl FreePages {
+    pub(crate) fn new() -> Self {
+        Self { pages: 64, left: None }
+    }
+
+    /// One bounded step; whether pages remain after it (the pause comes next).
+    pub(crate) fn step(&mut self, conn: &Connection) -> bool {
+        let free = |conn: &Connection| conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        let left = self.left.unwrap_or_else(|| free(conn));
+        if left <= 0 {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        release_free_pages(conn, Some(self.pages));
+        let took = started.elapsed();
+        let now_left = free(conn);
+        if now_left >= left {
+            self.left = Some(0);
+            return false;
+        }
+        self.left = Some(now_left);
+        self.pages = next_free_step(self.pages, took);
+        now_left > 0
+    }
+}
+
 fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
         .and_then(|mut s| s.exists([name]))
         .unwrap_or(false)
+}
+
+/// Hollow Share's tables, gone with the feature: their rows held each share's link
+/// key and paths, so they are erased with zeroed pages, and the share reference a
+/// file row kept goes with them. The downloads a share saved are noted first for
+/// `at_rest::unseal_retired_share_downloads`; the tables stay for the next open while
+/// that note cannot be written.
+fn drop_share_tables(conn: &Connection) {
+    if !table_exists(conn, "shares") && !table_exists(conn, "share_chunks") {
+        return;
+    }
+    if let Err(e) = note_share_downloads(conn) {
+        crate::hollow_log!("[HOLLOW] Share tables kept for now, their downloads not noted: {e}");
+        return;
+    }
+    let secure: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0)).unwrap_or(0);
+    migrate(conn, "PRAGMA secure_delete = ON;");
+    migrate(conn, "UPDATE files SET share_ref_json = NULL WHERE share_ref_json IS NOT NULL;");
+    migrate(conn, "DELETE FROM share_chunks;");
+    migrate(conn, "DELETE FROM shares;");
+    migrate(conn, "DROP TABLE IF EXISTS share_chunks;");
+    migrate(conn, "DROP TABLE IF EXISTS shares;");
+    migrate(conn, "DELETE FROM app_settings WHERE key = 'share_download_path';");
+    migrate(conn, &format!("PRAGMA secure_delete = {secure};"));
+}
+
+/// Where each share saved its file, and the unfinished download it left in the folder
+/// it saved to: a folder the user picked holds bytes only this database's keys open.
+fn note_share_downloads(conn: &Connection) -> Result<(), String> {
+    create_share_unseal_table(conn)?;
+    if !table_exists(conn, "shares") {
+        return Ok(());
+    }
+    let has_save_dir = conn
+        .prepare("SELECT save_dir FROM shares LIMIT 0")
+        .is_ok();
+    let sql = if has_save_dir {
+        "SELECT root_hash, disk_path, save_dir FROM shares"
+    } else {
+        "SELECT root_hash, disk_path, NULL FROM shares"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| format!("read shares: {e}"))?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|e| format!("read shares: {e}"))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("read shares: {e}"))?;
+    for (root_hash, disk_path, save_dir) in rows {
+        let mut noted = Vec::new();
+        if let Some(p) = disk_path.filter(|p| !p.is_empty()) {
+            noted.push((p, false));
+        }
+        let hash_ok = root_hash.len() == 64 && root_hash.bytes().all(|b| b.is_ascii_hexdigit());
+        if let Some(dir) = save_dir.filter(|d| hash_ok && !d.is_empty()) {
+            noted.push((std::path::Path::new(&dir).join(format!("{root_hash}.partial")).to_string_lossy().into_owned(), true));
+        }
+        for (path, partial) in noted {
+            note_share_path(conn, &path, partial)?;
+        }
+    }
+    Ok(())
+}
+
+/// `uid` = the key id of the sealed file the path held when noted, NULL when it could
+/// not be read then; `tries` = the starts its unseal failed on.
+fn create_share_unseal_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS share_unseal_pending (
+            path    TEXT PRIMARY KEY,
+            partial INTEGER NOT NULL DEFAULT 0,
+            uid     BLOB,
+            tries   INTEGER NOT NULL DEFAULT 0
+        )",
+    )
+    .map_err(|e| format!("share_unseal_pending table: {e}"))
+}
+
+/// Note one share path bound to the sealed file it holds now, so a later start unseals
+/// only that file there; a path holding nothing of ours is not noted.
+fn note_share_path(conn: &Connection, path: &str, partial: bool) -> Result<(), String> {
+    use crate::node::at_rest::{NoteUid, uid_to_note};
+    let uid = match uid_to_note(std::path::Path::new(path)) {
+        NoteUid::Nothing => return Ok(()),
+        NoteUid::Sealed(uid) => Some(uid.to_vec()),
+        NoteUid::Unknown => None,
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO share_unseal_pending (path, partial, uid) VALUES (?1, ?2, ?3)",
+        params![path, partial, uid],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("note a share download: {e}"))
 }
 
 /// A hidden message's files keep no blob ref and no placement job.
@@ -797,10 +985,31 @@ pub(crate) struct BlobBind<'a> {
 
 /// A held blob ref and what it must bind to.
 pub(crate) struct BlobCandidate {
-    pub json: String,
+    /// Carries the file's key.
+    pub json: zeroize::Zeroizing<String>,
     pub size: u64,
     pub mid: String,
     pub author: String,
+}
+
+/// Where a received blob ref may bind (`?2` fid, `?3` size, `?4` mid, `?5` author, `?6` pin,
+/// `?7` local master, `?8` supplied by the author): the DM card the ref names, not dead or
+/// expired, and the author's own v4 row (not hidden) pinning it, or no row yet and the author
+/// supplying it.
+const SET_FILE_BLOB_RULE: &str = "file_id = ?2 AND context_type = 'dm'
+    AND blob_dead IS NULL AND expired_at IS NULL
+    AND size_bytes = ?3 AND message_id = ?4 AND sender_id = ?5
+    AND (EXISTS (SELECT 1 FROM messages m
+                  WHERE m.message_id = ?4 AND m.blob_pin = ?6 AND m.hidden_at IS NULL
+                    AND ((m.is_mine = 1 AND ?5 = ?7) OR (m.is_mine = 0 AND m.peer_id = ?5)))
+         OR (?8 = 1 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?4)))";
+
+/// Empty `fid`'s held 0.15 ref and its node-pinned mark (callers turn `secure_delete` on).
+fn erase_held_blob_ref(conn: &Connection, fid: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL, node_pinned = NULL WHERE file_id = ?1",
+        params![fid],
+    ).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Run `body` in one `BEGIN IMMEDIATE` transaction: committed whole, or rolled back
@@ -1276,7 +1485,7 @@ fn dm_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessag
 }
 
 /// Column list every files query selects, in [`stored_file_from_row`] order.
-const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, share_ref_json, thumb_b64, sha256, evicted_at";
+const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, thumb_b64, sha256, evicted_at";
 
 /// Map one row selected via [`FILE_COLS`] to a StoredFile.
 fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile> {
@@ -1302,12 +1511,9 @@ fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile>
         hidden_at: row.get(18)?,
         expired_at: row.get(20)?,
         video_thumb: MessageStore::parse_video_thumb_json(row.get::<_, Option<String>>(19)?),
-        share_ref: row
-            .get::<_, Option<String>>(21)?
-            .and_then(|s| serde_json::from_str(&s).ok()),
-        thumb_b64: row.get(22)?,
-        sha256: row.get(23)?,
-        evicted_at: row.get(24)?,
+        thumb_b64: row.get(21)?,
+        sha256: row.get(22)?,
+        evicted_at: row.get(23)?,
     })
 }
 
@@ -1429,6 +1635,47 @@ pub struct ClearedHistory {
     /// The cleared messages' files (`file_id`, `file_ext`), whose rows are gone: the
     /// caller unlinks our own download of each through `at_rest`.
     pub files: Vec<(String, String)>,
+    /// The channels a prune took rows from, for the app to drop them from memory too.
+    pub channels: Vec<PrunedChannel>,
+}
+
+/// One channel's prune: rows deleted, and the oldest and newest of their timestamps.
+pub(crate) type PrunedSpan = (u64, i64, i64);
+
+/// A prune that failed partway: what it had committed before the error, which the
+/// app must still drop from memory.
+#[derive(Debug)]
+pub struct PartialPrune {
+    pub done: ClearedHistory,
+    pub error: String,
+}
+
+impl From<String> for PartialPrune {
+    fn from(error: String) -> Self {
+        Self { done: ClearedHistory::default(), error }
+    }
+}
+
+impl ClearedHistory {
+    /// Counts one channel's prune.
+    pub(crate) fn note_pruned(&mut self, server_id: String, channel_id: String, (rows, from_ms, to_ms): PrunedSpan, whole: bool) {
+        self.messages += rows;
+        if rows > 0 {
+            self.channels.push(PrunedChannel { server_id, channel_id, from_ms, to_ms, whole });
+        }
+    }
+}
+
+/// One channel's rows a prune deleted, all dated in `[from_ms, to_ms]`. `whole` = no row
+/// of the channel in that span is left (a retention band can keep rows this device held
+/// at its first sight of the server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrunedChannel {
+    pub server_id: String,
+    pub channel_id: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub whole: bool,
 }
 
 /// How a channel row fared at [`MessageStore::insert_channel_message_judged`].
@@ -1439,12 +1686,29 @@ pub enum ChannelInsert {
     Duplicate,
     /// History this device cleared: nothing about it may show or be stored.
     Cleared,
+    /// The id was minted for another author or channel (HOL-SEC-300): nothing about it
+    /// may show or be stored.
+    Refused,
 }
 
-/// The path of a store that lives in this process's memory only, for as long as one
-/// connection to it stays open; `name` keeps one node's store apart from another's.
-pub fn guest_store_path(name: &str) -> String {
-    format!("file:hollow-guest-{name}?mode=memory&cache=shared")
+/// The error a DM row writer returns for an id minted for another author or
+/// conversation (HOL-SEC-300), distinct from the `Ok(0)` of a duplicate.
+pub(crate) const MID_REFUSED: &str = "the message id names another author or conversation";
+
+/// Whether a channel row's m1 id names someone other than `sender_id` (or the master a
+/// device id of it resolves to) in this channel.
+pub(crate) fn channel_mid_refused(mid: &str, sender_id: &str, server_id: &str, channel_id: &str) -> bool {
+    use crate::node::mid_commit;
+    let context = format!("{server_id}:{channel_id}");
+    mid_commit::refused(mid, sender_id, &context)
+        && mid_commit::refused(mid, &crate::node::resolver::resolve(sender_id), &context)
+}
+
+/// Whether a DM row's m1 id names someone other than the row's author in its
+/// conversation with `peer_id`, as `local_master` holds it.
+pub(crate) fn dm_mid_refused(mid: &str, local_master: &str, peer_id: &str, is_mine: bool) -> bool {
+    let (author, context) = crate::node::mid_commit::dm_row_claim(is_mine, local_master, peer_id);
+    crate::node::mid_commit::refused(mid, author, context)
 }
 
 #[cfg(test)]
@@ -1907,10 +2171,8 @@ impl MessageStore {
         // from disk with the row kept as a placeholder.
         migrate(conn, "ALTER TABLE files ADD COLUMN expired_at INTEGER;");
 
-        // Persisted ShareRef for share-backed (>34 MB) files. The share root hash and key
-        // used to live only in the live FileHeader, so a manual download after a restart
-        // had no way back into the swarm: the fallback FileRequest re-serves the bytes
-        // with share_ref None and the requester's own 34 MB cap rejects them.
+        // A share-backed file's ShareRef until Hollow Share was removed; never read since,
+        // emptied by `drop_share_tables` and kept so an older build still opens the file.
         migrate(conn, "ALTER TABLE files ADD COLUMN share_ref_json TEXT;");
 
         // Tiny base64 WebP placeholder, rendered blurred under the Download button while
@@ -1983,6 +2245,11 @@ impl MessageStore {
                 next_at   INTEGER,
                 placed_at INTEGER
             )")?;
+        // 0.15 (W2) kept a newer build's blob ref opaque on a node-pinned card, cleared by these
+        // triggers; 0.16 judges each held ref once at node start (`blob_ref::ingest_held_refs`).
+        migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_on_hide;");
+        migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_with_row;");
+        migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_on_expiry;");
 
         // updated_at tracks the last edit or delete, so sync queries catch changes to old
         // messages they would otherwise miss.
@@ -2043,6 +2310,8 @@ impl MessageStore {
         migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN live_from INTEGER;");
         migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN claimed_by TEXT;");
         migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN claimed_at INTEGER;");
+        // A2: 1 = opened by a return taken newest first (`open_return_hole`).
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN returned INTEGER;");
         // What this device KNOWS it holds of a channel, one row per source ('start2': two
         // identities confirmed the channel's start). Written only by our own confirmed
         // asks, never copied to another install, forgotten with any new hole or clear.
@@ -2248,35 +2517,7 @@ impl MessageStore {
                 pinned_at      INTEGER NOT NULL
             )")?;
 
-        // One row per share created, opened or downloaded. If the user loses the link and
-        // the row is gone the file is unrecoverable, which is the point.
-        ddl(conn, "shares table",
-            "CREATE TABLE IF NOT EXISTS shares (
-                root_hash       TEXT PRIMARY KEY,
-                file_name       TEXT NOT NULL,
-                file_ext        TEXT NOT NULL,
-                mime            TEXT NOT NULL,
-                total_size      INTEGER NOT NULL,
-                chunk_size      INTEGER NOT NULL,
-                chunk_count     INTEGER NOT NULL,
-                manifest_json   TEXT NOT NULL,
-                encryption_key  BLOB NOT NULL,
-                share_link      TEXT NOT NULL,
-                state           TEXT NOT NULL,
-                seeding         INTEGER NOT NULL DEFAULT 1,
-                disk_path       TEXT,
-                save_dir        TEXT,
-                bytes_uploaded  INTEGER NOT NULL DEFAULT 0,
-                created_at      INTEGER NOT NULL,
-                completed_at    INTEGER
-            )")?;
-        migrate(conn, "ALTER TABLE shares ADD COLUMN save_dir TEXT;");
-        migrate(conn, "ALTER TABLE shares ADD COLUMN server_id TEXT;");
-        migrate(conn, "ALTER TABLE shares ADD COLUMN context_type TEXT;");
-        ddl(conn, "idx_shares_state",
-            "CREATE INDEX IF NOT EXISTS idx_shares_state ON shares(state)")?;
-        ddl(conn, "idx_shares_seeding",
-            "CREATE INDEX IF NOT EXISTS idx_shares_seeding ON shares(seeding)")?;
+        drop_share_tables(conn);
 
         // -- Server blobs (CrdtStore: large settings like server_avatar) --
         ddl(conn, "server_blobs table",
@@ -2285,15 +2526,6 @@ impl MessageStore {
                 key       TEXT NOT NULL,
                 value     TEXT NOT NULL,
                 PRIMARY KEY (server_id, key)
-            )")?;
-
-        // Have-bitmap per share, persisted so paused/restarted downloads resume
-        // without re-fetching. bitmap_blob is little-endian-packed bits.
-        ddl(conn, "share_chunks table",
-            "CREATE TABLE IF NOT EXISTS share_chunks (
-                root_hash    TEXT PRIMARY KEY,
-                bitmap_blob  BLOB NOT NULL,
-                updated_at   INTEGER NOT NULL
             )")?;
 
         // Durable "my meeting room" objects. access_code_hash is the conf-scoped code key,
@@ -2537,6 +2769,11 @@ impl MessageStore {
         // The invite's join key and our reply key for the row (join lane, claim C-24).
         migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN join_key TEXT;");
         migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN reply_secret TEXT;");
+        // When our leave met the join while it could still land (state 'leaving').
+        migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0;");
+        // A parked join's wait between live asks (HOL-SEC-264); 0 = none running.
+        migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN next_ask_at INTEGER NOT NULL DEFAULT 0;");
+        migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN wait_step INTEGER NOT NULL DEFAULT 0;");
 
         // Art imported from a `.hollowpack`, keyed by the art's HASH because that is its
         // identity everywhere else. The bytes live in `emote_blobs` under the ordinary
@@ -2621,6 +2858,7 @@ impl MessageStore {
 
         // Storage node offers and own node settings (storage nodes phase 1, S3).
         node_store::create_tables(conn)?;
+        mid_sweep::create(conn)?;
 
         Ok(())
     }
@@ -2717,6 +2955,58 @@ impl MessageStore {
             )
             .map(|_| ())
             .map_err(|e| format!("Failed to store file key: {e}"))
+    }
+
+    /// The share downloads still waiting to be unsealed.
+    pub(crate) fn share_unseals_pending(&self) -> Vec<ShareUnsealNote> {
+        if !table_exists(&self.conn, "share_unseal_pending") {
+            return Vec::new();
+        }
+        let Ok(mut stmt) = self.conn.prepare("SELECT path, partial, uid, tries FROM share_unseal_pending") else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            let uid: Option<Vec<u8>> = r.get(2)?;
+            Ok(ShareUnsealNote {
+                path: r.get(0)?,
+                partial: r.get(1)?,
+                uid: uid.and_then(|u| <[u8; 16]>::try_from(u.as_slice()).ok()),
+                tries: r.get(3)?,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn forget_share_unseal(&self, path: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM share_unseal_pending WHERE path = ?1", params![path])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to forget a share download: {e}"))
+    }
+
+    /// Count one more start on which this path's unseal failed.
+    pub(crate) fn retry_share_unseal(&self, path: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE share_unseal_pending SET tries = tries + 1 WHERE path = ?1", params![path])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to count a share download's try: {e}"))
+    }
+
+    /// Note `path` as the update's first open notes a share download.
+    #[cfg(test)]
+    pub(crate) fn note_share_unseal_for_test(&self, path: &str, partial: bool) {
+        create_share_unseal_table(&self.conn).unwrap();
+        note_share_path(&self.conn, path, partial).unwrap();
+    }
+
+    /// Note `path` as one whose file could not be read when noted.
+    #[cfg(test)]
+    pub(crate) fn note_share_unseal_unbound_for_test(&self, path: &str, partial: bool) {
+        create_share_unseal_table(&self.conn).unwrap();
+        self.conn
+            .execute("INSERT OR IGNORE INTO share_unseal_pending (path, partial) VALUES (?1, ?2)", params![path, partial])
+            .unwrap();
     }
 
     pub fn delete_file_key(&self, uid: &[u8; 16]) -> Result<(), String> {
@@ -2998,6 +3288,7 @@ impl MessageStore {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_dm_by_timestamp(
         &self,
+        local_master: &str,
         peer_id: &str,
         is_mine: bool,
         new_text: &str,
@@ -3010,6 +3301,9 @@ impl MessageStore {
         let Some(message_id) = extras.mid else { return Ok(false) };
         if !is_row_message_id(Some(message_id)) {
             return Ok(false);
+        }
+        if dm_mid_refused(message_id, local_master, peer_id, is_mine) {
+            return Err(MID_REFUSED.to_string());
         }
         // id, text, signature, public key
         type HeldRow = (i64, String, Option<String>, Option<String>);
@@ -3128,8 +3422,9 @@ impl MessageStore {
     /// the stamp its signature binds, none included (every ordering query reads a
     /// missing one as `timestamp * 1000`); an unsigned row without one stores that.
     #[allow(clippy::too_many_arguments)]
-    pub fn insert(
+    pub fn insert_dm(
         &self,
+        local_master: &str,
         peer_id: &str,
         text: &str,
         is_mine: bool,
@@ -3149,6 +3444,10 @@ impl MessageStore {
         if message_id.is_some_and(|m| !crate::node::crypto_handler::is_signed_id_shape(m)) {
             return Ok(0);
         }
+        // HOL-SEC-300: an m1 id lands only under the author and conversation it names.
+        if message_id.is_some_and(|m| dm_mid_refused(m, local_master, peer_id, is_mine)) {
+            return Err(MID_REFUSED.to_string());
+        }
         let order_us = stored_stamp(order_us, timestamp, signature);
         // Every persisted stamp advances the Lamport send clock, so our NEXT send stamps
         // after everything we have seen and clock skew can no longer sort a reply above
@@ -3167,6 +3466,31 @@ impl MessageStore {
         } else {
             Ok(0) // Duplicate — ignored.
         }
+    }
+
+    /// Tests: [`Self::insert_dm`] on a store whose owner no test names, so a legacy id
+    /// lands as it always did and an m1 id never does.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert(
+        &self,
+        peer_id: &str,
+        text: &str,
+        is_mine: bool,
+        timestamp: i64,
+        signature: Option<&str>,
+        public_key: Option<&str>,
+        message_id: Option<&str>,
+        reply_to_mid: Option<&str>,
+        file_id: Option<&str>,
+        order_us: Option<i64>,
+        album_id: Option<&str>,
+        v4: RowV4<'_>,
+    ) -> Result<i64, String> {
+        self.insert_dm(
+            "", peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid,
+            file_id, order_us, album_id, v4,
+        )
     }
 
     /// Overwrite a DM row's text and signature with the caption's ONLY when the current
@@ -3870,6 +4194,7 @@ impl MessageStore {
         Ok(crate::node::types::GapDigest {
             from,
             until,
+            rows_from: None,
             days: days
                 .into_iter()
                 .map(|(d, (n, h))| crate::node::types::GapDay { d, n, h })
@@ -4461,6 +4786,10 @@ impl MessageStore {
         if !is_row_message_id(message_id) {
             return Err("A channel message without a well-formed id is never stored".to_string());
         }
+        // HOL-SEC-300: an m1 id lands only under the author and channel it names.
+        if message_id.is_some_and(|m| channel_mid_refused(m, sender_id, server_id, channel_id)) {
+            return Ok(ChannelInsert::Refused);
+        }
         let order_us = stored_stamp(order_us, timestamp, signature);
         // Lamport chat clock — see [`Self::insert`] and chat_clock.rs.
         crate::chat_clock::observe(order_us.unwrap_or(0).max(timestamp.saturating_mul(1000)));
@@ -4648,7 +4977,9 @@ impl MessageStore {
 
     /// Whether a channel row, or a header, reaction or card riding one, is history this
     /// device does not keep (KEPT_REFUSES): what it cleared, what lies below its window,
-    /// or what its server's retention band covers. A window refusal raises the mark.
+    /// or what its server's retention band covers. The window and the band refuse only a
+    /// row this channel does not hold: one retention keeps (first sight) still takes its
+    /// changes. A window refusal raises the mark.
     pub fn channel_floor_refuses(&self, server_id: &str, channel_id: &str, timestamp: i64, message_id: Option<&str>) -> bool {
         let floor = self.conn
             .prepare_cached(&format!("SELECT {}", floor_refuses_sql("?1", "?2", "?3", "?4")))
@@ -4656,7 +4987,16 @@ impl MessageStore {
                 s.query_row(params![server_id, channel_id, timestamp, message_id.map(cleared_id_hash)], |r| r.get(0))
             })
             .unwrap_or(false);
-        floor || self.keep_refuses(server_id, channel_id, timestamp)
+        floor || (!self.channel_holds_message(server_id, channel_id, message_id) && self.keep_refuses(server_id, channel_id, timestamp))
+    }
+
+    /// Whether `server_id/channel_id` holds the row `message_id` (unreadable = not held).
+    pub(crate) fn channel_holds_message(&self, server_id: &str, channel_id: &str, message_id: Option<&str>) -> bool {
+        let Some(mid) = message_id.filter(|m| !m.is_empty()) else { return false };
+        self.conn
+            .prepare_cached("SELECT 1 FROM channel_messages WHERE message_id = ?1 AND server_id = ?2 AND channel_id = ?3 LIMIT 1")
+            .and_then(|mut s| s.query_row(params![mid, server_id, channel_id], |_| Ok(())).optional())
+            .is_ok_and(|r| r.is_some())
     }
 
     /// Test-only: the connection, for writing a row past every gate.
@@ -4667,7 +5007,11 @@ impl MessageStore {
 
     /// Clear every server channel's history on THIS device; see [`Self::clear_history_in`].
     pub fn clear_channel_history(&self, now_ms: i64) -> Result<ClearedHistory, String> {
-        self.clear_history_in(None, &[], now_ms)
+        let cleared = self.clear_history_in(None, &[], now_ms)?;
+        if cleared.messages > 0 {
+            self.release_cleared_pages(true);
+        }
+        Ok(cleared)
     }
 
     /// Clear the history of every channel of `server_id` (every server when `None`) on
@@ -4675,7 +5019,8 @@ impl MessageStore {
     /// its floor: its newest row but never past `now_ms`, or `now_ms` for a channel of
     /// `channels` (server, channel) holding nothing yet. The ids cleared within
     /// `CLEAR_SKEW_MS` of it are remembered, and the senders it held. Then every row
-    /// the floors refuse goes with what hangs off it, and the file shrinks. Nothing is
+    /// the floors refuse goes with what hangs off it; the caller gives the pages back
+    /// (`release_cleared_pages`, or a step at a time outside its own lock). Nothing is
     /// sent: other members keep theirs.
     pub fn clear_history_in(&self, server_id: Option<&str>, channels: &[(String, String)], now_ms: i64) -> Result<ClearedHistory, String> {
         in_write_tx(&self.conn, |conn| {
@@ -4728,8 +5073,8 @@ impl MessageStore {
     }
 
     /// Delete every row the floors refuse, with its edits, deletions, reactions and file
-    /// rows, a batch per transaction, then give the file's pages back. The second half
-    /// of a clear, and at start the rest of one a crash or kill cut short.
+    /// rows, a batch per transaction; the pages go back after (`release_cleared_pages`).
+    /// The second half of a clear, and at start the rest of one a crash or kill cut short.
     pub fn finish_cleared_history(&self) -> Result<ClearedHistory, String> {
         let pending: bool = self
             .conn
@@ -4777,10 +5122,25 @@ impl MessageStore {
         if cleared.messages > 0 {
             // Space only: a failure here leaves a larger file, never a wrong one.
             let _ = self.conn.execute_batch("INSERT INTO channel_messages_fts(channel_messages_fts) VALUES('optimize');");
-            release_free_pages(&self.conn, None);
-            let _ = self.wal_checkpoint();
         }
         Ok(cleared)
+    }
+
+    /// Give a clear's pages back and checkpoint the log, in paced steps or (`paced` false:
+    /// nothing else writes meanwhile) one statement. Space only: a failure leaves a larger
+    /// file, never a wrong one.
+    pub(crate) fn release_cleared_pages(&self, paced: bool) {
+        if paced {
+            release_free_pages_in_steps(&self.conn);
+        } else {
+            release_free_pages(&self.conn, None);
+        }
+        let _ = self.wal_checkpoint();
+    }
+
+    /// One step of a stepped release (see [`FreePages`]); whether more remain.
+    pub(crate) fn free_pages_step(&self, release: &mut FreePages) -> bool {
+        release.step(&self.conn)
     }
 
     /// Forget the names of cleared files once the caller has unlinked them.
@@ -4898,6 +5258,50 @@ impl MessageStore {
         Ok(messages)
     }
 
+    /// The visible rows of a channel among `mids` (at most [`BY_ID_MAX`], others ignored),
+    /// in the pane's order: what a jump to a row not in memory reads first.
+    pub fn load_channel_messages_by_ids(&self, server_id: &str, channel_id: &str, mids: &[String]) -> Result<Vec<StoredChannelMessage>, String> {
+        let mids: Vec<&String> = mids.iter().take(BY_ID_MAX).collect();
+        if mids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = (0..mids.len()).map(|i| format!("?{}", i + 3)).collect::<Vec<_>>().join(", ");
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND hidden_at IS NULL AND message_id IN ({marks})
+                 ORDER BY {CHANNEL_LOAD_ORDER_ASC}"
+            ))
+            .map_err(|e| format!("Failed to prepare the by-id read: {e}"))?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&server_id, &channel_id];
+        args.extend(mids.iter().map(|m| *m as &dyn rusqlite::ToSql));
+        let rows = stmt.query_map(args.as_slice(), channel_message_from_row).map_err(|e| format!("Failed to read rows by id: {e}"))?;
+        collect_rows(rows, "row by id")
+    }
+
+    /// The rows of a channel among `mids` that a by-id page serves (T5b pins): deleted
+    /// ones too (with their proofs, as every member page), only at or after `from` (where
+    /// the holder vouches, so every holder answers alike), oldest first.
+    pub fn channel_rows_by_ids(&self, server_id: &str, channel_id: &str, mids: &[String], from: i64) -> Result<Vec<StoredChannelMessage>, String> {
+        if mids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = (0..mids.len()).map(|i| format!("?{}", i + 4)).collect::<Vec<_>>().join(", ");
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW} AND timestamp >= ?3 AND message_id IN ({marks})
+                 ORDER BY {CHANNEL_LOAD_ORDER_ASC}"
+            ))
+            .map_err(|e| format!("Failed to prepare the by-id page: {e}"))?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&server_id, &channel_id, &from];
+        args.extend(mids.iter().map(|m| m as &dyn rusqlite::ToSql));
+        let rows = stmt.query_map(args.as_slice(), channel_message_from_row).map_err(|e| format!("Failed to read the by-id page: {e}"))?;
+        collect_rows(rows, "by-id page row")
+    }
+
     /// How far this device's history of a channel reaches, for sync asks and catch-up:
     /// its newest row, or the floor it cleared the channel up to when that is newer.
     pub fn get_latest_channel_timestamp(
@@ -4931,17 +5335,27 @@ impl MessageStore {
         let Some((mark, _)) = self.held_arm(server_id, channel_id)? else {
             return Ok(None);
         };
+        self.oldest_row_from(server_id, channel_id, mark).map(Some)
+    }
+
+    /// The oldest row of a channel at or after `mark`, `i64::MAX` with none.
+    fn oldest_row_from(&self, server_id: &str, channel_id: &str, mark: i64) -> rusqlite::Result<i64> {
         let oldest: Option<i64> = self
             .conn
             .prepare_cached("SELECT MIN(timestamp) FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3")
             .and_then(|mut s| s.query_row(params![server_id, channel_id, mark], |r| r.get(0)))?;
-        Ok(Some(oldest.unwrap_or(i64::MAX)))
+        Ok(oldest.unwrap_or(i64::MAX))
     }
 
     /// The highest point below which this device lacks a channel's rows, and which arm
     /// set it: its clear's floor, its hole, or what it keeps (the window's mark, the
     /// server's retention arm; on a tie the keep arm binds).
     pub(crate) fn held_arm(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<Option<(i64, keep_window::HeldArm)>> {
+        self.held_arm_of(server_id, channel_id, true)
+    }
+
+    /// [`Self::held_arm`], the hole left out when `with_hole` is false.
+    fn held_arm_of(&self, server_id: &str, channel_id: &str, with_hole: bool) -> rusqlite::Result<Option<(i64, keep_window::HeldArm)>> {
         use keep_window::HeldArm;
         // Read typed: an unreadable floor is an error (lacking everything), never a number.
         let floor: Option<i64> = self
@@ -4967,7 +5381,8 @@ impl MessageStore {
                              ELSE below END
                  FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2",
             )
-            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)).optional())?;
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)).optional())?
+            .filter(|_| with_hole);
         let keep = self.keep_arm(server_id, channel_id, crate::node::frame_auth::now_ms());
         let arms = [(keep, HeldArm::Keep), (floor, HeldArm::Floor), (hole, HeldArm::Hole)];
         Ok(arms.into_iter().filter_map(|(m, arm)| m.map(|m| (m, arm))).fold(None, |best: Option<(i64, HeldArm)>, (m, arm)| {
@@ -5033,11 +5448,12 @@ impl MessageStore {
     pub fn channel_hole(&self, server_id: &str, channel_id: &str) -> Option<ChannelHole> {
         self.conn
             .prepare_cached(
-                "SELECT below, COALESCE(all_from, 0), below_mid, claimed_by, live_from FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2",
+                "SELECT below, COALESCE(all_from, 0), below_mid, claimed_by, live_from, COALESCE(returned, 0) = 1 FROM channel_sync_holes
+                 WHERE server_id = ?1 AND channel_id = ?2",
             )
             .and_then(|mut s| {
                 s.query_row(params![server_id, channel_id], |r| {
-                    Ok(ChannelHole { below: r.get(0)?, from: r.get(1)?, below_mid: r.get(2)?, claimed_by: r.get(3)?, live_from: r.get(4)? })
+                    Ok(ChannelHole { below: r.get(0)?, from: r.get(1)?, below_mid: r.get(2)?, claimed_by: r.get(3)?, live_from: r.get(4)?, returned: r.get(5)? })
                 })
             })
             .ok()
@@ -5084,6 +5500,25 @@ impl MessageStore {
             }
         }
         Ok(opened)
+    }
+
+    /// A2: a member back from a long absence takes a channel newest first. The hole lacks
+    /// every row from `all_from` (its catch-up's newest watermark) up to `top` (our
+    /// clock when it turned), so the device vouches only from `top` until the fill comes
+    /// down. Both bounds are ours, never a page's. Never over a clear's floor or another
+    /// hole. Whether it opened.
+    pub fn open_return_hole(&self, server_id: &str, channel_id: &str, all_from: i64, top: i64) -> Result<bool, String> {
+        self.conn
+            .execute(
+                "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from, returned)
+                 SELECT ?1, ?2, ?3, ?4, 1
+                 WHERE ?4 > 0 AND ?4 < ?3
+                   AND NOT EXISTS (SELECT 1 FROM channel_floors WHERE server_id = ?1 AND channel_id = ?2)
+                   AND NOT EXISTS (SELECT 1 FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2)",
+                params![server_id, channel_id, top, all_from],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("Failed to open a return's hole: {e}"))
     }
 
     /// A descending page of our own ask landed (in its transaction, after its rows):
@@ -5328,16 +5763,32 @@ impl MessageStore {
     /// A read error is an error, never a reason it does not know.
     pub fn channel_history_coverage(&self, server_id: &str, channel_id: &str) -> Result<Option<HistoryCoverage>, String> {
         let read = |e: rusqlite::Error| format!("Failed to read where channel history begins: {e}");
-        let Some(held) = self.try_channel_held_from(server_id, channel_id).map_err(read)? else {
+        // A return's hole (A2) lies in the middle, rows held below it: the history still
+        // begins where the other arms say. Only a return's: any other hole is a later start.
+        let middle = self.return_hole_has_rows_below(server_id, channel_id).map_err(read)?;
+        let Some((mark, arm)) = self.held_arm_of(server_id, channel_id, !middle).map_err(read)? else {
             return Ok(None);
         };
-        let reason = match self.held_arm(server_id, channel_id).map_err(read)? {
-            Some((_, keep_window::HeldArm::Keep)) if self.keep_by_retention(server_id, crate::node::frame_auth::now_ms()) => HistoryReason::Retention,
-            Some((_, keep_window::HeldArm::Keep)) => HistoryReason::Window,
-            Some((_, keep_window::HeldArm::Floor)) => HistoryReason::Cleared,
-            _ => HistoryReason::JoinedLater,
+        let held = self.oldest_row_from(server_id, channel_id, mark).map_err(read)?;
+        let reason = match arm {
+            keep_window::HeldArm::Keep if self.keep_by_retention(server_id, crate::node::frame_auth::now_ms()) => HistoryReason::Retention,
+            keep_window::HeldArm::Keep => HistoryReason::Window,
+            keep_window::HeldArm::Floor => HistoryReason::Cleared,
+            keep_window::HeldArm::Hole => HistoryReason::JoinedLater,
         };
         Ok(Some(HistoryCoverage { from: (held != i64::MAX).then_some(held), reason }))
+    }
+
+    /// Whether the channel's hole is a return's with held rows below its floor: a gap in
+    /// the middle (A2).
+    fn return_hole_has_rows_below(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<bool> {
+        self.conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM channel_sync_holes h JOIN channel_messages m
+                     ON m.server_id = h.server_id AND m.channel_id = h.channel_id AND m.timestamp < h.all_from
+                 WHERE h.server_id = ?1 AND h.channel_id = ?2 AND h.all_from IS NOT NULL AND h.returned = 1)",
+            )
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
     }
 
     /// The senders a catch-up ask of a channel names, with their newest rows. A device
@@ -5631,40 +6082,6 @@ impl MessageStore {
                 .map_err(|e| format!("time index: {e}"))
         })?;
         Ok(true)
-    }
-
-    /// A page of a public channel for the guest browser, newest first then
-    /// reversed. Deleted rows never leave: their text is evidence for members
-    /// (Rat Files), not for a stranger who was never there.
-    pub fn get_visible_channel_messages_before(
-        &self,
-        server_id: &str,
-        channel_id: &str,
-        before_timestamp: i64,
-        limit: i32,
-    ) -> Result<Vec<StoredChannelMessage>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!(
-                "SELECT {CHANNEL_MSG_COLS}
-                 FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp < ?3
-                   AND hidden_at IS NULL AND {SERVED_CHANNEL_ROW}
-                 ORDER BY timestamp DESC
-                 LIMIT ?4",
-            ))
-            .map_err(|e| format!("Failed to prepare messages_before query: {e}"))?;
-
-        let rows = stmt
-            .query_map(
-                params![server_id, channel_id, before_timestamp, limit],
-                channel_message_from_row,
-            )
-            .map_err(|e| format!("Failed to query messages_before: {e}"))?;
-
-        let mut messages = collect_rows(rows, "messages_before")?;
-        messages.reverse();
-        Ok(messages)
     }
 
     /// Total message count for a channel (for health check comparison).
@@ -6343,6 +6760,9 @@ impl MessageStore {
                  UPDATE files SET viewed_at = NULL, evicted_at = NULL WHERE viewed_at IS NOT NULL OR evicted_at IS NOT NULL;
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
+                 DELETE FROM app_settings WHERE key >= 'lost_restore:' AND key < 'lost_restore;';
+                 DELETE FROM app_settings WHERE key = 'welcome_restore';
+                 DELETE FROM app_settings WHERE key = 'own_phrase_statement';
                  DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
                  DELETE FROM app_settings WHERE key >= 'age_consent:' AND key < 'age_consent;';
                  DELETE FROM image_verdicts;
@@ -6360,6 +6780,38 @@ impl MessageStore {
         self.conn
             .execute_batch("VACUUM;")
             .map_err(|e| format!("Failed to rebuild the scrubbed database: {e}"))
+    }
+
+    /// What a phrase restore drops before it mints a new device beside this database
+    /// (HOL-SEC-217): everything [`Self::scrub_device_secrets`] drops that is the old
+    /// DEVICE's (Olm account and sessions, nonces, MLS identity and groups, its owed
+    /// settlings, restores and marks), never the history, floors or clears, which belong
+    /// to this database on this machine.
+    pub fn forget_device_secrets(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "PRAGMA secure_delete = ON;
+                 DELETE FROM olm_account;
+                 DELETE FROM olm_sessions;
+                 DELETE FROM olm_session_floors;
+                 DELETE FROM olm_read_marks;
+                 DELETE FROM live_frame_nonces;
+                 DELETE FROM mls_identity;
+                 DELETE FROM mls_storage;
+                 DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
+                 DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
+                 DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
+                 DELETE FROM app_settings WHERE key >= 'lost_restore:' AND key < 'lost_restore;';
+                 DELETE FROM app_settings WHERE key = 'welcome_restore';
+                 DELETE FROM app_settings WHERE key = 'own_phrase_statement';
+                 DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
+                 DELETE FROM app_settings WHERE key >= 'age_consent:' AND key < 'age_consent;';
+                 DELETE FROM image_verdicts;",
+            )
+            .map_err(|e| format!("Failed to forget the old device's secrets: {e}"))?;
+        self.conn
+            .execute_batch("VACUUM;")
+            .map_err(|e| format!("Failed to rebuild the database: {e}"))
     }
 
     /// Delete the persisted MLS identity, used when a linked sibling detects it
@@ -7670,10 +8122,7 @@ impl MessageStore {
             return Ok(false); // Message not found.
         };
 
-        // Every edit is signed with its own time, so an older one replayed (the
-        // relay holds every plaintext copy, sync serves stale ones) would put back
-        // text its author already replaced (B10).
-        if prev_edit.is_some_and(|prev| edited_at <= prev) {
+        if !edit_supersedes(prev_edit, edited_at) {
             return Ok(false);
         }
         if old_text == new_text {
@@ -7748,6 +8197,16 @@ impl MessageStore {
         signature: Option<&str>,
         public_key: Option<&str>,
     ) -> Result<bool, String> {
+        let place: Option<(String, String)> = self.conn
+            .query_row(
+                "SELECT server_id, channel_id FROM channel_messages WHERE message_id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if place.is_some_and(|(s, c)| channel_mid_refused(message_id, sender_id, &s, &c)) {
+            return Ok(false);
+        }
         self.conn
             .execute(
                 "UPDATE channel_messages SET sender_id = ?1, is_mine = ?2, signature = ?3, public_key = ?4 WHERE message_id = ?5",
@@ -7896,6 +8355,14 @@ impl MessageStore {
     }
 
     /// `hidden_at` of a channel message row (`None` = visible or no such row).
+    /// When a channel row was last edited (`None`: never, or no such row).
+    pub fn get_channel_message_edited_at(&self, message_id: &str) -> Option<i64> {
+        self.conn
+            .query_row("SELECT edited_at FROM channel_messages WHERE message_id = ?1", params![message_id], |row| row.get(0))
+            .ok()
+            .flatten()
+    }
+
     pub fn get_channel_message_hidden_at(&self, message_id: &str) -> Option<i64> {
         self.conn
             .query_row(
@@ -8626,8 +9093,8 @@ impl MessageStore {
                 "INSERT INTO pending_server_joins
                     (server_id, requested_at, nsfw_confirmed, twitch_proof_json,
                      state, reason, last_deposited_at, created_at, key_package, owner_pin,
-                     join_key, reply_secret)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     join_key, reply_secret, left_at, next_ask_at, wait_step)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(server_id) DO UPDATE SET
                     requested_at      = excluded.requested_at,
                     nsfw_confirmed    = excluded.nsfw_confirmed,
@@ -8638,7 +9105,10 @@ impl MessageStore {
                     key_package       = excluded.key_package,
                     owner_pin         = excluded.owner_pin,
                     join_key          = excluded.join_key,
-                    reply_secret      = excluded.reply_secret",
+                    reply_secret      = excluded.reply_secret,
+                    left_at           = excluded.left_at,
+                    next_ask_at       = excluded.next_ask_at,
+                    wait_step         = excluded.wait_step",
                 params![
                     row.server_id,
                     row.requested_at,
@@ -8652,6 +9122,9 @@ impl MessageStore {
                     row.owner_pin,
                     row.join_key,
                     row.reply_secret,
+                    row.left_at,
+                    row.next_ask_at,
+                    row.wait_step,
                 ],
             )
             .map_err(|e| format!("Failed to upsert pending join: {e}"))?;
@@ -8673,7 +9146,7 @@ impl MessageStore {
             .prepare(
                 "SELECT server_id, requested_at, nsfw_confirmed, twitch_proof_json,
                         state, reason, last_deposited_at, created_at, key_package, owner_pin,
-                        join_key, reply_secret
+                        join_key, reply_secret, left_at, next_ask_at, wait_step
                  FROM pending_server_joins ORDER BY requested_at DESC",
             )
             .map_err(|e| format!("Failed to prepare pending join query: {e}"))?;
@@ -8692,6 +9165,9 @@ impl MessageStore {
                     owner_pin: row.get(9)?,
                     join_key: row.get(10)?,
                     reply_secret: row.get(11)?,
+                    left_at: row.get(12)?,
+                    next_ask_at: row.get(13)?,
+                    wait_step: row.get(14)?,
                 })
             })
             .map_err(|e| format!("Failed to query pending joins: {e}"))?;
@@ -9349,7 +9825,9 @@ impl MessageStore {
             )
             .ok()?;
         let now = now_ms_for_verdicts();
-        if row.0 != 3 && now - row.1 > DAY_MS {
+        // Codes 3 and 5 (image_gate's timed-out and died-twice holds) are judged by
+        // their stamp, so the recency touch must never move it.
+        if !matches!(row.0, 3 | 5) && now - row.1 > DAY_MS {
             let _ = self.conn.execute(
                 "UPDATE image_verdicts SET checked_at = ?2 WHERE hash = ?1",
                 params![hash, now],
@@ -9390,6 +9868,11 @@ impl MessageStore {
     }
 
     /// Drop a verdict row: a check that said nothing about the bytes (no slot).
+    #[cfg(test)]
+    pub(crate) fn backdate_image_verdict_for_test(&self, hash: &str, checked_at: i64) {
+        let _ = self.conn.execute("UPDATE image_verdicts SET checked_at = ?2 WHERE hash = ?1", params![hash, checked_at]);
+    }
+
     pub fn forget_image_verdict(&self, hash: &str) {
         let _ = self.conn.execute("DELETE FROM image_verdicts WHERE hash = ?1", params![hash]);
     }
@@ -10374,22 +10857,58 @@ impl MessageStore {
         json.and_then(|s| serde_json::from_str(&s).ok())
     }
 
-    /// Persist the ShareRef of a share-backed file. Kept out of `insert_file_metadata`
-    /// so a re-arriving header without one never blanks a stored ShareRef.
-    pub fn set_file_share_ref(
-        &self,
-        file_id: &str,
-        share_ref: &crate::node::ShareRef,
-    ) -> Result<(), String> {
-        let json = serde_json::to_string(share_ref)
-            .map_err(|e| format!("Failed to serialize share ref: {e}"))?;
-        self.conn
-            .execute(
-                "UPDATE files SET share_ref_json = ?2 WHERE file_id = ?1",
-                params![file_id, json],
-            )
-            .map_err(|e| format!("Failed to set share ref: {e}"))?;
-        Ok(())
+    /// The blob refs 0.15 (W2) kept opaque, each as (file id, ref JSON, supplying device),
+    /// for `blob_ref::ingest_held_refs` to judge once. Empty on a database 0.15 never opened.
+    pub(crate) fn held_blob_refs(&self) -> Vec<(String, zeroize::Zeroizing<String>, String)> {
+        let Ok(mut st) = self.conn.prepare(
+            "SELECT file_id, held_blob_ref, COALESCE(held_blob_from, '') FROM files WHERE held_blob_ref IS NOT NULL",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, zeroize::Zeroizing::new(r.get::<_, String>(1)?), r.get::<_, String>(2)?)))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    /// Erase `fid`'s held 0.15 ref (it carries the file's key) and its node-pinned mark, with
+    /// the freed pages zeroed. A no-op on a database 0.15 never opened.
+    pub(crate) fn clear_held_blob_ref(&self, fid: &str) -> Result<(), String> {
+        self.with_secure_delete(|conn| erase_held_blob_ref(conn, fid))
+            .map_err(|e| format!("Failed to clear a held blob ref: {e}"))
+    }
+
+    /// Bind a ref 0.15 held ([`Self::set_file_blob`]'s rule), mark its card node-only when it is
+    /// over `node_only_over`, and erase the held copy, in ONE transaction: a crash leaves all
+    /// three or none. A card already holding exactly this ref (still pinned as the rule says)
+    /// counts as bound, so a re-run heals its mark rather than dropping it. `Ok(false)` = it
+    /// binds nothing (the held copy is erased all the same).
+    pub(crate) fn bind_held_blob_ref(&self, b: &BlobBind<'_>, node_only_over: u64) -> Result<bool, String> {
+        self.with_secure_delete(|conn| {
+            in_write_tx(conn, |conn| {
+                let bound = conn.execute(
+                    &format!("UPDATE files SET blob_json = ?1 WHERE {SET_FILE_BLOB_RULE} AND (blob_json IS NULL OR blob_json = ?1)"),
+                    params![b.json, b.fid, b.size as i64, b.mid, b.author, b.pin, b.local_master, b.from_author as i64],
+                ).map_err(|e| e.to_string())? > 0;
+                if bound {
+                    conn.execute(
+                        "UPDATE files SET node_only = 1 WHERE file_id = ?1 AND context_type = 'dm' AND size_bytes > ?2",
+                        params![b.fid, node_only_over as i64],
+                    ).map_err(|e| e.to_string())?;
+                }
+                erase_held_blob_ref(conn, b.fid)?;
+                Ok(bound)
+            })
+        })
+        .map_err(|e| format!("Failed to bind a held blob ref: {e}"))
+    }
+
+    /// Run `body` with `secure_delete` on (freed pages zeroed), then put the setting back.
+    fn with_secure_delete<T>(&self, body: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        let secure: i64 = self.conn.query_row("PRAGMA secure_delete", [], |r| r.get(0)).unwrap_or(0);
+        let _ = self.conn.execute_batch("PRAGMA secure_delete = ON;");
+        let done = body(&self.conn);
+        let _ = self.conn.execute_batch(&format!("PRAGMA secure_delete = {secure};"));
+        done
     }
 
     /// Keep a received blob ref, in ONE statement (the app and the push fetch share the DB):
@@ -10398,14 +10917,7 @@ impl MessageStore {
     /// (not hidden) pins exactly this ref, or, before any row exists, when the author supplies it.
     pub(crate) fn set_file_blob(&self, b: &BlobBind<'_>) -> Result<bool, String> {
         let n = self.conn.execute(
-            "UPDATE files SET blob_json = ?1
-              WHERE file_id = ?2 AND context_type = 'dm'
-                AND blob_json IS NULL AND blob_dead IS NULL AND expired_at IS NULL
-                AND size_bytes = ?3 AND message_id = ?4 AND sender_id = ?5
-                AND (EXISTS (SELECT 1 FROM messages m
-                              WHERE m.message_id = ?4 AND m.blob_pin = ?6 AND m.hidden_at IS NULL
-                                AND ((m.is_mine = 1 AND ?5 = ?7) OR (m.is_mine = 0 AND m.peer_id = ?5)))
-                     OR (?8 = 1 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?4)))",
+            &format!("UPDATE files SET blob_json = ?1 WHERE {SET_FILE_BLOB_RULE} AND blob_json IS NULL"),
             params![b.json, b.fid, b.size as i64, b.mid, b.author, b.pin, b.local_master, b.from_author as i64],
         ).map_err(|e| format!("Failed to set blob ref: {e}"))?;
         Ok(n > 0)
@@ -10437,7 +10949,7 @@ impl MessageStore {
               WHERE file_id = ?1 AND context_type = 'dm' AND blob_json IS NOT NULL
                 AND blob_dead IS NULL AND expired_at IS NULL AND message_id IS NOT NULL",
             params![fid],
-            |r| Ok(BlobCandidate { json: r.get(0)?, size: r.get::<_, i64>(1)? as u64, mid: r.get(2)?, author: r.get(3)? }),
+            |r| Ok(BlobCandidate { json: zeroize::Zeroizing::new(r.get(0)?), size: r.get::<_, i64>(1)? as u64, mid: r.get(2)?, author: r.get(3)? }),
         ).ok()
     }
 
@@ -10493,20 +11005,20 @@ impl MessageStore {
         Ok(ids)
     }
 
-    /// Record that `fid`'s card is node-only: a DM card over `limit` with no Share.
+    /// Record that `fid`'s card is node-only: a DM card over `limit`.
     pub(crate) fn mark_file_node_only(&self, fid: &str, limit: u64) -> Result<bool, String> {
         self.conn.execute(
             "UPDATE files SET node_only = 1 WHERE file_id = ?1 AND context_type = 'dm'
-               AND share_ref_json IS NULL AND size_bytes > ?2",
+               AND size_bytes > ?2",
             params![fid, limit as i64],
         ).map(|n| n > 0).map_err(|e| format!("Failed to mark a node-only card: {e}"))
     }
 
-    /// Whether `fid`'s card was marked node-only and still is one (a DM card over `limit`, no Share).
+    /// Whether `fid`'s card was marked node-only and still is one (a DM card over `limit`).
     pub(crate) fn file_node_only(&self, fid: &str, limit: u64) -> bool {
         self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM files WHERE file_id = ?1 AND node_only = 1 AND context_type = 'dm'
-                AND share_ref_json IS NULL AND size_bytes > ?2)",
+                AND size_bytes > ?2)",
             params![fid, limit as i64],
             |r| r.get::<_, bool>(0),
         ).unwrap_or(false)
@@ -10997,7 +11509,6 @@ impl MessageStore {
             }
         }
         let files_dir = data_root.join("files");
-        let shares_dir = data_root.join("shares");
         // `final_file_path`'s shape: a trailing dot or an empty extension would name
         // another file on Windows.
         let content_name = |id: Option<&str>, ext: Option<&str>| {
@@ -11022,10 +11533,6 @@ impl MessageStore {
             Ok(out)
         };
         let files = read_rows("SELECT rowid, file_id, file_ext, disk_path FROM files WHERE disk_path IS NOT NULL", 3)?;
-        let shares = read_rows(
-            "SELECT rowid, disk_path, save_dir FROM shares WHERE disk_path IS NOT NULL OR save_dir IS NOT NULL",
-            2,
-        )?;
 
         let mut changed = 0u32;
         self.conn.execute_batch("BEGIN").map_err(|e| format!("BEGIN: {e}"))?;
@@ -11061,34 +11568,6 @@ impl MessageStore {
                 };
                 changed += 1;
             }
-            for (rowid, row) in &shares {
-                let foreign_file = row[0].as_ref().is_some_and(|p| {
-                    !p.as_deref().is_some_and(|p| {
-                        let p = Path::new(p);
-                        p.parent() == Some(shares_dir.as_path())
-                            && p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(crate::node::share_handler::is_inert_file_name)
-                    })
-                });
-                if foreign_file {
-                    self.conn
-                        .execute(
-                            "UPDATE shares SET disk_path = NULL, seeding = 0,
-                                 state = CASE WHEN state = 'completed' THEN 'stale' ELSE state END
-                             WHERE rowid = ?1",
-                            params![rowid],
-                        )
-                        .map_err(|e| format!("Failed to reset a share: {e}"))?;
-                    changed += 1;
-                }
-                if row[1].as_ref().is_some_and(|p| p.as_deref().map(Path::new) != Some(shares_dir.as_path())) {
-                    self.conn
-                        .execute("UPDATE shares SET save_dir = NULL WHERE rowid = ?1", params![rowid])
-                        .map_err(|e| format!("Failed to reset a share folder: {e}"))?;
-                    changed += 1;
-                }
-            }
             // Both name a file or folder the user picked on the device that made the
             // database, never one in a content folder here.
             let settings = self
@@ -11096,6 +11575,14 @@ impl MessageStore {
                 .execute("DELETE FROM app_settings WHERE key IN ('ringtone_path', 'share_download_path')", [])
                 .map_err(|e| format!("Failed to forget path settings: {e}"))?;
             changed += settings as u32;
+            // Share downloads saved there: never unsealed from here.
+            if table_exists(&self.conn, "share_unseal_pending") {
+                let noted = self
+                    .conn
+                    .execute("DELETE FROM share_unseal_pending", [])
+                    .map_err(|e| format!("Failed to forget share downloads: {e}"))?;
+                changed += noted as u32;
+            }
             Ok(())
         })();
         match result {
@@ -11292,167 +11779,6 @@ impl MessageStore {
             )
             .map_err(|e| format!("Failed to query content_id: {e}"))
     }
-
-    // -- Hollow Share (Phase 7A) --
-
-    /// Insert or replace a share row, both at create time and when a link is opened
-    /// before its manifest arrives.
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_share(
-        &self,
-        root_hash: &str,
-        file_name: &str,
-        file_ext: &str,
-        mime: &str,
-        total_size: u64,
-        chunk_size: u32,
-        chunk_count: u32,
-        manifest_json: &str,
-        encryption_key: &[u8],
-        share_link: &str,
-        state: &str,
-        seeding: bool,
-        disk_path: Option<&str>,
-        save_dir: Option<&str>,
-        created_at: i64,
-        server_id: Option<&str>,
-        context_type: Option<&str>,
-    ) -> Result<(), String> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO shares (
-                root_hash, file_name, file_ext, mime, total_size, chunk_size, chunk_count,
-                manifest_json, encryption_key, share_link, state, seeding, disk_path, save_dir,
-                bytes_uploaded, created_at, completed_at, server_id, context_type
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
-                COALESCE((SELECT bytes_uploaded FROM shares WHERE root_hash = ?1), 0),
-                ?15,
-                (SELECT completed_at FROM shares WHERE root_hash = ?1),
-                ?16, ?17
-            )",
-            params![
-                root_hash, file_name, file_ext, mime,
-                total_size as i64, chunk_size as i64, chunk_count as i64,
-                manifest_json, encryption_key, share_link, state, seeding as i32,
-                disk_path, save_dir, created_at, server_id, context_type,
-            ],
-        ).map_err(|e| format!("Failed to upsert share: {e}"))?;
-        Ok(())
-    }
-
-    /// Update only the save_dir for a share.
-    pub fn set_share_save_dir(&self, root_hash: &str, save_dir: &str) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET save_dir = ?2 WHERE root_hash = ?1",
-            params![root_hash, save_dir],
-        ).map_err(|e| format!("Failed to set save_dir: {e}"))?;
-        Ok(())
-    }
-
-    pub fn load_share(&self, root_hash: &str) -> Result<Option<StoredShare>, String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT root_hash, file_name, file_ext, mime, total_size, chunk_size, chunk_count,
-                    manifest_json, encryption_key, share_link, state, seeding, disk_path,
-                    bytes_uploaded, created_at, completed_at, save_dir, server_id, context_type
-             FROM shares WHERE root_hash = ?1",
-        ).map_err(|e| format!("Failed to prepare load_share: {e}"))?;
-        let mut rows = stmt.query(params![root_hash])
-            .map_err(|e| format!("Failed to query share: {e}"))?;
-        if let Some(row) = rows.next().map_err(|e| format!("Row error: {e}"))? {
-            Ok(Some(stored_share_from_row(row)?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub fn load_shares(&self) -> Result<Vec<StoredShare>, String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT root_hash, file_name, file_ext, mime, total_size, chunk_size, chunk_count,
-                    manifest_json, encryption_key, share_link, state, seeding, disk_path,
-                    bytes_uploaded, created_at, completed_at, save_dir, server_id, context_type
-             FROM shares ORDER BY created_at DESC",
-        ).map_err(|e| format!("Failed to prepare load_shares: {e}"))?;
-        let mut rows = stmt.query([])
-            .map_err(|e| format!("Failed to query shares: {e}"))?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(|e| format!("Row error: {e}"))? {
-            out.push(stored_share_from_row(row)?);
-        }
-        Ok(out)
-    }
-
-    pub fn mark_share_complete(&self, root_hash: &str, disk_path: &str, completed_at: i64) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET state = 'completed', disk_path = ?2, completed_at = ?3 WHERE root_hash = ?1",
-            params![root_hash, disk_path, completed_at],
-        ).map_err(|e| format!("Failed to mark share complete: {e}"))?;
-        Ok(())
-    }
-
-    pub fn update_share_disk_path(&self, root_hash: &str, disk_path: &str) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET disk_path = ?2 WHERE root_hash = ?1",
-            params![root_hash, disk_path],
-        ).map_err(|e| format!("Failed to update share disk_path: {e}"))?;
-        Ok(())
-    }
-
-    pub fn set_share_state(&self, root_hash: &str, state: &str) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET state = ?2 WHERE root_hash = ?1",
-            params![root_hash, state],
-        ).map_err(|e| format!("Failed to set share state: {e}"))?;
-        Ok(())
-    }
-
-    pub fn set_share_seeding(&self, root_hash: &str, seeding: bool) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET seeding = ?2 WHERE root_hash = ?1",
-            params![root_hash, seeding as i32],
-        ).map_err(|e| format!("Failed to set share seeding: {e}"))?;
-        Ok(())
-    }
-
-    pub fn add_share_bytes_uploaded(&self, root_hash: &str, delta: u64) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE shares SET bytes_uploaded = bytes_uploaded + ?2 WHERE root_hash = ?1",
-            params![root_hash, delta as i64],
-        ).map_err(|e| format!("Failed to add share bytes_uploaded: {e}"))?;
-        Ok(())
-    }
-
-    pub fn delete_share(&self, root_hash: &str) -> Result<(), String> {
-        self.conn.execute(
-            "DELETE FROM share_chunks WHERE root_hash = ?1",
-            params![root_hash],
-        ).map_err(|e| format!("Failed to delete share_chunks row: {e}"))?;
-        self.conn.execute(
-            "DELETE FROM shares WHERE root_hash = ?1",
-            params![root_hash],
-        ).map_err(|e| format!("Failed to delete share row: {e}"))?;
-        Ok(())
-    }
-
-    pub fn save_chunk_bitmap(&self, root_hash: &str, bitmap: &[u8], updated_at: i64) -> Result<(), String> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO share_chunks (root_hash, bitmap_blob, updated_at) VALUES (?1, ?2, ?3)",
-            params![root_hash, bitmap, updated_at],
-        ).map_err(|e| format!("Failed to save chunk bitmap: {e}"))?;
-        Ok(())
-    }
-
-    pub fn load_chunk_bitmap(&self, root_hash: &str) -> Result<Option<Vec<u8>>, String> {
-        self.conn
-            .query_row(
-                "SELECT bitmap_blob FROM share_chunks WHERE root_hash = ?1",
-                params![root_hash],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(format!("Failed to load chunk bitmap: {other}")),
-            })
-    }
 }
 
 /// A recorded identity event for a contact. `kind` is one of the
@@ -11483,7 +11809,8 @@ pub struct PendingJoinRow {
     pub requested_at: i64,
     pub nsfw_confirmed: bool,
     pub twitch_proof_json: Option<String>,
-    /// `pending` (still waiting) or `rejected` (a member said no).
+    /// `pending` (still waiting), `rejected` (a member said no) or `leaving` (our leave
+    /// waits for it to land; no tile shows it).
     pub state: String,
     /// The reject reason string; empty while pending.
     pub reason: String,
@@ -11501,6 +11828,29 @@ pub struct PendingJoinRow {
     pub join_key: Option<String>,
     /// Our reply key's secret half, hex: answers to the parked copy are sealed to it.
     pub reply_secret: Option<String>,
+    /// Unix MILLISECONDS of our leave, for a `leaving` row; 0 otherwise.
+    pub left_at: i64,
+    /// Unix MILLISECONDS before which a parked join sends no live ask; 0 = no wait.
+    pub next_ask_at: i64,
+    /// Unanswered waits in a row, which double the next.
+    pub wait_step: i64,
+}
+
+/// The row state of a join our leave waits on.
+pub const LEAVING_JOIN_STATE: &str = "leaving";
+/// The same, once an answer to it came in.
+pub const LEAVING_ANSWERED_JOIN_STATE: &str = "leaving-answered";
+
+impl PendingJoinRow {
+    /// Whether our leave waits on this join.
+    pub fn is_leaving(&self) -> bool {
+        self.state == LEAVING_JOIN_STATE || self.state == LEAVING_ANSWERED_JOIN_STATE
+    }
+
+    /// Whether the strip shows a tile for it: never for a join the user left.
+    pub fn shows_tile(&self) -> bool {
+        !self.is_leaving()
+    }
 }
 
 /// Persisted conference room (host-local; reports/shipped/voice-and-media/CONFERENCES_PLAN.md).
@@ -11519,53 +11869,6 @@ pub struct ConferenceRow {
     pub co_hosts: String,
     pub broadcast_mode: bool,
     pub created_at: i64,
-}
-
-/// Persisted share row.
-pub struct StoredShare {
-    pub root_hash: String,
-    pub file_name: String,
-    pub file_ext: String,
-    pub mime: String,
-    pub total_size: u64,
-    pub chunk_size: u32,
-    pub chunk_count: u32,
-    pub manifest_json: String,
-    pub encryption_key: Vec<u8>,
-    pub share_link: String,
-    pub state: String,
-    pub seeding: bool,
-    pub disk_path: Option<String>,
-    pub bytes_uploaded: u64,
-    pub created_at: i64,
-    pub completed_at: Option<i64>,
-    pub save_dir: Option<String>,
-    pub server_id: Option<String>,
-    pub context_type: Option<String>,
-}
-
-fn stored_share_from_row(row: &rusqlite::Row<'_>) -> Result<StoredShare, String> {
-    Ok(StoredShare {
-        root_hash:      row.get(0).map_err(|e| format!("col 0: {e}"))?,
-        file_name:      row.get(1).map_err(|e| format!("col 1: {e}"))?,
-        file_ext:       row.get(2).map_err(|e| format!("col 2: {e}"))?,
-        mime:           row.get(3).map_err(|e| format!("col 3: {e}"))?,
-        total_size:     row.get::<_, i64>(4).map_err(|e| format!("col 4: {e}"))? as u64,
-        chunk_size:     row.get::<_, i64>(5).map_err(|e| format!("col 5: {e}"))? as u32,
-        chunk_count:    row.get::<_, i64>(6).map_err(|e| format!("col 6: {e}"))? as u32,
-        manifest_json:  row.get(7).map_err(|e| format!("col 7: {e}"))?,
-        encryption_key: row.get(8).map_err(|e| format!("col 8: {e}"))?,
-        share_link:     row.get(9).map_err(|e| format!("col 9: {e}"))?,
-        state:          row.get(10).map_err(|e| format!("col 10: {e}"))?,
-        seeding:        row.get::<_, i32>(11).map_err(|e| format!("col 11: {e}"))? != 0,
-        disk_path:      row.get::<_, Option<String>>(12).map_err(|e| format!("col 12: {e}"))?,
-        bytes_uploaded: row.get::<_, i64>(13).map_err(|e| format!("col 13: {e}"))? as u64,
-        created_at:     row.get(14).map_err(|e| format!("col 14: {e}"))?,
-        completed_at:   row.get::<_, Option<i64>>(15).map_err(|e| format!("col 15: {e}"))?,
-        save_dir:       row.get::<_, Option<String>>(16).map_err(|e| format!("col 16: {e}"))?,
-        server_id:      row.get::<_, Option<String>>(17).unwrap_or(None),
-        context_type:   row.get::<_, Option<String>>(18).unwrap_or(None),
-    })
 }
 
 #[cfg(test)]
@@ -11763,6 +12066,39 @@ mod tests {
         assert!(store.load_live_frame_nonces(0, i64::MAX).unwrap().is_empty(), "a copy carried this device's live frame nonces");
     }
 
+    /// HOL-SEC-217: a phrase restore minting a device beside this database drops what
+    /// was the old device's, and keeps what belongs to the database: its history, the
+    /// floors and clears this machine made, and other settings.
+    #[test]
+    fn forget_device_secrets_keeps_history_and_clears() {
+        let store = mem_store();
+        store.save_olm_account("{\"old\":1}").unwrap();
+        store.save_olm_read_mark("peer", 5).unwrap();
+        assert!(store.insert_live_frame_nonce("peer", &[1; 16], i64::MAX, "peer", false).unwrap());
+        store.save_mls_identity(b"signer", b"credential", b"storage").unwrap();
+        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
+            store.save_setting(key, "x").unwrap();
+        }
+        store.save_setting("theme", "dark").unwrap();
+        store.record_image_verdict("h", 1, 1).unwrap();
+        store.clear_history_in(Some("srv"), &[("srv".into(), "chan".into())], 1_000).unwrap();
+        let floor = store.channel_floor("srv", "chan");
+        assert!(floor.is_some(), "precondition: a clear made a floor");
+
+        store.forget_device_secrets().unwrap();
+
+        assert!(store.load_olm_account().unwrap().is_none(), "the old device's Olm account stayed");
+        assert!(store.load_olm_read_marks().unwrap().is_empty());
+        assert!(store.load_live_frame_nonces(0, i64::MAX).unwrap().is_empty());
+        assert!(store.load_mls_identity().unwrap().is_none(), "the old device's MLS identity stayed");
+        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
+            assert_eq!(store.load_setting(key).unwrap(), None, "{key} stayed");
+        }
+        assert_eq!(store.image_verdict("h", 1), None);
+        assert_eq!(store.load_setting("theme").unwrap().as_deref(), Some("dark"), "a setting of the database went");
+        assert_eq!(store.channel_floor("srv", "chan"), floor, "the floor this machine cleared to went");
+    }
+
     /// Overlay images and rail blobs never share a row: the same bytes held as both
     /// are two rows, and deleting one leaves the other.
     #[test]
@@ -11777,34 +12113,6 @@ mod tests {
         assert!(store.has_emote_blob("h").unwrap(), "deleting the overlay image leaves the emote");
         assert!(!store.has_overlay_blob("h").unwrap());
         assert_eq!(store.load_overlay_blob("h").unwrap(), None);
-    }
-
-    /// D6: a guest's store is shared memory: every open sees the same rows while one
-    /// connection holds it, and nothing of it outlives the last one.
-    #[test]
-    fn a_guest_store_lives_in_memory_only_while_held() {
-        let path = guest_store_path("test-held");
-        let key = "ab".repeat(32);
-        let keeper = MessageStore::open(&path, &key).unwrap();
-        MessageStore::open(&path, &key).unwrap()
-            .insert_channel_message("s", "c", "al", "hi", false, 1, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE)
-            .unwrap();
-        assert!(MessageStore::open(&path, &key).unwrap().channel_message_exists("m1"), "seen by the next open");
-        drop(keeper);
-        assert!(!MessageStore::open(&path, &key).unwrap().channel_message_exists("m1"), "gone with the last connection");
-        assert!(!std::path::Path::new("test-held").exists(), "never a file");
-    }
-
-    /// C9: the guest browser's pages never carry a deleted message.
-    #[test]
-    fn guest_pages_leave_deleted_messages_out() {
-        let store = mem_store();
-        for (mid, ts) in [("kept", 1_000), ("deleted", 2_000)] {
-            store.insert_channel_message("s", "c", "al", mid, false, ts, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
-        }
-        store.set_channel_message_hidden("deleted", 3_000).unwrap();
-        let page = store.get_visible_channel_messages_before("s", "c", i64::MAX, 50).unwrap();
-        assert_eq!(page.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["kept"]);
     }
 
     /// Call records come back per conversation, oldest first, and a second write
@@ -12214,7 +12522,7 @@ mod tests {
         let store = mem_store();
         let convo = "friend_master";
         store.insert(convo, "old", true, DAY_MS, None, None, Some("a"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
-        let empty = |from, until| crate::node::types::GapDigest { from, until, days: Vec::new() };
+        let empty = |from, until| crate::node::types::GapDigest { rows_from: None, from, until, days: Vec::new() };
         let too_wide = empty(0, SYNC_GAP_MAX_SPAN_MS + 2 * DAY_MS);
         assert!(store.get_dm_gap_messages(convo, &too_wide, false, 200).unwrap().is_empty());
         assert!(store.get_dm_gap_messages(convo, &empty(5, 5), false, 200).unwrap().is_empty());
@@ -12793,7 +13101,7 @@ mod fs_review_tests {
             .insert("friend", "dm burst-1", false, TS, Some("sig1"), Some("pk"), Some("burst-1"), None, Some("file-1"), None, None, crate::storage::messages::RowV4::NONE)
             .expect("first DM");
         let merged = store
-            .reconcile_dm_by_timestamp("friend", false, "dm burst-2", TS, None, Some("sig2"), Some("pk"), &extras("burst-2"))
+            .reconcile_dm_by_timestamp("", "friend", false, "dm burst-2", TS, None, Some("sig2"), Some("pk"), &extras("burst-2"))
             .expect("reconcile");
         assert!(store.dm_message_exists("burst-1"), "the first DM was overwritten by a different message");
         assert!(!merged, "a distinct same-millisecond DM was reconciled into another message's row");
@@ -12816,7 +13124,7 @@ mod fs_review_tests {
             album: None, blob_pin: None, ext: None
         };
         let merged = store
-            .reconcile_dm_by_timestamp("friend", false, "hello", TS, None, Some("sig"), Some("pk"), &item)
+            .reconcile_dm_by_timestamp("", "friend", false, "hello", TS, None, Some("sig"), Some("pk"), &item)
             .expect("reconcile");
         assert!(merged, "the mid-less row must take its synced copy instead of a duplicate");
         let rows = store.load_all_dm_messages("friend").expect("rows");
@@ -12842,10 +13150,10 @@ mod fs_review_tests {
             .insert("friend", "ours", true, TS + 1, Some("sig-b"), Some("pk-b"), None, None, None, None, None, crate::storage::messages::RowV4::NONE)
             .expect("our DM");
         let ours_onto_theirs = store
-            .reconcile_dm_by_timestamp("friend", true, "mine", TS, None, Some("sig"), Some("pk"), &extras("m-ours"))
+            .reconcile_dm_by_timestamp("", "friend", true, "mine", TS, None, Some("sig"), Some("pk"), &extras("m-ours"))
             .expect("reconcile");
         let theirs_onto_ours = store
-            .reconcile_dm_by_timestamp("friend", false, "yours", TS + 1, None, Some("sig"), Some("pk"), &extras("m-theirs"))
+            .reconcile_dm_by_timestamp("", "friend", false, "yours", TS + 1, None, Some("sig"), Some("pk"), &extras("m-theirs"))
             .expect("reconcile");
         assert!(!ours_onto_theirs && !theirs_onto_ours, "a reconcile crossed directions");
         let texts: Vec<String> = store.load_all_dm_messages("friend").expect("rows").into_iter().map(|m| m.text).collect();
@@ -12977,15 +13285,6 @@ mod md_link_paths {
         }
         store.conn.execute("UPDATE files SET disk_path = X'00' WHERE file_id = 'aa11'", []).unwrap();
         store.conn.execute("UPDATE files SET file_ext = X'01' WHERE file_id = 'bb22'", []).unwrap();
-        let shared = root.join("shares").join("doc.pdf");
-        store
-            .upsert_share(
-                &"aa".repeat(32), "doc", "pdf", "application/pdf", 6, 6, 1, "{}", &[7u8; 32], "link", "completed", true,
-                Some(shared.to_str().unwrap()), Some(root.join("shares").to_str().unwrap()), 1000, None, None,
-            )
-            .unwrap();
-        store.conn.execute("UPDATE shares SET disk_path = X'00', save_dir = X'01'", []).unwrap();
-
         store.forget_foreign_paths(&root).unwrap();
         let kind = |id: &str| -> String {
             store.conn.query_row("SELECT typeof(disk_path) FROM files WHERE file_id = ?1", [id], |r| r.get(0)).unwrap()
@@ -12993,19 +13292,11 @@ mod md_link_paths {
         assert_eq!(kind("aa11"), "null", "a path that is not text was kept");
         assert_eq!(kind("bb22"), "null", "a row whose extension is not text kept its path");
         assert_eq!(kind("cc33"), "text", "a readable path of our own was dropped");
-        let share: (String, String, i64) = store
-            .conn
-            .query_row("SELECT typeof(disk_path), typeof(save_dir), seeding FROM shares", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap();
-        assert_eq!(share, ("null".into(), "null".into(), 0), "a share kept a path that is not text");
     }
 
-    /// Our content folder under another file's name is not ours, and a share is ours
-    /// only in `shares/`, never as a file elsewhere under the root.
+    /// Our content folder under another file's name is not ours.
     #[test]
-    fn a_path_under_another_files_name_or_outside_shares_is_forgotten() {
+    fn a_path_under_another_files_name_is_forgotten() {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let root = tmp.path().join("ours");
         std::fs::create_dir_all(root.join("files")).unwrap();
@@ -13018,24 +13309,57 @@ mod md_link_paths {
             )
             .unwrap();
         store.mark_file_complete("dd44", root.join("files").join("aa11.png").to_str().unwrap()).unwrap();
-        let share = |hash: &str, path: &std::path::Path| {
-            store
-                .upsert_share(
-                    hash, "doc", "pdf", "application/pdf", 6, 6, 1, "{}", &[7u8; 32], "link", "completed", true,
-                    Some(path.to_str().unwrap()), None, 1000, None, None,
-                )
-                .unwrap();
-        };
-        share(&"aa".repeat(32), &root.join("messages.db"));
-        share(&"bb".repeat(32), &root.join("shares").join("doc.pdf"));
-
         store.forget_foreign_paths(&root).unwrap();
         let f = store.get_file_metadata("dd44").unwrap().unwrap();
         assert_eq!(f.disk_path, None, "a row kept another file's bytes");
-        let outside = store.load_share(&"aa".repeat(32)).unwrap().unwrap();
-        assert_eq!((outside.disk_path, outside.seeding), (None, false), "a share serves the database");
-        let inside = store.load_share(&"bb".repeat(32)).unwrap().unwrap();
-        assert!(inside.disk_path.is_some() && inside.seeding, "a share in its own folder was dropped");
+    }
+
+    /// Hollow Share is gone: a database a sharing build left loses the share rows
+    /// (link keys, paths) and every file's share reference, and its file rows still load.
+    #[test]
+    fn an_old_database_loses_its_shares_and_keeps_its_files() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("messages.db");
+        let key = "ac".repeat(32);
+        {
+            let store = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
+            store
+                .insert_file_metadata(
+                    "big1", "big.bin", "bin", "application/octet-stream", 40_000_000, 0, false, None, None, None,
+                    "dm", "friend", "friend", false, 1000, None, None, None,
+                )
+                .unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "CREATE TABLE shares (root_hash TEXT PRIMARY KEY, encryption_key BLOB NOT NULL, disk_path TEXT, save_dir TEXT);
+                     INSERT INTO shares VALUES ('aa', X'0707', '/home/u/shares/big.bin', NULL);
+                     INSERT INTO shares VALUES ('abababababababababababababababababababababababababababababababab', X'0707', NULL, '/home/u/Downloads');
+                     CREATE TABLE share_chunks (root_hash TEXT PRIMARY KEY, bitmap_blob BLOB NOT NULL, updated_at INTEGER NOT NULL);
+                     INSERT INTO share_chunks VALUES ('aa', X'ff', 1);
+                     UPDATE files SET share_ref_json = '{\"root_hash\":\"aa\",\"key\":\"cd\"}' WHERE file_id = 'big1';",
+                )
+                .unwrap();
+        }
+        let store = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
+        // The schema runs once per process per path: the updated app's first open.
+        MessageStore::init_schema(&store.conn).unwrap();
+        assert!(!table_exists(&store.conn, "shares") && !table_exists(&store.conn, "share_chunks"), "a share table survived");
+        let kept: Option<String> =
+            store.conn.query_row("SELECT share_ref_json FROM files WHERE file_id = 'big1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, None, "a file kept its share reference");
+        let f = store.get_file_metadata("big1").unwrap().expect("the file row still loads");
+        assert_eq!((f.file_name.as_str(), f.size_bytes), ("big.bin", 40_000_000));
+        // HOL-SEC-270: what each share saved is noted for unsealing before its row goes.
+        let mut noted: Vec<(String, bool)> = store.share_unseals_pending().into_iter().map(|n| (n.path, n.partial)).collect();
+        noted.sort();
+        let partial = std::path::Path::new("/home/u/Downloads").join(format!("{}.partial", "ab".repeat(32)));
+        let mut want = vec![("/home/u/shares/big.bin".to_string(), false), (partial.to_string_lossy().into_owned(), true)];
+        want.sort();
+        assert_eq!(noted, want, "a share download was forgotten with its row");
+        // An imported database's notes name another device's folders: never unsealed here.
+        store.forget_foreign_paths(tmp.path()).unwrap();
+        assert!(store.share_unseals_pending().is_empty(), "an imported database's share downloads stayed noted");
     }
 }
 
@@ -13637,30 +13961,6 @@ mod w2c_storage {
         assert_eq!(store.count_channel_messages("srv", "ch"), 4);
     }
 
-    /// HOL-SEC-241: the public answer a member serves a guest
-    /// (`get_visible_channel_messages_before`) carries no id-less row either; a fixed
-    /// guest refuses them, so a page of them reads as empty and "Load more" re-asks it.
-    #[test]
-    fn sec241_the_guest_answer_serves_no_id_less_row() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let store = file_store(tmp.path());
-        assert_eq!(post(&store, "ch", "alice", 1_000, "keyed", "m1"), 1);
-        store
-            .conn
-            .execute(
-                "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp) VALUES ('srv', 'ch', 'x', 'legacy', 0, 2000)",
-                [],
-            )
-            .unwrap();
-        let ids: Vec<Option<String>> = store
-            .get_visible_channel_messages_before("srv", "ch", i64::MAX, 50)
-            .unwrap()
-            .into_iter()
-            .map(|m| m.message_id)
-            .collect();
-        assert_eq!(ids, vec![Some("m1".to_string())], "an id-less row rode the guest answer");
-    }
-
     /// HOL-SEC-241: a held row with an EMPTY id (a pre-fix copy a modified client sent; the
     /// unique index keys it, so at most one) is served, digested and counted by no read
     /// another device gets: one predicate with the ingest rule, which refuses it.
@@ -13688,7 +13988,6 @@ mod w2c_storage {
         assert_eq!(ids(early.get_channel_messages_since_per_sender("srv", "ch", &marks, 200).unwrap()), keyed("m1"), "an empty id rode a per-sender early read");
         let page = early.channel_page_before("srv", "ch", 0, None, 10, usize::MAX, &|_: &StoredChannelMessage| 1).unwrap();
         assert_eq!(ids(page.rows), keyed("m1"), "an empty id rode a newest-first page");
-        assert_eq!(ids(early.get_visible_channel_messages_before("srv", "ch", i64::MAX, 50).unwrap()), keyed("m1"), "an empty id rode the guest answer");
         assert_eq!(early.count_channel_messages_since("srv", "ch", 0).unwrap(), 1, "an empty id counted toward a page");
         assert_eq!(early.count_channel_messages_since_per_sender("srv", "ch", &marks).unwrap(), 1, "an empty id counted toward a per-sender page");
 
@@ -14680,7 +14979,7 @@ mod w2c_round2 {
         post(&holder, "alice", "after", floor + 5_000);
         let past = marks(&[("alice", floor + 5_000)]);
         let with_gap = |from: i64| {
-            let gap = crate::node::types::GapDigest { from, until: floor + 10_000, days: Vec::new() };
+            let gap = crate::node::types::GapDigest { rows_from: None, from, until: floor + 10_000, days: Vec::new() };
             let (env, _) = build_channel_sync_batch(&holder, "srv", "ch", 0, &past, Some(&gap), false, None, Default::default()).unwrap();
             let MessageEnvelope::ChannelSyncBatch { messages, has_more, .. } = env else { panic!("a batch") };
             Page::of(has_more, None, &messages)
@@ -14764,7 +15063,7 @@ mod w3_ar39 {
         let (a, j) = (cleared(tmp.path()), late(tmp.path()));
         assert_eq!(a.channel_held_from("srv", "ch"), Some(T + 5_000));
         assert_eq!(j.channel_held_from("srv", "ch"), Some(T + 5_000));
-        let gap = GapDigest { from: T - 60_000, until: T + 7_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T - 60_000, until: T + 7_000, days: Vec::new() };
         let asks: Vec<(i64, HashMap<String, i64>, Option<&GapDigest>)> = vec![
             (-1, HashMap::new(), None),
             (T - 60_000, HashMap::new(), None),
@@ -14846,12 +15145,12 @@ mod w3_ar39 {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let (a, j) = (cleared(tmp.path()), late(tmp.path()));
         let past = marks(&[("alice", T + 5_000), ("bob", T + 6_000)]);
-        let gap = GapDigest { from: T - 60_000, until: T + 9_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T - 60_000, until: T + 9_000, days: Vec::new() };
         for holder in [&a, &j] {
             let (rows, _, held) = served(&answer(holder, 0, &past, Some(&gap), true));
             assert_eq!((rows, held), (vec![T + 5_000, T + 6_000], Some(T + 5_000)));
         }
-        let gap = GapDigest { from: T + 5_000, until: T + 9_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T + 5_000, until: T + 9_000, days: Vec::new() };
         assert_eq!(served(&answer(&a, 0, &past, Some(&gap), true)).2, None, "a digest from where it vouches");
     }
 
@@ -14879,7 +15178,7 @@ mod w3_ar39 {
         let a = cleared(tmp.path());
         a.scrub_device_secrets().unwrap();
         assert_eq!(a.channel_floor("srv", "ch"), None);
-        assert_eq!(a.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 5_000, from: 0, below_mid: None, claimed_by: None, live_from: None }), "the copy's hole names its oldest row, never the floor");
+        assert_eq!(a.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 5_000, from: 0, below_mid: None, claimed_by: None, live_from: None, returned: false }), "the copy's hole names its oldest row, never the floor");
         assert_eq!(a.channel_held_from("srv", "ch"), Some(T + 5_000));
         assert!(a.channel_history_begins_later("srv", "ch"));
         let j = late(tmp.path());
@@ -14907,24 +15206,9 @@ mod w3_ar39 {
         }
         let (env, _) = build_channel_sync_batch(&full, "srv", "ch", -1, &HashMap::new(), None, true, Some(T + 3_000), Default::default()).unwrap();
         assert_eq!(served(&env), (vec![T, T + 1_000, T + 2_000], None, None));
-        let gap = GapDigest { from: T, until: T + 5_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T, until: T + 5_000, days: Vec::new() };
         let (env, _) = build_channel_sync_batch(&full, "srv", "ch", 0, &marks(&[("alice", T + 4_000)]), Some(&gap), true, Some(T + 2_000), Default::default()).unwrap();
         assert_eq!(served(&env).0, vec![T, T + 1_000], "a gap row past until");
-    }
-
-    /// A guest page from a late holder holds nothing below where it vouches, as a
-    /// cleared device's holds nothing below its floor.
-    #[test]
-    fn ar39_a_guest_page_is_cut_where_the_holder_vouches() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let (a, j) = (cleared(tmp.path()), late(tmp.path()));
-        let page = |n: &MessageStore| {
-            let mut rows = n.get_visible_channel_messages_before("srv", "ch", i64::MAX, 50).unwrap();
-            let more = crate::node::sync_handler::guest_page_bounded(n, "srv", "ch", &mut rows, 50);
-            (rows.iter().map(|m| m.timestamp).collect::<Vec<_>>(), more)
-        };
-        assert_eq!(page(&a), page(&j));
-        assert_eq!(page(&j), (vec![T + 5_000, T + 6_000], Some(true)));
     }
 
     fn count_of(store: &MessageStore, sql: &str) -> i64 {
@@ -15890,3 +16174,39 @@ mod t2_storage {
 // Storage node offers and own node settings (S3), a child module for the private connection.
 #[path = "node_store.rs"]
 pub(crate) mod node_store;
+
+#[cfg(test)]
+mod tests_w2m {
+    use super::*;
+
+    /// e16-m015: a 0.15 database's held-ref triggers go at the first 0.16 open; its rows,
+    /// held refs included (judged later by `blob_ref::ingest_held_refs`), stay.
+    #[test]
+    fn w2m_the_held_ref_triggers_are_dropped() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("messages.db");
+        let key = "ad".repeat(32);
+        {
+            let store = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
+            store.conn.execute_batch(crate::node::blob_ref::tests::W2_DDL).unwrap();
+            store
+                .insert_file_metadata(
+                    "big1", "film.mkv", "mkv", "video/x-matroska", 40_000_000, 0, false, None, None, Some("m1"),
+                    "dm", "friend", "friend", false, 1000, None, None, None,
+                )
+                .unwrap();
+            store.conn.execute("UPDATE files SET node_pinned = 1, held_blob_ref = '{}', held_blob_from = 'd' WHERE file_id = 'big1'", []).unwrap();
+        }
+        let store = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
+        // The schema runs once per process per path: the updated app's first open.
+        MessageStore::init_schema(&store.conn).unwrap();
+        let triggers: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'held_ref_%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(triggers, 0, "a 0.15 held-ref trigger survived");
+        assert_eq!(store.held_blob_refs().len(), 1, "the held ref waits for its judgment");
+        let f = store.get_file_metadata("big1").unwrap().expect("the card still loads");
+        assert_eq!((f.file_name.as_str(), f.size_bytes), ("film.mkv", 40_000_000));
+    }
+}

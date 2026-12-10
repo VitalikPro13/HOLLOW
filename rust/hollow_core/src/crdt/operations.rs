@@ -364,7 +364,7 @@ impl JoinAsk {
         let follows = follows
             .filter(|_| at > made)
             .filter(|leave| leave.actor == ours)
-            .filter(|leave| crate::node::witness::peer_id_shape(&leave.actor))
+            .filter(|leave| super::peer_id_shape(&leave.actor))
             .map(|leave| AskFollows { leave: leave.clone(), made });
         Some(Self::sign_full(server_id, at, key, follows, keypair))
     }
@@ -385,7 +385,7 @@ impl JoinAsk {
         }
         // HOL-SEC-143: the one free-text field the payload joins is a peer id, never a
         // separator.
-        if self.follows.as_ref().is_some_and(|f| !crate::node::witness::peer_id_shape(&f.leave.actor)) {
+        if self.follows.as_ref().is_some_and(|f| !super::peer_id_shape(&f.leave.actor)) {
             return false;
         }
         let payload = Self::signing_payload_full(server_id, joiner, self.at, self.key.as_deref(), self.follows.as_ref());
@@ -738,6 +738,78 @@ pub enum CrdtPayload {
     FloorMark {
         cp: String,
     },
+    /// A joiner gave up its ask (`JoinWithdrawal`), recorded by a member: from this op's
+    /// point on, no admission on an ask of `joiner` at or before `withdrawal.at` opens.
+    /// An admission folded before it stands.
+    JoinWithdrawn {
+        joiner: String,
+        withdrawal: Box<JoinWithdrawal>,
+    },
+    /// The author of the post a pin names (T5b F1): minted by the pinner beside its pin,
+    /// naming that pin by its clock, `author` the master the post's signature verifies
+    /// against in the pinner's own copy. A 0.14 build keeps it unread.
+    PinnedPostAuthor {
+        channel_id: String,
+        message_id: String,
+        pin: HlcTimestamp,
+        author: String,
+    },
+}
+
+/// A joiner's own signed word that it gave up its ask to join one server, made at `at`
+/// with the invite key `key` (Leave while pending, or Discard): every ask of its own up
+/// to `at` is spent. Signed by the joiner's master, so nobody else can spend its asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinWithdrawal {
+    /// The `requested_at` of the ask given up, in the joiner's own clock.
+    pub at: i64,
+    /// The invite key (public half, `key=`) the ask was made with, in its canonical form.
+    pub key: String,
+    pub sig: String,
+    pub pk: String,
+}
+
+impl JoinWithdrawal {
+    fn signing_payload(server_id: &str, joiner: &str, at: i64, key: &str) -> Vec<u8> {
+        [b"hollow-join-withdraw1\0", server_id.as_bytes(), b"\0", joiner.as_bytes(), b"\0", at.to_string().as_bytes(), b"\0", key.as_bytes()]
+            .concat()
+    }
+
+    /// `keypair`'s withdrawal of its ask to join `server_id` made at `at` with the
+    /// invite key `key`; `None` when `key` is no key.
+    pub fn sign(server_id: &str, at: i64, key: &str, keypair: &NativeKeypair) -> Option<Self> {
+        let key = crate::node::sealed_box::key_from_text(key).map(|k| crate::node::sealed_box::key_to_text(&k))?;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let sig = keypair.sign(&Self::signing_payload(server_id, &keypair.peer_id(), at, &key));
+        Some(Self { at, key, sig: b64.encode(sig), pk: b64.encode(keypair.public_key_protobuf()) })
+    }
+
+    /// The identity whose key this withdrawal names (unverified).
+    pub fn signer(&self) -> Option<String> {
+        let pk = base64::engine::general_purpose::STANDARD.decode(&self.pk).ok()?;
+        NativeKeypair::peer_id_from_pubkey_protobuf(&pk)
+    }
+
+    /// Whether `joiner`'s own key signed this withdrawal for `server_id`.
+    pub fn verifies(&self, server_id: &str, joiner: &str) -> bool {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (Ok(pk), Ok(sig)) = (b64.decode(&self.pk), b64.decode(&self.sig)) else { return false };
+        // HOL-SEC-143: the free-text field the payload joins is one canonical key.
+        if !JoinAsk::canonical_key(&self.key) {
+            return false;
+        }
+        let payload = Self::signing_payload(server_id, joiner, self.at, &self.key);
+        NativeKeypair::peer_id_from_pubkey_protobuf(&pk).is_some_and(|id| id == joiner)
+            && matches!(NativeKeypair::verify_peer_signature(&pk, &sig, &payload), Ok(true))
+    }
+}
+
+impl CrdtPayload {
+    /// HOL-SEC-234: an op holding the join key or a door: `JoinKeySet`, a `JoinLock` with
+    /// its door, and any checkpoint, whose state carries both.
+    pub(crate) fn carries_secret(&self) -> bool {
+        matches!(self, Self::JoinKeySet { .. } | Self::ServerCheckpoint { .. } | Self::JoinLock { door: Some(_), .. })
+    }
 }
 
 /// A settling's stamp (section 7): the settling id covers every field before `sigs`, and
@@ -836,7 +908,7 @@ impl OpRef {
 pub const MAX_RETIRED_REFS: usize = 256;
 
 /// Refs a checkpoint's `cp_endorsed` carries in all (section 14).
-pub const MAX_ENDORSED_REFS: usize = 4_096;
+pub const MAX_ENDORSED_REFS: usize = 256;
 
 /// One retire's endorsement a checkpoint carries (section 8.2): the retire's content id,
 /// its author identity (whose ops it names), the device that signed it, the retired
@@ -861,7 +933,7 @@ pub struct PostsUntil {
 
 /// Post windows a checkpoint carries per author identity and in all (section 14).
 pub const MAX_POSTS_UNTIL_PER_AUTHOR: usize = 16;
-pub const MAX_POSTS_UNTIL: usize = 4_096;
+pub const MAX_POSTS_UNTIL: usize = 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endorsement {
@@ -995,6 +1067,40 @@ mod tests {
             follows: None,
         };
         assert!(!in_her_name.verifies("srv", &carol.1), "an ask in someone else's name");
+    }
+
+    /// A withdrawal stands only for its own signer, over the server, ask and key it
+    /// names, in its own domain: no ask signature reads as one, nor one as an ask.
+    #[test]
+    fn authz_a_join_withdrawal_stands_only_for_its_own_signer() {
+        let (carol, mallory) = (crate::crdt::testkeys::keys(30), crate::crdt::testkeys::keys(31));
+        let key = crate::node::sealed_box::key_to_text(&[1; 32]);
+        let w = JoinWithdrawal::sign("srv", 5, &key, &carol.0).unwrap();
+        assert!(w.verifies("srv", &carol.1));
+        assert!(!w.verifies("other", &carol.1), "another server");
+        assert!(!JoinWithdrawal { at: 6, ..w.clone() }.verifies("srv", &carol.1), "another ask");
+        assert!(!JoinWithdrawal { key: crate::node::sealed_box::key_to_text(&[2; 32]), ..w.clone() }.verifies("srv", &carol.1), "another key");
+        assert!(!w.verifies("srv", &mallory.1), "another identity");
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let in_her_name = JoinWithdrawal {
+            sig: b64.encode(mallory.0.sign(&JoinWithdrawal::signing_payload("srv", &carol.1, 5, &key))),
+            pk: mallory.2.clone(),
+            ..w.clone()
+        };
+        assert!(!in_her_name.verifies("srv", &carol.1), "a withdrawal in someone else's name");
+        // HOL-SEC-143: the key is one canonical key, never free text, even signed.
+        let odd = format!("{key}\0x");
+        let free_text = JoinWithdrawal {
+            key: odd.clone(),
+            sig: b64.encode(carol.0.sign(&JoinWithdrawal::signing_payload("srv", &carol.1, 5, &odd))),
+            ..w.clone()
+        };
+        assert!(!free_text.verifies("srv", &carol.1), "a withdrawal naming no canonical key");
+        let ask = JoinAsk::sign_for_invite("srv", 5, &key, &carol.0).unwrap();
+        assert!(!JoinWithdrawal { sig: ask.sig.clone(), ..w.clone() }.verifies("srv", &carol.1), "an ask's signature read as a withdrawal");
+        assert!(!JoinAsk { sig: w.sig.clone(), ..ask }.verifies("srv", &carol.1), "a withdrawal's signature read as an ask");
+        assert!(JoinWithdrawal::sign("srv", 5, "no key", &carol.0).is_none());
+        assert_eq!(JoinWithdrawal::signing_payload("s", "j", 5, "K"), b"hollow-join-withdraw1\x00s\x00j\x005\x00K".to_vec());
     }
 
     /// Invite reset: the invite key an ask names is the joiner's own signed word, so a

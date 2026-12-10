@@ -19,17 +19,18 @@ use super::types::*;
 /// member except our own identity. Members are master-keyed and a master has no
 /// socket, so a direct `send_message_to_peer(master)` is dropped: every
 /// member-broadcast loop must go through this.
+/// Only the members [`ServerState::may_hand`] lets take `op` (HOL-SEC-234).
 fn carry_to_members(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     state: &ServerState,
     local_peer_str: &str,
+    op: &crate::crdt::operations::CrdtOp,
     msg: &HavenMessage,
 ) {
     let Some(json) = super::olm_lane::carried_json(msg) else { return };
-    super::olm_lane::carry_to_identities(
-        ws_cmd_tx, ws_room_peers, state.members.keys(), local_peer_str, &json, super::olm_lane::NoSession::Queue,
-    );
+    let members = state.members.keys().filter(|m| state.may_hand(op, m));
+    super::olm_lane::carry_to_identities(ws_cmd_tx, ws_room_peers, members, local_peer_str, &json, super::olm_lane::NoSession::Queue);
 }
 
 /// Multi-device: fan pre-serialized bytes to our OWN online sibling devices,
@@ -66,8 +67,10 @@ pub(crate) fn fan_to_own_siblings(
 /// inside Olm: the path that does not depend on anyone's MLS epoch, and the author's
 /// guarantee, since no receiver forwards an op on over the relay.
 ///
-/// The WebRTC mesh gets it too when the server's overlay has live data channels; it is a
-/// faster path, never the only one (`reports/shipped/relay-and-sync/LARGE_SERVER_SCALING_2026.md`).
+/// The WebRTC mesh gets it too when the server's overlay has live data channels; it is
+/// a faster path, never the only one (`reports/shipped/relay-and-sync/LARGE_SERVER_SCALING_2026.md`),
+/// and never one for an op that `carries_secret`. Such an op reaches only the members
+/// [`ServerState::may_hand`] lets take it (HOL-SEC-234).
 #[allow(clippy::too_many_arguments)]
 fn broadcast_crdt_op_to_members(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -77,12 +80,13 @@ fn broadcast_crdt_op_to_members(
     state: &ServerState,
     local_peer_str: &str,
     local_device_id: &str,
-    server_id: &str,
+    op: &crate::crdt::operations::CrdtOp,
     op_json: &str,
 ) {
-    super::gossip_relay::flood_crdt_op(gossip_overlays, event_tx, server_id, op_json, None);
-    let msg = HavenMessage::CrdtOpBroadcast { server_id: server_id.to_string(), op_json: op_json.to_string() };
-    carry_to_members(ws_cmd_tx, ws_room_peers, state, local_peer_str, &msg);
+    super::gossip_relay::prune_overlay(gossip_overlays, event_tx, state);
+    super::gossip_relay::flood_crdt_op(gossip_overlays, event_tx, state, op, op_json, None);
+    let msg = HavenMessage::CrdtOpBroadcast { server_id: state.server_id.clone(), op_json: op_json.to_string() };
+    carry_to_members(ws_cmd_tx, ws_room_peers, state, local_peer_str, op, &msg);
     super::olm_lane::carry_to_own_siblings(
         ws_cmd_tx, ws_room_peers, local_peer_str, local_device_id, &msg, super::olm_lane::NoSession::Queue,
     );
@@ -144,18 +148,56 @@ pub(crate) fn broadcast_op_mls_first(
     crypto_store: &CryptoStore,
 ) {
     let Ok(op_json) = serde_json::to_string(op) else { return };
-    if mls.as_ref().is_some_and(|m| m.has_group(server_id)) {
+    let rides_mls = mls.as_ref().is_some_and(|m| m.has_group(server_id) && (!op.payload.carries_secret() || secret_may_ride_mls(m, server_id, state)));
+    if rides_mls {
         #[cfg(test)]
         super::lock_keeper::note_door_send(server_id, &op.payload, mls.as_ref().map(|m| m.group_members(server_id)).unwrap_or_default());
         let envelope = MessageEnvelope::CrdtOp { sid: server_id.to_string(), op_json: op_json.clone() };
-        if let Err(e) = send_mls_broadcast(mls.as_mut().unwrap(), ws_cmd_tx, server_id, &envelope, crypto_store, Some(state)) {
-            hollow_log!("[HOLLOW-MLS] CrdtOp broadcast failed, the Olm twin still goes: {e}");
+        match send_mls_broadcast(mls.as_mut().unwrap(), ws_cmd_tx, server_id, &envelope, crypto_store, Some(state)) {
+            Err(e) => {
+                hollow_log!("[HOLLOW-MLS] CrdtOp broadcast failed, the Olm twin still goes: {e}");
+            }
+            #[cfg(test)]
+            Ok(()) if op.payload.carries_secret() => note_secret_send(server_id, mls.as_ref().map(|m| m.group_members(server_id)).unwrap_or_default()),
+            Ok(()) => {}
         }
     }
     // The room peer lists never hold this device, so skipping it needs no device id.
-    broadcast_crdt_op_to_members(
-        ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, "", server_id, &op_json,
-    );
+    broadcast_crdt_op_to_members(ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, "", op, &op_json);
+}
+
+/// The leaves of every group a secret (`carries_secret`) went out under, per server.
+#[cfg(test)]
+static SECRET_SENDS: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_secret_send(server_id: &str, leaves: Vec<String>) {
+    SECRET_SENDS.lock().unwrap_or_else(|p| p.into_inner()).push((server_id.to_string(), leaves));
+}
+
+/// How many secret sends were noted so far: a mark for [`secret_reached_leaf_since`].
+#[cfg(test)]
+pub(crate) fn secret_sends_mark() -> usize {
+    SECRET_SENDS.lock().unwrap_or_else(|p| p.into_inner()).len()
+}
+
+/// Whether a secret of `server_id` went out over MLS, since `mark`, under a tree listing `leaf`.
+#[cfg(test)]
+pub(crate) fn secret_reached_leaf_since(mark: usize, server_id: &str, leaf: &str) -> bool {
+    SECRET_SENDS.lock().unwrap_or_else(|p| p.into_inner()).iter().skip(mark).any(|(s, leaves)| s == server_id && leaves.iter().any(|l| l == leaf))
+}
+
+/// HOL-SEC-234: a secret rides MLS only while every leaf of the group (ours too) is bound, no
+/// roster refuses it, and its master holds a seat in the FOLD and may take secrets
+/// (`takes_secrets`). `seats_only_members` also counts a seat a recovery hold keeps, and
+/// during a part A hold the fold itself still seats the members a settling may drop; the
+/// Olm twin reaches the members that may take it meanwhile.
+fn secret_may_ride_mls(mls: &MlsManager, server_id: &str, state: &ServerState) -> bool {
+    mls.group_leaves(server_id).iter().all(|leaf| {
+        leaf.bound().is_some_and(|l| {
+            !super::mls_authority::refused(l) && state.members.contains_key(&l.master) && !state.is_banned(&l.master) && state.takes_secrets(&l.master)
+        })
+    })
 }
 
 /// Carry an op with no MLS copy to all members AND to our OWN online sibling
@@ -170,13 +212,10 @@ fn broadcast_op_with_fan(
     state: &ServerState,
     local_peer_str: &str,
     local_device_id: &str,
-    server_id: &str,
     op: &crate::crdt::operations::CrdtOp,
 ) {
     let Ok(op_json) = serde_json::to_string(op) else { return };
-    broadcast_crdt_op_to_members(
-        ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, server_id, &op_json,
-    );
+    broadcast_crdt_op_to_members(ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, op, &op_json);
 }
 
 /// Permission gate for [`author_broadcast_op`], evaluated against the acting
@@ -269,7 +308,7 @@ async fn author_broadcast_op(
             mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, server_id, &op, crypto_store,
         ),
         OpBroadcast::WithFan { local_device_id } => broadcast_op_with_fan(
-            ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, server_id, &op,
+            ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, &op,
         ),
     }
     false
@@ -303,6 +342,7 @@ pub(crate) async fn author_due_checkpoints(
         .iter()
         .filter(|(id, s)| {
             s.checkpoint_due(local_peer_str, now)
+                && !crdt_resync.witness.is_restoring(id)
                 && s.checkpoint_witnessed(local_peer_str, &crdt_resync.op_sync.witnesses(id))
         })
         .map(|(id, _)| id.clone())
@@ -322,10 +362,14 @@ pub(crate) async fn author_due_checkpoints(
             Vec::new()
         };
         let Some(state) = server_states.get_mut(&server_id) else { continue };
-        let public_before: Vec<String> = state.public_channels().map(|c| c.channel_id.clone()).collect();
         let refolded_before = state.base.as_ref().map(|b| b.state.cp_refolded.clone()).unwrap_or_default();
         let Some((op, ingested)) = state.author_due_checkpoint(local_peer_str, &past_authors, now) else {
             hollow_log!("[HOLLOW-CRDT] Could not checkpoint {server_id}; next try in an hour");
+            if state.checkpoint_overflows(local_peer_str, &past_authors, now)
+                && super::join_verdict::owner_notice_due("checkpoint_too_large", &server_id, now)
+            {
+                let _ = event_tx.send(NetworkEvent::CheckpointTooLarge { server_id: server_id.clone() }).await;
+            }
             continue;
         };
         let refolded = state.base.as_ref().is_some_and(|b| b.state.cp_refolded != refolded_before);
@@ -335,10 +379,6 @@ pub(crate) async fn author_due_checkpoints(
         broadcast_op_mls_first(
             mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, &server_id, &op, crypto_store,
         );
-        // Section 8.3: an Unpublish revert closes channels to guests at once.
-        for channel_id in public_before {
-            tell_guests_if_closed(server_states, event_tx, ws_cmd_tx, &server_id, &channel_id, true).await;
-        }
         if refolded {
             let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
         }
@@ -460,14 +500,38 @@ pub(crate) fn author_home_relays(
     }
 }
 
+/// Harness: owners whose devices never set a missing join key, so a test sees which key
+/// the settling's own key rule leaves.
+#[cfg(test)]
+pub(crate) static MISSING_KEY_OFF: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
 /// Whether this device sets a server's missing join key now. A second key is an invite
-/// reset, so only a device that knows none exists sets one: the lowest of the owner's
-/// devices the relay shows us in the room, with no join or whole-log fetch under way,
-/// once this connection's catch-up there finished or no other member is there. Never
-/// while we are away: the relay hides us from our siblings too, so an on-screen
-/// higher one also thinks it is the lowest.
+/// reset, so only a device that knows none exists sets one ([`our_caught_up_device`]).
 #[allow(clippy::too_many_arguments)]
 fn sets_missing_join_key(
+    server_id: &str,
+    join_hold: &super::join_hold::JoinHold,
+    pending_server_joins: &HashMap<String, PendingJoin>,
+    crdt_resync: &super::crdt_resync::CrdtResync,
+    server_states: &ServerStates,
+    ws_room_peers: &WsRoomPeers,
+    local_master: &str,
+    local_device: &str,
+) -> bool {
+    #[cfg(test)]
+    if MISSING_KEY_OFF.lock().unwrap_or_else(|e| e.into_inner()).contains(local_master) {
+        return false;
+    }
+    our_caught_up_device(server_id, join_hold, pending_server_joins, crdt_resync, server_states, ws_room_peers, local_master, local_device)
+}
+
+/// Whether this device is the one of ours that writes a once-only fix to a server now:
+/// the lowest of our devices the relay shows us in the room, with no join or whole-log
+/// fetch under way, once this connection's catch-up there finished or no other member is
+/// there. Never while we are away: the relay hides us from our siblings too, so an
+/// on-screen higher one also thinks it is the lowest.
+#[allow(clippy::too_many_arguments)]
+fn our_caught_up_device(
     server_id: &str,
     join_hold: &super::join_hold::JoinHold,
     pending_server_joins: &HashMap<String, PendingJoin>,
@@ -493,6 +557,120 @@ fn sets_missing_join_key(
         .filter(|d| d != local_device)
         .collect();
     join_hold.caught_up(server_id, &others)
+}
+
+/// Harness: identities whose devices never close a channel 0.14 members serve as public.
+#[cfg(test)]
+pub(crate) static PUBLIC_CLOSE_OFF: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Public closes our own rules refused, each retried after a delay that doubles, so a
+/// refusal costs a signature and a log line now and then, not every tick.
+#[derive(Default)]
+pub(crate) struct PublicCloseBackoff(HashMap<(String, String), (u64, u64)>);
+
+impl PublicCloseBackoff {
+    const FIRST_MS: u64 = 30_000;
+    const MAX_MS: u64 = 60 * 60 * 1000;
+
+    fn ready(&self, server_id: &str, channel_id: &str, now_ms: u64) -> bool {
+        self.0.get(&(server_id.to_string(), channel_id.to_string())).is_none_or(|(at, _)| now_ms >= *at)
+    }
+
+    fn refused(&mut self, server_id: &str, channel_id: &str, now_ms: u64) {
+        let e = self.0.entry((server_id.to_string(), channel_id.to_string())).or_insert((0, 0));
+        e.1 = if e.1 == 0 { Self::FIRST_MS } else { e.1.saturating_mul(2).min(Self::MAX_MS) };
+        e.0 = now_ms.saturating_add(e.1);
+    }
+
+    fn closed(&mut self, server_id: &str, channel_id: &str) {
+        self.0.remove(&(server_id.to_string(), channel_id.to_string()));
+    }
+
+    /// Run `author` unless a refusal still waits out its delay, and note how it went.
+    fn attempt<T>(&mut self, server_id: &str, channel_id: &str, now_ms: u64, author: impl FnOnce() -> Option<T>) -> Option<T> {
+        if !self.ready(server_id, channel_id, now_ms) {
+            return None;
+        }
+        let out = author();
+        if out.is_some() {
+            self.closed(server_id, channel_id);
+        } else {
+            self.refused(server_id, channel_id, now_ms);
+        }
+        out
+    }
+
+    /// Only channels still named in servers we hold keep an entry.
+    fn keep_named(&mut self, named: &[(String, Vec<String>)]) {
+        self.0.retain(|(s, c), _| named.iter().any(|(id, chs)| id == s && chs.contains(c)));
+    }
+}
+
+/// Public channels are removed, but a 0.14 member keeps serving a channel its fold holds
+/// as public to guests in the clear, new members' posts and files included. Close each
+/// such channel with the op 0.14 replicas apply: every identity that may manage the
+/// server's channels writes it through its one caught-up on-screen device, with no
+/// election, since the first by standing may be on 0.14 and never write it. The close
+/// folded here is the stamp: once per identity per opening it answers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn author_public_closes(
+    server_states: &mut ServerStates,
+    mls: &mut Option<MlsManager>,
+    ws_cmd_tx: &WsCmdTx,
+    ws_room_peers: &WsRoomPeers,
+    gossip_overlays: &mut GossipOverlays,
+    event_tx: &EventTx,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    caught_up: &super::join_hold::JoinHold,
+    pending_server_joins: &HashMap<String, PendingJoin>,
+    crdt_resync: &super::crdt_resync::CrdtResync,
+    backoff: &mut PublicCloseBackoff,
+) {
+    #[cfg(test)]
+    if PUBLIC_CLOSE_OFF.lock().unwrap_or_else(|e| e.into_inner()).contains(local_peer_str) {
+        return;
+    }
+    let now = crate::crdt::hlc::wall_clock_ms();
+    let our_device = |id: &str| {
+        our_caught_up_device(id, caught_up, pending_server_joins, crdt_resync, server_states, ws_room_peers, local_peer_str, device_peer_id)
+    };
+    let named = public_closes_named(server_states, local_peer_str, our_device);
+    backoff.keep_named(&named);
+    for (server_id, channels) in named {
+        let Some(state) = server_states.get_mut(&server_id) else { continue };
+        for channel_id in channels {
+            let payload = CrdtPayload::ChannelPublicChanged { channel_id: channel_id.clone(), is_public: false };
+            let Some(op) = backoff.attempt(&server_id, &channel_id, now, || author_op(state, crdt_store, &server_id, payload)) else {
+                continue;
+            };
+            hollow_log!("[HOLLOW-CRDT] Closed {server_id}/{channel_id}, which 0.14 members still served as public");
+            broadcast_op_mls_first(
+                mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, &server_id, &op, crypto_store,
+            );
+        }
+    }
+}
+
+/// The servers whose named channels this device closes now: we may manage their channels
+/// and `our_device` says this is our device that writes there. Naming scans the held
+/// log, so it runs only for servers both filters pass.
+fn public_closes_named(
+    server_states: &ServerStates,
+    local_master: &str,
+    our_device: impl Fn(&str) -> bool,
+) -> Vec<(String, Vec<String>)> {
+    server_states
+        .iter()
+        .filter(|(id, s)| {
+            !s.is_deleted() && !super::conference::is_conference_sid(id) && s.has_permission(local_master, Permission::MANAGE_CHANNELS)
+        })
+        .filter(|(id, _)| our_device(id))
+        .map(|(id, s)| (id.clone(), s.channels_old_clients_serve()))
+        .filter(|(_, channels)| !channels.is_empty())
+        .collect()
 }
 
 // ── Shared member-removal plumbing (kick / ban / leave) ───────────────
@@ -994,75 +1172,6 @@ pub(crate) fn dm_sync_items_for(
     SyncPage { items, truncated }
 }
 
-/// A guest's page of a public channel (rows oldest first, as read): preview and wire
-/// budgets spent from the NEWEST row, as the guest walks down from the page's oldest;
-/// only what our own ingest would take (section 13).
-pub(crate) fn guest_page_items(
-    store: &crate::storage::MessageStore,
-    state: &ServerState,
-    sid: &str,
-    cid: &str,
-    msgs: &[crate::storage::messages::StoredChannelMessage],
-) -> SyncPage<SyncMessageItem> {
-    let (kept, preview_cut_short) = preview_cut(msgs, true);
-    let msgs = &msgs[kept];
-    let msg_ids: Vec<String> = msgs.iter().filter_map(|m| m.message_id.clone()).collect();
-    let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
-    let file_ids: Vec<&str> = msgs.iter().filter_map(|m| m.file_id.as_deref()).collect();
-    let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
-    let mids: Vec<&str> = msg_ids.iter().map(String::as_str).collect();
-    let proofs = store.channel_post_proofs(&mids);
-    let mut items: Vec<SyncMessageItem> = Vec::with_capacity(msgs.len());
-    for m in msgs {
-        let reactions = m.message_id.as_ref()
-            .and_then(|mid| reactions_map.get(mid))
-            .map(|rs| rs.iter().map(|(e, p, ts, sig, pk)| SyncReactionItem {
-                e: e.clone(), p: p.clone(), ts: *ts, sig: sig.clone(), pk: pk.clone(), dev: None,
-            }).collect())
-            .unwrap_or_default();
-        let file_meta = m.file_id.as_ref().and_then(|fid| {
-            file_meta_map.get(fid.as_str()).map(|f| SyncFileMetaItem::from_stored(f, m.sender_id.clone()))
-        });
-        // Deletion proof rides with the hidden flag: guests verify it item-locally
-        // (REJECT-ABSENT, 0.8.4).
-        let (hidden_at, hidden_sig, hidden_pk) = super::message_ops::deletion_proof_fields(
-            store, m.hidden_at, m.message_id.as_deref(),
-        );
-        items.push(SyncMessageItem {
-            s: m.sender_id.clone(),
-            t: m.text.clone(),
-            ts: m.timestamp,
-            sig: m.signature.clone(),
-            pk: m.public_key.clone(),
-            mid: m.message_id.clone(),
-            edited_at: m.edited_at,
-            reply_to: m.reply_to_mid.clone(),
-            file_id: m.file_id.clone(),
-            file_meta,
-            hidden_at,
-            hidden_sig,
-            hidden_pk,
-            order_us: m.order_us,
-            lp_digest: m.link_preview.as_ref().map(super::crypto_handler::link_preview_digest),
-            album: m.album_id.clone(),
-            lp: m.link_preview.clone().map(Box::new),
-            reactions,
-            dev: m.message_id.as_ref().and_then(|mid| proofs.get(mid)).cloned().map(Box::new),
-            hidden_dev: None,
-            lp_dev: None, blob_pin: m.blob_pin.clone().map(Box::new), msg_ext: m.ext.clone().map(Box::new), unreacts: Vec::new(),
-        });
-    }
-    attach_change_proofs(store, &mut items);
-    super::post_proof::filter_page(Some(state), sid, cid, &mut items, "served public");
-    let truncated = fit_page(&mut items, SYNC_PAGE_WIRE_BYTES, true) || preview_cut_short;
-    SyncPage { items, truncated }
-}
-
-/// Cut a guest page so it fits one frame with the sender cards riding it.
-pub(crate) fn fit_guest_page<C: serde::Serialize>(items: &mut Vec<SyncMessageItem>, cards: &C) -> bool {
-    fit_page(items, SYNC_PAGE_WIRE_BYTES.saturating_sub(json_len(cards)), true)
-}
-
 /// Serve each change riding a page with the device proof its row keeps.
 pub(crate) fn attach_change_proofs(store: &crate::storage::MessageStore, items: &mut [SyncMessageItem]) {
     let mids: Vec<&str> = items.iter().filter_map(|i| i.mid.as_deref()).collect();
@@ -1108,38 +1217,48 @@ pub(crate) fn channel_sync_request(
         until: None,
         newest_first: false,
         limit: None,
-        // A cleared device asks as it would have without the clear: a first page never
-        // names where the clear lies (AR-39); a device lacking older history names X.
-        // A window binding above the clear names X like any device lacking older history.
-        from_row: if store.channel_floor(server_id, channel_id).is_some() && !store.window_binds(server_id, channel_id) {
-            None
-        } else {
-            catch_up_from_row(store, server_id, channel_id)
-        },
+        from_row: catch_up_ask_from_row(store, server_id, channel_id),
         until_mid: None,
         after_mid: None,
         ask: None,
         gap_after: None,
         changes: None,
-        changes_after: None,
+        changes_after: None, mids: None,
+    }
+}
+
+/// The `from_row` a catch-up names; index reads only, so the event loop records it.
+/// A cleared device asks as it would have without the clear: a first page never names
+/// where the clear lies (AR-39); a device lacking older history names X. A window
+/// binding above the clear names X like any device lacking older history.
+pub(crate) fn catch_up_ask_from_row(store: &crate::storage::MessageStore, server_id: &str, channel_id: &str) -> Option<i64> {
+    if store.channel_floor(server_id, channel_id).is_some() && !store.window_binds(server_id, channel_id) {
+        None
+    } else {
+        catch_up_from_row(store, server_id, channel_id)
     }
 }
 
 /// Where a catch-up wants rows from: the row this device vouches from (a clear counted
-/// as held asks from the oldest row it took), `None` for a device lacking nothing. An
-/// eager hole holding no row yet asks from its mark: what came since the join, never a
-/// walk from the channel's start.
+/// as held asks from the oldest row it took), `None` for a device lacking nothing. A hole
+/// holding no row at or above its top asks from there: an eager one from its mark (what
+/// came since the join), any other from its top (a return's, before the fill lands a
+/// row), never a walk from the channel's start.
 fn catch_up_from_row(store: &crate::storage::MessageStore, server_id: &str, channel_id: &str) -> Option<i64> {
     match store.channel_page_start(server_id, channel_id) {
-        Some(i64::MAX) => match store.window_mark(server_id, channel_id) {
-            // A window that dropped every row asks from its mark, never the channel's start.
-            Some(kept) => {
-                let now = super::types::now_ms();
-                let w = store.history_window_days().map(|d| crate::storage::messages::window_bound(now, d) - crate::storage::messages::KEEP_GRACE_MS);
-                Some(kept.max(w.unwrap_or(i64::MIN)))
+        Some(i64::MAX) => {
+            let hole = store.channel_hole(server_id, channel_id);
+            let top = hole.as_ref().and_then(|h| h.top_mark());
+            match store.window_mark(server_id, channel_id) {
+                // A window that dropped every row asks from its mark, never the channel's start.
+                Some(kept) => {
+                    let now = super::types::now_ms();
+                    let w = store.history_window_days().map(|d| crate::storage::messages::window_bound(now, d) - crate::storage::messages::KEEP_GRACE_MS);
+                    Some(kept.max(w.unwrap_or(i64::MIN)).max(top.unwrap_or(i64::MIN)))
+                }
+                None => top.or_else(|| hole.filter(|h| h.eager()).and_then(|h| h.live_from)),
             }
-            None => store.channel_hole(server_id, channel_id).filter(|h| h.eager()).and_then(|h| h.live_from),
-        },
+        }
         held => held,
     }
 }
@@ -1187,7 +1306,7 @@ pub(crate) fn channel_desc_request(
         ask: Some(nonce),
         gap_after: None,
         changes: None,
-        changes_after: None,
+        changes_after: None, mids: None,
     }
 }
 
@@ -1241,7 +1360,7 @@ pub(crate) fn channel_next_page_request(
         ask: Some(nonce),
         gap_after: None,
         changes: None,
-        changes_after: None,
+        changes_after: None, mids: None,
     }
 }
 
@@ -1273,6 +1392,8 @@ pub(crate) struct PageShape {
     /// Not from the wire: the responder's compare budget refused this asker's change
     /// digest, so the page carries no change compare.
     pub(crate) changes_refused: bool,
+    /// Pinned posts asked by id (T5b).
+    pub(crate) mids: Option<Vec<String>>,
 }
 
 impl PageShape {
@@ -1304,9 +1425,9 @@ impl PageShape {
     /// For the swarm's log line: the shape without the peer's cursor string.
     pub(crate) fn describe(&self) -> String {
         format!(
-            "newest_first={} limit={:?} from_row={:?} cursor_id={} keyset={} changes={} continuation={}",
+            "newest_first={} limit={:?} from_row={:?} cursor_id={} keyset={} changes={} continuation={} mids={}",
             self.newest_first, self.limit, self.from_row, self.until_mid.is_some(), self.after_mid.is_some(),
-            self.changes.is_some(), self.continuation()
+            self.changes.is_some(), self.continuation(), self.mids.as_ref().map_or(0, Vec::len)
         )
     }
 }
@@ -1323,6 +1444,13 @@ pub(crate) fn channel_sync_ask_key(
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(mids) = &shape.mids {
+        // Two by-id asks for different posts are two asks.
+        let mut sorted: Vec<&String> = mids.iter().collect();
+        sorted.sort();
+        "by_id".hash(&mut hasher);
+        sorted.hash(&mut hasher);
+    }
     if shape.newest_first {
         "newest_first".hash(&mut hasher);
         shape.asked_from(since_timestamp).hash(&mut hasher);
@@ -1366,6 +1494,8 @@ pub(crate) fn dm_next_page_since(items: &[DmSyncItem], strict: bool) -> Option<i
 pub(crate) const DM_ASKED_BACK: &str = "dm_asked_back:";
 /// One ask back per (device, ask) in this window.
 pub(crate) const DM_ASK_BACK_GAP: Duration = Duration::from_secs(60);
+/// Asks back one device gets in [`DM_ASK_BACK_GAP`], whatever its asks say (HOL-SEC-259).
+pub(crate) const DM_ASK_BACKS_PER_GAP: usize = 3;
 
 /// Whether to ask `device` back for its DM rows after answering its catch-up ask; records
 /// the ask back when yes. A friend back in a fresh session (a restart, another relay)
@@ -1375,7 +1505,9 @@ pub(crate) const DM_ASK_BACK_GAP: Duration = Duration::from_secs(60);
 /// Keyed by the device AND its ask (watermark, direction, gap digest): a new session
 /// holding new rows asks with a new anchor and is asked back at once, while two
 /// friends answering each other stop as soon as their rows, and so their anchors,
-/// stop changing.
+/// stop changing. A device-only key blocked a friend's return within the minute. Each
+/// ask back credits the device with pages, so a device varying its asks still gets at
+/// most [`DM_ASK_BACKS_PER_GAP`] a window.
 pub(crate) fn should_ask_dm_back(
     asked: &mut HashMap<String, std::time::Instant>,
     device: &str,
@@ -1387,10 +1519,16 @@ pub(crate) fn should_ask_dm_back(
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (since, both_directions, gap.map(|g| serde_json::to_string(g).unwrap_or_default())).hash(&mut h);
     let key = format!("{DM_ASKED_BACK}{device}:{:016x}", h.finish());
-    if asked.get(&key).is_some_and(|at| at.elapsed() < DM_ASK_BACK_GAP) {
+    let live = |asked: &HashMap<String, std::time::Instant>, k: &str| asked.get(k).is_some_and(|at| at.elapsed() < DM_ASK_BACK_GAP);
+    if live(asked, &key) {
         return false;
     }
-    asked.insert(key, std::time::Instant::now());
+    let Some(slot) = (0..DM_ASK_BACKS_PER_GAP).map(|i| format!("{DM_ASKED_BACK}{device}#{i}")).find(|k| !live(asked, k)) else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    asked.insert(key, now);
+    asked.insert(slot, now);
     true
 }
 
@@ -1436,35 +1574,6 @@ pub(crate) fn sibling_next_page_request(
     HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None }
 }
 
-/// A guest page (the newest `limit` rows, oldest first) cut to where we vouch from, as a
-/// member's page is, so it tells a guest no clear: whether more follows, `None` = send nothing.
-pub(crate) fn guest_page_bounded(
-    store: &crate::storage::MessageStore,
-    server_id: &str,
-    channel_id: &str,
-    rows: &mut Vec<crate::storage::messages::StoredChannelMessage>,
-    limit: usize,
-) -> Option<bool> {
-    let held = store.channel_held_from(server_id, channel_id);
-    rows.retain(|m| held.is_none_or(|from| m.timestamp >= from));
-    // Oldest first, as the query returns them.
-    guest_page_more(held.map(|from| from.saturating_sub(1)), rows.len(), limit, rows.first().map(|m| m.timestamp))
-}
-
-/// A guest page (newest first, at most `limit` rows, the oldest at `oldest`) from a
-/// device holding the channel only past `floor` (a clear, a later start): one reaching it is never the
-/// channel's start, so it says more follows, and with no row it is not sent at all
-/// (`None`); every other member answers the guest too.
-pub(crate) fn guest_page_more(floor: Option<i64>, rows: usize, limit: usize, oldest: Option<i64>) -> Option<bool> {
-    let Some(floor) = floor else { return Some(false) };
-    let reaches = rows < limit || oldest.is_some_and(|ts| ts <= floor);
-    match (reaches, rows) {
-        (false, _) => Some(false),
-        (true, 0) => None,
-        (true, _) => Some(true),
-    }
-}
-
 /// What one channel sync answer serves, after the holder's own history bounds it.
 struct Served<'a> {
     since: i64,
@@ -1503,6 +1612,18 @@ pub(crate) fn build_channel_sync_batch(
     let compare_cursor_ok = |c: Option<&RowCursor>| c.is_none_or(|c| c.mid.is_empty() || super::crypto_handler::is_signed_id_shape(&c.mid));
     if !compare_cursor_ok(shape.gap_after.as_ref()) || !compare_cursor_ok(shape.changes_after.as_ref()) {
         return Err("a compare cursor that names no message id".to_string());
+    }
+    if let Some(mids) = shape.mids.as_deref() {
+        let only_ids = since_timestamp == i64::MAX
+            && sender_timestamps.is_empty()
+            && gap.is_none()
+            && partial_ok
+            && until.is_none()
+            && shape == PageShape { ask: shape.ask, mids: shape.mids.clone(), ..PageShape::default() };
+        if !only_ids {
+            return Err("a by-id ask that asks something else too".to_string());
+        }
+        return pinned_page(store, sid, cid, mids, shape.ask);
     }
     if shape.newest_first {
         return newest_first_page(store, sid, cid, since_timestamp, until, &shape);
@@ -1596,13 +1717,26 @@ pub(crate) fn build_channel_sync_batch(
     let mut change_pick: Option<(Compared, Vec<GapDay>)> = None;
     if let Some(theirs) = shape.changes.as_ref().filter(|_| echoes && !shape.changes_refused) {
         // Only where we vouch for everything the asker digests, only from keys already
-        // computed (never here: S6), and never past twice the asker's scan cap.
-        let vouches = held_now.is_none_or(|h| shape.from_row.is_some_and(|r| h <= r));
+        // computed (never here: S6), and never past twice the asker's scan cap. A digest
+        // also covering the asker's kept rows below its `from_row` is compared from there
+        // only by a holder from there, or one only its server's retention bounds.
+        let kept = theirs.rows_from.filter(|k| shape.from_row.is_some_and(|r| *k < r));
+        let (vouches, digest_from, rows_from) = match kept {
+            Some(k) => (
+                held_now.is_none_or(|h| h <= k) || store.keeps_all_but_retention_from(sid, cid, k, super::types::now_ms()),
+                Some(k),
+                k,
+            ),
+            None => (
+                held_now.is_none_or(|h| shape.from_row.is_some_and(|r| h <= r)),
+                shape.from_row,
+                shape.from_row.unwrap_or(i64::MIN).max(held_now.unwrap_or(i64::MIN)),
+            ),
+        };
         if crate::storage::messages::gap_span_ok(theirs) && vouches && store.change_keys_ready(sid, cid) {
             use crate::storage::messages::{differing_change_days, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX};
-            if let Some(ours) = store.channel_change_digest(sid, cid, shape.from_row, theirs.from, theirs.until, 2 * CHANGE_SCAN_MAX)? {
+            if let Some(ours) = store.channel_change_digest(sid, cid, digest_from, theirs.from, theirs.until, 2 * CHANGE_SCAN_MAX)? {
                 let days = differing_change_days(&ours, theirs);
-                let rows_from = shape.from_row.unwrap_or(i64::MIN).max(held_now.unwrap_or(i64::MIN));
                 let page = store.channel_change_rows(sid, cid, &days, (theirs.from, theirs.until), rows_from, shape.changes_after.as_ref(), CHANGE_PAGE_ROWS)?;
                 let fallback = shape.changes_after.clone().unwrap_or(RowCursor { ts: theirs.from, mid: String::new() });
                 let echo_days = ours.days.iter().filter(|d| days.contains(&d.d)).copied().collect();
@@ -1657,6 +1791,32 @@ pub(crate) fn build_channel_sync_batch(
         gap_seen,
         changes_seen,
     }, count))
+}
+
+/// [`build_channel_sync_batch`] on a blocking thread: the page and its compares are store
+/// scans (up to twice `CHANGE_SCAN_MAX` keyed rows) the event loop never runs. `None`
+/// when the store does not open or the ask is refused.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_channel_sync_batch_off_loop(
+    db_path: &str,
+    db_passphrase: &str,
+    sid: String,
+    cid: String,
+    since_timestamp: i64,
+    sender_timestamps: HashMap<String, i64>,
+    gap: Option<GapDigest>,
+    partial_ok: bool,
+    until: Option<i64>,
+    shape: PageShape,
+) -> Option<(MessageEnvelope, usize)> {
+    let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
+    tokio::task::spawn_blocking(move || {
+        let store = crate::storage::MessageStore::lease(&path, &pass).ok()?;
+        build_channel_sync_batch(&store, &sid, &cid, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The rows one compare (gap or change) selected for a page, in (timestamp, id) order,
@@ -1755,6 +1915,50 @@ fn newest_first_page(
 /// after_mid) in (timestamp, message id) order, from where this holder vouches and
 /// from the asker's `from_row`, so any millisecond, however crowded, pages through.
 /// `held_from` = the ask reached below where we vouch.
+/// Ids a by-id ask names at most.
+pub(crate) const PINNED_ASK_MAX: usize = 32;
+
+/// Whether every id of a by-id ask is a row id, none repeats and there are at most
+/// [`PINNED_ASK_MAX`]: checked before any lookup, the whole ask refused otherwise.
+pub(crate) fn pinned_ids_well_formed(mids: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    !mids.is_empty()
+        && mids.len() <= PINNED_ASK_MAX
+        && mids.iter().all(|m| crate::storage::messages::is_row_message_id(Some(m.as_str())) && seen.insert(m.as_str()))
+}
+
+/// The by-id page (T5b): the named rows of THIS channel this holder serves (from where it
+/// vouches, as every page), through the one item builder. A page its budgets cut says
+/// more, so the asker asks the same holder for the rest.
+fn pinned_page(
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    mids: &[String],
+    ask: Option<u64>,
+) -> Result<(MessageEnvelope, usize), String> {
+    if !pinned_ids_well_formed(mids) {
+        return Err("a by-id ask naming a malformed, repeated or extra id".to_string());
+    }
+    let from = store.channel_held_from(sid, cid).unwrap_or(i64::MIN);
+    let rows = store.channel_rows_by_ids(sid, cid, mids, from)?;
+    let SyncPage { items, truncated } = channel_page_items(store, &rows, false);
+    let count = items.len();
+    Ok((MessageEnvelope::ChannelSyncBatch {
+        sid: sid.to_string(),
+        cid: cid.to_string(),
+        messages: items,
+        total: count as u32,
+        has_more: Some(truncated),
+        target: None,
+        held_from: None,
+        newest_first: false,
+        ask,
+        gap_seen: None,
+        changes_seen: None,
+    }, count))
+}
+
 fn keyset_page(
     store: &crate::storage::MessageStore,
     sid: &str,
@@ -1805,6 +2009,10 @@ pub(crate) async fn handle_create_server(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) {
+    if !crate::crdt::limits::valid_text(&name, crate::crdt::limits::MAX_SERVER_NAME_CHARS) {
+        deny(event_tx, "A server name is 1 to 100 characters").await;
+        return;
+    }
     // A self-certifying id: our master key and the founding op's nonce hash to it,
     // so any joiner can prove who owns the server without trusting who answers.
     let pk_b64 = base64::engine::general_purpose::STANDARD.encode(bundle_keypair.public_key_protobuf());
@@ -1817,6 +2025,7 @@ pub(crate) async fn handle_create_server(
     crdt_store.save_state_snapshot(server_id.clone(), &state);
     // Its founder holds all there is of it.
     super::age_gate::note_settled_at(store_at.0, store_at.1, &server_id);
+    super::room_bounds::send_founded(ws_cmd_tx, &state, local_peer_str);
 
     server_states.insert(server_id.clone(), state);
 
@@ -2385,8 +2594,31 @@ pub(crate) async fn handle_rename_server(
 
 // ── 4b. ResetInviteLink ───────────────────────────────────────────────
 
+/// What our invite reset did (HOL-SEC-235).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InviteReset {
+    /// The new key stands and admits.
+    Done,
+    /// Held until our clock passes the owner's cut (ms): a key set before then would wait.
+    Pending(u64),
+}
+
+/// Resets held for our clock, by server id: in RAM only, so a restart drops them.
+pub(crate) type PendingInviteResets = HashMap<String, u64>;
+
+/// Longest a reset is held for our clock: a recovery is dated at most 10 min ahead of the
+/// device that took it, so a wait past this means our own clock is wrong.
+const INVITE_RESET_HOLD_MAX_MS: u64 = crate::identity::roster::MAX_FUTURE_SKEW_MS as u64 + 60_000;
+
+pub(crate) const INVITE_RESET_OWNER_ONLY: &str = "Only the owner can reset the invite link";
+const INVITE_RESET_FAILED: &str = "Couldn't reset the invite link. Try again.";
+const INVITE_RESET_STILL_PAUSED: &str = "Your invite links are still paused. Try resetting the link again in a few minutes.";
+const INVITE_RESET_CLOCK: &str = "This device's clock is too far behind to reset the invite link. Check its date and time.";
+
 /// The owner's invite reset: a new join key, so every invite link made before it stops
-/// working; the fold makes the lock due to move at once, as a kick does.
+/// working; the fold makes the lock due to move at once, as a kick does. A key is never
+/// set where it would still wait (`ServerState::invite_reset_due_ms`): such a reset is
+/// held in `pending` and set by [`reset_due_invite_links`] once our clock passes the cut.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_reset_invite_link(
     server_states: &mut ServerStates,
@@ -2399,20 +2631,72 @@ pub(crate) async fn handle_reset_invite_link(
     server_id: String,
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
-) -> bool {
-    let Some(secret) = super::sealed_box::new_secret() else { return false };
+    pending: &mut PendingInviteResets,
+    wall: u64,
+) -> Result<InviteReset, &'static str> {
+    pending.remove(&server_id);
+    let Some(state) = server_states.get(&server_id) else { return Err(INVITE_RESET_FAILED) };
+    if !gate_allows(state, local_peer_str, &OpGate::Owner) {
+        return Err(INVITE_RESET_OWNER_ONLY);
+    }
+    if let Some(due) = state.invite_reset_due_ms(wall) {
+        if due > wall.saturating_add(INVITE_RESET_HOLD_MAX_MS) {
+            return Err(INVITE_RESET_CLOCK);
+        }
+        hollow_log!("[HOLLOW-CRDT] Invite reset in {server_id} held until our clock passes the owner's cut");
+        pending.insert(server_id, due);
+        return Ok(InviteReset::Pending(due));
+    }
+    let Some(secret) = super::sealed_box::new_secret() else { return Err(INVITE_RESET_FAILED) };
     let secret = crate::crdt::operations::JoinSecret(hex::encode(secret.as_slice()));
-    author_broadcast_op(
+    let refused = author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
         OpGate::Owner,
-        Some("Only the owner can reset the invite link"),
+        None,
         CrdtPayload::JoinKeySet { secret },
         "Resetting the invite link",
         NetworkEvent::ServerUpdated { server_id: server_id.clone() },
         OpBroadcast::MlsFirst { mls, crypto_store },
         crdt_store,
-    ).await
+    ).await;
+    if refused {
+        return Err(INVITE_RESET_FAILED);
+    }
+    if server_states.get(&server_id).is_none_or(|s| crate::api::crdt::invite_paused_for(s, local_peer_str)) {
+        return Err(INVITE_RESET_STILL_PAUSED);
+    }
+    Ok(InviteReset::Done)
+}
+
+/// Sets every held invite reset whose time has come (see [`handle_reset_invite_link`]);
+/// the `ServerUpdated` of the key tells the UI the pause lifted, and a UI hearing
+/// nothing says so once its own wait runs out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reset_due_invite_links(
+    server_states: &mut ServerStates,
+    mls: &mut Option<MlsManager>,
+    event_tx: &EventTx,
+    ws_cmd_tx: &WsCmdTx,
+    ws_room_peers: &WsRoomPeers,
+    gossip_overlays: &mut GossipOverlays,
+    local_peer_str: &str,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    pending: &mut PendingInviteResets,
+    wall: u64,
+) {
+    let due: Vec<String> = pending.iter().filter(|(_, at)| **at <= wall).map(|(sid, _)| sid.clone()).collect();
+    for server_id in due {
+        let sid = server_id.clone();
+        let out = handle_reset_invite_link(
+            server_states, mls, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
+            server_id, crypto_store, crdt_store, pending, wall,
+        ).await;
+        if let Err(why) = out {
+            hollow_log!("[HOLLOW-CRDT] Held invite reset in {sid} not set: {why}");
+        }
+    }
 }
 
 // ── 5. RenameChannel ──────────────────────────────────────────────────
@@ -2471,12 +2755,6 @@ pub(crate) async fn handle_update_server_setting(
     } else {
         "Permission denied: changing server settings needs the Manage Server permission"
     };
-    let adult = key == "is_nsfw" && value == "true";
-    let public_before: Vec<String> = server_states
-        .get(&server_id)
-        .filter(|_| adult)
-        .map(|s| s.public_channels().map(|c| c.channel_id.clone()).collect())
-        .unwrap_or_default();
     if author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
@@ -2489,32 +2767,6 @@ pub(crate) async fn handle_update_server_setting(
         crdt_store,
     ).await {
         return;
-    }
-
-    // An age-restricted server has no public channels: guests lose them at once, and
-    // an actor who may manage channels clears the flags too. The read-time rule keeps
-    // them closed whoever flips it; lifting it reopens any flag left on.
-    if adult {
-        let flagged: Vec<String> = server_states
-            .get(&server_id)
-            .map(|s| s.channels.values().filter(|c| c.is_public).map(|c| c.channel_id.clone()).collect())
-            .unwrap_or_default();
-        for channel_id in flagged {
-            author_broadcast_op(
-                server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
-                &server_id,
-                OpGate::Perm(Permission::MANAGE_CHANNELS),
-                None,
-                CrdtPayload::ChannelPublicChanged { channel_id: channel_id.clone(), is_public: false },
-                &format!("Closing public channel {channel_id} of an age-restricted server"),
-                NetworkEvent::ServerUpdated { server_id: server_id.clone() },
-                OpBroadcast::MlsFirst { mls: &mut *mls, crypto_store },
-                crdt_store,
-            ).await;
-        }
-        for channel_id in public_before {
-            tell_guests_if_closed(server_states, event_tx, ws_cmd_tx, &server_id, &channel_id, true).await;
-        }
     }
 
     // Relay offline catch-up toggle: (de)register the relay-side ring
@@ -2643,16 +2895,36 @@ pub(crate) async fn handle_delete_server(
 // ── 8. JoinServer ─────────────────────────────────────────────────────
 
 /// Keep the row of a join the user made. One another device of ours announced gets
-/// none: a row outlives this run, and boot turns it into a master-signed ask.
+/// none: a row outlives this run, and boot turns it into a master-signed ask. A join
+/// our leave waits on keeps a [`LEAVING_ROW`], whatever `state` the caller names.
 pub(crate) fn save_pending_join(crdt_store: &CrdtStore, server_id: &str, pending: &PendingJoin, state: &str, reason: &str) {
-    if pending.unasked() {
+    if pending.from_sibling || pending.reentry {
         return;
     }
+    let (state, reason) = match &pending.leaving {
+        Some(wait) if wait.answered => (LEAVING_ANSWERED_ROW, ""),
+        Some(_) => (LEAVING_ROW, ""),
+        None => (state, reason),
+    };
     crdt_store.upsert_pending_join(pending_join_row(server_id, pending, state, reason));
 }
 
+/// The row state of a join our leave waits on: boot rebuilds it to take the answer
+/// and leave, and no tile shows it (`PendingJoinRow::shows_tile`).
+pub(crate) const LEAVING_ROW: &str = crate::storage::messages::LEAVING_JOIN_STATE;
+/// [`LEAVING_ROW`] once an answer came in (`LeaveWait::answered`).
+pub(crate) const LEAVING_ANSWERED_ROW: &str = crate::storage::messages::LEAVING_ANSWERED_JOIN_STATE;
+
+/// An answer to a join our leave waits on is held: the row says so, for a restart.
+pub(crate) fn note_answer_while_leaving(crdt_store: &CrdtStore, server_id: &str, pending: &mut PendingJoin) {
+    if let Some(wait) = pending.leaving.as_mut().filter(|w| !w.answered) {
+        wait.answered = true;
+        save_pending_join(crdt_store, server_id, pending, LEAVING_ANSWERED_ROW, "");
+    }
+}
+
 /// The persisted twin of a live [`PendingJoin`], for the CrdtStore actor.
-fn pending_join_row(
+pub(crate) fn pending_join_row(
     server_id: &str,
     pending: &PendingJoin,
     state: &str,
@@ -2676,6 +2948,9 @@ fn pending_join_row(
         owner_pin: pending.owner_pin.clone(),
         join_key: pending.join_key.clone(),
         reply_secret: pending.reply_secret.as_ref().map(|r| r.to_stored()),
+        left_at: pending.leaving.as_ref().map_or(0, |w| w.at_ms),
+        next_ask_at: if pending.leaving.is_some() { 0 } else { pending.next_ask_at },
+        wait_step: i64::from(pending.wait_step),
     }
 }
 
@@ -2690,6 +2965,9 @@ pub(crate) fn deposit_parked_join(
     our_device: &str,
     pending: &PendingJoin,
 ) -> bool {
+    if pending.leaving.is_some() {
+        return false;
+    }
     let Some(data) = super::join_lane::request_frame(server_id, our_device, pending, true) else {
         hollow_log!("[HOLLOW-CRDT] No verified join lock for {server_id} yet: nothing deposited in the join ring");
         return false;
@@ -2736,6 +3014,109 @@ pub(crate) fn publish_join_resolution(
         });
     }
     hollow_log!("[HOLLOW-CRDT] Published join resolution for {} on {} (admitted {admitted})", answer.joiner_master, answer.server_id);
+}
+
+/// The refusal of an ask its joiner withdrew (`ServerJoinWithdrawn`).
+pub(crate) const JOIN_WITHDRAWN: &str = "join_withdrawn";
+
+/// A joiner's own withdrawal of its ask, opened from a join box, live or out of the
+/// ring: noted in RAM only (`join_withdrawals`), never written, so withdrawals a
+/// stranger signs for identities it mints cost no op. An ask it spends that reaches us
+/// later is refused and recorded then ([`refuse_withdrawn_ask`]).
+pub(crate) fn handle_join_withdrawn(
+    server_states: &ServerStates,
+    local_peer_str: &str,
+    from: &str,
+    server_id: &str,
+    joiner: &str,
+    withdrawal: Box<crate::crdt::operations::JoinWithdrawal>,
+) {
+    let Some(state) = server_states.get(server_id) else { return };
+    if state.is_deleted()
+        || !state.is_member(local_peer_str)
+        || super::resolver::same_identity(joiner, local_peer_str)
+        || state.is_member(joiner)
+    {
+        return;
+    }
+    if super::resolver::is_revoked(from) || !withdrawal.verifies(server_id, joiner) {
+        hollow_log!("[HOLLOW-SECURITY] Ignoring a join withdrawal from {from} for {joiner} on {server_id}: a revoked sender or not the joiner's own signature");
+        return;
+    }
+    hollow_log!("[HOLLOW-CRDT] {joiner} withdrew its ask for {server_id} (nonce {}): noted", withdrawal.at);
+    super::join_withdrawals::note(server_id, joiner, from, withdrawal);
+}
+
+/// The withdrawal we noted (`join_withdrawals`) that spends `joiner`'s ask made at
+/// `ask_at`, sealed from `ask_sender`, counted only from a sender
+/// [`withdrawal_sender_counts`] binds. Kept out of the request handler's frame.
+#[inline(never)]
+pub(crate) fn withdrawal_noted(
+    server_id: &str,
+    joiner: &str,
+    ask_at: i64,
+    roster: Option<&crate::identity::roster::Roster>,
+    ask_sender: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) -> Option<Box<crate::crdt::operations::JoinWithdrawal>> {
+    super::join_withdrawals::covering(server_id, joiner, ask_at, |sender| {
+        withdrawal_sender_counts(sender, joiner, roster, ask_sender, db_path, db_passphrase)
+    })
+}
+
+/// Whether a withdrawal noted from `sender` counts for an ask of `joiner` carrying
+/// `roster` and sealed from `ask_sender`: from a device nobody revoked that the ask's own
+/// roster counts, or, for an ask with none (an older client, a roster too big to carry),
+/// the very device that sealed the ask. A removed device keeps the master key and can
+/// sign one; the resolver never places a stranger's device.
+pub(crate) fn withdrawal_sender_counts(
+    sender: &str,
+    joiner: &str,
+    roster: Option<&crate::identity::roster::Roster>,
+    ask_sender: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) -> bool {
+    !super::resolver::is_revoked(sender)
+        && match roster {
+            Some(list) => list.master == joiner && super::roster_book::carried_member(list, sender, db_path, db_passphrase),
+            None => sender == ask_sender,
+        }
+}
+
+/// Refuse an ask its joiner withdrew (`withdrawal`, a note its roster binds), and,
+/// where we may kick the joiner, record the withdrawal as a `JoinWithdrawn` op, so no
+/// member admits that ask after this. A member without kick rights refuses only: its
+/// record would count for nothing in the fold.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn refuse_withdrawn_ask(
+    state: &mut ServerState,
+    mls: &mut Option<MlsManager>,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    ws_cmd_tx: &WsCmdTx,
+    ws_room_peers: &WsRoomPeers,
+    gossip_overlays: &mut GossipOverlays,
+    event_tx: &EventTx,
+    local_peer_str: &str,
+    answer: &super::join_lane::Answer<'_>,
+    withdrawal: Box<crate::crdt::operations::JoinWithdrawal>,
+    catchup_secs: i64,
+) {
+    let (server_id, joiner, at) = (answer.server_id, answer.joiner_master, withdrawal.at);
+    hollow_log!("[HOLLOW-CRDT] Refusing {joiner}'s ask for {server_id} (nonce {}): withdrawn at {at}", answer.requested_at);
+    send_join_rejection(ws_cmd_tx, answer, JOIN_WITHDRAWN, true, catchup_secs);
+    if state.ask_withdrawn(joiner, at) || !state.can_kick(local_peer_str, joiner) {
+        return;
+    }
+    let Some(op) = author_op(state, crdt_store, server_id, CrdtPayload::JoinWithdrawn { joiner: joiner.to_string(), withdrawal }) else {
+        hollow_log!("[HOLLOW-CRDT] Not recording {joiner}'s withdrawal for {server_id}: the rules refuse it here");
+        return;
+    };
+    hollow_log!("[HOLLOW-CRDT] Recorded {joiner}'s withdrawal for {server_id} (nonce {at})");
+    broadcast_op_mls_first(mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, server_id, &op, crypto_store);
 }
 
 /// Drop the MLS KeyPackage a join will now never use.
@@ -2798,6 +3179,8 @@ pub(crate) async fn handle_join_refused(
     reason: String,
 ) {
     let Some(pending) = pending_server_joins.get_mut(&server_id) else { return };
+    // A member answered: whatever its word, the server is not over its day's room for us.
+    pending.clear_wait();
     // Nobody asked: a dialog, toast or tile would be for a server the user may have left.
     if pending.unasked() {
         hollow_log!("[HOLLOW-CRDT] Join for {server_id} that our other device announced refused: {reason}");
@@ -2846,6 +3229,7 @@ pub(crate) fn send_join_rejection(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     answer: &super::join_lane::Answer<'_>,
     reason: &str,
+    settles: bool,
     catchup_secs: i64,
 ) {
     answer.reply(ws_cmd_tx, &HavenMessage::ServerJoinRejected {
@@ -2853,8 +3237,11 @@ pub(crate) fn send_join_rejection(
         reason: reason.to_string(),
         requested_at: answer.requested_at,
     });
+    // A refusal that leaves the ask open (a question, `rejoin_limit` from a member below
+    // staff) writes no resolution: members reading the ring would skip the parked copy
+    // that staff may still admit.
     let interactive = is_interactive_reason(reason);
-    if answer.requested_at != 0 && !interactive && catchup_secs > 0 {
+    if answer.requested_at != 0 && settles && !interactive && catchup_secs > 0 {
         publish_join_resolution(ws_cmd_tx, answer, false, reason, None);
     }
 }
@@ -2989,6 +3376,7 @@ pub(crate) async fn handle_join_server(
         opened_at: requested_at,
         ..Default::default()
     };
+    pending.sign_withdrawal(&server_id, master_keypair);
     // Persist BEFORE anything can go wrong: a crash inside the 15s live window
     // still leaves a row the boot path picks up, and a join that completes
     // deletes it.
@@ -3088,6 +3476,10 @@ fn ask_join_lock(
     server_id: &str,
     pending: &mut PendingJoin,
 ) {
+    // A sync re-entry never reads a lock: the door it would open is the cut-off device's.
+    if pending.sync_reentry() {
+        return;
+    }
     let now = std::time::Instant::now();
     pending.lock_asked_at = Some(now);
     if pending.lock_asks.len() >= MAX_LOCK_ASKS {
@@ -3100,18 +3492,36 @@ fn ask_join_lock(
 
 /// An answer to our join counts only against a read of the lock asked after it
 /// arrived: that read reflects every removal before it, so an answer from the door
-/// of someone removed by then is never taken. Returns false when too many wait.
+/// of someone removed by then is never taken. Returns false when it is not kept.
 pub(crate) fn hold_join_answer(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     server_id: &str,
     pending: &mut PendingJoin,
     held: HeldAnswer,
 ) -> bool {
-    if pending.held.len() >= MAX_HELD_ANSWERS {
+    if pending.held.len() >= MAX_HELD_ANSWERS && !make_room_for_answer(&mut pending.held, &held.from) {
         return false;
     }
     pending.held.push(held);
     ask_join_lock(ws_cmd_tx, server_id, pending);
+    true
+}
+
+/// A full hold gives up the oldest answer of the sender holding the most, counting the
+/// newcomer, whose own share loses on a tie: anyone can send these before any read
+/// judges them, so one flooding sender only ever pushes out its own. False when the
+/// newcomer would be the only one of its share and so is the one refused.
+fn make_room_for_answer(held: &mut Vec<HeldAnswer>, from: &str) -> bool {
+    let share = |who: &str| held.iter().filter(|h| h.from == who).count();
+    let mine = share(from) + 1;
+    let heaviest = held.iter().map(|h| h.from.as_str()).filter(|w| *w != from).max_by_key(|w| share(w));
+    let loser = match heaviest {
+        Some(other) if share(other) > mine => other.to_string(),
+        _ if mine > 1 => from.to_string(),
+        _ => return false,
+    };
+    let Some(oldest) = held.iter().position(|h| h.from == loser) else { return false };
+    held.remove(oldest);
     true
 }
 
@@ -3137,7 +3547,11 @@ pub(crate) fn handle_join_lock_chain(
     }
     let first = pending.lock.is_none();
     pending.lock = Some(super::join_lock::VerifiedLock { links, checked_at: std::time::Instant::now() });
-    if first && !pending.asked {
+    // A wait that ran out asks once, on the read it asked for; otherwise only the first
+    // read sends, and not inside a wait.
+    let live = std::mem::take(&mut pending.live_reask);
+    let asks = live || (first && !pending.waits_to_ask(super::types::now_ms()));
+    if asks && !pending.stops_asking() {
         // A locked room hides its members from a joiner: ask the whole room.
         if hidden && super::join_lane::send_request_to_room(ws_cmd_tx, server_id, our_device, pending) {
             hollow_log!("[HOLLOW-CRDT] Sent our join request for {server_id} to the whole room");
@@ -3169,10 +3583,42 @@ pub(crate) fn reask_join_locks(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
 ) {
     for (server_id, pending) in pending_server_joins.iter_mut() {
-        let waiting = pending.lock.is_none() || !pending.held.is_empty();
+        // A join our leave waits on asks nobody, so it reads the lock only to judge.
+        let waiting = (pending.lock.is_none() && pending.leaving.is_none()) || !pending.held.is_empty();
         if waiting && pending.lock_asked_at.is_none_or(|t| t.elapsed() >= JOIN_LOCK_REASK) {
             request_join_lock(ws_cmd_tx, server_id, pending);
         }
+    }
+}
+
+/// A parked join's live asks wait (HOL-SEC-264): one with no wait running starts one, and
+/// one whose wait ran out asks once more under a new nonce, live only, once the lock read
+/// it asks for comes back. No ring copy and no `reasked_for`: the ring keeps its copy and
+/// the stale-door re-ask stays once per lock.
+pub(crate) fn ask_waiting_joins_again(
+    pending_server_joins: &mut HashMap<String, PendingJoin>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    crdt_store: &CrdtStore,
+    master_keypair: &crate::identity::native_identity::NativeKeypair,
+    now_ms: i64,
+) {
+    for (server_id, pending) in pending_server_joins.iter_mut() {
+        // A refused tile asks as it did before any wait; a question waits for the user.
+        if !pending.parked || pending.refused.is_some() || pending.stops_asking() || pending.unasked() {
+            continue;
+        }
+        if pending.next_ask_at == 0 {
+            pending.start_wait(now_ms);
+        } else if now_ms >= pending.next_ask_at {
+            hollow_log!("[HOLLOW-CRDT] Our wait to join {server_id} ran out; asking once more");
+            pending.ask_again(server_id, now_ms, master_keypair);
+            pending.live_reask = true;
+            pending.start_wait(now_ms.saturating_add(JOIN_LIVE_WINDOW.as_millis() as i64));
+            ask_join_lock(ws_cmd_tx, server_id, pending);
+        } else {
+            continue;
+        }
+        save_pending_join(crdt_store, server_id, pending, "pending", "");
     }
 }
 
@@ -3180,6 +3626,8 @@ pub(crate) fn reask_join_locks(
 /// member who answered just before the lock moved, or from someone it moved to shut
 /// out. Ask again, once per lock, sealed to the newest door under a new nonce, so a
 /// member answers from that door (one that already admitted us sends our state).
+/// A join our leave waits on asks once more in all, and only on an answer that
+/// `admits` us: a member may count us, and only that answer lets the leave reach it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reask_join(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -3190,13 +3638,20 @@ pub(crate) fn reask_join(
     master_keypair: &crate::identity::native_identity::NativeKeypair,
     pending: &mut PendingJoin,
     hidden: bool,
+    admits: bool,
 ) {
     let Some(tip) = pending.lock.as_ref().and_then(|l| l.newest()).map(|l| l.n) else { return };
-    if pending.asked || pending.reasked_for == Some(tip) {
+    // An answer came, if from an older door: the waits start over.
+    pending.clear_wait();
+    let for_leave = admits && pending.leaving.as_ref().is_some_and(|w| !w.reasked);
+    if (pending.stops_asking() && !for_leave) || pending.reasked_for == Some(tip) {
         return;
     }
     hollow_log!("[HOLLOW-CRDT] Asking again to join {server_id} from join lock {tip}");
     pending.reasked_for = Some(tip);
+    if let Some(wait) = pending.leaving.as_mut() {
+        wait.reasked = true;
+    }
     pending.ask_again(server_id, super::types::now_ms(), master_keypair);
     if hidden {
         super::join_lane::send_request_to_room(ws_cmd_tx, server_id, our_device, pending);
@@ -3220,7 +3675,7 @@ pub(crate) fn send_pending_request(
     pending: &mut PendingJoin,
     target: &str,
 ) {
-    if pending.asked {
+    if pending.stops_asking() || pending.waits_to_ask(super::types::now_ms()) {
         return;
     }
     if super::join_lane::send_request(ws_cmd_tx, server_id, our_device, pending, target) {
@@ -3233,8 +3688,9 @@ pub(crate) fn send_pending_request(
 /// What becomes of a sealed answer to our join.
 pub(crate) enum JoinAnswer {
     Open(Box<HavenMessage>),
-    /// From a door older than the relay's newest: see `reask_join`.
-    Stale,
+    /// From a door older than the relay's newest: see `reask_join`. `admits` when its
+    /// box opens to a sync answer, which only an admission sends.
+    Stale { admits: bool },
     Dropped,
 }
 
@@ -3252,12 +3708,12 @@ pub(crate) fn judge_join_answer(pending: &PendingJoin, server_id: &str, our_devi
     if held.n == tip.n {
         return tip.door_key().and_then(open_with).map_or(JoinAnswer::Dropped, |msg| JoinAnswer::Open(Box::new(msg)));
     }
-    let from_its_door = held.n < tip.n && super::sealed_box::key_from_text(&held.door).and_then(open_with).is_some();
-    if !from_its_door {
+    let from_its_door = if held.n < tip.n { super::sealed_box::key_from_text(&held.door).and_then(open_with) } else { None };
+    let Some(msg) = from_its_door else {
         return JoinAnswer::Dropped;
-    }
+    };
     hollow_log!("[HOLLOW-SECURITY] Dropped an answer to our join of {server_id} from {} sealed from door {}, the relay's newest is {}", held.from, held.n, tip.n);
-    JoinAnswer::Stale
+    JoinAnswer::Stale { admits: matches!(msg, HavenMessage::SyncResponse { .. }) }
 }
 
 /// What a join about to complete leaves behind for `recent_join_answer`.
@@ -3411,7 +3867,7 @@ pub(crate) fn handle_retry_pending_join(
     hidden: bool,
 ) {
     let Some(pending) = pending_server_joins.get_mut(&server_id) else { return };
-    if pending.opened_at != opened_at || pending.asked {
+    if pending.opened_at != opened_at || pending.stops_asking() || pending.waits_to_ask(super::types::now_ms()) {
         return;
     }
     let waited = pending.first_sent_at.map_or(Duration::ZERO, |t| t.elapsed());
@@ -3484,7 +3940,7 @@ pub(crate) async fn handle_change_role(
         // Role-change has no MLS copy, and the member broadcast skips our
         // identity, so the helper also fans to our OWN siblings.
         broadcast_op_with_fan(
-            ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, &server_id, &op,
+            ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, &op,
         );
     }
     false
@@ -3751,10 +4207,21 @@ pub(crate) fn settle_lost_devices(
             continue;
         }
         let Some(view) = before.get(server_id) else { continue };
+        let owner = state.current_owner().as_deref() == Some(local_peer_str);
+        // HOL-SEC-216: our records start at or after T, so they cannot tell what the
+        // lost device did before it. Nothing is written; a server we own restores from
+        // members' witnesses instead.
+        if !super::restore_flow::records_reach_t(&store, state, t_ms as i64) {
+            hollow_log!("[HOLLOW-CRDT] {server_id} first held here after T: not settled from our records");
+            if owner {
+                super::restore_flow::note_lost_restore(&store, state, local_peer_str, t_ms as i64);
+            }
+            continue;
+        }
         let t_ms = state.lost_t(t_ms);
         let seen = store.op_seen_ms(server_id).unwrap_or_default();
         let mut ops = Vec::new();
-        if state.current_owner().as_deref() == Some(local_peer_str) {
+        if owner {
             for device in dropped {
                 co_sign_marks(
                     state, mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, local_peer_str, device_keypair, server_id, device,
@@ -3762,7 +4229,8 @@ pub(crate) fn settle_lost_devices(
                 );
             }
             let Some(roster) = roster.clone() else { continue };
-            let settling = crate::crdt::settle::Settling { before: view.clone(), dropped, t_ms, seen: &seen, roster };
+            let keys_after_ms = super::roster_book::keys_after_ms(&store, &roster, dropped);
+            let settling = crate::crdt::settle::Settling { before: view.clone(), dropped, t_ms, seen: &seen, roster, home: super::ws_client::relay_home(), keys_after_ms };
             let counted = super::floor::counted_members(state);
             let written = write_settling(state, server_id, &settling, local_peer_str, device_keypair, crdt_store);
             settled.push((server_id.clone(), super::floor::settled_newcomers(&counted, state, local_peer_str), written.clone()));
@@ -3827,7 +4295,8 @@ pub(crate) fn merge_rival_settlings(
         if !state.cut || super::conference::is_conference_sid(server_id) || state.is_deleted() || state.current_owner().as_deref() != Some(local_peer_str) {
             continue;
         }
-        let Some((dropped, t_ms)) = state.merged_settling() else { continue };
+        let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
+        let Some((dropped, t_ms)) = rival_merge_due(state, &store) else { continue };
         let ids: Vec<String> = state.rival_settles.iter().map(|st| st.id()).collect();
         if !tried.insert(format!("{server_id}:{}", ids.join(","))) {
             continue;
@@ -3835,15 +4304,22 @@ pub(crate) fn merge_rival_settlings(
         if tried.len() > 256 {
             tried.clear();
         }
-        let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
         let Some(roster) = store.load_roster(local_peer_str).ok().flatten() else { return };
         let seen = store.op_seen_ms(server_id).unwrap_or_default();
         let before = state.view_counting(local_peer_str, &dropped);
-        let settling = crate::crdt::settle::Settling { before, dropped: &dropped, t_ms, seen: &seen, roster };
+        let keys_after_ms = super::roster_book::keys_after_ms(&store, &roster, &dropped);
+        let settling = crate::crdt::settle::Settling { before, dropped: &dropped, t_ms, seen: &seen, roster, home: super::ws_client::relay_home(), keys_after_ms };
         for op in write_settling(state, server_id, &settling, local_peer_str, device_keypair, crdt_store) {
             broadcast_op_mls_first(mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, server_id, &op, crypto_store);
         }
     }
+}
+
+/// The rival settlings `state` owes a merge of, while this device held the server before
+/// their T: a sibling that did merges, our records cannot (HOL-SEC-216).
+fn rival_merge_due(state: &ServerState, store: &crate::storage::MessageStore) -> Option<(Vec<String>, u64)> {
+    let (dropped, t_ms) = state.merged_settling()?;
+    super::restore_flow::held_before(store, state, t_ms as i64).then_some((dropped, t_ms))
 }
 
 /// Section 8.2 step 1 (M4): before a retire, ask member identities of every server we hold
@@ -3975,6 +4451,256 @@ pub(crate) async fn handle_approve_device(
 
 // ── 10b. LeaveServer ─────────────────────────────────────────────────
 
+/// Whether our leave of a server we hold drops it here with no op: our fold no longer
+/// counts us (a recovery's settling dropped us, or with a hold open the owner said so,
+/// HOL-SEC-286), so our own rules refuse any leave op (only a member authors), and nobody
+/// can be told. Asked only where no join of ours may still land
+/// ([`leave_waits_for_join`]). A member, one a hold's kept ops seat included, always
+/// writes its signed leave.
+pub(crate) fn leaves_without_op(state: &ServerState, local_master: &str) -> bool {
+    !state.is_member(local_master)
+}
+
+/// How our own app lists a server we hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnListing {
+    Member,
+    /// We held a membership here that our own fold no longer counts: a recovery's
+    /// settling dropped us (the owner told us, HOL-SEC-286, or our fold says so with no
+    /// hold open). Listed with a Leave.
+    HeldOut,
+    /// HOL-SEC-286: a recovery hold keeps our seat while our fold does not count us on
+    /// its own; we wait to learn whether the settling keeps us. No posting; a Leave is kept.
+    Restoring,
+    Hidden,
+}
+
+/// The local rows [`own_listing`] reads besides the state (HOL-SEC-286).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ListingMarks {
+    /// An owner's notice that the settling dropped us marks this hold.
+    pub(crate) settled_out: bool,
+    /// Our leave waits for the hold's outcome (a kept leave).
+    pub(crate) leave_pending: bool,
+}
+
+/// We held a membership in `state` that our own fold no longer counts: the state a
+/// recovery started from listed us, a rebuild refused our own admission, or our record's
+/// last event admits us. A declined join's batch, which never admitted us, holds none.
+pub(crate) fn held_membership(state: &ServerState, local_master: &str) -> bool {
+    state.recovery.as_ref().is_some_and(|r| r.pre.is_member(local_master))
+        || state.refused_own_admission(local_master)
+        || matches!(state.events_of(local_master).last(), Some(crate::crdt::members::MemberEvent::Admit { .. }))
+}
+
+/// [`OwnListing`] of `server_id` for `local_master`. `joining`: a join of ours is pending,
+/// whose fold lacks us until its admission folds (its tile stands in for the server).
+pub(crate) fn own_listing(server_id: &str, state: &ServerState, local_master: &str, joining: bool, marks: ListingMarks) -> OwnListing {
+    if state.is_deleted() {
+        return OwnListing::Hidden;
+    }
+    // A kept leave hides the server at once, a part A member's too.
+    if marks.leave_pending {
+        return OwnListing::Hidden;
+    }
+    if marks.settled_out {
+        return OwnListing::HeldOut;
+    }
+    // A state with no members yet is a fresh one mid-bootstrap.
+    if state.members.is_empty() || state.is_member(local_master) {
+        return OwnListing::Member;
+    }
+    // A meeting is no listed server, and a Legacy one has no recovery to settle.
+    if joining
+        || super::conference::is_conference_sid(server_id)
+        || state.anchor() == crate::crdt::server_state::Anchor::Legacy
+    {
+        return OwnListing::Hidden;
+    }
+    // A removal of us the recovery may still undo (R33-11) has its own banner and Leave.
+    if state.recovery.as_ref().is_some_and(|r| r.shell.is_some()) {
+        return OwnListing::Member;
+    }
+    // The hold keeps our seat: a settling that keeps us and one that drops us look the
+    // same here until the owner says (HOL-SEC-286).
+    if state.in_recovery() && state.recovery_hold(None, local_master) != crate::crdt::hold::Hold::Out {
+        return OwnListing::Restoring;
+    }
+    // The silent re-ask (M2) is about to readmit us: hidden until it does, as before.
+    if state.may_reask_admission(local_master) {
+        return OwnListing::Hidden;
+    }
+    if held_membership(state, local_master) { OwnListing::HeldOut } else { OwnListing::Hidden }
+}
+
+/// Whether a join we gave up takes `state` with it: our app would list nothing of it
+/// once the join is gone (a batch that folded while the join was pending, a skeleton
+/// with no members yet). A counted member, a server listed held out or restoring, and a
+/// kept leave stay.
+pub(crate) fn discard_drops_state(server_id: &str, state: &ServerState, local_master: &str, marks: ListingMarks) -> bool {
+    !marks.leave_pending && (state.members.is_empty() || own_listing(server_id, state, local_master, false, marks) == OwnListing::Hidden)
+}
+
+/// [`own_listing`] of every server the event loop holds, a pending join of ours judged as
+/// joining.
+pub(crate) fn own_listings(
+    server_states: &HashMap<String, ServerState>,
+    pending_server_joins: &HashMap<String, PendingJoin>,
+    local_master: &str,
+    desk: &super::settled_out::Desk,
+) -> Vec<(String, OwnListing)> {
+    server_states
+        .iter()
+        .map(|(sid, state)| {
+            (sid.clone(), own_listing(sid, state, local_master, pending_server_joins.contains_key(sid), desk.marks(sid, state, local_master)))
+        })
+        .collect()
+}
+
+/// TEST-ONLY: our own rules refuse our next leave op, as an over-share author's would.
+#[cfg(test)]
+pub(crate) static REFUSE_OUR_LEAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn own_leave_refused_for_test() -> bool {
+    #[cfg(test)]
+    if REFUSE_OUR_LEAVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    false
+}
+
+/// How long a leave keeps the state and groups a join it met adopted, waiting for that
+/// join to land. Past [`JOIN_LIVE_WINDOW`] in tests too, so a join the user left
+/// reaches its park point.
+pub(crate) const LEAVE_WAITS_FOR_JOIN: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 90 });
+
+/// How long a join our leave waits on stays for its answer (quiet once
+/// [`LEAVE_WAITS_FOR_JOIN`] is over): our ask can sit in the relay's offline buffer for
+/// a member that went away, and the answer in ours, each at most the relay's longest
+/// retention (7 days). Past both, nothing the relay holds can still admit us.
+pub(crate) const LEAVING_JOIN_KEEPS: Duration = Duration::from_secs(14 * 24 * 3600);
+
+/// Whether a join our leave waits on is past [`LEAVING_JOIN_KEEPS`] at `now_ms`.
+pub(crate) fn leaving_join_expired(left_at_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(left_at_ms) >= LEAVING_JOIN_KEEPS.as_millis() as i64
+}
+
+/// Whether our leave must wait for `pending` to land: a member may already count us
+/// (our ask went out live, an answer waits for its lock read, a state we adopted lists
+/// us, or a re-entry a friend named us in), and only a member's signed leave ends that,
+/// while our own fold refuses any leave op until the admission folds here. A parked ask
+/// nobody answered yet, one never sent and a sibling's announce end at once.
+pub(crate) fn leave_waits_for_join(pending: &PendingJoin, adopted: bool) -> bool {
+    !pending.from_sibling
+        && (adopted || pending.reentry || !pending.held.is_empty() || (pending.first_sent_at.is_some() && !pending.parked))
+}
+
+/// Our own leave ends a join of ours still pending for the server, as a discard does:
+/// no join of ours may outlive our leave. The room is left to the leave, whose book
+/// may still need it. The row goes even with no join left: a landed one keeps its
+/// `leaving` row until this leave.
+#[allow(clippy::too_many_arguments)]
+async fn end_join_for_our_leave(
+    pending_server_joins: &mut HashMap<String, PendingJoin>,
+    shared_joins: &mut super::shared_servers::Joins,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    our_device: &str,
+    mls: &mut Option<MlsManager>,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    server_id: &str,
+) {
+    shared_joins.forget(server_id);
+    crdt_store.delete_pending_join(server_id.to_string());
+    let Some(mut pending) = pending_server_joins.remove(server_id) else { return };
+    hollow_log!("[HOLLOW-CRDT] Our leave of {server_id} ends the join of ours still pending");
+    // A member coming back may still read our ask out of the ring: it is withdrawn.
+    super::join_lane::withdraw(ws_cmd_tx, server_id, our_device, &mut pending);
+    if pending.leaving.is_none() {
+        let _ = event_tx.send(NetworkEvent::PendingJoinUpdated {
+            server_id: server_id.to_string(),
+            state: "discarded".to_string(),
+            reason: String::new(),
+        }).await;
+    }
+    discard_join_key_package(mls, crypto_store, server_id, pending.key_package.as_deref());
+}
+
+/// Joins our leave waits on, once [`LEAVE_WAITS_FOR_JOIN`] is over. One whose adopted
+/// state counts us leaves as a member now. Any other stays quiet for its answer,
+/// holding no state or group it adopted, but its row and room, until
+/// [`LEAVING_JOIN_KEEPS`]: then it ends, with its room unless a leave book needs it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn end_joins_our_leave_outwaited(
+    pending_server_joins: &mut HashMap<String, PendingJoin>,
+    server_states: &mut HashMap<String, ServerState>,
+    shared_joins: &mut super::shared_servers::Joins,
+    mls: &mut Option<MlsManager>,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    leave_book: &mut super::leave_book::LeaveBook,
+    local_master: &str,
+    our_device: &str,
+) {
+    let now_ms = super::types::now_ms();
+    let (mut due, mut expired) = (Vec::new(), Vec::new());
+    for (sid, wait) in pending_server_joins.iter().filter_map(|(sid, p)| Some((sid, p.leaving.as_ref()?))) {
+        if leaving_join_expired(wait.at_ms, now_ms) {
+            expired.push(sid.clone());
+        } else if !wait.outwaited && wait.since.elapsed() >= LEAVE_WAITS_FOR_JOIN {
+            due.push(sid.clone());
+        }
+    }
+    for sid in due {
+        if server_states.get(&sid).is_some_and(|s| s.is_member(local_master)) {
+            hollow_log!("[HOLLOW-CRDT] The state the join our leave of {sid} waited on adopted counts us: leaving it as a member");
+            pending_server_joins.remove(&sid);
+            leave_book.leave_on_landing(&sid);
+            continue;
+        }
+        hollow_log!("[HOLLOW-CRDT] The join our leave of {sid} waited on has not landed: it waits quietly for its answer");
+        if let Some(wait) = pending_server_joins.get_mut(&sid).and_then(|p| p.leaving.as_mut()) {
+            wait.outwaited = true;
+        }
+        drop_adopted_state(server_states, mls, event_tx, crypto_store, crdt_store, &sid).await;
+    }
+    for sid in expired {
+        hollow_log!("[HOLLOW-CRDT] The join our leave of {sid} waited on never landed: ending it");
+        end_join_for_our_leave(pending_server_joins, shared_joins, event_tx, ws_cmd_tx, our_device, mls, crypto_store, crdt_store, &sid).await;
+        drop_adopted_state(server_states, mls, event_tx, crypto_store, crdt_store, &sid).await;
+        if !leave_book.holds_room(&sid) {
+            let _ = ws_cmd_tx.send(super::ws_client::WsCommand::LeaveRoom { room_code: sid.clone() });
+            super::relay_denial::forget(&sid);
+        }
+    }
+}
+
+/// The state a join our leave waits on adopted, with its groups, here and stored: the
+/// room stays for the answer.
+async fn drop_adopted_state(
+    server_states: &mut HashMap<String, ServerState>,
+    mls: &mut Option<MlsManager>,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    crypto_store: &CryptoStore,
+    crdt_store: &CrdtStore,
+    sid: &str,
+) {
+    let Some(state) = server_states.remove(sid) else { return };
+    if let Some(mls_mgr) = mls {
+        mls_mgr.remove_group(sid);
+        for cid in state.subgroup_channel_ids() {
+            mls_mgr.remove_group(&crate::crypto::subgroup_id(sid, &cid));
+        }
+        persist_mls_state(mls_mgr, crypto_store);
+    }
+    crdt_store.delete_server(sid.to_string());
+    let _ = event_tx.send(NetworkEvent::ServerDeleted { server_id: sid.to_string() }).await;
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_leave_server(
     server_states: &mut HashMap<String, ServerState>,
     mls: &mut Option<MlsManager>,
@@ -3989,24 +4715,72 @@ pub(crate) async fn handle_leave_server(
     crdt_store: &CrdtStore,
     leave_book: &mut super::leave_book::LeaveBook,
     door: Option<(u64, zeroize::Zeroizing<[u8; 32]>)>,
+    pending_server_joins: &mut HashMap<String, PendingJoin>,
+    shared_joins: &mut super::shared_servers::Joins,
 ) -> bool {
+    // The owner is fixed for the server's life, so the only way out is a delete.
+    if server_states.get(&server_id).is_some_and(|s| s.get_role(local_peer_str) == crate::crdt::operations::MemberRole::Owner) {
+        hollow_log!("[HOLLOW-CRDT] Owner cannot leave server {server_id}");
+        return deny(event_tx, "You own this server, so you can't leave it, only delete it.").await;
+    }
+    let member = server_states.get(&server_id).is_some_and(|s| s.is_member(local_peer_str));
+    let adopted = server_states.contains_key(&server_id);
+    if !member
+        && let Some(pending) = pending_server_joins.get_mut(&server_id).filter(|p| leave_waits_for_join(p, adopted))
+    {
+        // No join of ours may outlive our leave, and a member may count us already: the
+        // join lands quietly and the leave runs then (`leave_book.leave_on_landing`). Its
+        // row stays as `leaving`, so a restart still takes the answer; its KeyPackage
+        // goes, since no group of a server we left may seat us.
+        if pending.leaving.is_none() {
+            hollow_log!("[HOLLOW-CRDT] Our leave of {server_id} waits for the join it met to land");
+            let mut wait = LeaveWait::new(super::types::now_ms());
+            wait.answered = !pending.held.is_empty();
+            pending.leaving = Some(wait);
+            pending.clear_wait();
+            // A member that has not admitted us yet never will; one that has, the leave answers.
+            super::join_lane::withdraw(ws_cmd_tx, &server_id, local_device_id, pending);
+            shared_joins.forget(&server_id);
+            discard_join_key_package(mls, crypto_store, &server_id, pending.key_package.take().as_deref());
+            save_pending_join(crdt_store, &server_id, pending, LEAVING_ROW, "");
+            let _ = event_tx.send(NetworkEvent::PendingJoinUpdated {
+                server_id: server_id.clone(),
+                state: "discarded".to_string(),
+                reason: String::new(),
+            }).await;
+        }
+        return true;
+    }
     if let Some(state) = server_states.get_mut(&server_id) {
-        // The owner is fixed for the server's life, so the only way out is a delete.
-        if state.get_role(local_peer_str) == crate::crdt::operations::MemberRole::Owner {
-            hollow_log!("[HOLLOW-CRDT] Owner cannot leave server {server_id}");
-            return deny(event_tx, "You own this server, so you can't leave it, only delete it.").await;
+        if leaves_without_op(state, local_peer_str) {
+            hollow_log!("[HOLLOW-CRDT] Our fold of {server_id} no longer counts us: dropping it here without a leave op");
+            end_join_for_our_leave(pending_server_joins, shared_joins, event_tx, ws_cmd_tx, local_device_id, mls, crypto_store, crdt_store, &server_id).await;
+            if let Some(mls_mgr) = mls {
+                mls_mgr.remove_group(&server_id);
+                for cid in state.subgroup_channel_ids() {
+                    mls_mgr.remove_group(&crate::crypto::subgroup_id(&server_id, &cid));
+                }
+                persist_mls_state(mls_mgr, crypto_store);
+            }
+            return drop_left_server(server_states, event_tx, ws_cmd_tx, crdt_store, leave_book, server_id).await;
         }
 
         hollow_log!("[HOLLOW-CRDT] Leaving server {server_id}");
         // Collect broadcast targets BEFORE apply_op removes us.
         let targets = other_member_targets(state, local_peer_str);
         state.witness_own_ask(local_peer_str);
-        let Some(op) = author_op(state, crdt_store, &server_id, CrdtPayload::MemberRemoved {
-            peer_id: local_peer_str.to_string(),
-            seen: None,
-        }) else {
+        let authored = if own_leave_refused_for_test() {
+            None
+        } else {
+            author_op(state, crdt_store, &server_id, CrdtPayload::MemberRemoved {
+                peer_id: local_peer_str.to_string(),
+                seen: None,
+            })
+        };
+        let Some(op) = authored else {
             return deny(event_tx, "You can't leave this server right now").await;
         };
+        end_join_for_our_leave(pending_server_joins, shared_joins, event_tx, ws_cmd_tx, local_device_id, mls, crypto_store, crdt_store, &server_id).await;
 
         // Leaving is an identity-level action: our own devices drop the server on it
         // at once. The members get it from the leave book, which keeps the op, the room
@@ -4040,8 +4814,23 @@ pub(crate) async fn handle_leave_server(
             }
             persist_mls_state(mls_mgr, crypto_store);
         }
+    } else {
+        end_join_for_our_leave(pending_server_joins, shared_joins, event_tx, ws_cmd_tx, local_device_id, mls, crypto_store, crdt_store, &server_id).await;
     }
 
+    drop_left_server(server_states, event_tx, ws_cmd_tx, crdt_store, leave_book, server_id).await
+}
+
+/// The local half of a leave: the state, its room (unless a leave still to hand on keeps
+/// it) and its stored rows go, and the UI drops the server.
+async fn drop_left_server(
+    server_states: &mut HashMap<String, ServerState>,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    crdt_store: &CrdtStore,
+    leave_book: &super::leave_book::LeaveBook,
+    server_id: String,
+) -> bool {
     server_states.remove(&server_id);
     if !leave_book.holds_room(&server_id) {
         let _ = ws_cmd_tx.send(super::ws_client::WsCommand::LeaveRoom {
@@ -4426,7 +5215,6 @@ pub(crate) async fn handle_set_channel_visibility(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
-    let was_public = server_states.get(&server_id).is_some_and(|s| s.is_channel_public(&channel_id));
     if author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
@@ -4463,8 +5251,6 @@ pub(crate) async fn handle_set_channel_visibility(
             return true;
         }
     }
-
-    tell_guests_if_closed(server_states, event_tx, ws_cmd_tx, &server_id, &channel_id, was_public).await;
 
     // Per-channel MLS subgroup: if the channel is no longer restricted, tear its
     // subgroup down locally and messages revert to the server-wide group. Becoming
@@ -4557,7 +5343,6 @@ pub(crate) async fn handle_set_channel_visibility_labels(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
-    let was_public = server_states.get(&server_id).is_some_and(|s| s.is_channel_public(&channel_id));
     let needs_admin_stamp = !labels.is_empty()
         && server_states
             .get(&server_id)
@@ -4592,8 +5377,6 @@ pub(crate) async fn handle_set_channel_visibility_labels(
     ).await {
         return true;
     }
-
-    tell_guests_if_closed(server_states, event_tx, ws_cmd_tx, &server_id, &channel_id, was_public).await;
 
     // Defensive teardown mirror of handle_set_channel_visibility: if the
     // channel ended up fully unrestricted (labels cleared while the tier is
@@ -4683,6 +5466,8 @@ pub(crate) async fn handle_grant_channel_access(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
+    // The fold judges a grant on the identity's own id, never a device's (HOL-SEC-260).
+    let peer_id = crate::crdt::resolve_identity(&peer_id);
     if let Some(state) = server_states.get(&server_id) {
         if !state.channels.contains_key(&channel_id) {
             return deny(event_tx, "Channel not found").await;
@@ -4719,6 +5504,7 @@ pub(crate) async fn handle_revoke_channel_access(
     crypto_store: &CryptoStore,
     crdt_store: &CrdtStore,
 ) -> bool {
+    let peer_id = crate::crdt::resolve_identity(&peer_id);
     author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
@@ -4730,127 +5516,6 @@ pub(crate) async fn handle_revoke_channel_access(
         OpBroadcast::MlsFirst { mls, crypto_store },
         crdt_store,
     ).await
-}
-
-// ── 10f-2. SetChannelPublic ──────────────────────────────────────
-
-/// Why an age-restricted server's channel cannot be made public.
-pub(crate) const PUBLIC_OFF_FOR_ADULT_SERVERS: &str = "Public channels are off for age-restricted servers";
-
-pub(crate) async fn handle_set_channel_public(
-    server_states: &mut ServerStates,
-    mls: &mut Option<MlsManager>,
-    event_tx: &EventTx,
-    ws_cmd_tx: &WsCmdTx,
-    ws_room_peers: &WsRoomPeers,
-    gossip_overlays: &mut GossipOverlays,
-    bundle_keypair: &crate::identity::native_identity::NativeKeypair,
-    local_peer_str: &str,
-    server_id: String,
-    channel_id: String,
-    is_public: bool,
-    crypto_store: &CryptoStore,
-    crdt_store: &CrdtStore,
-) -> bool {
-    // Voice channels can never be public (#44): the browser's list responders filter
-    // them out and a public voice channel flips its SFrame key domain. The UIs hide
-    // the toggle; this covers stale UIs and any other caller.
-    if server_states
-        .get(&server_id)
-        .and_then(|s| s.channels.get(&channel_id))
-        .is_some_and(|ch| ch.channel_type != crate::crdt::server_state::ChannelType::Text)
-    {
-        hollow_log!("[HOLLOW-CRDT] REFUSED set_channel_public on non-text channel {channel_id}");
-        let _ = event_tx.send(NetworkEvent::Error {
-            message: "Voice channels cannot be made public".to_string(),
-        }).await;
-        return true;
-    }
-    if is_public && server_states.get(&server_id).is_some_and(|s| s.is_nsfw()) {
-        hollow_log!("[HOLLOW-CRDT] REFUSED set_channel_public on age-restricted server {server_id}");
-        let _ = event_tx.send(NetworkEvent::Error {
-            message: PUBLIC_OFF_FOR_ADULT_SERVERS.to_string(),
-        }).await;
-        return true;
-    }
-    if is_public
-        && server_states
-            .get(&server_id)
-            .and_then(|s| s.channels.get(&channel_id))
-            .is_some_and(crate::crdt::server_state::ChannelInfo::restricted)
-    {
-        hollow_log!("[HOLLOW-CRDT] REFUSED set_channel_public on restricted channel {channel_id}");
-        let _ = event_tx.send(NetworkEvent::Error {
-            message: "Only a channel everyone can see can be public".to_string(),
-        }).await;
-        return true;
-    }
-    if author_broadcast_op(
-        server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
-        &server_id,
-        OpGate::Perm(Permission::MANAGE_CHANNELS),
-        Some("Permission denied: cannot manage channels"),
-        CrdtPayload::ChannelPublicChanged { channel_id: channel_id.clone(), is_public },
-        &format!("Setting channel {channel_id} is_public={is_public}"),
-        NetworkEvent::ServerUpdated { server_id: server_id.clone() },
-        OpBroadcast::MlsFirst { mls, crypto_store },
-        crdt_store,
-    ).await {
-        return true;
-    }
-
-    if let Some(ch) = server_states.get(&server_id).and_then(|s| s.channels.get(&channel_id)) {
-        tell_guests(event_tx, ws_cmd_tx, &server_id, ch, is_public).await;
-    }
-    false
-}
-
-/// Tell the room's guests, who hold no server state, that a channel opened or closed,
-/// and our own guest browser too. Only the author does. A closing channel keeps its
-/// name and category out of the clear: a guest needs only its id to drop it.
-async fn tell_guests(
-    event_tx: &EventTx,
-    ws_cmd_tx: &WsCmdTx,
-    server_id: &str,
-    ch: &crate::crdt::server_state::ChannelInfo,
-    is_public: bool,
-) {
-    let notify = HavenMessage::PublicChannelConfigChanged {
-        server_id: server_id.to_string(),
-        channel_id: ch.channel_id.clone(),
-        is_public,
-        channel_name: if is_public { ch.name.clone() } else { String::new() },
-        category: if is_public { ch.category.clone() } else { None },
-    };
-    if let Ok(data) = serde_json::to_vec(&notify) {
-        let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendPublic { room_code: server_id.to_string(), data });
-    }
-    let _ = event_tx.send(NetworkEvent::PublicChannelConfigChanged {
-        server_id: server_id.to_string(),
-        channel_id: ch.channel_id.clone(),
-        is_public,
-        channel_name: ch.name.clone(),
-        category: ch.category.clone(),
-    }).await;
-}
-
-/// After a visibility change: a channel that was public and is now closed leaves the
-/// guests' lists.
-async fn tell_guests_if_closed(
-    server_states: &ServerStates,
-    event_tx: &EventTx,
-    ws_cmd_tx: &WsCmdTx,
-    server_id: &str,
-    channel_id: &str,
-    was_public: bool,
-) {
-    let closed = server_states
-        .get(server_id)
-        .filter(|s| was_public && !s.is_channel_public(channel_id))
-        .and_then(|s| s.channels.get(channel_id));
-    if let Some(ch) = closed {
-        tell_guests(event_tx, ws_cmd_tx, server_id, ch, false).await;
-    }
 }
 
 // ── 10g. ChangeRolePermissions ──────────────────────────────────────
@@ -4985,11 +5650,41 @@ pub(crate) async fn handle_request_channel_sync(
     false
 }
 
+/// Ask a channel again for live posts held back under a pre-0.15 id (HOL-SEC-300),
+/// however recently it synced: their scope's queue already spaces these a minute apart.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn catch_up_held_back(
+    server_states: &HashMap<String, ServerState>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    local_peer_str: &str,
+    channel_asks: &mut super::channel_asks::ChannelAsks,
+    frame_budget: &mut super::frame_budget::FrameBudget,
+    device_peer_id: &str,
+    server_id: &str,
+    channel_id: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) -> bool {
+    let Some(state) = server_states.get(server_id) else { return true };
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return false };
+    let holders = super::channel_asks::holders(ws_room_peers, state, local_peer_str, channel_id);
+    let Some(holder) = channel_asks.start_catch_up(server_id, channel_id, &holders, std::time::Instant::now()) else { return false };
+    let mut via = Via::Paced(frame_budget, device_peer_id);
+    send_catch_up(channel_asks, &store, ws_cmd_tx, &mut via, server_id, channel_id, &holder, super::channel_asks::Slot::Catch)
+}
+
 /// How an ask leaves: carried at once, or paced to the holder's bucket (a sweep or a
 /// catch-up round can ask one holder for many channels).
 pub(crate) enum Via<'a> {
     Carry,
     Paced(&'a mut super::frame_budget::FrameBudget, &'a str),
+}
+
+impl Via<'_> {
+    pub(crate) fn is_paced(&self) -> bool {
+        matches!(self, Via::Paced(..))
+    }
 }
 
 pub(crate) fn send_via(ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>, via: &mut Via, device: &str, msg: &HavenMessage) {
@@ -5031,30 +5726,31 @@ pub(crate) fn catch_up_wanted(store: &crate::storage::MessageStore, asks: &super
 }
 
 /// Ask `device` for what we miss in a channel since our watermarks, recorded in the
-/// asked-set first: an ask whose answer we could not judge never goes out.
+/// asked-set first: an ask whose answer we could not judge never goes out. The ask goes
+/// once a blocking job has built it ([`change_digests_step`]): its watermarks, gap digest
+/// and change digest are store scans, never run on the event loop. `_ws_cmd_tx`: the
+/// job's turn of the loop sends it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_catch_up(
     asks: &mut super::channel_asks::ChannelAsks,
     store: &crate::storage::MessageStore,
-    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    _ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     via: &mut Via,
     server_id: &str,
     channel_id: &str,
     device: &str,
     slot: super::channel_asks::Slot,
 ) -> bool {
-    use super::channel_asks::{Shape, Slot};
-    if !catch_up_wanted(store, asks, server_id, channel_id) {
+    use super::channel_asks::{DeferredAsk, Shape, Slot};
+    if !catch_up_wanted(store, asks, server_id, channel_id) || asks.compare.deferred_full() {
         if slot == Slot::Catch {
             asks.drop_catch(server_id, channel_id);
         }
         return false;
     }
     let now = std::time::Instant::now();
-    let mut request = channel_sync_request(store, server_id, channel_id, true);
-    let HavenMessage::ChannelSyncRequest { from_row, gap, changes, .. } = &mut request else { return false };
-    let from_row = *from_row;
-    let check = attach_changes(asks, store, server_id, channel_id, device, from_row, gap.as_ref(), changes, false, now);
+    let from_row = catch_up_ask_from_row(store, server_id, channel_id);
+    let changes = change_wanted(asks, store, server_id, channel_id);
     let shape = Shape::Asc { after: None, from_row, walk: false };
     let Some(nonce) = asks.record(server_id, channel_id, device, slot, shape, None, now) else {
         if slot == Slot::Catch {
@@ -5063,11 +5759,21 @@ pub(crate) fn send_catch_up(
         return false;
     };
     asks.compare.begin_chain(device, server_id, channel_id);
-    if let Some(check) = check {
-        asks.set_check(nonce, check);
-    }
     hollow_log!("[HOLLOW-SYNC] Asking {device} to catch up channel {channel_id} in {server_id}");
-    send_via(ws_cmd_tx, via, device, &with_ask(request, nonce));
+    let deferred = DeferredAsk {
+        nonce,
+        device: device.to_string(),
+        sid: server_id.to_string(),
+        cid: channel_id.to_string(),
+        from_row,
+        cont: None,
+        changes,
+        paced: via.is_paced(),
+    };
+    if asks.compare.defer(deferred).is_err() {
+        asks.abandon(nonce);
+        return false;
+    }
     true
 }
 
@@ -5151,64 +5857,169 @@ pub(crate) fn server_retention_policy(state: &crate::crdt::server_state::ServerS
     Some((since_s.saturating_mul(1000), days))
 }
 
+/// Each server's retention policy as the keep step mirrors it.
+pub(crate) type KeepServers = Vec<(String, Option<(i64, u32)>)>;
+
+/// One keep step at a time; a step asked for while one runs makes that one run again,
+/// with the newest server list (a narrowed window then prunes at once, never at the next
+/// tick, and a retention change heard meanwhile is not mirrored stale).
+#[derive(Default)]
+pub(crate) struct KeepPruneGate {
+    busy: std::sync::atomic::AtomicBool,
+    again: std::sync::atomic::AtomicBool,
+    servers: std::sync::Mutex<KeepServers>,
+}
+
+impl KeepPruneGate {
+    /// Whether this caller runs the step; if not, the one running passes again.
+    pub(crate) fn enter(&self, servers: KeepServers) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        *self.servers.lock().unwrap_or_else(|e| e.into_inner()) = servers;
+        self.again.store(true, SeqCst);
+        !self.busy.swap(true, SeqCst)
+    }
+
+    /// A pass begins, with the newest list a step was asked with.
+    pub(crate) fn pass_start(&self) -> KeepServers {
+        self.again.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.servers.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// After a pass: whether to pass again (a step was asked for meanwhile).
+    pub(crate) fn pass_done(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.busy.store(false, SeqCst);
+        self.again.load(SeqCst) && !self.busy.swap(true, SeqCst)
+    }
+}
+
 /// The maintenance tick's keep step (T4), off the event loop: note each server's first
 /// sight on 0.15, mirror its retention, prune what retention and this device's window no
-/// longer keep, and unlink the pruned rows' downloads. One step at a time (`busy`).
+/// longer keep, and unlink the pruned rows' downloads. The channels that lost rows go to
+/// Dart (`ChannelHistoryPruned`), which holds some of them in memory.
 pub(crate) fn keep_prune_step(
-    servers: Vec<(String, Option<(i64, u32)>)>,
-    busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    servers: KeepServers,
+    gate: &std::sync::Arc<KeepPruneGate>,
     db_path: &str,
     db_passphrase: &str,
+    event_tx: &mpsc::Sender<NetworkEvent>,
 ) {
-    use std::sync::atomic::Ordering;
-    if busy.swap(true, Ordering::AcqRel) {
+    if !gate.enter(servers) {
         return;
     }
-    let (path, pass, busy) = (db_path.to_string(), db_passphrase.to_string(), busy.clone());
-    tokio::task::spawn_blocking(move || {
-        if let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) {
-            let now = super::types::now_ms();
-            let mut pruned = Vec::new();
-            for (sid, policy) in &servers {
-                let _ = store.note_retention_seen(sid, now);
-                if let Err(e) = store.set_server_retention(sid, *policy) {
-                    hollow_log!("[HOLLOW-RETENTION] {e}");
-                    continue;
-                }
-                match store.prune_retention(sid, now) {
-                    Ok(done) => {
-                        if done.messages > 0 {
-                            hollow_log!("[HOLLOW-RETENTION] Pruned {} channel messages of {sid}", done.messages);
-                        }
-                        pruned.push(done);
-                    }
-                    Err(e) => hollow_log!("[HOLLOW-RETENTION] {e}"),
-                }
-            }
-            match store.prune_below_window(now) {
-                Ok(done) => {
-                    if done.messages > 0 {
-                        hollow_log!("[HOLLOW-STORAGE] Pruned {} channel messages below the history window", done.messages);
-                    }
-                    pruned.push(done);
-                }
-                Err(e) => hollow_log!("[HOLLOW-STORAGE] {e}"),
-            }
-            // Each result names every file still to unlink; the last one is the newest list.
-            if let Some(done) = pruned.into_iter().rev().find(|d| d.messages > 0) {
-                let (_, settled) = crate::api::storage::unlink_cleared_files(&done);
-                let _ = store.forget_cleared_files(&settled);
-            }
+    let (path, pass, gate, tx) = (db_path.to_string(), db_passphrase.to_string(), gate.clone(), event_tx.clone());
+    tokio::task::spawn_blocking(move || loop {
+        let channels = keep_prune_once(&gate.pass_start(), &path, &pass);
+        if !channels.is_empty() {
+            let _ = tx.blocking_send(NetworkEvent::ChannelHistoryPruned { channels });
         }
-        busy.store(false, Ordering::Release);
+        if !gate.pass_done() {
+            break;
+        }
     });
 }
 
-/// Put our change digest of `sid/cid` on an ask to `device` (HOL-SEC-245), with every
-/// day it settled with us sent as its own entry; what the ask compares, for its page.
-/// None while our keys are not ready (the refresher takes the channel first; never an
-/// inline refresh), and never from a cleared device (AR-39: a digest of what it holds
-/// would tell where the clear lies).
+/// One pass of [`keep_prune_step`]: the channels it took rows from, an entry per prune,
+/// a prune that failed partway included.
+fn keep_prune_once(servers: &[(String, Option<(i64, u32)>)], path: &str, pass: &str) -> Vec<crate::storage::messages::PrunedChannel> {
+    let Ok(store) = crate::storage::MessageStore::lease(path, pass) else { return Vec::new() };
+    let now = super::types::now_ms();
+    let mut pruned = Vec::new();
+    for (sid, policy) in servers {
+        let _ = store.note_retention_seen(sid, now);
+        if let Err(e) = store.set_server_retention(sid, *policy) {
+            hollow_log!("[HOLLOW-RETENTION] {e}");
+            continue;
+        }
+        let done = what_it_took(store.prune_retention(sid, now), "[HOLLOW-RETENTION]");
+        if done.messages > 0 {
+            hollow_log!("[HOLLOW-RETENTION] Pruned {} channel messages of {sid}", done.messages);
+        }
+        pruned.push(done);
+    }
+    let done = what_it_took(store.prune_below_window(now), "[HOLLOW-STORAGE]");
+    if done.messages > 0 {
+        hollow_log!("[HOLLOW-STORAGE] Pruned {} channel messages below the history window", done.messages);
+    }
+    pruned.push(done);
+    // Each finished prune names every file still to unlink, so the last list is the
+    // newest; one that failed partway names none (the next prune does).
+    if let Some(done) = pruned.iter().rev().find(|d| !d.files.is_empty()) {
+        let (_, settled) = crate::api::storage::unlink_cleared_files(done);
+        let _ = store.forget_cleared_files(&settled);
+    }
+    pruned.into_iter().flat_map(|d| d.channels).collect()
+}
+
+/// What a prune took, one that failed partway included (its error is logged).
+fn what_it_took(
+    done: Result<crate::storage::messages::ClearedHistory, crate::storage::messages::PartialPrune>,
+    tag: &str,
+) -> crate::storage::messages::ClearedHistory {
+    done.unwrap_or_else(|p| {
+        hollow_log!("{tag} {}", p.error);
+        p.done
+    })
+}
+
+/// Whether our catch-up of `sid/cid` asks for a change compare (HOL-SEC-245), read on
+/// the event loop: not while our keys are not ready (the refresher takes the channel
+/// first; never an inline refresh), never from a cleared device (AR-39: a digest of what
+/// it holds would tell where the clear lies). The build judges it again.
+pub(crate) fn change_wanted(asks: &mut super::channel_asks::ChannelAsks, store: &crate::storage::MessageStore, sid: &str, cid: &str) -> bool {
+    // A cleared device sends none (AR-39) unless its window binds above the clear.
+    if store.channel_floor(sid, cid).is_some() && !store.window_binds(sid, cid) {
+        return false;
+    }
+    if !store.change_keys_ready(sid, cid) {
+        asks.compare.want_keys(sid, cid);
+        return false;
+    }
+    true
+}
+
+/// Our change digest of an ask naming `from_row`: a scan of up to `CHANGE_SCAN_MAX` keyed
+/// rows (twice past the cap), so only ever on a blocking thread. Judged as it is built,
+/// as a clear may have landed since the ask was recorded (AR-39); it names the kept rows
+/// it covers below `from_row`.
+pub(crate) fn change_digest_of(store: &crate::storage::MessageStore, sid: &str, cid: &str, from_row: Option<i64>) -> Option<GapDigest> {
+    if store.channel_floor(sid, cid).is_some() && !store.window_binds(sid, cid) {
+        return None;
+    }
+    if !store.change_keys_ready(sid, cid) {
+        return None;
+    }
+    let kept = store.kept_rows_from(sid, cid, from_row);
+    let mut digest = store.channel_change_ask(sid, cid, kept.or(from_row), super::types::now_ms()).ok().flatten()?;
+    digest.rows_from = kept;
+    Some(digest)
+}
+
+/// Put `digest` on an ask to `device`, with every day it settled with us sent as its own
+/// entry; what the ask compares, for its page.
+#[allow(clippy::too_many_arguments)]
+fn finish_changes(
+    asks: &mut super::channel_asks::ChannelAsks,
+    sid: &str,
+    cid: &str,
+    device: &str,
+    from_row: Option<i64>,
+    gap: Option<&GapDigest>,
+    digest: GapDigest,
+    changes: &mut Option<Box<GapDigest>>,
+    cont: bool,
+    now: std::time::Instant,
+) -> super::channel_asks::CheckAsk {
+    let gap_ok = gap.is_some_and(crate::storage::messages::gap_span_ok);
+    let rows_from = gap.map_or(i64::MIN, |g| g.from).max(digest.from).max(from_row.unwrap_or(i64::MIN));
+    let mut sent = digest.clone();
+    asks.compare.apply_settled(device, sid, cid, &mut sent, now);
+    *changes = Some(Box::new(sent));
+    super::channel_asks::CheckAsk { rows_from, gap_ok, changes: digest, cont }
+}
+
+/// TEST-ONLY: [`change_wanted`], the digest and [`finish_changes`] inline, as one call.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_changes(
     asks: &mut super::channel_asks::ChannelAsks,
@@ -5222,26 +6033,203 @@ pub(crate) fn attach_changes(
     cont: bool,
     now: std::time::Instant,
 ) -> Option<super::channel_asks::CheckAsk> {
-    // A cleared device sends none (AR-39) unless its window binds above the clear.
-    if store.channel_floor(sid, cid).is_some() && !store.window_binds(sid, cid) {
+    if !change_wanted(asks, store, sid, cid) {
         return None;
     }
-    if !store.change_keys_ready(sid, cid) {
-        asks.compare.want_keys(sid, cid);
+    let digest = change_digest_of(store, sid, cid, from_row)?;
+    Some(finish_changes(asks, sid, cid, device, from_row, gap, digest, changes, cont, now))
+}
+
+/// A deferred ask as its job built it: the request (nonce set) and its change digest.
+pub(crate) struct BuiltAsk {
+    pub(crate) request: HavenMessage,
+    pub(crate) digest: Option<GapDigest>,
+    /// A first ask's own rows, for the turn to newest first (A2).
+    pub(crate) held: Option<super::channel_asks::Held>,
+    /// HOL-SEC-300: the swept ids this holder is also asked for, by id.
+    pub(crate) reask: Vec<String>,
+}
+
+/// The deferred asks, each built on a blocking thread (`None` = nothing to send).
+pub(crate) type DigestsDone = Vec<(super::channel_asks::DeferredAsk, Option<BuiltAsk>)>;
+
+/// A2: a first catch-up page offering more than this many rows we do not hold turns the
+/// channel newest first (T8: below it an ascending catch-up shows the newest rows within
+/// about 2 s, and the device stays a whole holder).
+pub(crate) const RETURN_TAIL_MISSING: u32 = 2_000;
+
+/// How many of the rows an ascending first ask names this device already holds, counted
+/// as a responder counts its `total` (the lookback re-serves our own recent rows), and
+/// where its newest watermark starts. A store scan: blocking threads only.
+pub(crate) fn held_in_ask(store: &crate::storage::MessageStore, request: &HavenMessage) -> Option<super::channel_asks::Held> {
+    let HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, from_row, newest_first: false, after_mid: None, until: None, .. } = request else {
         return None;
+    };
+    let (since, marks) = match from_row {
+        Some(row) => (
+            (*since_timestamp).max(row.saturating_sub(1)),
+            store.channel_marks_from(server_id, channel_id, *row, *since_timestamp, sender_timestamps).ok()?,
+        ),
+        None => (*since_timestamp, sender_timestamps.clone()),
+    };
+    let rows = if marks.is_empty() {
+        store.count_channel_messages_since(server_id, channel_id, since).ok()?
+    } else {
+        store.count_channel_messages_since_per_sender(server_id, channel_id, &marks).ok()?
+    };
+    let unnamed = since.saturating_add(1);
+    let from = marks.values().max().copied().unwrap_or(unnamed);
+    let lowest = marks.values().min().copied().unwrap_or(unnamed);
+    Some(super::channel_asks::Held { rows, from, lowest })
+}
+
+/// Build a deferred ask from the store as it stands now, as the ask would have been
+/// built at send time. A clear landing while it builds (the floor moved under it) builds
+/// it again, once; `between` runs between the two floor reads (a test seam).
+pub(crate) fn build_deferred_with(store: &crate::storage::MessageStore, d: &super::channel_asks::DeferredAsk, mut between: impl FnMut()) -> Option<BuiltAsk> {
+    for _ in 0..2 {
+        let floor = store.channel_floor(&d.sid, &d.cid);
+        let built = build_deferred_once(store, d);
+        between();
+        if store.channel_floor(&d.sid, &d.cid) == floor {
+            return built;
+        }
     }
-    let digest = store.channel_change_ask(sid, cid, from_row, super::types::now_ms()).ok().flatten()?;
-    let gap_ok = gap.is_some_and(crate::storage::messages::gap_span_ok);
-    let rows_from = gap.map_or(i64::MIN, |g| g.from).max(digest.from).max(from_row.unwrap_or(i64::MIN));
-    let mut sent = digest.clone();
-    asks.compare.apply_settled(device, sid, cid, &mut sent, now);
-    *changes = Some(Box::new(sent));
-    Some(super::channel_asks::CheckAsk { rows_from, gap_ok, changes: digest, cont })
+    None
+}
+
+fn build_deferred_once(store: &crate::storage::MessageStore, d: &super::channel_asks::DeferredAsk) -> Option<BuiltAsk> {
+    let with_gap = d.cont.as_ref().is_none_or(|c| c.gap_cursor.is_some());
+    let mut request = with_ask(channel_sync_request(store, &d.sid, &d.cid, with_gap), d.nonce);
+    let HavenMessage::ChannelSyncRequest { from_row, gap, gap_after, .. } = &mut request else { return None };
+    let digest = if d.changes { change_digest_of(store, &d.sid, &d.cid, *from_row) } else { None };
+    if let Some(c) = &d.cont {
+        *gap_after = c.gap_cursor.clone().filter(|_| gap.is_some()).map(Box::new);
+        // A continuation with no compare left to continue is not sent.
+        if gap_after.is_none() && (digest.is_none() || c.change_cursor.is_none()) {
+            return None;
+        }
+    }
+    let held = if d.cont.is_none() { held_in_ask(store, &request) } else { None };
+    let reask = if d.cont.is_none() { store.take_mid_reask("ch", &d.sid, &d.cid, &d.device, super::types::now_ms()).unwrap_or_default() } else { Vec::new() };
+    Some(BuiltAsk { request, digest, held, reask })
+}
+
+/// The catch-up asks waiting for their build (HOL-SEC-245), never built on the event
+/// loop: sends the asks a finished job built, then hands the next batch to a blocking
+/// thread (one at a time). Called at every turn of the event loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn change_digests_step(
+    asks: &mut super::channel_asks::ChannelAsks,
+    done_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DigestsDone>,
+    done_tx: &tokio::sync::mpsc::UnboundedSender<DigestsDone>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    budget: &mut super::frame_budget::FrameBudget,
+    own_device: &str,
+    db_path: &str,
+    db_passphrase: &str,
+    readable: &dyn Fn(&str, &str) -> bool,
+) {
+    while let Ok(done) = done_rx.try_recv() {
+        asks.compare.digests_done();
+        finish_change_digests(asks, done, ws_cmd_tx, budget, own_device, readable);
+    }
+    let now = std::time::Instant::now();
+    let Some(batch) = asks.compare.take_deferred(now) else { return };
+    let (path, pass, tx) = (db_path.to_string(), db_passphrase.to_string(), done_tx.clone());
+    tokio::task::spawn_blocking(move || {
+        let store = crate::storage::MessageStore::lease(&path, &pass).ok();
+        let done: DigestsDone = batch
+            .into_iter()
+            .map(|d| {
+                let built = store.as_ref().and_then(|store| build_deferred_with(store, &d, || {}));
+                (d, built)
+            })
+            .collect();
+        let _ = tx.send(done);
+    });
+}
+
+/// Each built ask, its check recorded, sent the way it was asked. One whose record is
+/// gone (swept, the channel left) is not sent; one that built nothing gives up its
+/// record and its slot.
+pub(crate) fn finish_change_digests(
+    asks: &mut super::channel_asks::ChannelAsks,
+    done: DigestsDone,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    budget: &mut super::frame_budget::FrameBudget,
+    own_device: &str,
+    readable: &dyn Fn(&str, &str) -> bool,
+) {
+    let now = std::time::Instant::now();
+    for (d, built) in done {
+        if !asks.is_asked(d.nonce) {
+            continue;
+        }
+        let Some(BuiltAsk { mut request, digest, held, reask }) = built else {
+            asks.abandon(d.nonce);
+            continue;
+        };
+        let HavenMessage::ChannelSyncRequest { server_id, channel_id, from_row, gap, changes, changes_after, .. } = &mut request else {
+            asks.abandon(d.nonce);
+            continue;
+        };
+        if *from_row != d.from_row {
+            asks.reshape_from_row(d.nonce, *from_row);
+        }
+        if let Some(held) = held {
+            asks.set_held(d.nonce, held);
+        }
+        if let Some(digest) = digest {
+            let cont = d.cont.is_some();
+            let check = finish_changes(asks, server_id, channel_id, &d.device, *from_row, gap.as_ref(), digest, changes, cont, now);
+            asks.set_check(d.nonce, check);
+            if let Some(c) = &d.cont {
+                *changes_after = c.change_cursor.clone().map(Box::new);
+            }
+        }
+        let mut via = if d.paced { Via::Paced(&mut *budget, own_device) } else { Via::Carry };
+        send_via(ws_cmd_tx, &mut via, &d.device, &request);
+        if readable(&d.sid, &d.cid) {
+            reask_by_id(asks, ws_cmd_tx, &mut via, &d, &reask, now);
+        }
+    }
+}
+
+/// A by-id page lands only where we hold the channel whole: a row below that point would
+/// make us vouch for what lies between (unreadable: nothing lands).
+pub(crate) fn keep_where_held_whole(store: &crate::storage::MessageStore, sid: &str, cid: &str, items: &mut Vec<SyncMessageItem>) {
+    let mark = store.held_arm(sid, cid).map_or(Some(i64::MAX), |arm| arm.map(|(mark, _)| mark));
+    items.retain(|m| mark.is_none_or(|mark| m.ts >= mark));
+}
+
+/// HOL-SEC-300: ask the catch-up's holder for the posts the id sweep removed, by id. A
+/// 0.14 app reads no ids and would answer an empty page that takes another ask's place,
+/// so one is never asked; the post's own author minted an m1 id, so it runs 0.15 or later.
+pub(crate) fn reask_by_id(
+    asks: &mut super::channel_asks::ChannelAsks,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    via: &mut Via,
+    d: &super::channel_asks::DeferredAsk,
+    ids: &[String],
+    now: std::time::Instant,
+) {
+    use super::channel_asks::{Shape, Slot};
+    if ids.is_empty() || asks.is_legacy(&d.device) {
+        return;
+    }
+    for chunk in ids.chunks(PINNED_ASK_MAX) {
+        let shape = Shape::Ids { ids: chunk.to_vec() };
+        let Some(nonce) = asks.record(&d.sid, &d.cid, &d.device, Slot::Aside, shape, None, now) else { return };
+        hollow_log!("[HOLLOW-SYNC] Asking {} again for {} posts of {} the message id sweep removed", d.device, chunk.len(), d.cid);
+        send_via(ws_cmd_tx, via, &d.device, &super::history_peek::pinned_request(&d.sid, &d.cid, chunk, nonce));
+    }
 }
 
 /// The next continuation of `device`'s compares of `sid/cid`, when its pages said they
 /// continue: fresh digests from the parked cursors, no tail rows. Recorded in the
-/// asked-set like any ask; at most `CHAIN_MAX` per catch-up.
+/// asked-set like any ask, at most `CHAIN_MAX` per catch-up, and built and sent by the
+/// deferred job.
 fn continuation_ask(
     asks: &mut super::channel_asks::ChannelAsks,
     store: &crate::storage::MessageStore,
@@ -5250,36 +6238,31 @@ fn continuation_ask(
     device: &str,
     chain: &super::channel_asks::Asked,
     now: std::time::Instant,
-) -> Option<HavenMessage> {
-    use super::channel_asks::{Shape, Slot};
-    let (gap_cursor, change_cursor) = asks.compare.take_parked(device, sid, cid)?;
-    let mut request = channel_sync_request(store, sid, cid, gap_cursor.is_some());
-    let HavenMessage::ChannelSyncRequest { from_row, gap, changes, gap_after, changes_after, .. } = &mut request else { return None };
-    let from_row = *from_row;
-    let check = if change_cursor.is_some() {
-        attach_changes(asks, store, sid, cid, device, from_row, gap.as_ref(), changes, true, now)
-    } else {
-        None
-    };
-    if gap.is_none() && changes.is_none() {
-        return None;
+) {
+    use super::channel_asks::{ContParts, DeferredAsk, Shape, Slot};
+    if asks.compare.deferred_full() {
+        return;
     }
-    *gap_after = gap_cursor.filter(|_| gap.is_some()).map(Box::new);
-    *changes_after = change_cursor.filter(|_| changes.is_some()).map(Box::new);
-    if gap_after.is_none() && changes_after.is_none() {
-        return None;
+    let Some((gap_cursor, change_cursor)) = asks.compare.take_parked(device, sid, cid) else { return };
+    let changes = change_cursor.is_some() && change_wanted(asks, store, sid, cid);
+    if gap_cursor.is_none() && !changes {
+        return;
     }
-    let nonce = asks.record(sid, cid, device, Slot::Catch, Shape::Asc { after: None, from_row, walk: false }, Some(chain), now)?;
+    let from_row = catch_up_ask_from_row(store, sid, cid);
+    let Some(nonce) = asks.record(sid, cid, device, Slot::Catch, Shape::Asc { after: None, from_row, walk: false }, Some(chain), now) else { return };
     // Recorded with or without a change compare: its echoes still settle and park.
-    let check = check.unwrap_or(super::channel_asks::CheckAsk {
+    asks.set_check(nonce, super::channel_asks::CheckAsk {
         rows_from: i64::MAX,
         gap_ok: false,
         changes: GapDigest::default(),
         cont: true,
     });
-    asks.set_check(nonce, check);
     hollow_log!("[HOLLOW-SYNC] Asking {device} to continue its compare of {cid} in {sid}");
-    Some(with_ask(request, nonce))
+    let cont = ContParts { gap_cursor, change_cursor: change_cursor.filter(|_| changes) };
+    let deferred = DeferredAsk { nonce, device: device.to_string(), sid: sid.to_string(), cid: cid.to_string(), from_row, cont: Some(cont), changes, paced: false };
+    if asks.compare.defer(deferred).is_err() {
+        asks.abandon(nonce);
+    }
 }
 
 /// Ask `device` for a descending page of a channel below `below` (none = the newest).
@@ -5296,6 +6279,27 @@ pub(crate) fn send_desc(
     below: Option<(i64, String)>,
     contiguous: bool,
 ) -> bool {
+    match desc_ask(asks, store, server_id, channel_id, device, kind, below, contiguous) {
+        Some(msg) => {
+            send_via(ws_cmd_tx, via, device, &msg);
+            true
+        }
+        None => false,
+    }
+}
+
+/// A descending ask of `device`, recorded in the asked-set; `None` when it cannot be.
+#[allow(clippy::too_many_arguments)]
+fn desc_ask(
+    asks: &mut super::channel_asks::ChannelAsks,
+    store: &crate::storage::MessageStore,
+    server_id: &str,
+    channel_id: &str,
+    device: &str,
+    kind: super::channel_asks::DescKind,
+    below: Option<(i64, String)>,
+    contiguous: bool,
+) -> Option<HavenMessage> {
     use super::channel_asks::{DescKind, Shape, Slot};
     let hole = store.channel_hole(server_id, channel_id);
     let floor = store.channel_floor(server_id, channel_id);
@@ -5317,13 +6321,10 @@ pub(crate) fn send_desc(
     };
     let shape = Shape::Desc { below: below.clone(), kind, contiguous, held_nothing, held_oldest, limit };
     let chain = asks.fill_chain(server_id, channel_id).filter(|c| c.device == device && kind != DescKind::Tail);
-    let Some(nonce) = asks.record(server_id, channel_id, device, Slot::Fill, shape, chain.as_ref(), std::time::Instant::now()) else {
-        return false;
-    };
+    let nonce = asks.record(server_id, channel_id, device, Slot::Fill, shape, chain.as_ref(), std::time::Instant::now())?;
     hollow_log!("[HOLLOW-SYNC] Asking {device} for older history of {channel_id} in {server_id} ({kind:?})");
     let cursor = below.map(|(ts, mid)| (ts, Some(mid).filter(|m| !m.is_empty())));
-    send_via(ws_cmd_tx, via, device, &channel_desc_request(store, server_id, channel_id, cursor, limit, nonce));
-    true
+    Some(channel_desc_request(store, server_id, channel_id, cursor, limit, nonce))
 }
 
 /// One ask the scheduler wants, made: whom to ask is decided here (`channel_asks`).
@@ -5519,10 +6520,10 @@ pub(crate) fn channel_known(state: Option<&ServerState>, cid: &str) -> bool {
 /// A holder's answer to `request`, built exactly as the swarm's responder builds it.
 #[cfg(test)]
 pub(crate) fn answer_request(holder: &crate::storage::MessageStore, request: &HavenMessage) -> MessageEnvelope {
-    let HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after } = request.clone() else {
+    let HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after, mids } = request.clone() else {
         panic!("a channel sync request")
     };
-    let shape = PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false };
+    let shape = PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids };
     build_channel_sync_batch(holder, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape).expect("a page").0
 }
 
@@ -5567,8 +6568,10 @@ pub(crate) struct PageLanded {
     pub(crate) new_count: u32,
     pub(crate) events: Vec<NetworkEvent>,
     pub(crate) next: Option<(String, HavenMessage)>,
-    /// (received, total, older)
+    /// A catch-up's line: (received, total, older).
     pub(crate) progress: Option<(u32, u32, bool)>,
+    /// A newest-first page's "Loading older messages" line.
+    pub(crate) fill: Option<super::history_fill::FillLine>,
     /// An ascending chain ended: emit its completion now (descending pages complete in
     /// batches, `HistoryFill::flush`).
     pub(crate) completed: bool,
@@ -5658,35 +6661,39 @@ pub(crate) fn cap_page_changes(items: &mut Vec<SyncMessageItem>, newest_first: b
     cap
 }
 
-/// Bound a guest's public page before any check runs (HOL-SEC-257): a stranger's answer
-/// to a guest has no asked-set, so its size is all that bounds the work. More than
-/// [`PAGE_ITEMS_MAX`] items = `None` (refused whole); else the page capped as a member's
-/// is ([`cap_page_changes`], spent from the newest, as a guest walks down), and whether
-/// it was cut short (more to ask).
-pub(crate) fn bound_guest_page(items: &mut Vec<SyncMessageItem>) -> Option<bool> {
-    if items.len() > PAGE_ITEMS_MAX {
-        hollow_log!("[HOLLOW-SECURITY] Dropped a public page of {} items: past what one page carries", items.len());
-        return None;
+/// Whether every served item lies where its ask asked: past an ascending keyset cursor
+/// and its `from_row` (down to `kept_from` when its change compare covers kept rows below
+/// it), strictly below a descending cursor, and every keyed item names an id. A page
+/// reaching outside its ask lands nothing.
+/// A change compare over our kept rows (below the ask's `from_row`, down to `kept_from`)
+/// lands only changes to rows we hold there: any other row it names is dropped unseen.
+pub(crate) fn drop_unheld_kept(
+    store: &crate::storage::MessageStore,
+    sid: &str,
+    cid: &str,
+    shape: &super::channel_asks::Shape,
+    kept_from: Option<i64>,
+    items: &mut Vec<SyncMessageItem>,
+) {
+    if let (Some(k), super::channel_asks::Shape::Asc { from_row: Some(r), .. }) = (kept_from, shape) {
+        items.retain(|m| m.ts >= *r || m.ts < k || store.channel_holds_message(sid, cid, m.mid.as_deref()));
     }
-    Some(cap_page_changes(items, true).cut)
 }
 
-/// Whether every served item lies where its ask asked: past an ascending keyset cursor
-/// and its `from_row`, strictly below a descending cursor, and every keyed item names an
-/// id. A page reaching outside its ask lands nothing.
-fn page_fits_ask(shape: &super::channel_asks::Shape, items: &[SyncMessageItem]) -> bool {
+pub(crate) fn page_fits_ask(shape: &super::channel_asks::Shape, items: &[SyncMessageItem], kept_from: Option<i64>) -> bool {
     use super::channel_asks::Shape;
     fn keyed(m: &SyncMessageItem) -> Option<(i64, &str)> {
         m.mid.as_deref().map(|mid| (m.ts, mid))
     }
     match shape {
         Shape::Asc { after, from_row, .. } => items.iter().all(|m| {
-            from_row.is_none_or(|r| m.ts >= r)
+            from_row.is_none_or(|r| m.ts >= kept_from.map_or(r, |k| k.min(r)))
                 && after.as_ref().is_none_or(|(ts, mid)| keyed(m).is_some_and(|k| k > (*ts, mid.as_str())))
         }),
         Shape::Desc { below, .. } => items
             .iter()
             .all(|m| keyed(m).is_some_and(|k| below.as_ref().is_none_or(|(ts, mid)| k < (*ts, mid.as_str())))),
+        Shape::Ids { ids, .. } => items.iter().all(|m| m.mid.as_ref().is_some_and(|mid| ids.contains(mid))),
     }
 }
 
@@ -5806,7 +6813,9 @@ pub(crate) fn receive_channel_page(
         // 0.14-interop (L1): an old app ignores from_row and the keyset cursor.
         super::legacy_014::trim_to_ask(&taken.asked.shape, &mut page.messages);
     }
-    let fits = page_fits_ask(&taken.asked.shape, &page.messages)
+    let kept_from = taken.asked.check.as_ref().and_then(|c| c.changes.rows_from);
+    drop_unheld_kept(store, sid, cid, &taken.asked.shape, kept_from, &mut page.messages);
+    let fits = page_fits_ask(&taken.asked.shape, &page.messages, kept_from)
         && !matches!(&taken.asked.shape, Shape::Desc { held_oldest: Some(o), kind: super::channel_asks::DescKind::Tail, .. }
             if page.messages.iter().map(|m| m.ts).max().is_some_and(|newest| newest < *o));
     let fits = fits && page.messages.len() <= PAGE_ITEMS_MAX;
@@ -5842,15 +6851,30 @@ pub(crate) fn receive_channel_page(
                 let our_device = state.and_then(|s| s.device_signer()).map(|k| k.peer_id());
                 hear_compares(store, asks, sid, cid, from, local_peer, our_device.as_deref(), &page, check, after.is_none() && !legacy, &landing, now);
             }
+            // A2: back from a long absence, the rest comes newest first, never this
+            // holder's next ascending page.
+            let held = taken.asked.held.filter(|_| {
+                heard.follow.is_some() && !heard.continued && !legacy && !old_app && !walk && taken.asked.slot == super::channel_asks::Slot::Catch
+            });
+            if let Some(held) = held
+                && let Some((page_end, _)) = heard.follow.as_ref()
+                && page.total.saturating_sub(held.rows) > RETURN_TAIL_MISSING
+                && let Some(first) = turn_to_newest(store, asks, sid, cid, from, held, *page_end, page.total, now)
+            {
+                landed.next = first;
+                // The page's own line, as any first page's; its rows complete with the
+                // fill's first pages, so the line stays until the newest rows land.
+                landed.progress = Some((page.messages.len() as u32, page.total, false));
+                asks.history.landed(sid, landed.new_count, super::history_fill::Urgency::Background, now);
+                return Some(landed);
+            }
             if let Some(after) = heard.follow {
                 let shape = Shape::Asc { after: Some(after.clone()), from_row, walk };
                 if let Some(nonce) = asks.record(sid, cid, from, taken.asked.slot, shape, Some(&taken.asked), now) {
                     landed.next = Some((from.to_string(), channel_next_page_request(store, sid, cid, after, nonce, old_app)));
                 }
-            } else if !old_app
-                && let Some(ask) = continuation_ask(asks, store, sid, cid, from, &taken.asked, now)
-            {
-                landed.next = Some((from.to_string(), ask));
+            } else if !old_app {
+                continuation_ask(asks, store, sid, cid, from, &taken.asked, now);
             }
             if walk && !has_more && page.held_from.is_none() {
                 super::legacy_014::finish_walk(store, sid, cid, &super::resolver::resolve(from));
@@ -5861,7 +6885,18 @@ pub(crate) fn receive_channel_page(
             if total > 0 || (heard.continued && served > 0) {
                 landed.progress = Some((page.messages.len() as u32, total, false));
             }
+            if !has_more && taken.asked.slot == super::channel_asks::Slot::Catch {
+                store.answered_mid_reask("ch", sid, cid);
+            }
             landed.completed = !has_more;
+            Some(landed)
+        }
+        Shape::Ids { .. } => {
+            asks.end_aside(&taken);
+            keep_where_held_whole(store, sid, cid, &mut page.messages);
+            let (mut landed, _) = land_rows(store, state, sid, cid, &mut page.messages, local_peer, false);
+            store.answered_mid_reask("ch", sid, cid);
+            landed.completed = true;
             Some(landed)
         }
         Shape::Desc { kind, contiguous, held_nothing, limit, .. } => {
@@ -5883,6 +6918,8 @@ pub(crate) fn receive_channel_page(
             let starts = page.has_more != Some(true) && page.held_from.is_none() && contiguous;
             let ours = state.is_some_and(|s| channel_made_here(s, cid, local_peer));
             let eager_from = (held_nothing && starts && !ours).then(|| taken.asked.sent_ms().saturating_sub(max_drift_ms()));
+            let before = store.channel_hole(sid, cid);
+            let returning = before.as_ref().is_some_and(|h| h.returned);
             let (new_count, events, bottom) = land_desc_rows(store, sid, cid, &page.messages, local_peer, contiguous, held_nothing, end_from, eager_from);
             let outcome = match (page.has_more == Some(true), page.held_from) {
                 (true, _) => match first {
@@ -5928,6 +6965,11 @@ pub(crate) fn receive_channel_page(
                     super::channel_asks::ClaimStep::NeedConfirm => asks.history.dirty(sid),
                 }
             }
+            if returning && !store.channel_hole_open(sid, cid) {
+                // A2: the return's compares (gaps, changes) stopped at its turn, as nothing
+                // below the top was vouched for; whole again, one catch-up compares afresh.
+                asks.history.catch_after_tail(sid, cid, &[]);
+            }
             if kind == DescKind::Tail && (bottom.is_some() || outcome == DescPage::Start) && hole.is_some() {
                 // S1-2, and an empty start claimed while the hole is eager: what came since
                 // the join, from a person other than the claimant.
@@ -5940,15 +6982,98 @@ pub(crate) fn receive_channel_page(
                 DescKind::Fill | DescKind::Confirm => super::history_fill::Urgency::Background,
             };
             asks.history.landed(sid, new_count, urgency, now);
-            Some(PageLanded {
-                new_count,
-                events,
-                next: None,
-                progress: (!page.messages.is_empty()).then_some((page.messages.len() as u32, 0, true)),
-                completed: false,
-            })
+            let below = store.channel_hole(sid, cid).map(|h| h.below);
+            let fill = asks.history.line_page(sid, cid, page.messages.len(), new_count, below, || fill_span(store, state, sid, cid, before.as_ref()), now);
+            Some(PageLanded { new_count, events, next: None, progress: None, fill, completed: false })
         }
     }
+}
+
+/// The event a fill line goes to Dart as.
+pub(crate) fn fill_line_event(sid: &str, cid: &str, line: super::history_fill::FillLine) -> NetworkEvent {
+    NetworkEvent::MessageSyncProgress {
+        server_id: sid.to_string(),
+        channel_id: cid.to_string(),
+        received_count: line.rows,
+        total_count: 0,
+        older: true,
+        reached: line.reached,
+        done: line.done,
+    }
+}
+
+/// Where a fill line's span runs: from our clock (for every hole, so a line begun again
+/// after a stall or restart agrees with the last one) down to the highest point the fill
+/// stops at: the hole's floor, what this device keeps, or the channel's birth. Display
+/// only: a channel stamp a member forged moves nothing but this line.
+fn fill_span(
+    store: &crate::storage::MessageStore,
+    state: Option<&ServerState>,
+    sid: &str,
+    cid: &str,
+    hole: Option<&crate::storage::messages::ChannelHole>,
+) -> (i64, Option<i64>) {
+    let now = super::types::now_ms();
+    let floor = hole.map(|h| h.from).filter(|from| *from > 0);
+    let born = state.and_then(|s| channel_born_ms(s, cid));
+    (now, [floor, store.keep_floor(sid, now), born].into_iter().flatten().max())
+}
+
+/// When the channel was made: its add's clock, or for the #general a server is founded
+/// with (no add of its own), the founding. Any other channel without an add stamp has no
+/// known birth.
+fn channel_born_ms(state: &ServerState, cid: &str) -> Option<i64> {
+    use crate::crdt::operations::CrdtPayload;
+    let added = state.stamps.channels.get(cid).and_then(|s| s.created.as_ref());
+    let head = state.server_id.get(..8).unwrap_or(&state.server_id);
+    let seeded = cid.strip_prefix(head) == Some("-general");
+    let founded = || {
+        seeded.then(|| state.op_log.first().filter(|op| matches!(op.payload, CrdtPayload::ServerCreated { .. })).map(|op| &op.hlc)).flatten()
+    };
+    added.or_else(founded).and_then(|hlc| i64::try_from(hlc.physical_ms).ok())
+}
+
+/// A2: a member back from a long absence takes the channel newest first. A hole opens from
+/// where the first page ended (the cursor its next page would have taken), held within the
+/// catch-up's own marks, up to our clock, so the device vouches only from the top until
+/// the fill comes down (decision 4). The holder that answered gets the first descending
+/// ask (or the fill's own holder, if one is under way); the scheduler fills the rest.
+/// `None` = not turned (a clear, a hole already open, a page ending below our lowest
+/// mark); `Some(None)` = turned, the scheduler asks.
+#[allow(clippy::too_many_arguments)]
+fn turn_to_newest(
+    store: &crate::storage::MessageStore,
+    asks: &mut super::channel_asks::ChannelAsks,
+    sid: &str,
+    cid: &str,
+    from: &str,
+    held: super::channel_asks::Held,
+    page_end: i64,
+    total: u32,
+    now: std::time::Instant,
+) -> Option<Option<(String, HavenMessage)>> {
+    use super::channel_asks::{DescKind, Holder, Standing};
+    // Below the page's end every sender's rows came on it; above it, any sender's may be
+    // missing, however fresh our newest row. A page ending below our lowest mark leaves
+    // rows under the floor nothing would ask: no turn, the ascending chain goes on.
+    let floor = page_end.min(held.from);
+    if floor < held.lowest {
+        return None;
+    }
+    let top = super::types::now_ms();
+    if !store.open_return_hole(sid, cid, floor, top).unwrap_or(false) {
+        return None;
+    }
+    hollow_log!(
+        "[HOLLOW-SYNC] {cid} in {sid}: {} rows missed, taken newest first",
+        total.saturating_sub(held.rows)
+    );
+    asks.end_catch_up(sid, cid, from, now);
+    asks.history.dirty(sid);
+    let holder = Holder { device: from.to_string(), master: super::resolver::resolve(from), standing: Standing::Established };
+    let top = Some((top, String::new()));
+    let device = asks.start_fill(sid, cid, DescKind::Up, top, std::slice::from_ref(&holder), None, &[], now);
+    Some(device.and_then(|device| desc_ask(asks, store, sid, cid, &device, DescKind::Up, None, true).map(|ask| (device, ask))))
 }
 
 /// A start confirmed (by the channel's creator or two identities): the hole closes and
@@ -6176,19 +7301,33 @@ pub(crate) async fn handle_pin_message(
     server_id: String,
     channel_id: String,
     message_id: String,
+    post_author: Option<String>,
     crdt_store: &CrdtStore,
 ) -> bool {
-    author_broadcast_op(
+    let stop = author_broadcast_op(
         server_states, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays, local_peer_str,
         &server_id,
         OpGate::Perm(Permission::MANAGE_CHANNELS),
         None,
         CrdtPayload::MessagePinned { channel_id: channel_id.clone(), message_id: message_id.clone() },
         &format!("Pinning message {message_id} in channel {channel_id}"),
-        NetworkEvent::MessagePinned { server_id: server_id.clone(), channel_id, message_id },
+        NetworkEvent::MessagePinned { server_id: server_id.clone(), channel_id: channel_id.clone(), message_id: message_id.clone() },
         OpBroadcast::WithFan { local_device_id },
         crdt_store,
-    ).await
+    ).await;
+    // The companion binds the post's author to the pin just made, by its clock (T5b F1):
+    // only for our own pin that stands, never when the pin was refused.
+    let Some(author) = post_author else { return stop };
+    let Some(state) = server_states.get_mut(&server_id) else { return stop };
+    let pin = state.stamps.pins.get(&channel_id).and_then(|x| x.get(&message_id)).cloned();
+    let ours = state.pin_author(&channel_id, &message_id).is_some_and(|p| p == local_peer_str);
+    let (Some(pin), true) = (pin, ours && state.pin_post_author(&channel_id, &message_id).is_none()) else { return stop };
+    let payload = CrdtPayload::PinnedPostAuthor { channel_id, message_id, pin, author };
+    if let Some(op) = author_op(state, crdt_store, &server_id, payload) {
+        let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
+        broadcast_op_with_fan(ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_peer_str, local_device_id, &op);
+    }
+    stop
 }
 
 // ── 15. UnpinMessage ──────────────────────────────────────────────────
@@ -6297,8 +7436,9 @@ pub(crate) async fn handle_check_pending_join_timeout(
     if pending.opened_at != opened_at {
         return;
     }
-    // A member is asking the user something: it is here, and the answer asks again.
-    if pending.parked || pending.asked {
+    // A member is asking the user something: it is here, and the answer asks again. A join
+    // the user left never parks: a ring copy would outlive the wait its leave gives it.
+    if pending.parked || pending.stops_asking() {
         return;
     }
     if only_if_empty {
@@ -6322,6 +7462,8 @@ pub(crate) async fn handle_check_pending_join_timeout(
         hollow_log!("[HOLLOW-CRDT] No answer within the live window for {server_id} — parking the join");
     }
     pending.parked = true;
+    // Unanswered: the next live copy waits (HOL-SEC-264); the ring copy is the one that stays.
+    pending.start_wait(super::types::now_ms());
     // With no verified lock yet the copy goes when one arrives (`handle_join_lock_chain`).
     if deposit_parked_join(ws_cmd_tx, &server_id, local_device_id, pending) {
         pending.last_deposited_at = super::types::now_ms();
@@ -6367,23 +7509,47 @@ pub(crate) fn end_join_we_left(
 
 /// The user gave up on a pending or rejected tile.
 ///
-/// Nothing reaches the relay: the ring copy cannot be recalled and just ages
-/// out. What makes the discard STICK is local — no row, so no boot rejoin of
-/// that room, so a late admission's buffered snapshot is never collected.
+/// Our signed withdrawal of the ask goes into the ring and live, so no member admits
+/// it after; what makes the discard stick here is local: no row, so no boot rejoin of
+/// that room, so a late admission's buffered snapshot is never collected. A state the
+/// join folded that our fold does not count us in goes too, with its stored rows
+/// ([`discard_drops_state`]), or it would outlive the join as a server we never had.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_discard_pending_join(
     pending_server_joins: &mut HashMap<String, PendingJoin>,
+    server_states: &mut HashMap<String, ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    our_device: &str,
     mls: &mut Option<MlsManager>,
     crypto_store: &CryptoStore,
     server_id: String,
     crdt_store: &CrdtStore,
+    local_master: &str,
 ) {
     hollow_log!("[HOLLOW-CRDT] Discarding pending join for {server_id}");
     super::relay_denial::forget(&server_id);
-    let spent = pending_server_joins.remove(&server_id).and_then(|p| p.key_package);
+    let mut pending = pending_server_joins.remove(&server_id);
+    // Before the room goes: the ring copy cannot be recalled, but every member that
+    // reads it after the withdrawal refuses it.
+    if let Some(p) = pending.as_mut() {
+        super::join_lane::withdraw(ws_cmd_tx, &server_id, our_device, p);
+    }
+    let spent = pending.and_then(|p| p.key_package);
     crdt_store.delete_pending_join(server_id.clone());
+    if server_states.get(&server_id).is_some_and(|s| discard_drops_state(&server_id, s, local_master, ListingMarks::default()))
+        && let Some(state) = server_states.remove(&server_id)
+    {
+        hollow_log!("[HOLLOW-CRDT] The given-up join of {server_id} never made us a member: dropping its state");
+        if let Some(mls_mgr) = mls.as_mut() {
+            mls_mgr.remove_group(&server_id);
+            for cid in state.subgroup_channel_ids() {
+                mls_mgr.remove_group(&crate::crypto::subgroup_id(&server_id, &cid));
+            }
+            persist_mls_state(mls_mgr, crypto_store);
+        }
+        crdt_store.delete_server(server_id.clone());
+    }
     let _ = ws_cmd_tx.send(super::ws_client::WsCommand::LeaveRoom {
         room_code: server_id.clone(),
     });
@@ -6405,7 +7571,6 @@ pub(crate) async fn handle_envelope_crdt_op(
     sid: String,
     op_json: String,
     crdt_store: &CrdtStore,
-    ws_cmd_tx: &WsCmdTx,
     carrier: &str,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     us: &str,
@@ -6428,7 +7593,7 @@ pub(crate) async fn handle_envelope_crdt_op(
         let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: sid.clone() }).await;
     }
     if op_is_new {
-        emit_crdt_apply_event(event_tx, ws_cmd_tx, state, &sid, &op).await;
+        emit_crdt_apply_event(event_tx, &sid, &op).await;
     }
 }
 
@@ -6437,8 +7602,6 @@ pub(crate) async fn handle_envelope_crdt_op(
 /// duties, so it keeps its own richer match).
 async fn emit_crdt_apply_event(
     event_tx: &EventTx,
-    ws_cmd_tx: &WsCmdTx,
-    state: &ServerState,
     sid: &str,
     op: &crate::crdt::operations::CrdtOp,
 ) {
@@ -6478,23 +7641,11 @@ async fn emit_crdt_apply_event(
                     server_id: sid.clone(), peer_id: peer_id.clone(), new_role: role.as_str().to_string(),
                 }).await;
             }
-            CrdtPayload::ChannelPublicChanged { channel_id, is_public } => {
+            // Refused by `op_allowed` since public channels went; never applied.
+            CrdtPayload::ChannelPublicChanged { .. } => {
                 let _ = event_tx.send(NetworkEvent::ServerUpdated {
                     server_id: sid.clone(),
                 }).await;
-                // Text only (#44) — announcing a voice channel put a ghost
-                // entry in browsers that the next list refresh dropped.
-                if let Some(ch) = state.channels.get(channel_id)
-                    .filter(|c| c.channel_type == crate::crdt::server_state::ChannelType::Text)
-                {
-                    let _ = event_tx.send(NetworkEvent::PublicChannelConfigChanged {
-                        server_id: sid.clone(),
-                        channel_id: channel_id.clone(),
-                        is_public: *is_public,
-                        channel_name: ch.name.clone(),
-                        category: ch.category.clone(),
-                    }).await;
-                }
             }
             CrdtPayload::ServerSettingChanged { .. }
             | CrdtPayload::JoinKeySet { .. }
@@ -6526,7 +7677,9 @@ async fn emit_crdt_apply_event(
             | CrdtPayload::StickerRemoved { .. }
             | CrdtPayload::DeviceRetired { .. }
             | CrdtPayload::SettleSign { .. }
-            | CrdtPayload::FloorMark { .. } => {
+            | CrdtPayload::FloorMark { .. }
+            | CrdtPayload::JoinWithdrawn { .. }
+            | CrdtPayload::PinnedPostAuthor { .. } => {
                 let _ = event_tx.send(NetworkEvent::ServerUpdated {
                     server_id: sid.clone(),
                 }).await;
@@ -6852,7 +8005,7 @@ fn apply_sync_item_extras(
     }
     let file_proof = super::post_proof::item_file_proof(sid, cid, msg);
     if let Some(fm) = super::file_handler::synced_file_meta(
-        store, msg.file_meta.as_ref(), msg.file_id.as_deref(), msg.mid.as_deref(), &msg.s,
+        store, msg.file_meta.as_ref(), msg.file_id.as_deref(), msg.mid.as_deref(), &msg.s, &format!("{sid}:{cid}"),
     ).filter(|fm| !super::file_handler::meta_swap_refused(store, &fm.fid, file_proof.is_some())) {
         let ctx_id = format!("{sid}:{cid}");
         let thumb = super::file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime);
@@ -6872,7 +8025,6 @@ fn apply_sync_item_extras(
             sender_id: msg.s.clone(),
             server_id: sid.to_string(), channel_id: cid.to_string(),
             video_thumb: fm.vthumb.clone(),
-            share_ref: None,
             thumb_b64: thumb,
         });
     }
@@ -6938,10 +8090,414 @@ fn apply_synced_reactions(store: &crate::storage::MessageStore, sid: &str, cid: 
 
 #[cfg(test)]
 mod tests {
+    /// R-CR-19: a leave drops a held server with no op only where our fold no longer
+    /// counts us; a member is never dropped silently. A join of ours that may still land
+    /// makes the leave wait for it instead (`a_leave_waits_only_for_a_join_that_may_land`).
+    #[test]
+    fn a_leave_drops_without_an_op_only_where_our_fold_does_not_count_us() {
+        use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, MEMBER_RECOVERY, OWNER};
+        use crate::crdt::testkeys::keys;
+        let held = member_of(&world(), MEMBER, MEMBER_PHONE, false);
+        let mut dropped = held.clone();
+        hears_of_recovery(&mut dropped);
+        let (member, owner, stranger) = (keys(MEMBER).1, keys(OWNER).1, keys(MEMBER_RECOVERY).1);
+        assert!(held.is_member(&member) && !dropped.is_member(&member) && dropped.keeps_peer(&member), "precondition: the recovery's fold drops the member, its hold keeps it");
+        assert!(leaves_without_op(&dropped, &member), "the dropped member's leave cannot be an op");
+        assert!(!leaves_without_op(&held, &member), "a member writes its signed leave");
+        assert!(!leaves_without_op(&dropped, &owner), "the owner is always a member");
+        assert!(leaves_without_op(&held, &stranger), "a joiner whose admission has not folded cannot author a leave");
+        // HOL-SEC-286: with the hold open the leave waits for the outcome (kept); a member
+        // counted on its own, or with no hold open, is judged as before.
+        use super::super::settled_out::keeps_leave;
+        assert!(keeps_leave(Some(&dropped), &member), "a hold open, our fold not counting us: the leave is kept");
+        assert!(!keeps_leave(Some(&held), &member), "no hold open: a member's signed leave");
+        assert!(!keeps_leave(Some(&dropped), &owner), "the owner is counted on its own");
+        let mut closed = dropped.clone();
+        closed.recovery = None;
+        assert!(!keeps_leave(Some(&closed), &member) && leaves_without_op(&closed, &member), "the hold ended with us out: dropped with no op");
+    }
+
+    /// R-CR-19: a leave waits only for a join a member may count us by; a parked ask
+    /// nobody answered, one never sent and a sibling's announce end at once.
+    #[test]
+    fn a_leave_waits_only_for_a_join_that_may_land() {
+        use super::{leave_waits_for_join, HeldAnswer, PendingJoin};
+        let sent = PendingJoin { first_sent_at: Some(std::time::Instant::now()), ..Default::default() };
+        let held = HeldAnswer {
+            arrived_at: std::time::Instant::now(), from: String::new(), eph: String::new(), ct: String::new(),
+            n: 0, door: String::new(), frame_ts: 0, frame_nonce: [0; crate::node::frame_auth::NONCE_LEN],
+        };
+        assert!(leave_waits_for_join(&sent, false), "an ask out live may be admitted");
+        assert!(!leave_waits_for_join(&PendingJoin::default(), false), "an ask never sent admits nobody");
+        assert!(leave_waits_for_join(&PendingJoin::default(), true), "a state the join adopted may list us");
+        let parked = PendingJoin { parked: true, ..sent.clone() };
+        assert!(!leave_waits_for_join(&parked, false), "a parked ask nobody answered ends at once");
+        assert!(leave_waits_for_join(&PendingJoin { held: vec![held], ..parked }, false), "an answer waiting for its lock read lands");
+        assert!(leave_waits_for_join(&PendingJoin { reentry: true, ..Default::default() }, false), "a re-entry lands only on a state that lists us");
+        assert!(!leave_waits_for_join(&PendingJoin { from_sibling: true, ..sent }, true), "a sibling's announce signs no ask of ours");
+    }
+
+    fn answer_from(from: &str) -> HeldAnswer {
+        HeldAnswer {
+            arrived_at: std::time::Instant::now(), from: from.to_string(), eph: String::new(), ct: String::new(),
+            n: 0, door: String::new(), frame_ts: 0, frame_nonce: [0; crate::node::frame_auth::NONCE_LEN],
+        }
+    }
+
+    /// A full hold of answers to our join: one flooding sender only ever pushes out its
+    /// own, never the answer of another; a newcomer that would be one of many single
+    /// senders is the one refused.
+    #[test]
+    fn a_flooding_sender_never_pushes_another_senders_answer_out_of_the_hold() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut pending = PendingJoin::default();
+        for _ in 0..MAX_HELD_ANSWERS {
+            assert!(hold_join_answer(&tx, "s", &mut pending, answer_from("flood")), "precondition: the hold fills");
+        }
+        assert!(hold_join_answer(&tx, "s", &mut pending, answer_from("member")), "a member's answer is refused by a full hold of one sender's");
+        for _ in 0..3 * MAX_HELD_ANSWERS {
+            assert!(hold_join_answer(&tx, "s", &mut pending, answer_from("flood")), "the flooder rotates its own share");
+        }
+        assert_eq!(pending.held.len(), MAX_HELD_ANSWERS, "the hold grew past its bound");
+        assert!(pending.held.iter().any(|h| h.from == "member"), "the flooder pushed the member's answer out");
+
+        let mut singles = PendingJoin::default();
+        for i in 0..MAX_HELD_ANSWERS {
+            assert!(hold_join_answer(&tx, "s", &mut singles, answer_from(&format!("one{i}"))), "precondition: the hold fills");
+        }
+        assert!(!hold_join_answer(&tx, "s", &mut singles, answer_from("late")), "a newcomer pushed out an equal share");
+        assert!(singles.held.iter().any(|h| h.from == "one0"), "the oldest single answer went");
+    }
+
+    /// The stores and channels a leave needs, in `dir`.
+    fn leave_kit(dir: &std::path::Path) -> (CrdtStore, CryptoStore, super::super::leave_book::LeaveBook) {
+        let db = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let crdt = CrdtStore::open(db("crdt.db"), "kit".into()).expect("crdt store");
+        let crypto = CryptoStore::open(db("crypto.db"), "kit".into()).expect("crypto store");
+        let book = super::super::leave_book::LeaveBook::load(&db("book.db"), "kit");
+        (crdt, crypto, book)
+    }
+
+    /// R-CR-19: a leave that waits on a join keeps it as a `leaving` row (so a restart
+    /// still takes the answer) and takes its KeyPackage out of the MLS store at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leave_that_waits_keeps_a_leaving_row_and_no_key_package() {
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let (crdt, crypto, mut book) = leave_kit(dir.path());
+        let (event_tx, _events) = mpsc::channel(16);
+        let (ws_tx, _ws) = tokio::sync::mpsc::unbounded_channel();
+        let (kp, me, _) = crate::crdt::testkeys::keys(7);
+        let mut mls = Some(MlsManager::new(&kp, &kp).expect("mls"));
+        let package = super::super::crypto_handler::mint_group_key_package(mls.as_ref().unwrap(), &crypto, &"ab".repeat(20), true).expect("a KeyPackage");
+        assert!(mls.as_ref().unwrap().holds_key_package(&package), "precondition: the store holds the KeyPackage");
+        let sid = "ab".repeat(20);
+        let mut joins = HashMap::from([(sid.clone(), PendingJoin {
+            requested_at: 5,
+            first_sent_at: Some(std::time::Instant::now()),
+            key_package: Some(base64::engine::general_purpose::STANDARD.encode(&package)),
+            join_key: Some("k".into()),
+            reply_secret: super::super::join_lane::ReplySecret::new(),
+            ..Default::default()
+        })]);
+        let mut shared = super::super::shared_servers::Joins::default();
+        handle_leave_server(
+            &mut HashMap::new(), &mut mls, &event_tx, &ws_tx, &HashMap::new(), &kp, &me, "dev", sid.clone(),
+            &crypto, &crdt, &mut book, None, &mut joins, &mut shared,
+        ).await;
+        crdt.committed().await;
+        assert!(joins.get(&sid).is_some_and(|p| p.leaving.is_some()), "precondition: the leave waits on the join");
+        assert!(!mls.as_ref().unwrap().holds_key_package(&package), "a leave that waits kept the join's KeyPackage");
+        let row = crdt.load_pending_join(sid.clone()).await;
+        assert!(row.as_ref().is_some_and(|r| r.is_leaving() && !r.shows_tile() && r.left_at > 0 && r.reply_secret.is_some()), "the waiting join kept no leaving row: {:?}", row.map(|r| r.state));
+    }
+
+    /// R-CR-19: past the wait, a join whose adopted state counts us leaves as a member
+    /// now; any other drops what it adopted and stays, quiet, for its answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_outwaited_join_leaves_as_a_member_only_where_its_state_counts_us() {
+        use crate::crdt::hold::tests::{member_of, world, MEMBER, MEMBER_PHONE};
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let (crdt, crypto, mut book) = leave_kit(dir.path());
+        let (event_tx, _events) = mpsc::channel(16);
+        let (ws_tx, _ws) = tokio::sync::mpsc::unbounded_channel();
+        let me = crate::crdt::testkeys::keys(MEMBER).1;
+        let counts = member_of(&world(), MEMBER, MEMBER_PHONE, false);
+        let lists_not = ServerState::new("out".into(), "Out".into(), crate::crdt::testkeys::keys(9).1);
+        assert!(counts.is_member(&me) && !lists_not.is_member(&me), "precondition: one state counts us, one does not");
+        let past = || {
+            let mut wait = LeaveWait::new(super::super::types::now_ms());
+            wait.since = std::time::Instant::now().checked_sub(LEAVE_WAITS_FOR_JOIN + Duration::from_secs(1)).expect("an instant");
+            Some(wait)
+        };
+        let mut states = HashMap::from([("in".to_string(), counts), ("out".to_string(), lists_not)]);
+        let mut joins = HashMap::from([
+            ("in".to_string(), PendingJoin { leaving: past(), ..Default::default() }),
+            ("out".to_string(), PendingJoin { leaving: past(), ..Default::default() }),
+        ]);
+        let mut shared = super::super::shared_servers::Joins::default();
+        let mut mls = None;
+        end_joins_our_leave_outwaited(&mut joins, &mut states, &mut shared, &mut mls, &event_tx, &ws_tx, &crypto, &crdt, &mut book, &me, "dev").await;
+        assert!(!joins.contains_key("in") && states.contains_key("in"), "an outwaited join whose state counts us did not turn into a member's leave");
+        assert_eq!(book.take_landed(|_| true), vec!["in".to_string()], "no leave owed for the state that counts us");
+        assert!(joins.get("out").and_then(|p| p.leaving.as_ref()).is_some_and(|w| w.outwaited), "an outwaited join that nobody counts us in ended or stayed loud");
+        assert!(!states.contains_key("out"), "an outwaited join kept the state it adopted");
+    }
+
+    /// HOL-SEC-271: a withdrawal heard is only noted, never written, and only when it is
+    /// the joiner's own, from a sender nobody revoked, for a joiner not in.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t7w_a_heard_withdrawal_is_only_noted_and_only_when_it_is_the_joiners_own() {
+        super::super::join_stash::with_join_stash(async {
+            let (state, owner) = crate::crdt::testkeys::owned_state("s7w", "S", 70);
+            assert!(state.is_member(&owner), "precondition: the owner is a member");
+            let states: ServerStates = HashMap::from([("s7w".to_string(), state)]);
+            let key = super::super::sealed_box::key_to_text(&[9; 32]);
+            let (j, jid, _) = crate::crdt::testkeys::keys(71);
+            let (m, _, _) = crate::crdt::testkeys::keys(72);
+            let sign = |kp: &crate::identity::native_identity::NativeKeypair| Box::new(crate::crdt::operations::JoinWithdrawal::sign("s7w", 10, &key, kp).unwrap());
+            let noted = || super::super::join_withdrawals::covering("s7w", &jid, 10, |_| true).is_some();
+            handle_join_withdrawn(&states, &owner, "t7w-dev-m", "s7w", &jid, sign(&m));
+            assert!(!noted(), "a withdrawal someone else signed was noted");
+            let revoked = "t7w-dev-revoked".to_string();
+            super::super::resolver::mark_revoked(std::slice::from_ref(&revoked));
+            handle_join_withdrawn(&states, &owner, &revoked, "s7w", &jid, sign(&j));
+            assert!(!noted(), "a withdrawal from a revoked sender was noted");
+            handle_join_withdrawn(&states, &owner, "t7w-dev-j", "s7w", &jid, sign(&j));
+            assert!(noted(), "the joiner's own withdrawal was not noted");
+            assert!(states["s7w"].op_log.is_empty() && !states["s7w"].ask_withdrawn(&jid, 10), "hearing a withdrawal wrote something");
+        })
+        .await;
+    }
+
+    /// HOL-SEC-271: a noted withdrawal counts for an ask only from a device the ask's own
+    /// roster counts, or with no roster the device that sealed the ask, and nobody revoked.
+    #[test]
+    fn t7w_a_withdrawal_counts_only_from_a_device_the_asks_roster_counts() {
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let db = dir.path().join("w.db").to_string_lossy().to_string();
+        let pass = "ab".repeat(32);
+        drop(crate::storage::MessageStore::open(&db, &pass).expect("store"));
+        let kp = |b: u8| crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[b; 32]);
+        let (master, inside, outside, other) = (kp(0x7a), kp(0x7b), kp(0x7c), kp(0x7d));
+        let roster = crate::identity::roster::Roster::legacy_for_test(&master, &[&inside]);
+        let (j, d) = (master.peer_id(), inside.peer_id());
+        let o = outside.peer_id();
+        assert!(withdrawal_sender_counts(&d, &j, Some(&roster), &o, &db, &pass), "the joiner's own device");
+        assert!(!withdrawal_sender_counts(&o, &j, Some(&roster), &o, &db, &pass), "a device the ask's roster does not count, though it sealed the ask");
+        assert!(!withdrawal_sender_counts(&d, &other.peer_id(), Some(&roster), &d, &db, &pass), "a roster of another identity");
+        // No roster: the device that sealed the ask, a stranger's device the resolver never met.
+        assert!(withdrawal_sender_counts(&o, &j, None, &o, &db, &pass), "an ask with no roster: the device that sealed it");
+        assert!(!withdrawal_sender_counts(&other.peer_id(), &j, None, &o, &db, &pass), "an ask with no roster: another device");
+        super::super::resolver::mark_revoked(std::slice::from_ref(&o));
+        assert!(!withdrawal_sender_counts(&o, &j, None, &o, &db, &pass), "an ask with no roster: its revoked sealer");
+        super::super::resolver::mark_revoked(std::slice::from_ref(&d));
+        assert!(!withdrawal_sender_counts(&d, &j, Some(&roster), &o, &db, &pass), "a revoked device");
+    }
+
+    /// HOL-SEC-271: a leaving join that ends at its bound withdraws its ask sealed as our
+    /// own device, so a member opens it; never under a sender nobody is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t7w_an_expired_leaving_join_withdraws_as_our_own_device() {
+        use super::super::sealed_box;
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let (crdt, crypto, mut book) = leave_kit(dir.path());
+        let (event_tx, _events) = mpsc::channel(16);
+        let (ws_tx, mut ws) = tokio::sync::mpsc::unbounded_channel();
+        let (kp, me, _) = crate::crdt::testkeys::keys(7);
+        let (invite_s, door_s) = (sealed_box::new_secret().unwrap(), sealed_box::new_secret().unwrap());
+        let sid = "cd".repeat(20);
+        let mut wait = LeaveWait::new(super::super::types::now_ms() - LEAVING_JOIN_KEEPS.as_millis() as i64 - 1);
+        wait.outwaited = true;
+        let link = super::super::join_lock::LockLink {
+            n: 1, door: sealed_box::key_to_text(&sealed_box::public_of(&door_s)), change: String::new(), sig: String::new(),
+            owner: None, nonce: None, dev: None,
+        };
+        let mut pending = PendingJoin {
+            requested_at: 5,
+            join_key: Some(sealed_box::key_to_text(&sealed_box::public_of(&invite_s))),
+            lock: Some(super::super::join_lock::VerifiedLock { links: vec![link], checked_at: std::time::Instant::now() }),
+            leaving: Some(wait),
+            ..Default::default()
+        };
+        pending.sign_withdrawal(&sid, &kp);
+        let mut joins = HashMap::from([(sid.clone(), pending)]);
+        let (mut states, mut shared, mut mls) = (HashMap::new(), super::super::shared_servers::Joins::default(), None);
+        end_joins_our_leave_outwaited(&mut joins, &mut states, &mut shared, &mut mls, &event_tx, &ws_tx, &crypto, &crdt, &mut book, &me, "our-dev").await;
+        assert!(!joins.contains_key(&sid), "precondition: the leaving join ended at its bound");
+        let mut opened = Vec::new();
+        while let Ok(cmd) = ws.try_recv() {
+            if let super::super::ws_client::WsCommand::SendToRoomTopic { data, .. } | super::super::ws_client::WsCommand::SendToRoom { data, .. } = cmd
+                && let Ok(HavenMessage::JoinSealed { eph, ct, n, .. }) = serde_json::from_slice::<HavenMessage>(&data)
+            {
+                opened.push(super::super::join_lane::open_for_members(&invite_s, std::slice::from_ref(&door_s), &sid, "our-dev", n, &eph, &ct));
+            }
+        }
+        assert_eq!(opened.len(), 2, "the withdrawal goes into the ring and live");
+        assert!(
+            opened.iter().all(|m| matches!(m, Some(HavenMessage::ServerJoinWithdrawn { withdrawal, .. }) if withdrawal.at == 5)),
+            "a withdrawal sealed under a sender other than our device: no member opens it",
+        );
+    }
+
+    /// R-CR-19: a join our leave waits on asks again once in all, and only on an answer
+    /// from a moved door that admits us.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leaving_join_asks_again_once_and_only_for_an_admission() {
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let db = dir.path().join("reask.db").to_string_lossy().to_string();
+        let store = CrdtStore::open(db, "reask".into()).expect("crdt store");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let master = crate::crdt::testkeys::keys(7).0;
+        let lock = |n| super::super::join_lock::VerifiedLock {
+            links: vec![super::super::join_lock::LockLink {
+                n, door: String::new(), change: String::new(), sig: String::new(), owner: None, nonce: None, dev: None,
+            }],
+            checked_at: std::time::Instant::now(),
+        };
+        let mut p = PendingJoin { requested_at: 1, lock: Some(lock(1)), leaving: Some(LeaveWait::new(1)), ..Default::default() };
+        let reask = |p: &mut PendingJoin, admits| reask_join(&tx, &HashMap::new(), &store, "s", "dev", &master, p, false, admits);
+        reask(&mut p, false);
+        assert_eq!(p.requested_at, 1, "a leaving join asked again on an answer that admits nobody");
+        reask(&mut p, true);
+        assert!(p.requested_at > 1, "an admission from a moved door gets the leaving join no new ask");
+        let once = p.requested_at;
+        p.lock = Some(lock(2));
+        reask(&mut p, true);
+        assert_eq!(p.requested_at, once, "a leaving join asked again twice");
+        let mut kept = PendingJoin { requested_at: 1, lock: Some(lock(1)), ..Default::default() };
+        reask(&mut kept, false);
+        assert!(kept.requested_at > 1, "control: a join nobody left asks again on any answer from a moved door");
+    }
+
+    /// R-CR-19 residual: only a member a recovery's settling dropped, with no join of ours
+    /// pending, is listed as held out; a counted member, one the hold still keeps, a
+    /// joiner, a meeting, a Legacy and a deleted server never are.
+    #[test]
+    fn only_a_member_the_settling_dropped_is_listed_held_out() {
+        use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, OWNER};
+        use crate::crdt::testkeys::keys;
+        use OwnListing::{HeldOut, Hidden, Member, Restoring};
+        let held = member_of(&world(), MEMBER, MEMBER_PHONE, false);
+        let mut dropped = held.clone();
+        hears_of_recovery(&mut dropped);
+        let (member, owner) = (keys(MEMBER).1, keys(OWNER).1);
+        let sid = held.server_id.clone();
+        assert!(!dropped.is_member(&member) && dropped.keeps_peer(&member), "precondition: the fold drops the member, its own hold keeps it");
+        assert_eq!(own_listing(&sid, &dropped, &member, false, ListingMarks::default()), Restoring, "HOL-SEC-286: during the hold we wait to learn the outcome");
+        let told = ListingMarks { settled_out: true, leave_pending: false };
+        assert_eq!(own_listing(&sid, &dropped, &member, false, told), HeldOut, "the owner told us the settling dropped us");
+        let leaving = ListingMarks { settled_out: false, leave_pending: true };
+        assert_eq!(own_listing(&sid, &dropped, &member, false, leaving), Hidden, "a kept leave hides the server at once");
+        assert_eq!(own_listing(&sid, &held, &member, false, leaving), Hidden, "a kept leave hides a part A member's server too");
+        assert!(!discard_drops_state(&sid, &dropped, &member, leaving), "a kept leave keeps the state until the outcome");
+        assert!(!discard_drops_state(&sid, &dropped, &member, ListingMarks::default()), "a restoring server is kept");
+        assert!(super::super::settled_out::keeps_leave(Some(&dropped), &member), "HOL-SEC-286: its Leave is kept while the hold is open");
+        let mut settled = dropped.clone();
+        settled.recovery = None;
+        let admits_last = matches!(settled.events_of(&member).last(), Some(crate::crdt::members::MemberEvent::Admit { .. }));
+        assert_eq!(own_listing(&sid, &settled, &member, false, ListingMarks::default()), if admits_last { HeldOut } else { Hidden }, "the hold closed");
+        assert_eq!(own_listing(&sid, &dropped, &member, true, ListingMarks::default()), Hidden, "a join of ours pending: its tile stands in");
+        assert_eq!(own_listing(&sid, &held, &member, false, ListingMarks::default()), Member, "a counted member");
+        assert_eq!(own_listing(&sid, &held, &member, true, ListingMarks::default()), Member, "a counted member asking again stays listed");
+        assert_eq!(own_listing(&sid, &dropped, &owner, false, ListingMarks::default()), Member, "the owner is always counted");
+        let mut shell = dropped.clone();
+        let mut r = (**shell.recovery.as_ref().expect("the hold")).clone();
+        r.shell = Some(owner.clone());
+        shell.recovery = Some(std::sync::Arc::new(r));
+        assert_eq!(own_listing(&sid, &shell, &member, false, ListingMarks::default()), Member, "a removal the recovery may undo keeps its own banner");
+        assert_eq!(own_listing("conf:m", &dropped, &member, false, ListingMarks::default()), Hidden, "a meeting is no listed server");
+        let mut fresh = dropped.clone();
+        fresh.members.clear();
+        assert_eq!(own_listing(&sid, &fresh, &member, false, ListingMarks::default()), Member, "a state mid-bootstrap has no members yet");
+        let mut gone = dropped.clone();
+        gone.deleted = true;
+        assert_eq!(own_listing(&sid, &gone, &member, false, ListingMarks::default()), Hidden, "a deleted server");
+        let legacy = crate::crdt::server_state::ServerState::new("legacy".into(), "l".into(), owner.clone());
+        assert_eq!(legacy.anchor(), crate::crdt::server_state::Anchor::Legacy, "precondition");
+        assert_eq!(own_listing("legacy", &legacy, &member, false, ListingMarks::default()), Hidden, "a Legacy server keeps hiding a membership it lacks");
+        let states: HashMap<String, ServerState> = [(sid.clone(), dropped.clone())].into_iter().collect();
+        assert!(held_membership(&dropped, &member), "the state the recovery started from lists the member");
+        let mut pending = HashMap::new();
+        assert_eq!(own_listings(&states, &pending, &member, &Default::default()), vec![(sid.clone(), Restoring)], "the event loop's answer");
+        pending.insert(sid.clone(), PendingJoin::default());
+        assert_eq!(own_listings(&states, &pending, &member, &Default::default()), vec![(sid.clone(), Hidden)], "a join of ours the loop holds");
+    }
+
+    /// R-CR-19: only a membership we held is listed held out. A state that never admitted
+    /// us (a declined join's batch) is hidden, and so is a refused admission of ours the
+    /// silent re-ask is about to ask again for; during a recovery that refusal is held out.
+    #[test]
+    fn a_state_that_never_admitted_us_is_never_listed_held_out() {
+        use crate::crdt::fold::RowKind;
+        use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, STRANGER};
+        use crate::crdt::operations::CrdtPayload as P;
+        use crate::crdt::testkeys::keys;
+        use OwnListing::{Hidden, Restoring};
+        let w = world();
+        let held = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        let sid = held.server_id.clone();
+        let (member, stranger) = (keys(MEMBER).1, keys(STRANGER).1);
+        assert!(!held.is_member(&stranger) && !held.members.is_empty(), "precondition: a server whose fold never had us");
+        assert!(!held_membership(&held, &stranger));
+        assert_eq!(own_listing(&sid, &held, &stranger, false, ListingMarks::default()), Hidden, "a declined join's batch is no server of ours");
+        assert!(discard_drops_state(&sid, &held, &stranger, ListingMarks::default()), "and a given-up join takes it along");
+        let mut skeleton = held.clone();
+        skeleton.members.clear();
+        assert!(discard_drops_state(&sid, &skeleton, &stranger, ListingMarks::default()), "a skeleton the join made goes too");
+        assert!(!discard_drops_state(&sid, &held, &member, ListingMarks::default()), "a member asking again keeps its server");
+
+        let mut stepped = held.clone();
+        hears_of_recovery(&mut stepped);
+        assert!(!stepped.is_member(&member), "precondition: the hold drops the member's seat from its fold");
+        let ours = w.log.iter().find(|o| matches!(&o.payload, P::MemberAdded { peer_id, .. } if *peer_id == member)).cloned().expect("the member's admission");
+        let mut parked = stepped.clone();
+        parked.stored.push((ours.clone(), RowKind::Parked(u64::MAX)));
+        let mut refused = parked.clone();
+        refused.recovery = None;
+        assert!(refused.may_reask_admission(&member), "precondition: the silent re-ask is due");
+        assert_eq!(own_listing(&sid, &refused, &member, false, ListingMarks::default()), Hidden, "the re-ask readmits us; nothing to leave");
+        assert!(discard_drops_state(&sid, &refused, &member, ListingMarks::default()), "a given-up re-ask takes the server along");
+        // Each source of a membership we held counts alone.
+        let mut unseated = held.clone();
+        unseated.members.remove(&member);
+        // A record whose last event admits us (a base member has none of its own).
+        let admit = crate::crdt::members::MemberEvent::Admit { at: ours.hlc.clone(), by: String::new(), ask: 1, name: String::new() };
+        unseated.member_events.insert(member.clone(), vec![admit]);
+        assert!(matches!(unseated.events_of(&member).last(), Some(crate::crdt::members::MemberEvent::Admit { .. })), "precondition: our record still admits us");
+        assert!(unseated.recovery.is_none() && !unseated.refused_own_admission(&member), "precondition: nothing else says we held a seat");
+        assert!(held_membership(&unseated, &member), "our record's last event admits us");
+        let mut only_refused = refused.clone();
+        only_refused.member_events = Default::default();
+        only_refused.member_record = Default::default();
+        assert!(!matches!(only_refused.events_of(&member).last(), Some(crate::crdt::members::MemberEvent::Admit { .. })), "precondition: no admitting event");
+        assert!(held_membership(&only_refused, &member), "a refused admission of ours");
+        let mut only_pre = stepped.clone();
+        only_pre.member_events = Default::default();
+        only_pre.member_record = Default::default();
+        assert!(!only_pre.refused_own_admission(&member), "precondition: no refusal");
+        assert!(held_membership(&only_pre, &member), "the state the recovery started from lists us");
+        assert!(parked.refused_own_admission(&member) && !parked.may_reask_admission(&member), "precondition: no re-ask in a recovery");
+        assert_eq!(own_listing(&sid, &parked, &member, false, ListingMarks::default()), Restoring, "a refusal the recovery keeps from a re-ask waits for the outcome");
+        assert!(!discard_drops_state(&sid, &parked, &member, ListingMarks::default()), "a restoring server waits for its own Leave");
+    }
+
     use super::*;
 
     fn store() -> crate::storage::MessageStore {
         crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).expect("open in-memory store")
+    }
+
+    /// HOL-SEC-216: a rival merge is written from this device's records only when they
+    /// reach back before the merged T (2,000 here).
+    #[test]
+    fn a_rival_merge_never_runs_on_a_server_held_only_after_t() {
+        let mut phone = crate::crdt::settle::tests::rival_world();
+        assert!(rival_merge_due(&phone, &store()).is_some(), "control: first folded at 1,000, before T");
+        for at in std::sync::Arc::make_mut(&mut phone.first_folds).values_mut() {
+            *at = 2_500;
+        }
+        assert!(phone.merged_settling().is_some(), "precondition: the rivalry stands");
+        assert_eq!(rival_merge_due(&phone, &store()), None);
     }
 
     fn dm_item(ts: i64, edited_at: Option<i64>) -> DmSyncItem {
@@ -7055,7 +8611,7 @@ mod tests {
         let first = HashMap::from([("a".to_string(), 1), ("b".to_string(), 2)]);
         let same = HashMap::from([("b".to_string(), 2), ("a".to_string(), 1)]);
         let next = HashMap::from([("a".to_string(), 5), ("b".to_string(), 5)]);
-        let gap = GapDigest { from: 1, until: 2, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: 1, until: 2, days: Vec::new() };
         assert_eq!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(0, &same, None, None, &PageShape::default()));
         assert_ne!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(0, &next, None, None, &PageShape::default()));
         assert_ne!(channel_sync_ask_key(0, &first, None, None, &PageShape::default()), channel_sync_ask_key(0, &first, Some(&gap), None, &PageShape::default()));
@@ -7221,12 +8777,13 @@ mod g13_twin_tests {
             .expect("the owner admits");
         let rooms: WsRoomPeers = HashMap::from([(sid.clone(), std::collections::HashSet::from([member.clone()]))]);
         let mut overlay = super::super::gossip::GossipOverlay::new(sid.clone());
-        overlay.add_known_peer("neighbour");
-        overlay.peer_scores.get_mut("neighbour").expect("scored").mark_connected();
+        overlay.add_known_peer(&member);
+        overlay.peer_scores.get_mut(&member).expect("scored").mark_connected();
         let mut overlays: GossipOverlays = HashMap::from([(sid.clone(), overlay)]);
         let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
         let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
-        broadcast_crdt_op_to_members(&ws_tx, &rooms, &mut overlays, &event_tx, &state, &owner, "our-device", &sid, "{}");
+        let op = state.create_op(CrdtPayload::ServerRenamed { new_name: "r".into() });
+        broadcast_crdt_op_to_members(&ws_tx, &rooms, &mut overlays, &event_tx, &state, &owner, "our-device", &op, "{}");
         assert!(matches!(events.try_recv(), Ok(NetworkEvent::GossipRelayOp { .. })), "the mesh took the op");
         let mut carried_to = Vec::new();
         while let Ok(cmd) = ws_rx.try_recv() {
@@ -7236,25 +8793,41 @@ mod g13_twin_tests {
         }
         assert_eq!(carried_to, [member], "the member got no carried twin over the relay");
     }
-}
 
-// w2-c round 2
-#[cfg(test)]
-mod w2c_guest_floor {
-    use super::guest_page_more;
-
-    /// A guest page from a device that cleared the channel: served as usual while it
-    /// stays above the floor, says more follows once it reaches it, not sent when empty.
+    // a16-sec234c
+    /// HOL-SEC-234: the author takes a neighbour its fold no longer keeps (kicked, banned,
+    /// dropped by a settling) out of the overlay before it floods; the rest of the mesh
+    /// still gets the op.
     #[test]
-    fn w2c_guest_pages_from_a_cleared_device() {
-        assert_eq!(guest_page_more(None, 3, 50, Some(1)), Some(false), "a device that never cleared");
-        assert_eq!(guest_page_more(Some(100), 50, 50, Some(101)), Some(false), "a full page above the floor");
-        assert_eq!(guest_page_more(Some(100), 50, 50, Some(100)), Some(true), "a page reaching the floor");
-        assert_eq!(guest_page_more(Some(100), 3, 50, Some(500)), Some(true), "rows ran out at the floor");
-        assert_eq!(guest_page_more(Some(100), 0, 50, None), None, "an empty page from a cleared device was sent");
+    fn the_author_prunes_a_neighbour_its_fold_no_longer_keeps_before_it_floods() {
+        let (kp, owner, pk) = keys(1);
+        let (mut state, _) = ServerState::found("S".into(), owner.clone(), kp, pk);
+        let sid = state.server_id.clone();
+        let member = keys(2).1;
+        let ask = crate::crdt::operations::JoinAsk::sign(&sid, 1, &keys(2).0);
+        state
+            .author_checked(CrdtPayload::MemberAdded { peer_id: member.clone(), display_name: "m".into(), follow: None, ask: Some(ask) })
+            .expect("the owner admits");
+        let gone = keys(3).1;
+        let mut overlay = super::super::gossip::GossipOverlay::new(sid.clone());
+        for p in [&member, &gone] {
+            overlay.add_known_peer(p);
+            overlay.peer_scores.get_mut(p).expect("scored").mark_connected();
+        }
+        assert!(overlay.neighbors.contains(&gone), "precondition: the stranger is a neighbour");
+        let mut overlays: GossipOverlays = HashMap::from([(sid.clone(), overlay)]);
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let op = state.create_op(CrdtPayload::ServerRenamed { new_name: "r".into() });
+        broadcast_crdt_op_to_members(&ws_tx, &HashMap::new(), &mut overlays, &event_tx, &state, &owner, "our-device", &op, "{}");
+        let evs: Vec<NetworkEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let flooded: Vec<&Vec<String>> = evs.iter().filter_map(|e| match e { NetworkEvent::GossipRelayOp { targets, .. } => Some(targets), _ => None }).collect();
+        assert_eq!(flooded, [&vec![member.clone()]], "the flood reached {flooded:?}");
+        assert!(!overlays[&sid].known_peers.contains(&gone), "the stranger stayed in the overlay");
     }
 }
 
+// w2-c round 2
 // w3-gp1
 #[cfg(test)]
 mod w3_gp1 {
@@ -7262,15 +8835,17 @@ mod w3_gp1 {
     use crate::node::crypto_handler::{channel_readable_by, sync_partner};
     use crate::node::types::{HavenMessage, MessageEnvelope};
 
-    /// A public channel's sync page goes only to a member who may see the channel; the
-    /// public carve-out of `channel_readable_by` does not reach it (HOL-SEC-194).
+    /// A channel an old client left flagged public serves a stranger nothing: neither
+    /// its sync page nor, through `channel_readable_by`, its files (public channels
+    /// are removed).
     #[test]
-    fn a_public_channels_sync_page_goes_only_to_a_member() {
+    fn t7_a_channel_left_flagged_public_serves_a_stranger_nothing() {
         let _g = crate::node::resolver::test_lock();
         let mut s = crate::crdt::server_state::ServerState::new("srv".into(), "S".into(), "gp1-owner".into());
         let general = s.channels.keys().next().cloned().expect("a founding channel");
         s.channels.get_mut(&general).unwrap().is_public = true;
-        assert!(channel_readable_by(&s, "gp1-stranger", &general), "precondition: a stranger may read a public channel");
+        assert!(!channel_readable_by(&s, "gp1-stranger", &general), "a stranger reads a channel flagged public");
+        assert!(channel_readable_by(&s, "gp1-owner", &general), "control: a member reads it");
         assert!(!sync_partner(Some(&s), "gp1-stranger", Some(&general)), "a stranger is served the member page");
         assert!(sync_partner(Some(&s), "gp1-owner", Some(&general)));
         assert!(!sync_partner(None, "gp1-owner", Some(&general)), "a server we do not hold");
@@ -7614,7 +9189,6 @@ mod roster_ask_tests {
         let mut states: ServerStates = HashMap::from([(sid.clone(), state)]);
         let mut resync = super::super::crdt_resync::CrdtResync::for_test();
         let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
-        let (ws_cmd_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let carrier = "uncounted-carrier-device".to_string();
         let room: HashMap<String, std::collections::HashSet<String>> =
             HashMap::from([(sid.clone(), [carrier.clone(), owner.clone(), "0-stranger-device".into(), "0-uncounted-local-master".into()].into())]);
@@ -7622,7 +9196,7 @@ mod roster_ask_tests {
         for _ in 0..2 {
             handle_envelope_crdt_op(
                 &mut states, &mut resync, &crate::crdt::testkeys::keys(40).0, &event_tx, sid.clone(), json.clone(),
-                &crdt_store, &ws_cmd_tx, &carrier, &room, "0-uncounted-local-master",
+                &crdt_store, &carrier, &room, "0-uncounted-local-master",
             )
             .await;
         }
@@ -7653,10 +9227,6 @@ mod t1 {
 
     fn post(store: &MessageStore, sender: &str, mid: &str, ts: i64) {
         store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
-    }
-
-    fn post_text(store: &MessageStore, mid: &str, text: &str, ts: i64) {
-        store.insert_channel_message("srv", "ch", "al", text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
     }
 
     fn desc(limit: Option<u16>) -> PageShape {
@@ -7840,7 +9410,7 @@ mod t1 {
     fn ask_key_hashes_the_effective_shape() {
         let marks = HashMap::from([("a".to_string(), 1)]);
         let other = HashMap::from([("b".to_string(), 9)]);
-        let gap = GapDigest { from: 1, until: 2, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: 1, until: 2, days: Vec::new() };
         let key = |since: i64, m: &HashMap<String, i64>, g: Option<&GapDigest>, until: Option<i64>, shape: PageShape| channel_sync_ask_key(since, m, g, until, &shape);
         let cur = |mid: &str| PageShape { until_mid: Some(mid.to_string()), ..desc(Some(100)) };
         let asc = PageShape::default();
@@ -8124,44 +9694,6 @@ mod t1 {
         assert!(items.windows(2).all(|w| w[1].ts == w[0].ts + 1), "not a contiguous slice");
     }
 
-    /// Finding 2 for guest pages: the page and its sender cards fit one frame, and the
-    /// newest rows are kept, as the guest walks down from the page's oldest.
-    #[test]
-    fn a_guest_page_fits_the_wire_budget() {
-        let s = open();
-        let text = "\u{1}".repeat(crate::node::crypto_handler::MAX_MESSAGE_BYTES);
-        s.begin_transaction().unwrap();
-        for i in 0..50 {
-            post_text(&s, &format!("g{i:02}"), &text, T + i);
-        }
-        s.commit_transaction().unwrap();
-        for i in 0..50 {
-            react(&s, &format!("g{i:02}"), 30, 5_000);
-        }
-        let state = ServerState::new("srv".into(), "S".into(), "owner".into());
-        let msgs = s.get_visible_channel_messages_before("srv", "ch", i64::MAX, 50).unwrap();
-        assert_eq!(msgs.len(), 50);
-        let SyncPage { mut items, truncated } = guest_page_items(&s, &state, "srv", "ch", &msgs);
-        assert!(truncated, "the guest page was not cut");
-        assert_eq!(items.last().map(|m| m.ts), Some(T + 49), "the newest row was cut");
-        let cards: HashMap<String, String> = HashMap::from([("al".to_string(), "c".repeat(4 * 1024 * 1024))]);
-        let before = items.len();
-        assert!(fit_guest_page(&mut items, &cards), "the cards took no room");
-        assert!(items.len() < before);
-        let wire = serde_json::to_string(&HavenMessage::PublicChannelSyncResponse {
-            server_id: "srv".into(),
-            channel_id: "ch".into(),
-            messages: items.iter().cloned().map(crate::node::types::PublicSyncItem::from).collect(),
-            has_more: true,
-            sender_cards: HashMap::new(),
-        })
-        .unwrap()
-        .len()
-            + serde_json::to_string(&cards).unwrap().len();
-        assert!(wire <= SYNC_PAGE_WIRE_BYTES, "a guest frame of {wire} bytes");
-        assert_eq!(items.last().map(|m| m.ts), Some(T + 49));
-    }
-
     /// The cut counts each item's commas and the envelope around the items: a page cut
     /// to a budget a hair over its items still fits once wrapped.
     #[test]
@@ -8188,26 +9720,25 @@ mod t1 {
         assert_eq!(newest.first().map(|m| m.ts), Some(T + 1), "keep_newest drops the oldest");
     }
 
-    /// The swarm arms use the page packers: the guest page is cut with its cards and the
-    /// cut reaches `has_more`; every DM page goes through `dm_sync_items`; the responder
-    /// passes the ask's cursor id into the shape.
+    /// The swarm arms use the page packers: every DM page goes through `dm_sync_items`;
+    /// the responder passes the ask's cursor id into the shape.
     #[test]
     fn the_swarm_arms_cut_every_page() {
         let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
-        let guest = swarm.find("HavenMessage::PublicChannelSyncRequest { server_id, channel_id, before_timestamp } => {").expect("the guest arm");
-        let guest_end = guest + swarm[guest..].find("HavenMessage::PublicChannelSyncResponse {").expect("its answer");
-        let arm = &swarm[guest..guest_end];
-        assert!(arm.contains("guest_page_items(&store, state, &server_id, &channel_id, &msgs)"), "the guest page is not packed by guest_page_items");
-        assert!(arm.contains("let cut = super::sync_handler::fit_guest_page(&mut items, &sender_cards);"), "the guest page is not cut with its cards");
-        assert!(arm.contains("let has_more = truncated || cut ||"), "a cut guest page does not say more follows");
         // Every DM page (since, gap, change; friend and sibling) is packed by `dm_sync_items_for`
         // for the asking device, so a card carries its blob ref only where `serve_for` admits it.
         let dm = include_str!("dm_sync.rs");
         assert_eq!(dm.matches("MessageEnvelope::DmSyncBatch {").count() + dm.matches("MessageEnvelope::DmSiblingSyncBatch {").count(), 4, "a DM page built outside the packers");
         assert!(dm.matches("super::sync_handler::dm_sync_items_for(store, ").count() >= 3, "a DM page skips the wire cut");
         assert!(!dm.contains("super::sync_handler::dm_sync_items(store, "), "a DM page packed without its asker");
+        // Every packer names the asking device, so `serve_for` judges each page's refs for it.
+        assert_eq!(
+            dm.matches("super::sync_handler::dm_sync_items_for(store, ").count(),
+            dm.matches("local_master, Some(asker));").count(),
+            "a DM page packed for no device",
+        );
         assert!(!swarm.contains("MessageEnvelope::DmSyncBatch { messages:"), "swarm.rs builds a DM page itself");
-        assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false };"), "the cursor id never reaches the responder");
+        assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids };"), "the cursor id never reaches the responder");
     }
 }
 
@@ -8443,53 +9974,13 @@ mod w1m_tests {
     }
 }
 
-// e15-sec242: the guest page serves each change with the device proof its row keeps.
+// e15-sec242: a copy of a held message names the whole row and the date its signature covers.
 #[cfg(test)]
 mod sec242_tests {
     use super::*;
     use crate::storage::MessageStore;
 
     const T: i64 = 1_000_000_000_000;
-
-    /// A guest judges a card, a reaction and a file card past a phrase-rooted server's
-    /// cut by the device proof riding each, so the holder's guest page carries every
-    /// proof its rows keep (`attach_change_proofs`).
-    #[test]
-    fn a_guest_page_carries_each_changes_device_proof() {
-        let s = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
-        let fid = "f1".repeat(32);
-        let post = |mid: &str, file: Option<&str>| {
-            s.insert_channel_message("srv", "ch", "al", mid, false, T, None, None, Some(mid), None, file, Some(T * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
-        };
-        let dev = |device: &str| crate::crdt::operations::DevProof { device: device.into(), sig: format!("sig-{device}") };
-
-        post("g-card", None);
-        s.update_channel_link_preview("g-card", r#"{"url":"https://example.com/g","title":"g"}"#).unwrap();
-        let card = crate::node::types::CardProof { device: "dev-card".into(), sig: "sig-card".into(), at: T + 1 };
-        s.set_channel_card_proof("g-card", Some(&card)).unwrap();
-        s.conn_for_test()
-            .execute(
-                "INSERT INTO message_reactions (message_id, emoji, peer_id, added_at, signature, public_key) VALUES ('g-card', 'e0', 'p0', ?1, 's', 'pk')",
-                rusqlite::params![T + 2],
-            )
-            .unwrap();
-        s.set_reaction_dev("g-card", "e0", "p0", T + 2, &dev("dev-react")).unwrap();
-        post("g-file", Some(&fid));
-        s.insert_file_metadata(&fid, "a.txt", "txt", "text/plain", 3, 1, false, None, None, Some("g-file"), "channel", "srv:ch", "al", false, T, None, None, None).unwrap();
-        s.set_file_meta_dev(&fid, Some(&dev("dev-file"))).unwrap();
-
-        let state = ServerState::new("srv".into(), "S".into(), "owner".into());
-        let msgs = s.get_visible_channel_messages_before("srv", "ch", i64::MAX, 50).unwrap();
-        let SyncPage { items, .. } = guest_page_items(&s, &state, "srv", "ch", &msgs);
-        let item = |mid: &str| items.iter().find(|i| i.mid.as_deref() == Some(mid)).unwrap_or_else(|| panic!("{mid} is served"));
-        let carded = item("g-card");
-        assert!(carded.lp.is_some(), "the card is served");
-        assert_eq!(carded.lp_dev.as_deref(), Some(&card), "the card is served without its proof");
-        assert_eq!(carded.reactions.len(), 1, "the reaction is served");
-        assert_eq!(carded.reactions[0].dev.as_deref(), Some(&dev("dev-react")), "the reaction is served without its proof");
-        let filed = item("g-file").file_meta.as_ref().expect("the file card is served");
-        assert_eq!(filed.dev.as_deref(), Some(&dev("dev-file")), "the file card is served without its proof");
-    }
 
     fn author(seed: u8) -> (crate::identity::native_identity::NativeKeypair, String) {
         use base64::Engine as _;
@@ -8764,18 +10255,18 @@ mod t2 {
     fn page_fits_ask_per_shape() {
         let asc = |after: Option<(i64, &str)>, from_row: Option<i64>| Shape::Asc { after: after.map(|(t, m)| (t, m.to_string())), from_row, walk: false };
         let desc = |below: Option<(i64, &str)>| Shape::Desc { below: below.map(|(t, m)| (t, m.to_string())), kind: DescKind::Fill, contiguous: true, held_nothing: false, held_oldest: None, limit: 100 };
-        assert!(page_fits_ask(&asc(None, None), &[item(1, "a")]));
-        assert!(page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "c"), item(6, "a")]));
-        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "b")]), "the cursor row itself");
-        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "a")]), "below the cursor in its millisecond");
-        assert!(!page_fits_ask(&asc(None, Some(10)), &[item(9, "z")]), "below from_row");
+        assert!(page_fits_ask(&asc(None, None), &[item(1, "a")], None));
+        assert!(page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "c"), item(6, "a")], None));
+        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "b")], None), "the cursor row itself");
+        assert!(!page_fits_ask(&asc(Some((5, "b")), None), &[item(5, "a")], None), "below the cursor in its millisecond");
+        assert!(!page_fits_ask(&asc(None, Some(10)), &[item(9, "z")], None), "below from_row");
         let mut unkeyed = item(6, "a");
         unkeyed.mid = None;
-        assert!(!page_fits_ask(&asc(Some((5, "b")), None), std::slice::from_ref(&unkeyed)), "an id-less row past a keyset cursor");
-        assert!(page_fits_ask(&desc(Some((5, "b"))), &[item(5, "a"), item(4, "z")]));
-        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(5, "b")]), "the descending cursor row");
-        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(6, "a")]), "above the descending cursor");
-        assert!(!page_fits_ask(&desc(None), &[unkeyed]), "an id-less row on a descending page");
+        assert!(!page_fits_ask(&asc(Some((5, "b")), None), std::slice::from_ref(&unkeyed), None), "an id-less row past a keyset cursor");
+        assert!(page_fits_ask(&desc(Some((5, "b"))), &[item(5, "a"), item(4, "z")], None));
+        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(5, "b")], None), "the descending cursor row");
+        assert!(!page_fits_ask(&desc(Some((5, "b"))), &[item(6, "a")], None), "above the descending cursor");
+        assert!(!page_fits_ask(&desc(None), &[unkeyed], None), "an id-less row on a descending page");
     }
 
     /// Q1: 0.14.x reads every 0.15 ask and page (it ignores fields it does not know), and
@@ -9075,6 +10566,8 @@ mod t2 {
             while let Ok(crate::node::ws_client::WsCommand::Carry { device, .. }) = rx.try_recv() {
                 to.push(device);
             }
+            // An ask waiting for its change digest goes to the device it names.
+            to.extend(asks.compare.take_deferred_devices_for_test());
             to
         };
         assert!(send(&mut asks, &room, &member).is_empty(), "another identity's device was asked as our welcomer");
@@ -9433,5 +10926,662 @@ mod t2 {
         row("old", sent - drift - 60_000);
         row("new", sent + 1_000);
         assert_eq!(s.channel_held_from(&sid, &general), Some(sent + 1_000), "a row from before the tail was vouched for");
+    }
+
+    // e15-fillbar
+    /// A fill line's span runs from our clock down to the highest point the fill stops at:
+    /// the hole's floor, the keep window, the channel's birth.
+    #[test]
+    fn a_fill_lines_span_ends_at_the_highest_known_floor() {
+        use crate::crdt::operations::CrdtPayload;
+        let (mut state, _owner, _member) = server_with_member();
+        let sid = state.server_id.clone();
+        let general = format!("{}-general", &sid[..8]);
+        let s = open();
+        let founded = channel_born_ms(&state, &general).expect("a seeded #general is born with its server");
+        let (top, bottom) = fill_span(&s, Some(&state), &sid, &general, None);
+        assert!(top >= founded && bottom == Some(founded), "no hole: ({top}, {bottom:?}) against the founding {founded}");
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        state
+            .author_checked(CrdtPayload::ChannelAdded { channel_id: "later".into(), name: "later".into(), category: None, channel_type: "text".into() })
+            .expect("the owner adds a channel");
+        let added = state.stamps.channels.get("later").and_then(|c| c.created.as_ref()).map(|h| h.physical_ms as i64);
+        assert!(added.is_some_and(|at| at > founded), "precondition: the add is dated after the founding");
+        assert_eq!(fill_span(&s, Some(&state), &sid, "later", None).1, added, "a channel added later is born at its add");
+
+        assert!(s.open_return_hole(&sid, &general, founded + 1_000, founded + 5_000).unwrap());
+        let hole = s.channel_hole(&sid, &general);
+        let before = super::super::types::now_ms();
+        let (top, bottom) = fill_span(&s, Some(&state), &sid, &general, hole.as_ref());
+        assert!(top >= before, "a returning hole's span starts at its own top {top}, not our clock {before}");
+        assert_eq!(bottom, Some(founded + 1_000), "the hole's floor above the birth");
+
+        assert!(s.open_return_hole(&sid, "old", 1_000, 2_000).unwrap());
+        let old = s.channel_hole(&sid, "old");
+        assert_eq!(fill_span(&s, None, &sid, "old", old.as_ref()).1, Some(1_000), "the floor alone");
+        s.set_history_window(Some(7), super::super::types::now_ms()).expect("a window");
+        let keep = s.keep_floor(&sid, super::super::types::now_ms()).expect("a keep floor");
+        let (_, bottom) = fill_span(&s, None, &sid, "old", old.as_ref());
+        assert!(bottom.is_some_and(|b| b >= keep - 1_000 && b > 1_000), "the keep window above the floor: {bottom:?} vs {keep}");
+        assert_eq!(fill_span(&s, None, &sid, "none", None).1.map(|b| b > 1_000), Some(true), "only the window known");
+    }
+
+    /// Only the #general a server is founded with is born at the founding; any other
+    /// channel lacking an add stamp has no known birth.
+    #[test]
+    fn only_the_seeded_general_is_born_at_the_founding() {
+        let (state, _owner, _member) = server_with_member();
+        let sid = state.server_id.clone();
+        assert!(channel_born_ms(&state, &format!("{}-general", &sid[..8])).is_some(), "precondition: #general has a birth");
+        assert_eq!(channel_born_ms(&state, "unstamped"), None, "a channel with no add took the founding");
+        assert_eq!(channel_born_ms(&state, &format!("{}-generalx", &sid[..8])), None, "a look-alike id took the founding");
+        assert_eq!(channel_born_ms(&state, "general"), None, "a bare name took the founding");
+        assert_eq!(fill_span(&open(), Some(&state), &sid, "unstamped", None).1, None, "no floor at all: no bar");
+    }
+
+    /// A fill line begun again (a stall, a restart) on a hole that is not eager never shows
+    /// less than the line before it: both measure from our clock.
+    #[test]
+    fn a_fill_line_begun_again_never_shows_less() {
+        let (state, _owner, _member) = server_with_member();
+        let sid = state.server_id.clone();
+        let s = open();
+        let now = super::super::types::now_ms();
+        let (floor, top) = (now - 100_000, now - 40_000);
+        assert!(s.open_return_hole(&sid, "c", floor, top).unwrap());
+        let span = |h: &crate::storage::messages::ChannelHole| fill_span(&s, None, &sid, "c", Some(h));
+        let t0 = std::time::Instant::now();
+        let mut fill = super::super::history_fill::HistoryFill::default();
+        let hole = s.channel_hole(&sid, "c").expect("a hole");
+        let first = fill.line_page(&sid, "c", 10, 10, Some(top - 20_000), || span(&hole), t0).and_then(|l| l.reached).expect("a bar");
+        assert!(first > 0.55, "the part above the hole's top counts as reached: {first}");
+        // The fill came down to `top - 20_000` before it stalled: the hole's top is there now.
+        assert!(s.open_return_hole(&sid, "c2", floor, top - 20_000).unwrap());
+        let moved = s.channel_hole(&sid, "c2").expect("a hole");
+        let mut restarted = super::super::history_fill::HistoryFill::default();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let again = restarted.line_page(&sid, "c", 10, 0, Some(top - 20_000), || span(&moved), t0).and_then(|l| l.reached).expect("a bar");
+        assert!(again >= first, "the bar went back from {first} to {again} after the line began again");
+    }
+}
+
+// a16-sec234
+#[cfg(test)]
+mod sec234_tests {
+    use super::*;
+    use crate::crdt::hold::tests::{hears_of_recovery, member_of, world, MEMBER, MEMBER_PHONE, MOD, MOD_PHONE};
+    use crate::crdt::testkeys::keys;
+
+    fn mls_sends(rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::ws_client::WsCommand>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok()).filter(|cmd| matches!(cmd, super::super::ws_client::WsCommand::AfterMlsSave { .. })).count()
+    }
+
+    /// HOL-SEC-234: during a recovery the hold keeps the seat of a member the coming
+    /// settling may drop (MOD here: the fold no longer counts it), so `seats_only_members`
+    /// lets an ordinary op ride MLS to its leaf. The join key, a door and a checkpoint go
+    /// over MLS only under a tree whose every other leaf the FOLD seats; the Olm twin
+    /// reaches the fold's members meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_secret_rides_mls_only_under_a_tree_the_fold_seats() {
+        let _g = crate::node::resolver::test_lock();
+        let w = world();
+        let seated = member_of(&w, MEMBER, MEMBER_PHONE, true);
+        // A replica that cannot sign writes no floor mark, so its fold steps back.
+        let mut held = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        hears_of_recovery(&mut held);
+        let (sid, m) = (held.server_id.clone(), keys(MOD).1);
+        assert!(seated.is_member(&m) && !held.is_member(&m) && held.keeps_peer(&m), "precondition: the recovery's fold drops MOD, its hold keeps it");
+        let mut ours = MlsManager::new(&keys(MEMBER_PHONE).0, &keys(MEMBER).0).unwrap();
+        ours.create_group(&sid).unwrap();
+        let theirs = MlsManager::new(&keys(MOD_PHONE).0, &keys(MOD).0).unwrap();
+        crate::crypto::mls_manager_test_keys::seat(&mut ours, &sid, &theirs, &keys(MOD_PHONE).1);
+        assert!(super::super::crypto_handler::unseated_leaves_in(&ours, &sid, &held).is_empty(), "precondition: the hold keeps MOD's leaf seated");
+        assert!(secret_may_ride_mls(&ours, &sid, &seated) && !secret_may_ride_mls(&ours, &sid, &held));
+        let mut author = seated.clone();
+        let renamed = author.create_op(CrdtPayload::ServerRenamed { new_name: "r".into() });
+        let key = author.create_op(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([3u8; 32])) });
+        let checkpoint = author.create_op(CrdtPayload::ServerCheckpoint { state: "{}".into(), covers: held.checkpoint_covers() });
+        let mut banned = seated.clone();
+        banned.banned_members.insert(m.clone(), crate::crdt::admin_lww::AdminLwwReg::new(true, renamed.hlc.clone(), 0));
+        assert!(!secret_may_ride_mls(&ours, &sid, &banned), "a banned master's leaf");
+        let mut left = seated.clone();
+        left.members.remove(&m);
+        assert!(!left.in_recovery() && !secret_may_ride_mls(&ours, &sid, &left), "a leaf of a master the fold no longer seats");
+        super::super::resolver::mark_revoked(std::slice::from_ref(&keys(MOD_PHONE).1));
+        let revoked = secret_may_ride_mls(&ours, &sid, &seated);
+        super::super::resolver::unmark_revoked(std::slice::from_ref(&keys(MOD_PHONE).1));
+        assert!(!revoked, "a revoked device's leaf");
+        let mut legacy = MlsManager::new_legacy(&keys(MEMBER).1);
+        legacy.create_group(&sid).unwrap();
+        assert!(!secret_may_ride_mls(&legacy, &sid, &seated), "an unbound leaf, ours included");
+        // Part A: the fold itself still seats MOD, whom the new view never admitted.
+        let (part_a, _, _, _) = crate::crdt::hold::tests::hold_with_a_reset();
+        let mut ours_a = MlsManager::new(&keys(MEMBER_PHONE).0, &keys(MEMBER).0).unwrap();
+        ours_a.create_group(&part_a.server_id).unwrap();
+        crate::crypto::mls_manager_test_keys::seat(&mut ours_a, &part_a.server_id, &theirs, &keys(MOD_PHONE).1);
+        assert!(part_a.is_member(&m) && !secret_may_ride_mls(&ours_a, &part_a.server_id, &part_a), "a fold seat the new view never admitted");
+
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("crypto.db").to_string_lossy().into_owned();
+        let pass = "5e".repeat(32);
+        crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let crypto_store = CryptoStore::open(path, pass).unwrap();
+        let mut mls = Some(ours);
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rooms: WsRoomPeers = HashMap::new();
+        let mut overlay = super::super::gossip::GossipOverlay::new(sid.clone());
+        overlay.add_known_peer(&m);
+        overlay.peer_scores.get_mut(&m).expect("scored").mark_connected();
+        let mut overlays: GossipOverlays = HashMap::from([(sid.clone(), overlay)]);
+        let me = keys(MEMBER).1;
+        let mut sent = |state: &ServerState, op: &crate::crdt::operations::CrdtOp| {
+            broadcast_op_mls_first(&mut mls, &ws_tx, &rooms, &mut overlays, &event_tx, state, &me, &sid, op, &crypto_store);
+            mls_sends(&mut ws_rx)
+        };
+        assert_eq!(sent(&held, &renamed), 1, "control: an ordinary op rides MLS to the seat the hold keeps");
+        assert_eq!(sent(&held, &key), 0, "the join key rode MLS to a leaf the fold drops");
+        assert_eq!(sent(&held, &checkpoint), 0, "a checkpoint rode MLS to a leaf the fold drops");
+        assert_eq!(sent(&seated, &key), 1, "control: the key rides MLS where the fold seats every leaf");
+        let flooded = std::iter::from_fn(|| events.try_recv().ok()).filter(|ev| matches!(ev, NetworkEvent::GossipRelayOp { .. })).count();
+        assert_eq!(flooded, 1, "only the ordinary op floods the mesh, whose neighbours a drop does not prune");
+    }
+
+    /// HOL-SEC-234: the floor's carry to the members KEEP holds (the fold no longer seats
+    /// them) hands them a checkpoint this replica held before the hold, never the join key
+    /// or a checkpoint set since; ordinary ops go too.
+    #[test]
+    fn the_floor_carry_hands_a_member_only_the_hold_keeps_no_secret_set_since() {
+        let _g = crate::node::resolver::test_lock();
+        let w = world();
+        let mut held = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        hears_of_recovery(&mut held);
+        let m = keys(MOD).1;
+        assert!(!held.is_member(&m) && held.keeps_peer(&m), "precondition: KEEP holds MOD, the fold does not");
+        // A replica that cannot sign mints nothing: a signing one's ops.
+        let mut author = member_of(&w, MEMBER, MEMBER_PHONE, true);
+        let key = author.create_op(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([5u8; 32])) });
+        let ordinary = author.create_op(CrdtPayload::ServerRenamed { new_name: "r".into() });
+        let mut fresh = w.cp1.clone();
+        fresh.hlc.physical_ms += 1;
+        let rooms: WsRoomPeers = HashMap::from([(held.server_id.clone(), std::collections::HashSet::from([m.clone()]))]);
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut carries = |op: &crate::crdt::operations::CrdtOp| {
+            super::super::floor::carry_marks_to_keep(&held, std::slice::from_ref(op), &ws_tx, &rooms, &keys(MEMBER).1);
+            std::iter::from_fn(|| ws_rx.try_recv().ok()).filter(|c| matches!(c, super::super::ws_client::WsCommand::Carry { device, .. } if *device == m)).count()
+        };
+        assert_eq!(carries(&w.cp1), 1, "control: the checkpoint held before the hold");
+        assert_eq!(carries(&ordinary), 1, "control: an ordinary op");
+        assert_eq!(carries(&key), 0, "the join key reached a member only KEEP holds");
+        assert_eq!(carries(&fresh), 0, "a checkpoint set since reached a member only KEEP holds");
+    }
+
+    /// HOL-SEC-234: under part A's hold the fold seats MOD, whom the new view never
+    /// admitted: the carried twin of the join key reaches only the members the view admitted
+    /// (the laptop's newcomer), the twin of an ordinary op every member.
+    #[test]
+    fn during_a_hold_the_olm_twin_of_a_secret_reaches_only_a_member_the_view_admitted() {
+        use crate::crdt::hold::tests::{hold_with_a_reset, NEWCOMER};
+        let _g = crate::node::resolver::test_lock();
+        let (m, _, key, rename) = hold_with_a_reset();
+        let (moderator, newcomer) = (keys(MOD).1, keys(NEWCOMER).1);
+        assert!(m.is_member(&moderator) && m.is_member(&newcomer), "precondition: the fold seats both");
+        let rooms: WsRoomPeers = HashMap::from([(m.server_id.clone(), std::collections::HashSet::from([moderator.clone(), newcomer.clone()]))]);
+        let mut overlays: GossipOverlays = HashMap::new();
+        let (event_tx, _events) = tokio::sync::mpsc::channel(8);
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut carried = |op: &crate::crdt::operations::CrdtOp| {
+            broadcast_crdt_op_to_members(&ws_tx, &rooms, &mut overlays, &event_tx, &m, &keys(MEMBER).1, "our-device", op, "{}");
+            let mut to: Vec<String> = std::iter::from_fn(|| ws_rx.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    super::super::ws_client::WsCommand::Carry { device, .. } => Some(device),
+                    _ => None,
+                })
+                .collect();
+            to.sort();
+            to
+        };
+        assert_eq!(carried(&key), vec![newcomer.clone()], "the key's twin reached a member only the hold counts");
+        let mut both = vec![moderator, newcomer];
+        both.sort();
+        assert_eq!(carried(&rename), both, "control: an ordinary op's twin reaches every member");
+    }
+
+    /// HOL-SEC-235 (review, finding 2): under an owner cut dated ahead of our clock a reset
+    /// sets no key (it would wait for ever, and every tap would set another), is held and
+    /// says when the new link starts working; once our clock passes the cut the held reset
+    /// sets the key, which admits. Nobody but the owner gets that far.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn an_invite_reset_under_a_cut_dated_ahead_sets_its_key_once_our_clock_passes() {
+        use crate::crdt::hold::tests::{baseless_replica, baseless_world, view_removed, with_owner_cut, LAPTOP, MEMBER, OWNER, PHONE};
+        let _g = crate::node::resolver::test_lock();
+        let (_, log) = baseless_world();
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        let _ = laptop.author_checked(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([5u8; 32])) }).unwrap();
+        let (sid, owner) = (laptop.server_id.clone(), keys(OWNER).1);
+        let wall = crate::crdt::hlc::wall_clock_ms();
+        let ahead = wall + 9 * 60 * 1000;
+        with_owner_cut(&mut laptop, Some(ahead as i64));
+        assert!(crate::api::crdt::invite_paused_for(&laptop, &owner), "precondition: paused");
+        let mut far = laptop.clone();
+        with_owner_cut(&mut far, Some((wall + 20 * 60 * 1000) as i64));
+        let mut states: ServerStates = HashMap::from([(sid.clone(), laptop), ("far".to_string(), far)]);
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("reset.db").to_string_lossy().into_owned();
+        let pass = "5e".repeat(32);
+        crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let crypto_store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+        let crdt_store = CrdtStore::open(path, pass).unwrap();
+        let mut mls = None;
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(64);
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rooms: WsRoomPeers = HashMap::new();
+        let mut overlays: GossipOverlays = HashMap::new();
+        let mut pending = PendingInviteResets::new();
+        let keys_set = |states: &ServerStates| states[&sid].op_log.iter().filter(|o| matches!(o.payload, CrdtPayload::JoinKeySet { .. })).count();
+        let before = keys_set(&states);
+        macro_rules! reset {
+            ($me:expr, $sid:expr, $wall:expr) => {
+                handle_reset_invite_link(&mut states, &mut mls, &event_tx, &ws_tx, &rooms, &mut overlays, $me, $sid.to_string(), &crypto_store, &crdt_store, &mut pending, $wall).await
+            };
+        }
+        assert_eq!(reset!(&keys(MEMBER).1, sid, wall), Err(INVITE_RESET_OWNER_ONLY));
+        assert!(pending.is_empty() && keys_set(&states) == before, "a member's reset is refused, nothing held");
+        assert_eq!(reset!(&owner, sid, wall), Ok(InviteReset::Pending(ahead + 1)), "held until our clock passes the cut");
+        assert_eq!(reset!(&owner, sid, wall), Ok(InviteReset::Pending(ahead + 1)), "a second tap is held the same");
+        assert_eq!(keys_set(&states), before, "no key that would wait is set");
+        assert_eq!(pending.get(&sid), Some(&(ahead + 1)));
+        assert_eq!(reset!(&owner, "far", wall), Err(INVITE_RESET_CLOCK), "a cut further ahead than any recovery may be dated");
+        assert!(!pending.contains_key("far"));
+        reset_due_invite_links(&mut states, &mut mls, &event_tx, &ws_tx, &rooms, &mut overlays, &owner, &crypto_store, &crdt_store, &mut pending, ahead).await;
+        assert!(keys_set(&states) == before && pending.contains_key(&sid), "at the cut itself the reset stays held");
+        let state = states.get_mut(&sid).unwrap();
+        state.set_hlc(crate::crdt::hlc::Hlc::for_device_at(owner.clone(), &keys(LAPTOP).1, ahead + 1));
+        while events.try_recv().is_ok() {}
+        reset_due_invite_links(&mut states, &mut mls, &event_tx, &ws_tx, &rooms, &mut overlays, &owner, &crypto_store, &crdt_store, &mut pending, ahead + 1).await;
+        assert_eq!(keys_set(&states), before + 1, "the held reset sets one key once our clock passes the cut");
+        assert!(pending.is_empty() && !crate::api::crdt::invite_paused_for(&states[&sid], &owner), "and the pause lifts");
+        let told = std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(ev, NetworkEvent::ServerUpdated { server_id } if server_id == sid));
+        assert!(told, "the UI hears the pause lift");
+        assert_eq!(reset!(&owner, sid, ahead + 2), Ok(InviteReset::Done), "a reset past the cut sets its key at once");
+        assert_eq!(keys_set(&states), before + 2);
+        // A device the owner's roster no longer counts cannot set a key that admits anyone.
+        let (mut phone, mut plog) = baseless_world();
+        plog.push(phone.author_checked(CrdtPayload::JoinKeySet { secret: crate::crdt::operations::JoinSecret(hex::encode([9u8; 32])) }).unwrap());
+        let mut lost = baseless_replica(&plog, OWNER, PHONE, true);
+        lost.authority = view_removed();
+        assert!(crate::api::crdt::invite_paused_for(&lost, &owner), "precondition: the removed phone's key is paused");
+        states.insert("lost".into(), lost);
+        assert_eq!(reset!(&owner, "lost", wall), Err(INVITE_RESET_FAILED), "never told done while the pause stands");
+    }
+}
+
+#[cfg(test)]
+mod t7_public_close_tests {
+    use super::*;
+    use crate::crdt::operations::MemberRole;
+
+    fn add(s: &mut ServerState, id: &str, role: MemberRole) {
+        let op = s.create_op(CrdtPayload::MemberAdded { peer_id: id.to_string(), display_name: "m".into(), follow: None, ask: None });
+        s.apply_op(&op).unwrap();
+        let op = s.create_op(CrdtPayload::RoleChanged { peer_id: id.to_string(), role, priority: 3 });
+        s.apply_op(&op).unwrap();
+    }
+
+    /// One server whose channels a 0.14 replica holds public (the flag a pre-update state kept).
+    fn flagged(sid: &str, seed: u8) -> (ServerStates, String) {
+        let (mut s, owner) = crate::crdt::testkeys::owned_state(sid, "L", seed);
+        for ch in s.channels.values_mut().filter(|c| c.channel_type == crate::crdt::server_state::ChannelType::Text) {
+            ch.is_public = true;
+        }
+        assert!(!s.channels_old_clients_serve().is_empty(), "precondition: a channel is named");
+        (std::iter::once((sid.to_string(), s)).collect(), owner)
+    }
+
+    /// F1: only a member who may manage channels closes, whatever role it holds, and
+    /// one whose role lost the right never does.
+    #[test]
+    fn t7_b_only_a_member_who_may_manage_channels_closes() {
+        let (mut states, owner) = flagged("s-lead", 61);
+        let (admin, moder) = (crate::crdt::testkeys::keys(62).1, crate::crdt::testkeys::keys(63).1);
+        let s = states.get_mut("s-lead").unwrap();
+        add(s, &admin, MemberRole::Admin);
+        add(s, &moder, MemberRole::Moderator);
+        // The owner moved the right from admins to moderators.
+        for (role, permissions) in [
+            ("admin", Permission::READ_MESSAGES | Permission::SEND_MESSAGES),
+            ("moderator", Permission::MANAGE_CHANNELS | Permission::READ_MESSAGES | Permission::SEND_MESSAGES),
+        ] {
+            let op = s.create_op(CrdtPayload::RolePermissionsChanged { role: role.into(), permissions });
+            s.apply_op(&op).unwrap();
+        }
+        let named = |me: &str| !public_closes_named(&states, me, |_| true).is_empty();
+        assert!(named(&moder), "a moderator who may manage channels does not close");
+        assert!(!named(&admin), "an admin whose role lost the right closes");
+        assert!(named(&owner), "the owner does not close");
+        assert!(public_closes_named(&states, &owner, |_| false).is_empty(), "a device that is not ours to write closes");
+    }
+
+    /// F2: no election. An upgraded admin closes while the owner, first by standing, is
+    /// online on 0.14 and never writes the close.
+    #[test]
+    fn review2_an_online_member_that_never_closes_holds_up_the_close() {
+        let (mut states, _owner) = flagged("s-lead2", 71);
+        let admin = crate::crdt::testkeys::keys(72).1;
+        add(states.get_mut("s-lead2").unwrap(), &admin, MemberRole::Admin);
+        assert!(states["s-lead2"].has_permission(&admin, Permission::MANAGE_CHANNELS), "precondition: admins may manage channels");
+        let named = public_closes_named(&states, &admin, |_| true);
+        assert_eq!(named.len(), 1, "REVIEW2-D: an upgraded admin defers to an online owner that never writes the close");
+    }
+
+    /// A close our own rules refuse waits a growing delay, and a success forgets it.
+    #[test]
+    fn t7_b_a_refused_close_backs_off() {
+        let mut b = PublicCloseBackoff::default();
+        assert!(b.ready("s", "c", 0), "a first close waits");
+        b.refused("s", "c", 1_000);
+        assert!(!b.ready("s", "c", 1_000 + PublicCloseBackoff::FIRST_MS - 1), "a refused close is retried on the next tick");
+        assert!(b.ready("s", "c", 1_000 + PublicCloseBackoff::FIRST_MS), "a refused close is never retried");
+        b.refused("s", "c", 100_000);
+        assert!(!b.ready("s", "c", 100_000 + 2 * PublicCloseBackoff::FIRST_MS - 1), "the delay does not grow");
+        for _ in 0..40 {
+            b.refused("s", "c", 0);
+        }
+        assert!(b.ready("s", "c", PublicCloseBackoff::MAX_MS), "the delay has no cap");
+        assert!(b.ready("s", "other", 0), "one channel's refusal holds up another");
+        b.keep_named(&[("s".to_string(), vec!["other".to_string()])]);
+        assert!(b.0.is_empty(), "an entry outlives its channel being named");
+        b.refused("s", "c", 0);
+        b.closed("s", "c");
+        assert!(b.ready("s", "c", 0), "a success keeps the delay");
+
+        // What the closer runs: a refusal is not tried again inside its delay, a success resets it.
+        let mut b = PublicCloseBackoff::default();
+        let mut tries = 0;
+        assert_eq!(b.attempt("s", "c", 0, || { tries += 1; None::<()> }), None);
+        assert_eq!(b.attempt("s", "c", 2_000, || { tries += 1; None::<()> }), None);
+        assert_eq!(tries, 1, "a refused close is signed again on the next tick");
+        assert_eq!(b.attempt("s", "c", PublicCloseBackoff::FIRST_MS, || Some(())), Some(()), "a due close is not tried");
+        assert!(b.0.is_empty(), "a success keeps the delay");
+    }
+}
+
+/// HOL-SEC-264, the joiner's wait (DESIGN sections 41, 49).
+#[cfg(test)]
+mod sec264_wait_tests {
+    use super::super::sealed_box;
+    use super::super::ws_client::WsCommand;
+    use super::*;
+
+    struct Kit {
+        _dir: crate::test_tmp::TestDir,
+        crdt: CrdtStore,
+        tx: tokio::sync::mpsc::UnboundedSender<WsCommand>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<WsCommand>,
+        master: crate::identity::native_identity::NativeKeypair,
+        sid: String,
+        lock: super::super::join_lock::VerifiedLock,
+    }
+
+    fn kit() -> Kit {
+        let dir = crate::test_tmp::tempdir().expect("tmp");
+        let crdt = CrdtStore::open(dir.path().join("w.db").to_string_lossy().to_string(), "wait".into()).expect("crdt store");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // A self-certifying server and its owner's first lock, as the relay holds it.
+        let owner = crate::crdt::testkeys::keys(65).0;
+        let nonce = "00112233445566778899aabbccddeeff";
+        let sid = crate::crdt::anchor::derive_server_id(&owner.peer_id(), nonce);
+        let base = super::super::join_lock::mint_owner_base(&sid, 1, &owner, Some(nonce), &crate::crdt::testkeys::keys(66).0).expect("lock");
+        let lock = super::super::join_lock::VerifiedLock { links: vec![base.link], checked_at: std::time::Instant::now() };
+        assert!(super::super::join_lock::verify_chain(&sid, &lock.links, None).is_some(), "precondition: the lock verifies");
+        Kit { _dir: dir, crdt, tx, rx, master: crate::crdt::testkeys::keys(64).0, sid, lock }
+    }
+
+    /// A parked join of ours whose live window ended, its ring copy already deposited.
+    fn parked(k: &Kit) -> PendingJoin {
+        let invite = sealed_box::new_secret().expect("invite");
+        let mut p = PendingJoin {
+            requested_at: 5,
+            opened_at: 5,
+            parked: true,
+            last_deposited_at: 1,
+            join_key: Some(sealed_box::key_to_text(&sealed_box::public_of(&invite))),
+            reply_secret: super::super::join_lane::ReplySecret::new(),
+            lock: Some(k.lock.clone()),
+            ..Default::default()
+        };
+        p.ask_again(&k.sid, 5, &k.master);
+        p
+    }
+
+    /// Every ask and withdrawal copy the node sent: (live, ring).
+    fn sent(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>) -> (usize, usize) {
+        let (mut live, mut ring) = (0, 0);
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                WsCommand::SendDirect { .. } | WsCommand::SendToRoom { .. } => live += 1,
+                WsCommand::SendToRoomTopic { .. } => ring += 1,
+                _ => {}
+            }
+        }
+        (live, ring)
+    }
+
+    fn lock_reads(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>) -> usize {
+        let mut n = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            n += usize::from(matches!(cmd, WsCommand::LockGet { .. }));
+        }
+        n
+    }
+
+    #[test]
+    fn the_wait_doubles_from_15_minutes_to_6_hours_with_full_jitter() {
+        use crate::crdt::limits::{join_wait_cap_ms, join_wait_ms, JOIN_WAIT_MAX_STEP};
+        let min = 60 * 1000;
+        let caps: Vec<u64> = (0..=JOIN_WAIT_MAX_STEP + 2).map(|s| join_wait_cap_ms(s) / min).collect();
+        assert_eq!(caps, vec![15, 30, 60, 120, 240, 360, 360, 360]);
+        for step in 0..=JOIN_WAIT_MAX_STEP {
+            assert_eq!(join_wait_ms(step, 0), 0, "full jitter starts at no wait");
+            assert_eq!(join_wait_ms(step, join_wait_cap_ms(step)), join_wait_cap_ms(step), "the cap itself is a draw");
+            assert!(join_wait_ms(step, u64::MAX) <= join_wait_cap_ms(step), "a draw past the cap");
+        }
+        let mut p = PendingJoin::default();
+        for want in [1, 2, 3, 4, 5, 5] {
+            let cap = join_wait_cap_ms(p.wait_step);
+            p.start_wait(1_000);
+            assert!(p.next_ask_at >= 1_000 && p.next_ask_at <= 1_000 + cap as i64, "a wait past its cap");
+            assert_eq!(p.wait_step, want, "each unanswered wait steps once, up to the cap");
+        }
+    }
+
+    /// Condition 6: a parked join sends no live ask on any path while it waits; the
+    /// reconnect's first lock read deposits nothing new and asks nobody.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reconnect_during_the_wait_sends_no_ask() {
+        let mut k = kit();
+        let (ev_tx, _ev) = mpsc::channel(8);
+        let peers: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::from([(k.sid.clone(), std::collections::HashSet::from(["member-dev".to_string()]))]);
+        let mut p = parked(&k);
+        p.parked = false;
+        p.first_sent_at = Some(std::time::Instant::now() - JOIN_RETRY_WINDOW);
+        let mut joins = HashMap::from([(k.sid.clone(), p)]);
+        handle_check_pending_join_timeout(&mut joins, &ev_tx, &k.tx, &HashMap::new(), "me", "me-dev", k.sid.clone(), false, 5, &k.crdt).await;
+        let p = joins.get_mut(&k.sid).unwrap();
+        assert!(p.parked && p.waits_to_ask(super::super::types::now_ms()), "an unanswered live window starts no wait");
+        sent(&mut k.rx);
+        send_pending_request(&k.tx, &k.sid, "me-dev", p, "member-dev");
+        assert_eq!(sent(&mut k.rx), (0, 0), "a member coming into the room was asked inside the wait");
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        handle_retry_pending_join(&mut joins, &k.tx, &peers, &cmd_tx, "me-dev", k.sid.clone(), 5, true);
+        assert_eq!(sent(&mut k.rx), (0, 0), "the coordinator retry asked inside the wait");
+        let links = joins[&k.sid].lock.clone().unwrap().links;
+        joins.get_mut(&k.sid).unwrap().lock = None;
+        handle_join_lock_chain(&mut joins, &k.tx, &peers, &k.crdt, "me-dev", &k.sid, links.clone(), true);
+        assert_eq!(sent(&mut k.rx), (0, 0), "the reconnect's first lock read asked inside the wait");
+        // Control: once the wait is over the same read asks the room and its member.
+        let p = joins.get_mut(&k.sid).unwrap();
+        p.next_ask_at = super::super::types::now_ms() - 1;
+        p.lock = None;
+        handle_join_lock_chain(&mut joins, &k.tx, &peers, &k.crdt, "me-dev", &k.sid, links, true);
+        assert_eq!(sent(&mut k.rx), (2, 0), "control: a first read with no wait running asks");
+        send_pending_request(&k.tx, &k.sid, "me-dev", joins.get_mut(&k.sid).unwrap(), "member-dev");
+        assert_eq!(sent(&mut k.rx), (1, 0), "control: a member coming in is asked once no wait runs");
+    }
+
+    /// Condition 6: the wait is in the row, so a restart keeps it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_wait_survives_a_restart() {
+        let k = kit();
+        let mut p = parked(&k);
+        p.start_wait(1_000);
+        p.start_wait(1_000);
+        let at = p.next_ask_at;
+        save_pending_join(&k.crdt, &k.sid, &p, "pending", "");
+        let row = k.crdt.load_pending_join(k.sid.clone()).await.expect("the row");
+        assert_eq!((row.next_ask_at, row.wait_step), (at, 2), "the row lost the wait");
+        p.leaving = Some(LeaveWait::new(2_000));
+        let row = pending_join_row(&k.sid, &p, LEAVING_ROW, "");
+        assert_eq!(row.next_ask_at, 0, "a leaving row carries a wait");
+    }
+
+    /// Conditions 1 and 6, section 49: a wait that runs out reads the lock, then asks once
+    /// live under a new nonce with a withdrawal signed for it; no ring copy, no
+    /// `reasked_for`, and the next wait is longer. A second wait under the same lock asks again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_join_reasks_through_the_lock_without_a_ring_deposit() {
+        let mut k = kit();
+        let peers: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::from([(k.sid.clone(), std::collections::HashSet::from(["member-dev".to_string()]))]);
+        let mut joins = HashMap::from([(k.sid.clone(), parked(&k))]);
+        let now = super::super::types::now_ms();
+        ask_waiting_joins_again(&mut joins, &k.tx, &k.crdt, &k.master, now);
+        assert!(joins[&k.sid].next_ask_at > 0 && lock_reads(&mut k.rx) == 0, "a parked join with no wait running starts one, asking nothing");
+        for round in 1..=2 {
+            let before = joins[&k.sid].clone();
+            let due = joins[&k.sid].next_ask_at.max(now) + 1;
+            ask_waiting_joins_again(&mut joins, &k.tx, &k.crdt, &k.master, due);
+            let p = &joins[&k.sid];
+            assert_eq!(lock_reads(&mut k.rx), 1, "round {round}: the re-ask did not read the lock first");
+            assert!(p.requested_at > before.requested_at, "round {round}: the re-ask kept its old nonce");
+            assert_eq!(p.withdrawal.as_ref().map(|w| w.at), Some(p.requested_at), "round {round}: the withdrawal names an older nonce");
+            assert_eq!(p.reasked_for, None, "round {round}: the re-ask spent the stale-door re-ask");
+            assert!(p.wait_step > before.wait_step && p.next_ask_at > due, "round {round}: no next wait");
+            let links = p.lock.clone().unwrap().links;
+            handle_join_lock_chain(&mut joins, &k.tx, &peers, &k.crdt, "me-dev", &k.sid, links.clone(), false);
+            assert_eq!(sent(&mut k.rx), (1, 0), "round {round}: the re-ask went other than once, live");
+            handle_join_lock_chain(&mut joins, &k.tx, &peers, &k.crdt, "me-dev", &k.sid, links, false);
+            assert_eq!(sent(&mut k.rx), (0, 0), "round {round}: one wait's end asked twice");
+        }
+    }
+
+    /// Section 49: a give-up while waiting withdraws at once; a leaving row never waits and
+    /// its owed ask still goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_give_up_while_waiting_withdraws_at_once_and_a_leaving_row_never_waits() {
+        let mut k = kit();
+        let mut p = parked(&k);
+        p.next_ask_at = super::super::types::now_ms() + 3_600_000;
+        assert!(super::super::join_lane::withdraw(&k.tx, &k.sid, "me-dev", &mut p), "the withdrawal waited for the wait");
+        assert_eq!(sent(&mut k.rx), (1, 1), "the withdrawal goes into the ring and live");
+        let mut leaving = parked(&k);
+        let mut wait = LeaveWait::new(1);
+        wait.ask_on_lock = true;
+        leaving.leaving = Some(wait);
+        leaving.next_ask_at = super::super::types::now_ms() + 3_600_000;
+        assert!(!leaving.waits_to_ask(super::super::types::now_ms()), "a leaving join waits");
+        leaving.next_ask_at = 0;
+        leaving.start_wait(1);
+        assert_eq!(leaving.next_ask_at, 0, "a leaving join started a wait");
+        send_pending_request(&k.tx, &k.sid, "me-dev", &mut leaving, "member-dev");
+        assert_eq!(sent(&mut k.rx), (1, 0), "the leave's owed ask waited");
+        let mut joins = HashMap::from([(k.sid.clone(), leaving)]);
+        ask_waiting_joins_again(&mut joins, &k.tx, &k.crdt, &k.master, i64::MAX);
+        assert_eq!(joins[&k.sid].next_ask_at, 0, "the tick gave a leaving join a wait");
+        // A sibling's announce and a re-entry sign no ask of ours: they never wait.
+        for unasked in [PendingJoin { from_sibling: true, ..parked(&k) }, PendingJoin { reentry: true, ..parked(&k) }] {
+            let mut p = unasked;
+            p.start_wait(1);
+            p.next_ask_at = i64::MAX;
+            assert!(!p.waits_to_ask(0) && !p.waits_to_ask(i64::MAX - 1), "a join that signs no ask waited");
+        }
+    }
+
+    /// Dec 5 span cap: a member below staff refuses an over-cap rejoin with `rejoin_limit`
+    /// but leaves the ask open, so it writes no ring resolution: members reading the ring
+    /// would skip the parked copy a moderator or the owner may still admit.
+    #[test]
+    fn a_refusal_that_leaves_the_ask_open_writes_no_ring_resolution() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let secret = sealed_box::new_secret().expect("door");
+        let door = sealed_box::public_of(&secret);
+        let invite = sealed_box::public_of(&sealed_box::new_secret().expect("invite"));
+        let reply = sealed_box::key_to_text(&sealed_box::public_of(&sealed_box::new_secret().expect("reply")));
+        let answer = super::super::join_lane::Answer {
+            server_id: "srv",
+            our_device: "me-dev",
+            door: Some((1, door, secret)),
+            invite: Some(invite),
+            joiner_device: "joiner-dev",
+            joiner_master: "joiner",
+            reply_key: &reply,
+            requested_at: 7,
+            join_ring: "~join".into(),
+        };
+        let sent = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsCommand>| {
+            let (mut live, mut ring) = (0, 0);
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    WsCommand::SendDirect { .. } => live += 1,
+                    WsCommand::SendToRoomTopic { .. } => ring += 1,
+                    _ => {}
+                }
+            }
+            (live, ring)
+        };
+        send_join_rejection(&tx, &answer, super::super::join_verdict::REJOIN_LIMIT, false, 60);
+        assert_eq!(sent(&mut rx), (1, 0), "a refusal that leaves the ask open resolved it in the ring");
+        send_join_rejection(&tx, &answer, "banned", true, 60);
+        assert_eq!(sent(&mut rx), (1, 2), "control: a settling refusal resolves the ask for members and the joiner");
+    }
+
+    /// A recovered owner device's keyed re-entry (F5) is never starved by the wait: an
+    /// unanswered live window parks it with no wait, the tick gives it none, and the next
+    /// member to arrive is asked at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_reentry_is_never_starved_by_the_wait() {
+        let mut k = kit();
+        let (ev_tx, _ev) = mpsc::channel(8);
+        let mut p = PendingJoin { reentry: true, ..parked(&k) };
+        p.parked = false;
+        p.first_sent_at = Some(std::time::Instant::now() - JOIN_RETRY_WINDOW);
+        let mut joins = HashMap::from([(k.sid.clone(), p)]);
+        handle_check_pending_join_timeout(&mut joins, &ev_tx, &k.tx, &HashMap::new(), "me", "me-dev", k.sid.clone(), false, 5, &k.crdt).await;
+        assert!(joins[&k.sid].parked, "precondition: the live window ended unanswered");
+        assert_eq!(joins[&k.sid].next_ask_at, 0, "the park gave a re-entry a wait");
+        ask_waiting_joins_again(&mut joins, &k.tx, &k.crdt, &k.master, i64::MAX);
+        assert_eq!(joins[&k.sid].next_ask_at, 0, "the tick gave a re-entry a wait");
+        sent(&mut k.rx);
+        send_pending_request(&k.tx, &k.sid, "me-dev", joins.get_mut(&k.sid).unwrap(), "member-dev");
+        assert_eq!(sent(&mut k.rx), (1, 0), "a member arriving after the park was not asked");
+    }
+
+    /// Section 49: any real answer (a refusal, an answer from an older door) starts the
+    /// waits over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_answer_clears_the_wait() {
+        let k = kit();
+        let (ev_tx, _ev) = mpsc::channel(8);
+        let mut p = parked(&k);
+        p.start_wait(super::super::types::now_ms());
+        p.start_wait(super::super::types::now_ms());
+        let mut joins = HashMap::from([(k.sid.clone(), p.clone())]);
+        handle_join_refused(&mut joins, &ev_tx, &k.crdt, k.sid.clone(), "banned".into()).await;
+        assert_eq!((joins[&k.sid].next_ask_at, joins[&k.sid].wait_step), (0, 0), "a refusal kept the wait");
+        reask_join(&k.tx, &HashMap::new(), &k.crdt, &k.sid, "me-dev", &k.master, &mut p, false, false);
+        assert_eq!((p.next_ask_at, p.wait_step), (0, 0), "an answer from an older door kept the wait");
     }
 }

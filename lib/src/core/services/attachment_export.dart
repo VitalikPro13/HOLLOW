@@ -2,7 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:hollow/src/rust/api/share.dart' as share_api;
+import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -39,7 +39,7 @@ Future<String?> pickSavePathFor(
 }) =>
     FilePicker.platform.saveFile(
       dialogTitle: dialogTitle,
-      fileName: share_api.safeSaveName(raw: fileName),
+      fileName: storage_api.safeSaveName(raw: fileName),
       type: FileType.custom,
       allowedExtensions: allowedExtensions,
     );
@@ -55,7 +55,7 @@ Future<String?> saveBytesFromPhone(
   Uint8List bytes, {
   String dialogTitle = 'Save file',
 }) async {
-  final name = share_api.safeSaveName(raw: fileName);
+  final name = storage_api.safeSaveName(raw: fileName);
   if (!Platform.isIOS) {
     return FilePicker.platform
         .saveFile(dialogTitle: dialogTitle, fileName: name, bytes: bytes);

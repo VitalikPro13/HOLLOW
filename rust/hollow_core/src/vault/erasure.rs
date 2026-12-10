@@ -39,13 +39,35 @@ pub struct ShardMetadata {
 /// Prepend ShardMetadata to raw shard data.
 /// Format: [header_len: u32 LE][header JSON bytes][shard data]
 pub fn pack_shard(metadata: &ShardMetadata, shard_data: &[u8]) -> Vec<u8> {
-    let header_json = serde_json::to_vec(metadata).expect("ShardMetadata serialization cannot fail");
+    let header_json = header_json(metadata);
     let header_len = header_json.len() as u32;
     let mut packed = Vec::with_capacity(4 + header_json.len() + shard_data.len());
     packed.extend_from_slice(&header_len.to_le_bytes());
     packed.extend_from_slice(&header_json);
     packed.extend_from_slice(shard_data);
     packed
+}
+
+fn header_json(metadata: &ShardMetadata) -> Vec<u8> {
+    serde_json::to_vec(metadata).expect("ShardMetadata serialization cannot fail")
+}
+
+/// The length of packed shard `shard_index` that `encode` makes of `total_data_size`
+/// bytes under (k, m) for `content_id`. A shard packed before its hash was stamped is
+/// shorter, never longer.
+pub fn packed_shard_len(total_data_size: u64, k: usize, m: usize, content_id: &str, shard_index: u16) -> u64 {
+    let k = k.max(1);
+    let shard_size = total_data_size.div_ceil(k as u64);
+    let metadata = ShardMetadata {
+        shard_index,
+        content_id: content_id.to_string(),
+        k: k as u16,
+        m: m as u16,
+        shard_size: shard_size as u32,
+        total_data_size,
+        shard_sha256: shard_hash(&[]),
+    };
+    (std::mem::size_of::<u32>() + header_json(&metadata).len()) as u64 + shard_size
 }
 
 /// Extract ShardMetadata and raw shard data from a packed shard.
@@ -551,6 +573,30 @@ mod tests {
             packed[drop_idx] = None;
             let decoded = decode(&packed, k, m).unwrap();
             assert_eq!(decoded, data, "Failed dropping shard {drop_idx}");
+        }
+    }
+
+    /// HOL-SEC-270: the size a receiver allows a shard is the size `encode` makes, at
+    /// k = 1 and at the widest geometry the vault uses, for every shard index.
+    #[test]
+    fn a_packed_shard_is_exactly_the_length_its_geometry_names() {
+        let widest = match crate::vault::adaptive::compute_adaptive_params(usize::MAX) {
+            crate::vault::adaptive::VaultMode::ErasureCoding { k, m } => (k, m),
+            crate::vault::adaptive::VaultMode::FullReplication => unreachable!("the widest geometry is erasure"),
+        };
+        let cid = "c7".repeat(32);
+        for (k, m) in [(1, 1), widest] {
+            for len in [1usize, 16, 1_000, 65_537, 300_017] {
+                let data: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
+                let encoded = encode(&data, k, m, &cid).unwrap();
+                for (si, shard) in encoded.iter().enumerate() {
+                    assert_eq!(
+                        shard.len() as u64,
+                        packed_shard_len(len as u64, k, m, &cid, si as u16),
+                        "shard {si} of {len} bytes at k={k}, m={m}",
+                    );
+                }
+            }
         }
     }
 

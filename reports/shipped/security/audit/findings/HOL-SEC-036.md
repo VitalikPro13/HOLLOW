@@ -19,6 +19,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-10, C-11; candidates L1, L2, L3 (evidence dm:S-05, S-08, S-19)
 Attacker:    P-02 stranger, P-04 blocked person
 Found:       2026-09-26, phase B DM pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

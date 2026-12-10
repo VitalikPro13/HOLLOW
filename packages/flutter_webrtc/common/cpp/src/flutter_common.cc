@@ -2,6 +2,7 @@
 #include "task_runner.h"
 
 #include <memory>
+#include <mutex>
 
 class MethodCallProxyImpl : public MethodCallProxy {
  public:
@@ -79,22 +80,30 @@ std::unique_ptr<MethodResultProxy> MethodResultProxy::Create(
 // memory. The proxy resets the handler in its destructor so callbacks stop
 // promptly, but this is the load-bearing safety net.
 struct EventChannelState {
+  // HOLLOW (#166): Success runs on WebRTC threads (a renderer's frame size
+  // event, every resize of a shared window) while listen and cancel run on
+  // the platform thread; an unguarded `sink` read raced its reset.
+  std::mutex mutex;
   std::shared_ptr<flutter::EventSink<flutter::EncodableValue>> sink;
   std::list<EncodableValue> event_queue;
   bool on_listen_called = false;
+  // Set while listen hands the queued events to the sink outside `mutex`; an
+  // event arriving then joins the queue, else it could reach Dart first.
+  bool draining = false;
   TaskRunner* task_runner = nullptr;
 
-  void PostEvent(const EncodableValue& event) {
+  // Called without `mutex`: EnqueueTask may run queued tasks inline.
+  void PostEvent(const std::weak_ptr<EventSink>& weak_sink,
+                 const EncodableValue& event) {
     if (task_runner) {
-      std::weak_ptr<EventSink> weak_sink = sink;
       task_runner->EnqueueTask([weak_sink, event]() {
         auto s = weak_sink.lock();
         if (s) {
           s->Success(event);
         }
       });
-    } else if (sink) {
-      sink->Success(event);
+    } else if (auto s = weak_sink.lock()) {
+      s->Success(event);
     }
   }
 };
@@ -116,17 +125,28 @@ class EventChannelProxyImpl : public EventChannelProxy {
          [state](const EncodableValue* arguments,
              std::unique_ptr<flutter::EventSink<EncodableValue>>&& events)
              -> std::unique_ptr<flutter::StreamHandlerError<EncodableValue>> {
+           std::unique_lock<std::mutex> lock(state->mutex);
            state->sink = std::move(events);
-           for (auto& event : state->event_queue) {
-            state->PostEvent(event);
-           }
-           state->event_queue.clear();
            state->on_listen_called = true;
+           state->draining = true;
+           while (state->on_listen_called && !state->event_queue.empty()) {
+             std::list<EncodableValue> queued;
+             queued.swap(state->event_queue);
+             std::weak_ptr<EventSink> sink = state->sink;
+             lock.unlock();
+             for (auto& event : queued) {
+               state->PostEvent(sink, event);
+             }
+             lock.lock();
+           }
+           state->draining = false;
            return nullptr;
          },
          [state](const EncodableValue* arguments)
              -> std::unique_ptr<flutter::StreamHandlerError<EncodableValue>> {
+           std::lock_guard<std::mutex> lock(state->mutex);
            state->on_listen_called = false;
+           state->draining = false;
            state->sink = nullptr;
            return nullptr;
          });
@@ -150,13 +170,22 @@ class EventChannelProxyImpl : public EventChannelProxy {
    }
 
    void Success(const EncodableValue& event, bool cache_event = true) override {
-     if (state_->on_listen_called) {
-       state_->PostEvent(event);
-     } else {
-       if (cache_event) {
+     std::weak_ptr<EventSink> sink;
+     {
+       std::lock_guard<std::mutex> lock(state_->mutex);
+       if (state_->draining) {
          state_->event_queue.push_back(event);
+         return;
        }
+       if (!state_->on_listen_called) {
+         if (cache_event) {
+           state_->event_queue.push_back(event);
+         }
+         return;
+       }
+       sink = state_->sink;
      }
+     state_->PostEvent(sink, event);
    }
 
   private:

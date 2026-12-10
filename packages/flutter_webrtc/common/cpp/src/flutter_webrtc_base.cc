@@ -210,9 +210,14 @@ FlutterWebRTCBase::~FlutterWebRTCBase() {
     anchor_peerconnection_ = nullptr;
   }
   LibWebRTC::Terminate();
-  // Deleted after Terminate() so the audio pipeline no longer references it.
+  // Deleted after Terminate() so the audio pipeline no longer references it,
+  // unless a detached engine create still runs: at exit it is left to the OS
+  // rather than freed under that thread (no new create can start, they begin
+  // on this thread).
   if (capture_gain_processor_) {
-    delete capture_gain_processor_;
+    if (!capture_gain_processor_->DfnCreateRunning()) {
+      delete capture_gain_processor_;
+    }
     capture_gain_processor_ = nullptr;
   }
 }
@@ -298,6 +303,14 @@ scoped_refptr<RTCMediaTrack> FlutterWebRTCBase ::MediaTrackForId(const std::stri
   }
 
   return nullptr;
+}
+
+scoped_refptr<RTCVideoTrack> FlutterWebRTCBase::LocalVideoTrackForId(
+    const std::string& id) {
+  auto it = local_tracks_.find(id);
+  if (it == local_tracks_.end() || !it->second) return nullptr;
+  if (it->second->kind().std_string() != "video") return nullptr;
+  return static_cast<RTCVideoTrack*>(it->second.get());
 }
 
 void FlutterWebRTCBase::RemoveMediaTrackForId(const std::string& id) {
@@ -432,7 +445,12 @@ scoped_refptr<RTCMediaConstraints> FlutterWebRTCBase::ParseMediaConstraints(
 
 bool FlutterWebRTCBase::CreateIceServers(const EncodableList& iceServersArray,
                                          IceServer* ice_servers) {
+  // HOLLOW: the native array holds kMaxIceServerSize entries, and TURN URIs
+  // come from the relay; any past it are dropped, never written beyond it.
   size_t size = iceServersArray.size();
+  if (size > static_cast<size_t>(kMaxIceServerSize)) {
+    size = kMaxIceServerSize;
+  }
   for (size_t i = 0; i < size; i++) {
     IceServer& ice_server = ice_servers[i];
     EncodableMap iceServerMap = GetValue<EncodableMap>(iceServersArray[i]);

@@ -85,6 +85,8 @@ Note: Riverpod `ref` usage is forbidden in `dispose()`, which is why search bar 
 
 **Scroll-up paging (0.15 T3, `ui/chat/channel_paging.dart`, shared with the phone route)**: `ChannelPager` reads older rows from this device when the top 30 display rows come into view (`loadOlder`), newer ones near the bottom of a `detached` window (`loadNewer`), and once scrolling stops (`ScrollEndNotification` + 250 ms, never mid-fling) trims memory to 1,000 rows around the viewport. Rows put on top only add higher reversed indices, so nothing moves; a trim or a forward page shifts the indices, so the pager puts the lowest visible row back at its leading edge with `jumpTo` in the same event-loop turn, before a frame. A page the display hides (a blocked sender's run, an album) is followed by a post-frame re-check, bounded by `hardCap` and `olderDone`; the idle trim counts SHOWN rows (`trimRange`), so a run longer than the soft cap never sends it round again. A first page the display hides entirely (no list, no positions) is walked by `revealPastHidden` before the pane says it loaded, and again when a block lands. A list change under a reader (a sync fill or a delete below the screen) puts the top row on screen back with `holdPlace`. Those jumps run before the rebuild, so the vendored list's `jumpTo` must not clamp to the old item count (patched, `ui_chat_dm`). The freeze (`_frozenLen`) re-anchors on every list change through `frozenLenAfter` (it keeps ending at the same newest shown row, so a prepend never cuts the newest rows off). While `detached`, `_isNearBottom` is false (the pill stays), nothing freezes, and every jump to the newest goes through `resetToNewest`, landing on `resetSeq`. Conference chat has no pager (RAM-only).
 
+**Pruned rows leave memory (0.15 T8b)**: `ChannelHistoryPruned` (the history window or a server's retention deleted rows) calls `ChannelChatNotifier.dropPruned` per channel. A channel no pane shows loses its cached list and reads the database when next shown. A shown one keeps the reader where they are: a `whole` span drops from memory at once; a span the prune left rows in (`whole` false) is checked by id against the database and only the rows gone leave; only a list left empty starts again at the newest. A prune reaching at or below the oldest saved row in memory lets the channel's peek go (`ChannelPeekNotifier.savedTopPruned`; it is asked again below the rows kept, an ask in flight lands nowhere), or detaches it when the reader is among the peeked rows, so scrolling down fills the stretch: never a peek joined across the pruned rows. A read begun before a prune of its channel (`loadHistory`, `loadOlder`/`loadNewer`, `jumpTo`/`jumpToOldest`, the range merge, `reloadReactions`) reads again when it lands (`_prunedSince`), so a pre-commit snapshot never puts pruned rows back, however late the event comes. Without it `loadHistory` carried the pruned rows back in as "in-memory rows not yet in the snapshot", so even reopening the channel showed them. Desktop and phone share it.
+
 **Cache-cleared reload**: In `build()`, if `messages.isEmpty && _historyLoaded && !_loadingHistory`, the state resets `_historyLoaded = false` and schedules `_loadHistory()` in a post-frame callback. This handles the case where sync cleared the server cache (`clearServerCache`) while the channel was not being viewed.
 
 ## Scroll Management
@@ -136,7 +138,7 @@ Reversed-list model (2026-07-03 overhaul — see the "Reversed message list" sec
 
 Mobile has its own equivalent: `_MobileChannelStatus` in `mobile_chat_route.dart` (the mobile channel header gained Encrypted/Offline status + the NSFW badge `_MobileNsfwBadge` on the left, 2026-06-21). It carries the same four-stage order, including `alone`.
 
-`_SyncIndicator`: Watches `serverSyncStatusProvider(serverId)` and `syncProgressProvider[serverId]`. Four states:
+`_SyncIndicator`: Watches `serverSyncStatusProvider(serverId)` and `syncProgressProvider[serverId]`. While this channel's older history fills (`SyncProgress.older[channelId]`, unless failed or retrying) it shows that line instead: "Loading older messages, N so far" (N = rows the node took in during this fill; no count while 0) with `OlderHistoryMark` beside it, a `HollowProgressBar` at `HollowProgressBar.inlineWidth` for how far back in time the fill reached, or the spinner when the node knows no lowest point (`OlderHistoryLine` in `ui/chat/older_history_line.dart`, the same widget on the phone's `_buildSyncIndicator`; e15-fillbar). The bar paints `textSecondary` like the spinner it replaces, sits `sm` from its words, and tells a screen reader "How far back older messages have loaded" (time reached, never a share of rows). Numbers use tabular figures and are not grouped (nothing in the app groups digits yet). The label ellipsizes: `ChatHeaderBar` gives the status only what the title leaves after 120 px (`_kTitleKeeps`), and drops it under 96 px (`_kStatusLeast`), so a 480-800 px pane never overflows (`channel_scroll_up_paging_test` "desktop header at pane width"). Otherwise four states:
 - **syncing** -- `HollowSpinner` + "Syncing N of M" (or "Syncing") in `textSecondary`.
 - **synced** -- NOTHING (healthy is silent, 2026-09-24).
 - **retrying** -- warning spinner + "Retrying sync".
@@ -301,13 +303,13 @@ The `onDownload` callback in `MessageHoverWrapper` handles three scenarios:
 
 ## File Dropping and Clipboard Paste
 
-**ChatDropZone**: Wraps the entire pane. `onFilesDropped: _stageFiles` receives every dropped file. `_stageFiles` runs `admitStagedAttachments(context, current: _staged, incoming:, mediaOnly: _channelMediaOnly)` (media-only channel filter with a toast, 10-item cap, ONE `confirmLargeFilesShare` for the batch) then `appendStaged`. The picker (`_pickAndStageFile`) uses `allowMultiple: true`, restricted to media extensions in a media-only channel.
+**ChatDropZone**: Wraps the entire pane. `onFilesDropped: _stageFiles` receives every dropped file. `_stageFiles` runs `admitStagedAttachments(context, current: _staged, incoming:, mediaOnly: _channelMediaOnly)` (media-only channel filter with a toast, the 34 MB send limit with one notice for what it leaves out, 10-item cap) then `appendStaged`. The picker (`_pickAndStageFile`) uses `allowMultiple: true`, restricted to media extensions in a media-only channel.
 
 **Clipboard image paste**: `_stageClipboardImage(path, name)` called from `handleChatInputKey()` when Ctrl+V contains an image. Stages it via `_stageFiles` and focuses input.
 
 ## Voice Messages
 
-`_stageVoiceMessage(VoiceRecordingResult)`: Called by `VoiceRecorderBar.onFinished`. Validates the file exists; over the large-file threshold it asks `confirmLargeFileShare` (declined = delete the file). Then sends it at once via `_sendFiles([...])` as "Voice message.ogg".
+`_stageVoiceMessage(VoiceRecordingResult)`: Called by `VoiceRecorderBar.onFinished`. Validates the file exists; over the 34 MB send limit it deletes the file and shows `kVoiceMessageTooLargeNotice`. Then sends it at once via `_sendFiles([...])` as "Voice message.ogg".
 
 ## Providers Read by This Widget
 
@@ -366,7 +368,7 @@ The `onDownload` callback in `MessageHoverWrapper` handles three scenarios:
 - `showMessageProofDialog`, `MessageProofData` -- `lib/src/ui/dialogs/message_proof_dialog.dart`
 - `DateSeparator`, `shouldShowDateSeparator`, `shouldGroup`, `displayNameFor`, `serverDisplayNameFor`, `copyImageToClipboard` -- `lib/src/ui/chat/chat_pane.dart`
 - `TypingIndicatorHost`, `UnreadJumpFade`, `typingMastersFor` -- `lib/src/ui/chat/chat_pane_shared.dart` (imported directly)
-- `generateMessageId` -- `lib/src/core/providers/chat_provider.dart`
+- `NetworkService.mintDmMessageId` / `mintChannelMessageId` (message ids are minted in Rust, HOL-SEC-300) -- `lib/src/core/services/network_service.dart`
 - `Permission` -- `lib/src/core/providers/server_provider.dart`
 
 ## Reversed message list (2026-07-03 overhaul)
@@ -380,7 +382,7 @@ Same reversed-list model as ui_chat_dm (reverse:true, newest = index 0, `_frozen
 
 ## Scrollbar rail (issue #54, 2026-08-21)
 
-The list is built by `reversedChatList`, which since 2026-08-21 hangs `ChatScrollRail` in a column beside it on desktop (index scrollbar + a jump cap at each end). The pane's only job is to pass `onJumpToNewest: _scrollToBottom` — "jump to present" MUST go through the pane, because the display list is frozen while reading (`_frozenLen`) and index 0 is not the newest message until that freeze is released. Mechanics and the traps (reversed index maths, the window-edge dead strip, why it is a column and not an overlay) live in `wiki/ui_chat_pane_shared.md`.
+The list is built by `reversedChatList`, which since 2026-08-21 hangs `ChatScrollRail` in a column beside it on desktop (a scrollbar sized from measured row heights, #158, + a jump cap at each end). The pane's only job is to pass `onJumpToNewest: _scrollToBottom` — "jump to present" MUST go through the pane, because the display list is frozen while reading (`_frozenLen`) and index 0 is not the newest message until that freeze is released. Mechanics and the traps (reversed index maths, the window-edge dead strip, why it is a column and not an overlay) live in `wiki/ui_chat_pane_shared.md`.
 
 ## The unread line (issue #54, 2026-08-21)
 

@@ -13,6 +13,7 @@ Boundary:    TB-4 (server members)
 Traces to:   C-03, C-19; HOL-SEC-042 (design D), HOL-SEC-077 (design ID-1)
 Attacker:    a device its roster removed or never counted, still holding a leaf
 Found:       2026-10-02 (phase B re-check, mls A-10)
+Affected:    none (caught before release)
 ```
 
 ## Description

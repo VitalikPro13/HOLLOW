@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   phase E+F files C-FILES-04
 Attacker:    P-04 friend, P-05 member
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

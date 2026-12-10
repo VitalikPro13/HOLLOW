@@ -27,11 +27,17 @@
 //   namespace hollow_dfn {
 //   int ProcessFrameEx(void*, float*, int, int, int, int) { return 1; }
 //   float LastVad(void*) { return -1.0f; }
+//   void FreeEngine(void*) {}
+//   void SetAttenLim(void*, float) {}
+//   void SetPostFilterBeta(void*, float) {}
 //   }
 namespace hollow_dfn {
 int ProcessFrameEx(void* handle, float* buf, int len, int num_bands, int rate,
                    int channels);
 float LastVad(void* handle);
+void FreeEngine(void* handle);
+void SetAttenLim(void* handle, float db);
+void SetPostFilterBeta(void* handle, float beta);
 }
 
 namespace flutter_webrtc_plugin {
@@ -549,6 +555,8 @@ void FlutterCaptureGainProcessor::Initialize(int sample_rate_hz,
   // Fresh stream: the idle time since the last capture session is not a
   // capture gap (the gap sentinel only measures WITHIN a running stream).
   last_process_us_ = 0;
+  input_gate_ran_ = false;
+  input_gate_fresh_ = true;
 }
 
 void FlutterCaptureGainProcessor::Reset(int new_rate) {
@@ -558,6 +566,8 @@ void FlutterCaptureGainProcessor::Reset(int new_rate) {
   }
   ResetState();
   last_process_us_ = 0;
+  input_gate_ran_ = false;
+  input_gate_fresh_ = true;
 }
 
 void FlutterCaptureGainProcessor::Release() {}
@@ -586,7 +596,15 @@ void FlutterCaptureGainProcessor::ProcessDfn(int num_bands, int buffer_size,
       dfn_bailed_.load(std::memory_order_relaxed)) {
     return;
   }
-  void* handle = dfn_handle_.load(std::memory_order_acquire);
+  // Odd while this frame may hold the handle: RetireDfnHandle frees a
+  // replaced handle only once it reads an even count after the swap. Both
+  // sides are seq_cst, so an even read means this load sees the new handle.
+  dfn_seq_.fetch_add(1, std::memory_order_seq_cst);
+  struct SeqExit {
+    std::atomic<uint64_t>& seq;
+    ~SeqExit() { seq.fetch_add(1, std::memory_order_release); }
+  } seq_exit{dfn_seq_};
+  void* handle = dfn_handle_.load(std::memory_order_seq_cst);
   if (handle == nullptr) {
     return;  // engine still loading (or unavailable) — pass through
   }
@@ -652,6 +670,46 @@ void FlutterCaptureGainProcessor::ProcessDfn(int num_bands, int buffer_size,
   }
 }
 
+void FlutterCaptureGainProcessor::RetireDfnHandle(void* old) {
+  if (old == nullptr) return;
+  const uint64_t seen = dfn_seq_.load(std::memory_order_seq_cst);
+  if (seen & 1u) {
+    // A frame is inside, and may hold the old handle: wait for it to leave.
+    bool left = false;
+    for (int i = 0; i < 200; ++i) {
+      if (dfn_seq_.load(std::memory_order_acquire) != seen) {
+        left = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!left) {
+      std::fprintf(stderr,
+                   "[hollow_dfn] audio frame stuck for 2 s; old engine kept\n");
+      return;
+    }
+  }
+  // A barrier, not held across the free (a DFN3 model takes a while to
+  // drop and a slider step waits on this lock): a parameter update still
+  // staging into `old` ends first, and every later one loads the new handle.
+  { std::lock_guard<std::mutex> lock(dfn_retire_mu_); }
+  hollow_dfn::FreeEngine(old);
+  dfn_retired_.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool FlutterCaptureGainProcessor::ApplyDfnParams(int engine,
+                                                 const float* atten_db,
+                                                 const float* beta) {
+  std::lock_guard<std::mutex> lock(dfn_retire_mu_);
+  void* h = dfn_handle_.load(std::memory_order_seq_cst);
+  if (h == nullptr || dfn_engine_.load(std::memory_order_relaxed) != engine) {
+    return false;
+  }
+  if (atten_db != nullptr) hollow_dfn::SetAttenLim(h, *atten_db);
+  if (beta != nullptr) hollow_dfn::SetPostFilterBeta(h, *beta);
+  return true;
+}
+
 void FlutterCaptureGainProcessor::Process(int num_bands, int /*num_frames*/,
                                           int buffer_size, float* buffer) {
   if (buffer == nullptr || buffer_size <= 0) {
@@ -684,7 +742,17 @@ void FlutterCaptureGainProcessor::Process(int num_bands, int /*num_frames*/,
   }
   last_process_us_ = now_us;
 
+  // Read once per frame: a toggle mid-frame must not judge one half and
+  // scale the other.
+  const bool input_gate = input_gate_.load(std::memory_order_acquire);
+  if (input_gate) MeasureInputGate(num_bands, buffer_size, buffer);
   ProcessChain(num_bands, buffer_size, buffer);
+  if (input_gate) {
+    ApplyInputGate(num_bands, buffer_size, buffer);
+  } else if (input_gate_ran_) {
+    ReleaseInputGate(num_bands, buffer_size, buffer);
+  }
+  input_gate_fresh_ = false;
   RecordTap(num_bands, buffer_size, buffer);
 
   // [SENTINEL] whole-chain cost EMA — same pattern as the DFN watchdog
@@ -913,7 +981,8 @@ bool RenderVoiceWavOffline(const std::string& in_path,
                            const std::string& out_path, float gain,
                            bool enhance, float makeup_db, bool dynamic_mode,
                            void* dfn_handle, int dfn_engine,
-                           std::string* error) {
+                           std::string* error, bool input_gate,
+                           float input_gate_db) {
   auto fail = [&](const char* msg) {
     if (error) *error = msg;
     return false;
@@ -983,9 +1052,11 @@ bool RenderVoiceWavOffline(const std::string& in_path,
   proc->SetEnhance(enhance);
   proc->SetEnhanceMakeup(makeup_db);
   proc->SetEnhanceDynamic(dynamic_mode);
+  proc->SetInputGate(input_gate, input_gate_db);
   if (dfn_handle != nullptr) {
     proc->SetNoiseSuppressAi(true);
-    proc->PublishDfnHandle(dfn_handle, dfn_engine);
+    // The caller owns the cached offline handle; nothing is replaced here.
+    (void)proc->PublishDfnHandle(dfn_handle, dfn_engine);
   }
   proc->Initialize(rate, 1);
 
@@ -1061,6 +1132,161 @@ void FlutterCaptureGainProcessor::MeasureCaptureLevel(int num_bands,
   }
   if (held < kLevelFloorDb) held = kLevelFloorDb;
   level_db_.store(held, std::memory_order_relaxed);
+}
+
+// Input gate (#160) timing. The hold carries a word's quiet tail and the gaps
+// between words (a trailing consonant sits well under speech level); the
+// open ramp is short enough that the first syllable's onset survives and
+// long enough not to click; the close fade only runs once the hold is over.
+// A frame is judged in blocks, so an onset late in a frame opens the gate
+// there instead of a frame later.
+constexpr int kInputGateHoldFrames = 40;  // 400 ms
+constexpr float kInputGateOpenMs = 5.0f;
+constexpr float kInputGateCloseMs = 25.0f;
+constexpr float kInputGateBlockMs = 2.5f;
+
+namespace {
+
+// Scales n samples by a gain moving from g toward `before` until sample
+// `from`, then toward `after`, by at most up/down a sample. Returns the gain
+// it ends on.
+float RampInputGate(float* x, int n, float g, float before, int from,
+                    float after, float up, float down) {
+  for (int i = 0; i < n; ++i) {
+    const float target = i < from ? before : after;
+    if (g < target) {
+      g = std::min(target, g + up);
+    } else if (g > target) {
+      g = std::max(target, g - down);
+    }
+    x[i] *= g;
+  }
+  return g;
+}
+
+}  // namespace
+
+void FlutterCaptureGainProcessor::InputGateShape(int num_bands,
+                                                 int buffer_size, int* seg_len,
+                                                 int* segments,
+                                                 float* per_ms) const {
+  if (num_bands > 1 && buffer_size % num_bands == 0) {
+    *seg_len = buffer_size / num_bands;
+    *segments = num_bands;
+    *per_ms = static_cast<float>(*seg_len) / 10.0f;
+  } else {
+    *seg_len = buffer_size;
+    *segments = 1;
+    *per_ms = static_cast<float>(sample_rate_) / 1000.0f;
+  }
+  if (*per_ms < 1.0f) *per_ms = 1.0f;
+}
+
+void FlutterCaptureGainProcessor::MeasureInputGate(int num_bands,
+                                                   int buffer_size,
+                                                   const float* buffer) {
+  if (!input_gate_ran_) {
+    // Switched on: a stream that just started is closed until something is
+    // loud; one already sending fades out from full sound, never a click.
+    input_gate_ran_ = true;
+    input_gate_hold_left_ = 0;
+    input_gate_gain_ = input_gate_fresh_ ? 0.0f : 1.0f;
+  }
+  const float threshold = input_gate_db_.load(std::memory_order_relaxed);
+  int seg_len = 0, segments = 0;
+  float per_ms = 1.0f;
+  InputGateShape(num_bands, buffer_size, &seg_len, &segments, &per_ms);
+  const int block =
+      std::max(1, static_cast<int>(per_ms * kInputGateBlockMs + 0.5f));
+  // The first band (or the fullband frame) decides, blocks of it in turn.
+  double total = 0.0;
+  int onset = -1;
+  for (int start = 0; start < seg_len; start += block) {
+    const int stop = std::min(seg_len, start + block);
+    double sumsq = 0.0;
+    for (int i = start; i < stop; ++i) {
+      const double v = static_cast<double>(buffer[i]);
+      sumsq += v * v;
+    }
+    total += sumsq;
+    if (onset < 0) {
+      const float rms = static_cast<float>(
+          std::sqrt(sumsq / static_cast<double>(stop - start)));
+      const float db =
+          20.0f * std::log10(std::max(rms, kLogFloor) / kFullScale);
+      if (db >= threshold) onset = start;
+    }
+  }
+  input_gate_onset_ = onset;
+  const float rms =
+      seg_len > 0
+          ? static_cast<float>(std::sqrt(total / static_cast<double>(seg_len)))
+          : 0.0f;
+  const float db = 20.0f * std::log10(std::max(rms, kLogFloor) / kFullScale);
+  float held = input_gate_level_db_.load(std::memory_order_relaxed) -
+               kLevelDecayDbPerFrame;
+  if (db > held) held = db;
+  if (held < kLevelFloorDb) held = kLevelFloorDb;
+  input_gate_level_db_.store(held, std::memory_order_relaxed);
+}
+
+void FlutterCaptureGainProcessor::ApplyInputGate(int num_bands,
+                                                 int buffer_size,
+                                                 float* buffer) {
+  // Before the onset the gate keeps the course it had: open while a hold
+  // runs into this frame, else shut.
+  const float before = input_gate_hold_left_ > 0 ? 1.0f : 0.0f;
+  float after;
+  int from = 0;
+  bool open;
+  if (input_gate_onset_ >= 0) {
+    from = input_gate_onset_;
+    after = 1.0f;
+    input_gate_hold_left_ = kInputGateHoldFrames;
+    open = true;
+  } else if (input_gate_hold_left_ > 0) {
+    --input_gate_hold_left_;
+    after = 1.0f;
+    open = true;
+  } else {
+    after = 0.0f;
+    open = false;
+  }
+  input_gate_open_.store(open, std::memory_order_relaxed);
+  int seg_len = 0, segments = 0;
+  float per_ms = 1.0f;
+  InputGateShape(num_bands, buffer_size, &seg_len, &segments, &per_ms);
+  const float up = 1.0f / (kInputGateOpenMs * per_ms);
+  const float down = 1.0f / (kInputGateCloseMs * per_ms);
+  const float g = input_gate_gain_;
+  float end = g;
+  for (int s = 0; s < segments; ++s) {
+    end = RampInputGate(buffer + s * seg_len, seg_len, g, before, from, after,
+                        up, down);
+  }
+  input_gate_gain_ = end;
+}
+
+void FlutterCaptureGainProcessor::ReleaseInputGate(int num_bands,
+                                                   int buffer_size,
+                                                   float* buffer) {
+  input_gate_open_.store(true, std::memory_order_relaxed);
+  input_gate_level_db_.store(-100.0f, std::memory_order_relaxed);
+  const float g = input_gate_gain_;
+  if (g < 1.0f) {
+    int seg_len = 0, segments = 0;
+    float per_ms = 1.0f;
+    InputGateShape(num_bands, buffer_size, &seg_len, &segments, &per_ms);
+    const float up = 1.0f / (kInputGateOpenMs * per_ms);
+    float end = g;
+    for (int s = 0; s < segments; ++s) {
+      end = RampInputGate(buffer + s * seg_len, seg_len, g, 1.0f, 0, 1.0f, up,
+                          up);
+    }
+    input_gate_gain_ = end;
+  }
+  // Pure pass-through from here on: the buffer is not touched again.
+  if (input_gate_gain_ >= 1.0f) input_gate_ran_ = false;
 }
 
 void FlutterCaptureGainProcessor::ProcessChain(int num_bands, int buffer_size,

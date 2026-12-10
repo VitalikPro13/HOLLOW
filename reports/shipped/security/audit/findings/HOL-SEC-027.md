@@ -13,6 +13,7 @@ Boundary:    TB-2 (peer <-> peer), TB-1 (relay)
 Traces to:   candidate H19 (evidence files:S-2, S-3)
 Attacker:    P-03 room peer, P-01 relay
 Found:       2026-09-26, phase B files pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

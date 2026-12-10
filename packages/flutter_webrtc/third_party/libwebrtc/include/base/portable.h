@@ -59,8 +59,11 @@ class string {
   }
 
   inline string& operator=(const string& o) {
-    destroy();
-    init(o.m_dynamic == 0 ? o.m_buf : o.m_dynamic, o.m_length);
+    // destroy() frees the buffer a self-assignment would copy from.
+    if (this != &o) {
+      destroy();
+      init(o.m_dynamic == 0 ? o.m_buf : o.m_dynamic, o.m_length);
+    }
     return *this;
   }
 
@@ -90,14 +93,43 @@ class identity {
   T operator()(const T& x) { return x; }
 };
 
+// Owns an array from new[] while its elements are filled in, so a throwing
+// element assignment or converter frees it.
 template <typename T>
-class vector {
- protected:
-  using raw_type = typename std::aligned_storage<sizeof(T), alignof(T)>::type;
+class new_array_guard {
+ public:
+  explicit new_array_guard(size_t size) : m_array(size ? new T[size] : 0) {}
+  ~new_array_guard() { delete[] m_array; }
+  T* get() const { return m_array; }
+  T* release() {
+    T* array = m_array;
+    m_array = 0;
+    return array;
+  }
 
  private:
   T* m_array;
+  new_array_guard(const new_array_guard&);
+  new_array_guard& operator=(const new_array_guard&);
+};
+
+template <typename T>
+class vector {
+ private:
+  T* m_array;
   size_t m_size;
+  // Frees m_array in the library that allocated it (see the note at the top):
+  // a vector made in libwebrtc is destroyed by its caller and the reverse,
+  // and the two need not share an allocator (Windows CRTs, debug builds).
+  void (*m_free)(T*);
+
+  static void free_array(T* array) { delete[] array; }
+
+  void adopt(T* array, size_t size) {
+    m_array = array;
+    m_size = size;
+    m_free = array ? &free_array : 0;
+  }
 
  public:
   class move_ref {
@@ -108,74 +140,63 @@ class vector {
     move_ref(vector<T>& ref) : m_ref(ref) {}
   };
 
-  vector() : m_array(0), m_size(0) {}
-  vector(T* array, size_t s) : m_array(array), m_size(s) {}
+  vector() : m_array(0), m_size(0), m_free(0) {}
+  // Takes an array made with new[] in this library.
+  vector(T* array, size_t s) { adopt(array, s); }
 
   template <typename Iterable>
   vector(const Iterable& v) {
-    m_size = v.size();
-    if (v.size() == 0) {
-      m_array = 0;
-    } else {
-      m_array = new T[v.size()];
-      size_t i = 0;
-      for (typename Iterable::const_iterator it = v.begin(); it != v.end();
-           ++it) {
-        m_array[i++] = *it;
-      }
+    new_array_guard<T> array(v.size());
+    size_t i = 0;
+    for (typename Iterable::const_iterator it = v.begin(); it != v.end();
+         ++it) {
+      array.get()[i++] = *it;
     }
+    adopt(array.release(), v.size());
   }
 
   template <typename Iterable, typename Converter>
   vector(const Iterable& v, Converter convert) {
-    m_size = v.size();
-    if (v.size() == 0) {
-      m_array = 0;
-    } else {
-      m_array = new T[v.size()];
-      size_t i = 0;
-      for (typename Iterable::const_iterator it = v.begin(); it != v.end();
-           ++it) {
-        m_array[i++] = convert(*it);
-      }
+    new_array_guard<T> array(v.size());
+    size_t i = 0;
+    for (typename Iterable::const_iterator it = v.begin(); it != v.end();
+         ++it) {
+      array.get()[i++] = convert(*it);
     }
+    adopt(array.release(), v.size());
   }
 
-  vector(const vector<T>& o) {
-    m_size = o.m_size;
-    if (m_size != 0) {
-      m_array = new T[o.m_size];
-      for (size_t i = 0; i < o.m_size; ++i) {
-        m_array[i] = o.m_array[i];
-      }
-    }
-  }
+  vector(const vector<T>& o) { adopt(copy_of(o), o.m_size); }
 
   ~vector() { destroy_all(); }
 
   vector<T>& operator=(const vector<T>& o) {
-    if (m_size < o.m_size) {
+    if (this != &o) {
+      T* array = copy_of(o);
       destroy_all();
-      m_array = new T[o.m_size];
-    } else if (o.m_size == 0 && m_size != 0) {
-      destroy_all();
-    }
-    m_size = o.m_size;
-    for (size_t i = 0; i < o.m_size; ++i) {
-      m_array[i] = o.m_array[i];
+      adopt(array, o.m_size);
     }
     return *this;
   }
 
-  vector(move_ref mr) : m_array(mr.m_ref.m_array), m_size(mr.m_ref.m_size) {}
-  vector<T>& operator=(move_ref mr) {
-    if (m_size != 0) {
-      destroy_all();
-    }
-    m_size = mr.m_ref.m_size;
-    m_array = mr.m_ref.m_array;
-    mr.m_ref.m_size = 0;
+  vector(move_ref mr)
+      : m_array(mr.m_ref.m_array),
+        m_size(mr.m_ref.m_size),
+        m_free(mr.m_ref.m_free) {
     mr.m_ref.m_array = 0;
+    mr.m_ref.m_size = 0;
+    mr.m_ref.m_free = 0;
+  }
+  vector<T>& operator=(move_ref mr) {
+    if (&mr.m_ref != this) {
+      destroy_all();
+      m_array = mr.m_ref.m_array;
+      m_size = mr.m_ref.m_size;
+      m_free = mr.m_ref.m_free;
+      mr.m_ref.m_array = 0;
+      mr.m_ref.m_size = 0;
+      mr.m_ref.m_free = 0;
+    }
     return *this;
   }
   /**
@@ -203,14 +224,20 @@ class vector {
 
   void clear() { destroy_all(); }
 
- protected:
-  void destroy(T* rt) { reinterpret_cast<const T*>(rt)->~T(); }
+ private:
+  static T* copy_of(const vector<T>& o) {
+    new_array_guard<T> array(o.m_size);
+    for (size_t i = 0; i < o.m_size; ++i) {
+      array.get()[i] = o.m_array[i];
+    }
+    return array.release();
+  }
 
   void destroy_all() {
-    for (size_t i = 0; i < m_size; ++i) {
-      destroy(&m_array[i]);
-    }
+    if (m_array) m_free(m_array);
+    m_array = 0;
     m_size = 0;
+    m_free = 0;
   }
 };
 
@@ -245,15 +272,15 @@ class map {
   template <typename K2, typename KC, typename V2, typename VC>
   static my_pair* to_array(const std::map<K2, V2>& m, KC convertKey,
                            VC convertValue) {
-    my_pair* data = new my_pair[m.size()];
-    my_pair* dp = data;
+    new_array_guard<my_pair> data(m.size());
+    my_pair* dp = data.get();
     for (typename std::map<K2, V2>::const_iterator it = m.begin();
          it != m.end(); ++it) {
       dp->key = convertKey(it->first);
       dp->value = convertValue(it->second);
       ++dp;
     }
-    return data;
+    return data.release();
   }
 
  public:

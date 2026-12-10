@@ -70,7 +70,7 @@ Ban member, Block, Report, Copy user ID. Yourself gets Profile and Copy user ID 
   other pane in split view.
 - **Start a call** appears only when the identity is online and no call is already up.
 - **The `dmTile` surface** adds Mark as read, Mute conversation, the favourite toggle and Remove friend.
-- **The `voice` surface** puts the per-peer volume slider in as the menu's FIRST row (a `HollowMenuCustom`).
+- **The `voice` surface** puts the per-peer volume slider in as the menu's FIRST row (a `HollowMenuCustom(alignToRows: true)`: icon and percentage on the items' content edges, `user_context_menu_test`).
   Right-clicking a participant used to open that slider and nothing else; folding it in keeps the control and
   gains the row every other user action. The slider stays keyed by the ROUTABLE DEVICE id (`routablePeerId`)
   because volume is a property of an audio stream; everything else collapses to the master via the resolver.

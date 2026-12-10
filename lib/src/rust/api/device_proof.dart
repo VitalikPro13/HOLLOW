@@ -19,14 +19,12 @@ Future<RefoldApplied> answerRefoldReview({
   required String device,
   String? below,
   required List<String> chosen,
-  required List<String> putBack,
 }) => RustLib.instance.api.crateApiDeviceProofAnswerRefoldReview(
   serverId: serverId,
   member: member,
   device: device,
   below: below,
   chosen: chosen,
-  putBack: putBack,
 );
 
 /// The restore chooser's state. Poll it every 2 s while the screen is open.
@@ -78,24 +76,22 @@ class RefoldAnswered {
           kept == other.kept;
 }
 
-/// `answer_refold_review`'s result: one entry per chosen item and per put-back channel, in
-/// the order given; "Keep all" returns both empty.
+/// `answer_refold_review`'s result: one entry per chosen item, in the order given; "Keep
+/// all" returns none.
 class RefoldApplied {
   final List<RefoldItemOutcome> items;
-  final List<RefoldItemOutcome> putBack;
 
-  const RefoldApplied({required this.items, required this.putBack});
+  const RefoldApplied({required this.items});
 
   @override
-  int get hashCode => items.hashCode ^ putBack.hashCode;
+  int get hashCode => items.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is RefoldApplied &&
           runtimeType == other.runtimeType &&
-          items == other.items &&
-          putBack == other.putBack;
+          items == other.items;
 }
 
 /// The group a review item shows under (appendix A).
@@ -193,8 +189,6 @@ enum RefoldItemKind {
   roleChanged,
   rolePermissions,
   nickname,
-  stoppedPublic,
-  madePublic,
   accessRules,
   accessLost,
   accessGiven,
@@ -233,9 +227,8 @@ enum RefoldOutcome {
 }
 
 /// One member's lost device whose changes need the owner (section 8.3). `listed` false =
-/// waiting for a slot (no items yet). `unpublished` = channels already made not public
-/// ("Already undone", each with Put back). `more_items` = items that come up after these
-/// are answered (`below` names this part of the list).
+/// waiting for a slot (no items yet). `more_items` = items that come up after these are
+/// answered (`below` names this part of the list).
 class RefoldReview {
   final String member;
   final String device;
@@ -243,7 +236,6 @@ class RefoldReview {
   final String? below;
   final bool listed;
   final PlatformInt64? openedMs;
-  final List<String> unpublished;
   final List<RefoldItem> items;
   final int moreItems;
   final RefoldAnswered? answered;
@@ -255,7 +247,6 @@ class RefoldReview {
     this.below,
     required this.listed,
     this.openedMs,
-    required this.unpublished,
     required this.items,
     required this.moreItems,
     this.answered,
@@ -269,7 +260,6 @@ class RefoldReview {
       below.hashCode ^
       listed.hashCode ^
       openedMs.hashCode ^
-      unpublished.hashCode ^
       items.hashCode ^
       moreItems.hashCode ^
       answered.hashCode;
@@ -285,7 +275,6 @@ class RefoldReview {
           below == other.below &&
           listed == other.listed &&
           openedMs == other.openedMs &&
-          unpublished == other.unpublished &&
           items == other.items &&
           moreItems == other.moreItems &&
           answered == other.answered;
@@ -388,6 +377,10 @@ enum RestoreStage {
 
   /// No member reachable; Hollow asks again when they are online.
   nobodyReachable,
+
+  /// Members answered and none names a point: the server waits for one that does,
+  /// asking again as members come online. No "I don't know" here.
+  waitingForMember,
 
   /// Restored, or this device holds the server and settles it itself.
   done,

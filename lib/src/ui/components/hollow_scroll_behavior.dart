@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:hollow/src/ui/components/middle_drag_scroll.dart';
 
 /// The app-wide [ScrollBehavior] (issue #54).
 ///
@@ -26,7 +27,10 @@ class HollowScrollBehavior extends MaterialScrollBehavior {
           controller: details.controller,
           child: Padding(
             padding: const EdgeInsets.only(right: kScrollGutter),
-            child: child,
+            child: details.controller == null
+                ? child
+                : MiddleDragScroll.controller(
+                    controller: details.controller!, child: child),
           ),
         );
       case TargetPlatform.android:

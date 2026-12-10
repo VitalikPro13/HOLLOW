@@ -65,6 +65,14 @@ class VersionInfo {
   final String sha256Macos;
   final String sha256Linux;
   final String sha256LinuxTargz;
+
+  /// Each download's size in bytes (`size_<platform>`, written by `fill-hashes`
+  /// beside each hash); 0 when absent or malformed, and Rust then caps the download
+  /// at its default. Apps up to 0.14.3 ignore them.
+  final int sizeWindows;
+  final int sizeMacos;
+  final int sizeLinux;
+  final int sizeLinuxTargz;
   final String notes;
 
   const VersionInfo({
@@ -81,6 +89,10 @@ class VersionInfo {
     this.sha256Macos = '',
     this.sha256Linux = '',
     this.sha256LinuxTargz = '',
+    this.sizeWindows = 0,
+    this.sizeMacos = 0,
+    this.sizeLinux = 0,
+    this.sizeLinuxTargz = 0,
     required this.notes,
   });
 
@@ -92,6 +104,10 @@ class VersionInfo {
     final criticalOk =
         !json.containsKey('critical') || json['critical'] is bool;
     String str(String key) => json[key] is String ? json[key] as String : '';
+    int size(String key) => switch (json[key]) {
+          final int n when n > 0 => n,
+          _ => 0,
+        };
     return VersionInfo(
       version: str('version'),
       build: build,
@@ -106,6 +122,10 @@ class VersionInfo {
       sha256Macos: str('sha256_macos'),
       sha256Linux: str('sha256_linux'),
       sha256LinuxTargz: str('sha256_linux_targz'),
+      sizeWindows: size('size_windows'),
+      sizeMacos: size('size_macos'),
+      sizeLinux: size('size_linux'),
+      sizeLinuxTargz: size('size_linux_targz'),
       notes: str('notes'),
     );
   }
@@ -132,6 +152,14 @@ class VersionInfo {
         'linux' => isFlatpakInstall ? sha256Linux : sha256LinuxTargz,
         'windows' => sha256Windows,
         _ => '',
+      };
+
+  /// The signed size of [platformUrl] in bytes, 0 when the entry names none.
+  int get platformSize => switch (updaterPlatform) {
+        'macos' => sizeMacos,
+        'linux' => isFlatpakInstall ? sizeLinux : sizeLinuxTargz,
+        'windows' => sizeWindows,
+        _ => 0,
       };
 
   /// File name the download lands under: the tool that applies it cares
@@ -279,9 +307,17 @@ class UpdateNotifier extends Notifier<UpdateState> {
 
   Timer? _recheck;
 
+  /// Bumped by every download and every cancel: a download acts only while it
+  /// is still the newest, so a cancelled one can never reach the apply step.
+  int _generation = 0;
+  _Download? _download;
+
   @override
   UpdateState build() {
-    ref.onDispose(() => _recheck?.cancel());
+    ref.onDispose(() {
+      _recheck?.cancel();
+      _supersede();
+    });
     _armRecheck();
     final running = ref.read(runningReleaseProvider);
     return UpdateState(
@@ -331,7 +367,18 @@ class UpdateNotifier extends Notifier<UpdateState> {
     }
   }
 
+  /// Ends the running download, if any, and returns the new generation.
+  int _supersede() {
+    final old = _download;
+    _download = null;
+    old?.stop();
+    return ++_generation;
+  }
+
+  bool _isCurrent(int generation) => generation == _generation;
+
   Future<void> downloadVersion(VersionInfo version) async {
+    final generation = _supersede();
     final dataDir = hollowDataDir;
     final sep = Platform.pathSeparator;
     final destPath = '$dataDir${sep}updates$sep${version.downloadFileName}';
@@ -359,40 +406,40 @@ class UpdateNotifier extends Notifier<UpdateState> {
     );
 
     try {
-      final stream = updater_api.downloadUpdate(
+      final download = _Download(updater_api.downloadUpdate(
         url: version.platformUrl,
         destPath: destPath,
         expectedSha256: version.platformSha256,
-      );
-
-      await for (final progress in stream) {
-        if (state.status != UpdateStatus.downloading) break;
-
-        // Rust reports a failed or refused download (checksum mismatch, bad URL,
-        // transport error) as a final item carrying the reason.
-        final failure = progress.error;
-        if (failure != null) {
-          state = state.copyWith(
-            status: UpdateStatus.error,
-            failure: UpdateFailure.install,
-            error: friendlyError(failure,
-                fallback: "The download didn't finish. Try again."),
-          );
-          return;
-        }
-
+        expectedSize: BigInt.from(version.platformSize),
+      ), (progress) {
         final downloaded = progress.bytesDownloaded.toInt();
         final total = progress.totalBytes.toInt();
         final ratio = total > 0 ? (downloaded / total).clamp(0.0, 1.0) : 0.0;
-
         state = state.copyWith(
           downloadProgress: ratio,
           bytesDownloaded: downloaded,
           totalBytes: total,
         );
-      }
+      });
+      _download = download;
+      final outcome = await download.done;
+      if (!_isCurrent(generation)) return;
+      _download = null;
 
-      if (state.status != UpdateStatus.downloading) return;
+      // Rust reports a failed or refused download (checksum mismatch, bad URL,
+      // size, stall, transport error) as a final item carrying the reason.
+      if (outcome case _Failed(:final reason)) {
+        state = state.copyWith(
+          status: UpdateStatus.error,
+          failure: UpdateFailure.install,
+          error: friendlyError(reason,
+              fallback: "The download didn't finish. Try again."),
+        );
+        return;
+      }
+      if (outcome is! _Finished || state.status != UpdateStatus.downloading) {
+        return;
+      }
 
       state = state.copyWith(
         status: UpdateStatus.extracting,
@@ -446,13 +493,16 @@ class UpdateNotifier extends Notifier<UpdateState> {
         appDir: appDir,
         version: version.version,
         build: version.build,
+        expectedSha256: version.platformSha256,
       );
+      if (!_isCurrent(generation)) return;
 
       state = state.copyWith(
         status: UpdateStatus.readyToInstall,
         batPath: batPath,
       );
     } catch (e) {
+      if (!_isCurrent(generation)) return;
       state = state.copyWith(
         status: UpdateStatus.error,
         failure: UpdateFailure.install,
@@ -509,6 +559,7 @@ class UpdateNotifier extends Notifier<UpdateState> {
   }
 
   void cancelDownload() {
+    _supersede();
     state = state.copyWith(
       status: UpdateStatus.idle,
       selectedVersion: null,
@@ -516,6 +567,59 @@ class UpdateNotifier extends Notifier<UpdateState> {
       bytesDownloaded: 0,
       totalBytes: 0,
     );
+  }
+}
+
+/// How one download stream ended.
+sealed class _Outcome {
+  const _Outcome();
+}
+
+class _Finished extends _Outcome {
+  const _Finished();
+}
+
+class _Failed extends _Outcome {
+  final Object reason;
+  const _Failed(this.reason);
+}
+
+/// Stopped: cancelled or replaced by a newer download.
+class _Stopped extends _Outcome {
+  const _Stopped();
+}
+
+/// One download stream with its subscription: [stop] cancels it, which lets go of
+/// the Rust sink and ends that download, and settles [done] at once.
+class _Download {
+  final _settled = Completer<_Outcome>();
+  late final StreamSubscription<updater_api.DownloadProgress> _sub;
+
+  _Download(Stream<updater_api.DownloadProgress> stream,
+      void Function(updater_api.DownloadProgress) onProgress) {
+    _sub = stream.listen(
+      (p) {
+        if (_settled.isCompleted) return;
+        final error = p.error;
+        if (error != null) {
+          _settle(_Failed(error));
+        } else {
+          onProgress(p);
+        }
+      },
+      onError: (Object e) => _settle(_Failed(e)),
+      onDone: () => _settle(const _Finished()),
+    );
+  }
+
+  Future<_Outcome> get done => _settled.future;
+
+  void stop() => _settle(const _Stopped());
+
+  void _settle(_Outcome outcome) {
+    if (_settled.isCompleted) return;
+    _settled.complete(outcome);
+    if (outcome is! _Finished) _sub.cancel().catchError((_) {});
   }
 }
 

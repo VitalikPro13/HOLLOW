@@ -9,6 +9,7 @@ Boundary:    TB-3
 Traces to:   phase E+F identity part 2 C-IDENTITY-08; lead L-10; claim C-05
 Attacker:    P-03 by social engineering ("support" asking for the code)
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -21,11 +21,6 @@ class FileAttachment {
   /// When the media budget removed the bytes to save space (S10); the card stays
   /// and only a tap fetches them again.
   final int? evictedAt;
-  /// Persisted share swarm reference for share-backed (>34 MB) files —
-  /// a manual download rejoins the share instead of a direct FileRequest
-  /// (whose response our own size cap would reject). Issue #41.
-  final String? shareRootHash;
-  final String? shareKeyHex;
   /// Tiny base64 WebP placeholder thumbnail riding the FileHeader (issue #41
   /// carry-over) — rendered blurred under the Download button while the real
   /// image bytes are gated/undownloaded.
@@ -47,8 +42,6 @@ class FileAttachment {
     this.videoThumb,
     this.expiredAt,
     this.evictedAt,
-    this.shareRootHash,
-    this.shareKeyHex,
     this.thumbB64,
   });
 
@@ -75,8 +68,6 @@ class FileAttachment {
     network_api.VideoThumbRef? videoThumb,
     int? expiredAt,
     int? evictedAt,
-    String? shareRootHash,
-    String? shareKeyHex,
     String? thumbB64,
   }) {
     return FileAttachment(
@@ -95,8 +86,6 @@ class FileAttachment {
       videoThumb: videoThumb ?? this.videoThumb,
       expiredAt: expiredAt ?? this.expiredAt,
       evictedAt: evictedAt ?? this.evictedAt,
-      shareRootHash: shareRootHash ?? this.shareRootHash,
-      shareKeyHex: shareKeyHex ?? this.shareKeyHex,
       thumbB64: thumbB64 ?? this.thumbB64,
     );
   }

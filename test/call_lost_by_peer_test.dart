@@ -145,6 +145,70 @@ void main() {
     expect(_Api.signals, contains('busy'));
   });
 
+  group('as production hands signals over: the master plus its device', () {
+    // event_provider collapses every call signal's sender to the MASTER and
+    // passes the raw device beside it, so `peerId` alone names the person.
+    Future<({ProviderContainer c, _InCall call})> liveWithD1({
+      required bool outgoing,
+    }) async {
+      final c = ProviderContainer(
+        overrides: hollowTestOverrides(
+          extra: [
+            deviceLinkProvider.overrideWith(() => _Links()),
+            callProvider.overrideWith(
+              () => _InCall(
+                outgoing
+                    ? const CallState(
+                        status: CallStatus.ringing,
+                        peerId: 'bob',
+                        callId: 'c1',
+                        direction: CallDirection.outgoing,
+                      )
+                    : const CallState(),
+                lapsing: true,
+              ),
+            ),
+          ],
+        ),
+      );
+      addTearDown(c.dispose);
+      final call = c.read(callProvider.notifier) as _InCall;
+      await call.handleCallSignal(
+        'bob',
+        outgoing ? 'accept' : 'invite',
+        '{"call_id":"c1"}',
+        fromDevice: 'bob-d1',
+      );
+      call.goLive();
+      return (c: c, call: call);
+    }
+
+    for (final outgoing in [false, true]) {
+      final way = outgoing ? 'our call' : 'their call';
+      test('$way: a sibling device of the same person cannot end it',
+          () async {
+        final r = await liveWithD1(outgoing: outgoing);
+        await r.call.handleCallSignal('bob', 'invite', '{"call_id":"c2"}',
+            fromDevice: 'bob-d2');
+        await settle();
+        final s = r.c.read(callProvider);
+        expect(s.status, CallStatus.active);
+        expect(s.callId, 'c1', reason: 'bob-d2 ended a call it never took');
+        expect(_Api.signals, contains('busy'));
+      });
+
+      test('$way: the device in it may replace it', () async {
+        final r = await liveWithD1(outgoing: outgoing);
+        await r.call.handleCallSignal('bob', 'invite', '{"call_id":"c2"}',
+            fromDevice: 'bob-d1');
+        await settle();
+        final s = r.c.read(callProvider);
+        expect(s.status, CallStatus.ringing);
+        expect(s.callId, 'c2');
+      });
+    }
+  });
+
   group('while a lost call is being torn down', () {
     test('a third person calling is told busy, not silence', () async {
       final r = inCallWith('bob-d1');
@@ -291,7 +355,7 @@ void main() {
       for (final head in const [
         'Future<Never> exitApp(',
         'Future<Never> relaunchApp(',
-        'Future<void> exitForRelaySwitch(',
+        'Future<Never> exitForRelaySwitch(',
       ]) {
         final b = body(relaunch, head);
         expect(b.indexOf('await runBeforeAppExit();'), greaterThan(-1),
@@ -329,6 +393,9 @@ class _InCall extends CallNotifier {
   CallState build() => initial;
   @override
   bool get callLinkLapsing => lapsing;
+
+  /// The call connected, as the media layer would say.
+  void goLive() => state = state.copyWith(status: CallStatus.active);
 }
 
 class _Links extends DeviceLinkNotifier {

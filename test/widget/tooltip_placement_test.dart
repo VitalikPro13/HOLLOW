@@ -14,7 +14,7 @@ import 'package:hollow/src/ui/components/ui_scale.dart';
 void main() {
   const window = Size(1200, 800);
   const barHeight = 32.0;
-  const label = 'Browse Public Channels';
+  const label = 'Conferences';
   final buttonKey = GlobalKey();
 
   Future<void> pumpDock(WidgetTester tester, double scale) async {

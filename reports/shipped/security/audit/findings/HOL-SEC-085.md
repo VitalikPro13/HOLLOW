@@ -16,6 +16,7 @@ Boundary:    TB-4 (server members)
 Traces to:   C-18, C-30; HOL-SEC-025 (restricted-channel files)
 Attacker:    a member of a server large enough to use the gossip overlay
 Found:       2026-10-02 (phase B re-check, new types row 17)
+Affected:    every release with the gossip file push through 0.11.1
 ```
 
 ## Description

@@ -20,6 +20,7 @@ Traces to:   C-24, C-14; candidates A9, A10, A28, A29 (DM typing), I4 (DM rooms)
 Attacker:    P-01 malicious relay; P-05 removed member with a modified client (join answers)
 Found:       2026-09-26 (phase B: I4, I6, J8, J9), 2026-09-27 (design A inventories); the Olm join
              answer 2026-09-28
+Affected:    every release through 0.11.1
 ```
 
 ## Description

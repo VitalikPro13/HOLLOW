@@ -8,10 +8,15 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 
 ## Mobile UI and lifecycle
 
-- Mobile UI lives in `lib/src/ui/mobile/`; `MobileShell` (4 tabs) below 600px on a desktop and
-  at every width on Android and iOS (tablets included, `hollow_shell.dart`); floating
-  pills in the MobileShell + MobileChatRoute stacks, NEVER the `app.dart` builder;
-  selection providers are cleared in `.then()`, NOT `dispose()`. `feedback_mobile_ui_patterns`.
+- Mobile UI lives in `lib/src/ui/mobile/`; `MobileShell` (tabs named by `MobileTab`, never a bare
+  index: Chats, Servers, Friends, Settings around the centre +) below 600px on a desktop and
+  at every width on Android and iOS (tablets included, `hollow_shell.dart`); the minimised
+  call DOCKS in each page's own column (shell, server page, chat), never floats over rows,
+  NEVER the `app.dart` builder; selection providers are cleared in `.then()`, NOT
+  `dispose()`. `feedback_mobile_ui_patterns`.
+- A drag that brings a page in (`HollowSwipeIn`) lands nothing once its page is no longer
+  current: a route pushed mid-drag (the lock cover, a call, a dialog) cancels the finger
+  as a RELEASE, and must stay on top. Its preview is a raw entry: `OverlayHosts`.
 - The ONE thing meant to sit over every phone route is the connection indicator
   (`mobile_connection_indicator.dart`): a ROOT-overlay entry that `MobileShell` owns (so the
   narrow desktop layout gets it too), registered with `OverlayHosts` so the lock removes it
@@ -33,6 +38,19 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   push wake) closes again 10 s later; a session going live while away nudges `call`. No
   battery-exemption prompt, no `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, no Wi-Fi lock (guard:
   `test/relay_triggers_native_test.dart`).
+- A relay switch never ends an iOS app (no sanctioned quit: `SystemNavigator.pop` does nothing
+  there, `exit` reads as a crash): `switchRelay` saves the relay for the next launch
+  (`relay_domain_next`, `pendingRelayProvider`), this process stays on its relay, calls stay
+  up, and the copy says, before the press too, that it takes effect once Hollow is closed from
+  the app switcher. Every switch (Android and desktop too) writes ONLY `relay_domain_next`; the
+  launch moves it to `relay_domain`, which the push fetch reads, so the NSE never dials a relay
+  the app is not on. Saving the running relay takes a switch back and drops the invite it
+  parked; the access-key prompt takes back only a switch it made itself. Any new relay-change surface goes through
+  `switchRelay` and handles its `false`. Android ENDS the process (`relaunchApp`), never only
+  `SystemNavigator.pop()`: a finished activity kept the process and a node bound to the old
+  relay, and the reopened app failed with "Node is already running" (since Nov 25 the last
+  activity's destroy ends the process anyway, `EngineExit`; the explicit exit stays). Guard:
+  `test/widget/relay_switch_close_test.dart`.
 - A push wake on Android with the node alive goes through `rejoinThroughLiveNode`: a `push`
   nudge brings the suspended session back BEFORE the live node rejoins, or the rejoin waits in
   the queue until the app returns.
@@ -78,7 +96,8 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 - An 18+ server a phone hides (age gate, Apple 1.2) is hidden on EVERY surface: every
   widget that opens, names, counts or notifies for a server outside the server list reads
   `serverAgeHiddenProvider`; a push isolate uses `server_age_hidden` (fails closed on a
-  phone); banners name no hidden server. Wiki `security_write_gates` §68, §71.
+  phone); banners name no hidden server, nor does the Android voice room notification (title
+  and server picture, blanked for good if the server is hidden mid-room). Wiki `security_write_gates` §68, §71.
 
 ## Notifications
 
@@ -123,6 +142,24 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   refused while locked, earlier toasts withdrawn when the lock rises; the iOS hints hold
   only the `~locked` marker. Protection state unknown counts as on. HOL-SEC-155.
 - A `hollow://` link arriving while locked is buffered and replayed after unlock.
+- A banner's avatar (large icon, push or live) is ONLY `getPushProfile`'s (the iOS push
+  hints: `getNotificationAvatar`): a PNG Rust drew from the checked still. A name-only read
+  or a hidden banner passes `withAvatar: false` (no decode). "Not drawn yet"
+  (`avatarPending`/`pending`) is never kept as "no picture": the live cache skips it, the
+  iOS hints keep their last `<master>.png` and rewrite on a backoff; only None removes it. Never hand `getAvatar` or any peer bytes to
+  `ByteArrayAndroidBitmap`/a Person icon/BigPicture (BitmapFactory would parse them);
+  guard `test/image_file_decode_guard_test.dart`, wiki `push_notifications`. The live app caches
+  that PNG per person (`SystemNotificationNotifier._avatarFor`) until `ProfileUpdated`
+  (`forgetAvatar`); a miss is asked again after 30 s (`notification_avatar_cache_test`).
+  iOS DM banners Dart posts carry it as an attachment: a fresh PNG copy per banner
+  (iOS moves the file), only bytes with the PNG signature, a refused attachment
+  re-posts the banner without it, the identity re-checked after the write and
+  after the post, leftovers past 5 min swept at each write and each launch, the
+  wipe deletes copies still waiting (`ios_banner_picture_test`). Plugin quirk
+  (flutter_local_notifications 19.5.0, `FlutterLocalNotificationsPlugin.m`
+  `buildStandardNotificationContent` + `show`): an attachment it cannot create
+  answers the error AND then still posts nil content, a second reply; so check
+  the file exists right before `show` and never hand it a path that may be gone.
 - A wipe deletes the push token LOCALLY (FCM `deleteToken`, APNs unregister, UnifiedPush
   unregister) and at the relay, fire-and-forget; with no identity the wake handlers and the
   NSE show and write nothing. HOL-SEC-156.

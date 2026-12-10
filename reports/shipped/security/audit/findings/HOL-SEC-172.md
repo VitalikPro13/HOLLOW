@@ -15,6 +15,7 @@ Boundary:    TB-1 (client <-> relay)
 Traces to:   RESUMABLE_SESSIONS_PLAN.md 9.7 Bounds and 11.2 (grace_slot_victim)
 Attacker:    none; a neighbour behind the same address (carrier NAT, a shared Wi-Fi)
 Found:       2026-10-07 (wave 2 bounds review)
+Affected:    none (caught before release)
 ```
 
 ## Description

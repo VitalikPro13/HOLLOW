@@ -27,6 +27,7 @@ class SecuritySettingsPage extends StatelessWidget {
           title: 'Privacy',
           children: [
             const AlwaysRelayCallsToggle(),
+            const DirectWithNonFriendsToggle(),
             if (desktop) const PeerForwardingToggle(),
           ],
         ),

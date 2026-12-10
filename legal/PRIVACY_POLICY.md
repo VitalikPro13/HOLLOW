@@ -1,6 +1,6 @@
 # Hollow: Privacy Policy
 
-**Last updated: November 14, 2026**
+**Last updated: November 28, 2026**
 
 Hollow is built on one principle: your conversations are yours. We cannot read your messages, listen to your calls, or identify you. This policy explains what data exists, where it exists, and what we can and cannot access.
 
@@ -18,7 +18,7 @@ Hollow is a fully distributed, encrypted communication platform. There is no cen
 
 - **Your identity** is a cryptographic keypair (Ed25519) generated on your device from a BIP-39 mnemonic phrase. We never see or store this keypair.
 - **Messages** are end-to-end encrypted using the Olm/Double Ratchet protocol (for direct messages) and OpenMLS (for group/server channels). Only the intended recipients can decrypt them.
-- **Voice and video calls** are peer-to-peer (WebRTC) and encrypted between the participants (DTLS-SRTP), with an extra end-to-end layer (SFrame, AES-128-GCM) on voice, camera video and screen shares. Call content never passes through our infrastructure in a readable form.
+- **Voice and video calls** run over WebRTC, directly between devices or through a TURN server, and are encrypted between the participants (DTLS-SRTP), with an extra end-to-end layer (SFrame, AES-128-GCM) on voice, camera video and screen shares. Call content never passes through our infrastructure in a readable form.
 - **Files** are encrypted and transferred peer-to-peer. In smaller communities (under 6 members) and direct messages, files are fully replicated to all participants. In larger communities, files use an erasure-coded shard system where encrypted fragments are distributed across peers; no single peer (including us) holds a complete file.
 - **All local data** is stored in an encrypted database (SQLCipher) on your device.
 
@@ -52,7 +52,23 @@ Hollow uses a WebSocket relay server for signaling and message routing. The rela
 
 ## TURN relay server
 
-For voice and video calls where a direct peer-to-peer connection cannot be established (e.g., due to restrictive network configurations), encrypted media may be relayed through a TURN server. The TURN server handles only encrypted data and cannot decrypt call content. It runs with logging disabled, so no session metadata, IP addresses, or bandwidth data is recorded.
+Calls and transfers with people who aren't your friends, and calls where a direct connection cannot be set up (for example behind a strict network), are relayed through a TURN server. The TURN server handles only encrypted data and cannot decrypt call content. It runs with logging disabled, so no session metadata, IP addresses, or bandwidth data is recorded.
+
+## Who can see your IP address
+
+The relay you use sees your IP address, as any server you connect to does. It keeps it in memory only and never writes it to a log.
+
+If your relay runs a media forwarder for screen shares, the forwarder sees the same address, and it may also see a public IPv6 address of your device, which can differ from the one your relay connection uses. It never learns the private addresses of your home or office network.
+
+Calls, voice channels, meetings, screen shares and file transfers can also connect two people's devices directly, and a direct connection shows each side the other's IP address. Who that can be depends on two settings in Settings › Security:
+
+- With the default settings, only your friends and your own devices connect to you directly. Everyone else, such as other members of your servers and people in a meeting, connects through the relay and sees only the relay's address.
+- With **Always relay calls** on, your friends connect through the relay too, so no one you talk to sees your IP address.
+- With **Direct connections with non-friends** on, your app sends your address to the people you connect with in servers and meetings, so they can see your IP address even if they left the setting off. The connection goes direct only when both of you turned it on.
+
+To find a direct route, the app asks a STUN server how your address looks from the internet. The only STUN server Hollow uses is your relay's own, so no outside company is asked.
+
+Outside calls and transfers, the site behind a link you share sees your IP address when your app builds its preview (see [Link previews](#link-previews)), and so does KLIPY if you search for GIFs with your own API key.
 
 ## Push notifications (mobile)
 
@@ -157,7 +173,7 @@ Hollow does not integrate with any analytics, advertising, or tracking services.
 
 The Get help page in Settings, which lists emergency numbers and help services for your country, uses a list that ships with the app. Opening it sends nothing, and a service's page opens in your browser only when you tap it.
 
-The only third parties Hollow ever communicates with are the ones described in this policy: Google/Apple push services on mobile (wake signals only, no content) and, only if you choose to use the corresponding optional features, Twitch (verification), IGDB/Steam via our proxy (game showcase), FrankerFaceZ/KLIPY via our proxy (emote and GIF search), or KLIPY directly if you supply your own API key. Sharing a web link also contacts that link's own site directly to build its preview card, unless you turn link previews off (see [Link previews](#link-previews)).
+The only third parties Hollow ever communicates with are the ones described in this policy: Google/Apple push services on mobile (wake signals only, no content) and, only if you choose to use the corresponding optional features, Twitch (verification), IGDB/Steam via our proxy (game showcase), FrankerFaceZ/KLIPY via our proxy (emote and GIF search), or KLIPY directly if you supply your own API key. Sharing a web link also contacts that link's own site directly to build its preview card, unless you turn link previews off (see [Link previews](#link-previews)). Calls and file transfers use no outside service to find a direct route, only your relay's own STUN server. The app also fetches its update, news and status files from our website, anonlisten.com, every few hours. The site is hosted by Hostinger, which sees your IP address as any web host does.
 
 If you download Hollow from a third-party platform (e.g., GitHub), that platform's own privacy policy governs your interaction with their service.
 

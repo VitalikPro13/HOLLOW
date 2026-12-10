@@ -5,7 +5,7 @@ import 'package:hollow/src/core/services/mic_level_capture.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 
 /// What can take the microphone from "Listen to my mic now".
-enum OverlayMicHold { dmCall, voiceChannel, micTest, voiceMessage }
+enum OverlayMicHold { dmCall, voiceChannel, micTest, voiceMessage, thresholdMeter }
 
 /// The button and the capture, as the user bar and Settings show them.
 @immutable
@@ -43,11 +43,13 @@ class OverlayMicStatus {
 class OverlayMic {
   OverlayMic({
     MicLevelCapture Function()? newCapture,
+    MicLevelCapture Function()? newMeter,
     this.resumeDelay = const Duration(milliseconds: 600),
     this.stopTimeout = const Duration(milliseconds: 2500),
     DateTime Function()? now,
     void Function(String message)? log,
   })  : _newCapture = newCapture ?? MicLevelCapture.new,
+        _newMeter = newMeter ?? MicLevelCapture.new,
         _now = now ?? DateTime.now,
         _log = log ?? _logToFile;
 
@@ -63,6 +65,7 @@ class OverlayMic {
   final Duration stopTimeout;
 
   final MicLevelCapture Function() _newCapture;
+  final MicLevelCapture Function() _newMeter;
   final DateTime Function() _now;
   final void Function(String message) _log;
 
@@ -86,7 +89,17 @@ class OverlayMic {
   Duration hold = const Duration(milliseconds: 250);
 
   final Set<OverlayMicHold> _holds = {};
+
+  /// Bumped whenever a hold starts or ends, so the Settings meter can step
+  /// aside and come back.
+  final ValueNotifier<int> holdsChanged = ValueNotifier(0);
+
   MicLevelCapture? _capture;
+
+  /// The Settings threshold bar's own reader of the mic (#160), outside
+  /// listening: every other hold stops it before its own mic opens.
+  MicLevelCapture? _meter;
+  int _meterOpening = 0;
   Timer? _resumeTimer;
   Future<void> _ops = Future<void>.value();
   DateTime? _lastLoud;
@@ -114,10 +127,14 @@ class OverlayMic {
   /// caller's getUserMedia (or the mic test's capture) never overlaps it.
   /// Holds until [release] with the same [hold].
   Future<void> yieldToCall(OverlayMicHold hold) async {
-    _holds.add(hold);
+    if (_holds.add(hold)) holdsChanged.value++;
     final mention = _on || _capture != null;
-    final released =
-        await _awaitStop(_serial(_stopCapture), 'yield(${hold.name})');
+    final released = await _awaitStop(
+        _serial(() async {
+          await _stopCapture();
+          if (hold != OverlayMicHold.thresholdMeter) await _stopMeter();
+        }),
+        'yield(${hold.name})');
     if (mention && released) {
       _log('[OVERLAY-MIC] yield(${hold.name}): stop completed, mic released');
     }
@@ -145,6 +162,7 @@ class OverlayMic {
   /// is still on and nothing else holds the mic.
   void release(OverlayMicHold hold) {
     if (!_holds.remove(hold)) return;
+    holdsChanged.value++;
     _resumeTimer?.cancel();
     _resumeTimer = Timer(resumeDelay, () {
       _resumeTimer = null;
@@ -152,10 +170,65 @@ class OverlayMic {
     });
   }
 
+  /// Opens the Settings threshold bar's meter, calling [onLevel] with each
+  /// chunk's RMS dBFS. Listening stops for it; false (nothing opened) while
+  /// anything else holds the mic. Throws when the mic cannot be opened.
+  Future<bool> openMeter({
+    String? deviceId,
+    required void Function(double db) onLevel,
+  }) async {
+    if (_holds.any((h) => h != OverlayMicHold.thresholdMeter)) return false;
+    _meterOpening++;
+    try {
+      await yieldToCall(OverlayMicHold.thresholdMeter);
+      return await _serial(() async {
+        if (_meter != null) return true;
+        if (_holds.any((h) => h != OverlayMicHold.thresholdMeter)) {
+          return false;
+        }
+        final meter = _newMeter();
+        await meter.start(
+          deviceId: deviceId,
+          onChunk: (_, db) => onLevel(db),
+          log: (m) => _log('[OVERLAY-MIC] meter: $m'),
+        );
+        _meter = meter;
+        return true;
+      });
+    } finally {
+      _meterOpening--;
+      _releaseMeterHoldIfIdle();
+    }
+  }
+
+  /// Closes the meter and completes once the mic is released; listening may
+  /// then resume. Unbounded: nothing waits on it, and a wedged close keeps
+  /// listening from opening beside it.
+  Future<void> closeMeter() async {
+    await _serial(_stopMeter);
+    _releaseMeterHoldIfIdle();
+  }
+
+  /// The meter's hold ends only with no meter open or opening: a close that
+  /// lands after a reopen began must not let listening start beside it.
+  void _releaseMeterHoldIfIdle() {
+    if (_meter == null && _meterOpening == 0) {
+      release(OverlayMicHold.thresholdMeter);
+    }
+  }
+
+  Future<void> _stopMeter() async {
+    final meter = _meter;
+    _meter = null;
+    await meter?.stop();
+  }
+
   /// The one gate on opening the mic: a resume timer that outlived a new
   /// hold or a turn-off lands here and opens nothing.
   Future<void> _startIfDue({required bool rethrowFailure}) async {
-    if (!_on || _holds.isNotEmpty || _capture != null) return;
+    if (!_on || _holds.isNotEmpty || _capture != null || _meter != null) {
+      return;
+    }
     final capture = _newCapture();
     _capture = capture;
     try {

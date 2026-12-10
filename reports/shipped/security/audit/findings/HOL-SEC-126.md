@@ -19,6 +19,7 @@ Traces to:   phase B matrix relay:0.2 (residual), A-04, A-06, A-07, A-21, A-23;
              phase_b_evidence/authz_media.md A-MED-12
 Attacker:    anyone who knows a forwarder's id, with a throwaway identity
 Found:       2026-10-03 (phase B matrix, decided for session 33)
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

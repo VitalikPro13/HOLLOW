@@ -355,4 +355,29 @@ void main() {
     final edge = tester.getTopLeft(find.text('Received')).dx;
     expect(tester.getTopLeft(find.byType(HollowAvatar).first).dx, edge);
   });
+
+  testWidgets('a second request from the same open manager goes out too',
+      (tester) async {
+    final c = await _open(tester, FriendsManagerTab.add);
+    final friends = c.read(friendsProvider.notifier) as _Friends;
+    final field = find.byWidgetPredicate((w) =>
+        w is TextField &&
+        w.decoration?.hintText == 'Paste an ID, or type a nickname');
+    await tester.enterText(field, '12D3KooWfirstMasterAAA111');
+    await tester.tap(find.text('Send request'));
+    await _settle(tester);
+    expect(friends.sent, ['12D3KooWfirstMasterAAA111']);
+
+    await tester.tap(find.text('Friends').first);
+    await _settle(tester);
+    await tester.tap(find.text('Add friend').first);
+    await _settle(tester);
+    await tester.enterText(field, '12D3KooWsecondMasterBBB222');
+    await tester.tap(find.text('Send request'));
+    await _settle(tester);
+    expect(friends.sent,
+        ['12D3KooWfirstMasterAAA111', '12D3KooWsecondMasterBBB222']);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+  });
 }

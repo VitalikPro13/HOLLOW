@@ -34,11 +34,19 @@ class _Api implements RustLibApi {
   final reports = <(String, String)>[];
   final blocks = <String>[];
   bool failBlock = false;
+  bool relayAcks = true;
 
   @override
   Future<void> crateApiNetworkReportUser(
       {required String target, required String category}) async {
     reports.add((target, category));
+  }
+
+  @override
+  Future<bool> crateApiNetworkReportUserConfirmed(
+      {required String target, required String category}) async {
+    reports.add((target, category));
+    return relayAcks;
   }
 
   @override
@@ -118,6 +126,7 @@ void main() {
     api.reports.clear();
     api.blocks.clear();
     api.failBlock = false;
+    api.relayAcks = true;
   });
 
   testWidgets('a report names the author master and nothing of the message, '
@@ -266,6 +275,44 @@ void main() {
     expect(reported, 1);
   });
 
+  for (final width in [320.0, 375.0]) {
+    testWidgets('on a ${width.toInt()} px phone a report the relay never '
+        'confirms stays open and says so', (tester) async {
+      tester.view.physicalSize = Size(width, 812);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      late BuildContext host;
+      await tester.pumpWidget(ProviderScope(
+        overrides: _overrides(),
+        child: MaterialApp(
+          theme: HollowThemeData.dark(),
+          home: Scaffold(body: Builder(builder: (c) {
+            host = c;
+            return const SizedBox.expand();
+          })),
+        ),
+      ));
+      api.relayAcks = false;
+      unawaited(showReportUserDialog(host, masterId: _master, displayName: 'Bob'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Spam'));
+      await tester.pump();
+      await tester.tap(find.text('Report'));
+      await tester.pumpAndSettle();
+      expect(find.text(reportNotConfirmed), findsOneWidget);
+      expect(find.text('Report user'), findsOneWidget, reason: 'the pick stays');
+      expect(find.text('Report sent'), findsNothing);
+      expect(find.text('Do you also want to block Bob?'), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      api.relayAcks = true;
+      await tester.tap(find.text('Report'));
+      await tester.pumpAndSettle();
+      expect(find.text('Report sent'), findsOneWidget);
+      expect(api.reports, [(_master, 'spam'), (_master, 'spam')]);
+    });
+  }
+
   group('blocking', () {
     ProviderContainer container() {
       final c = ProviderContainer(overrides: hollowTestOverrides());
@@ -356,9 +403,6 @@ void main() {
     final channel = read('lib/src/ui/chat/channel_chat_pane.dart');
     expect(channel.contains('onReport: _reportFor(context, msg, links),'), isTrue);
     expect(channel.contains('final master = links.identityOf(msg.senderId);'), isTrue);
-    final guest = read('lib/src/ui/guest/guest_chat_pane.dart');
-    expect(guest.contains('senderMaster: links\n'), isTrue);
-    expect(guest.contains('!blocked.contains(links.identityOf(m.senderId))'), isTrue);
     final phone = read('lib/src/ui/mobile/mobile_chat_route.dart');
     expect(
         phone.contains('senderMaster: ref.read(deviceLinkProvider).identityOf(widget.peerId!),'),

@@ -10,6 +10,17 @@ void _log(String msg) {
   network_api.logFromDart(message: msg);
 }
 
+/// A running share-audio capture: the desktop capturer process, or a phone's
+/// native capture feeding the Rust encoder.
+abstract interface class ShareAudioCapture {
+  bool get isActive;
+  Future<void> stop();
+}
+
+/// Starts the platform's share-audio capture; null when it could not start.
+typedef ShareAudioCaptureStarter = Future<ShareAudioCapture?> Function(
+    void Function(Uint8List packet) onPacket);
+
 /// Out-of-process screen audio capturer for Windows and Linux.
 ///
 /// A separate process because libwebrtc's AudioDeviceModule interferes with

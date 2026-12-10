@@ -12,6 +12,7 @@ Boundary:    TB-3
 Traces to:   phase B re-check media (VC rate)
 Attacker:    a voice channel participant
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release with voice channels through 0.11.1
 ```
 
 ## Description

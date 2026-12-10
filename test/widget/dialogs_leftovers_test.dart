@@ -312,6 +312,7 @@ void main() {
     Future<void> open(WidgetTester tester, {required int perms}) async {
       await pump(tester, overrides: [
         myPermissionsProvider('s1').overrideWith((ref) async => perms),
+        pinnedReadProvider.overrideWithValue((sid, cid) async => (rows: msgs, notShown: <String>{})),
       ]);
       container.read(pinnedProvider.notifier)
         ..applyPin('s1', 'c1', 'm1')
@@ -321,7 +322,6 @@ void main() {
         serverId: 's1',
         channelId: 'c1',
         pinnedIds: const ['m1', 'm2'],
-        messages: msgs,
         preview: (m) => m.text,
         onJump: (_) {},
       );

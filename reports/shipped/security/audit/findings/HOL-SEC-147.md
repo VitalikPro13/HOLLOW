@@ -9,6 +9,7 @@ Boundary:    TB-5
 Traces to:   phase E+F distribution C-DIST-02, C-DIST-06
 Attacker:    P-10 update host (with the offline signing key for the version half)
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every desktop release through 0.11.1
 ```
 
 ## Description

@@ -10,8 +10,22 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
   KeyProviderOptions? options;
   int _made = 0;
 
+  /// Every cryptor made, in order, so a test can drive its state.
+  final made = <FakeFrameCryptor>[];
+
   /// Sender cryptors fail to create, as a stopped sender's do.
   bool failSenders = false;
+
+  /// Sender cryptors for the senders it names fail to create.
+  bool Function(RTCRtpSender sender)? failSender;
+
+  /// Whether a live cryptor was made on this very sender object.
+  bool seals(RTCRtpSender sender) =>
+      made.any((c) => identical(c.sender, sender) && !c.disposed);
+
+  /// Whether a live decryptor was made on this very receiver object.
+  bool opens(RTCRtpReceiver receiver) =>
+      made.any((c) => identical(c.receiver, receiver) && !c.disposed);
 
   @override
   Future<KeyProvider> createDefaultKeyProvider(KeyProviderOptions options) async {
@@ -27,8 +41,11 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
     required Algorithm algorithm,
     required KeyProvider keyProvider,
   }) async {
-    if (failSenders) throw StateError('no sender cryptor');
-    return FakeFrameCryptor('tx${_made++}', participantId, calls);
+    if (failSenders || (failSender?.call(sender) ?? false)) {
+      throw StateError('no sender cryptor');
+    }
+    return _keep(FakeFrameCryptor('tx${_made++}', participantId, calls)
+      ..sender = sender);
   }
 
   @override
@@ -38,7 +55,13 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
     required Algorithm algorithm,
     required KeyProvider keyProvider,
   }) async =>
-      FakeFrameCryptor('rx${_made++}', participantId, calls);
+      _keep(FakeFrameCryptor('rx${_made++}', participantId, calls)
+        ..receiver = receiver);
+
+  FakeFrameCryptor _keep(FakeFrameCryptor c) {
+    made.add(c);
+    return c;
+  }
 }
 
 class FakeKeyProvider implements KeyProvider {
@@ -67,6 +90,11 @@ class FakeFrameCryptor extends FrameCryptor {
   final String _participantId;
   final List<String> calls;
 
+  /// What native attached it to.
+  RTCRtpSender? sender;
+  RTCRtpReceiver? receiver;
+  bool disposed = false;
+
   @override
   String get participantId => _participantId;
 
@@ -92,7 +120,10 @@ class FakeFrameCryptor extends FrameCryptor {
   Future<void> updateCodec(String codec) async {}
 
   @override
-  Future<void> dispose() async => calls.add('$name.dispose');
+  Future<void> dispose() async {
+    disposed = true;
+    calls.add('$name.dispose');
+  }
 }
 
 class FakeRtpSender extends Fake implements RTCRtpSender {

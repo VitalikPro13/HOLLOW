@@ -193,6 +193,7 @@ pub fn payload_name(payload: &super::operations::CrdtPayload) -> &'static str {
         P::ChannelLayoutUpdated { .. } => "ChannelLayoutUpdated",
         P::MessagePinned { .. } => "MessagePinned",
         P::MessageUnpinned { .. } => "MessageUnpinned",
+        P::PinnedPostAuthor { .. } => "PinnedPostAuthor",
         P::StoragePledgeChanged { .. } => "StoragePledgeChanged",
         P::RolePermissionsChanged { .. } => "RolePermissionsChanged",
         P::LabelCreated { .. } => "LabelCreated",
@@ -221,6 +222,7 @@ pub fn payload_name(payload: &super::operations::CrdtPayload) -> &'static str {
         P::DeviceRetired { .. } => "DeviceRetired",
         P::SettleSign { .. } => "SettleSign",
         P::FloorMark { .. } => "FloorMark",
+        P::JoinWithdrawn { .. } => "JoinWithdrawn",
     }
 }
 

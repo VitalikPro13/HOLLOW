@@ -16,6 +16,7 @@ Boundary:    TB-1 (the relay's rooms) / TB-0 (the internet)
 Traces to:   phase B matrix relay:A-24; HOL-SEC-091 (design D1)
 Attacker:    anyone holding a server id, with a throwaway identity
 Found:       2026-10-03 (phase B matrix, decided for session 33)
+Affected:    none (caught before release)
 ```
 
 ## Description

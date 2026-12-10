@@ -216,6 +216,11 @@ class Helper {
   static Future<void> setCaptureMuted(bool muted) =>
       NativeAudioManagement.setCaptureMuted(muted);
 
+  /// The manual input threshold (Hollow fork addition, #160); see
+  /// [NativeAudioManagement.setInputGate]. Process-global, live.
+  static Future<void> setInputGate(bool enabled, double thresholdDb) =>
+      NativeAudioManagement.setInputGate(enabled, thresholdDb);
+
   /// Record the PROCESSED capture signal (post AI-NS + full enhance chain —
   /// what a remote peer hears pre-Opus) to a mono 16-bit WAV (Hollow fork
   /// addition, issue #40 mic test). Requires a live capture pipeline (a PC
@@ -239,8 +244,12 @@ class Helper {
     bool dynamicMode = false,
     bool aiNs = false,
     int engine = nsEngineRnnoise,
+    bool inputGate = false,
+    double inputGateDb = -50.0,
   }) =>
       NativeAudioManagement.renderVoiceWav(
+        inputGate: inputGate,
+        inputGateDb: inputGateDb,
         inPath: inPath,
         outPath: outPath,
         gain: gain,
@@ -337,6 +346,16 @@ class Helper {
   /// After Android app finishes a session, on audio focus loss, clear the active communication device.
   static Future<void> clearAndroidCommunicationDevice() =>
       WebRTC.invokeMethod('clearAndroidCommunicationDevice');
+
+  /// Hollow fork (#154, Android only): keeps call audio (the audio mode and
+  /// the microphone foreground service) up under [key] until
+  /// [releaseCallAudioKey], whatever tracks and connections come and go.
+  static Future<void> holdCallAudioKey(String key) =>
+      WebRTC.invokeMethod('holdCallAudioKey', <String, dynamic>{'key': key});
+
+  /// Hollow fork (#154, Android only): the end of [holdCallAudioKey].
+  static Future<void> releaseCallAudioKey(String key) =>
+      WebRTC.invokeMethod('releaseCallAudioKey', <String, dynamic>{'key': key});
 
   /// Set the audio configuration for iOS
   static Future<void> setAppleAudioConfiguration(

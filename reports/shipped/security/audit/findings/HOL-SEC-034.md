@@ -14,6 +14,7 @@ Boundary:    TB-1 (relay), TB-2 (peer <-> peer)
 Traces to:   C-07; candidate F8 (evidence identity:S10)
 Attacker:    P-01 relay, P-04 friend
 Found:       2026-09-26, phase B identity pass; confirmed by reading 2026-09-27
+Affected:    none (caught before release)
 ```
 
 ## Description

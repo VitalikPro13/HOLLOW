@@ -1,5 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/event_provider.dart' show showEventToast;
 import 'package:hollow/src/core/providers/identity_provider.dart';
@@ -7,6 +8,7 @@ import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
+import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 
 /// Whether joining [serverId]/[channelId] would pull us out of a voice room
@@ -54,33 +56,121 @@ Future<bool> confirmVoiceRoomSwitch(
         kind: 'relay_elsewhere_voice', id: serverId.toLowerCase());
     return false;
   }
-  final vc = ref.read(voiceChannelProvider);
+  // The opt-out saves after the caller may be gone; the container outlives it.
+  final container = ProviderScope.containerOf(context, listen: false);
+  return _askBeforeLeaving(context, container.read,
+      serverId: serverId, channelId: channelId, joining: '#$channelName');
+}
+
+/// [confirmVoiceRoomSwitch] for a meeting's call (#175): starting one
+/// ([starting]), joining one by its link, being let in, or taking our seat
+/// again. The conference notifier asks it on every way in, desktop and phone
+/// alike, before anything is left; the relay's verdict on the meeting is the
+/// notifier's own to ask. [endsOwnMeeting]: the switch ends the meeting we
+/// host for everyone in it. [onAgreed] runs only when a question was shown
+/// and answered Switch.
+Future<bool> confirmMeetingVoiceSwitch(
+  Ref ref, {
+  required String confId,
+  bool starting = false,
+  bool endsOwnMeeting = false,
+  VoidCallback? onAgreed,
+}) {
+  final context = hollowNavigatorKey.currentContext;
+  // No screen to ask on: nothing on screen can be left behind either.
+  if (context == null || !context.mounted) return Future.value(true);
+  return _askBeforeLeaving(context, ref.read,
+      serverId: conferenceServerId(confId),
+      channelId: kConferenceChannelId,
+      meeting: (starting: starting, endsOwn: endsOwnMeeting),
+      onAgreed: onAgreed);
+}
+
+/// The question itself, shared by voice rooms and meetings. [joining] names a
+/// voice room; a [meeting] switch words itself.
+Future<bool> _askBeforeLeaving(
+  BuildContext context,
+  T Function<T>(ProviderListenable<T>) read, {
+  required String serverId,
+  required String channelId,
+  String joining = '',
+  ({bool starting, bool endsOwn})? meeting,
+  VoidCallback? onAgreed,
+}) async {
+  final vc = read(voiceChannelProvider);
   final leaves = voiceSwitchLeavesPeople(
     vc,
     serverId: serverId,
     channelId: channelId,
-    master: ref.read(identityProvider).peerId ?? '',
-    device: ref.read(localDevicePeerIdProvider).valueOrNull,
+    master: read(identityProvider).peerId ?? '',
+    device: read(localDevicePeerIdProvider).valueOrNull,
   );
   if (!leaves) return true;
-  final current = vc.currentChannelName;
-  // The opt-out saves after the caller may be gone; the container outlives it.
-  final container = ProviderScope.containerOf(context, listen: false);
-  final ask = await container
-      .read(askBeforeVoiceSwitchProvider.future)
+  final ask = await read(askBeforeVoiceSwitchProvider.future)
       .catchError((_) => kAskBeforeVoiceSwitchDefault);
   if (!ask) return true;
   if (!context.mounted) return false;
-  return showHollowConfirm(
+  final q = _switchQuestion(vc, joining: joining, meeting: meeting);
+  final agreed = await showHollowConfirm(
     context: context,
-    title: 'Switch voice room?',
-    message: current == null || current.isEmpty
-        ? "You'll leave your current voice room and join #$channelName."
-        : "You'll leave #$current and join #$channelName.",
-    confirmLabel: 'Switch',
+    title: q.title,
+    message: q.message,
+    confirmLabel: q.confirm,
+    destructive: q.destructive,
     optOutLabel: "Don't ask again",
-    onOptOut: () => container
-        .read(askBeforeVoiceSwitchProvider.notifier)
-        .setEnabled(false),
+    onOptOut: () =>
+        read(askBeforeVoiceSwitchProvider.notifier).setEnabled(false),
+  );
+  if (agreed) onAgreed?.call();
+  return agreed;
+}
+
+/// The words of a switch: from a voice room or a meeting, into a voice room
+/// ([joining]) or a meeting. "This one" never reads as the meeting being left.
+({String title, String message, String confirm, bool destructive})
+    _switchQuestion(
+  VoiceChannelState vc, {
+  required String joining,
+  ({bool starting, bool endsOwn})? meeting,
+}) {
+  final current = vc.currentChannelName;
+  final fromMeeting =
+      vc.currentServerId?.startsWith(conferenceServerId('')) ?? false;
+  final room = current == null || current.isEmpty
+      ? 'your current voice room'
+      : '#$current';
+  if (meeting == null) {
+    final leaving = fromMeeting ? "the meeting you're in" : room;
+    return (
+      title: 'Switch voice room?',
+      message: "You'll leave $leaving and join $joining.",
+      confirm: 'Switch',
+      destructive: false,
+    );
+  }
+  final verb = meeting.starting ? 'start' : 'join';
+  if (fromMeeting && meeting.endsOwn) {
+    return (
+      title: 'End your meeting?',
+      message: "You'll end your meeting for everyone in it and $verb this one.",
+      confirm: 'End and switch',
+      destructive: true,
+    );
+  }
+  if (fromMeeting) {
+    return (
+      title: 'Switch meetings?',
+      message: meeting.starting
+          ? "You'll leave the meeting you're in and start your own."
+          : "You'll leave the meeting you're in and join this one.",
+      confirm: 'Switch',
+      destructive: false,
+    );
+  }
+  return (
+    title: 'Switch voice room?',
+    message: "You'll leave $room and $verb this meeting.",
+    confirm: 'Switch',
+    destructive: false,
   );
 }

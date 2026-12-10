@@ -19,7 +19,7 @@ enum FileCardControl {
   /// the hover-bar Download still re-issues it by hand.
   none,
 
-  /// Tap to try again: a share-backed file whose swarm has no seeders.
+  /// Tap to try again: a storage-node fill that failed and may work now.
   retry,
 }
 
@@ -53,8 +53,7 @@ const String kFileCardExpiredCaption =
 /// The media budget removed the bytes to save space (S10); a tap fetches them again.
 const String kFileCardEvictedCaption = 'Removed from this device to save space';
 
-/// Nobody who has the file is reachable: the channel wording, borrowed by a
-/// share-backed file with no seeders.
+/// Nobody who has the file is reachable: the channel wording.
 const String kFileCardWaitingCaption = 'Waiting for a peer who has this file';
 
 /// A request is out and unanswered.
@@ -99,9 +98,9 @@ const String kFileCardNoSpaceCaption =
 ///
 /// [nameOf] maps a MASTER identity to a display name and is only ever called
 /// with the availability peer, so a caller may resolve that one profile alone.
-/// Precedence runs most certain first: expired row, then a share-backed file
-/// with no seeders, then Rust's ask walk, then a file the media budget removed
-/// (only while nothing is live on the row), then the plain Download button.
+/// Precedence runs most certain first: expired row, then Rust's ask walk, then
+/// a file the media budget removed (only while nothing is live on the row), then
+/// the plain Download button.
 /// Idle path only: a transfer in flight draws progress, a complete one content.
 FileCardStatus fileCardStatus({
   required FileAttachment attachment,
@@ -112,18 +111,6 @@ FileCardStatus fileCardStatus({
     return const FileCardStatus(
       control: FileCardControl.none,
       caption: kFileCardExpiredCaption,
-    );
-  }
-
-  final isComplete = attachment.isComplete || (transfer?.isComplete ?? false);
-  // Share-backed (>34 MB) with an empty swarm.
-  if (transfer?.shareRootHash != null &&
-      !isComplete &&
-      (transfer?.seeders ?? -1) == 0 &&
-      (transfer?.chunksReceived ?? 0) == 0) {
-    return const FileCardStatus(
-      control: FileCardControl.retry,
-      caption: kFileCardWaitingCaption,
     );
   }
 
@@ -231,9 +218,9 @@ FileCardStatus fileCardStatus({
   }
 
   // Only with nothing live on the row: once tapped, the walk above speaks.
+  final isComplete = attachment.isComplete || (transfer?.isComplete ?? false);
   if (attachment.isEvicted &&
       !isComplete &&
-      transfer?.shareRootHash == null &&
       (transfer?.chunksReceived ?? 0) == 0) {
     return const FileCardStatus(
       control: FileCardControl.download,
@@ -305,6 +292,11 @@ FileBarAction fileBarAction({
 }
 
 String _asIs(String master) => master;
+
+/// Whether a message menu offers Download for [attachment] at all: never for a
+/// file retention removed, which no request can bring back.
+bool attachmentDownloadable(FileAttachment attachment) =>
+    !attachment.isExpired;
 
 /// The wording for [action], shared by the hover bar, the message menu and the
 /// mobile action sheet so the three can never drift.

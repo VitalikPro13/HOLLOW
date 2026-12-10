@@ -11,6 +11,7 @@ Boundary:    TB-1 (relay)
 Traces to:   C-09; candidate D9 (evidence S-23, media X-3)
 Attacker:    P-01 relay operator
 Found:       2026-09-26, phase B server/MLS pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

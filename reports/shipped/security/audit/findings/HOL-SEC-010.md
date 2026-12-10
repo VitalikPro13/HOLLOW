@@ -14,6 +14,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-14, C-16, C-18; candidate C2; server_mls S-10, transport S-07, media S-05, dm S-20 (typing)
 Attacker:    P-05 member of any server or meeting the victim is in
 Found:       2026-09-26, phase B channel, MLS, transport and media passes; confirmed by reading and test 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

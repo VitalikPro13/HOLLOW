@@ -198,6 +198,12 @@ pub enum NetworkEvent {
     /// The personal emote set changed through a sibling device, so Dart
     /// invalidates `personalEmotesProvider`.
     PersonalEmotesUpdated,
+    /// A server we own left a join ask unanswered: the day's room for brand-new identities
+    /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+    JoinsWaiting { server_id: String },
+    /// A server we own could not write its checkpoint: the state no longer fits one
+    /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+    CheckpointTooLarge { server_id: String },
     ChannelAdded { server_id: String, channel_id: String, name: String, channel_type: String },
     ChannelRemoved { server_id: String, channel_id: String },
     ChannelRenamed { server_id: String, channel_id: String, new_name: String },
@@ -220,7 +226,12 @@ pub enum NetworkEvent {
     MessageSyncStarted { server_id: String, peer_id: String },
     MessageSyncCompleted { server_id: String, new_message_count: u32 },
     MessageSyncFailed { server_id: String, error: String },
-    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool },
+    /// A catch-up's "N of M", or with `older` a newest-first fill's line of a channel:
+    /// `received_count` = rows this device took in so far in that fill (`total_count` 0),
+    /// `reached` = how far down from where it began to its lowest point (0 to 1, never
+    /// lower than before; `None` = no lowest point known), `done` = the fill ended or
+    /// stalled. Older lines outlive `MessageSyncCompleted` (it comes in batches mid-fill).
+    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
     // -- Profile events (Phase 3.5) --
@@ -270,6 +281,9 @@ pub enum NetworkEvent {
     FriendRemoved { peer_id: String },
     /// Multi-device: a sibling device backfilled `count` new friends (Phase 6).
     FriendsBackfilled { count: u32 },
+    /// Friend requests turned away for a full share started or stopped waiting:
+    /// read `waiting_friend_requests` again.
+    FriendRequestsWaitingChanged,
     /// Multi-device: another device of ours blocked or unblocked someone.
     BlockListChanged,
     /// Which servers this device hides as age-restricted may have changed; reload
@@ -327,9 +341,6 @@ pub enum NetworkEvent {
         /// Video thumbnail back-reference, present when the FileHeader is a thumbnail
         /// for a vault video.
         video_thumb: Option<VideoThumbRef>,
-        /// Hidden Share back-reference for large files / progressive video streaming.
-        share_root_hash: Option<String>,
-        share_key_hex: Option<String>,
         /// Tiny base64 WebP placeholder thumbnail — rendered blurred under the
         /// Download button for gated/undownloaded images (issue #41 carry-over).
         thumb_b64: Option<String>,
@@ -414,7 +425,7 @@ pub enum NetworkEvent {
     /// Forward incoming WebRTC signaling message to Dart.
     WebRtcSignal { peer_id: String, signal_type: String, payload: String, conn_id: String },
     /// Tell Dart to send a file over WebRTC data channel.
-    WebRtcSendFile { peer_id: String, transfer_id: String, file_path: String, total_size: u64, kind: String, shard_index: u16, chunk_index: u32 },
+    WebRtcSendFile { peer_id: String, transfer_id: String, file_path: String, total_size: u64, kind: String, shard_index: u16 },
     // -- Voice call events (Phase 5B) --
     /// Forward incoming voice call signaling message to Dart.
     CallSignal { peer_id: String, signal_type: String, payload: String },
@@ -424,6 +435,9 @@ pub enum NetworkEvent {
     SiblingCallState { device: String, active: bool, kind: String, with: String, channel: String, started_ms: i64 },
     /// A sibling told us whether it is a desktop or a phone: re-read the kinds.
     DeviceKindsChanged,
+    /// A prune (this device's history window or a server's retention) deleted rows of
+    /// these channels from the database: the app drops them from memory too.
+    ChannelHistoryPruned { channels: Vec<PrunedChannelFfi> },
     // -- Voice channel events (Phase 5C) --
     /// `is_self` = our own join/leave, decided by the Rust handler that knows. Dart
     /// branches on this flag, never on comparing peer_id to a local id: peer_id is the
@@ -500,16 +514,6 @@ pub enum NetworkEvent {
     RecoveryPoolShardTransferred { server_id: String, content_id: String, shard_index: u16 },
     RecoveryPoolFileRecovered { server_id: String, content_id: String, disk_path: String },
     RecoveryPoolStopped { server_id: String },
-    // -- Hollow Share (Phase 7A) --
-    ShareManifestReady { root_hash: String, file_name: String, total_size: u64, chunk_count: u32 },
-    ShareProgress { root_hash: String, chunks_have: u32, chunks_total: u32, seeders: u8, leechers: u8, bytes_per_sec: u64 },
-    ShareCompleted { root_hash: String, disk_path: String },
-    ShareFailed { root_hash: String, error: String },
-    ShareSeedingChanged { root_hash: String, seeding: bool, seeders: u8, leechers: u8, bytes_uploaded: u64 },
-    ShareCreated { root_hash: String, link: String, file_name: String, total_size: u64 },
-    ShareCreatedHidden { root_hash: String, key_hex: String, file_name: String, total_size: u64 },
-    ShareList { entries: Vec<ShareEntry> },
-    ShareNeedWebRtc { peer_id: String, hidden: bool },
     // -- License key events --
     LicenseError { reason: String },
     // -- Relay operator denylist --
@@ -528,10 +532,6 @@ pub enum NetworkEvent {
     // -- Room budget events --
     RoomBudgetUpdate { joined: u32, limit: u32 },
     RoomCapHit { room: String },
-    // -- Guest sync events (Public Channels Phase 3) --
-    PublicChannelListReceived { server_id: String, server_name: String, channels: Vec<PublicChannelEntryFfi>, server_avatar: Option<Vec<u8>>, server_banner_thumb: Option<Vec<u8>> },
-    PublicChannelSyncReceived { server_id: String, channel_id: String, messages: Vec<GuestSyncMessageFfi>, has_more: bool, sender_profiles: Vec<SyncSenderProfileFfi> },
-    PublicChannelConfigChanged { server_id: String, channel_id: String, is_public: bool, channel_name: String, category: Option<String> },
     // -- Stream overlay (#97) --
     /// A look for `master` arrived (theirs, or ours from another of our devices).
     OverlayLookReceived { master: String },
@@ -572,6 +572,40 @@ pub enum NetworkEvent {
     /// The media budget took these files' bytes: reload their cards (removed from this
     /// device, a tap fetches them again) and drop their decoded images.
     MediaEvicted { file_ids: Vec<String> },
+    // -- Live changes to peeked rows (e15-t5b) --
+    /// The author deleted (`deleted_at` set) or edited (`new_text` and `edited_at` set) a
+    /// row shown from a peek, verified as a change to a kept row would be. For the peek
+    /// caches only, never the saved list.
+    ChannelPeekedChanged {
+        server_id: String,
+        channel_id: String,
+        message_id: String,
+        deleted_at: Option<i64>,
+        new_text: Option<String>,
+        edited_at: Option<i64>,
+    },
+    /// An answer to `peek_pinned_messages`: pinned posts past this device's history
+    /// window, read-only and in memory only, each as its pinner vouches. Events of one
+    /// `request` end `More` but the last, whose `missing` names the ids not found.
+    ChannelPinnedPage {
+        server_id: String,
+        channel_id: String,
+        request: u32,
+        rows: Vec<PeekRowFfi>,
+        missing: Vec<String>,
+        end: PeekEndFfi,
+        retry_ms: u32,
+    },
+}
+
+/// One channel a prune took rows from, all dated in `[from_ms, to_ms]`. `whole` = no row
+/// of the channel in that span is left, so memory may drop the span without a re-read.
+pub struct PrunedChannelFfi {
+    pub server_id: String,
+    pub channel_id: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub whole: bool,
 }
 
 /// FFI mirror of `node::types::ReadMarker`: one conversation's read pointer.
@@ -581,78 +615,6 @@ pub struct ReadMarkerEntry {
     pub message_id: String,
     /// Millisecond timestamp of that message on the reporting device.
     pub ts: i64,
-}
-
-/// Lightweight FFI mirror of node::types::ShareEntryRef.
-pub struct ShareEntry {
-    pub root_hash: String,
-    pub file_name: String,
-    pub total_size: u64,
-    pub chunks_have: u32,
-    pub chunks_total: u32,
-    pub state: String,
-    pub seeding: bool,
-    pub disk_path: Option<String>,
-    pub bytes_uploaded: u64,
-    pub share_link: String,
-    pub created_at: i64,
-    pub server_id: Option<String>,
-    pub context_type: Option<String>,
-}
-
-/// FFI-facing public channel entry for guest viewer.
-pub struct PublicChannelEntryFfi {
-    pub channel_id: String,
-    pub name: String,
-    pub category: Option<String>,
-}
-
-/// FFI-facing guest sync message.
-pub struct GuestSyncMessageFfi {
-    pub sender_id: String,
-    pub text: String,
-    pub timestamp: i64,
-    pub message_id: Option<String>,
-    pub signature: Option<String>,
-    pub public_key: Option<String>,
-    pub edited_at: Option<i64>,
-    pub reply_to: Option<String>,
-    pub hidden_at: Option<i64>,
-    pub reactions: Vec<GuestReactionFfi>,
-    /// Attachment metadata (never bytes) — Dart builds the file card from it.
-    pub file_meta: Option<GuestFileMetaFfi>,
-    /// The message's link preview card, signature-covered before it got here, so the
-    /// guest browser renders it like a member would and never fetches the URL.
-    pub link_preview: Option<LinkPreviewRef>,
-}
-
-/// FFI-facing file metadata for a guest message (metadata only, no bytes).
-pub struct GuestFileMetaFfi {
-    pub file_id: String,
-    pub file_name: String,
-    pub file_ext: String,
-    pub mime_type: String,
-    pub size_bytes: u64,
-    pub is_image: bool,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    /// Set ONLY when previewing our own server and the file is complete on OUR disk,
-    /// so the card renders without any peer fetch.
-    pub disk_path: Option<String>,
-}
-
-/// FFI-facing guest reaction.
-pub struct GuestReactionFfi {
-    pub emoji: String,
-    pub peer_id: String,
-    pub added_at: i64,
-}
-
-/// FFI-facing sender profile for guest sync.
-pub struct SyncSenderProfileFfi {
-    pub peer_id: String,
-    pub name: Option<String>,
-    pub avatar: Option<Vec<u8>>,
 }
 
 /// Holds all mutable state for the running node.
@@ -665,6 +627,43 @@ pub(crate) struct NodeState {
 
 // The node state: None = not running, Some = running.
 static NODE: OnceLock<Mutex<Option<NodeState>>> = OnceLock::new();
+
+/// The running node's MASTER id, for the message id mints: they run on the UI isolate
+/// and never wait on the node mutex, which a send holds across a full command channel.
+static MINT_MASTER: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub(crate) fn set_mint_master(master: Option<String>) {
+    *MINT_MASTER.write().unwrap_or_else(|p| p.into_inner()) = master;
+}
+
+fn mint_master() -> Result<String, String> {
+    MINT_MASTER.read().unwrap_or_else(|p| p.into_inner()).clone().ok_or_else(|| "Node is not running".to_string())
+}
+
+/// A new message id for a DM to `peer_id` (the friend's MASTER, as `send_message` takes it;
+/// ours for Saved messages): only our identity can carry it in that conversation
+/// (HOL-SEC-300).
+#[frb(sync)]
+pub fn mint_dm_message_id(peer_id: String) -> Result<String, String> {
+    Ok(node::mid_commit::mint(&mint_master()?, &peer_id))
+}
+
+/// A new message id for a post in this channel; only our identity can carry it there.
+#[frb(sync)]
+pub fn mint_channel_message_id(server_id: String, channel_id: String) -> Result<String, String> {
+    Ok(node::mid_commit::mint(&mint_master()?, &format!("{server_id}:{channel_id}")))
+}
+
+/// A new post goes out only under an id the mint gave us for its conversation, so every
+/// post this app sends names its author (HOL-SEC-300). Edits and cards keep their row's id.
+pub(crate) fn refuse_unminted_id(message_id: &str, context: &str) -> Result<(), String> {
+    if node::mid_commit::certifies(message_id, &mint_master()?, context) {
+        Ok(())
+    } else {
+        hollow_log!("[HOLLOW-SECURITY] Refused to send a new message under an id the mint did not give us");
+        Err("This message could not be sent.".to_string())
+    }
+}
 static TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 // Event receiver — stored separately so watch_network_events() can take ownership.
@@ -744,14 +743,17 @@ pub(crate) fn get_runtime() -> &'static tokio::runtime::Runtime {
 }
 
 static HTTP_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static HTTP_RUNTIME_START: Mutex<()> = Mutex::new(());
 
 /// Small dedicated runtime for authoring-time website-proxy HTTP (FFZ, IGDB, GIF
 /// search). ISOLATED from the node runtime on purpose: reqwest resolves DNS on its
 /// runtime's blocking pool, and the node's pool is routinely saturated by SQLCipher
 /// bursts, so on a shared runtime a picker search could burn its whole timeout
 /// before the request was ever sent.
-pub(crate) fn get_http_runtime() -> &'static tokio::runtime::Runtime {
-    HTTP_RUNTIME.get_or_init(|| {
+///
+/// Fails instead of panicking when the runtime cannot start (out of descriptors).
+pub(crate) fn get_http_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    built_once(&HTTP_RUNTIME, &HTTP_RUNTIME_START, || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(4)
@@ -759,8 +761,26 @@ pub(crate) fn get_http_runtime() -> &'static tokio::runtime::Runtime {
             .thread_name("hollow-http")
             .enable_all()
             .build()
-            .expect("Failed to create HTTP runtime")
     })
+    .map_err(|e| format!("Could not start the connection for this request: {e}"))
+}
+
+/// The cell's value, built on first use. A failed build is not kept, so a later call
+/// tries again once descriptors are free.
+fn built_once<T>(
+    cell: &'static OnceLock<T>,
+    start: &Mutex<()>,
+    build: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<&'static T> {
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    let _one_builder = start.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    let v = build()?;
+    Ok(cell.get_or_init(|| v))
 }
 
 /// Convert internal event to FFI event. Also logs Error events to the debug log file.
@@ -959,15 +979,6 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::CallSignal { peer_id, signal_type, .. } => {
             hollow_log!("[HOLLOW-CALL] Signal {signal_type} from {peer_id}");
         }
-        node::NetworkEvent::PublicChannelListReceived { server_id, .. } => {
-            hollow_log!("[HOLLOW] Public channel list received for {server_id}");
-        }
-        node::NetworkEvent::PublicChannelSyncReceived { server_id, channel_id, messages, .. } => {
-            hollow_log!("[HOLLOW] Public channel sync received: {} messages for {channel_id} in {server_id}", messages.len());
-        }
-        node::NetworkEvent::PublicChannelConfigChanged { server_id, channel_id, is_public, .. } => {
-            hollow_log!("[HOLLOW] Public channel config changed: {channel_id} in {server_id} is_public={is_public}");
-        }
         _ => {}
     }
     match event {
@@ -1012,6 +1023,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             NetworkEvent::EmoteAssetsReceived { hashes }
         }
         node::NetworkEvent::PersonalEmotesUpdated => NetworkEvent::PersonalEmotesUpdated,
+        node::NetworkEvent::JoinsWaiting { server_id } => NetworkEvent::JoinsWaiting { server_id },
+        node::NetworkEvent::CheckpointTooLarge { server_id } => NetworkEvent::CheckpointTooLarge { server_id },
         node::NetworkEvent::ChannelAdded { server_id, channel_id, name, channel_type } => {
             NetworkEvent::ChannelAdded { server_id, channel_id, name, channel_type }
         }
@@ -1054,8 +1067,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::MessageSyncFailed { server_id, error } => {
             NetworkEvent::MessageSyncFailed { server_id, error }
         }
-        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older } => {
-            NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older }
+        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older, reached, done } => {
+            NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older, reached, done }
         }
         node::NetworkEvent::RoleChanged { server_id, peer_id, new_role } => {
             NetworkEvent::RoleChanged { server_id, peer_id, new_role }
@@ -1142,6 +1155,7 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::FriendsBackfilled { count } => {
             NetworkEvent::FriendsBackfilled { count }
         }
+        node::NetworkEvent::FriendRequestsWaitingChanged => NetworkEvent::FriendRequestsWaitingChanged,
         node::NetworkEvent::BlockListChanged => NetworkEvent::BlockListChanged,
         node::NetworkEvent::AgeGateChanged { allowed } => NetworkEvent::AgeGateChanged { allowed },
         node::NetworkEvent::NicknameClaimed { nickname } => {
@@ -1190,13 +1204,11 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             NetworkEvent::MessageUnpinned { server_id, channel_id, message_id }
         }
         // -- File transfer events --
-        node::NetworkEvent::FileHeaderReceived { file_id, file_name, size_bytes, is_image, width, height, message_id, sender_id, server_id, channel_id, video_thumb, share_ref, thumb_b64 } => {
+        node::NetworkEvent::FileHeaderReceived { file_id, file_name, size_bytes, is_image, width, height, message_id, sender_id, server_id, channel_id, video_thumb, thumb_b64 } => {
             NetworkEvent::FileHeaderReceived {
                 file_id, file_name, size_bytes, is_image, width, height,
                 message_id, sender_id, server_id, channel_id,
                 video_thumb: video_thumb.map(VideoThumbRef::from),
-                share_root_hash: share_ref.as_ref().map(|r| r.root_hash.clone()),
-                share_key_hex: share_ref.map(|r| r.key),
                 thumb_b64: thumb_b64
                     .and_then(|t| node::image_convert::peer_thumb_for_display(&t))
                     .map(|(b64, _, _)| b64),
@@ -1301,8 +1313,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::WebRtcSignal { peer_id, signal_type, payload, conn_id } => {
             NetworkEvent::WebRtcSignal { peer_id, signal_type, payload, conn_id }
         }
-        node::NetworkEvent::WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index, chunk_index } => {
-            NetworkEvent::WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index, chunk_index }
+        node::NetworkEvent::WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index } => {
+            NetworkEvent::WebRtcSendFile { peer_id, transfer_id, file_path, total_size, kind, shard_index }
         }
         // -- Voice call events (Phase 5B) --
         node::NetworkEvent::CallSignal { peer_id, signal_type, payload } => {
@@ -1312,6 +1324,12 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             NetworkEvent::SiblingCallState { device, active, kind, with, channel, started_ms }
         }
         node::NetworkEvent::DeviceKindsChanged => NetworkEvent::DeviceKindsChanged,
+        node::NetworkEvent::ChannelHistoryPruned { channels } => NetworkEvent::ChannelHistoryPruned {
+            channels: channels
+                .into_iter()
+                .map(|c| PrunedChannelFfi { server_id: c.server_id, channel_id: c.channel_id, from_ms: c.from_ms, to_ms: c.to_ms, whole: c.whole })
+                .collect(),
+        },
         // -- Voice channel events (Phase 5C) --
         node::NetworkEvent::VoiceChannelJoined { server_id, channel_id, peer_id, is_self } => {
             NetworkEvent::VoiceChannelJoined { server_id, channel_id, peer_id, is_self }
@@ -1398,50 +1416,6 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::RecoveryPoolStopped { server_id } => {
             NetworkEvent::RecoveryPoolStopped { server_id }
         }
-        // -- Hollow Share (Phase 7A) --
-        node::NetworkEvent::ShareManifestReady { root_hash, file_name, total_size, chunk_count } => {
-            NetworkEvent::ShareManifestReady { root_hash, file_name, total_size, chunk_count }
-        }
-        node::NetworkEvent::ShareProgress { root_hash, chunks_have, chunks_total, seeders, leechers, bytes_per_sec } => {
-            NetworkEvent::ShareProgress { root_hash, chunks_have, chunks_total, seeders, leechers, bytes_per_sec }
-        }
-        node::NetworkEvent::ShareCompleted { root_hash, disk_path } => {
-            NetworkEvent::ShareCompleted { root_hash, disk_path }
-        }
-        node::NetworkEvent::ShareFailed { root_hash, error } => {
-            NetworkEvent::ShareFailed { root_hash, error }
-        }
-        node::NetworkEvent::ShareSeedingChanged { root_hash, seeding, seeders, leechers, bytes_uploaded } => {
-            NetworkEvent::ShareSeedingChanged { root_hash, seeding, seeders, leechers, bytes_uploaded }
-        }
-        node::NetworkEvent::ShareCreated { root_hash, link, file_name, total_size } => {
-            NetworkEvent::ShareCreated { root_hash, link, file_name, total_size }
-        }
-        node::NetworkEvent::ShareList { entries } => {
-            NetworkEvent::ShareList {
-                entries: entries.into_iter().map(|e| ShareEntry {
-                    root_hash: e.root_hash,
-                    file_name: e.file_name,
-                    total_size: e.total_size,
-                    chunks_have: e.chunks_have,
-                    chunks_total: e.chunks_total,
-                    state: e.state,
-                    seeding: e.seeding,
-                    disk_path: e.disk_path,
-                    bytes_uploaded: e.bytes_uploaded,
-                    share_link: e.share_link,
-                    created_at: e.created_at,
-                    server_id: e.server_id,
-                    context_type: e.context_type,
-                }).collect(),
-            }
-        }
-        node::NetworkEvent::ShareNeedWebRtc { peer_id, hidden } => {
-            NetworkEvent::ShareNeedWebRtc { peer_id, hidden }
-        }
-        node::NetworkEvent::ShareCreatedHidden { root_hash, key_hex, file_name, total_size } => {
-            NetworkEvent::ShareCreatedHidden { root_hash, key_hex, file_name, total_size }
-        }
         node::NetworkEvent::LicenseError { reason } => {
             NetworkEvent::LicenseError { reason }
         }
@@ -1460,64 +1434,20 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             hollow_log!("[HOLLOW] Room cap hit — failed to join: {room}");
             NetworkEvent::RoomCapHit { room }
         }
-        // -- Guest sync events (Public Channels Phase 3) --
-        node::NetworkEvent::PublicChannelListReceived { server_id, server_name, channels, server_avatar, server_banner_thumb } => {
-            NetworkEvent::PublicChannelListReceived {
-                server_id, server_name,
-                channels: channels.into_iter().map(|c| PublicChannelEntryFfi {
-                    channel_id: c.channel_id,
-                    name: c.name,
-                    category: c.category,
-                }).collect(),
-                server_avatar,
-                server_banner_thumb,
-            }
-        }
-        node::NetworkEvent::PublicChannelSyncReceived { server_id, channel_id, messages, has_more, sender_profiles } => {
-            NetworkEvent::PublicChannelSyncReceived {
-                server_id, channel_id, has_more,
-                messages: messages.into_iter().map(|m| GuestSyncMessageFfi {
-                    sender_id: m.sender_id,
-                    text: m.text,
-                    timestamp: m.timestamp,
-                    message_id: m.message_id,
-                    signature: m.signature,
-                    public_key: m.public_key,
-                    edited_at: m.edited_at,
-                    reply_to: m.reply_to,
-                    hidden_at: m.hidden_at,
-                    reactions: m.reactions.into_iter().map(|r| GuestReactionFfi {
-                        emoji: r.emoji, peer_id: r.peer_id, added_at: r.added_at,
-                    }).collect(),
-                    file_meta: m.file_meta.map(|fm| GuestFileMetaFfi {
-                        file_id: fm.file_id,
-                        file_name: fm.file_name,
-                        file_ext: fm.file_ext,
-                        mime_type: fm.mime_type,
-                        size_bytes: fm.size_bytes,
-                        is_image: fm.is_image,
-                        width: fm.width,
-                        height: fm.height,
-                        disk_path: fm.disk_path,
-                    }),
-                    link_preview: m.link_preview.map(Into::into),
-                }).collect(),
-                sender_profiles: sender_profiles.into_iter().map(|p| SyncSenderProfileFfi {
-                    peer_id: p.peer_id, name: p.name, avatar: p.avatar,
-                }).collect(),
-            }
-        }
-        node::NetworkEvent::PublicChannelConfigChanged { server_id, channel_id, is_public, channel_name, category } => {
-            NetworkEvent::PublicChannelConfigChanged {
-                server_id, channel_id, is_public, channel_name, category,
-            }
-        }
         node::NetworkEvent::OverlayLookReceived { master } => NetworkEvent::OverlayLookReceived { master },
         node::NetworkEvent::OverlayPersonRemoved { master } => NetworkEvent::OverlayPersonRemoved { master },
         node::NetworkEvent::OverlayFieldChanged { master } => NetworkEvent::OverlayFieldChanged { master },
         node::NetworkEvent::OverlayPortChanged { port } => NetworkEvent::OverlayPortChanged { port },
         node::NetworkEvent::OverlayStreamsChanged { open } => NetworkEvent::OverlayStreamsChanged { open },
-        node::NetworkEvent::ChannelOlderPage(page) => peek_page_ffi(*page),
+        node::NetworkEvent::ChannelOlderPage(page) | node::NetworkEvent::ChannelPinnedPage(page) => peek_page_ffi(*page),
+        node::NetworkEvent::ChannelPeekedChanged(c) => {
+            let node::history_peek::PeekedChange { server_id, channel_id, message_id, change } = *c;
+            let (deleted_at, new_text, edited_at) = match change {
+                node::history_peek::PeekedChangeKind::Deleted { at } => (Some(at), None, None),
+                node::history_peek::PeekedChangeKind::Edited { text, edited_at } => (None, Some(text), Some(edited_at)),
+            };
+            NetworkEvent::ChannelPeekedChanged { server_id, channel_id, message_id, deleted_at, new_text, edited_at }
+        }
         node::NetworkEvent::NodeOfferReceived { owner } => NetworkEvent::NodeOfferReceived { owner },
         node::NetworkEvent::NodeLinkChanged { peer } => NetworkEvent::NodeLinkChanged { peer },
         node::NetworkEvent::OwnNodeChanged { by_device } => NetworkEvent::OwnNodeChanged { by_device },
@@ -1628,10 +1558,35 @@ pub fn set_channels_on_screen(
     Ok(())
 }
 
+/// Whether a WebRTC leg with `peer_id` (a device or a master) must be relay-only on
+/// our side (HOL-SEC-237): the ONE verdict, the same the node scrubs our signals by.
+/// Dart reads it whenever it builds a peer connection, so a block, an unfriend or a
+/// toggle reaches the next leg. `local_master` = our own identity. Fails closed: no
+/// open store means relay-only.
+#[frb(sync)]
+pub fn peer_leg_relay_only(local_master: String, peer_id: String) -> bool {
+    let Ok(guard) = super::storage::get_store().lock() else { return true };
+    let Some(store) = guard.as_ref() else { return true };
+    crate::node::ice_privacy::relay_only_in(store, &local_master, &peer_id)
+}
+
+/// Whether a leg with `peer_id` (a DEVICE) is trusted (HOL-SEC-237): one of our own
+/// devices or a friend's, not blocked, revoked or a bare master. The half of
+/// [`peer_leg_relay_only`] the toggles do not touch, so the call screens can tell
+/// who a relay without TURN strands whatever either side's toggle says. Fails
+/// closed: no open store means not trusted.
+#[frb(sync)]
+pub fn peer_leg_trusted(local_master: String, peer_id: String) -> bool {
+    let Ok(guard) = super::storage::get_store().lock() else { return false };
+    let Some(store) = guard.as_ref() else { return false };
+    crate::node::ice_privacy::peer_trusted_in(store, &local_master, &peer_id)
+}
+
 /// Start the node with the persistent identity from disk. Returns the local peer ID.
 #[frb]
 pub fn start_node() -> Result<String, String> {
     crate::crash_dumps::keep_secrets_out();
+    crate::open_files::raise_soft_limit();
     let node = get_node();
     let mut guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
 
@@ -1750,6 +1705,7 @@ pub fn start_node() -> Result<String, String> {
     *get_event_rx().lock().map_err(|e| format!("Lock poisoned: {e}"))? =
         Some(EventFeed { rx: event_rx, crdt_store: feed_store });
 
+    set_mint_master(Some(peer_id_str.clone()));
     *guard = Some(NodeState {
         local_peer_id: peer_id_str.clone(),
         cmd_tx,
@@ -1797,7 +1753,6 @@ fn reads_persisted_server_state(event: &node::NetworkEvent) -> bool {
             | E::MemberJoined { .. }
             | E::MemberLeft { .. }
             | E::RoleChanged { .. }
-            | E::PublicChannelConfigChanged { .. }
     )
 }
 
@@ -1818,7 +1773,7 @@ impl EventSink for std::sync::Arc<StreamSink<NetworkEvent>> {
 /// A peek page converts in a task of its own: its card thumbs are decoded and
 /// re-encoded, and no other event waits behind them. `None` = handed off.
 fn forward_off_loop<S: EventSink>(event: node::NetworkEvent, sink: &S) -> Option<node::NetworkEvent> {
-    if !matches!(event, node::NetworkEvent::ChannelOlderPage(_)) {
+    if !matches!(event, node::NetworkEvent::ChannelOlderPage(_) | node::NetworkEvent::ChannelPinnedPage(_)) {
         return Some(event);
     }
     let sink = sink.clone();
@@ -2207,7 +2162,7 @@ fn message_proof_of(
 /// fetch the URL.
 #[frb]
 pub fn fetch_link_preview(url: String) -> Result<LinkPreviewRef, String> {
-    let rt = get_http_runtime();
+    let rt = get_http_runtime()?;
     let internal = rt
         .block_on(async move {
             crate::node::link_preview::fetch_link_preview(&url).await
@@ -2235,15 +2190,17 @@ pub fn send_message(
     link_preview: Option<LinkPreviewRef>,
 ) -> Result<(), String> {
     refuse_oversized_message(&text)?;
+    refuse_unminted_id(&message_id, &peer_id)?;
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-
-    let state = guard.as_ref().ok_or("Node is not running")?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    // Drop the mutex before the send: holding it across block_on(send) stalls every
+    // other FFI call behind a full command channel.
+    drop(guard);
 
     let rt = get_runtime();
     rt.block_on(
-        state
-            .cmd_tx
+        cmd_tx
             .send(node::NodeCommand::SendMessage {
                 peer_id,
                 text,
@@ -2268,6 +2225,7 @@ pub fn send_channel_message(
     link_preview: Option<LinkPreviewRef>,
 ) -> Result<(), String> {
     refuse_oversized_message(&text)?;
+    refuse_unminted_id(&message_id, &format!("{server_id}:{channel_id}"))?;
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
@@ -2691,21 +2649,32 @@ pub fn claim_nickname(nickname: String) -> Result<(), String> {
     Ok(())
 }
 
-/// File a user report with the relay ("spam", "harassment", "illegal_content" or
-/// "impersonation"). Fire-and-forget: the relay keeps only per-(target, category)
-/// counts, deduped by fingerprints keyed with a relay secret kept outside its
-/// reports file, so that file alone cannot confirm who reported whom.
+/// File a user report with the relay ("spam", "harassment", "illegal_content",
+/// "impersonation" or "blocked") without waiting for its answer: the count a block sends.
+/// The relay keeps only per-(target, category) counts, deduped by fingerprints keyed with
+/// a relay secret kept outside its reports file, so that file alone cannot confirm who
+/// reported whom.
 #[frb]
 pub fn report_user(target: String, category: String) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
+    send_node_command(node::NodeCommand::ReportUser { target, category, reply: None })
+}
 
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::ReportUser { target, category }))
-        .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
+/// How long the Report dialog waits for the relay's `report_ack`.
+const REPORT_ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// File a user report and wait for the relay to take it: true once the relay acks it,
+/// false when no ack came within 10 seconds (offline, an older relay that drops the
+/// category, a lost session). A repeat is safe, the relay counts a report once.
+#[frb]
+pub fn report_user_confirmed(target: String, category: String) -> Result<bool, String> {
+    let (reply, heard) = tokio::sync::oneshot::channel();
+    send_node_command(node::NodeCommand::ReportUser { target, category, reply: Some(reply) })?;
+    Ok(get_runtime().block_on(wait_for_report_ack(heard, REPORT_ACK_WAIT)))
+}
+
+/// True only for an ack the node heard; a timeout or a dropped reply is false.
+async fn wait_for_report_ack(heard: tokio::sync::oneshot::Receiver<bool>, wait: std::time::Duration) -> bool {
+    matches!(tokio::time::timeout(wait, heard).await, Ok(Ok(true)))
 }
 
 /// Release the currently claimed temporary nickname.
@@ -2772,13 +2741,19 @@ pub fn decline_link_push(target_peer: String) -> Result<(), String> {
 /// Profile data for push notifications (Tier 1: cached profile, no node needed).
 pub struct PushProfile {
     pub display_name: String,
+    /// A PNG we encoded from the checked avatar's first frame, at most 192 px square:
+    /// the only avatar bytes an OS notification may carry.
     pub avatar_bytes: Option<Vec<u8>>,
+    /// No icon yet, but one may come (the check or the render did not run now): a
+    /// caller keeping avatars keeps none of this answer.
+    pub avatar_pending: bool,
 }
 
 /// Load a peer's cached profile straight from SQLCipher for push display. Works
 /// without a running node; `None` when there is no profile or identity is locked.
+/// `with_avatar` false (a name only, or banners hidden) reads and decodes no image.
 #[frb]
-pub fn get_push_profile(peer_id: String) -> Result<Option<PushProfile>, String> {
+pub fn get_push_profile(peer_id: String, with_avatar: bool) -> Result<Option<PushProfile>, String> {
     crate::log::init();
     // Use the existing identity ONLY: generating one in a background isolate would
     // derive a different DB passphrase and silently open an empty database, breaking
@@ -2818,33 +2793,50 @@ pub fn get_push_profile(peer_id: String) -> Result<Option<PushProfile>, String> 
     // The push `sender` is a relay-attested DEVICE id while profiles are keyed by
     // MASTER, so warm the resolver from DB links and resolve device to master.
     node::resolver::warm_from_store(&store);
-    push_profile_in(&store, &peer_id)
+    push_profile_in(&store, &peer_id, with_avatar)
 }
 
 #[cfg(test)]
 pub(crate) fn push_profile_in_for_test(store: &MessageStore, peer_id: &str) -> Option<Vec<u8>> {
-    push_profile_in(store, peer_id).ok().flatten().and_then(|p| p.avatar_bytes)
+    push_profile_in(store, peer_id, true).ok().flatten().and_then(|p| p.avatar_bytes)
 }
 
-/// The push profile of `peer_id` from an open store, its avatar through the image check.
-fn push_profile_in(store: &MessageStore, peer_id: &str) -> Result<Option<PushProfile>, String> {
+#[cfg(test)]
+pub(crate) fn push_profile_full_for_test(store: &MessageStore, peer_id: &str) -> Option<PushProfile> {
+    push_profile_in(store, peer_id, true).ok().flatten()
+}
+
+#[cfg(test)]
+pub(crate) fn push_name_in_for_test(store: &MessageStore, peer_id: &str) -> Option<PushProfile> {
+    push_profile_in(store, peer_id, false).ok().flatten()
+}
+
+/// The push profile of `peer_id` from an open store, its avatar through the image check
+/// and our own re-encode.
+fn push_profile_in(store: &MessageStore, peer_id: &str, with_avatar: bool) -> Result<Option<PushProfile>, String> {
     let master = node::resolver::resolve(peer_id);
     let profile = store.load_profile_light(&master)?;
     match profile {
         Some(p) => {
-            // The notification icon is decoded by the OS's own native codec, no tap.
-            let avatar = store
-                .load_avatar(&master)
-                .unwrap_or(None)
-                .filter(|b| {
-                    let wait = node::image_gate::FFI_SLOT_WAIT;
-                    node::image_gate::judge_in(store, b, wait) == node::image_gate::Verdict::Pass
-                });
+            // The OS's own native codec draws the icon with no tap: it gets only our
+            // re-encode of a checked avatar, never the peer's bytes.
+            use node::image_gate::Icon;
+            let stored = if with_avatar { store.load_avatar(&master).unwrap_or(None) } else { None };
+            let icon = match stored {
+                Some(b) => node::image_gate::notification_icon_in(store, &b, node::image_gate::FFI_SLOT_WAIT),
+                None => Icon::None,
+            };
+            let avatar_pending = icon == Icon::Pending;
+            let avatar = icon.drawn();
             let named = !p.display_name.is_empty();
-            hollow_log!("[HOLLOW-PUSH] get_push_profile: loaded (name={named}, avatar={})", avatar.is_some());
+            hollow_log!(
+                "[HOLLOW-PUSH] get_push_profile: loaded (name={named}, avatar={}, pending={avatar_pending})",
+                avatar.is_some()
+            );
             Ok(Some(PushProfile {
                 display_name: p.display_name,
                 avatar_bytes: avatar,
+                avatar_pending,
             }))
         }
         None => {
@@ -2970,6 +2962,7 @@ pub fn start_fetch_node(
     server_room: Option<String>,
 ) -> Result<Vec<FetchedMessage>, String> {
     crate::crash_dumps::keep_secrets_out();
+    crate::open_files::raise_soft_limit();
     if FETCH_ACTIVE.swap(true, Ordering::SeqCst) {
         return Err("Fetch already in progress".to_string());
     }
@@ -3602,7 +3595,7 @@ pub struct ProcessedProfileMedia {
     pub bytes: Vec<u8>,
     /// The STILL companion (frame 0, same ceiling), which the caller must pass as
     /// `avatar_bytes` / `banner_bytes`: it stays inside the pushed profile so old
-    /// clients and the guest thumb still see a face.
+    /// clients still see a face.
     pub still: Vec<u8>,
 }
 
@@ -3953,6 +3946,17 @@ pub fn join_room(room_code: String) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a stop waits for the aborted event loop to be dropped.
+const NODE_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Waits, bounded, for an aborted task to be gone. Called off the runtime (FRB's worker), with
+/// the node lock held: a panic here poisons that lock for the rest of the process, so the timer
+/// is built inside the runtime, never before `block_on` enters it.
+/// True when the task was gone within `limit`.
+fn wait_until_stopped(handle: tokio::task::JoinHandle<()>, limit: std::time::Duration) -> bool {
+    get_runtime().block_on(async move { tokio::time::timeout(limit, handle).await.is_ok() })
+}
+
 /// Stop the running node.
 #[frb]
 pub fn stop_node() -> Result<(), String> {
@@ -3963,9 +3967,17 @@ pub fn stop_node() -> Result<(), String> {
         *rx_guard = None;
     }
 
+    set_mint_master(None);
     match guard.take() {
         Some(state) => {
             state.handle.abort();
+            // Gone before this returns, so a start right after (a new engine taking over the node
+            // an earlier one left) never runs beside it on the relay or the stores.
+            if wait_until_stopped(state.handle, NODE_STOP_WAIT) {
+                hollow_log!("[HOLLOW] === Node stopped ===");
+            } else {
+                hollow_log!("[HOLLOW] === Node stop timed out: its event loop was still going ===");
+            }
             crate::node::media_budget::flush_now();
             Ok(())
         }
@@ -3986,6 +3998,9 @@ pub fn stop_node() -> Result<(), String> {
 /// receiver's auto-download gate. `poster_bytes` is a video's extracted first frame,
 /// re-encoded here into the FileHeader's small poster. `album` groups back-to-back
 /// sends into one rendered album; empty means none, a non-UUID is refused.
+/// Waits for the node to read the file: `true` = read, the caller may delete it (the
+/// composer deletes a voice recording); `false` = not read yet (the node stopped or 15 s
+/// passed), the caller must keep it.
 #[frb]
 pub fn send_file(
     peer_id: Option<String>,
@@ -3997,54 +4012,48 @@ pub fn send_file(
     vthumb: Option<VideoThumbRef>,
     override_width: Option<u32>,
     override_height: Option<u32>,
-    share_root_hash: Option<String>,
-    share_key_hex: Option<String>,
     is_voice: Option<bool>,
     poster_bytes: Option<Vec<u8>>,
     album: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let album = album.filter(|a| !a.is_empty());
     if album.as_deref().is_some_and(|a| !node::crypto_handler::is_album_id_shape(a)) {
         return Err("Invalid album id".to_string());
     }
     refuse_oversized_message(&message_text)?;
+    let peer = peer_id.filter(|id| !id.is_empty());
+    let context = match (&peer, &server_id, &channel_id) {
+        (Some(p), _, _) => p.clone(),
+        (None, Some(s), Some(c)) => format!("{s}:{c}"),
+        _ => return Err("This message could not be sent.".to_string()),
+    };
+    refuse_unminted_id(&message_id, &context)?;
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let state = guard.as_ref().ok_or("Node is not running")?;
 
-    let peer = peer_id.filter(|id| !id.is_empty());
-
-    let share_ref = match (share_root_hash, share_key_hex) {
-        (Some(rh), Some(k)) if !rh.is_empty() && !k.is_empty() => {
-            Some(node::ShareRef { root_hash: rh, key: k })
-        }
-        _ => None,
-    };
-
+    let cmd_tx = state.cmd_tx.clone();
+    drop(guard);
     let rt = get_runtime();
-    rt.block_on(
-        state
-            .cmd_tx
-            .send(node::NodeCommand::SendFile(Box::new(node::SendFilePayload {
-                peer_id: peer,
-                server_id,
-                channel_id,
-                file_path,
-                message_id,
-                message_text,
-                vthumb: vthumb.map(node::VideoThumbRef::from),
-                override_width,
-                override_height,
-                share_ref,
-                voice: is_voice.unwrap_or(false),
-                // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
-                poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
-                album,
-            }))),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
+    rt.block_on(node::file_handler::send_file_after_read(
+        &cmd_tx,
+        node::SendFilePayload {
+            peer_id: peer,
+            server_id,
+            channel_id,
+            file_path,
+            message_id,
+            message_text,
+            vthumb: vthumb.map(node::VideoThumbRef::from),
+            override_width,
+            override_height,
+            voice: is_voice.unwrap_or(false),
+            // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
+            poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
+            album,
+            read: None,
+        },
+    ))
 }
 
 /// Request file chunks from a specific peer.
@@ -4155,57 +4164,6 @@ pub fn webrtc_peer_disconnected(peer_id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Notify Rust that the DEDICATED Hollow Share data channel is open with a peer.
-///
-/// Tracked in its own set: Share runs a second, STUN-only peer connection so its
-/// bytes never ride the relay, and reporting it as a general channel would let Rust
-/// schedule Share chunks over the TURN-capable one.
-#[frb]
-pub fn webrtc_share_peer_connected(peer_id: String) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcSharePeerConnected { peer_id }))
-        .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
-}
-
-/// Notify Rust that the dedicated Hollow Share data channel has closed.
-#[frb]
-pub fn webrtc_share_peer_disconnected(peer_id: String) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcSharePeerDisconnected { peer_id }))
-        .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
-}
-
-/// Notify Rust that a Share chunk transfer failed on the Share data channel.
-/// Kept apart from [`webrtc_transfer_failed`], which also evicts the peer from the
-/// general set and drives the WS relay retry; neither applies to Share.
-#[frb]
-pub fn webrtc_share_transfer_failed(
-    transfer_id: String,
-    peer_id: String,
-    error: String,
-) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcShareTransferFailed {
-        transfer_id, peer_id, error,
-    }))
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
-}
-
 /// Send a WebRTC signaling message to a peer, routed through the WSS relay.
 #[frb]
 pub fn webrtc_send_signal(
@@ -4242,34 +4200,18 @@ pub fn webrtc_transfer_complete(
     drop(guard);
     let rt = get_runtime();
     rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcTransferComplete {
-        transfer_id, temp_path, sender_peer_id, kind, shard_index, chunk_index: 0,
+        transfer_id, temp_path, sender_peer_id, kind, shard_index,
     }))
     .map_err(|e| format!("Failed to send command: {e}"))?;
     Ok(())
 }
 
-/// Notify Rust that a WebRTC share-chunk transfer completed. Distinct from
-/// `webrtc_transfer_complete` because share chunks need a 32-bit chunk_index.
-#[frb]
-pub fn webrtc_share_chunk_complete(
-    transfer_id: String,
-    temp_path: String,
-    sender_peer_id: String,
-    chunk_index: u32,
-) -> Result<(), String> {
-    let node = get_node();
-    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
-    drop(guard);
-    let rt = get_runtime();
-    rt.block_on(cmd_tx.send(node::NodeCommand::WebRtcTransferComplete {
-        transfer_id, temp_path, sender_peer_id,
-        kind: "share_chunk".to_string(),
-        shard_index: 0,
-        chunk_index,
-    }))
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-    Ok(())
+/// The most bytes a data channel shard stream `transfer_id` from device `sender_peer_id`
+/// may declare: the shard our pull of it expects, else the shard send limit (HOL-SEC-270).
+/// Safe before the node starts.
+#[frb(sync)]
+pub fn webrtc_shard_stream_ceiling(transfer_id: String, sender_peer_id: String) -> u64 {
+    crate::node::vault_ops::shard_stream_ceiling(&transfer_id, &sender_peer_id)
 }
 
 /// Report bytes received so far on a WebRTC file stream; Rust shows them on the card of
@@ -4639,6 +4581,8 @@ pub enum PeekEndFfi {
     NotKept,
     Unavailable,
     Busy,
+    /// Pins: every id asked was answered (`missing` names the rest).
+    Done,
 }
 
 /// A peeked row's file card: never its id, content hash or a path, so nothing in the
@@ -4654,6 +4598,13 @@ pub struct PeekFileFfi {
     pub height: Option<u32>,
 }
 
+/// One reaction on a peeked row (shown read-only).
+pub struct PeekReactionFfi {
+    pub emoji: String,
+    pub peer_id: String,
+    pub added_at: i64,
+}
+
 /// A row shown from another member's copy, read-only. `sender_id` is the master.
 pub struct PeekRowFfi {
     pub sender_id: String,
@@ -4664,7 +4615,7 @@ pub struct PeekRowFfi {
     pub edited_at: Option<i64>,
     pub reply_to: Option<String>,
     pub album_id: Option<String>,
-    pub reactions: Vec<GuestReactionFfi>,
+    pub reactions: Vec<PeekReactionFfi>,
     pub file: Option<PeekFileFfi>,
     pub link_preview: Option<LinkPreviewRef>,
 }
@@ -4681,6 +4632,7 @@ fn peek_page_ffi(page: node::history_peek::PeekPage) -> NetworkEvent {
         PeekEnd::NotKept => (PeekEndFfi::NotKept, 0),
         PeekEnd::Unavailable => (PeekEndFfi::Unavailable, 0),
         PeekEnd::Busy { retry_ms } => (PeekEndFfi::Busy, retry_ms),
+        PeekEnd::Done => (PeekEndFfi::Done, 0),
     };
     let rows = page
         .rows
@@ -4694,7 +4646,7 @@ fn peek_page_ffi(page: node::history_peek::PeekPage) -> NetworkEvent {
             edited_at: r.edited_at,
             reply_to: r.reply_to,
             album_id: r.album_id,
-            reactions: r.reactions.into_iter().map(|x| GuestReactionFfi { emoji: x.emoji, peer_id: x.reactor, added_at: x.added_at }).collect(),
+            reactions: r.reactions.into_iter().map(|x| PeekReactionFfi { emoji: x.emoji, peer_id: x.reactor, added_at: x.added_at }).collect(),
             file: r.file.map(|f| match f {
                 PeekFile::Named { name, ext, mime, size, is_image, width, height } => PeekFileFfi { named: true, name, ext, mime, size, is_image, width, height },
                 PeekFile::Stub => PeekFileFfi { named: false, name: String::new(), ext: String::new(), mime: String::new(), size: 0, is_image: false, width: None, height: None },
@@ -4702,6 +4654,17 @@ fn peek_page_ffi(page: node::history_peek::PeekPage) -> NetworkEvent {
             link_preview: r.link_preview.map(LinkPreviewRef::from),
         })
         .collect();
+    if page.dir == PeekDir::Pinned {
+        return NetworkEvent::ChannelPinnedPage {
+            server_id: page.server_id,
+            channel_id: page.channel_id,
+            request: page.request,
+            rows,
+            missing: page.missing,
+            end,
+            retry_ms,
+        };
+    }
     let (next_ts, next_mid) = page.next.map_or((None, None), |(ts, mid)| (Some(ts), Some(mid)));
     NetworkEvent::ChannelOlderPage {
         server_id: page.server_id,
@@ -4729,6 +4692,20 @@ pub fn peek_channel_history(server_id: String, channel_id: String, request: u32,
     let from = from_ts.map(|ts| (ts, from_mid.unwrap_or_default()));
     get_runtime()
         .block_on(cmd_tx.send(node::NodeCommand::PeekChannelHistory { server_id, channel_id, request, dir, from }))
+        .map_err(|e| format!("Failed to send command: {e}"))
+}
+
+/// Show a channel's pinned posts this device lacks past its history window (T5b): page
+/// `page` (0 = the newest) of its unheld pins, 32 a page, chosen by the node from the pin
+/// set alone. `ChannelPinnedPage` events answer, naming `request`.
+#[frb]
+pub fn peek_pinned_messages(server_id: String, channel_id: String, request: u32, page: u8) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::PeekPinned { server_id, channel_id, request, page }))
         .map_err(|e| format!("Failed to send command: {e}"))
 }
 
@@ -4795,7 +4772,7 @@ mod link_preview_ffi_tests {
                 link_preview: Some(lp),
             })
             .collect();
-        node::NetworkEvent::ChannelOlderPage(Box::new(PeekPage { server_id: "s".into(), channel_id: "c".into(), request: 1, dir: PeekDir::Older, rows, next: None, end: PeekEnd::More }))
+        node::NetworkEvent::ChannelOlderPage(Box::new(PeekPage { server_id: "s".into(), channel_id: "c".into(), request: 1, dir: PeekDir::Older, rows, next: None, end: PeekEnd::More, missing: Vec::new() }))
     }
 
     /// T5: a peeked card's thumb crosses to Dart through the same conversion.
@@ -4883,7 +4860,6 @@ mod link_preview_ffi_tests {
                 server_id: String::new(),
                 channel_id: "c".into(),
                 video_thumb: None,
-                share_ref: None,
                 thumb_b64: Some(thumb),
             })
         };
@@ -5010,5 +4986,168 @@ mod tests_s6_landing {
         assert_eq!(s.state(), crate::node::blob_stream::State::Complete);
         assert_eq!(s.path(), done);
         crate::node::blob_stream::revoke_file("s6landing");
+    }
+}
+
+#[cfg(test)]
+mod http_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn an_http_runtime_that_cannot_start_returns_an_error_and_a_later_call_retries() {
+        static CELL: OnceLock<u32> = OnceLock::new();
+        static START: Mutex<()> = Mutex::new(());
+        let failed = built_once(&CELL, &START, || {
+            Err(std::io::Error::from_raw_os_error(24)) // EMFILE
+        });
+        assert!(failed.is_err(), "a failed start must come back as an error");
+        assert!(CELL.get().is_none(), "a failed start must not be kept");
+        assert_eq!(built_once(&CELL, &START, || Ok(7)).ok(), Some(&7));
+        assert_eq!(built_once(&CELL, &START, || Ok(8)).ok(), Some(&7), "built once");
+        assert!(get_http_runtime().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod node_stop_tests {
+    use super::*;
+
+    // Nov 25: the wait built its timer before `block_on` entered the runtime, panicked with the
+    // node lock held, and every later node call failed "Lock poisoned" (an Android engine taking
+    // over the node an earlier one left).
+    #[test]
+    fn the_stop_wait_runs_off_the_runtime_and_outlasts_the_aborted_task() {
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct MarkOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for MarkOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mark = MarkOnDrop(gone.clone());
+        let handle = get_runtime().spawn(async move {
+            let _mark = mark;
+            std::future::pending::<()>().await;
+        });
+        handle.abort();
+        assert!(wait_until_stopped(handle, std::time::Duration::from_secs(2)));
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_stop_wait_gives_up_at_its_limit() {
+        let handle = get_runtime().spawn(std::future::pending::<()>());
+        let started = std::time::Instant::now();
+        assert!(!wait_until_stopped(handle, std::time::Duration::from_millis(50)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    // stop_node returns only once the old loop is gone: a start right after (an Android engine
+    // taking over the node an earlier one left) never runs beside it.
+    #[test]
+    fn stop_node_returns_with_the_old_loop_already_dropped() {
+        let _serial = test_node_lock();
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct MarkOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for MarkOnDrop {
+            fn drop(&mut self) {
+                // Slow enough that an abort nobody waits for is still dropping at return.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mark = MarkOnDrop(gone.clone());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        install_test_node(cmd_tx, get_runtime().spawn(async move {
+            let _mark = mark;
+            std::future::pending::<()>().await;
+        }));
+        stop_node().expect("a node was running");
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(get_node().lock().unwrap().is_none());
+    }
+}
+
+/// Serializes the tests that put a stand-in node into the process-global slot.
+#[cfg(test)]
+pub(crate) fn test_node_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Puts a stand-in node (its command channel, its loop task) into the global slot.
+#[cfg(test)]
+pub(crate) fn install_test_node(
+    cmd_tx: mpsc::Sender<node::NodeCommand>,
+    handle: tokio::task::JoinHandle<()>,
+) {
+    *get_node().lock().unwrap_or_else(|e| e.into_inner()) = Some(NodeState {
+        local_peer_id: "test".to_string(),
+        cmd_tx,
+        handle,
+        olm_fingerprint: String::new(),
+    });
+}
+
+#[cfg(test)]
+mod tests_t7ip_leg_verdict {
+    // HOL-SEC-237: the FFI Dart builds every peer connection from.
+    #[test]
+    fn the_leg_verdict_fails_closed_and_reads_the_open_store() {
+        let _lock = super::super::storage::store_test_lock();
+        let friend = "12D3KooWFfiFriendAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let me = "12D3KooWFfiMeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(super::peer_leg_relay_only(me.into(), friend.into()), "no open store means relay-only");
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("ffi.db").to_string_lossy().to_string();
+        let store = crate::storage::MessageStore::open(&db, "pw").unwrap();
+        store.save_friend(friend, "accepted", "", 0).unwrap();
+        super::super::storage::set_test_store(store);
+        assert!(!super::peer_leg_relay_only(me.into(), friend.into()), "a friend is direct");
+        assert!(super::peer_leg_relay_only(me.into(), "12D3KooWFfiStrangerAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()));
+        super::super::storage::get_store().lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    // tmp7 item 16: who a relay without TURN strands, whatever the toggles say.
+    #[test]
+    fn trust_reads_the_open_store_and_no_toggle() {
+        let _lock = super::super::storage::store_test_lock();
+        let friend = "12D3KooWFfiTrustFriendAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let stranger = "12D3KooWFfiTrustStrangerAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let me = "12D3KooWFfiTrustMeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(!super::peer_leg_trusted(me.into(), friend.into()), "no open store means not trusted");
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("trust.db").to_string_lossy().to_string();
+        let store = crate::storage::MessageStore::open(&db, "pw").unwrap();
+        store.save_friend(friend, "accepted", "", 0).unwrap();
+        store.save_friend(stranger, "pending", "", 0).unwrap();
+        store.save_setting(crate::node::ice_privacy::DIRECT_NON_FRIENDS_KEY, "true").unwrap();
+        store.save_setting(crate::node::ice_privacy::ALWAYS_RELAY_KEY, "true").unwrap();
+        super::super::storage::set_test_store(store);
+        assert!(super::peer_leg_trusted(me.into(), friend.into()), "a friend, under Always relay too");
+        assert!(super::peer_leg_relay_only(me.into(), friend.into()), "while the leg itself is relayed");
+        assert!(!super::peer_leg_trusted(me.into(), stranger.into()), "a pending request is no friend");
+        super::super::storage::get_store().lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+#[cfg(test)]
+mod tests_t7_report_ack {
+    use super::wait_for_report_ack;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn only_an_ack_the_node_heard_counts_as_confirmed() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(true).unwrap();
+        assert!(wait_for_report_ack(rx, Duration::from_millis(50)).await);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(false).unwrap();
+        assert!(!wait_for_report_ack(rx, Duration::from_millis(50)).await, "told no");
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        drop(tx);
+        assert!(!wait_for_report_ack(rx, Duration::from_millis(50)).await, "the node went away");
+        let (_tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        assert!(!wait_for_report_ack(rx, Duration::from_millis(50)).await, "no answer in time");
     }
 }

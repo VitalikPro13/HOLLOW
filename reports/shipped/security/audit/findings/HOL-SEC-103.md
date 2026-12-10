@@ -11,6 +11,7 @@ Boundary:    TB-1 (relay peers)
 Traces to:   phase B re-check transport A-T20
 Attacker:    a room peer
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

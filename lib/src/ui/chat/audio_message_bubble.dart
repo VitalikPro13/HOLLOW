@@ -396,8 +396,7 @@ class _AudioMessageBubbleState extends ConsumerState<AudioMessageBubble> {
     final control = widget.status.control;
     final showDownload = idle &&
         widget.onDownload != null &&
-        (control == FileCardControl.download ||
-            control == FileCardControl.retry);
+        control == FileCardControl.download;
     // A request in flight holds the button's footprint with a spinner and takes
     // no taps; a queued or dead ask has nothing to press and the caption says
     // why.

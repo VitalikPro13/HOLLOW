@@ -81,6 +81,12 @@ void main() {
       for (final name in ['push_debug.log', 'push_lines.json']) {
         File('${dir.path}/$name').writeAsStringSync('names and previews');
       }
+      // A banner picture iOS never took: a friend's face.
+      bannerPictureDirOverride = '${dir.path}/pictures';
+      addTearDown(() => bannerPictureDirOverride = null);
+      File('${dir.path}/pictures/1_2.png')
+        ..createSync(recursive: true)
+        ..writeAsBytesSync([0x89, 0x50, 0x4E, 0x47]);
 
       await forgetPushRegistration(quiet: false)
           .timeout(const Duration(seconds: 2));

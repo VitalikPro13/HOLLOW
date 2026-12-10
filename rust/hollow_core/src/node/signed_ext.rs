@@ -264,7 +264,7 @@ mod w1_source_guards {
                     }
                 }
                 let call = &text[at..end];
-                if ["blob_pin", "blob_id", "msg_ext", "BlobRef", "signed_ext"].iter().any(|t| call.contains(t)) {
+                if ["blob_pin", "blob_id", "msg_ext", "BlobRef", "signed_ext", "held_ref", "HeldBlobRef", "held_blob"].iter().any(|t| call.contains(t)) {
                     hits.push(format!("{path}:{}", text[..at].lines().count()));
                 }
             }

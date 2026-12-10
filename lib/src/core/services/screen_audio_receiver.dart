@@ -1,7 +1,9 @@
 import 'dart:io';
-import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart';
 
 import 'mobile_screen_audio_renderer.dart';
+import 'recording_service.dart';
 import 'screen_audio_renderer.dart';
 
 /// Common interface for the platform receivers of screen-share audio.
@@ -27,20 +29,50 @@ abstract class ScreenAudioReceiver {
     }
     return _DesktopAdapter(ScreenAudioRenderer());
   }
+
+  /// Test seam: the desktop receiver around a stand-in renderer.
+  @visibleForTesting
+  factory ScreenAudioReceiver.desktopFor(ScreenAudioRenderer inner) =>
+      _DesktopAdapter(inner);
 }
 
 class _DesktopAdapter implements ScreenAudioReceiver {
   _DesktopAdapter(this._inner);
   final ScreenAudioRenderer _inner;
 
+  /// Names this share's sound to a running recording (macOS mixes it in).
+  late final String _recordingKey = 'share-${identityHashCode(this)}';
+
+  /// Silent until the share's level is attached, so a recording never hears
+  /// a share louder than we do (deafened, volume at 0).
+  double _gain = 0.0;
+
   @override
-  Future<bool> start() => _inner.start();
+  Future<bool> start() async {
+    final ok = await _inner.start();
+    if (!ok) RecordingService.instance.shareEnded(_recordingKey);
+    return ok;
+  }
+
   @override
-  void pushPacket(Uint8List packet) => _inner.pushPacket(packet);
+  void pushPacket(Uint8List packet) {
+    _inner.pushPacket(packet);
+    // Only what the helper plays, at the level it plays it.
+    if (!_inner.isActive || _gain <= 0) return;
+    RecordingService.instance.sharePacket(_recordingKey, packet, _gain);
+  }
+
   @override
-  Future<void> stop() => _inner.stop();
+  Future<void> stop() {
+    RecordingService.instance.shareEnded(_recordingKey);
+    return _inner.stop();
+  }
+
   @override
-  void setGain(double gain) => _inner.setGain(gain);
+  void setGain(double gain) {
+    _gain = gain.isNaN ? 0.0 : gain.clamp(0.0, 1.0).toDouble();
+    _inner.setGain(gain);
+  }
 }
 
 class _MobileAdapter implements ScreenAudioReceiver {

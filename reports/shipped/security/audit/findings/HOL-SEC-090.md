@@ -13,6 +13,7 @@ Boundary:    TB-4 (server members)
 Traces to:   C-18; HOL-SEC-040 (J3, the rejoin re-announce)
 Attacker:    a server member who cannot see the channel
 Found:       2026-10-02 (phase B re-check, media A-MED-03 note; decision D4)
+Affected:    every release with restricted voice channels through 0.11.1
 ```
 
 ## Description

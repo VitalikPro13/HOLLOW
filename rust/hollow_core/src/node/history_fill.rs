@@ -23,6 +23,12 @@ const UP_REPEAT: Duration = Duration::from_millis(500);
 const FLUSH_TAILS: Duration = Duration::from_millis(300);
 /// How often a server's channels are read again for what they need.
 const RESCAN: Duration = Duration::from_secs(5);
+/// A channel's "Loading older messages" line ends once nothing of its server landed for
+/// this long while no fill of it is in flight: a stalled fill stops saying it loads.
+pub(crate) const LINE_STALL: Duration = Duration::from_secs(15);
+/// How often live lines are checked for an end no page reported: each check reads every
+/// live line's hole, and a joiner holds one line per channel for the whole fill.
+pub(crate) const LINE_SWEEP: Duration = Duration::from_secs(1);
 
 /// Between one background page landing and the next ask of that server: a 200-row page
 /// costs about 100 ms end to end in a debug node (T0), so the fill takes at most about
@@ -90,6 +96,39 @@ pub(crate) enum Urgency {
 /// What batched completions say: the server and how many rows came in.
 pub(crate) type Completion = (String, u32);
 
+/// What one channel's "Loading older messages" line says while its newest-first fill
+/// runs. Local state only: a peer's `total` never enters it, so no holder can make the
+/// line jump or stall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FillLine {
+    /// Rows this device took in since the line began; duplicates never count.
+    pub(crate) rows: u32,
+    /// How far the fill came down its span, 0 to 1, never lower than before;
+    /// `None` when no lowest point is known.
+    pub(crate) reached: Option<f64>,
+    /// The fill ended or stalled: the line goes.
+    pub(crate) done: bool,
+}
+
+struct LineState {
+    rows: u32,
+    /// The hole's top when the line began.
+    top: i64,
+    /// The highest point the fill stops at, if known.
+    bottom: Option<i64>,
+    reached: Option<f64>,
+    at: Instant,
+}
+
+/// The share of `top..bottom` lying above `below` (the hole's top now), clamped: an
+/// eager hole (`i64::MAX`) has come down nothing.
+fn span_reached(top: i64, bottom: Option<i64>, below: i64) -> Option<f64> {
+    let bottom = bottom.filter(|b| *b < top)?;
+    let span = i128::from(top) - i128::from(bottom);
+    let down = i128::from(top) - i128::from(below);
+    Some((down as f64 / span as f64).clamp(0.0, 1.0))
+}
+
 #[derive(Default)]
 struct ServerFill {
     /// In CRDT order.
@@ -125,6 +164,8 @@ pub(crate) struct HistoryFill {
     /// it holds every post sent before our leaf, and as our own identity no tail or S1
     /// ask ever reaches it.
     welcomer_owed: HashMap<Key, String>,
+    lines: HashMap<Key, LineState>,
+    line_swept: Option<Instant>,
 }
 
 /// Inputs of one tick; the module reads no global state.
@@ -292,6 +333,71 @@ impl HistoryFill {
         out
     }
 
+    /// A descending page of `cid` landed `new_rows` new rows of the `served` it carried;
+    /// `below` = the hole's top after it (`None` = no hole left: the fill ended). `span`
+    /// gives a new line's (top, lowest point), read only when the line begins. `None` =
+    /// no line to show (an empty page with none under way).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn line_page(
+        &mut self,
+        sid: &str,
+        cid: &str,
+        served: usize,
+        new_rows: u32,
+        below: Option<i64>,
+        span: impl FnOnce() -> (i64, Option<i64>),
+        now: Instant,
+    ) -> Option<FillLine> {
+        let key = (sid.to_string(), cid.to_string());
+        if !self.lines.contains_key(&key) {
+            if served == 0 {
+                return None;
+            }
+            let (top, bottom) = span();
+            self.lines.insert(key.clone(), LineState { rows: 0, top, bottom, reached: span_reached(top, bottom, top), at: now });
+        }
+        let line = self.lines.get_mut(&key)?;
+        line.rows = line.rows.saturating_add(new_rows);
+        line.at = now;
+        let Some(below) = below else {
+            let line = self.lines.remove(&key)?;
+            return Some(FillLine { rows: line.rows, reached: line.reached.map(|_| 1.0), done: true });
+        };
+        let here = span_reached(line.top, line.bottom, below);
+        line.reached = match (line.reached, here) {
+            (Some(was), Some(here)) => Some(was.max(here)),
+            (was, here) => was.or(here),
+        };
+        Some(FillLine { rows: line.rows, reached: line.reached, done: false })
+    }
+
+    /// Lines whose fill ended with no page saying so: the hole closed another way, or
+    /// nothing of the server landed for [`LINE_STALL`] while no fill of the channel was
+    /// in flight. Looks at most once per [`LINE_SWEEP`].
+    pub(crate) fn lines_ended(
+        &mut self,
+        now: Instant,
+        hole_open: &dyn Fn(&str, &str) -> bool,
+        in_flight: &dyn Fn(&str, &str) -> bool,
+    ) -> Vec<(String, String, FillLine)> {
+        if self.line_swept.is_some_and(|at| now.saturating_duration_since(at) < LINE_SWEEP) {
+            return Vec::new();
+        }
+        self.line_swept = Some(now);
+        let servers = &self.servers;
+        let ended: Vec<Key> = self
+            .lines
+            .iter()
+            .filter(|((sid, cid), line)| {
+                let last = servers.get(sid).and_then(|s| s.last_page).map_or(line.at, |at| at.max(line.at));
+                let stalled = !in_flight(sid, cid) && now.saturating_duration_since(last) >= LINE_STALL;
+                stalled || !hole_open(sid, cid)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.end_lines(ended)
+    }
+
     /// The relay session ended: every server is read again once its room is back.
     pub(crate) fn went_away(&mut self) {
         for s in self.servers.values_mut() {
@@ -300,16 +406,28 @@ impl HistoryFill {
         }
     }
 
-    /// Keep state only for the servers we still hold (left and deleted ones go).
-    pub(crate) fn retain_servers(&mut self, held: &[String]) {
+    /// Keep state only for the servers we still hold (left and deleted ones go). Returns
+    /// the lines that go with them, ended, so the screen stops saying they load.
+    pub(crate) fn retain_servers(&mut self, held: &[String]) -> Vec<(String, String, FillLine)> {
         self.servers.retain(|sid, _| held.contains(sid));
         self.joined_here.retain(|sid| held.contains(sid));
         self.up.retain(|(sid, _), _| held.contains(sid));
         self.catch_first.retain(|(sid, _), _| held.contains(sid));
         self.welcomer_owed.retain(|(sid, _), _| held.contains(sid));
+        let gone: Vec<Key> = self.lines.keys().filter(|(sid, _)| !held.contains(sid)).cloned().collect();
         if self.focus.as_ref().is_some_and(|(sid, _)| !held.contains(sid)) {
             self.focus = None;
         }
+        self.end_lines(gone)
+    }
+
+    fn end_lines(&mut self, keys: Vec<Key>) -> Vec<(String, String, FillLine)> {
+        keys.into_iter()
+            .filter_map(|key| {
+                let line = self.lines.remove(&key)?;
+                Some((key.0, key.1, FillLine { rows: line.rows, reached: line.reached, done: true }))
+            })
+            .collect()
     }
 
     /// One tick: the asks to send now, in priority order.
@@ -767,5 +885,117 @@ mod tests {
         assert!(h.scans_due(now, &|_| true, &held).is_empty());
         h.went_away();
         assert_eq!(h.scans_due(now, &|_| true, &held), held);
+    }
+
+    // e15-fillbar
+    fn page(h: &mut HistoryFill, served: usize, new_rows: u32, below: Option<i64>, now: Instant) -> Option<FillLine> {
+        h.line_page("s", "c", served, new_rows, below, || panic!("a line under way read its span again"), now)
+    }
+
+    #[test]
+    fn a_fill_line_counts_new_rows_and_comes_down_its_span() {
+        let mut h = HistoryFill::default();
+        let now = Instant::now();
+        let first = h.line_page("s", "c", 200, 200, Some(9_000), || (10_000, Some(0)), now);
+        assert_eq!(first, Some(FillLine { rows: 200, reached: Some(0.1), done: false }));
+        let next = page(&mut h, 200, 150, Some(5_000), now);
+        assert_eq!(next, Some(FillLine { rows: 350, reached: Some(0.5), done: false }), "rows add up and the span is read once");
+    }
+
+    #[test]
+    fn rows_a_page_brought_again_never_count() {
+        let mut h = HistoryFill::default();
+        let now = Instant::now();
+        h.line_page("s", "c", 100, 100, Some(9_000), || (10_000, Some(0)), now);
+        assert_eq!(page(&mut h, 100, 0, Some(9_000), now).map(|l| l.rows), Some(100), "a page of rows already held counted");
+    }
+
+    #[test]
+    fn a_fill_line_never_goes_backwards() {
+        let mut h = HistoryFill::default();
+        let now = Instant::now();
+        h.line_page("s", "c", 10, 10, Some(4_000), || (10_000, Some(0)), now);
+        assert_eq!(page(&mut h, 10, 10, Some(8_000), now).and_then(|l| l.reached), Some(0.6), "a higher top moved the line back");
+        assert_eq!(page(&mut h, 10, 10, Some(i64::MAX), now).and_then(|l| l.reached), Some(0.6), "an eager top moved the line back");
+        assert_eq!(page(&mut h, 10, 10, Some(-5_000), now).and_then(|l| l.reached), Some(1.0), "a top below the span passed the end");
+    }
+
+    #[test]
+    fn no_lowest_point_means_no_fraction() {
+        let mut h = HistoryFill::default();
+        let now = Instant::now();
+        let line = h.line_page("s", "c", 10, 10, Some(9_000), || (10_000, None), now);
+        assert_eq!(line, Some(FillLine { rows: 10, reached: None, done: false }));
+        let mut h = HistoryFill::default();
+        let line = h.line_page("s", "c", 10, 10, Some(9_000), || (10_000, Some(10_000)), now);
+        assert_eq!(line.and_then(|l| l.reached), None, "a lowest point at the top is no span");
+        let mut h = HistoryFill::default();
+        let line = h.line_page("s", "c", 10, 10, Some(i64::MAX), || (10_000, Some(0)), now);
+        assert_eq!(line.and_then(|l| l.reached), Some(0.0), "an eager hole came down some way");
+    }
+
+    #[test]
+    fn an_empty_page_starts_no_line_and_a_closed_hole_ends_it() {
+        let mut h = HistoryFill::default();
+        let now = Instant::now();
+        assert_eq!(h.line_page("s", "c", 0, 0, Some(9_000), || (10_000, Some(0)), now), None);
+        h.line_page("s", "c", 5, 5, Some(9_000), || (10_000, Some(0)), now);
+        assert_eq!(page(&mut h, 3, 3, None, now), Some(FillLine { rows: 8, reached: Some(1.0), done: true }));
+        let again = h.line_page("s", "c", 4, 4, Some(9_500), || (9_800, None), now);
+        assert_eq!(again, Some(FillLine { rows: 4, reached: None, done: false }), "the next fill starts afresh");
+    }
+
+    /// `lines_ended` with its once-a-second gate open.
+    fn sweep(h: &mut HistoryFill, now: Instant, open: &dyn Fn(&str, &str) -> bool, flight: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String, FillLine)> {
+        h.line_swept = None;
+        h.lines_ended(now, open, flight)
+    }
+
+    #[test]
+    fn a_stalled_or_closed_fill_ends_its_line() {
+        let mut h = HistoryFill::default();
+        let now = Instant::now();
+        h.line_page("s", "c", 5, 5, Some(9_000), || (10_000, Some(0)), now);
+        let open = |_: &str, _: &str| true;
+        let idle = |_: &str, _: &str| false;
+        assert!(sweep(&mut h, now + LINE_STALL - Duration::from_millis(1), &open, &idle).is_empty(), "ended before the stall");
+        assert!(sweep(&mut h, now + LINE_STALL, &open, &|_, _| true).is_empty(), "a fill in flight ended");
+        h.landed("s", 1, Urgency::Background, now + Duration::from_secs(10));
+        assert!(sweep(&mut h, now + LINE_STALL, &open, &idle).is_empty(), "the server's fill went on, yet the line ended");
+        let ended = sweep(&mut h, now + Duration::from_secs(10) + LINE_STALL, &open, &idle);
+        assert_eq!(ended, vec![("s".to_string(), "c".to_string(), FillLine { rows: 5, reached: Some(0.1), done: true })]);
+        h.line_page("s", "c", 5, 5, Some(9_000), || (10_000, Some(0)), now);
+        assert_eq!(sweep(&mut h, now, &|_, _| false, &|_, _| true).len(), 1, "a hole closed another way kept its line");
+        assert!(sweep(&mut h, now, &|_, _| false, &|_, _| true).is_empty(), "an ended line ended twice");
+    }
+
+    #[test]
+    fn live_lines_are_swept_at_most_once_a_second() {
+        let mut h = HistoryFill::default();
+        let now = Instant::now();
+        h.line_page("s", "c", 5, 5, Some(9_000), || (10_000, Some(0)), now);
+        let reads = std::cell::Cell::new(0);
+        let closed = |_: &str, _: &str| {
+            reads.set(reads.get() + 1);
+            false
+        };
+        let busy = |_: &str, _: &str| true;
+        assert_eq!(h.lines_ended(now, &|_, _| true, &busy), vec![], "an open hole in flight ended");
+        assert!(h.lines_ended(now + LINE_SWEEP - Duration::from_millis(1), &closed, &busy).is_empty(), "swept again within the second");
+        assert_eq!(reads.get(), 0, "the store was read between sweeps");
+        assert_eq!(h.lines_ended(now + LINE_SWEEP, &closed, &busy).len(), 1, "the next sweep missed the closed hole");
+    }
+
+    #[test]
+    fn a_server_no_longer_held_ends_its_lines() {
+        let mut h = HistoryFill::default();
+        let now = Instant::now();
+        h.line_page("kept", "c", 5, 5, Some(9_000), || (10_000, Some(0)), now);
+        h.line_page("gone", "a", 7, 7, Some(9_000), || (10_000, None), now);
+        let ended = h.retain_servers(&["kept".to_string()]);
+        assert_eq!(ended, vec![("gone".to_string(), "a".to_string(), FillLine { rows: 7, reached: None, done: true })], "a left server's line stayed on screen");
+        assert!(h.retain_servers(&["kept".to_string()]).is_empty(), "a held server's line ended, or one ended twice");
+        let kept = h.line_page("kept", "c", 1, 1, Some(8_000), || panic!("the kept line began again"), now);
+        assert_eq!(kept.map(|l| l.rows), Some(6), "the kept line was touched");
     }
 }

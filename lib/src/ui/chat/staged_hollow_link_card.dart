@@ -2,17 +2,14 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
-import 'package:hollow/src/rust/api/share.dart' as share_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
-import 'package:hollow/src/ui/share/share_card.dart';
 
-class StagedHollowLinkCard extends ConsumerStatefulWidget {
+class StagedHollowLinkCard extends ConsumerWidget {
   final HollowLink link;
   final VoidCallback onDismiss;
 
@@ -23,53 +20,10 @@ class StagedHollowLinkCard extends ConsumerStatefulWidget {
   });
 
   @override
-  ConsumerState<StagedHollowLinkCard> createState() =>
-      _StagedHollowLinkCardState();
-}
-
-class _StagedHollowLinkCardState extends ConsumerState<StagedHollowLinkCard> {
-  bool _shareValid = true;
-  String? _shareRootHash;
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.link.type == HollowLinkType.share) {
-      _validateShareLink();
-    }
-  }
-
-  @override
-  void didUpdateWidget(StagedHollowLinkCard old) {
-    super.didUpdateWidget(old);
-    if (old.link.fullUrl != widget.link.fullUrl &&
-        widget.link.type == HollowLinkType.share) {
-      _shareValid = true;
-      _shareRootHash = null;
-      _validateShareLink();
-    }
-  }
-
-  Future<void> _validateShareLink() async {
-    try {
-      final info =
-          await share_api.shareDecodeLink(link: widget.link.fullUrl);
-      if (mounted) {
-        setState(() {
-          _shareValid = true;
-          _shareRootHash = info.rootHash;
-        });
-      }
-    } catch (_) {
-      if (mounted) setState(() => _shareValid = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     // With no shop surface a pasted redeem link stays plain text: the composer
     // must not name a shop it is not showing.
-    if (widget.link.type == HollowLinkType.redeem &&
+    if (link.type == HollowLinkType.redeem &&
         !ref.watch(shopAvailableProvider)) {
       return const SizedBox.shrink();
     }
@@ -81,37 +35,11 @@ class _StagedHollowLinkCardState extends ConsumerState<StagedHollowLinkCard> {
     final Color subtitleColor;
     final IconData icon;
 
-    switch (widget.link.type) {
-      case HollowLinkType.share:
-        icon = LucideIcons.share2;
-        if (!_shareValid) {
-          title = 'Invalid Share Link';
-          subtitle = 'This link could not be decoded';
-          subtitleColor = hollow.error;
-        } else {
-          final shares = ref.watch(shareTabProvider);
-          final existing = _shareRootHash != null
-              ? shares
-                  .where((s) => s.rootHash == _shareRootHash)
-                  .firstOrNull
-              : shares
-                  .where((s) => s.shareLink == widget.link.fullUrl)
-                  .firstOrNull;
-          if (existing != null) {
-            title = existing.fileName;
-            subtitle =
-                '${ShareCard.formatSize(existing.totalSize)}  ·  ${existing.chunksTotal} chunks  ·  In your shares';
-            subtitleColor = hollow.success;
-          } else {
-            title = 'Hollow Share';
-            subtitle = 'Valid share link';
-            subtitleColor = hollow.textSecondary;
-          }
-        }
+    switch (link.type) {
       case HollowLinkType.serverInvite:
         icon = LucideIcons.server;
         final servers = ref.watch(serverListProvider);
-        final serverInfo = servers[widget.link.id];
+        final serverInfo = servers[link.id];
         if (serverInfo != null) {
           title = serverInfo.name;
           subtitle =
@@ -125,17 +53,17 @@ class _StagedHollowLinkCardState extends ConsumerState<StagedHollowLinkCard> {
       case HollowLinkType.roomInvite:
         icon = LucideIcons.messageCircle;
         title = 'Room invite';
-        subtitle = 'Room: ${widget.link.id}';
+        subtitle = 'Room: ${link.id}';
         subtitleColor = hollow.textSecondary;
       case HollowLinkType.recovery:
         icon = LucideIcons.lifeBuoy;
         title = 'Recovery pool invite';
-        subtitle = 'Server: ${widget.link.id}';
+        subtitle = 'Server: ${link.id}';
         subtitleColor = hollow.textSecondary;
       case HollowLinkType.conference:
         icon = LucideIcons.video;
         title = 'Conference invite';
-        subtitle = 'Meeting: ${widget.link.id}';
+        subtitle = 'Meeting: ${link.id}';
         subtitleColor = hollow.textSecondary;
       case HollowLinkType.redeem:
         icon = LucideIcons.gift;
@@ -154,9 +82,7 @@ class _StagedHollowLinkCardState extends ConsumerState<StagedHollowLinkCard> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Icon(icon,
-              color: _shareValid ? hollow.textSecondary : hollow.error,
-              size: 20),
+          Icon(icon, color: hollow.textSecondary, size: 20),
           const SizedBox(width: HollowSpacing.md),
           Expanded(
             child: Column(
@@ -166,9 +92,7 @@ class _StagedHollowLinkCardState extends ConsumerState<StagedHollowLinkCard> {
                 Text(
                   title,
                   style: HollowTypography.label.copyWith(
-                    color: _shareValid
-                        ? hollow.textPrimary
-                        : hollow.error,
+                    color: hollow.textPrimary,
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -185,7 +109,7 @@ class _StagedHollowLinkCardState extends ConsumerState<StagedHollowLinkCard> {
             ),
           ),
           HollowPressable(
-            onTap: widget.onDismiss,
+            onTap: onDismiss,
             semanticLabel: 'Remove link preview',
             padding: const EdgeInsets.all(HollowSpacing.xs),
             child:

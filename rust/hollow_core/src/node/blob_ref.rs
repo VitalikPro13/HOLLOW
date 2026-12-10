@@ -251,11 +251,13 @@ fn mark_node_only(store: &crate::storage::MessageStore, fid: &str) {
 }
 
 /// Which carrier brought a ref: a header's card over the send limit landed BECAUSE of its ref
-/// (the size gate's exemption), a synced card landed whatever it carried.
+/// (the size gate's exemption), a synced card landed whatever it carried, a held one is a
+/// 0.15 copy judged as a synced card's and bound, marked and erased in one write.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Carrier {
     Header,
     Synced,
+    Held,
 }
 
 /// The identity a sender device speaks for when it supplies a ref, if it may supply one at all:
@@ -346,12 +348,16 @@ fn ingest_refused(
     if carrier == Carrier::Header {
         mark_node_only(store, fid);
     }
-    let (Ok(json), Some(pin)) = (serde_json::to_string(r), r.pin()) else { return Some("unwritable") };
+    let (Some(json), Some(pin)) = (ref_json(r), r.pin()) else { return Some("unwritable") };
     let bind = crate::storage::messages::BlobBind {
         fid, json: &json, size: r.size, mid: &mid, author: &row.sender_id,
         pin: &pin, local_master, from_author: identity == author,
     };
-    match store.set_file_blob(&bind) {
+    let bound = match carrier {
+        Carrier::Held => store.bind_held_blob_ref(&bind, super::file_transfer::DEFAULT_MAX_FILE_SIZE),
+        Carrier::Header | Carrier::Synced => store.set_file_blob(&bind),
+    };
+    match bound {
         Ok(true) => {
             if carrier == Carrier::Synced {
                 mark_node_only(store, fid);
@@ -359,8 +365,73 @@ fn ingest_refused(
             None
         }
         Ok(false) => Some("it binds to no row the author signed, or one is held"),
-        Err(_) => Some("the store refused it"),
+        Err(_) => Some(STORE_REFUSED),
     }
+}
+
+/// Why [`ingest_refused`] failed when the fault was the store's, not the ref's.
+const STORE_REFUSED: &str = "the store refused it";
+
+/// `r` as JSON in a buffer sized to it before the first byte is written and wiped when
+/// dropped: it carries the file's key.
+pub(crate) fn ref_json(r: &BlobRef) -> Option<Zeroizing<String>> {
+    let mut bytes = crate::crypto::wiped::sized_json(r).ok()?;
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(json) => Some(Zeroizing::new(json)),
+        Err(e) => {
+            drop(Zeroizing::new(e.into_bytes()));
+            None
+        }
+    }
+}
+
+/// What [`ingest_held_refs`] did with the refs 0.15 kept: bound, or dropped.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeldOutcome {
+    pub bound: usize,
+    pub dropped: usize,
+}
+
+/// The refs 0.15 (W2) kept opaque on node-pinned DM cards, judged ONCE through the rules a
+/// DM sync card's ref meets live (shape and personal scope, the committed file id and size, a
+/// supplier the author's or our own roster counts now, the author's own v4 row pinning it),
+/// so 0.15's node-pinned mark grants nothing. A ref that fails is dropped, never kept for a
+/// later try; every held ref is erased once judged. Run after the resolver and our roster warm.
+pub(crate) fn ingest_held_refs(store: &crate::storage::MessageStore, local_master: &str) -> HeldOutcome {
+    let mut out = HeldOutcome::default();
+    for (fid, json, from) in store.held_blob_refs() {
+        match held_ref_refused(store, local_master, &fid, &json, &from) {
+            // Its bind erased the held copy in the same write.
+            None => out.bound += 1,
+            Some(STORE_REFUSED) => {
+                hollow_log!("[HOLLOW-STORAGE] A held 0.15 blob ref for {fid} was not judged; judged again at the next start");
+            }
+            Some(why) => {
+                out.dropped += 1;
+                hollow_log!("[HOLLOW-SECURITY] DROPPED a held 0.15 blob ref for {fid}: {why}");
+                if store.clear_held_blob_ref(&fid).is_err() {
+                    hollow_log!("[HOLLOW-STORAGE] A held 0.15 blob ref for {fid} was not erased; judged again at the next start");
+                }
+            }
+        }
+    }
+    out
+}
+
+fn held_ref_refused(
+    store: &crate::storage::MessageStore,
+    local_master: &str,
+    fid: &str,
+    json: &str,
+    from: &str,
+) -> Option<&'static str> {
+    let mut de = serde_json::Deserializer::from_str(json);
+    let Ok(Some(r)) = lenient(&mut de) else { return Some("not a well-shaped ref") };
+    if de.end().is_err() {
+        return Some("not a well-shaped ref");
+    }
+    let Some(row) = store.get_file_metadata(fid).ok().flatten() else { return Some("no card holds it") };
+    ingest_refused(store, local_master, from, fid, row.context_type != "dm", row.size_bytes, &r, true, Carrier::Held)
 }
 
 /// The ref we hold for `fid`, only while it still binds: shaped, not dead, the file not
@@ -424,4 +495,4 @@ pub(crate) fn serve_for(
 
 #[cfg(test)]
 #[path = "blob_ref_tests.rs"]
-mod tests;
+pub(crate) mod tests;

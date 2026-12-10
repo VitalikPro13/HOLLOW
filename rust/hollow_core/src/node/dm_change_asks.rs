@@ -14,6 +14,10 @@ use super::types::{ChangeEcho, GapDay, GapDigest, RowCursor};
 /// Change compares a responder answers per (asker device, conversation) a window: a
 /// full continuation chain plus a few routine asks (review N1).
 pub(crate) const DM_COMPARE_BUDGET: usize = DM_CHAIN_MAX + 8;
+/// Change compares a responder answers per asker device a window, over every
+/// conversation: two full sibling asks, so a sibling naming many conversations never
+/// multiplies the per-conversation budget (the channel side's per-device total).
+pub(crate) const DM_DEVICE_COMPARE_BUDGET: usize = 2 * DM_SIBLING_COMPARE_MAX;
 const COMPARE_WINDOW: Duration = Duration::from_secs(60);
 /// Keys of the budget map and of the sent records.
 pub(crate) const DM_KEYS_MAX: usize = 4_096;
@@ -38,8 +42,37 @@ pub(crate) const DM_SIBLING_COMPARE_MAX: usize = 128;
 /// A continuation waits this long for the rest of an ask's part pages.
 pub(crate) const DM_CONTINUE_AFTER: Duration = Duration::from_secs(2);
 const WANTED_MAX: usize = 256;
+/// Pages one ask of ours may bring (HOL-SEC-259): a routine answer's gap, main and change
+/// pages and a change part parked until the responder's keys are fresh.
+pub(crate) const DM_PAGES_PER_ASK: u32 = 4;
+/// Pages a device may hold credit for at once, however often we ask it.
+pub(crate) const DM_PAGE_CREDITS_MAX: u32 = 16;
+/// How long an ask's credit stands: an answer queued for an Olm session comes late.
+pub(crate) const DM_PAGE_ASK_TTL: Duration = Duration::from_secs(30 * 60);
+/// Next pages we ask one friend IDENTITY for a window, over all its devices: a chain
+/// longer than this waits for the window, so what its pages cost us to verify is paced by
+/// our own asks (HOL-SEC-259).
+pub(crate) const DM_PAGES_PER_WINDOW: usize = 24;
+pub(crate) const DM_PAGE_WINDOW: Duration = Duration::from_secs(60);
+/// Next-page asks one device may have waiting for the window.
+const DM_HELD_PER_DEVICE: usize = DM_PAGES_PER_ASK as usize;
 
 type Key = (String, String);
+
+/// The DM pages one device may still send us (HOL-SEC-259).
+#[derive(Debug, Default)]
+pub(crate) struct PageCredit {
+    credits: u32,
+    granted_at: Option<Instant>,
+}
+
+/// A next-page ask of ours waiting for its identity's window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldPage {
+    pub(crate) since: i64,
+    pub(crate) both: bool,
+    at: Instant,
+}
 
 /// Which compare a page answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -435,6 +468,16 @@ impl<V, const CAP: usize> FairMap<V, CAP> {
 pub(crate) struct DmChangeAsks {
     nonce: u64,
     budget: FairMap<Vec<Instant>, DM_KEYS_MAX>,
+    /// Keyed (device, ""): one asker device's compares over every conversation.
+    per_device: FairMap<Vec<Instant>, DM_KEYS_MAX>,
+    /// Keyed (device, ""): the DM pages we asked a device for (asker side).
+    pages: FairMap<PageCredit, DM_KEYS_MAX>,
+    /// Keyed (identity, ""): the next-page asks we sent a friend identity this window.
+    next_asks: FairMap<Vec<Instant>, DM_KEYS_MAX>,
+    /// Keyed (device, ""): next-page asks waiting for their identity's window.
+    held: FairMap<Vec<HeldPage>, DM_KEYS_MAX>,
+    /// Keyed (device, ""): when we last asked our own sibling device for DM pages.
+    sibling_asked: FairMap<Instant, DM_KEYS_MAX>,
     answers: FairMap<ParkedAnswer, DM_PARKED_MAX>,
     asks: FairMap<ParkedAsk, DM_PARKED_MAX>,
     sent: FairMap<DmSent, DM_KEYS_MAX>,
@@ -463,13 +506,116 @@ impl DmChangeAsks {
     /// counts it). A full map drops the first key of the asker identity holding the
     /// most, so a newcomer is always served.
     pub(crate) fn allow(&mut self, device: &str, convo: &str, now: Instant) -> bool {
+        let across = self.per_device.get_or_insert_with(key(device, ""), Vec::new);
+        across.retain(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW);
+        if across.len() >= DM_DEVICE_COMPARE_BUDGET {
+            return false;
+        }
         let stamps = self.budget.get_or_insert_with(key(device, convo), Vec::new);
         stamps.retain(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW);
         if stamps.len() >= DM_COMPARE_BUDGET {
             return false;
         }
         stamps.push(now);
+        if let Some(across) = self.per_device.get_mut(&key(device, "")) {
+            across.push(now);
+        }
         true
+    }
+
+    /// We sent `device` a DM sync ask: it may answer with up to `n` more pages.
+    pub(crate) fn grant_pages(&mut self, device: &str, n: u32, now: Instant) {
+        let c = self.pages.get_or_insert_with(key(device, ""), PageCredit::default);
+        if c.granted_at.is_none_or(|at| now.saturating_duration_since(at) >= DM_PAGE_ASK_TTL) {
+            c.credits = 0;
+        }
+        c.credits = c.credits.saturating_add(n).min(DM_PAGE_CREDITS_MAX);
+        c.granted_at = Some(now);
+    }
+
+    /// Whether a `DmSyncBatch` from `device` may land (and spends its credit): only an
+    /// answer to an ask of ours. Credit alone decides, so an answer we asked for is never
+    /// refused; what a friend may cost us is bounded where we ask ([`Self::next_page`]).
+    /// A device we never asked writes nothing here.
+    pub(crate) fn admit_page(&mut self, device: &str, now: Instant) -> bool {
+        let Some(c) = self.pages.get_mut(&key(device, "")) else { return false };
+        if c.granted_at.is_none_or(|at| now.saturating_duration_since(at) >= DM_PAGE_ASK_TTL) {
+            c.credits = 0;
+        }
+        if c.credits == 0 {
+            return false;
+        }
+        c.credits -= 1;
+        true
+    }
+
+    /// We sent our sibling `device` a DM backfill ask or next page: its pages may land for
+    /// [`DM_PAGE_ASK_TTL`]. One ask serves every conversation the sibling holds, so the
+    /// window is a time, never a page count.
+    pub(crate) fn grant_sibling(&mut self, device: &str, now: Instant) {
+        self.sibling_asked.insert(key(device, ""), now);
+    }
+
+    /// Whether a `DmSiblingSyncBatch` from `device` answers an ask of ours still standing.
+    pub(crate) fn admit_sibling_page(&self, device: &str, now: Instant) -> bool {
+        self.sibling_asked.get(&key(device, "")).is_some_and(|at| now.saturating_duration_since(*at) < DM_PAGE_ASK_TTL)
+    }
+
+    /// Whether `device`'s identity may be sent another next-page ask this window (and
+    /// counts it); nothing counted when not.
+    fn next_ask_fits(&mut self, device: &str, now: Instant) -> bool {
+        let sent = self.next_asks.get_or_insert_with(key(&super::resolver::resolve(device), ""), Vec::new);
+        sent.retain(|t| now.saturating_duration_since(*t) < DM_PAGE_WINDOW);
+        if sent.len() >= DM_PAGES_PER_WINDOW {
+            return false;
+        }
+        sent.push(now);
+        true
+    }
+
+    /// Our next-page ask to `device` since `since`: true = send it now (its page is
+    /// credited), false = it waits for the identity's window ([`Self::due_next_pages`]).
+    pub(crate) fn next_page(&mut self, device: &str, since: i64, both: bool, now: Instant) -> bool {
+        if self.next_ask_fits(device, now) {
+            self.grant_pages(device, 1, now);
+            return true;
+        }
+        let held = self.held.get_or_insert_with(key(device, ""), Vec::new);
+        if !held.iter().any(|h| h.since == since && h.both == both) {
+            if held.len() >= DM_HELD_PER_DEVICE {
+                held.remove(0);
+            }
+            held.push(HeldPage { since, both, at: now });
+        }
+        false
+    }
+
+    /// The held next-page asks whose identity's window has room now, each counted and
+    /// credited as it goes, oldest first per device.
+    pub(crate) fn due_next_pages(&mut self, now: Instant) -> Vec<(String, HeldPage)> {
+        let devices: Vec<String> = self.held.keys().map(|(d, _)| d.clone()).collect();
+        let mut due = Vec::new();
+        for device in devices {
+            while let Some(first) = self.held.get(&key(&device, "")).and_then(|h| h.first().cloned()) {
+                if !self.next_ask_fits(&device, now) {
+                    break;
+                }
+                self.grant_pages(&device, 1, now);
+                if let Some(h) = self.held.get_mut(&key(&device, "")) {
+                    h.remove(0);
+                }
+                due.push((device.clone(), first));
+            }
+            if self.held.get(&key(&device, "")).is_some_and(Vec::is_empty) {
+                self.held.remove(&key(&device, ""));
+            }
+        }
+        due
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_len_for_test(&self, device: &str) -> usize {
+        self.held.get(&key(device, "")).map_or(0, Vec::len)
     }
 
     /// Park `device`'s change part of `convo` until its keys are ready (newest wins).
@@ -701,6 +847,14 @@ impl DmChangeAsks {
     /// Drop what expired (the swarm's periodic tick).
     pub(crate) fn prune(&mut self, now: Instant) {
         self.budget.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
+        self.per_device.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < COMPARE_WINDOW));
+        self.pages.retain(|_, c| c.granted_at.is_some_and(|at| now.saturating_duration_since(at) < DM_PAGE_ASK_TTL));
+        self.next_asks.retain(|_, s| s.iter().any(|t| now.saturating_duration_since(*t) < DM_PAGE_WINDOW));
+        self.sibling_asked.retain(|_, at| now.saturating_duration_since(*at) < DM_PAGE_ASK_TTL);
+        self.held.retain(|_, h| {
+            h.retain(|p| now.saturating_duration_since(p.at) < DM_PAGE_ASK_TTL);
+            !h.is_empty()
+        });
         self.answers.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
         self.asks.retain(|_, a| now.saturating_duration_since(a.at) < DM_PARKED_TTL);
         self.sent.retain(|_, r| now.saturating_duration_since(r.at) < DM_SENT_TTL);
@@ -710,7 +864,7 @@ impl DmChangeAsks {
 
     /// Nothing parked, recorded or continuing: the tick has no work.
     pub(crate) fn is_idle(&self) -> bool {
-        self.answers.is_empty() && self.asks.is_empty() && !self.sent.iter().any(|(_, r)| r.parked_at.is_some())
+        self.answers.is_empty() && self.asks.is_empty() && self.held.is_empty() && !self.sent.iter().any(|(_, r)| r.parked_at.is_some())
     }
 
     #[cfg(test)]

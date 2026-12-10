@@ -1,8 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'screen_audio_receiver.dart';
+
+/// Who holds the capture servo for a share it SENDS with audio.
+enum ShareAudioOwner { voiceChannel, dmCall }
 
 /// Process-global level control for RECEIVED screen-share audio.
 ///
@@ -50,15 +54,28 @@ class ShareAudioLevel {
   // Voice Enhancement servo's speech floor and would re-calibrate the trim to
   // the music, burying the voice. Both sources OR into one native flag.
 
-  static bool _holdSending = false;
+  static final Set<ShareAudioOwner> _sending = {};
   static bool _holdReceiving = false;
 
-  /// The local user started/stopped SENDING a screen share WITH audio.
-  static void setSendingShareAudio(bool active) {
-    if (_holdSending == active) return;
-    _holdSending = active;
-    _pushServoHold();
+  /// [owner] started/stopped SENDING a screen share WITH audio. Each owner
+  /// releases only its own hold: a DM ring that ends while we share in a voice
+  /// channel must not let the servo re-trim to the room share's music.
+  static void setSendingShareAudio(ShareAudioOwner owner, bool active) {
+    final was = _sending.isNotEmpty;
+    if (active) {
+      _sending.add(owner);
+    } else {
+      _sending.remove(owner);
+    }
+    if (_sending.isNotEmpty != was) _pushServoHold();
   }
+
+  /// Whether a share with audio holds the capture servo.
+  @visibleForTesting
+  static bool get debugSendingHold => _sending.isNotEmpty;
+
+  @visibleForTesting
+  static void debugReset() => _sending.clear();
 
   static void _setServoHoldReceiving(bool active) {
     if (_holdReceiving == active) return;
@@ -67,7 +84,7 @@ class ShareAudioLevel {
   }
 
   static void _pushServoHold() {
-    Helper.setCaptureServoHold(_holdSending || _holdReceiving)
+    Helper.setCaptureServoHold(_sending.isNotEmpty || _holdReceiving)
         .catchError((_) {});
   }
 

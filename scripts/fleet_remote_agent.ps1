@@ -29,6 +29,13 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 $dir = (Resolve-Path $Serve).Path
 if ($WritePid) { [System.IO.File]::WriteAllText((Join-Path $dir 'pid'), "$PID") }
+# A schtasks task runs at priority 7, which every peer and build started here inherits as
+# BelowNormal. On the PC's hybrid CPU Windows throttles such a process: a peer sharing its
+# screen needed 3.6 cores instead of 0.9 and its runtime stalled for seconds (wiki fleet_probe).
+if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+    $self = Get-Process -Id $PID
+    if ($self.PriorityClass -ne 'Normal') { $self.PriorityClass = 'Normal' }
+}
 if ($EnvFile -and (Test-Path $EnvFile)) {
     foreach ($line in [System.IO.File]::ReadAllLines($EnvFile)) {
         if ($line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
@@ -60,7 +67,7 @@ $run = Join-Path $dir 'run'
 $ans = Join-Path $dir 'ans'
 foreach ($d in @($req, $run, $ans)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 
-Write-AgentLog "serving $dir (pid $PID)"
+Write-AgentLog "serving $dir (pid $PID, priority $((Get-Process -Id $PID).PriorityClass))"
 Write-Answer 'hello.json' @{ id = 0; ok = $true; result = (Invoke-FleetPeerCommand ([pscustomobject]@{ cmd = 'ping' })) }
 
 $lastRequest = Get-Date

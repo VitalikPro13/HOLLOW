@@ -16,6 +16,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-16; candidates M1, M2, M3 (evidence media:S-02, S-03, S-09)
 Attacker:    P-02 anyone with an Olm session, P-05 voice channel participant
 Found:       2026-09-26, phase B media pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -3,9 +3,11 @@
 #import <WebRTC/WebRTC.h>
 #import <dlfcn.h>
 #import <math.h>
+#import <pthread.h>
 #import <stdatomic.h>
 #import <string.h>
 #import <time.h>
+#import <unistd.h>
 
 // Port of common/cpp/src/flutter_capture_gain_processor.cc — keep in sync.
 // WebRTC's APM delivers float PCM in int16 scale (~ +/-32768), not +/-1.0;
@@ -368,12 +370,15 @@ typedef int32_t (*HollowDfnProcessExFn)(void *, float *, int32_t, int32_t,
                                         int32_t, int32_t);
 typedef float (*HollowDfnLastVadFn)(void *);
 typedef void (*HollowDfnSetF32Fn)(void *, float);
+typedef void (*HollowDfnFreeFn)(void *);
 
 static _Atomic(HollowDfnProcessExFn) gDfnProcessEx;
 static HollowDfnCreateEngineFn gDfnCreateEngine = NULL;
 static HollowDfnLastVadFn gDfnLastVad = NULL;
 static HollowDfnSetF32Fn gDfnSetAttenLim = NULL;
 static HollowDfnSetF32Fn gDfnSetPfBeta = NULL;
+// Optional: without it a replaced engine stays allocated, never broken.
+static HollowDfnFreeFn gDfnFree = NULL;
 static BOOL gDfnBound = NO;
 
 static BOOL HollowDfnBind(void) {
@@ -404,6 +409,7 @@ static BOOL HollowDfnBind(void) {
       NSLog(@"[hollow_dfn] incomplete symbol set — AI NS unavailable");
       return;
     }
+    gDfnFree = (HollowDfnFreeFn)dlsym(RTLD_DEFAULT, "hollow_dfn_free");
     gDfnCreateEngine = create;
     gDfnLastVad = lastVad;
     gDfnSetAttenLim = setAtten;
@@ -412,6 +418,11 @@ static BOOL HollowDfnBind(void) {
     gDfnBound = YES;
   });
   return gDfnBound;
+}
+
+// Leaves the audio thread's handle bracket (see maybeProcessDfn).
+static void HollowDfnSeqExit(_Atomic(uint64_t) **seq) {
+  atomic_fetch_add_explicit(*seq, 1, memory_order_release);
 }
 
 static double HollowDfnNowMs(void) {
@@ -429,9 +440,20 @@ static double HollowDfnNowMs(void) {
   _Atomic(BOOL) _servoHold;
   // AI noise suppression (RNNoise default / DFN3 optional) — mirrors the
   // C++ port's fields. An engine swap publishes a new handle over the old
-  // one (which deliberately leaks — the audio thread may still be in it).
+  // one and frees the old one once the audio thread has left it (#176).
   _Atomic(BOOL) _noiseSuppressAi;
   _Atomic(void *) _dfnHandle;
+  // Audio-thread use counter around the handle (odd = inside a frame).
+  _Atomic(uint64_t) _dfnSeq;
+  // The engine Dart asked for last, with its parameters; _dfnWantLock
+  // orders it against _dfnCreateInFlight so neither side misses the other.
+  int _dfnWantEngine;
+  float _dfnWantAtten;
+  float _dfnWantBeta;
+  pthread_mutex_t _dfnWantLock;
+  // A parameter update staging into the loaded handle vs a retire freeing
+  // it; never taken on the audio thread.
+  pthread_mutex_t _dfnRetireLock;
   _Atomic(int) _dfnEngine;
   _Atomic(BOOL) _dfnCreateInFlight;
   _Atomic(BOOL) _dfnBailed;
@@ -455,6 +477,20 @@ static double HollowDfnNowMs(void) {
   // from the platform thread by getCaptureLevel. KEEP IN SYNC with the C++
   // and Java ports.
   _Atomic(float) _levelDb;
+  // Input gate (#160): settings from the platform thread, readouts from the
+  // audio thread, the rest audio-thread state (where this frame first
+  // crossed the line, frames of hold left, the gain ramp, whether the gate
+  // ran last frame, whether the stream has run a frame yet). KEEP IN SYNC
+  // with the C++ and Java ports.
+  _Atomic(BOOL) _inputGate;
+  _Atomic(float) _inputGateDb;
+  _Atomic(BOOL) _inputGateOpen;
+  _Atomic(float) _inputGateLevelDb;
+  int _inputGateOnset;
+  int _inputGateHoldLeft;
+  float _inputGateGain;
+  BOOL _inputGateRan;
+  BOOL _inputGateFresh;
   BOOL _dfnFormatLogged;
   // -- Performance sentinels (see audioProcessingProcess:). Quiet by
   // default: each anomaly logs ONCE (latched BOOL); counters ride the
@@ -502,6 +538,10 @@ static double HollowDfnNowMs(void) {
     atomic_init(&_servoHold, NO);
     atomic_init(&_noiseSuppressAi, NO);
     atomic_init(&_dfnHandle, NULL);
+    atomic_init(&_dfnSeq, 0);
+    _dfnWantEngine = -1;
+    pthread_mutex_init(&_dfnWantLock, NULL);
+    pthread_mutex_init(&_dfnRetireLock, NULL);
     atomic_init(&_dfnEngine, -1);
     atomic_init(&_dfnCreateInFlight, NO);
     atomic_init(&_dfnBailed, NO);
@@ -513,6 +553,15 @@ static double HollowDfnNowMs(void) {
     _vadPresence = -1.0f;
     atomic_init(&_dfnVad, -1.0f);
     atomic_init(&_levelDb, -100.0f);
+    atomic_init(&_inputGate, NO);
+    atomic_init(&_inputGateDb, -50.0f);
+    atomic_init(&_inputGateOpen, YES);
+    atomic_init(&_inputGateLevelDb, -100.0f);
+    _inputGateOnset = -1;
+    _inputGateHoldLeft = 0;
+    _inputGateGain = 0.0f;
+    _inputGateRan = NO;
+    _inputGateFresh = YES;
     _dfnFormatLogged = NO;
     atomic_init(&_chainMsEma, 0.0f);
     atomic_init(&_chainFrames, 0);
@@ -540,51 +589,126 @@ static double HollowDfnNowMs(void) {
   if (!enabled || !HollowDfnBind()) {
     return;
   }
-  void *handle = atomic_load_explicit(&_dfnHandle, memory_order_acquire);
-  if (handle != NULL &&
-      atomic_load_explicit(&_dfnEngine, memory_order_relaxed) == engine) {
+  pthread_mutex_lock(&_dfnRetireLock);
+  void *handle = atomic_load_explicit(&_dfnHandle, memory_order_seq_cst);
+  const BOOL loaded =
+      handle != NULL &&
+      atomic_load_explicit(&_dfnEngine, memory_order_relaxed) == engine;
+  if (loaded) {
     // Right engine already loaded: live parameter update (lock-free
-    // staging in the FFI).
+    // staging in the FFI); the lock keeps a retire from freeing it meanwhile.
     gDfnSetAttenLim(handle, attenLimDb);
     gDfnSetPfBeta(handle, postFilterBeta);
+  }
+  pthread_mutex_unlock(&_dfnRetireLock);
+  pthread_mutex_lock(&_dfnWantLock);
+  _dfnWantEngine = engine;
+  _dfnWantAtten = attenLimDb;
+  _dfnWantBeta = postFilterBeta;
+  const BOOL owns = [self tryBeginDfnCreate:engine];
+  pthread_mutex_unlock(&_dfnWantLock);
+  // An owned create must start, or the in-flight flag never clears.
+  (void)loaded;
+  if (!owns) {
     return;
   }
-  BOOL expected = NO;
-  if (!atomic_compare_exchange_strong(&_dfnCreateInFlight, &expected, YES)) {
-    return;  // create already in flight
-  }
-  // One-shot background engine create (RNNoise instant; DFN3 100-500 ms) —
-  // NEVER the audio thread. A different-engine call is a LIVE SWAP: the
-  // new handle is published over the old one, latches reset.
+  // Background engine create (RNNoise instant; DFN3 100-500 ms) — NEVER the
+  // audio thread. A different-engine call is a LIVE SWAP: the new handle is
+  // published over the old one, latches reset, the old one retired; an
+  // engine asked for while this one loaded is created next.
   __weak CaptureGainProcessor *weakSelf = self;
   dispatch_async(
       dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        void *h = gDfnCreateEngine != NULL ? gDfnCreateEngine(engine) : NULL;
-        CaptureGainProcessor *strongSelf = weakSelf;
-        if (strongSelf == NULL) {
-          return;
+        int want = engine;
+        float atten = attenLimDb, beta = postFilterBeta;
+        for (;;) {
+          void *h = gDfnCreateEngine != NULL ? gDfnCreateEngine(want) : NULL;
+          CaptureGainProcessor *strongSelf = weakSelf;
+          if (strongSelf == NULL) {
+            if (h != NULL && gDfnFree != NULL) gDfnFree(h);
+            return;
+          }
+          if (h != NULL) {
+            // Each engine starts with the parameters asked with it.
+            gDfnSetAttenLim(h, atten);
+            gDfnSetPfBeta(h, beta);
+            [strongSelf retireDfnHandle:[strongSelf publishDfnHandle:h
+                                                              engine:want]];
+          }
+          pthread_mutex_lock(&strongSelf->_dfnWantLock);
+          const int next = strongSelf->_dfnWantEngine;
+          const BOOL again = h != NULL && next != want && next >= 0;
+          if (again) {
+            atten = strongSelf->_dfnWantAtten;
+            beta = strongSelf->_dfnWantBeta;
+          } else {
+            atomic_store_explicit(&strongSelf->_dfnCreateInFlight, NO,
+                                  memory_order_seq_cst);
+          }
+          pthread_mutex_unlock(&strongSelf->_dfnWantLock);
+          if (!again) return;
+          want = next;
         }
-        if (h != NULL) {
-          gDfnSetAttenLim(h, attenLimDb);
-          gDfnSetPfBeta(h, postFilterBeta);
-          // Publish + reset the latches/watchdog: a new engine deserves a
-          // fresh verdict.
-          atomic_store_explicit(&strongSelf->_dfnFrames, 0,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnMsEma, 0.0f,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnBailed, NO,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnFormatOk, YES,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnEngine, engine,
-                                memory_order_relaxed);
-          atomic_store_explicit(&strongSelf->_dfnHandle, h,
-                                memory_order_release);
-        }
-        atomic_store_explicit(&strongSelf->_dfnCreateInFlight, NO,
-                              memory_order_release);
       });
+}
+
+// First caller wins the create: nothing loaded for `engine` and no create
+// in flight.
+- (BOOL)tryBeginDfnCreate:(int)engine {
+  if (atomic_load_explicit(&_dfnHandle, memory_order_acquire) != NULL &&
+      atomic_load_explicit(&_dfnEngine, memory_order_relaxed) == engine) {
+    return NO;
+  }
+  BOOL expected = NO;
+  return atomic_compare_exchange_strong(&_dfnCreateInFlight, &expected, YES);
+}
+
+// Publishes `h` with fresh latches (a new engine deserves a fresh verdict)
+// and returns the handle it replaced.
+- (void *)publishDfnHandle:(void *)h engine:(int)engine {
+  atomic_store_explicit(&_dfnFrames, 0, memory_order_relaxed);
+  atomic_store_explicit(&_dfnMsEma, 0.0f, memory_order_relaxed);
+  atomic_store_explicit(&_dfnBailed, NO, memory_order_relaxed);
+  atomic_store_explicit(&_dfnFormatOk, YES, memory_order_relaxed);
+  atomic_store_explicit(&_dfnEngine, engine, memory_order_relaxed);
+  return atomic_exchange_explicit(&_dfnHandle, h, memory_order_seq_cst);
+}
+
+// Frees a replaced handle once no frame can still be inside it: an even use
+// count read after the swap means every later frame loads the new handle. A
+// frame stuck for 2 s keeps the old one (leaked, never freed under it).
+- (void)retireDfnHandle:(void *)old {
+  if (old == NULL || gDfnFree == NULL) return;
+  const uint64_t seen = atomic_load_explicit(&_dfnSeq, memory_order_seq_cst);
+  if (seen & 1u) {
+    BOOL left = NO;
+    for (int i = 0; i < 200; i++) {
+      if (atomic_load_explicit(&_dfnSeq, memory_order_acquire) != seen) {
+        left = YES;
+        break;
+      }
+      usleep(10000);
+    }
+    if (!left) {
+      NSLog(@"[hollow_dfn] audio frame stuck for 2 s; old engine kept");
+      return;
+    }
+  }
+  // A barrier, not held across the free (a DFN3 model takes a while to drop
+  // and a slider step waits on this lock): a parameter update still staging
+  // into `old` ends first, and every later one loads the new handle.
+  pthread_mutex_lock(&_dfnRetireLock);
+  pthread_mutex_unlock(&_dfnRetireLock);
+  gDfnFree(old);
+}
+
+// Plugin-lifetime in the app; a test (or a new owner) drops its engine with
+// it. No create runs here: each holds a strong reference until it ends.
+- (void)dealloc {
+  void *h = atomic_exchange_explicit(&_dfnHandle, NULL, memory_order_seq_cst);
+  if (h != NULL && gDfnFree != NULL) gDfnFree(h);
+  pthread_mutex_destroy(&_dfnWantLock);
+  pthread_mutex_destroy(&_dfnRetireLock);
 }
 
 - (NSDictionary<NSString *, NSNumber *> *)captureLevel {
@@ -592,7 +716,25 @@ static double HollowDfnNowMs(void) {
     @"levelDb" : @((double)atomic_load_explicit(&_levelDb,
                                                 memory_order_relaxed)),
     @"vad" : @((double)atomic_load_explicit(&_dfnVad, memory_order_relaxed)),
+    @"gateOpen" : @(atomic_load_explicit(&_inputGateOpen,
+                                         memory_order_relaxed)),
+    @"inputDb" : @((double)atomic_load_explicit(&_inputGateLevelDb,
+                                                memory_order_relaxed)),
   };
+}
+
+- (void)setInputGate:(BOOL)enabled thresholdDb:(float)thresholdDb {
+  atomic_store_explicit(&_inputGateDb, thresholdDb, memory_order_relaxed);
+  // Release: the audio thread that sees the switch sees its threshold.
+  atomic_store_explicit(&_inputGate, enabled, memory_order_release);
+}
+
+- (BOOL)inputGateOpen {
+  return atomic_load_explicit(&_inputGateOpen, memory_order_relaxed);
+}
+
+- (float)inputGateLevelDb {
+  return atomic_load_explicit(&_inputGateLevelDb, memory_order_relaxed);
 }
 
 - (NSDictionary<NSString *, NSNumber *> *)noiseSuppressAiStatus {
@@ -771,6 +913,8 @@ static double HollowDfnNowMs(void) {
   // Fresh stream: idle time since the last capture session is not a
   // capture gap (the gap sentinel only measures WITHIN a stream).
   _lastProcessMs = 0.0;
+  _inputGateRan = NO;
+  _inputGateFresh = YES;
 }
 
 // Head-of-chain AI-NS step (audio thread only). Keep behavior-identical to
@@ -795,7 +939,13 @@ static double HollowDfnNowMs(void) {
       atomic_load_explicit(&_dfnBailed, memory_order_relaxed)) {
     return;
   }
-  void *handle = atomic_load_explicit(&_dfnHandle, memory_order_acquire);
+  // Odd while this frame may hold the handle: retireDfnHandle frees a
+  // replaced handle only once it reads an even count after the swap.
+  atomic_fetch_add_explicit(&_dfnSeq, 1, memory_order_seq_cst);
+  _Atomic(uint64_t) *seqExit __attribute__((cleanup(HollowDfnSeqExit))) =
+      &_dfnSeq;
+  (void)seqExit;
+  void *handle = atomic_load_explicit(&_dfnHandle, memory_order_seq_cst);
   if (handle == NULL) {
     return;  // engine still loading (or unavailable) — pass through
   }
@@ -886,7 +1036,18 @@ static double HollowDfnNowMs(void) {
   }
   _lastProcessMs = chainT0;
 
+  // Read once per frame: a toggle mid-frame must not judge one half and
+  // scale the other.
+  const BOOL inputGate =
+      atomic_load_explicit(&_inputGate, memory_order_acquire);
+  if (inputGate) [self measureInputGate:audioBuffer];
   [self processChain:audioBuffer];
+  if (inputGate) {
+    [self applyInputGate:audioBuffer];
+  } else if (_inputGateRan) {
+    [self releaseInputGate:audioBuffer];
+  }
+  _inputGateFresh = NO;
 
   // [SENTINEL] whole-chain cost EMA — same pattern as the DFN watchdog
   // (EMA, 100-frame warmup grace) but for the ENTIRE process chain.
@@ -937,6 +1098,143 @@ static double HollowDfnNowMs(void) {
   }
   if (held < kLevelFloorDb) held = kLevelFloorDb;
   atomic_store_explicit(&_levelDb, held, memory_order_relaxed);
+}
+
+// Input gate (#160) timing, as in the C++ port: the hold carries a word's
+// quiet tail and the gaps between words, the open ramp keeps the onset
+// without a click, the close fade runs once the hold is over, and a frame is
+// judged in 2.5 ms blocks so a late onset opens where it starts.
+static const int kInputGateHoldFrames = 40;  // 400 ms
+static const float kInputGateOpenMs = 5.0f;
+static const float kInputGateCloseMs = 25.0f;
+static const float kInputGateBlockMs = 2.5f;
+
+// Port of the C++ RampInputGate: scales n samples by a gain moving toward
+// `before` until sample `from`, then toward `after`; returns the end gain.
+static float RampInputGate(float *x, int n, float g, float before, int from,
+                           float after, float up, float down) {
+  for (int i = 0; i < n; i++) {
+    const float target = i < from ? before : after;
+    if (g < target) {
+      g = fminf(target, g + up);
+    } else if (g > target) {
+      g = fmaxf(target, g - down);
+    }
+    x[i] *= g;
+  }
+  return g;
+}
+
+- (float)inputGateSamplesPerMs {
+  const float perMs = (float)_sampleRate / 1000.0f;
+  return perMs < 1.0f ? 1.0f : perMs;
+}
+
+// Port of FlutterCaptureGainProcessor::MeasureInputGate: channel 0 as it
+// reaches the processor (before the denoiser and the chain), judged in
+// blocks, into this frame's onset and the meter's decaying peak-hold.
+- (void)measureInputGate:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer {
+  if (!_inputGateRan) {
+    // Switched on: a stream that just started is closed until something is
+    // loud; one already sending fades out from full sound, never a click.
+    _inputGateRan = YES;
+    _inputGateHoldLeft = 0;
+    _inputGateGain = _inputGateFresh ? 0.0f : 1.0f;
+  }
+  const float threshold =
+      atomic_load_explicit(&_inputGateDb, memory_order_relaxed);
+  const int frames = (int)audioBuffer.frames;
+  const float *samples = [audioBuffer rawBufferForChannel:0];
+  int block = (int)([self inputGateSamplesPerMs] * kInputGateBlockMs + 0.5f);
+  if (block < 1) block = 1;
+  double total = 0.0;
+  int onset = -1;
+  if (samples != NULL) {
+    for (int start = 0; start < frames; start += block) {
+      const int stop = start + block < frames ? start + block : frames;
+      double sumsq = 0.0;
+      for (int i = start; i < stop; i++) {
+        const double v = (double)samples[i];
+        sumsq += v * v;
+      }
+      total += sumsq;
+      if (onset < 0) {
+        const float rms = (float)sqrt(sumsq / (double)(stop - start));
+        const float db = 20.0f * log10f(fmaxf(rms, kLogFloor) / kFullScale);
+        if (db >= threshold) onset = start;
+      }
+    }
+  }
+  _inputGateOnset = onset;
+  const float rms =
+      (samples != NULL && frames > 0) ? (float)sqrt(total / (double)frames)
+                                      : 0.0f;
+  const float db = 20.0f * log10f(fmaxf(rms, kLogFloor) / kFullScale);
+  float held =
+      atomic_load_explicit(&_inputGateLevelDb, memory_order_relaxed) - 0.4f;
+  if (db > held) held = db;
+  if (held < -100.0f) held = -100.0f;
+  atomic_store_explicit(&_inputGateLevelDb, held, memory_order_relaxed);
+}
+
+// Port of FlutterCaptureGainProcessor::ApplyInputGate: the same ramp run
+// over every channel from the same start.
+- (void)applyInputGate:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer {
+  const float before = _inputGateHoldLeft > 0 ? 1.0f : 0.0f;
+  float after;
+  int from = 0;
+  BOOL open;
+  if (_inputGateOnset >= 0) {
+    from = _inputGateOnset;
+    after = 1.0f;
+    _inputGateHoldLeft = kInputGateHoldFrames;
+    open = YES;
+  } else if (_inputGateHoldLeft > 0) {
+    _inputGateHoldLeft--;
+    after = 1.0f;
+    open = YES;
+  } else {
+    after = 0.0f;
+    open = NO;
+  }
+  atomic_store_explicit(&_inputGateOpen, open, memory_order_relaxed);
+  const float perMs = [self inputGateSamplesPerMs];
+  [self rampInputGate:audioBuffer
+               before:before
+                 from:from
+                after:after
+                   up:1.0f / (kInputGateOpenMs * perMs)
+                 down:1.0f / (kInputGateCloseMs * perMs)];
+}
+
+// Port of FlutterCaptureGainProcessor::ReleaseInputGate.
+- (void)releaseInputGate:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer {
+  atomic_store_explicit(&_inputGateOpen, YES, memory_order_relaxed);
+  atomic_store_explicit(&_inputGateLevelDb, -100.0f, memory_order_relaxed);
+  if (_inputGateGain < 1.0f) {
+    const float up = 1.0f / (kInputGateOpenMs * [self inputGateSamplesPerMs]);
+    [self rampInputGate:audioBuffer before:1.0f from:0 after:1.0f up:up down:up];
+  }
+  // Pure pass-through from here on: the buffer is not touched again.
+  if (_inputGateGain >= 1.0f) _inputGateRan = NO;
+}
+
+- (void)rampInputGate:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer
+               before:(float)before
+                 from:(int)from
+                after:(float)after
+                   up:(float)up
+                 down:(float)down {
+  const int frames = (int)audioBuffer.frames;
+  const int channels = (int)audioBuffer.channels;
+  const float g = _inputGateGain;
+  float end = g;
+  for (int ch = 0; ch < channels; ch++) {
+    float *samples = [audioBuffer rawBufferForChannel:ch];
+    if (samples == NULL) continue;
+    end = RampInputGate(samples, frames, g, before, from, after, up, down);
+  }
+  _inputGateGain = end;
 }
 
 - (void)processChain:(RTC_OBJC_TYPE(RTCAudioBuffer) *)audioBuffer {

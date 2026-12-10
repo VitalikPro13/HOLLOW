@@ -13,6 +13,7 @@ Boundary:    TB-3 (server members)
 Traces to:   HOL-SEC-105 residual, phase B re-check files A-V1, A-V6, A-V11
 Attacker:    a server member
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release with the vault through 0.11.1
 ```
 
 ## Description

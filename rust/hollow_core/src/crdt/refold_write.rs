@@ -9,8 +9,8 @@ use super::fold::Base;
 use super::hlc::{lane_of, HlcTimestamp};
 use super::operations::{CrdtOp, CrdtPayload, MemberRole};
 use super::refold::{
-    apply_revert, classify, item_current, lane_writes, ElementKey, Judge, Lane, RefoldClass, RefoldItem, Refolded, ChannelField,
-    LISTED_TIMEOUT_MS, MAX_LISTED, MAX_UNANSWERED, R_REACH_MS,
+    apply_revert, classify, item_current, lane_writes, ElementKey, Judge, Lane, LaneWrite, RefoldClass, RefoldItem, Refolded, ChannelField,
+    LISTED_TIMEOUT_MS, MAX_LISTED, MAX_REVIEW, MAX_UNANSWERED, R_REACH_MS,
 };
 use super::server_state::{ChannelPosting, ChannelVisibility, ServerState};
 use super::authority::Verdict;
@@ -38,10 +38,11 @@ pub(crate) struct LocalAnswer {
     pub device: String,
     pub dr: String,
     pub below: Option<HlcTimestamp>,
+    /// Where its page started inside the `below` stamp's group (`page_start`).
+    pub from: Option<String>,
     /// The items the owner saw, with the stamps they were listed with.
     pub shown: Vec<RefoldItem>,
     pub chosen: Vec<String>,
-    pub put_back: Vec<super::refold::Unpublished>,
 }
 
 /// What one held op writes, for folding held ops back onto a reverted element.
@@ -72,17 +73,11 @@ fn op_keys(p: &CrdtPayload) -> Vec<ElementKey> {
         P::ChannelVoiceChatChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Voice)],
         P::ChannelPostingChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Posting)],
         P::ChannelPostingLabelsChanged { channel_id, .. } => vec![field(channel_id, ChannelField::PostLabels)],
-        // Both visibility arms date `public` too (HOL-SEC-094).
-        P::ChannelVisibilityChanged { channel_id, .. } => {
-            vec![field(channel_id, ChannelField::Visibility), K::ChannelPublic(channel_id.clone())]
-        }
-        P::ChannelVisibilityLabelsChanged { channel_id, .. } => {
-            vec![field(channel_id, ChannelField::VisLabels), K::ChannelPublic(channel_id.clone())]
-        }
-        P::ChannelPublicChanged { channel_id, .. } => vec![K::ChannelPublic(channel_id.clone())],
-        P::MessagePinned { channel_id, message_id } | P::MessageUnpinned { channel_id, message_id } => {
-            vec![K::Pin(channel_id.clone(), message_id.clone())]
-        }
+        P::ChannelVisibilityChanged { channel_id, .. } => vec![field(channel_id, ChannelField::Visibility)],
+        P::ChannelVisibilityLabelsChanged { channel_id, .. } => vec![field(channel_id, ChannelField::VisLabels)],
+        P::MessagePinned { channel_id, message_id }
+        | P::MessageUnpinned { channel_id, message_id }
+        | P::PinnedPostAuthor { channel_id, message_id, .. } => vec![K::Pin(channel_id.clone(), message_id.clone())],
         P::ChannelLayoutUpdated { .. } => vec![K::Layout],
         P::LabelAssigned { label_id, peer_id } | P::LabelUnassigned { label_id, peer_id } => vec![K::Assigned(m(peer_id), label_id.clone())],
         P::LabelUpdated { label_id, .. } => vec![K::LabelFields(label_id.clone())],
@@ -195,7 +190,7 @@ impl ServerState {
             .clone()
             .any(|e| self.entry_suppresses(e, &|_| true) && now_ms.saturating_sub(e.at.physical_ms) < super::fold::CHECKPOINT_MIN_GAP_MS);
         (!recent && self.refold_triggers().iter().any(|t| self.refold_point(&t.restore, now_ms).is_some()))
-            || self.refold_answers.iter().any(|a| entries.clone().any(|e| e.pair() == (&a.member, &a.device) && e.dr == a.dr && open(e)))
+            || self.refold_answers.iter().any(|a| entries.clone().any(|e| e.pair() == (&a.member, &a.device) && e.dr == a.dr && same_page(e, a) && open(e)))
             || entries.clone().any(|e| {
                 e.answered.is_none()
                     && e.opened.as_ref().is_some_and(|o| now_ms.saturating_sub(o.physical_ms) >= LISTED_TIMEOUT_MS)
@@ -239,13 +234,13 @@ impl ServerState {
             // An entry that suppresses nothing (its DR no longer counts here) gives way.
             snap.cp_refolded.retain(|e| e.pair() != pair);
             let Some(r) = self.refold_point(&t.restore, now_ms) else { continue };
-            let CrdtPayload::DeviceRetired { ops: named, posts_until_ms, .. } = &t.dr.payload else { continue };
+            let CrdtPayload::DeviceRetired { ops: named, .. } = &t.dr.payload else { continue };
             let lane = Lane::new(&t.member, &t.device, named);
             let writes = lane_writes(self, &r.state, &r.covers, &lane);
-            let judge = Judge { base: self, r: &r.state, t_ms: *posts_until_ms, at: at.clone(), held: &held, lane: &lane };
-            let (classed, review, unpublished) = classify(&judge, &writes);
+            let judge = Judge { base: self, r: &r.state, at: at.clone(), lane: &lane };
+            let (classed, review) = classify(&judge, &writes);
             for (w, class) in &classed {
-                if matches!(class, RefoldClass::Auto | RefoldClass::Unpublish) && apply_revert(snap, &r.state, &w.key, &w.stamp) {
+                if *class == RefoldClass::Auto && apply_revert(snap, &r.state, &w.key, &w.stamp) {
                     fold_held_onto(snap, std::slice::from_ref(&w.key), &lane, &held);
                 }
             }
@@ -258,7 +253,7 @@ impl ServerState {
                 opened: Some(at.clone()),
                 below: None,
                 review,
-                unpublished,
+                unpublished: Vec::new(),
                 by: String::new(),
                 sig: String::new(),
                 answered: None,
@@ -269,8 +264,9 @@ impl ServerState {
             }
             snap.cp_refolded.push(e);
         }
-        self.list_entries(snap, &device, &at, &held);
-        snap.cp_refolded.sort_by(|a, b| a.pair().cmp(&b.pair()));
+        self.list_entries(snap, &device, &at);
+        self.cap_refolded(&mut snap.cp_refolded);
+        super::refold::compact_answers(&mut snap.cp_refolded, &self.server_id, &device);
     }
 
     /// Section 8.5: entries and answers an owner device signed before an honest retire of
@@ -310,7 +306,7 @@ impl ServerState {
     /// Section 8.3 "Listed or waiting": rank the unanswered entries by their author's
     /// standing, then DR clock; the first `MAX_LISTED` (one per author) list, the rest wait,
     /// past `MAX_UNANSWERED` the lowest go; a listed entry closes after 30 days.
-    fn list_entries(&self, snap: &mut ServerState, device: &NativeKeypair, at: &HlcTimestamp, held: &[CrdtOp]) {
+    fn list_entries(&self, snap: &mut ServerState, device: &NativeKeypair, at: &HlcTimestamp) {
         let sid = self.server_id.clone();
         let open: Vec<usize> = (0..snap.cp_refolded.len()).filter(|i| snap.cp_refolded[*i].answered.is_none()).collect();
         let masters: BTreeSet<String> = open.iter().map(|i| snap.cp_refolded[*i].member.clone()).collect();
@@ -332,7 +328,7 @@ impl ServerState {
             let mut e = snap.cp_refolded[*i].clone();
             match (listed, e.opened.clone()) {
                 (true, None) => {
-                    let Some(review) = self.walk_review(&e, at, held) else { continue };
+                    let Some(review) = self.walk_review(&e, at) else { continue };
                     e.review = review;
                     e.opened = Some(at.clone());
                     e.sign(&sid, device);
@@ -347,8 +343,7 @@ impl ServerState {
                     e.answer(&sid, device, Vec::new(), Vec::new(), Vec::new(), true);
                 }
                 (false, Some(_)) => {
-                    e.review.clear();
-                    e.opened = None;
+                    back_to_waiting(&mut e);
                     e.sign(&sid, device);
                 }
                 _ => continue,
@@ -363,24 +358,41 @@ impl ServerState {
     }
 
     /// A waiting entry's REVIEW items when it ranks in: the dropped lane walked again from
-    /// its pinned R and DR, only what still carries the lane's stamp. `None` while either
-    /// is not held here.
-    fn walk_review(&self, e: &Refolded, at: &HlcTimestamp, held: &[CrdtOp]) -> Option<Vec<RefoldItem>> {
-        let r = self.base_by_hash(&e.r)?;
-        let dr = self.held_by_id(&e.dr)?;
-        let CrdtPayload::DeviceRetired { ops: named, posts_until_ms, .. } = &dr.payload else { return None };
-        let lane = Lane::new(&e.member, &e.device, named);
-        let writes = lane_writes(self, &r.state, &r.covers, &lane);
-        let judge = Judge { base: self, r: &r.state, t_ms: *posts_until_ms, at: at.clone(), held, lane: &lane };
-        let (classed, ..) = classify(&judge, &writes);
+    /// its pinned R and DR, only what still carries the lane's stamp, a continuation's
+    /// from its `below` on (`page_start`). `None` while either is not held here.
+    fn walk_review(&self, e: &Refolded, at: &HlcTimestamp) -> Option<Vec<RefoldItem>> {
+        let from = page_start(e).and_then(ElementKey::from_key);
         Some(
-            classed
+            self.lane_review(e, at)?
                 .into_iter()
-                .filter(|(_, c)| *c == RefoldClass::Review)
-                .map(|(w, _)| RefoldItem { key: w.key.to_key(), stamp: w.stamp })
-                .take(super::refold::MAX_REVIEW)
+                .filter(|w| e.below.as_ref().is_none_or(|b| w.stamp < *b || (w.stamp == *b && from.as_ref().is_some_and(|k| w.key >= *k))))
+                .map(|w| RefoldItem { key: w.key.to_key(), stamp: w.stamp })
+                .take(MAX_REVIEW)
                 .collect(),
         )
+    }
+
+    /// Every REVIEW write of `e`'s dropped lane in the walk's order, `None` while its R
+    /// or DR is not held here.
+    fn lane_review(&self, e: &Refolded, at: &HlcTimestamp) -> Option<Vec<LaneWrite>> {
+        let r = self.base_by_hash(&e.r)?;
+        let dr = self.held_by_id(&e.dr)?;
+        let CrdtPayload::DeviceRetired { ops: named, .. } = &dr.payload else { return None };
+        let lane = Lane::new(&e.member, &e.device, named);
+        let writes = lane_writes(self, &r.state, &r.covers, &lane);
+        let judge = Judge { base: self, r: &r.state, at: at.clone(), lane: &lane };
+        let (classed, ..) = classify(&judge, &writes);
+        Some(classed.into_iter().filter(|(_, c)| *c == RefoldClass::Review).map(|(w, _)| w).collect())
+    }
+
+    /// Where the continuation of a full `page` (its oldest stamp `below`) starts: the
+    /// first REVIEW item past the page that shares `below`, when one op's writes run past
+    /// the page (F5), else `None` (it lists strictly below). With the lane not walkable
+    /// here, the page's last item at `below` (listed again once, never skipped).
+    fn continue_from(&self, e: &Refolded, page: &[RefoldItem], below: &HlcTimestamp, at: &HlcTimestamp) -> Option<RefoldItem> {
+        let last = page.iter().filter(|i| i.stamp == *below).filter_map(|i| ElementKey::from_key(&i.key).map(|k| (k, i))).max_by(|a, b| a.0.cmp(&b.0))?;
+        let Some(writes) = self.lane_review(e, at) else { return Some(last.1.clone()) };
+        writes.into_iter().find(|w| w.stamp == *below && w.key > last.0).map(|w| RefoldItem { key: w.key.to_key(), stamp: w.stamp })
     }
 
     /// Section 8.3 "Confirm": apply each answer this device took to its entry, whether
@@ -390,22 +402,38 @@ impl ServerState {
         for a in &self.refold_answers {
             let Some(idx) = snap.cp_refolded.iter().position(|e| e.pair() == (&a.member, &a.device) && e.dr == a.dr) else { continue };
             let e = snap.cp_refolded[idx].clone();
-            if e.valid_answer(&sid).is_some_and(|x| !x.timeout) || e.below != a.below || !self.refold_entry_valid(&e) {
+            if e.valid_answer(&sid).is_some_and(|x| !x.timeout) || !same_page(&e, a) || !self.refold_entry_valid(&e) {
                 continue;
             }
-            let (undone, kept, put_back) = self.apply_answer(snap, &e, a, at, held);
+            let (undone, kept) = self.apply_answer(snap, &e, a, at, held);
+            // A full page may have more below it: the entry waits again as the
+            // continuation (`below` = the oldest stamp listed, and where in that stamp's
+            // group the next page starts), walked when it lists.
+            let page = if e.opened.is_some() && !e.review.is_empty() { e.review.clone() } else { a.shown.clone() };
+            let below = (page.len() >= MAX_REVIEW).then(|| page.iter().map(|i| i.stamp.clone()).min()).flatten();
             let mut e = e;
             e.review.clear();
             e.unpublished.clear();
-            e.sign(&sid, device);
-            e.answer(&sid, device, undone, kept, put_back, false);
+            match below {
+                Some(below) => {
+                    e.review = self.continue_from(&e, &page, &below, at).into_iter().collect();
+                    e.below = Some(below);
+                    e.opened = None;
+                    e.answered = None;
+                    e.sign(&sid, device);
+                }
+                None => {
+                    e.sign(&sid, device);
+                    e.answer(&sid, device, undone, kept, Vec::new(), false);
+                }
+            }
             snap.cp_refolded[idx] = e;
         }
     }
 
-    /// Apply one answer on `snap`: (undone, kept, put back).
-    fn apply_answer(&self, snap: &mut ServerState, e: &Refolded, a: &LocalAnswer, at: &HlcTimestamp, held: &[CrdtOp]) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let (mut undone, mut kept, mut put_back) = (Vec::new(), Vec::new(), Vec::new());
+    /// Apply one answer on `snap`: (undone, kept).
+    fn apply_answer(&self, snap: &mut ServerState, e: &Refolded, a: &LocalAnswer, _at: &HlcTimestamp, held: &[CrdtOp]) -> (Vec<String>, Vec<String>) {
+        let (mut undone, mut kept) = (Vec::new(), Vec::new());
         let r = self.base_by_hash(&e.r);
         let named = match self.held_by_id(&e.dr).map(|o| &o.payload) {
             Some(CrdtPayload::DeviceRetired { ops, .. }) => ops.clone(),
@@ -419,33 +447,12 @@ impl ServerState {
                 });
             if applied { undone.push(item.key.clone()) } else { kept.push(item.key.clone()) }
         }
-        for u in &a.put_back {
-            if !lane.holds(&u.stamp) {
-                continue;
-            }
-            let restricted = snap.channels.get(&u.channel).is_none_or(|c| c.restricted());
-            let moved = super::refold::winning_stamp(snap, &ElementKey::ChannelPublic(u.channel.clone())) != r_public_stamp(r.as_ref(), &u.channel);
-            if restricted || moved {
-                continue;
-            }
-            let op = CrdtOp {
-                server_id: self.server_id.clone(),
-                hlc: at.clone(),
-                author: at.actor.clone(),
-                payload: CrdtPayload::ChannelPublicChanged { channel_id: u.channel.clone(), is_public: true },
-                auth: None,
-                dev: None,
-            };
-            snap.apply_payload(&op);
-            put_back.push(u.channel.clone());
-            undone.push(u.channel.clone());
-        }
-        (undone, kept, put_back)
+        (undone, kept)
     }
 }
 
-/// Per chosen item and per put-back channel: (key or channel id, still stands).
-pub(crate) type Outcomes = (Vec<(String, bool)>, Vec<(String, bool)>);
+/// Per chosen item: (key, still stands).
+pub(crate) type Outcomes = Vec<(String, bool)>;
 
 /// One item as the owner's list shows it (appendix A), with what its undo opens.
 #[derive(Debug, Clone)]
@@ -464,8 +471,6 @@ pub(crate) struct ShownItem {
 pub(crate) struct ShownEntry {
     pub entry: Refolded,
     pub items: Vec<ShownItem>,
-    /// Channel ids of the Unpublish records still as the revert left them.
-    pub unpublished: Vec<String>,
 }
 
 impl ServerState {
@@ -484,13 +489,7 @@ impl ServerState {
                 .iter()
                 .filter_map(|i| self.refold_item_valid(e, i).map(|k| self.shown_item(k, i.key.clone(), r.as_ref().map(|b| &*b.state))))
                 .collect();
-            let unpublished = e
-                .unpublished
-                .iter()
-                .filter(|u| super::refold::winning_stamp(self, &ElementKey::ChannelPublic(u.channel.clone())) == r_public_stamp(r.as_ref(), &u.channel))
-                .map(|u| u.channel.clone())
-                .collect();
-            out.push(ShownEntry { entry: e.clone(), items, unpublished });
+            out.push(ShownEntry { entry: e.clone(), items });
         }
         out
     }
@@ -515,12 +514,11 @@ impl ServerState {
                 label_name = label(l).map(|x| x.name.clone());
                 label(l).is_some_and(|x| x.access) && !self.label_assignments.get(m).is_some_and(|v| v.contains(l))
             }
-            K::ChannelField(c, _) | K::ChannelPublic(c) | K::ChannelExist(c) => {
+            K::ChannelField(c, _) | K::ChannelExist(c) => {
                 channel_name = chan(c).map(|x| x.name.clone());
                 let now = self.channels.get(c);
                 let was = r.and_then(|r| r.channels.get(c));
                 match (&key, now, was) {
-                    (K::ChannelPublic(_), Some(n), Some(w)) => !n.effective_public() && w.effective_public(),
                     (K::ChannelField(..), Some(n), Some(w)) => (n.restricted() && !w.restricted()) || posting_rank(&w.posting) < posting_rank(&n.posting),
                     _ => false,
                 }
@@ -546,29 +544,25 @@ impl ServerState {
         device: &str,
         below: Option<HlcTimestamp>,
         chosen: &[String],
-        put_back: &[String],
     ) -> Result<Outcomes, String> {
         let shown = self.refold_shown(me).into_iter().find(|s| s.entry.pair() == (member, device) && s.entry.below == below);
         let Some(shown) = shown else { return Err("This report is no longer open.".to_string()) };
         let e = shown.entry;
         let items: Vec<RefoldItem> = e.review.iter().filter(|i| shown.items.iter().any(|x| x.raw == i.key)).cloned().collect();
         let outcome = chosen.iter().map(|k| (k.clone(), items.iter().any(|i| i.key == *k))).collect();
-        let records: Vec<super::refold::Unpublished> = e.unpublished.iter().filter(|u| put_back.contains(&u.channel)).cloned().collect();
-        let restricted = |c: &str| self.channels.get(c).is_none_or(|x| x.restricted());
-        let backs = put_back.iter().map(|c| (c.clone(), shown.unpublished.contains(c) && !restricted(c))).collect();
         let answer = LocalAnswer {
             member: member.to_string(),
             device: device.to_string(),
             dr: e.dr.clone(),
+            from: page_start(&e).map(str::to_string),
             below,
             shown: items,
             chosen: chosen.to_vec(),
-            put_back: records,
         };
         self.refold_answers.retain(|a| (a.member.as_str(), a.device.as_str()) != (member, device));
         self.refold_answers.push(answer);
         self.cp_retry_at_ms = 0;
-        Ok((outcome, backs))
+        Ok(outcome)
     }
 
     /// The answers to keep under `ANSWERS_BLOB` until a checkpoint carries them; `None`
@@ -583,12 +577,15 @@ impl ServerState {
     }
 
     /// Drop the answers the base now carries a person's answer for ("One answer for every
-    /// owner device").
+    /// owner device"), and those whose page the base moved past (a continuation).
     pub(crate) fn settle_refold_answers(&mut self) -> bool {
         let sid = self.server_id.clone();
         let Some(base) = self.base.as_ref() else { return false };
         let done = |a: &LocalAnswer| {
-            base.state.cp_refolded.iter().any(|e| e.pair() == (&a.member, &a.device) && e.valid_answer(&sid).is_some_and(|x| !x.timeout))
+            base.state.cp_refolded.iter().any(|e| {
+                e.pair() == (&a.member, &a.device)
+                    && (e.valid_answer(&sid).is_some_and(|x| !x.timeout) || (e.dr == a.dr && !same_page(e, a)))
+            })
         };
         let keep: Vec<LocalAnswer> = self.refold_answers.iter().filter(|a| !done(a)).cloned().collect();
         let changed = keep.len() != self.refold_answers.len();
@@ -597,17 +594,35 @@ impl ServerState {
     }
 }
 
+/// Where an entry's page starts inside its `below` stamp's group (HOL-SEC-260 F5): one
+/// op can write more REVIEW items at one stamp than a page holds, so a continuation cut
+/// inside that group lists it from this item on. The first item at `below`: a waiting
+/// continuation's only item, or a listed page's first; `None` for a first page or one
+/// that lists strictly below.
+pub(crate) fn page_start(e: &Refolded) -> Option<&str> {
+    let below = e.below.as_ref()?;
+    e.review.first().filter(|i| i.stamp == *below).map(|i| i.key.as_str())
+}
+
+/// A listed entry ranked out waits again: no `opened`, no items but where its page
+/// started inside `below`'s group, so it lists the same items when it ranks in.
+pub(crate) fn back_to_waiting(e: &mut Refolded) {
+    let start = e.review.first().filter(|i| e.below.as_ref() == Some(&i.stamp)).cloned();
+    e.review = start.into_iter().collect();
+    e.opened = None;
+}
+
+/// Whether `a` answered the page `e` holds: two pages of one group share `below`.
+fn same_page(e: &Refolded, a: &LocalAnswer) -> bool {
+    e.below == a.below && page_start(e) == a.from.as_deref()
+}
+
 fn posting_rank(p: &ChannelPosting) -> u8 {
     match p {
         ChannelPosting::Everyone => 0,
         ChannelPosting::ModeratorPlus => 1,
         ChannelPosting::AdminPlus => 2,
     }
-}
-
-/// The `public` stamp an Unpublish revert left: R's.
-fn r_public_stamp(r: Option<&Base>, channel: &str) -> Option<HlcTimestamp> {
-    r.and_then(|r| r.state.stamps.channels.get(channel).and_then(|s| s.public.clone()))
 }
 
 /// A REVIEW item the owner chose: put back to R, then the held ops on it folded on top.
@@ -717,6 +732,9 @@ fn revert_channel_existence(snap: &mut ServerState, r: &ServerState, c: &str, la
         snap.channels.remove(c);
         snap.stamps.channels.remove(c);
         snap.pinned_messages.remove(c);
+        snap.pinned_by.remove(c);
+        snap.pinned_post_author.remove(c);
+        snap.stamps.pins.remove(c);
         return true;
     };
     let deleted = !snap.channels.contains_key(c);
@@ -742,7 +760,6 @@ fn revert_channel_existence(snap: &mut ServerState, r: &ServerState, c: &str, la
                 .into_iter()
                 .map(|f| ElementKey::ChannelField(c.to_string(), f)),
         );
-        keys.push(ElementKey::ChannelPublic(c.to_string()));
     }
     fold_held_onto(snap, &keys, lane, held);
     true

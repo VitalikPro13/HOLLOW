@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   phase E+F mls C-MLS-04; RFC 9420 section 7.3
 Attacker:    none (time)
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

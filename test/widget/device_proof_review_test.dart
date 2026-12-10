@@ -53,10 +53,9 @@ class _Api implements RustLibApi {
     required String device,
     String? below,
     required List<String> chosen,
-    required List<String> putBack,
   }) async {
-    answers.add([chosen, putBack]);
-    return refoldAppliedFor(chosen, putBack, changedSince: changedSince);
+    answers.add([chosen]);
+    return refoldAppliedFor(chosen, changedSince: changedSince);
   }
 
   @override
@@ -168,7 +167,6 @@ dp.RefoldReview _review(List<dp.RefoldItem> items,
       device: device,
       dr: 'dr09',
       listed: true,
-      unpublished: const [],
       items: items,
       moreItems: 0,
     );
@@ -559,7 +557,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(_api.answers, [
-        [<String>[], <String>[]],
+        [<String>[]],
       ]);
       await tester.pump(const Duration(seconds: 5));
     });
@@ -644,20 +642,18 @@ void main() {
     testWidgets(
         'Apply saves the answer, takes no second one and names what stays',
         (tester) async {
-      _api.changedSince = {'k-ban', kChannelId1};
+      _api.changedSince = {'k-ban'};
       addTearDown(() => _api.changedSince = {});
       await _pumpPage(tester, overrides: [
         ...deviceProofOverrides(reviews: fixtureReviews),
       ]);
       await _toggle(tester, 'refold-item-k-ban');
       await _toggle(tester, 'refold-item-k-mute');
-      await _toggle(tester, 'put-back-$kChannelId1');
       await tester.tap(find.text('Apply selected'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(_api.answers.single, [
         ['k-ban', 'k-mute'],
-        [kChannelId1]
       ]);
       // The one that applied names nothing.
       expect(find.textContaining('Ilse was muted. Someone changed'), findsNothing);
@@ -666,7 +662,6 @@ void main() {
           'Your answer is saved. Test Server applies it next.');
       expect(find.text(refoldApplied('Test Server')), findsWidgets);
       expect(find.text(refoldChangedSince('Tomas was banned')), findsOneWidget);
-      expect(find.text(putBackChangedSince('#general')), findsOneWidget);
       // No second answer from this section.
       expect(find.text('Apply selected'), findsNothing);
       expect(find.text('Keep all'), findsNothing);

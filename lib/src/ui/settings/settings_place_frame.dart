@@ -7,6 +7,7 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
+import 'package:hollow/src/ui/components/hollow_count_badge.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/ime_keys.dart';
@@ -300,12 +301,16 @@ class SettingsRailItem extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
 
+  /// Shows the notice dot after the label, read as this.
+  final String? attention;
+
   const SettingsRailItem({
     super.key,
     required this.icon,
     required this.label,
     required this.selected,
     required this.onTap,
+    this.attention,
   });
 
   @override
@@ -338,6 +343,10 @@ class SettingsRailItem extends StatelessWidget {
                   ),
                 ),
               ),
+              if (attention != null) ...[
+                const SizedBox(width: HollowSpacing.sm),
+                HollowCountBadge.dot(semanticLabel: attention),
+              ],
             ],
           ),
         ),

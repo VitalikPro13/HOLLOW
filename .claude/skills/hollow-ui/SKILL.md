@@ -95,12 +95,19 @@ times for chips alone. Do not invent a 47th. Reach for the component.
   exists is exactly the bug this guards. A solid red behind a label is
   `errorFill` with `textOnError`, never `error` (too light for white ink).
 - Never colour alone: pair it with shape, an icon or a word.
-- **Name colours.** A colour a person chose clears 4.5:1 on every surface
-  their name sits on, a selected row's or chip's accent-muted fill included
-  (`namePaintOnSelected` lifts it there, and only there); the hashed colours
-  clear 7:1 on dark and 5:1 on light. A pick must still look like the pick:
-  hue and saturation kept, lightness moved only as far as that surface needs
-  (`kChosenNameContrast`, `test/name_colors_test.dart`).
+- **Name colours.** A colour a person chose is drawn EXACTLY as picked
+  (name, gradient stop, speaking ring, share border, both themes) unless it
+  falls under 3:1 on a surface names sit on (`chosenNameSurfaces`: chrome,
+  canvas, elevated; not overlay or hover), or on a selected row's or chip's
+  accent-muted fill (`namePaintOnSelected` lifts it there, and only there);
+  then its lightness moves only as far as that surface needs, hue and
+  saturation kept (`kChosenNameContrast`, #140). 3:1 for a chosen name is a
+  deliberate product choice BELOW WCAG AA for small text (names are 14/16 px
+  semibold, not large text), so the pick shows true; the ring and share
+  border are indicators, where 3:1 meets 1.4.11. The editor says when the
+  floor moved a pick (`nameColorShiftNote`, read off `chosenNameShifts`).
+  The hashed colours clear 7:1 on dark and 5:1 on light
+  (`test/name_colors_test.dart`).
 
 ## Spacing and gaps
 
@@ -252,7 +259,7 @@ conversation row) · `HollowTextLink` (a link inside prose, on the text's edge) 
 `HollowProgressBar` (a determinate transfer, 4 px, never animates on its own) · `PlaceHeader` (`shell/place_header.dart`: a place's title strip, fixed 52 px, title, tab chips beside it, actions on the trailing edge; Archive, Share, Conferences) · `HollowListRow(touch: true)` on a phone · `ServerAvatar` · `HollowIconButton` (every icon-only control: `label` is
 tooltip and screen-reader name, `size` 32 desktop / 44 touch, `selected` is a
 grey fill never the accent, siblings `xs` apart). A person's name in a chat is
-`ref.personNamePaint(master, hollow, isSelf:)` drawn by `NameText` (the person's chosen colour or gradient, turned out of the accent band unless it is yours, else the hashed `nameColorFor`), yours your chosen colour else `accentText`; panels and people lists
+`ref.personNamePaint(master, hollow, isSelf:)` drawn by `NameText` (the person's chosen colour or gradient, the same for every viewer, else the hashed `nameColorFor`), yours your chosen colour else `accentText`; panels and people lists
 stay neutral unless the person CHOSE a colour, which shows on every name label (`ref.chosenNamePaintOf`; `HollowListRow`/`ConversationRow` take `titlePaint`, `PeerNameText` a `paint`, a name leading a sentence is `NameLine`). Never read a paint down to `.color` for a name (guard `test/name_paint_guard_test.dart`). Chat surfaces reuse `MessageRow`, `ChatHeaderBar`,
 `ChatComposerRow`, `showExpressionPicker` (design language 4.5), never a copy.
 List times go through `conversationTimeLabel()`, never `M/D`,

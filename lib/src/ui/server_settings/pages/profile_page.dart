@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
@@ -102,6 +103,8 @@ class _ServerProfilePageState extends ConsumerState<ServerProfilePage> {
               controller: draft.nickname,
               hintText: myName,
               maxLength: 32,
+              inputFormatters:
+                  FoldText.nameFormatters(FoldText.nicknameChars),
             ),
             const SizedBox(height: HollowSpacing.md),
             // A message as others will see it, live from the field.

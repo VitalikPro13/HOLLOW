@@ -52,7 +52,7 @@ Switching between Home and a server, or between servers, is instant: no `Animate
 
 **No banner** (always in home/DM mode, and for servers with no banner bytes): a 48px-high `Container` with a bottom border, keyed `ValueKey('header-$label')`.
 
-**Banner header** (issue #25): a `SizedBox` of `bannerHeight`, keyed `ValueKey('header-$label-${banner.hash}')` so a re-upload rebuilds the header even when the label is unchanged. Holds the `AnimatedGifImage` under a bottom-up scrim, with the name + action row overlaid.
+**Banner header** (issue #25): a `SizedBox` of `bannerHeight`, keyed `ValueKey('header-$label-${banner.hash}')` so a re-upload rebuilds the header even when the label is unchanged. Holds the `AnimatedGifImage` under a bottom-up scrim, with the name + action row overlaid. The image stops `HollowSpacing.xs` short of the header's bottom (#182, 0.15): a header bottom that falls between two physical pixels (a restored window gives `bannerHeaderHeight` a fractional value; any display scale but 1) is drawn half by the image and half by the scrim, and the banner showed through as a bright line that read as a gap above the channel list. The last rows are scrim over the sidebar surface, the same colour as the list below. `test/widget/banner_header_seam_test.dart` paints a bright banner at fractional heights and scales and reads the pixels around the edge. The phone's folding server header (`mobile_server_route.dart`) insets its image the same way; `mobile_server_page_test` checks it at part-folded heights and phone scales.
 
 **`bannerHeaderHeight(available)` — why the banner height is not a constant (issue #37, 2026-07-31).** The interface zoom lays the app out at `viewport / scale`, so raising the zoom does not just magnify the sidebar, it SHORTENS it: on 1080p the sidebar column is ~905 logical px at 100% but only ~401 at 200%. A flat 120px banner therefore went from 13% of the column to 30%, and stacked with the voice panel over half the sidebar was chrome — which is why the reported 200% screenshot fits three channels. The function returns `min(120, max(72, available * 0.22))`; 120/0.22 ≈ 545, so it is INERT at any normal desktop height and engages only on a genuinely short column. Guarded by `test/widget/banner_header_test.dart`.
 
@@ -96,7 +96,7 @@ The loop tracks `currentCategory` (nullable string) and switches on the sealed `
 
 **`SeparatorItem`** -- resets `currentCategory` to null. Adds a horizontal `Divider` wrapped in `Padding` (horizontal `HollowSpacing.lg`, vertical `HollowSpacing.sm`).
 
-**`ChannelItem`** -- looks the channel up in the `channels` map (a miss means the map changed mid-frame; normalisation already dropped dead ids). Computes `collapsed` from `currentCategory` plus `_categoryCollapsedState`, renders `_VoiceChannelTile` or `_ChannelTile`, and wraps it in `_AnimatedChannelTile` with `visible: !collapsed` and a `ValueKey('ach-$channelId')`.
+**`ChannelItem`** -- looks the channel up in the `channels` map (a miss means the map changed mid-frame; normalisation already dropped dead ids). Computes `collapsed` from `currentCategory` (the category's layout index) plus `_categoryCollapsedState`, renders `_VoiceChannelTile` or `_ChannelTile`, and wraps it in `_AnimatedChannelTile` with `visible: !collapsed` and a `ValueKey('ach-$channelId')`.
 
 **Why effective and not stored (issue #61).** The sidebar used to walk the raw JSON and then append the leftover channels in a SECOND loop, after the pass that tracks `currentCategory`. Two bugs followed, and both read as "the category does not really contain its channels":
 
@@ -107,15 +107,15 @@ The loop tracks `currentCategory` (nullable string) and switches on the sealed `
 
 ## Category Folding -- Collapsible Headers
 
-Category collapsed state is stored in a **module-level** `Map<String, bool>` called `_categoryCollapsedState`. This persists across widget rebuilds and even across server switches within the same app session, since it is keyed by category name string.
+Category collapsed state is stored in a **module-level** `Map<String, bool>` called `_categoryCollapsedState`. This persists across widget rebuilds and server switches within the same app session. It is keyed `serverId#layoutIndex` (`_categoryKey`), never by the name: two categories may share a name, and keyed by name they folded together (and a "Text" category folded in every server at once). Reordering categories moves a fold with the position, not the name. Test `test/widget/sidebar_duplicate_category_test.dart`.
 
 `file:_CategoryHeader` extends `StatefulWidget`. Props: `hollow`, `name`, `onToggle` (nullable `VoidCallback`), plus what its right-click menu needs: `layoutIndex` (position in the effective layout -- categories are addressed by POSITION, never by name, since duplicate names are legal), `serverId`, `layoutJson` and `canManage`. Secondary tap opens `showCategoryMenu` (`shell/channel_context_menus.dart`).
 
-`file:_CategoryHeaderState` reads `_categoryCollapsedState[widget.name] ?? false` to determine the collapsed state. The widget renders a `HollowPressable` (subtle mode) containing:
+`file:_CategoryHeaderState` reads `_categoryCollapsedState[_key] ?? false` (server and `layoutIndex`) to determine the collapsed state. The widget renders a `HollowPressable` (subtle mode) containing:
 - An `AnimatedRotation` chevron: `LucideIcons.chevronDown` (10px). When collapsed, rotates -0.25 turns (90 degrees clockwise, pointing right). When expanded, rotation is 0.
 - The category name exactly as the user typed it (no uppercase), `HollowTypography.label`, single line with ellipsis.
 
-Tapping toggles `_categoryCollapsedState[widget.name]` and calls both `setState()` (to rebuild the header's chevron) and `widget.onToggle?.call()` (to trigger `setState()` on `_ServerContentState`, which rebuilds the channel list and updates visibility).
+Tapping toggles `_categoryCollapsedState[_key]` and calls both `setState()` (to rebuild the header's chevron) and `widget.onToggle?.call()` (to trigger `setState()` on `_ServerContentState`, which rebuilds the channel list and updates visibility).
 
 Padding: `fromLTRB(HollowSpacing.sm + 2, HollowSpacing.md, HollowSpacing.sm, HollowSpacing.xs)`.
 
@@ -177,6 +177,8 @@ Each build compares `_prevParticipants` with current `participants`. Any peer in
 Below the channel row, an `AnimatedSize` container (duration: `HollowDurations.normal`, `Curves.easeOutCubic`) holds a `Column` of `_AnimatedParticipantRow` widgets. The column is left-padded by `HollowSpacing.sm + 2 + 18 + HollowSpacing.sm` to align under the channel name (past the volume icon).
 
 Each participant row has `ValueKey('vp-$peerId')` and passes `leaving: _leavingPeers.contains(peerId)`. When a leave animation completes, `onLeaveComplete` removes the peer from `_leavingPeers` via `setState()` (guarded by `mounted` check).
+
+**Names (#184, 0.15):** a participant row (`_VoiceParticipantRow`) names the person as the member list does, through `ref.serverName(serverId, master)` (`server_provider.dart`): the server nickname, else the local nickname, profile name or short id, each watched, so a rename shows at once. Rows are keyed by the routable DEVICE id; the name collapses to the master first. The same helper names the call stage tiles and shares (`VcCallStageSource`), the voice room preview, the Home rail's room cards, the phone's room list (`_VoicePeople`) and the user menu's title when it has a server (`userMenuEntries`). A meeting (`conf:`) has no member list and keeps profile names. `test/widget/vc_server_nickname_test.dart`.
 
 ## _AnimatedParticipantRow -- Fade In/Out for Voice Participants
 

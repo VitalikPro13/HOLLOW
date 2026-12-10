@@ -15,7 +15,7 @@ pub mod push;
 pub mod recovery;
 pub mod roster;
 pub mod screen_audio;
-pub mod share;
+
 pub mod shop;
 pub mod showcase;
 pub mod simple;

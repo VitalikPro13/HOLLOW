@@ -54,9 +54,9 @@ USAGE:
   hollowpack version
 
 keygen prints one JSON line, {\"secret_b64\", \"public_b64\", \"bits\"}: a fresh
-RSA-3072 issuing key pair for one listing (design 5.2), PKCS#1 DER. The shop
-seals the secret half and publishes the public half; nothing is written to
-disk here. blind-sign reads that secret (one base64 line on stdin, never an
+RSA-3072 issuing key pair for one listing (design 5.2), DER (PKCS#8 secret,
+SPKI public). The shop seals the secret half and publishes the public half;
+nothing is written to disk here. blind-sign reads that secret (one base64 line on stdin, never an
 argument) and prints {\"blind_sig_b64\"} for a blinded message: it is the
 shop's side of RFC 9474, RSABSSA-SHA384-PSS-Deterministic, the exact variant
 the app unblinds and verifies with, because both are this one crate.

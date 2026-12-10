@@ -254,7 +254,7 @@ pub(super) fn fold(rows: impl Iterator<Item = (i64, i64)>, from: i64, until: i64
         day.0 = day.0.saturating_add(1);
         day.1 ^= h as u64;
     }
-    GapDigest { from, until, days: days.into_iter().map(|(d, (n, h))| GapDay { d, n, h }).collect() }
+    GapDigest { rows_from: None, from, until, days: days.into_iter().map(|(d, (n, h))| GapDay { d, n, h }).collect() }
 }
 
 /// The days where `ours` differs from `theirs`, as a sorted list. A day only they hold

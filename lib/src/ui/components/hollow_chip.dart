@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -23,7 +24,9 @@ class HollowChip extends StatelessWidget {
   final IconData? icon;
 
   /// A glyph that is not an [IconData], such as a platform logo. Sized by the
-  /// caller at 14; wins over [icon].
+  /// caller at 14; wins over [icon]. The one exception is a reaction under a
+  /// message (`ReactionBar`), whose emote or emoji IS the content and draws at
+  /// 22: never copy it as a second chip size.
   final Widget? leading;
 
   /// Quieter text after the label, for the one fact that tells two choices
@@ -54,6 +57,22 @@ class HollowChip extends StatelessWidget {
   /// For a group that moves focus itself, as [HollowChipTabs] does.
   final FocusNode? focusNode;
 
+  /// On a phone, grows the tap area to [touchSize] around the painted chip,
+  /// which keeps its size; the chip's box grows with it, so a group that keeps
+  /// its painted gaps takes that from its spacing (`ReactionBar`).
+  final bool touchTarget;
+
+  /// A finger's minimum target.
+  static const double touchSize = 44;
+
+  static bool get onTouchPlatform =>
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS;
+
+  /// The height a chip paints around content [content] tall.
+  static double paintedHeight(double content) =>
+      content + 2 * HollowSpacing.xs + 2 * _edge;
+
   const HollowChip({
     super.key,
     required this.label,
@@ -68,6 +87,7 @@ class HollowChip extends StatelessWidget {
     this.expand = false,
     this.semanticLabel,
     this.focusNode,
+    this.touchTarget = false,
   });
 
   @override
@@ -76,7 +96,7 @@ class HollowChip extends StatelessWidget {
     final foreground = selected ? hollow.accentText : hollow.textSecondary;
     final radius = BorderRadius.circular(hollow.radiusXs);
 
-    return HollowPressable(
+    final chip = HollowPressable(
       onTap: onTap,
       borderRadius: radius,
       // Null, not a transparent colour: HollowPressable resolves the resting
@@ -90,6 +110,7 @@ class HollowChip extends StatelessWidget {
         color: selected
             ? hollow.accent.withValues(alpha: _selectedEdge)
             : hollow.border,
+        width: _edge,
       ),
       padding: const EdgeInsets.symmetric(
         horizontal: HollowSpacing.sm,
@@ -158,8 +179,25 @@ class HollowChip extends StatelessWidget {
         ],
       ),
     );
+    if (!touchTarget || !onTouchPlatform) return chip;
+    // The painted chip keeps the taps it gets; the margin around it forwards the
+    // rest, and the merged node gives a screen reader the whole target.
+    return MergeSemantics(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        excludeFromSemantics: true,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: touchSize, minHeight: touchSize),
+          child: Center(widthFactor: 1, heightFactor: 1, child: chip),
+        ),
+      ),
+    );
   }
 }
 
 const double _iconSize = 14;
+
+/// The hairline around every chip.
+const double _edge = 1;
 const double _selectedEdge = 0.5;

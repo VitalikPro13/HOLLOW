@@ -34,7 +34,8 @@ class ProcessAudioCapturer {
 
   static bool IsSupported();
 
-  // Start capturing.
+  // Start capturing. Returns once the capture runs (true) or could not be
+  // set up (false: activation refused or timed out, no usable format).
   // target_pid = 0: uses GetCurrentProcessId() (self)
   // include_mode = false: EXCLUDE target (capture everything else)
   // include_mode = true:  INCLUDE target only (capture only that process)
@@ -51,12 +52,17 @@ class ProcessAudioCapturer {
                             FtmBase> {
    public:
     ActivationHandler();
+    ~ActivationHandler();
     STDMETHOD(ActivateCompleted)(
         IActivateAudioInterfaceAsyncOperation* operation) override;
 
+    // Read only after Wait returned true.
     HRESULT GetActivateResult() const { return activate_hr_; }
     ComPtr<IAudioClient> GetAudioClient() const { return audio_client_; }
-    void Wait();
+    // True once ActivateCompleted ran; false on a timeout or `stop`. The
+    // event lives as long as the handler, so a completion that comes after
+    // the wait gave up still signals a valid handle.
+    bool Wait(HANDLE stop);
 
    private:
     HANDLE event_ = nullptr;
@@ -65,8 +71,9 @@ class ProcessAudioCapturer {
   };
 
   // Activate an IAudioClient via ActivateAudioInterfaceAsync.
+  // `stop` ends the wait for the asynchronous activation early.
   static ComPtr<IAudioClient> ActivateProcessLoopback(
-      DWORD pid, bool include_mode);
+      DWORD pid, bool include_mode, HANDLE stop);
 
   void CaptureThread();
 
@@ -74,6 +81,9 @@ class ProcessAudioCapturer {
   std::atomic<bool> running_{false};
   std::thread thread_;
   HANDLE stop_event_ = nullptr;
+  // Set by the capture thread once it captures or has given up.
+  HANDLE ready_event_ = nullptr;
+  std::atomic<bool> capturing_{false};
   DWORD target_pid_ = 0;
   bool include_mode_ = false;
   std::atomic<int> actual_sample_rate_{0};

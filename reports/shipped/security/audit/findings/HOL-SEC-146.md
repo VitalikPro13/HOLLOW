@@ -9,6 +9,7 @@ Boundary:    TB-2, TB-5, TB-8
 Traces to:   phase E+F distribution C-DIST-01 (and the lead's preview-card variant)
 Attacker:    P-04/P-05 peers, P-10 feed host
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

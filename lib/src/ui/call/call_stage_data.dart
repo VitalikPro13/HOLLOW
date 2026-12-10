@@ -93,6 +93,10 @@ class CallShare {
   /// Who is watching OUR share, as masters.
   final List<String> watchers;
 
+  /// The first watcher's name as this stage names people (a server nickname
+  /// in a room); null falls back to the name they chose.
+  final String? firstWatcherName;
+
   /// How a share we watch reaches us. Null for ours and for an offer.
   final ProviderListenable<MediaRoute?>? route;
 
@@ -105,6 +109,7 @@ class CallShare {
     this.renderer,
     this.quality,
     this.watchers = const [],
+    this.firstWatcherName,
     this.route,
   });
 

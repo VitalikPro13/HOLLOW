@@ -20,7 +20,6 @@ import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_section_header.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
-import 'package:hollow/src/ui/components/hollow_toggle.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 
 /// The owner's reviews of members' lost devices (DEVICE_PROOF_DESIGN 8.3): per
@@ -89,7 +88,6 @@ class _ReviewSection extends ConsumerStatefulWidget {
 
 class _ReviewSectionState extends ConsumerState<_ReviewSection> {
   final Set<String> _chosen = {};
-  final Set<String> _putBack = {};
   _Busy? _busy;
 
   /// Set once an answer went through: the review takes no second answer.
@@ -103,7 +101,6 @@ class _ReviewSectionState extends ConsumerState<_ReviewSection> {
     // An item that left the list (someone changed it since) cannot stay chosen.
     final keys = {for (final i in _r.items) i.key};
     _chosen.retainWhere(keys.contains);
-    _putBack.retainWhere(_r.unpublished.contains);
   }
 
   String get _server =>
@@ -135,11 +132,6 @@ class _ReviewSectionState extends ConsumerState<_ReviewSection> {
     );
   }
 
-  String _channelLabel(RefoldNames n, String id) {
-    final name = n.channel(id);
-    return name == null ? 'a channel' : '#$name';
-  }
-
   /// Sends the answer and keeps its outcome; throws on failure for the caller
   /// (a button's toast or the Keep all confirm's error line).
   Future<void> _send(RefoldNames names, {required bool keepAll}) async {
@@ -150,7 +142,6 @@ class _ReviewSectionState extends ConsumerState<_ReviewSection> {
       device: _r.device,
       below: _r.below,
       chosen: keepAll ? const [] : _chosen.toList(),
-      putBack: keepAll ? const [] : _putBack.toList(),
     );
     if (!mounted) return;
     final whats = {
@@ -162,12 +153,9 @@ class _ReviewSectionState extends ConsumerState<_ReviewSection> {
         stays: [
           for (final k in result.itemsChangedSince)
             if (whats[k] != null) refoldChangedSince(whats[k]!),
-          for (final c in result.putBackChangedSince)
-            putBackChangedSince(_channelLabel(names, c)),
         ],
       );
       _chosen.clear();
-      _putBack.clear();
     });
     HollowToast.show(
       context,
@@ -193,14 +181,14 @@ class _ReviewSectionState extends ConsumerState<_ReviewSection> {
 
   /// Keep all is final, so it asks first when it would drop a selection.
   Future<void> _keepAll(RefoldNames names) async {
-    final picked = _chosen.length + _putBack.length;
+    final picked = _chosen.length;
     if (picked == 0) return _answer(names, keepAll: true);
     if (_busy != null || _done != null) return;
     await showHollowConfirm(
       context: context,
       title: kKeepAllTitle,
       message: keepAllMessage(
-          total: _r.items.length + _putBack.length, picked: picked),
+          total: _r.items.length, picked: picked),
       confirmLabel: 'Keep all',
       onConfirm: () => _send(names, keepAll: true),
     );
@@ -290,40 +278,8 @@ class _ReviewSectionState extends ConsumerState<_ReviewSection> {
             ),
       children: [
         Text(refoldIntro(member), style: secondary),
-        if (_r.unpublished.isNotEmpty) ...[
-          const SizedBox(height: HollowSpacing.sm),
-          Text(refoldClosedChannels(member, server), style: secondary),
-        ],
         const SizedBox(height: HollowSpacing.sm),
         Text(kRefoldTimeoutNote, style: secondary),
-        if (_r.unpublished.isNotEmpty) ...[
-          const SizedBox(height: HollowSpacing.lg),
-          const HollowSectionHeader(kAlreadyUndoneHeading, dense: true),
-          for (final c in _r.unpublished)
-            SettingsRow(
-              key: ValueKey('put-back-$c'),
-              title: unpublishedText(_channelLabel(names, c), server),
-              subtitle: _putBack.contains(c) ? putBackOpens(server) : null,
-              // A phone puts the toggle under the sentence, which keeps the width.
-              wideTrailing: true,
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text('Put back', style: HollowTypography.label.copyWith(
-                      color: hollow.textSecondary)),
-                  const SizedBox(width: HollowSpacing.sm),
-                  HollowToggle(
-                    value: _putBack.contains(c),
-                    semanticLabel: 'Put back ${_channelLabel(names, c)}',
-                    onChanged: running
-                        ? null
-                        : (v) => setState(
-                            () => v ? _putBack.add(c) : _putBack.remove(c)),
-                  ),
-                ],
-              ),
-            ),
-        ],
         for (final g in groups) ...[
           const SizedBox(height: HollowSpacing.lg),
           HollowSectionHeader(refoldGroupHeading(g), dense: true),
@@ -345,7 +301,7 @@ class _ReviewSectionState extends ConsumerState<_ReviewSection> {
             HollowButton.outline(
               touch: touch,
               loading: _busy == _Busy.apply,
-              onPressed: running || (_chosen.isEmpty && _putBack.isEmpty)
+              onPressed: running || _chosen.isEmpty
                   ? null
                   : () => _answer(names, keepAll: false),
               child: const Text('Apply selected'),

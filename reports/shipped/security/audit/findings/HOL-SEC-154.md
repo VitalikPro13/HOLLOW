@@ -9,6 +9,7 @@ Boundary:    TB-1, TB-3
 Traces to:   phase E+F identity C-IDENTITY-10, -11; olm agent's destroy candidate
 Attacker:    P-01 relay, P-08 master-key holder
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    the official relay until Oct 4, 2026; no released client used it
 ```
 
 ## Description

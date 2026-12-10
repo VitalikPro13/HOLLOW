@@ -14,6 +14,7 @@ Boundary:    TB-3 (own identity and its devices), files that leave the device
 Traces to:   C-05, C-06, C-37; AR-02
 Attacker:    P-09 (a holder of a backup file or a device); P-01 for link snapshots before HOL-SEC-002
 Found:       2026-09-30 (session 20, while mapping design ID-1)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

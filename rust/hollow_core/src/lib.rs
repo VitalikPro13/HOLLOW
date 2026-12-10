@@ -452,6 +452,7 @@ mod archive;
 mod audio_peaks;
 mod chat_clock;
 mod crash_dumps;
+mod open_files;
 /// C-ABI entry point for the iOS Notification Service Extension. Raw `extern "C"`,
 /// intentionally OUTSIDE `api` so flutter_rust_bridge codegen never scans it.
 pub mod push_enrich;
@@ -460,6 +461,7 @@ pub mod push_enrich;
 /// same reason as `push_enrich`.
 pub mod dfn_ffi;
 mod crdt;
+mod engine_gone;
 mod crypto;
 mod frb_generated;
 /// Entry points for the cargo-fuzz targets (`fuzz/`) and the tests that replay them.
@@ -480,6 +482,8 @@ mod identity;
 mod node;
 mod sentinel;
 mod storage;
+#[cfg(test)]
+mod test_alloc;
 #[cfg(test)]
 mod test_tmp;
 mod vault;

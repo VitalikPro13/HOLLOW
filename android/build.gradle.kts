@@ -42,7 +42,7 @@ subprojects {
 // every Kotlin task rebuild once in full; bump it if that ever has to happen again.
 subprojects {
     tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-        inputs.property("hollowKotlinFullBuild", 1)
+        inputs.property("hollowKotlinFullBuild", 2)
     }
 }
 

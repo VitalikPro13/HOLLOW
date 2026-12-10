@@ -141,11 +141,19 @@ WinScreenRecorder::WinScreenRecorder() {
 }
 
 WinScreenRecorder::~WinScreenRecorder() {
-  if (recording_.load()) {
-    recording_.store(false);
-    audio_running_.store(false);
-    Cleanup();
+  // A joinable std::thread ends the process when destroyed, so an exit while
+  // recording tells every thread to end and joins it first.
+  const bool was_recording = recording_.exchange(false);
+  audio_running_.store(false);
+  video_running_.store(false);
+  frame_cv_.notify_all();
+  if (loopback_event_) SetEvent(loopback_event_);
+  if (mic_event_) SetEvent(mic_event_);
+  for (std::thread* t :
+       {&video_thread_, &loopback_thread_, &mic_thread_, &mix_thread_}) {
+    if (t->joinable()) t->join();
   }
+  if (was_recording) Cleanup();
 }
 
 // ---------------------------------------------------------------------------
@@ -190,12 +198,7 @@ bool WinScreenRecorder::InitD3D11() {
 
 bool WinScreenRecorder::InitSinkWriter(const std::wstring& path,
                                        UINT32 w, UINT32 h) {
-  HRESULT hr = MFStartup(MF_VERSION);
-  if (FAILED(hr)) {
-    std::cerr << "[WinRec] MFStartup failed\n";
-    return false;
-  }
-
+  HRESULT hr = S_OK;
   ComPtr<IMFAttributes> attrs;
   MFCreateAttributes(&attrs, 2);
   attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
@@ -271,34 +274,34 @@ bool WinScreenRecorder::InitSinkWriter(const std::wstring& path,
 }
 
 // ---------------------------------------------------------------------------
-// Graphics Capture
+// Picture: Hollow's own window (Graphics Capture)
 // ---------------------------------------------------------------------------
 
-bool WinScreenRecorder::InitGraphicsCapture(HMONITOR monitor,
-                                            UINT32 w, UINT32 h) {
+bool WinScreenRecorder::InitWindowCapture(HWND window) {
   auto interop = winrt::get_activation_factory<
       winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
       IGraphicsCaptureItemInterop>();
 
-  HRESULT hr = S_OK;
   winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
-  hr = interop->CreateForMonitor(
-      monitor,
+  HRESULT hr = interop->CreateForWindow(
+      window,
       winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(),
       reinterpret_cast<void**>(winrt::put_abi(item)));
   if (FAILED(hr) || !item) {
-    std::cerr << "[WinRec] CreateForMonitor failed: 0x" << std::hex << hr << "\n";
+    std::cerr << "[WinRec] CreateForWindow failed: 0x" << std::hex << hr << "\n";
     return false;
   }
   item_ = item;
+  const auto size = item_.Size();
+  pool_w_ = static_cast<UINT32>(std::max(1, size.Width));
+  pool_h_ = static_cast<UINT32>(std::max(1, size.Height));
 
   auto winrt_device = WrapD3D11Device(device_.Get());
-
   pool_ = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::
       CreateFreeThreaded(
           winrt_device,
           winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-          2, {static_cast<int32_t>(w), static_cast<int32_t>(h)});
+          2, {static_cast<int32_t>(pool_w_), static_cast<int32_t>(pool_h_)});
 
   revoker_ = pool_.FrameArrived(
       winrt::auto_revoke,
@@ -306,66 +309,206 @@ bool WinScreenRecorder::InitGraphicsCapture(HMONITOR monitor,
 
   session_ = pool_.CreateCaptureSession(item_);
   session_.IsCursorCaptureEnabled(true);
-
-  // Create a staging texture for CPU readback (MF Sink Writer with ARGB32
-  // input needs CPU-accessible buffers on most encoder configurations).
-  D3D11_TEXTURE2D_DESC desc = {};
-  desc.Width = w;
-  desc.Height = h;
-  desc.MipLevels = 1;
-  desc.ArraySize = 1;
-  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-  desc.SampleDesc.Count = 1;
-  desc.Usage = D3D11_USAGE_STAGING;
-  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-  hr = device_->CreateTexture2D(&desc, nullptr, staging_tex_.ReleaseAndGetAddressOf());
-  if (FAILED(hr)) {
-    std::cerr << "[WinRec] CreateTexture2D(staging) failed\n";
-    return false;
-  }
-
   return true;
+}
+
+void WinScreenRecorder::OnFrameArrived(
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const& pool,
+    winrt::Windows::Foundation::IInspectable const&) {
+  // The device, context and staging texture are reset by Cleanup under mtx_,
+  // so the whole readback holds it: Stop's Finalize waits for a frame in
+  // flight, and a frame arriving after Stop finds recording_ off.
+  try {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!recording_.load() || !device_ || !ctx_) return;
+
+    auto frame = pool.TryGetNextFrame();
+    if (!frame) return;
+
+    // A resized window: the pool is remade at its new size and the picture
+    // carries on from the next frame.
+    const auto content = frame.ContentSize();
+    const UINT32 cw = static_cast<UINT32>(std::max(1, content.Width));
+    const UINT32 ch = static_cast<UINT32>(std::max(1, content.Height));
+    if (cw != pool_w_ || ch != pool_h_) {
+      pool_w_ = cw;
+      pool_h_ = ch;
+      frame.Close();
+      pool.Recreate(WrapD3D11Device(device_.Get()),
+                    winrt::Windows::Graphics::DirectX::DirectXPixelFormat::
+                        B8G8R8A8UIntNormalized,
+                    2, content);
+      return;
+    }
+
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    if (!FrameDueLocked(qpc.QuadPart)) {
+      frame.Close();
+      return;
+    }
+
+    ComPtr<ID3D11Texture2D> tex;
+    tex.Attach(GetDXGITexture(frame, device_.Get()));
+    if (tex) {
+      D3D11_TEXTURE2D_DESC desc = {};
+      tex->GetDesc(&desc);
+      D3D11_TEXTURE2D_DESC have = {};
+      if (staging_tex_) staging_tex_->GetDesc(&have);
+      if (!staging_tex_ || have.Width != desc.Width ||
+          have.Height != desc.Height) {
+        D3D11_TEXTURE2D_DESC sd = {};
+        sd.Width = desc.Width;
+        sd.Height = desc.Height;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        staging_tex_.Reset();
+        device_->CreateTexture2D(&sd, nullptr, staging_tex_.GetAddressOf());
+      }
+      if (staging_tex_) {
+        ctx_->CopyResource(staging_tex_.Get(), tex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (SUCCEEDED(ctx_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0,
+                                &mapped))) {
+          SubmitBgraLocked(static_cast<const uint8_t*>(mapped.pData),
+                           static_cast<int>(mapped.RowPitch),
+                           std::min(cw, desc.Width), std::min(ch, desc.Height),
+                           qpc.QuadPart);
+          ctx_->Unmap(staging_tex_.Get(), 0);
+        }
+      }
+    }
+    frame.Close();
+  } catch (winrt::hresult_error const&) {
+    // The pool was closed under a frame arriving while Stop ran.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Picture: our share's own video track
+// ---------------------------------------------------------------------------
+
+void WinScreenRecorder::TrackSink::OnFrame(
+    libwebrtc::scoped_refptr<libwebrtc::RTCVideoFrame> frame) {
+  owner_->OnTrackFrame(frame);
+}
+
+void WinScreenRecorder::OnTrackFrame(
+    libwebrtc::scoped_refptr<libwebrtc::RTCVideoFrame> frame) {
+  if (!recording_.load() || !frame) return;
+  {
+    std::lock_guard<std::mutex> lk(frame_mtx_);
+    pending_frame_ = frame;
+  }
+  frame_cv_.notify_one();
+}
+
+void WinScreenRecorder::AttachTrack(
+    libwebrtc::scoped_refptr<libwebrtc::RTCVideoTrack> track) {
+  if (!track) return;
+  track_ = track;
+  track_->AddRenderer(&track_sink_);
+}
+
+// Never called while holding mtx_: RemoveRenderer waits for a frame being
+// delivered, and that delivery may wait for mtx_.
+void WinScreenRecorder::DetachTrack() {
+  if (track_) {
+    track_->RemoveRenderer(&track_sink_);
+    track_ = nullptr;
+  }
+  std::lock_guard<std::mutex> lk(frame_mtx_);
+  pending_frame_ = nullptr;
+}
+
+void WinScreenRecorder::FollowTrack(
+    libwebrtc::scoped_refptr<libwebrtc::RTCVideoTrack> video_track) {
+  if (!recording_.load() || !video_track || !video_running_.load()) return;
+  if (track_.get() == video_track.get()) return;
+  DetachTrack();
+  AttachTrack(video_track);
+  std::cerr << "[WinRec] following the share's new source\n";
+}
+
+void WinScreenRecorder::TrackVideoThread() {
+  HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  while (video_running_.load()) {
+    libwebrtc::scoped_refptr<libwebrtc::RTCVideoFrame> frame;
+    {
+      std::unique_lock<std::mutex> lk(frame_mtx_);
+      frame_cv_.wait_for(lk, std::chrono::milliseconds(200), [this] {
+        return pending_frame_.get() != nullptr || !video_running_.load();
+      });
+      frame = pending_frame_;
+      pending_frame_ = nullptr;
+    }
+    if (!frame || !video_running_.load()) continue;
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    if (!FrameDue(qpc.QuadPart)) continue;
+    const int w = frame->width();
+    const int h = frame->height();
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) continue;
+    convert_buf_.resize(static_cast<size_t>(w) * h * 4);
+    // kARGB is libyuv's ARGB: B,G,R,A in memory, which is MF's ARGB32.
+    frame->ConvertToARGB(libwebrtc::RTCVideoFrame::Type::kARGB,
+                         convert_buf_.data(), w * 4, w, h);
+    SubmitBgra(convert_buf_.data(), w * 4, static_cast<UINT32>(w),
+               static_cast<UINT32>(h), qpc.QuadPart);
+  }
+  if (SUCCEEDED(co)) CoUninitialize();
 }
 
 // ---------------------------------------------------------------------------
 // Frame handling
 // ---------------------------------------------------------------------------
 
-void WinScreenRecorder::OnFrameArrived(
-    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const& pool,
-    winrt::Windows::Foundation::IInspectable const&) {
-  if (!recording_.load()) return;
-
-  auto frame = pool.TryGetNextFrame();
-  if (!frame) return;
-
-  LARGE_INTEGER qpc;
-  QueryPerformanceCounter(&qpc);
-
-  // Frame rate limiting: skip frames that arrive faster than kFps.
-  const INT64 min_interval = qpc_freq_.QuadPart / kFps;
-  if (last_frame_qpc_ != 0 && (qpc.QuadPart - last_frame_qpc_) < min_interval) {
-    frame.Close();
-    return;
-  }
-  last_frame_qpc_ = qpc.QuadPart;
-
-  auto* tex = GetDXGITexture(frame, device_.Get());
-  if (tex) {
-    WriteVideoFrame(tex, qpc.QuadPart);
-    tex->Release();
-  }
-  frame.Close();
+bool WinScreenRecorder::FrameDue(INT64 qpc) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  return FrameDueLocked(qpc);
 }
 
-void WinScreenRecorder::WriteVideoFrame(ID3D11Texture2D* tex, INT64 qpc) {
+bool WinScreenRecorder::FrameDueLocked(INT64 qpc) {
+  // Frame rate limiting: skip frames that arrive faster than kFps.
+  const INT64 min_interval = qpc_freq_.QuadPart / kFps;
+  if (last_frame_qpc_ != 0 && (qpc - last_frame_qpc_) < min_interval) {
+    return false;
+  }
+  last_frame_qpc_ = qpc;
+  return true;
+}
+
+void WinScreenRecorder::SubmitBgra(const uint8_t* data, int stride, UINT32 w,
+                                   UINT32 h, INT64 qpc) {
   std::lock_guard<std::mutex> lock(mtx_);
-  if (!writer_) return;
+  SubmitBgraLocked(data, stride, w, h, qpc);
+}
+
+void WinScreenRecorder::SubmitBgraLocked(const uint8_t* data, int stride,
+                                         UINT32 w, UINT32 h, INT64 qpc) {
+  if (!recording_.load() || writer_failed_ || w == 0 || h == 0) return;
+
+  if (!writer_) {
+    // H.264 wants even dimensions.
+    cap_w_ = std::max<UINT32>(2, w & ~1u);
+    cap_h_ = std::max<UINT32>(2, h & ~1u);
+    if (!InitSinkWriter(out_path_, cap_w_, cap_h_)) {
+      writer_failed_ = true;
+      writer_.Reset();
+      return;
+    }
+    out_buf_.assign(static_cast<size_t>(cap_w_) * cap_h_ * 4, 0);
+  }
 
   if (!writer_started_) {
     HRESULT hr = writer_->BeginWriting();
     if (FAILED(hr)) {
       std::cerr << "[WinRec] BeginWriting failed: 0x" << std::hex << hr << "\n";
+      writer_failed_ = true;
       return;
     }
     writer_started_ = true;
@@ -375,55 +518,69 @@ void WinScreenRecorder::WriteVideoFrame(ID3D11Texture2D* tex, INT64 qpc) {
   INT64 ts = QpcTo100ns(qpc - base_qpc_, qpc_freq_);
   if (ts < 0) ts = 0;
 
-  // Copy GPU texture to staging for CPU access.
-  ctx_->CopyResource(staging_tex_.Get(), tex);
-
-  D3D11_MAPPED_SUBRESOURCE mapped = {};
-  HRESULT hr = ctx_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-  if (FAILED(hr)) return;
-
-  UINT32 image_size = mapped.RowPitch * cap_h_;
-
-  ComPtr<IMFMediaBuffer> buf;
-  hr = MFCreateMemoryBuffer(image_size, &buf);
-  if (SUCCEEDED(hr)) {
-    BYTE* dst = nullptr;
-    buf->Lock(&dst, nullptr, nullptr);
-    // Copy row-by-row in case pitch differs from width * 4.
+  const size_t out_stride = static_cast<size_t>(cap_w_) * 4;
+  if (w == cap_w_ && h == cap_h_) {
     for (UINT32 y = 0; y < cap_h_; ++y) {
-      memcpy(dst + y * cap_w_ * 4,
-             static_cast<const BYTE*>(mapped.pData) + y * mapped.RowPitch,
-             cap_w_ * 4);
+      memcpy(out_buf_.data() + y * out_stride, data + y * stride, out_stride);
     }
-    buf->Unlock();
-    buf->SetCurrentLength(cap_w_ * 4 * cap_h_);
-
-    ComPtr<IMFSample> sample;
-    MFCreateSample(&sample);
-    sample->AddBuffer(buf.Get());
-    sample->SetSampleTime(ts);
-    sample->SetSampleDuration(10'000'000LL / kFps);
-
-    writer_->WriteSample(video_idx_, sample.Get());
+  } else if (w >= cap_w_ && h >= cap_h_ && w - cap_w_ <= 1 && h - cap_h_ <= 1) {
+    // The odd column or row the even output size dropped.
+    for (UINT32 y = 0; y < cap_h_; ++y) {
+      memcpy(out_buf_.data() + y * out_stride, data + y * stride, out_stride);
+    }
+  } else {
+    // Another size (a new source, a resized window): fit it inside the
+    // output, aspect kept, black bars, so the encoder never reconfigures.
+    std::fill(out_buf_.begin(), out_buf_.end(), static_cast<uint8_t>(0));
+    const double scale = std::min(static_cast<double>(cap_w_) / w,
+                                  static_cast<double>(cap_h_) / h);
+    const UINT32 fw = std::max<UINT32>(1, static_cast<UINT32>(w * scale));
+    const UINT32 fh = std::max<UINT32>(1, static_cast<UINT32>(h * scale));
+    const UINT32 ox = (cap_w_ - std::min(fw, cap_w_)) / 2;
+    const UINT32 oy = (cap_h_ - std::min(fh, cap_h_)) / 2;
+    for (UINT32 y = 0; y < fh && oy + y < cap_h_; ++y) {
+      const UINT32 sy = std::min<UINT32>(h - 1, static_cast<UINT32>(y / scale));
+      const uint32_t* src =
+          reinterpret_cast<const uint32_t*>(data + sy * stride);
+      uint32_t* dst = reinterpret_cast<uint32_t*>(
+          out_buf_.data() + (oy + y) * out_stride) + ox;
+      for (UINT32 x = 0; x < fw && ox + x < cap_w_; ++x) {
+        dst[x] = src[std::min<UINT32>(w - 1, static_cast<UINT32>(x / scale))];
+      }
+    }
   }
 
-  ctx_->Unmap(staging_tex_.Get(), 0);
+  const UINT32 image_size = cap_w_ * 4 * cap_h_;
+  ComPtr<IMFMediaBuffer> buf;
+  HRESULT hr = MFCreateMemoryBuffer(image_size, &buf);
+  if (FAILED(hr)) return;
+  BYTE* dst = nullptr;
+  buf->Lock(&dst, nullptr, nullptr);
+  memcpy(dst, out_buf_.data(), image_size);
+  buf->Unlock();
+  buf->SetCurrentLength(image_size);
+
+  ComPtr<IMFSample> sample;
+  MFCreateSample(&sample);
+  sample->AddBuffer(buf.Get());
+  sample->SetSampleTime(ts);
+  sample->SetSampleDuration(10'000'000LL / kFps);
+  writer_->WriteSample(video_idx_, sample.Get());
 }
 
 // ---------------------------------------------------------------------------
 // Audio capture
 // ---------------------------------------------------------------------------
 
+// The writer (and its audio stream) only exists from the first frame on; the
+// mixer drops what arrives before it and writes only to an audio stream.
 void WinScreenRecorder::StartAudioCapture() {
   audio_running_.store(true);
-
-  if (has_audio_) {
-    loopback_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    mic_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    loopback_thread_ = std::thread(&WinScreenRecorder::AudioThread, this, true);
-    mic_thread_ = std::thread(&WinScreenRecorder::AudioThread, this, false);
-    mix_thread_ = std::thread(&WinScreenRecorder::MixThread, this);
-  }
+  loopback_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  mic_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  loopback_thread_ = std::thread(&WinScreenRecorder::AudioThread, this, true);
+  mic_thread_ = std::thread(&WinScreenRecorder::AudioThread, this, false);
+  mix_thread_ = std::thread(&WinScreenRecorder::MixThread, this);
 }
 
 void WinScreenRecorder::AudioThread(bool loopback) {
@@ -673,28 +830,66 @@ void WinScreenRecorder::WriteMixedPcm(const int16_t* data, UINT32 frames) {
 // Start / Stop
 // ---------------------------------------------------------------------------
 
-void WinScreenRecorder::Start(const std::string& output_path,
-                              const std::string& render_device_id,
-                              const std::string& capture_device_id,
-                              Completion completion) {
+namespace {
+
+// Hollow's own top-level window: the picture when we only watch.
+HWND FindOwnWindow() {
+  struct Search {
+    DWORD pid;
+    HWND found;
+  } search{GetCurrentProcessId(), nullptr};
+  EnumWindows(
+      [](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* s = reinterpret_cast<Search*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != s->pid || !IsWindowVisible(hwnd)) return TRUE;
+        wchar_t cls[64] = {};
+        GetClassNameW(hwnd, cls, 64);
+        if (wcscmp(cls, L"FLUTTER_RUNNER_WIN32_WINDOW") != 0) return TRUE;
+        s->found = hwnd;
+        return FALSE;
+      },
+      reinterpret_cast<LPARAM>(&search));
+  return search.found;
+}
+
+}  // namespace
+
+void WinScreenRecorder::Start(
+    const std::string& output_path, const std::string& render_device_id,
+    const std::string& capture_device_id,
+    libwebrtc::scoped_refptr<libwebrtc::RTCVideoTrack> video_track,
+    Completion completion) {
   if (recording_.load()) {
     completion("Already recording");
     return;
   }
 
-  if (!IsGraphicsCaptureAvailable()) {
-    completion("Screen recording requires Windows 10 version 1903 or later");
-    return;
+  HWND own_window = nullptr;
+  if (!video_track) {
+    if (!IsGraphicsCaptureAvailable()) {
+      completion("Recording requires Windows 10 version 1903 or later");
+      return;
+    }
+    own_window = FindOwnWindow();
+    if (!own_window) {
+      completion("Hollow's window was not found");
+      return;
+    }
   }
 
   captured_system_audio_ = false;
   has_audio_ = false;
   writer_started_ = false;
+  writer_failed_ = false;
   base_qpc_ = 0;
   last_frame_qpc_ = 0;
   mix_frames_written_ = 0;
   mix_base_ts_ = 0;
   audio_write_err_logged_ = false;
+  cap_w_ = 0;
+  cap_h_ = 0;
   render_device_id_ = render_device_id;
   capture_device_id_ = capture_device_id;
   {
@@ -702,23 +897,17 @@ void WinScreenRecorder::Start(const std::string& output_path,
     sys_ring_.clear();
     mic_ring_.clear();
   }
+  {
+    // A frame a previous recording left in the mailbox is not this one's.
+    std::lock_guard<std::mutex> lk(frame_mtx_);
+    pending_frame_ = nullptr;
+  }
+  out_path_ = Widen(output_path);
 
-  // Convert path to wide string.
-  int len = MultiByteToWideChar(CP_UTF8, 0, output_path.c_str(), -1, nullptr, 0);
-  std::wstring wpath(len, L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, output_path.c_str(), -1, &wpath[0], len);
-  if (!wpath.empty() && wpath.back() == L'\0') wpath.pop_back();
-
-  // Get primary monitor.
-  POINT pt = {0, 0};
-  HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-  MONITORINFO mi = {sizeof(MONITORINFO)};
-  if (!GetMonitorInfoW(monitor, &mi)) {
-    completion("Failed to get monitor info");
+  if (FAILED(MFStartup(MF_VERSION))) {
+    completion("Failed to initialize Media Foundation");
     return;
   }
-  cap_w_ = mi.rcMonitor.right - mi.rcMonitor.left;
-  cap_h_ = mi.rcMonitor.bottom - mi.rcMonitor.top;
 
   if (!InitD3D11()) {
     Cleanup();
@@ -726,24 +915,24 @@ void WinScreenRecorder::Start(const std::string& output_path,
     return;
   }
 
-  if (!InitSinkWriter(wpath, cap_w_, cap_h_)) {
+  if (own_window && !InitWindowCapture(own_window)) {
     Cleanup();
-    completion("Failed to initialize Media Foundation encoder");
-    return;
-  }
-
-  if (!InitGraphicsCapture(monitor, cap_w_, cap_h_)) {
-    Cleanup();
-    completion("Failed to initialize screen capture");
+    completion("Failed to initialize window capture");
     return;
   }
 
   recording_.store(true);
-  session_.StartCapture();
+  if (own_window) {
+    session_.StartCapture();
+  } else {
+    video_running_.store(true);
+    video_thread_ = std::thread(&WinScreenRecorder::TrackVideoThread, this);
+    AttachTrack(video_track);
+  }
   StartAudioCapture();
 
-  std::cerr << "[WinRec] recording started " << cap_w_ << "x" << cap_h_
-            << " audio=" << has_audio_
+  std::cerr << "[WinRec] recording started picture="
+            << (own_window ? "own window" : "share track")
             << " render_dev=" << (render_device_id_.empty() ? "default" : render_device_id_)
             << " capture_dev=" << (capture_device_id_.empty() ? "default" : capture_device_id_)
             << "\n";
@@ -756,8 +945,14 @@ void WinScreenRecorder::Stop(Completion completion) {
     return;
   }
 
+  // No new frame from here on: the track sink first (never under mtx_), then
+  // the window capture, then the threads.
+  DetachTrack();
   recording_.store(false);
   audio_running_.store(false);
+  video_running_.store(false);
+  frame_cv_.notify_all();
+  if (video_thread_.joinable()) video_thread_.join();
 
   // Signal audio events to unblock threads.
   if (loopback_event_) SetEvent(loopback_event_);
@@ -767,7 +962,6 @@ void WinScreenRecorder::Stop(Completion completion) {
   if (mix_thread_.joinable()) mix_thread_.join();
   std::cerr << "[WinRec] audio frames mixed: " << mix_frames_written_ << "\n";
 
-  // Stop capture session.
   if (session_) {
     session_.Close();
     session_ = nullptr;
@@ -780,26 +974,29 @@ void WinScreenRecorder::Stop(Completion completion) {
   item_ = nullptr;
 
   // Finalize MP4.
+  HRESULT finalized = S_OK;
   {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (writer_ && writer_started_) {
-      HRESULT hr = writer_->Finalize();
-      if (FAILED(hr)) {
-        std::cerr << "[WinRec] Finalize failed: 0x" << std::hex << hr << "\n";
-        Cleanup();
-        completion("Failed to finalize recording");
-        return;
-      }
-    }
+    if (writer_ && writer_started_) finalized = writer_->Finalize();
   }
-
   Cleanup();
+  if (FAILED(finalized)) {
+    std::cerr << "[WinRec] Finalize failed: 0x" << std::hex << finalized
+              << "\n";
+    completion("Failed to finalize recording");
+    return;
+  }
   std::cerr << "[WinRec] recording stopped\n";
   completion("");
 }
 
 void WinScreenRecorder::Cleanup() {
+  std::lock_guard<std::mutex> lock(mtx_);
   writer_.Reset();
+  out_buf_.clear();
+  out_buf_.shrink_to_fit();
+  convert_buf_.clear();
+  convert_buf_.shrink_to_fit();
   staging_tex_.Reset();
   ctx_.Reset();
   device_.Reset();

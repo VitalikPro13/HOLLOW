@@ -7,9 +7,14 @@ import '../frb_generated.dart';
 import 'network.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `backup_database`, `build_snapshot_bytes`, `call_record_from_row`, `channel_page`, `channel_row_to_ffi`, `check_snapshot`, `clean_staged_database`, `clear_landing_leftovers`, `clear_link_throwaway_mark`, `commit_new_set`, `database_opens_with`, `databases_kept_in`, `db_key_of`, `decrypt_backup_bytes`, `derive_db_key_public`, `derive_db_key`, `dir_size_bytes`, `drop_pending_link`, `export_backup_bytes`, `finish_interrupted_clear`, `finish_landing`, `finish_wipe_before_a_new_identity`, `forget_file_asks`, `get_peer_id`, `get_store`, `identity_open_here`, `identity_set_gone`, `import_backup_bytes`, `import_snapshot_bytes`, `keep_aside_a_database_this_identity_cannot_open`, `land_snapshot`, `land_stashed_link`, `landing_in_progress`, `link_throwaway_digest`, `move_database_to`, `note_store_refusal`, `pending_link_blob_path`, `pending_link_code_path`, `pending_link_device_path`, `pending_link_tries_path`, `pending_wipe_marker_path`, `place_content`, `present`, `put_back_a_kept_database_this_identity_opens`, `put_database_back`, `raise`, `recover_interrupted_landing`, `referenced_asset_hashes`, `refuse_while_not_ready`, `remove_landing_dir`, `remove_set_file`, `rename_when_free`, `roll_back_landing`, `scrubbed_db_copy`, `set_aside_old_set`, `set_database_aside`, `shown`, `snapshot_landing`, `snapshot_leaf`, `snapshot_state_summary`, `spend_link_try`, `stage_new_set`, `stash_pending_link`, `stored_file_to_ffi`, `transfer_temp`, `unlink_cleared_files`, `utc_stamp`
+// These functions are ignored because they are not marked as `pub`: `backup_database`, `boot_gates_pending_at`, `build_snapshot_bytes`, `call_record_from_row`, `channel_page`, `channel_row_to_ffi`, `check_snapshot`, `clean_staged_database`, `clear_landing_leftovers`, `clear_link_throwaway_mark`, `commit_new_set`, `database_opens_with`, `databases_kept_in`, `db_key_of`, `decrypt_backup_bytes`, `derive_db_key_public`, `derive_db_key`, `dir_size_bytes`, `drop_pending_link`, `export_backup_bytes`, `export_scratch_name`, `finish_interrupted_clear`, `finish_landing`, `finish_wipe_before_a_new_identity`, `forget_file_asks`, `get_peer_id`, `get_store`, `identity_open_here`, `identity_set_gone`, `import_backup_bytes`, `import_snapshot_bytes`, `keep_aside_a_database_this_identity_cannot_open`, `land_snapshot`, `land_stashed_link`, `landing_in_progress`, `link_throwaway_digest`, `move_database_to`, `note_store_refusal`, `others_write_at_start`, `pending_link_blob_path`, `pending_link_code_path`, `pending_link_device_path`, `pending_link_tries_path`, `pending_wipe_marker_path`, `place_content`, `present`, `put_back_a_kept_database_this_identity_opens`, `put_database_back`, `raise`, `recover_interrupted_landing`, `referenced_asset_hashes`, `refuse_while_not_ready`, `release_pages_between_calls`, `remove_database`, `remove_landing_dir`, `remove_set_file`, `rename_when_free`, `roll_back_landing`, `scrubbed_copy_under`, `scrubbed_db_copy`, `set_aside_old_set`, `set_database_aside`, `shown`, `snapshot_landing`, `snapshot_leaf`, `snapshot_state_summary`, `spend_link_try`, `stage_new_set`, `stash_pending_link`, `stored_file_to_ffi`, `transfer_temp`, `unlink_cleared_files`, `utc_stamp`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CheckedSnapshot`, `LandingFlag`, `LinkImportFailure`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`
+
+/// A file name someone else chose, as the one inert path component a Save dialog
+/// may suggest: the rule received files already follow.
+String safeSaveName({required String raw}) =>
+    RustLib.instance.api.crateApiStorageSafeSaveName(raw: raw);
 
 /// Open the encrypted message database, once at app start after the identity loads.
 Future<void> openMessageStore() =>
@@ -143,6 +148,16 @@ Future<UserProfile?> getProfileLight({required String peerId}) =>
 Future<Uint8List?> getAvatar({required String peerId}) =>
     RustLib.instance.api.crateApiStorageGetAvatar(peerId: peerId);
 
+/// The iOS push hints' picture of `peer_id`: our icon, or why there is none now.
+/// `drawn_from` = the digest the caller's own icon file was drawn from, if it has one.
+Future<NotificationAvatar> getNotificationAvatar({
+  required String peerId,
+  String? drawnFrom,
+}) => RustLib.instance.api.crateApiStorageGetNotificationAvatar(
+  peerId: peerId,
+  drawnFrom: drawnFrom,
+);
+
 /// Get only the banner bytes for a peer (lazy load for profile card/DM header).
 Future<Uint8List?> getBanner({required String peerId}) =>
     RustLib.instance.api.crateApiStorageGetBanner(peerId: peerId);
@@ -236,6 +251,11 @@ Future<List<String>> getDmPeerIds() =>
 Future<List<FriendFfi>> loadFriends({String? status}) =>
     RustLib.instance.api.crateApiStorageLoadFriends(status: status);
 
+/// How many friend requests were turned away because their share of the pending
+/// incoming requests was full, and still wait for room (0 = none). RAM only.
+Future<int> waitingFriendRequests() =>
+    RustLib.instance.api.crateApiStorageWaitingFriendRequests();
+
 /// Block an identity (MASTER-keyed): persists the row and warms the in-memory set the
 /// Rust ingest guards read, so it takes effect immediately. Purely local, so the
 /// blocked peer learns nothing. Any of their ids works; it is collapsed to the master.
@@ -324,6 +344,27 @@ Future<List<StoredChannelMessage>> loadChannelMessagesAfter({
   afterTs: afterTs,
   afterMid: afterMid,
   limit: limit,
+);
+
+/// This device's visible rows of a channel among `message_ids` (at most 64), oldest
+/// first: a jump to a row the pane does not hold in memory (a pin, a search hit, a reply's
+/// target). Nothing leaves the device.
+Future<List<StoredChannelMessage>> loadChannelMessagesByIds({
+  required String serverId,
+  required String channelId,
+  required List<String> messageIds,
+}) => RustLib.instance.api.crateApiStorageLoadChannelMessagesByIds(
+  serverId: serverId,
+  channelId: channelId,
+  messageIds: messageIds,
+);
+
+Future<PinnedHeld> loadPinnedMessages({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiStorageLoadPinnedMessages(
+  serverId: serverId,
+  channelId: channelId,
 );
 
 /// Get file metadata by file ID.
@@ -432,8 +473,8 @@ Future<BigInt> clearFileBytesForContext({
 Future<BigInt> clearAllFileBytes() =>
     RustLib.instance.api.crateApiStorageClearAllFileBytes();
 
-/// Clear the vault cache's spare reconstructions. Hidden share downloads (rows name
-/// them, DMs included), downloads in flight and temps stay: Clear downloads owns those.
+/// Clear the vault cache's spare reconstructions. Old share downloads a row still names
+/// (DMs included), downloads in flight and temps stay: Clear downloads owns those.
 /// Returns bytes freed.
 Future<BigInt> clearVaultCache() =>
     RustLib.instance.api.crateApiStorageClearVaultCache();
@@ -505,6 +546,14 @@ Future<void> markLinkThrowaway() =>
 /// True when it queued a wipe.
 Future<bool> settleLinkThrowaway() =>
     RustLib.instance.api.crateApiStorageSettleLinkThrowaway();
+
+/// True when a launch's boot gates have work in this data root: a wipe, a link's
+/// throwaway, a stashed or half-landed link, a relink or a set-aside. Each gate spares an
+/// identity this process holds open, so an Android engine that comes after an earlier one
+/// in the same process (whose node and store are still open) ends the process instead and
+/// the next launch runs them (`EngineExit.kt`).
+Future<bool> bootGatesPending() =>
+    RustLib.instance.api.crateApiStorageBootGatesPending();
 
 /// Mark the data dir to be wiped clean on the next launch (pre-node-start). Call
 /// this, then relaunch — do NOT try to delete the DB in-process while the node runs.
@@ -608,8 +657,8 @@ class ChannelHistoryCoverage {
   /// none past where it lacks history.
   final PlatformInt64? historyFrom;
 
-  /// "cleared", "joined_later" or "window"; the archive's `history_reason` takes the
-  /// same values.
+  /// "cleared", "joined_later", "window" or "retention"; the archive's `history_reason`
+  /// takes the same values.
   final String historyReason;
 
   const ChannelHistoryCoverage({this.historyFrom, required this.historyReason});
@@ -772,6 +821,71 @@ class MediaListItem {
           ts == other.ts &&
           contentId == other.contentId &&
           albumId == other.albumId;
+}
+
+/// A peer's avatar as an OS notification may carry it (the iOS push hints the
+/// Notification Service Extension attaches).
+class NotificationAvatar {
+  /// Our PNG of the checked still, never the stored bytes. `None` when there is none,
+  /// it is refused, not drawn yet, or unchanged.
+  final Uint8List? icon;
+
+  /// Not drawn yet (busy, or being checked or drawn): keep the last icon and ask again
+  /// in a few seconds, a draw is under way.
+  final bool pending;
+
+  /// The stored avatar's digest, kept with the icon file and handed back as
+  /// `drawn_from`. `None` when there is no avatar.
+  final String? digest;
+
+  /// The avatar still hashes to `drawn_from` and passes: the caller's icon stands.
+  final bool unchanged;
+
+  const NotificationAvatar({
+    this.icon,
+    required this.pending,
+    this.digest,
+    required this.unchanged,
+  });
+
+  @override
+  int get hashCode =>
+      icon.hashCode ^ pending.hashCode ^ digest.hashCode ^ unchanged.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NotificationAvatar &&
+          runtimeType == other.runtimeType &&
+          icon == other.icon &&
+          pending == other.pending &&
+          digest == other.digest &&
+          unchanged == other.unchanged;
+}
+
+/// The pinned posts of a channel this device keeps, newest pin first (at most 64), and
+/// the pinned ids it keeps that are not the pin. The node judges each row
+/// (`history_peek::pinned_held`): a row under a pinned id is shown only as the pin
+/// vouches for its signed author, so another member's row is never shown as the pin.
+class PinnedHeld {
+  final List<StoredChannelMessage> rows;
+
+  /// Kept under a pinned id but not the pinned post: the panel says these are not
+  /// available here, never that they are further back.
+  final List<String> notShown;
+
+  const PinnedHeld({required this.rows, required this.notShown});
+
+  @override
+  int get hashCode => rows.hashCode ^ notShown.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PinnedHeld &&
+          runtimeType == other.runtimeType &&
+          rows == other.rows &&
+          notShown == other.notShown;
 }
 
 /// One read pointer a sibling reported, as Dart hands it back to the store.
@@ -1052,13 +1166,6 @@ class StoredFileInfo {
   /// UI uses to draw the play overlay and start the vault download on tap.
   final VideoThumbRef? videoThumb;
 
-  /// Persisted share swarm root hash for share-backed (>34 MB) files —
-  /// lets a manual download rejoin the share after a restart (issue #41).
-  final String? shareRootHash;
-
-  /// Persisted share AES key (hex) paired with `share_root_hash`.
-  final String? shareKeyHex;
-
   /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
   /// the real bytes are gated or undownloaded.
   final String? thumbB64;
@@ -1085,8 +1192,6 @@ class StoredFileInfo {
     this.expiredAt,
     this.evictedAt,
     this.videoThumb,
-    this.shareRootHash,
-    this.shareKeyHex,
     this.thumbB64,
   });
 
@@ -1113,8 +1218,6 @@ class StoredFileInfo {
       expiredAt.hashCode ^
       evictedAt.hashCode ^
       videoThumb.hashCode ^
-      shareRootHash.hashCode ^
-      shareKeyHex.hashCode ^
       thumbB64.hashCode;
 
   @override
@@ -1143,8 +1246,6 @@ class StoredFileInfo {
           expiredAt == other.expiredAt &&
           evictedAt == other.evictedAt &&
           videoThumb == other.videoThumb &&
-          shareRootHash == other.shareRootHash &&
-          shareKeyHex == other.shareKeyHex &&
           thumbB64 == other.thumbB64;
 }
 

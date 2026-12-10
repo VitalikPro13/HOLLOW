@@ -23,7 +23,7 @@ TRIPLE=$(rustc +nightly -vV | sed -n 's/^host: //p')
 BIN=${FUZZ_BIN:-$TARGET_DIR/$TRIPLE/release}
 TARGETS=(relay_frames frame_seal haven_message message_envelope crdt_ops crdt_fold crdt_digest roster
     kill_order join_lock file_names message_sig link_preview hollowpack snapshot_zip archive_zip push_wake
-    profile_card mls_message peer_images peer_ids share_wire image_check signed_ext)
+    profile_card mls_message peer_images peer_ids image_check signed_ext)
 
 build() {
     mkdir -p "$ROOT"

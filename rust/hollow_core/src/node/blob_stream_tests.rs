@@ -236,6 +236,7 @@ fn at_rest_server_never_serves_a_partial_by_path() {
     let env = env();
     let bytes = data(1000);
     let files = env.dir.path().join("files");
+    let cache = env.dir.path().join("vault_cache");
     let shares = env.dir.path().join("shares");
     let refused = [
         files.join(".blob_part_k_l.mp4"),
@@ -243,10 +244,10 @@ fn at_rest_server_never_serves_a_partial_by_path() {
         files.join(".stream_send_ab_12D3KooWpeer.tmp"),
         files.join(".stream_shard_ab.tmp"),
         files.join(".ws_recv_ab12.0.tmp"),
-        shares.join(".send_ab12_0.tmp"),
+        cache.join(".send_ab12_0.tmp"),
     ];
-    // Dot-named content is a user's own file name (a share or a send copy): it plays.
-    let served = [files.join("clip.mp4"), files.join(".holiday.mp4"), shares.join(".send_notes.mp4"), files.join(".ws_recv_.mp4")];
+    // Dot-named content is a user's own file name: it plays.
+    let served = [files.join("clip.mp4"), files.join(".holiday.mp4"), cache.join(".send_notes.mp4"), files.join(".ws_recv_.mp4")];
     for p in refused.iter().chain(served.iter()) {
         at_rest::write_all(p, &bytes).expect("write");
     }
@@ -260,6 +261,12 @@ fn at_rest_server_never_serves_a_partial_by_path() {
         let u = split(&at_rest_server::media_url(p).expect("url"));
         let (head, _) = get(u.port, &u.path, None);
         assert!(head.starts_with("HTTP/1.1 404"), "{}: {head}", p.display());
+    }
+    // Hollow Share is gone (HOL-SEC-270): shares/ is no content folder, whatever the name.
+    for name in ["clip.mp4", ".send_notes.mp4"] {
+        let p = shares.join(name);
+        at_rest::write_all(&p, &bytes).expect("write");
+        assert!(at_rest_server::media_url(&p).is_err(), "{}: shares/ got a URL", p.display());
     }
 }
 

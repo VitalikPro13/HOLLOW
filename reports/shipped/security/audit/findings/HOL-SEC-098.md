@@ -12,6 +12,7 @@ Boundary:    TB-3 (server members)
 Traces to:   C-16; phase B re-check crdt B-05
 Attacker:    P-05 a member with channel rights
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

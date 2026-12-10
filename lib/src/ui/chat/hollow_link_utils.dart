@@ -17,14 +17,15 @@ String webServerInviteLink(String serverId,
 
 /// The invite link to a server we hold, with its join key, pinning its owner
 /// when its id cannot. It names the relay the server's owner says it lives on,
-/// [relay] (ours) only when the owner has not said (#151).
-String serverInviteLinkFor(String serverId, {required String relay}) {
+/// [relay] (ours) only when the owner has not said (#151). [key], when given,
+/// is the key a live read judged usable (`inviteLink`); else the stored key.
+String serverInviteLinkFor(String serverId,
+    {required String relay, String? key}) {
   String? owner;
-  String? key;
   String? home;
   try {
     owner = crdt_api.serverInviteOwner(serverId: serverId);
-    key = crdt_api.serverInviteKey(serverId: serverId);
+    key ??= crdt_api.serverInviteKey(serverId: serverId);
     home = crdt_api.serverHomeRelay(serverId: serverId);
   } catch (_) {
     // No Rust library (a widget test): the link goes out without them.
@@ -149,13 +150,22 @@ String? normalizeRelayHost(String input) {
   return '$host$port';
 }
 
+/// A link to the removed Hollow Share, from an older client: it stays plain
+/// text in a message, with no card and nothing to tap, and opening it does
+/// nothing.
+bool isRetiredHollowLink(String url) {
+  final uri = Uri.tryParse(url);
+  return uri != null &&
+      uri.scheme.toLowerCase() == 'hollow' &&
+      uri.host.toLowerCase() == 'share';
+}
+
 /// Cheap gate for per-row bubble builds, so the extractor's regexes never run
 /// on the overwhelmingly common no-link message.
 bool mightContainHollowLinks(String text) =>
     text.contains('hollow://') || text.contains('hollow.anonlisten.com/join');
 
 enum HollowLinkType {
-  share,
   serverInvite,
   roomInvite,
   recovery,
@@ -192,8 +202,8 @@ class HollowLink {
   });
 }
 
-/// Classifies a single URL: the `hollow://` share, join, conference, recovery
-/// and redeem forms, plus the web `/join` link. The web form carries its id in
+/// Classifies a single URL: the `hollow://` join, conference, recovery and
+/// redeem forms, plus the web `/join` link. The web form carries its id in
 /// the FRAGMENT, with a `?query` tolerated. Null when unrecognised.
 HollowLink? classifyHollowLink(String url) {
   final uri = Uri.tryParse(url);
@@ -218,13 +228,7 @@ HollowLink? classifyHollowLink(String url) {
   if (uri.scheme == 'hollow') {
     final params = uri.queryParameters;
     final relay = relayOf(params);
-    if (uri.host == 'share') {
-      final payload = uri.path.length > 1 ? uri.path.substring(1) : '';
-      if (payload.isNotEmpty) {
-        return HollowLink(
-            type: HollowLinkType.share, fullUrl: url, id: payload);
-      }
-    } else if (uri.host == 'join') {
+    if (uri.host == 'join') {
       final serverId = params['server']?.toLowerCase();
       final roomCode = params['room'];
       if (serverId != null && serverId.isNotEmpty) {

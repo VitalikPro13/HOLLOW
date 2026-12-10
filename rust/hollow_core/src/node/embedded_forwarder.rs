@@ -325,9 +325,10 @@ impl EmbeddedForwarder {
                     .unwrap_or(false);
                 let envelope = if feeding {
                     match envelope {
-                        MessageEnvelope::FwdEgressOffer { origin, sdp } => {
-                            MessageEnvelope::FwdIngestOffer { origin, sdp }
-                        }
+                        // The fed forwarder is the relay's: no LAN address of ours.
+                        MessageEnvelope::FwdEgressOffer { origin, sdp } => super::ice_privacy::strip_fwd_envelope(
+                            MessageEnvelope::FwdIngestOffer { origin, sdp },
+                        ),
                         other => other,
                     }
                 } else {

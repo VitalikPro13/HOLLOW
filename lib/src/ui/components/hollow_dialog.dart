@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/theme/hollow_shadows.dart';
@@ -282,6 +283,7 @@ Future<String?> promptForName({
   String initial = '',
   String? description,
   int? maxLength,
+  List<TextInputFormatter>? inputFormatters,
   String? Function(String name)? validator,
   bool allowEmpty = false,
   FutureOr<void> Function(String name)? onSubmit,
@@ -295,6 +297,7 @@ Future<String?> promptForName({
       initial: initial,
       description: description,
       maxLength: maxLength,
+      inputFormatters: inputFormatters,
       validator: validator,
       allowEmpty: allowEmpty,
       onSubmit: onSubmit,
@@ -309,6 +312,7 @@ class _NamePromptDialog extends StatefulWidget {
   final String initial;
   final String? description;
   final int? maxLength;
+  final List<TextInputFormatter>? inputFormatters;
   final String? Function(String name)? validator;
   final bool allowEmpty;
   final FutureOr<void> Function(String name)? onSubmit;
@@ -320,6 +324,7 @@ class _NamePromptDialog extends StatefulWidget {
     required this.initial,
     required this.description,
     required this.maxLength,
+    required this.inputFormatters,
     required this.validator,
     required this.allowEmpty,
     required this.onSubmit,
@@ -389,6 +394,7 @@ class _NamePromptDialogState extends State<_NamePromptDialog>
               hintText: widget.hintText,
               autofocus: true,
               maxLength: widget.maxLength,
+              inputFormatters: widget.inputFormatters,
               errorText: _fieldError,
               onChanged: (_) => setState(() => _fieldError = null),
               onSubmitted: (_) => _submit(),

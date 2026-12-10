@@ -8,8 +8,6 @@ import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 /// Home is not one of them: it is the way back to everything, so it can never
 /// be hidden. The order here is the order they show in.
 enum SidebarItem {
-  publicChannels('public_channels', ShellTab.guest),
-  share('share', ShellTab.share),
   archive('archive', ShellTab.archive),
   conferences('conferences', ShellTab.conference),
   shop('shop', ShellTab.shop);
@@ -70,6 +68,10 @@ List<SidebarItem> sidebarItemsHidden(
 
 const _kSettingKey = 'sidebar_hidden_items';
 
+/// Places this build removed (Hollow Share, Nov 2026): a saved name for one is
+/// dropped, never kept as a newer build's and written back.
+const _kRetiredKeys = {'share'};
+
 /// The places this device has hidden from the server rail and the dock.
 /// Local to the device; empty (everything shown) until the person hides one.
 ///
@@ -102,12 +104,15 @@ class HiddenSidebarItemsNotifier extends Notifier<Set<SidebarItem>> {
     };
   }
 
-  /// The saved names this build does not know, in their saved order.
+  /// The saved names this build does not know, in their saved order, less
+  /// the retired ones.
   static List<String> unknownNames(String? raw) {
     if (raw == null || raw.isEmpty) return const [];
     return [
       for (final part in raw.split('\n'))
-        if (part.trim().isNotEmpty && SidebarItem.fromKey(part.trim()) == null)
+        if (part.trim().isNotEmpty &&
+            SidebarItem.fromKey(part.trim()) == null &&
+            !_kRetiredKeys.contains(part.trim()))
           part.trim(),
     ];
   }

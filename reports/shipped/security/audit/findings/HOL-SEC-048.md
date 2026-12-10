@@ -14,6 +14,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-15, C-17; candidate E4 (decision 2a)
 Attacker:    P-05 member with a modified client
 Found:       2026-09-26, decision 2 follow-up; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

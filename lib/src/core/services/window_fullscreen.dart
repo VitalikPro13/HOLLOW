@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding, WidgetsBindingObserver;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:window_manager/window_manager.dart';
@@ -63,7 +64,7 @@ class FullscreenNotifier extends Notifier<bool> {
   /// True when the window is fullscreen afterwards.
   Future<bool> enter() => _queue(() async {
         if (!supported) return false;
-        final ok = await _apply(true);
+        final ok = await _applyAtResize(true);
         _set(ok);
         return ok;
       });
@@ -73,7 +74,7 @@ class FullscreenNotifier extends Notifier<bool> {
   Future<void> exit() async {
     await _queue(() async {
       if (!supported) return false;
-      await _apply(false);
+      await _applyAtResize(false);
       _set(false);
       return false;
     });
@@ -91,6 +92,34 @@ class FullscreenNotifier extends Notifier<bool> {
     if (_disposed) return;
     state = value;
   }
+
+  /// Flips [state] at the window's own resize, before the frame drawn at the
+  /// new size is built, so whatever follows the flag (the fullscreen stage,
+  /// the title bar) changes in that same frame: never a frame of the old view
+  /// at the new size or the new view at the old size (#170). Without a
+  /// resize it flips once the platform answers.
+  Future<bool> _applyAtResize(bool on) async {
+    // A window already in the asked state never resizes: no wait for one.
+    final changes = state != on;
+    final resize = _ResizeWatch(() => _set(on));
+    try {
+      final ok = await applyWindow(on);
+      // window_manager answers before macOS or GTK has resized the window.
+      if (changes && ok == on && !resize.seen && waitsForResize) {
+        await resize.next.timeout(const Duration(seconds: 1), onTimeout: () {});
+      }
+      return ok;
+    } finally {
+      resize.stop();
+    }
+  }
+
+  /// Whether the platform call returns before the window has its new size.
+  @visibleForTesting
+  bool get waitsForResize => _backend == FullscreenBackend.windowManager;
+
+  @visibleForTesting
+  Future<bool> applyWindow(bool on) => _apply(on);
 
   Future<bool> _apply(bool on) async {
     switch (_backend) {
@@ -118,7 +147,7 @@ class FullscreenNotifier extends Notifier<bool> {
       debugPrint('[HOLLOW] fullscreen failed: $e');
       _set(false);
       try {
-        await _apply(false);
+        await applyWindow(false);
       } catch (_) {
         // Best effort: the window is already in whatever state it is in.
       }
@@ -126,5 +155,39 @@ class FullscreenNotifier extends Notifier<bool> {
     } finally {
       done.complete();
     }
+  }
+}
+
+/// Calls [onResize] once, at the first change of the window's size after it
+/// starts.
+class _ResizeWatch with WidgetsBindingObserver {
+  final VoidCallback onResize;
+  final Size? _start;
+  final Completer<void> _next = Completer<void>();
+  bool _stopped = false;
+
+  _ResizeWatch(this.onResize)
+      : _start = WidgetsBinding.instance.platformDispatcher.implicitView
+            ?.physicalSize {
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  bool get seen => _next.isCompleted;
+  Future<void> get next => _next.future;
+
+  @override
+  void didChangeMetrics() {
+    if (_stopped || seen) return;
+    final size =
+        WidgetsBinding.instance.platformDispatcher.implicitView?.physicalSize;
+    if (size == null || size == _start) return;
+    _next.complete();
+    onResize();
+  }
+
+  void stop() {
+    if (_stopped) return;
+    _stopped = true;
+    WidgetsBinding.instance.removeObserver(this);
   }
 }

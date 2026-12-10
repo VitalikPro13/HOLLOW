@@ -11,6 +11,7 @@ Boundary:    TB-3 (own identity and its devices)
 Traces to:   C-03; HOL-SEC-077 (design ID-1)
 Attacker:    none (a defect in the destroy flow)
 Found:       2026-10-02 (session 25)
+Affected:    none (caught before release)
 ```
 
 ## Description

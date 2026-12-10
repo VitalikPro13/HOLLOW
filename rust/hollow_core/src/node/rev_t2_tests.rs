@@ -172,7 +172,7 @@ fn rev_c_a_keyset_next_page_to_an_old_app_loses_the_cursor_millisecond() {
     let old = |msg: HavenMessage| match msg {
         HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, .. } => HavenMessage::ChannelSyncRequest {
             server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until,
-            newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, },
+            newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, mids: None, },
         other => other,
     };
     let mut seen: HashSet<String> = HashSet::new();

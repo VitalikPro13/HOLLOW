@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
-import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -204,7 +204,6 @@ class _RoomPreviewState extends ConsumerState<_RoomPreview> {
     final here = ref.watch(voiceChannelProvider
         .select((s) => s.getParticipants(widget.serverId, widget.channelId)));
     final links = ref.watch(deviceLinkProvider);
-    final profiles = ref.watch(profileProvider);
     final join = HollowButton.filled(
       icon: const Icon(LucideIcons.phone, size: 14),
       loading: _joining,
@@ -237,7 +236,7 @@ class _RoomPreviewState extends ConsumerState<_RoomPreview> {
                   id: p,
                   master: links.identityOf(p),
                   isSelf: false,
-                  name: displayNameFor(profiles, links.identityOf(p)),
+                  name: ref.serverName(widget.serverId, links.identityOf(p)),
                   speaking: _silent,
                 ),
               ),

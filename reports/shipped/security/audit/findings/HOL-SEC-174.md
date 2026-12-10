@@ -15,6 +15,7 @@ Boundary:    TB-3 (own identity and its devices), TB-2
 Traces to:   C-15; design E (crdt/fold.rs)
 Attacker:    none needed; P-05 member with a clock ahead makes it likelier
 Found:       2026-10-22 (wave g13, hostile review of the sync track)
+Affected:    0.11 to 0.12.2
 ```
 
 ## Description

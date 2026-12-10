@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -337,6 +338,9 @@ class _LabelEditDialogState extends ConsumerState<_LabelEditDialog>
     final writes = ref.read(labelWritesProvider(widget.serverId).notifier);
     final existing = widget.existing;
     final saved = await runDialogAction(() async {
+      if (!FoldText.nameFits(name)) {
+        throw FriendlyException(foldTooLong('That name'));
+      }
       if (existing == null) {
         await crdt_api.createLabel(
             serverId: widget.serverId,
@@ -382,6 +386,7 @@ class _LabelEditDialogState extends ConsumerState<_LabelEditDialog>
             hintText: 'VIP, Artist, Night owl',
             autofocus: true,
             maxLength: 32,
+            inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
             onChanged: (_) => setState(() {}),
             onSubmitted: (_) => _save(),
           ),

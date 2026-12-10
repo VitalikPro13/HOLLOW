@@ -17,8 +17,11 @@ class TaskRunnerLinux : public TaskRunner {
   void EnqueueTask(TaskClosure task) override;
 
  private:
+  void RunTasks();
+
   std::mutex tasks_mutex_;
   std::queue<TaskClosure> tasks_;
+  bool running_ = false;
 };
 
 }  // namespace flutter_webrtc_plugin

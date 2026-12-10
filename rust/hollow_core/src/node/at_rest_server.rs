@@ -30,12 +30,13 @@ const RENAME_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The data-root folders whose files are content (HOL-SEC-254). The token rides
 /// every URL a player is handed, so nothing else under the root (identity,
-/// database, logs, profiles.json, temp) is ever served.
-const CONTENT_FOLDERS: [&str; 4] = ["files", "audio_cache", "vault_cache", "shares"];
+/// database, logs, profiles.json, temp) is ever served. Not shares/: Hollow Share is
+/// gone (HOL-SEC-270), its folder is erased at every start and nothing writes it.
+const CONTENT_FOLDERS: [&str; 3] = ["files", "audio_cache", "vault_cache"];
 
 /// The content folder `rel` (relative to the data root) lies in, or `None`.
-/// A dot-named file inside a folder is that folder's content (a share, a send copy) and
-/// plays; only the exact in-flight shapes of `in_flight_name` are refused.
+/// A dot-named file inside a folder is that folder's content (a file a sender named so)
+/// and plays; only the exact in-flight shapes of `in_flight_name` are refused.
 fn content_folder(rel: &Path) -> Option<&'static str> {
     let Some(Component::Normal(first)) = rel.components().next() else { return None };
     CONTENT_FOLDERS.into_iter().find(|f| first == std::ffi::OsStr::new(f))
@@ -729,7 +730,8 @@ mod tests {
         std::fs::write(root.join("logs").join("x.mp4"), b"sibling").expect("sibling");
         std::fs::create_dir_all(root.join("temp")).expect("temp");
         std::fs::write(root.join("temp").join("voice.ogg"), b"staged").expect("staged");
-        at_rest::write_all(&root.join("shares").join(".clip.mp4"), b"dot-named share").expect("dot share");
+        at_rest::write_all(&root.join("vault_cache").join(".clip.mp4"), b"dot-named content").expect("dot content");
+        at_rest::write_all(&root.join("shares").join("clip.mp4"), b"an old share").expect("old share");
 
         let url = media_url(&root.join("files").join("clip.mp4")).expect("url");
         let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback only");
@@ -743,8 +745,8 @@ mod tests {
         }
         let s = status_of(port, &format!("/{token}/files/legacy.ogg"));
         assert!(s.starts_with("HTTP/1.1 200"), "a plaintext file in a content folder still plays: {s}");
-        let s = status_of(port, &format!("/{token}/shares/.clip.mp4"));
-        assert!(s.starts_with("HTTP/1.1 200"), "a share named with a leading dot still plays: {s}");
+        let s = status_of(port, &format!("/{token}/vault_cache/.clip.mp4"));
+        assert!(s.starts_with("HTTP/1.1 200"), "a file named with a leading dot still plays: {s}");
 
         let refused = [
             "profiles.json",
@@ -760,6 +762,8 @@ mod tests {
             "%2Fprofiles.json",
             "FILES/clip.mp4",
             "files_x/clip.mp4",
+            // Hollow Share is gone (HOL-SEC-270): its folder is no content folder.
+            "shares/clip.mp4",
         ];
         for rel in refused {
             let s = status_of(port, &format!("/{token}/{rel}"));
@@ -772,10 +776,10 @@ mod tests {
                 .expect("symlink out");
             let s = status_of(port, &format!("/{token}/files/link.mp4"));
             assert!(s.starts_with("HTTP/1.1 404"), "a link out of files/ must not be served: {s}");
-            std::os::unix::fs::symlink(root.join("logs"), root.join("shares").join("logs"))
+            std::os::unix::fs::symlink(root.join("logs"), root.join("audio_cache").join("logs"))
                 .expect("dir symlink out");
-            let s = status_of(port, &format!("/{token}/shares/logs/x.mp4"));
-            assert!(s.starts_with("HTTP/1.1 404"), "a linked folder out of shares/ must not be served: {s}");
+            let s = status_of(port, &format!("/{token}/audio_cache/logs/x.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a linked folder out of audio_cache/ must not be served: {s}");
             std::os::unix::fs::symlink(root.join("files").join("clip.mp4"), root.join("vault_cache").join("hop.mp4"))
                 .expect("symlink across");
             let s = status_of(port, &format!("/{token}/vault_cache/hop.mp4"));
@@ -795,9 +799,9 @@ mod tests {
             junction(&root.join("vault_cache").join("hop"), &root.join("files"));
             let s = status_of(port, &format!("/{token}/vault_cache/hop/clip.mp4"));
             assert!(s.starts_with("HTTP/1.1 404"), "a junction must stay inside the folder it names: {s}");
-            junction(&root.join("shares").join("logs"), &root.join("logs"));
-            let s = status_of(port, &format!("/{token}/shares/logs/x.mp4"));
-            assert!(s.starts_with("HTTP/1.1 404"), "a junction out of shares/ must not be served: {s}");
+            junction(&root.join("audio_cache").join("logs"), &root.join("logs"));
+            let s = status_of(port, &format!("/{token}/audio_cache/logs/x.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a junction out of audio_cache/ must not be served: {s}");
             junction(&root.join("files").join("same"), &root.join("files"));
             let s = status_of(port, &format!("/{token}/files/same/clip.mp4"));
             assert!(s.starts_with("HTTP/1.1 200"), "a junction inside its own folder still plays: {s}");
@@ -829,8 +833,10 @@ mod tests {
         assert!(media_url(&root.join("audio_cache").join("a.wav")).is_ok());
         assert!(media_url(&root.join("profiles.json")).is_err(), "a root file gets no URL");
         assert!(media_url(&root.join("temp").join("voice.ogg")).is_err(), "temp/ gets no URL");
-        at_rest::write_all(&root.join("shares").join(".clip.mp4"), b"dot share").expect("dot share");
-        assert!(media_url(&root.join("shares").join(".clip.mp4")).is_ok(), "a dot-named share gets a URL");
+        at_rest::write_all(&root.join("files").join(".clip.mp4"), b"dot file").expect("dot file");
+        assert!(media_url(&root.join("files").join(".clip.mp4")).is_ok(), "a dot-named file gets a URL");
+        at_rest::write_all(&root.join("shares").join("clip.mp4"), b"old share").expect("old share");
+        assert!(media_url(&root.join("shares").join("clip.mp4")).is_err(), "shares/ gets no URL (HOL-SEC-270)");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(root.join("profiles.json"), root.join("audio_cache").join("l.wav"))
@@ -889,20 +895,20 @@ mod tests {
         at_rest::init(&db, &"6c".repeat(32)).expect("ring");
         let root = rootp.as_path();
         at_rest::write_all(&root.join("files").join("clip.mp4"), b"content").expect("content");
-        at_rest::write_all(&root.join("shares").join("send_00ff").join(".v.mp4"), b"copy").expect("copy");
+        at_rest::write_all(&root.join("files").join(".v.mp4"), b"copy").expect("copy");
         std::fs::write(root.join("profiles.json"), b"{\"secret\":1}").expect("profiles");
         std::fs::create_dir_all(root.join("files_x")).unwrap();
         std::fs::write(root.join("files_x").join("a.mp4"), b"x").unwrap();
         std::fs::create_dir_all(root.join(".replaced")).unwrap();
         std::fs::write(root.join(".replaced").join("messages.db"), b"db").unwrap();
 
-        let url = media_url(&root.join("shares").join("send_00ff").join(".v.mp4")).expect("send copy gets a url");
+        let url = media_url(&root.join("files").join(".v.mp4")).expect("a dot-named file gets a url");
         let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback");
         let (port_s, path) = rest.split_once('/').expect("path");
         let port: u16 = port_s.parse().expect("port");
         let token = path.split('/').next().expect("token").to_string();
         let s = status_of(port, &format!("/{path}"));
-        assert!(s.starts_with("HTTP/1.1 200"), "a dot-named send copy plays through its own url: {s}");
+        assert!(s.starts_with("HTTP/1.1 200"), "a dot-named file plays through its own url: {s}");
         let s = status_of(port, &format!("/{token}/files/clip.mp4"));
         assert!(s.starts_with("HTTP/1.1 200"), "content plays under a linked root: {s}");
 

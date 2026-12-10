@@ -390,6 +390,31 @@ Tests: `mailbox_requires_a_roster_that_counts_the_device`,
 gate, and KeyPackage requests that state no copy). Clearing `Rule014` mid-test models the update.
 It covers the leader rules only, not every 0.14 difference (the deleted 0.14.1 heal order is not
 modelled). Tests `a15_leader_mixed_*`.
+## Flakes closed in track a16 rejoin-spare-ask (2026-11-26)
+
+- **The owner's admission is not the joiner's `ServerJoined`** (the mirror of the b14 rule).
+  `t15_a_member_readmits_no_leaver_on_a_spare_ask` (3 in 38 on the loaded VM, every retry
+  of some full PC suites) waited only for the owner's fold to count J's rejoin, then sent J's second leave. J
+  can still hold the owner's answer then ("Holding an answer to our join ... until the relay
+  shows its lock"): J has no state, so `handle_leave_server` only drops the room
+  (`drop_left_server`, the "Left room" right after the admission), hands no leave, and the
+  join completes after it. A test whose joiner acts on the server waits for the joiner's own
+  `expect_joined` first.
+
+## Flakes closed in track e15-ar41 (2026-12-06)
+
+- **A cut server's owner checkpoints on its own (part C, HOL-SEC-230).** Once a member
+  witnessed it, the owner's tick writes the first checkpoint after any cadence op
+  (admission, retire). `ar41_a_*` (built on a copy of the w3c1 setup without its
+  `early_off`) failed 9 in 10 on the VM and 3 in 5 on the mini: the checkpoint folded the
+  `DeviceRetired` the test then read from `op_log` ("the retire's window"; on a member, the
+  first mint gone from the window list). On a lineage founded before the cut, the first
+  checkpoint's clock (rule 3) also admits every post dated before it, so a post-gate
+  assertion after an unplanned checkpoint proves nothing there; a server founded under the
+  cut admits nothing by rule 3 since HOL-SEC-279 (`ar41b_checkpointed` turns part C on
+  after a retire to test exactly that). A test that reads retires, windows or the post gate on a cut server calls
+  `early_off(owner, true)` before the founding (as `w3c1_cut_server_by` does), and turns
+  part C on only where the checkpoint is the subject.
 
 ## Waits that a duplicate or an earlier frame can satisfy (session 22, 2026-10-01)
 

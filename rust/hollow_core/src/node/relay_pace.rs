@@ -34,8 +34,11 @@ pub(crate) const PRIORITY_RESERVE: i64 = RESERVE / 2;
 /// The most a frame may cost and still pass a paced one (a direct, a small room's post).
 pub(crate) const PRIORITY_MAX_W: i64 = 64;
 const JOINS_RESERVE: i64 = 16;
-/// A room the node has given no bound for: the biggest server (512 ids x 3 devices).
-pub(crate) const UNKNOWN_SERVER_DEVICES: u32 = 1_536;
+/// The devices of the reference identity the relay's budgets are sized for (design G2
+/// section 2.1).
+pub(crate) const DEVICES_PER_IDENTITY: u32 = 3;
+/// A room the node has given no bound for: the biggest server (512 reference identities).
+pub(crate) const UNKNOWN_SERVER_DEVICES: u32 = 512 * DEVICES_PER_IDENTITY;
 pub(crate) const UNKNOWN_ROOM_DEVICES: u32 = 64;
 const TOPIC_CATCHUP_W: i64 = 202;
 const CHECK_PEERS_W: i64 = 2_050;
@@ -695,5 +698,34 @@ mod tests {
         assert_eq!(back, 1_788 - (6 + 1 + 18));
         sizes.bound.insert(room.to_string(), 100);
         assert_eq!(join_refund(&sizes, room, 10, spent, 0), 1_788 - (6 + 4 + 113), "never below the node's bound");
+    }
+
+    /// When the frame behind `posts` broadcasts into `room` goes, written in order from a
+    /// fresh session, each as soon as the pacer lets it.
+    fn frame_after_burst(sizes: &Sizes, room: &str, posts: usize) -> Duration {
+        let t0 = Instant::now();
+        let mut pace = Pacer::fresh(W_START, true, t0);
+        let mut now = t0;
+        let post = broadcast_cost(sizes, room);
+        let answer = direct_cost(sizes, room);
+        for cost in std::iter::repeat_n(post, posts).chain([answer]) {
+            while let Some(at) = pace.wait(cost, None, now, false) {
+                now = at;
+            }
+            pace.spend(cost, None, now);
+        }
+        now - t0
+    }
+
+    /// HOL-SEC-282: a burst of posts into a server we just founded, priced by its real room
+    /// (our identity and our device), never holds the frame behind it; priced as an unknown
+    /// server's (the biggest) it held a join answer past two minutes.
+    #[test]
+    fn a_burst_into_a_founded_server_holds_nothing_behind_it() {
+        let room = "0123456789abcdef0123456789abcdef01234567";
+        let unknown = frame_after_burst(&Sizes::default(), room, 10_000);
+        assert!(unknown > Duration::from_secs(120), "unbound, the answer went after {unknown:?}");
+        let founded = Sizes { bound: HashMap::from([(room.to_string(), 2)]), ..Sizes::default() };
+        assert_eq!(frame_after_burst(&founded, room, 10_000), Duration::ZERO);
     }
 }

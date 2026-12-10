@@ -31,7 +31,7 @@ Decision summary:
 - **Blobs are chunked ciphertext** with a stable id, so any node can serve any range and any client can verify it. This is a new at-rest-independent format; the FileHeader gains a `blob` reference.
 - **Reads need no signature.** Knowing a 256-bit blob id is the capability. **Writes need a pass**, which every member's client gets automatically from the owner or an admin.
 - **Budgets live in the Worker, not in Cloudflare:** Cloudflare has no spend cap for R2 and budget alerts only send email. The Worker plus the free Workers plan's hard daily request limit are what make zero billing true.
-- **Whole blobs, no erasure coding** on nodes (range reads and simple repair). The vault stays for servers without nodes. **Nodes replace Share** up to each node's size limit, set by its operator (500 MB by default, never below 34 MB, no upper bound; decision 32).
+- **Whole blobs, no erasure coding** on nodes (range reads and simple repair). The vault stays for servers without nodes. **Nodes carry DM and Saved files past 34 MB**, up to each node's size limit, set by its operator (500 MB by default, never below 34 MB, no upper bound; decision 32).
 - **Allowed by default, asked once per conversation:** before the first fetch from a node in a DM or server, a dialog explains what the node's provider sees and offers to keep nodes off for that conversation.
 
 ---
@@ -45,7 +45,7 @@ Facts from the code on 2026-09-17 that this design depends on.
 - **DMs:** the sender's disk, the recipient's devices, our own siblings (`node/file_asks.rs:112-133`). No vault. An offline recipient gets a small image inlined into the header and buffered by the relay (`file_handler.rs:1381`), or a metadata-only header for anything else, pulled later from the sender.
 - **Servers under 6 members:** full streaming to online members (`file_handler.rs:1875`). No vault.
 - **Servers of 6+ members:** Dart starts a vault upload for every file (`file_transfer_provider.dart:231,310`); Rust Reed-Solomon codes it (`vault/adaptive.rs:20-29`, 3+2 at 6 to 8 members up to 20+10) and places shards by XOR distance weighted by pledges (`vault/placement.rs:20-51`). Non-image files on 6+ member servers are vault-only: the sender keeps no full copy (`file_handler.rs:1609`).
-- **Files over 34 MB:** a hidden Hollow Share, chunked P2P, STUN-only (`node/share_handler.rs`).
+- **Files over 34 MB:** refused since 0.14.4 (Hollow Share removed Nov 27 2026, HOL-SEC-270).
 - **The relay rings** hold headers and small inline DM images only, in RAM, with a 512 MB global budget (`relay-uws/src/state.h`).
 
 ### 1.2 What the vault cannot do
@@ -127,7 +127,7 @@ A blob is one file's ciphertext in fixed chunks, so any byte range can be fetche
 - **Index object:** `commit || SHA-256(ct_0) || ... || SHA-256(ct_{n-1})`, stored on the node as `<blob id>.idx` (32 bytes per chunk plus 32: 2,048 chunks for a 2 GB video is 64 KB). `commit = SHA-256("hollow-blob-commit1" || key || nonce prefix || stored_len_be(8))`: AES-GCM alone lets one ciphertext open under two chosen keys, and the key rides outside the signature, so without it one signed post could show two devices two files. A reader fetches the index once, checks it hashes to the blob id and was committed to its key, then verifies each chunk against the index before decrypting it.
 - **Blob id:** SHA-256 over the whole index object. Hex, 64 characters. Because the key is random per file, two uploads of the same plaintext have unrelated ids: the id identifies ciphertext, never content. Vectors: `rust/hollow_core/tests/blob_vectors.json` (built by an independent Python implementation, shared with blobd).
 
-Why chunks of 1 MiB: a seek costs at most one extra chunk, a Worker range read stays small, and the index stays tiny. The Share format (256 KiB chunks, its own manifest and per-share key) stays separate: nodes replace Share below the size limit, and Share keeps serving what is larger (decision 6).
+Why chunks of 1 MiB: a seek costs at most one extra chunk, a Worker range read stays small, and the index stays tiny.
 
 ### 4.2 On the wire
 
@@ -265,7 +265,6 @@ For a file with a `blob` reference:
 2. **Storage nodes**, unless nodes are off for this conversation (section 11): parallel `HEAD` to the hinted nodes and the top two by rendezvous order, then `GET` from the first that answers, falling over per chunk.
 3. **Online peers** through `file_asks.rs`, unchanged.
 4. **The vault**, for files that were vault-uploaded (old files, or servers without enough nodes).
-5. **Share swarm**, for share-backed files.
 
 Nodes come before peers when enabled because they are the fast, always-on path and cost no member's upload bandwidth. The auto-download gate applies unchanged: a node is just a faster holder.
 
@@ -278,7 +277,7 @@ Nodes come before peers when enabled because they are the fast, always-on path a
 
 ### 6.5 File policy
 
-- **Size limit for node-backed files** (revised 2026-11-18, decision 32): each node's operator sets it, 500 MB by default, never below 34 MB, with no upper bound ("no limit" allowed). Placement only uses nodes whose limit fits the file. A file that fits no node is still offered as a Hollow Share, as today. Personal nodes work the same, set by their owner.
+- **Size limit for node-backed files** (revised 2026-11-18, decision 32): each node's operator sets it, 500 MB by default, never below 34 MB, with no upper bound ("no limit" allowed). Placement only uses nodes whose limit fits the file. A file that fits no node is not sent. Personal nodes work the same, set by their owner.
 - **File types:** all kinds by default (images, video, audio, PDFs, archives, anything). Owners and admins can block categories (video, audio, archives, executables, documents) or extensions in the Storage page; blocked files are never placed on nodes and fall back to peers. Enforced by the uploading client, since a node only ever sees ciphertext: the same trust level as every other posting rule a modified client could ignore.
 - Both settings are CRDT server settings (not secret).
 
@@ -422,7 +421,7 @@ The same protocol with `scope = personal`. One node per identity (a Cloudflare n
 
 - **Outgoing media:** when a personal node is configured, every file you send is also placed there (on the Hollow-operated paid backend, DM files only, decision 34). For DMs this is the difference: the header reaches an offline friend through the relay, and they fetch the file from your node when they come online, with no need for you to be online. The inline-image and metadata-only offline paths (`file_handler.rs:1381`) become the fallback.
 - **Multi-device history:** a newly linked device fetches old attachments from your node instead of waiting for a sibling to be online.
-- **Large files:** a blob-backed send goes past the 34 MB direct limit up to the personal node's size limit (500 MB by default, set by its owner, never below 34 MB, no upper bound; section 6.5). Above it the large-file dialog offers a Hollow Share, as today.
+- **Large files:** a blob-backed send goes past the 34 MB direct limit up to the personal node's size limit (500 MB by default, set by its owner, never below 34 MB, no upper bound; section 6.5). A file that fits no node is not sent.
 - **Channels:** personal nodes also serve your channel posts, as an extra holder alongside the server pool; readers learn it from the `nodes` hint. Never on the paid backend (decision 34).
 - **Privacy:** friends who fetch from your node reveal their IP to your node's provider, the same trade as a server node, under the same per-conversation choice.
 
@@ -499,7 +498,7 @@ Mobile parity within each phase (`feedback_mobile_parity_always`), except setup 
 3. **Cloudflare quota:** 9.5 GB default; "are you sure" between 9.5 and 10 GB; a cost estimate above 10 GB (7.2).
 4. **Adding a node:** any member, no approval, like a boost; a public dashboard keeps it honest, with pool health checks against deleting or black-hole nodes (6.1, 6.7).
 5. **Signing:** extended. v4 binds the blob through a digest of all optional fields, ending per-field versions (4.2).
-6. **Share:** nodes replace it up to a size limit; bigger files still use Share (6.5). The limit itself was revised by decision 32.
+6. **Share:** (Share was removed in 0.14.4.) Nodes carry files up to a size limit; a file that fits no node is not sent (6.5). The limit itself was revised by decision 32.
 7. **File types:** all kinds, with owner and admin block lists (6.5).
 8. **The token** stays on the volunteer's device for updates and retreat, revocable; the pool never sees it. Retreat hands files to accepting nodes (6.6, 8.2).
 
@@ -581,7 +580,7 @@ Issue #136 asked for a self-hosted box that holds and serves a whole server's da
 29. **No compression and no compaction.** Encrypted data does not compress, text is tiny next to media, and media is already compressed, so it would buy almost nothing. Storage is managed by deletion purges, eviction and per-server allocations instead.
 30. **Fair uploads.** Uploads are fair-queued per member (per pass, not only per IP, since members can share a home router), so one member's flood cannot starve the others. Text is never capped; files fall under the fair share and the operator's quota.
 31. **Seeding.** When a node is added, its operator's client uploads the history it already holds, so the node starts with the server's past.
-32. **File size limit belongs to the node's operator:** 500 MB by default, never below the 34 MB direct-send limit, and no upper bound, so a big self-hosted box may allow files of many gigabytes or no limit at all. It replaces the 100 to 500 MB server setting of decision 6. A file that fits no node's limit still goes over Share.
+32. **File size limit belongs to the node's operator:** 500 MB by default, never below the 34 MB direct-send limit, and no upper bound, so a big self-hosted box may allow files of many gigabytes or no limit at all. It replaces the 100 to 500 MB server setting of decision 6. A file that fits no node's limit is not sent (Share was removed in 0.14.4).
 
 ### 17.5 Also settled (Vitalik, 2026-11-18)
 
@@ -759,7 +758,7 @@ A device keeps the server media it has, up to a limit its owner sets. Text histo
 ### 20.1 Decisions
 
 39. **Limit per device, default by kind.** 25 GB on computers, 10 GB on phones, choices 2, 5, 10, 25, 50, 100 GB and No limit (Settings > Files & storage > Downloads, "Server media limit"). Never synced to siblings; a linked or restored copy starts at its own default. An older "Keep downloads up to" value below the default is kept, rounded up to the nearest choice; the old vault cache cap is gone.
-40. **What counts.** Completed files in server channels that someone else posted, by their bytes on disk, plus vault reconstructions no message points at. Never DMs, Saved messages or our own posts from any of our devices (a device our roster ever named counts as ours, removed ones included), never Keep & Seed copies or files saved to a folder outside Hollow's data, never emotes, stickers, GIFs or profile media (they keep their own cap).
+40. **What counts.** Completed files in server channels that someone else posted, by their bytes on disk, plus vault reconstructions no message points at. Never DMs, Saved messages or our own posts from any of our devices (a device our roster ever named counts as ours, removed ones included), never old Keep & Seed copies or old Share downloads (only `files/{id}.{ext}` and `vault_cache/{content id}.{ext}` names count; decision 4, Dec 4), or files saved to a folder outside Hollow's data, never emotes, stickers, GIFs or profile media (they keep their own cap).
 41. **What goes first.** The files this person has not opened for the longest time: a stamp is taken when the app shows, plays or saves a file, never when a peer asks for it; a file never opened counts from when it landed. A file opened in the last 10 minutes, held by a player or viewer, or being streamed, sent, downloaded or seeded is never taken. A pass brings use down to 90% of the limit, at most 64 files and 4 GiB at a time, off the event loop.
 42. **Bytes only.** The message and its card stay. The card says "Removed from this device to save space", and only a tap downloads it again, through the ordinary file ask (peers today; the server's node pool once phase 2 places channel files). No sweep, push or guest view brings an evicted file back. The row keeps its blob ref, so phase 2 needs nothing from S10.
 43. **One evictor.** The budget pass is the only thing that removes server media; the old mtime caps over files/ and vault_cache/ are deleted. Clear downloads and the per-conversation clears stay as they are and reset the evicted mark.
@@ -776,5 +775,5 @@ A device keeps the server media it has, up to a limit its owner sets. Text histo
 
 - DMs and own posts never shrink by themselves; per-conversation Clear is the tool. The budget does not watch free disk space.
 - A file every member but its author evicted depends on the author being online until phase 2 nodes hold channel files.
-- Orphan bytes no row points at (a Keep & Seed copy moved under its manifest name, an unlink a crash missed) are not counted; Storage Manager Clean up removes them.
+- Orphan bytes no row points at (an unlink a crash missed) and old Keep & Seed copies or Share downloads (any name but `{id}.{ext}`) are not counted; Storage Manager Clean up or Clear removes them.
 

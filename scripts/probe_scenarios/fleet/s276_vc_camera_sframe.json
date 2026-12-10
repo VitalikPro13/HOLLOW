@@ -1,0 +1,484 @@
+{
+ "_": [
+  "HOL-SEC-276 (EMBARGOED, test relay only). Two throwaway Windows peers in a voice room; each turns its camera on and off three times.",
+  "Pass, from each peer's hollow_debug.log: after EVERY camera-on of X, X logs '[HOLLOW-SFRAME] Sender encryption enabled for <Y>:video' and Y logs",
+  "'[HOLLOW-SFRAME] Receiver decryption enabled for <X>:video' (moves log 'Sender cryptor dropped' / 'Receiver cryptor dropped (rebind)' just before);",
+  "no 'camera cryptor moved and the peer keeps its own' line (both peers current, so no leg rebuild), no 'SFrame heal' line, and the far tile shows",
+  "the camera in each s276-*-on-* shot (frames decrypt). A camera-less peer makes the camera taps soft no-ops: the run is then void, not a pass.",
+  "run (mini): pwsh -NoProfile -File scripts/fleet.ps1 -Scenario s276_vc_camera_sframe -Peers a=windows:m,b=windows:n -Relay hollowtest.duckdns.org"
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "b",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_B"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "s276-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "server:s276-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "s276-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "the voice room is made before anyone joins, so it rides the join snapshot"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Create channel",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "room-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:room-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "server:s276-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Invite people"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:HollowCopyField",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "target": "type:HollowCopyField",
+   "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:s276-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "s276-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:room-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "key:member:${PEER_B}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "each peer joins, mutes at once (shared mic), then opens the room's stage with a second click"
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "room-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "room-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "room-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "room-${RUN}"
+  },
+  {
+   "peer": "all",
+   "op": "log",
+   "message": "two participant rows in every sidebar, each with the muted mark"
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "count": 2,
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow > icon:micOff",
+   "count": 2,
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 5000,
+   "why": "Media settles before the camera toggles."
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "HOL-SEC-276: a turns its camera on and off three times; every enable is a new sender and a new receiver at the far end"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Turn on camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 10000,
+   "why": "Renegotiation and the new section's first frames."
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "s276-a-on-1"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Turn off camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 4000,
+   "why": "The camera-off renegotiation settles."
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Turn on camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 10000,
+   "why": "Renegotiation and the new section's first frames."
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "s276-a-on-2"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Turn off camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 4000,
+   "why": "The camera-off renegotiation settles."
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Turn on camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 10000,
+   "why": "Renegotiation and the new section's first frames."
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "s276-a-on-3"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Turn off camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 4000,
+   "why": "The camera-off renegotiation settles."
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "HOL-SEC-276: b turns its camera on and off three times; every enable is a new sender and a new receiver at the far end"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Turn on camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 10000,
+   "why": "Renegotiation and the new section's first frames."
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "s276-b-on-1"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Turn off camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 4000,
+   "why": "The camera-off renegotiation settles."
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Turn on camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 10000,
+   "why": "Renegotiation and the new section's first frames."
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "s276-b-on-2"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Turn off camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 4000,
+   "why": "The camera-off renegotiation settles."
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Turn on camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 10000,
+   "why": "Renegotiation and the new section's first frames."
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "s276-b-on-3"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Turn off camera",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 4000,
+   "why": "The camera-off renegotiation settles."
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the room",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Leave the room",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 2500,
+   "why": "Teardown."
+  }
+ ]
+}

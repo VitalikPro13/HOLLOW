@@ -5,7 +5,6 @@ import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
-import 'package:hollow/src/core/providers/chat_provider.dart' show generateMessageId;
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
@@ -15,6 +14,10 @@ import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/rust/api/conference.dart' as conference_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+
+/// The pins a channel's own rows answer, as the node judges them: the rows shown, and
+/// the pinned ids kept here that are not the pin.
+typedef PinnedRead = ({List<ChannelChatMessage> rows, Set<String> notShown});
 
 /// Manages channel message state, keyed by "serverId:channelId".
 class ChannelChatNotifier
@@ -54,7 +57,7 @@ class ChannelChatNotifier
       return confMid;
     }
 
-    final messageId = generateMessageId();
+    final messageId = networkService.mintChannelMessageId(serverId, channelId);
 
     await networkService.sendChannelMessage(
       serverId: serverId,
@@ -90,11 +93,12 @@ class ChannelChatNotifier
     final key = _key(serverId, channelId);
     final existing = state[key] ?? [];
 
-    // Extra safety: skip if we already have this exact message in memory.
+    // Dedup by id only: two posts with the same words in one millisecond are
+    // two messages.
     final ts = DateTime.fromMillisecondsSinceEpoch(timestampMs);
-    final isDuplicate = existing.any(
-        (m) => m.senderId == fromPeer && m.text == text && m.timestamp == ts);
-    if (isDuplicate) return;
+    if (messageId.isNotEmpty && existing.any((m) => m.messageId == messageId)) {
+      return;
+    }
 
     final msg = ChannelChatMessage(
       senderId: fromPeer,
@@ -339,6 +343,16 @@ class ChannelChatNotifier
   /// one that started again from nothing after a cache clear or a pane close.
   int _seq = 0;
 
+  /// The last prune heard, and the one heard last of each channel: a read begun before
+  /// a prune of its channel may hold rows the prune took, so it reads again.
+  int _pruneSeq = 0;
+  final Map<String, int> _prunedAt = {};
+
+  bool _prunedSince(String key, int mark) => (_prunedAt[key] ?? 0) > mark;
+
+  /// The most rows one by-id read takes (the store's `BY_ID_MAX`).
+  static const _byIdMax = 64;
+
   ChannelWindow _window(String key) =>
       ref.read(channelWindowProvider)[key] ?? const ChannelWindow();
 
@@ -484,6 +498,7 @@ class ChannelChatNotifier
 
     final key = _key(serverId, channelId);
     if (!reopen && _window(key).detached) return true;
+    final mark = _pruneSeq;
     try {
       final stored =
           await ref.read(storageServiceProvider).loadChannelMessages(
@@ -494,6 +509,9 @@ class ChannelChatNotifier
       final window = _window(key);
       if (!reopen && window.detached) return true;
       final messages = await _hydrate(stored);
+      if (_prunedSince(key, mark)) {
+        return await loadHistory(serverId, channelId, reopen: reopen, sync: false);
+      }
       // DB is the source of truth, but preserve in-memory messages not yet in the
       // snapshot: a message arriving mid-load, and optimistic in-flight sends.
       final existing = [
@@ -589,8 +607,6 @@ class ChannelChatNotifier
             videoThumb: info.videoThumb,
             expiredAt: info.expiredAt?.toInt(),
             evictedAt: info.evictedAt?.toInt(),
-            shareRootHash: info.shareRootHash,
-            shareKeyHex: info.shareKeyHex,
             thumbB64: info.thumbB64,
           );
         }
@@ -654,8 +670,10 @@ class ChannelChatNotifier
     }
     final cursor = _oldestOf(list);
     _setWindow(key, window.copyWith(loadingOlder: true));
+    final mark = _pruneSeq;
     var added = 0;
     var done = false;
+    var again = false;
     try {
       final stored =
           await ref.read(storageServiceProvider).loadChannelMessagesBefore(
@@ -671,9 +689,10 @@ class ChannelChatNotifier
       final current = state[key]!;
       // A merge or trim moved the top meanwhile: the page no longer joins it.
       if (!_sameRow(_oldestOf(current), cursor)) return 0;
-      final fresh = _fresh(page, current);
+      again = _prunedSince(key, mark);
+      final fresh = again ? const <ChannelChatMessage>[] : _fresh(page, current);
       added = fresh.length;
-      done = stored.length < pageSize || added == 0;
+      done = !again && (stored.length < pageSize || added == 0);
       if (fresh.isNotEmpty) {
         final updated = Map.of(state);
         updated[key] = [...fresh, ...current];
@@ -693,6 +712,7 @@ class ChannelChatNotifier
             ));
       }
     }
+    if (again) return loadOlder(serverId, channelId);
     if (done) {
       final rows = state[key] ?? const <ChannelChatMessage>[];
       final oldest = rows.isEmpty ? null : rows.first;
@@ -729,8 +749,10 @@ class ChannelChatNotifier
     if (list.length >= hardCap) return 0;
     final cursor = _newestOf(list);
     _setWindow(key, window.copyWith(loadingNewer: true));
+    final mark = _pruneSeq;
     var added = 0;
     var live = false;
+    var again = false;
     try {
       final stored =
           await ref.read(storageServiceProvider).loadChannelMessagesAfter(
@@ -746,8 +768,9 @@ class ChannelChatNotifier
       final current = state[key]!;
       // A merge or trim moved the bottom meanwhile: the page no longer joins it.
       if (!_sameRow(_newestOf(current), cursor)) return 0;
-      live = stored.length < pageSize;
-      final fresh = _fresh(page, current);
+      again = _prunedSince(key, mark);
+      live = !again && stored.length < pageSize;
+      final fresh = again ? const <ChannelChatMessage>[] : _fresh(page, current);
       // Stored arrivals come with the forward pages (and a deleted one does not); only
       // an own post the node has not stored yet is carried over.
       final held = live
@@ -777,6 +800,7 @@ class ChannelChatNotifier
       }
     }
     if (live) mergeFromDb(serverId, channelId).catchError((_) {});
+    if (again) return loadNewer(serverId, channelId);
     return added;
   }
 
@@ -827,6 +851,110 @@ class ChannelChatNotifier
     return loadHistory(serverId, channelId, reopen: true, sync: false);
   }
 
+  /// Moves the window to the rows around [messageId] when this device keeps it but the
+  /// pane does not hold it in memory (a pin, a search hit, a reply's target): the row
+  /// and a page each side, detached from the live end unless the page after reaches it.
+  /// False when this device does not keep that row. Reads this device only.
+  Future<bool> jumpTo(String serverId, String channelId, String messageId) async {
+    if (serverId.startsWith('conf:')) return false;
+    final key = _key(serverId, channelId);
+    if ((state[key] ?? const <ChannelChatMessage>[]).any((m) => m.messageId == messageId)) return true;
+    final window = _ensureWindow(key);
+    final storage = ref.read(storageServiceProvider);
+    final mark = _pruneSeq;
+    try {
+      final found = await storage.loadChannelMessagesByIds(
+          serverId: serverId, channelId: channelId, messageIds: [messageId]);
+      if (found.isEmpty) return false;
+      final ts = found.first.timestamp;
+      final before = await storage.loadChannelMessagesBefore(
+          serverId: serverId, channelId: channelId, beforeTs: ts, beforeMid: messageId, limit: pageSize);
+      final after = await storage.loadChannelMessagesAfter(
+          serverId: serverId, channelId: channelId, afterTs: ts, afterMid: messageId, limit: pageSize);
+      final rows = await _hydrate([...before, ...found, ...after]);
+      if (_prunedSince(key, mark)) return await jumpTo(serverId, channelId, messageId);
+      final now = _window(key);
+      // A reset or another jump meanwhile wins.
+      if (now.resetSeq != window.resetSeq || now.loadingOlder || now.loadingNewer) return false;
+      final list = state[key] ?? const <ChannelChatMessage>[];
+      final live = after.length < pageSize;
+      _setWindow(
+          key,
+          live
+              ? now.copyWith(olderDone: false, detached: false, clearPastEnd: true)
+              : _pastEnd(now, list, list).copyWith(olderDone: false, detached: true));
+      // At the live end, an own post the node has not stored yet is carried over.
+      final held = live
+          ? _fresh([
+              for (final h in _held[key] ?? const <_Held>[])
+                if (!h.persisted) h.message,
+            ], rows)
+          : const <ChannelChatMessage>[];
+      if (live) _held.remove(key);
+      final updated = Map.of(state);
+      updated[key] = [...rows, ...held];
+      state = updated;
+      if (live) mergeFromDb(serverId, channelId).catchError((_) {});
+      return true;
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to jump to a channel message: $e');
+      return false;
+    }
+  }
+
+  /// The pinned posts of a channel this device keeps, as the pin vouches for them (Rust
+  /// judges), ready to show, and the pinned ids it keeps that are not the pin; null when
+  /// the read fails.
+  Future<PinnedRead?> pinnedRows(String serverId, String channelId) async {
+    if (serverId.startsWith('conf:')) return null;
+    try {
+      final held = await ref.read(storageServiceProvider).loadPinnedMessages(serverId: serverId, channelId: channelId);
+      return (rows: await _hydrate(held.rows), notShown: held.notShown.toSet());
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to read pinned messages: $e');
+      return null;
+    }
+  }
+
+  /// Moves the window to the oldest rows this device keeps of a channel (a jump to a
+  /// pinned post past the window starts its island above them): scrolling down from
+  /// the island then meets the saved rows with no gap.
+  Future<bool> jumpToOldest(String serverId, String channelId) async {
+    if (serverId.startsWith('conf:')) return false;
+    final key = _key(serverId, channelId);
+    final window = _ensureWindow(key);
+    if (window.olderDone) return true;
+    final mark = _pruneSeq;
+    try {
+      final stored = await ref.read(storageServiceProvider).loadChannelMessagesAfter(
+          serverId: serverId, channelId: channelId, afterTs: -(1 << 53), afterMid: null, limit: pageSize);
+      final rows = await _hydrate(stored);
+      if (_prunedSince(key, mark)) return await jumpToOldest(serverId, channelId);
+      final now = _window(key);
+      if (now.resetSeq != window.resetSeq || now.loadingOlder || now.loadingNewer) return false;
+      final list = state[key] ?? const <ChannelChatMessage>[];
+      final live = stored.length < pageSize;
+      _setWindow(
+          key,
+          (live ? now.copyWith(detached: false, clearPastEnd: true) : _pastEnd(now, list, list).copyWith(detached: true))
+              .copyWith(olderDone: true));
+      final held = live
+          ? _fresh([
+              for (final h in _held[key] ?? const <_Held>[])
+                if (!h.persisted) h.message,
+            ], rows)
+          : const <ChannelChatMessage>[];
+      if (live) _held.remove(key);
+      final updated = Map.of(state);
+      updated[key] = [...rows, ...held];
+      state = updated;
+      return true;
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to jump to the oldest channel messages: $e');
+      return false;
+    }
+  }
+
   /// Reload reactions from DB for the current in-memory messages.
   /// Does NOT trigger a sync request — safe to call from sync completion.
   Future<void> reloadReactions(String serverId, String channelId) async {
@@ -839,10 +967,13 @@ class ChannelChatNotifier
         .map((m) => m.messageId!)
         .toList();
     if (messageIds.isEmpty) return;
+    final mark = _pruneSeq;
 
     try {
       final storedReactions =
           await storage_api.loadReactions(messageIds: messageIds);
+      // Written over the rows as they were: a prune meanwhile would put its rows back.
+      if (_prunedSince(key, mark)) return await reloadReactions(serverId, channelId);
       Map<String, Map<String, List<String>>> reactionsMap = {};
       for (final r in storedReactions) {
         reactionsMap
@@ -890,6 +1021,7 @@ class ChannelChatNotifier
   Future<bool> _mergeOnce(String serverId, String channelId, String key) async {
     final storage = ref.read(storageServiceProvider);
     final window = _ensureWindow(key);
+    final mark = _pruneSeq;
     final list = state[key] ?? const <ChannelChatMessage>[];
     final known = [for (final m in list) if (m.messageId != null) m];
     if (known.isEmpty) {
@@ -898,6 +1030,7 @@ class ChannelChatNotifier
       final rows = await _hydrate(stored);
       final now = _window(key);
       if (now.resetSeq != window.resetSeq) return true;
+      if (_prunedSince(key, mark)) return false;
       final ids = {for (final m in rows) if (m.messageId != null) m.messageId!};
       final deleted = ref.read(deletedMessagesProvider);
       final liveOnly = (state[key] ?? const <ChannelChatMessage>[]).where((m) =>
@@ -1002,7 +1135,7 @@ class ChannelChatNotifier
     final hydrated = await _hydrate(unseen, reactions: reactions);
 
     // Written against the window as it is NOW: a reset drops this merge; a trim, a
-    // page on top or a detach moved the range, so it reads again.
+    // page on top, a detach or a prune moved the range, so it reads again.
     final now = _window(key);
     final current = state[key];
     if (now.resetSeq != window.resetSeq ||
@@ -1011,7 +1144,8 @@ class ChannelChatNotifier
       return true;
     }
     final currentKnown = [for (final m in current) if (m.messageId != null) m];
-    if (currentKnown.isEmpty ||
+    if (_prunedSince(key, mark) ||
+        currentKnown.isEmpty ||
         !_sameRow(_oldestOf(currentKnown), top) ||
         now.detached != window.detached) {
       return false;
@@ -1119,6 +1253,98 @@ class ChannelChatNotifier
 
   static bool _sameRow(ChannelChatMessage a, ChannelChatMessage b) =>
       a.messageId != null ? a.messageId == b.messageId : identical(a, b);
+
+  /// A prune deleted this channel's rows dated [fromMs]..[toMs] from the database: they
+  /// leave memory too. A channel no pane shows reads the database again when next shown;
+  /// a shown one keeps the reader where they are, and when the prune left rows inside the
+  /// span ([whole] false) only the rows the database no longer holds go. A peek past the
+  /// oldest saved row no longer meets the rows kept.
+  void dropPruned(String serverId, String channelId, int fromMs, int toMs,
+      {required bool whole}) {
+    final key = _key(serverId, channelId);
+    _prunedAt[key] = ++_pruneSeq;
+    bool inSpan(ChannelChatMessage m) {
+      final at = m.timestamp.millisecondsSinceEpoch;
+      return at >= fromMs && at <= toMs;
+    }
+
+    if (!_openPanes.containsKey(key)) {
+      _forget(serverId, key);
+      return;
+    }
+    final list = state[key] ?? const <ChannelChatMessage>[];
+    if (list.isEmpty ||
+        fromMs <= _oldestOf(list).timestamp.millisecondsSinceEpoch) {
+      ref
+          .read(channelPeekProvider.notifier)
+          .savedTopPruned(serverId, channelId, readerId: _readerRow(key));
+    }
+    if (whole) {
+      _leave(serverId, channelId, key, inSpan);
+    } else {
+      _recheck(serverId, channelId, key, inSpan);
+    }
+  }
+
+  /// A channel no pane shows: its rows and window go, read again when next shown.
+  void _forget(String serverId, String key) {
+    _held.remove(key);
+    if (!state.containsKey(key)) return;
+    final updated = Map.of(state)..remove(key);
+    ref.read(channelWindowProvider.notifier).retainOnly(updated.keys.toSet(),
+        prefix: '$serverId:');
+    state = updated;
+  }
+
+  /// The [gone] rows of a shown channel leave memory; the rest stay where they are.
+  void _leave(String serverId, String channelId, String key,
+      bool Function(ChannelChatMessage) gone) {
+    _held[key]?.removeWhere((h) => gone(h.message));
+    final list = state[key];
+    if (list == null) return;
+    final kept = [for (final m in list) if (!gone(m)) m];
+    if (kept.length == list.length) return;
+    state = Map.of(state)..[key] = kept;
+    // Nothing left where the reader was: back to the newest rows.
+    if (kept.isEmpty) loadHistory(serverId, channelId, reopen: true, sync: false);
+  }
+
+  /// A prune that left rows inside its span: the rows of the span in memory that the
+  /// database no longer holds go. A failed read starts again at the newest rows.
+  Future<void> _recheck(String serverId, String channelId, String key,
+      bool Function(ChannelChatMessage) inSpan) async {
+    final ids = <String>{
+      for (final m in [
+        ...?state[key],
+        ...?_held[key]?.map((h) => h.message),
+      ])
+        if (m.messageId != null && inSpan(m)) m.messageId!,
+    }.toList();
+    if (ids.isEmpty) return;
+    final held = <String>{};
+    try {
+      for (var i = 0; i < ids.length; i += _byIdMax) {
+        final end = i + _byIdMax < ids.length ? i + _byIdMax : ids.length;
+        final found = await ref.read(storageServiceProvider).loadChannelMessagesByIds(
+            serverId: serverId, channelId: channelId, messageIds: ids.sublist(i, end));
+        held.addAll(found.map((s) => s.messageId).whereType<String>());
+      }
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to read the pruned span: $e');
+      if (_openPanes.containsKey(key)) {
+        await loadHistory(serverId, channelId, reopen: true, sync: false);
+      }
+      return;
+    }
+    final gone = ids.toSet().difference(held);
+    if (gone.isEmpty) return;
+    if (!_openPanes.containsKey(key)) {
+      _forget(serverId, key);
+      return;
+    }
+    _leave(serverId, channelId, key,
+        (m) => m.messageId != null && gone.contains(m.messageId));
+  }
 
   /// Clear cached messages for a server (forces reload from DB on next view).
   /// [keepOpen] keeps the channels a pane shows (a sync's refresh merges those).
@@ -1287,50 +1513,6 @@ class ChannelChatNotifier
         } catch (_) {}
       }
     }
-  }
-
-  /// Attach file metadata to an in-RAM row that has none yet. Guest live path:
-  /// a public-channel file post's metadata arrives right after the message row,
-  /// which was stored without an attachment, so the bubble would render the raw
-  /// `[file:<id>]` token. No-op when the row is absent or already has one.
-  void attachFileMeta(String serverId, String channelId, String messageId,
-      FileAttachment attachment) {
-    final key = '$serverId:$channelId';
-    final list = state[key];
-    if (list == null) return;
-    final idx = list.indexWhere((m) => m.messageId == messageId);
-    if (idx < 0 || list[idx].fileAttachment != null) return;
-    final updated = [...list];
-    updated[idx] = list[idx].copyWith(fileAttachment: attachment);
-    state = {...state, key: updated};
-  }
-
-  void setGuestMessages(String serverId, String channelId,
-      List<ChannelChatMessage> messages) {
-    final key = '$serverId:$channelId';
-    final existing = state[key] ?? [];
-    final existingIds =
-        existing.map((m) => m.messageId).whereType<String>().toSet();
-    final newMsgs = messages
-        .where(
-            (m) => m.messageId == null || !existingIds.contains(m.messageId))
-        .toList();
-    final merged = _stableSortByTimestamp([...existing, ...newMsgs]);
-    state = {...state, key: merged};
-  }
-
-  void clearGuestServer(String serverId) {
-    final updated = Map.of(state);
-    updated.removeWhere((key, _) => key.startsWith('$serverId:'));
-    state = updated;
-  }
-
-  void clearGuestChannel(String serverId, String channelId) {
-    final key = '$serverId:$channelId';
-    if (!state.containsKey(key)) return;
-    final updated = Map.of(state);
-    updated.remove(key);
-    state = updated;
   }
 }
 

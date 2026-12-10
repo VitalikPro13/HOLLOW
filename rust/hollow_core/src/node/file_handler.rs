@@ -37,7 +37,17 @@ pub(crate) struct AutoDownloadConf {
     pub overrides: HashMap<String, bool>,
 }
 
-const AUTO_DOWNLOAD_DEFAULT_MB: u32 = 169;
+/// On: everything that can be sent at all, since nothing over the send limit leaves.
+pub(crate) const AUTO_DOWNLOAD_DEFAULT_MB: u32 = (file_transfer::DEFAULT_MAX_FILE_SIZE / (1024 * 1024)) as u32;
+
+/// The threshold a stored `auto_download_threshold_mb` stands for now that the
+/// setting is on or off: "0" is off, anything else (an old size too) or nothing is on.
+pub(crate) fn auto_download_mb_from_setting(stored: Option<&str>) -> u32 {
+    match stored.map(str::trim) {
+        Some("0") => 0,
+        _ => AUTO_DOWNLOAD_DEFAULT_MB,
+    }
+}
 
 fn auto_download_conf() -> &'static std::sync::Mutex<AutoDownloadConf> {
     static CONF: std::sync::OnceLock<std::sync::Mutex<AutoDownloadConf>> =
@@ -152,6 +162,11 @@ pub(crate) struct DeclinedFiles {
     files: HashMap<String, String>,
     /// Identity -> its files, oldest first.
     by_sender: HashMap<String, std::collections::VecDeque<String>>,
+    /// Declined files whose pushed bytes have not arrived yet -> the pushing device.
+    owed: HashMap<String, String>,
+    /// Files an ask of ours un-declined while their pushed bytes were still owed ->
+    /// the pushing device. Those bytes share the answer's stream id but not its key.
+    lifted: HashMap<String, String>,
 }
 
 impl DeclinedFiles {
@@ -166,6 +181,8 @@ impl DeclinedFiles {
         if self.files.contains_key(fid) {
             return;
         }
+        self.lifted.remove(fid);
+        self.owed.insert(fid.to_string(), sender.to_string());
         if self.files.len() >= Self::CAP {
             let heaviest = self
                 .by_sender
@@ -176,6 +193,7 @@ impl DeclinedFiles {
                 let list = self.by_sender.get_mut(&heaviest);
                 if let Some(old) = list.and_then(|l| l.pop_front()) {
                     self.files.remove(&old);
+                    self.owed.remove(&old);
                 }
                 if self.by_sender.get(&heaviest).is_some_and(|l| l.is_empty()) {
                     self.by_sender.remove(&heaviest);
@@ -189,6 +207,7 @@ impl DeclinedFiles {
 
     pub(crate) fn remove(&mut self, fid: &str) -> bool {
         let Some(share) = self.files.remove(fid) else { return false };
+        self.owed.remove(fid);
         if let Some(list) = self.by_sender.get_mut(&share) {
             list.retain(|f| f != fid);
             if list.is_empty() {
@@ -196,6 +215,43 @@ impl DeclinedFiles {
             }
         }
         true
+    }
+
+    /// The declined push of `fid` delivered its bytes, which were deleted.
+    pub(crate) fn note_discarded(&mut self, fid: &str) {
+        self.owed.remove(fid);
+    }
+
+    /// An ask of ours wants `fid` after all: its answer must pass, and pushed bytes
+    /// still on their way are remembered as the push's.
+    pub(crate) fn lift(&mut self, fid: &str) {
+        let owed = self.owed.get(fid).cloned();
+        if !self.remove(fid) {
+            return;
+        }
+        let Some(device) = owed else { return };
+        if self.lifted.len() >= Self::CAP {
+            // Fair under a flood of pushes: the identity holding the most gives one up.
+            let mut held: HashMap<String, Vec<&String>> = HashMap::new();
+            for (f, d) in &self.lifted {
+                held.entry(crate::node::resolver::resolve(d)).or_default().push(f);
+            }
+            let evict = held.into_values().max_by_key(Vec::len).and_then(|fs| fs.into_iter().min().cloned());
+            if let Some(evict) = evict {
+                self.lifted.remove(&evict);
+            }
+        }
+        self.lifted.insert(fid.to_string(), device);
+    }
+
+    /// Whether `sender`'s pushed bytes of `fid` were still owed when an ask lifted its
+    /// decline; answers once.
+    pub(crate) fn take_lifted(&mut self, fid: &str, sender: &str) -> bool {
+        if self.lifted.get(fid).is_some_and(|d| d == sender) {
+            self.lifted.remove(fid);
+            return true;
+        }
+        false
     }
 
     fn ids(&self) -> impl Iterator<Item = &String> {
@@ -317,6 +373,9 @@ pub(crate) fn file_header_refused(
     asked: bool,
 ) -> Option<&'static str> {
     let master = super::resolver::resolve(sender);
+    if sid.is_some_and(super::settled_out::kept_leave) {
+        return Some("our leave of the server waits for its restore");
+    }
     if let Some(sid) = sid {
         let reader = cid.zip(server_states.get(sid))
             .is_some_and(|(cid, s)| s.is_member(&master) && s.can_see_channel(&master, cid));
@@ -353,13 +412,16 @@ pub(crate) fn synced_file_meta<'a>(
     signed_file_id: Option<&str>,
     mid: Option<&str>,
     author: &str,
+    context: &str,
 ) -> Option<&'a super::types::SyncFileMetaItem> {
     let fm = file_meta?;
     if signed_file_id != Some(fm.fid.as_str()) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED synced file card {} riding an item signed for {signed_file_id:?}", fm.fid);
         return None;
     }
-    if let Some(reason) = synced_card_claim_refused(fm, mid, author) {
+    if let Some(reason) = synced_card_claim_refused(fm, mid, author)
+        .or_else(|| super::file_commit::card_mid_refused(mid, author, Some(context)))
+    {
         hollow_log!("[HOLLOW-SECURITY] REJECTED synced file card {}: {reason}", fm.fid);
         return None;
     }
@@ -377,8 +439,9 @@ pub(crate) fn meta_swap_refused(store: &crate::storage::MessageStore, fid: &str,
 }
 
 /// A channel file card is its author's change (section 13): judged at its post's date
-/// (`place` = ((server, channel), post); `None` judges nothing). `Err` = refused, else
-/// the proof to keep when it verifies.
+/// (`place` = ((server, channel), post); `None` = a DM card, judged by nothing). `Err` =
+/// refused, as is a card for a server we hold no state for; else the proof to keep
+/// when it verifies.
 ///
 /// `pulled` names the file when the header answers a holder we asked: one serving no
 /// proof (a 0.13 member) is judged by the proof we keep for it, which counts only if it
@@ -395,11 +458,15 @@ pub(crate) fn header_meta_judged(
     pulled: Option<&str>,
 ) -> Result<Option<Box<crate::crdt::operations::DevProof>>, ()> {
     let Some(((sid, cid), mid)) = place else { return Ok(None) };
+    let Some(state) = server_states.get(sid) else {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED a file card for {sid}, a server we hold no state for");
+        return Err(());
+    };
     let dev = dev.or_else(|| pulled.and_then(|fid| store.change_proofs(&[], &[fid]).files.remove(fid)).map(Box::new));
     let author = super::resolver::resolve(card_owner);
     let change = super::post_proof::Change { sid, cid, signer: &author, mid, at: ts, kind: super::post_proof::ChangeKind::FileMeta { digest } };
     let post_ts = store.get_channel_message_sig_row(mid).map_or(ts, |r| r.timestamp);
-    if super::post_proof::change_refused(server_states.get(sid), &change, post_ts, dev.as_deref(), "live") {
+    if super::post_proof::change_refused(state, &change, post_ts, dev.as_deref(), "live") {
         return Err(());
     }
     Ok(dev.filter(|d| super::post_proof::change_proven(Some(d), &change).is_some()))
@@ -414,7 +481,7 @@ pub(crate) fn keep_meta_proof(store: &crate::storage::MessageStore, fid: &str, d
     let _ = store.set_file_meta_dev(fid, dev.filter(|_| stored.as_deref() == Some(digest)));
 }
 
-/// Why a card riding a signed item (sync, a public post) may not describe its file.
+/// Why a card riding a signed sync item may not describe its file.
 pub(crate) fn synced_card_claim_refused(
     fm: &super::types::SyncFileMetaItem,
     mid: Option<&str>,
@@ -424,6 +491,50 @@ pub(crate) fn synced_card_claim_refused(
         author, mid, size: fm.size, sha256, name: &fm.name, ext: &fm.ext, vthumb: fm.vthumb.as_ref(),
     });
     super::file_commit::claim_refused(&fm.fid, commit.as_ref())
+}
+
+/// How long a send call waits for the node to read its file before returning anyway.
+const SEND_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Tells the send call that its file is read (or never will be) when dropped, on every
+/// way out of [`handle_send_file`]. A command dropped before it gets here (the node
+/// stopped) drops its sender unfired, which the call reads as "not read".
+struct SendRead(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for SendRead {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Queues a file send and waits until the node has read the file: `Ok(true)` = read, so
+/// the caller may delete it; `Ok(false)` = not read yet (the node stopped, or
+/// [`SEND_READ_WAIT`] passed), so the caller must keep it. The composer deletes a voice
+/// recording only on `true`; a delete that beat the read failed the send (#181).
+pub(crate) async fn send_file_after_read(
+    cmd_tx: &mpsc::Sender<super::types::NodeCommand>,
+    mut payload: super::types::SendFilePayload,
+) -> Result<bool, String> {
+    let mid = payload.message_id.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    payload.read = Some(tx);
+    cmd_tx
+        .send(super::types::NodeCommand::SendFile(Box::new(payload)))
+        .await
+        .map_err(|e| format!("Failed to send command: {e}"))?;
+    match tokio::time::timeout(SEND_READ_WAIT, rx).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(_)) => {
+            hollow_log!("[HOLLOW-FILE] SendFile mid={mid}: dropped before the node read the file");
+            Ok(false)
+        }
+        Err(_) => {
+            hollow_log!("[HOLLOW-FILE] SendFile mid={mid}: the node had not read the file in time");
+            Ok(false)
+        }
+    }
 }
 
 /// Handle NodeCommand::SendFile.
@@ -442,10 +553,10 @@ pub(crate) async fn handle_send_file(
     vthumb: Option<VideoThumbRef>,
     override_width: Option<u32>,
     override_height: Option<u32>,
-    share_ref: Option<super::types::ShareRef>,
     voice: bool,
     poster: Option<Vec<u8>>,
     album: Option<String>,
+    read: Option<tokio::sync::oneshot::Sender<()>>,
     cmd_tx: &mpsc::Sender<super::types::NodeCommand>,
     event_tx: &mpsc::Sender<NetworkEvent>,
     server_states: &HashMap<String, ServerState>,
@@ -468,6 +579,7 @@ pub(crate) async fn handle_send_file(
     db_passphrase: &str,
 ) {
     hollow_log!("[HOLLOW-FILE] SendFile: {} mid={message_id}", crate::log::redact_file(&file_path));
+    let read = SendRead(read);
 
     let path = std::path::Path::new(&file_path);
     let original_name = path.file_name()
@@ -479,11 +591,22 @@ pub(crate) async fn handle_send_file(
         .to_string_lossy()
         .to_lowercase();
 
-    // Photos the image path converts lose their metadata there; a video or a
-    // HEIF photo is cleaned here, before anything (the poster, the file id,
-    // the share) sees its bytes.
-    let strip = !file_transfer::is_image_mime(&file_transfer::mime_from_ext(&original_ext))
-        && super::media_strip::strips_on_send(&original_ext);
+    // Photos the image path converts lose their metadata there; every other
+    // file is cleaned here, by what its bytes are, before anything (the
+    // poster, the file id, the share) sees them: a photo or video under any
+    // name is still one (HOL-SEC-283).
+    let strip = !converts_as_image(&original_ext);
+    let max_size = file_size_limit(server_states, server_id.as_deref());
+    // Nothing carries a file past the limit since Hollow Share went, so one is never read;
+    // a file whose header cannot be read is judged by its size on disk.
+    if let Some(len) = file_over_limit(path, max_size) {
+        hollow_log!("[HOLLOW-FILE] File too large: {len} > {max_size}");
+        let _ = event_tx.send(NetworkEvent::FileFailed {
+            file_id: message_id.clone(),
+            error: format!("File too large ({}MB limit)", max_size / 1024 / 1024),
+        }).await;
+        return;
+    }
     let read_src = file_path.clone();
     let mut file_data = match tokio::task::spawn_blocking(move || {
         let path = std::path::Path::new(&read_src);
@@ -496,7 +619,10 @@ pub(crate) async fn handle_send_file(
     .await
     .unwrap_or_else(|e| Err(format!("Failed to read file: {e}")))
     {
-        Ok(d) => d,
+        Ok(d) => {
+            drop(read);
+            d
+        }
         Err(e) => {
             hollow_log!("[HOLLOW-FILE] SendFile refused: {e}");
             let _ = event_tx.send(NetworkEvent::FileFailed {
@@ -521,15 +647,7 @@ pub(crate) async fn handle_send_file(
     }
 
     // 3. Check size limit (34MB default, hard cap on default relay).
-    let max_size = if let Some(ref sid) = server_id {
-        server_states.get(sid)
-            .and_then(|s| s.settings.get("max_file_size_mb"))
-            .and_then(|reg| reg.read().parse::<u64>().ok())
-            .unwrap_or(34) * 1024 * 1024
-    } else {
-        file_transfer::DEFAULT_MAX_FILE_SIZE
-    };
-    if share_ref.is_none() && file_data.len() as u64 > max_size {
+    if file_data.len() as u64 > max_size {
         hollow_log!("[HOLLOW-FILE] File too large: {} > {}", file_data.len(), max_size);
         let _ = event_tx.send(NetworkEvent::FileFailed {
             file_id: message_id.clone(),
@@ -551,17 +669,14 @@ pub(crate) async fn handle_send_file(
     // and an album's items must keep the order they were sent in.
     let order_us = crate::chat_clock::next_send_stamp_us();
 
-    let needs_convert = is_image
-        && (image_convert::should_convert_to_webp(&original_ext)
-            || original_ext == "webp"
-            || original_ext == "gif");
+    let needs_convert = converts_as_image(&original_ext);
 
     if needs_convert {
         // CPU-heavy conversion: hop off the event loop and re-enter via
         // SendFileConverted, so messages, CRDT and call signaling keep flowing.
         spawn_image_conversion(
             peer_id, server_id, channel_id, message_id, message_text,
-            vthumb, share_ref, original_name, is_image, voice, album, order_us,
+            vthumb, original_name, is_image, voice, album, order_us,
             file_data, original_ext, override_width, override_height,
             cmd_tx.clone(), event_tx.clone(), db_path, db_passphrase,
         );
@@ -579,7 +694,7 @@ pub(crate) async fn handle_send_file(
     if !is_image && let Some(poster_bytes) = poster.filter(|p| !p.is_empty()) {
         spawn_video_poster_encode(
             peer_id, server_id, channel_id, message_id, message_text,
-            vthumb, share_ref, original_name, voice, album, order_us,
+            vthumb, original_name, voice, album, order_us,
             std::mem::take(&mut file_data), original_ext,
             override_width, override_height, poster_bytes,
             cmd_tx.clone(),
@@ -593,7 +708,7 @@ pub(crate) async fn handle_send_file(
     let final_ext = original_ext.clone();
     finish_send_file(
         peer_id, server_id, channel_id, message_id, message_text,
-        vthumb, share_ref, original_name, is_image,
+        vthumb, original_name, is_image,
         final_data, final_ext, override_width, override_height,
         None, voice, album, order_us,
         event_tx, server_states, bundle_keypair, device_keypair, pub_key_b64, local_peer_str,
@@ -614,7 +729,6 @@ fn spawn_video_poster_encode(
     message_id: String,
     message_text: String,
     vthumb: Option<VideoThumbRef>,
-    share_ref: Option<super::types::ShareRef>,
     original_name: String,
     voice: bool,
     album: Option<String>,
@@ -643,7 +757,7 @@ fn spawn_video_poster_encode(
             .send(super::types::NodeCommand::SendFileConverted(Box::new(
                 super::types::SendFileConvertedPayload {
                     peer_id, server_id, channel_id, message_id, message_text,
-                    vthumb, share_ref, original_name, is_image: false,
+                    vthumb, original_name, is_image: false,
                     final_data: file_data, final_ext: original_ext,
                     width, height, thumb, voice, album, order_us,
                 },
@@ -725,6 +839,13 @@ fn generate_file_thumb(original_data: &[u8]) -> Option<String> {
 
 /// A photo ready to send: its bytes, extension, width and height.
 type ConvertedImage = (Vec<u8>, String, Option<u32>, Option<u32>);
+
+/// Whether a file of this name takes the image path, whose every arm drops
+/// the photo's metadata.
+fn converts_as_image(ext: &str) -> bool {
+    file_transfer::is_image_mime(&file_transfer::mime_from_ext(ext))
+        && (image_convert::should_convert_to_webp(ext) || ext == "webp" || ext == "gif")
+}
 
 /// The moved step-4 conversion block: runs on the blocking pool, never the
 /// event loop. Returns the photo and its blur thumb; an Err is the reason the
@@ -910,7 +1031,6 @@ fn spawn_image_conversion(
     message_id: String,
     message_text: String,
     vthumb: Option<VideoThumbRef>,
-    share_ref: Option<super::types::ShareRef>,
     original_name: String,
     is_image: bool,
     voice: bool,
@@ -954,7 +1074,7 @@ fn spawn_image_conversion(
             .send(super::types::NodeCommand::SendFileConverted(Box::new(
                 super::types::SendFileConvertedPayload {
                     peer_id, server_id, channel_id, message_id, message_text,
-                    vthumb, share_ref, original_name, is_image,
+                    vthumb, original_name, is_image,
                     final_data, final_ext, width, height,
                     thumb, voice, album, order_us,
                 },
@@ -974,7 +1094,6 @@ pub(crate) async fn finish_send_file(
     message_id: String,
     message_text: String,
     vthumb: Option<VideoThumbRef>,
-    share_ref: Option<super::types::ShareRef>,
     original_name: String,
     is_image: bool,
     final_data: Vec<u8>,
@@ -1007,7 +1126,7 @@ pub(crate) async fn finish_send_file(
     db_path: &str,
     db_passphrase: &str,
 ) {
-    if final_data.is_empty() && share_ref.is_none() {
+    if final_data.is_empty() {
         // Conversion task panicked (empty sentinel from handle_send_file).
         let _ = event_tx.send(NetworkEvent::FileFailed {
             file_id: message_id.clone(),
@@ -1021,7 +1140,7 @@ pub(crate) async fn finish_send_file(
     let blob_node = crate::storage::MessageStore::lease(db_path, db_passphrase).ok().and_then(|store| {
         super::blob_send::wants_blob(
             &store, local_peer_str, device_peer_id,
-            peer_id.is_some() && server_id.is_none(), share_ref.is_some(), file_size,
+            peer_id.is_some() && server_id.is_none(), file_size,
         )
     });
     let want_blob = blob_node.is_some();
@@ -1049,14 +1168,18 @@ pub(crate) async fn finish_send_file(
     let total_chunks = 0u32; // 0 = streamed transfer
     let final_mime = file_transfer::mime_from_ext(&final_ext);
 
-    // Determine if this is a vault server (6+ members).
-    let member_count = if let Some(ref sid) = server_id {
-        server_states.get(sid).map(|s| s.members.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    // Store full file locally for DMs, <6 servers, or images (need local preview).
-    let store_full_file = server_id.is_none() || member_count < 6 || is_image;
+    // Decided ONCE for both the copy kept here and the channel send: a non-image file
+    // on a server of six or more is streamed to nobody and left to the vault, which
+    // never takes a restricted channel's file.
+    let server = server_id.as_deref().and_then(|sid| server_states.get(sid));
+    let restricted = server
+        .zip(channel_id.as_deref())
+        .is_some_and(|(s, cid)| s.channel_uses_subgroup(cid));
+    let use_vault_only = server.is_some_and(|s| s.members.len() >= 6) && !is_image && !restricted;
+    // The sender keeps whole every file the vault will not hold, and a voice note,
+    // which plays only from a file on disk and is never vaulted (#181); members pull
+    // either from here.
+    let store_full_file = !use_vault_only || is_voice_note_exempt(file_size, &original_name, &final_ext, voice);
 
     hollow_log!("[HOLLOW-FILE] File {file_id}: {file_size} bytes (streamed={store_full_file})");
 
@@ -1132,7 +1255,7 @@ pub(crate) async fn finish_send_file(
         // device files it under the right thread. The text row is stored keyed by
         // that same recipient MASTER id.
         persist_sent_dm_row(
-            db_path, db_passphrase, &peer_str, &signing_payload_text,
+            db_path, db_passphrase, &local_peer, &peer_str, &signing_payload_text,
             timestamp, sig.as_deref(), pk.as_deref(), &message_id, &file_id, order_us,
             album.as_deref(), v4,
         );
@@ -1163,7 +1286,6 @@ pub(crate) async fn finish_send_file(
             vthumb: &vthumb,
             thumb: &thumb,
             voice,
-            share_ref: &share_ref,
             message_text: &message_text,
             local_peer_str,
             sha256: &sha256,
@@ -1207,7 +1329,7 @@ pub(crate) async fn finish_send_file(
             &sid, &cid, &signing_payload_text, timestamp, &sig, &pk, &dev, &meta_dev,
             &message_id, &file_id, order_us, album.as_deref(), v4, &final_data,
             &original_name, &final_ext, &final_mime, file_size, &sha256,
-            is_image, width, height, &vthumb, &thumb, voice, &share_ref, &local_peer, device_peer_id,
+            is_image, width, height, &vthumb, &thumb, voice, use_vault_only, &local_peer, device_peer_id,
             event_tx, server_states, olm, crypto_store, mls,
             ws_cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends,
             gossip_overlays, db_path, db_passphrase,
@@ -1230,7 +1352,7 @@ fn keep_own_blob(
 ) -> Option<(super::blob_ref::BlobRef, super::blob_send::PlaceJob)> {
     let (sealed, node) = (sealed?, node?);
     let r = super::blob_send::blob_ref_for(&sealed, node)?;
-    let json = serde_json::to_string(&r).ok()?;
+    let json = super::blob_ref::ref_json(&r)?;
     let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok()?;
     let kept = store.set_own_file_blob(file_id, &json, &node.node_id()?, sealed.sealed.index.as_bytes());
     if !matches!(kept, Ok(true)) {
@@ -1344,6 +1466,7 @@ fn persist_sent_file_row(
 fn persist_sent_dm_row(
     db_path: &str,
     db_passphrase: &str,
+    local_peer: &str,
     peer_str: &str,
     text: &str,
     timestamp: i64,
@@ -1356,8 +1479,8 @@ fn persist_sent_dm_row(
     v4: crate::storage::messages::RowV4<'_>,
 ) {
     if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-        let _ = store.insert(
-            peer_str, text, true, timestamp,
+        let _ = store.insert_dm(
+            local_peer, peer_str, text, true, timestamp,
             sig, pk, Some(message_id),
             None, Some(file_id), Some(order_us), album, v4,
         );
@@ -1393,9 +1516,6 @@ struct DmFileMsg<'a> {
     thumb: &'a Option<String>,
     /// Recorded voice message — exempt from all auto-download gating.
     voice: bool,
-    /// The Hollow Share that carries a file over the direct cap: its header goes
-    /// out alone, with no key and no bytes.
-    share_ref: &'a Option<super::types::ShareRef>,
     message_text: &'a str,
     local_peer_str: &'a str,
     /// Plaintext SHA-256 the file id commits to.
@@ -1434,7 +1554,6 @@ pub(crate) struct HeldFileDm {
     vthumb: Option<VideoThumbRef>,
     thumb: Option<String>,
     voice: bool,
-    share_ref: Option<super::types::ShareRef>,
     message_text: String,
     local_peer_str: String,
     sha256: String,
@@ -1470,7 +1589,6 @@ impl HeldFileDm {
             vthumb: m.vthumb.clone(),
             thumb: m.thumb.clone(),
             voice: m.voice,
-            share_ref: m.share_ref.clone(),
             message_text: m.message_text.to_string(),
             local_peer_str: m.local_peer_str.to_string(),
             sha256: m.sha256.to_string(),
@@ -1504,7 +1622,6 @@ impl HeldFileDm {
             vthumb: &self.vthumb,
             thumb: &self.thumb,
             voice: self.voice,
-            share_ref: &self.share_ref,
             message_text: &self.message_text,
             local_peer_str: &self.local_peer_str,
             sha256: &self.sha256,
@@ -1571,7 +1688,6 @@ fn build_dm_file_header(
             aes_nonce,
             target: None,
             vthumb: msg.vthumb.clone(),
-            share_ref: msg.share_ref.clone(),
             order_us: Some(msg.order_us),
             album: msg.album.map(str::to_owned),
             blob_pin: msg.v4.blob_pin.map(|p| Box::new(p.to_owned())),
@@ -1806,15 +1922,14 @@ async fn send_dm_file_to_device(
 
         // Only send file data if peer is reachable right now.
         // If offline, the file_id is in the message — sync will request it later.
-        if reachable && (msg.share_ref.is_some() || receiver_pref_declines(peer_auto_dl, peer_str, msg)) {
+        if reachable && receiver_pref_declines(peer_auto_dl, peer_str, msg) {
             // Sender-side pre-negotiation: this device ADVERTISED a threshold this
             // push would violate, so its gate would decline the header and discard
             // every byte. The metadata-only header renders the card with a manual
-            // Download button, and the explicit FileRequest pull still works. A
-            // share-backed file goes the same way: the Share delivers its bytes.
+            // Download button, and the explicit FileRequest pull still works.
             hollow_log!(
-                "[HOLLOW-FILE] Metadata-only header for {} ({} bytes, share {}) to {peer_str}, no bytes",
-                msg.file_id, msg.file_size, msg.share_ref.is_some()
+                "[HOLLOW-FILE] Metadata-only header for {} ({} bytes) to {peer_str}, no bytes",
+                msg.file_id, msg.file_size
             );
             let header = build_dm_file_header(
                 msg, msg.sig.clone(), msg.pk.clone(),
@@ -1831,7 +1946,7 @@ async fn send_dm_file_to_device(
                 peer_str, msg, olm, crypto_store, event_tx,
                 ws_cmd_tx, ws_room_peers, webrtc_peers, pending_webrtc_sends,
             ).await;
-        } else if msg.is_image && msg.share_ref.is_none() {
+        } else if msg.is_image {
             if receiver_pref_declines(peer_auto_dl, peer_str, msg) {
                 // Pre-negotiation, offline-image variant: the device advertised a
                 // gating threshold before it went offline, so do not inline bytes
@@ -2075,7 +2190,8 @@ async fn send_channel_file(
     vthumb: &Option<VideoThumbRef>,
     thumb: &Option<String>,
     voice: bool,
-    share_ref: &Option<super::types::ShareRef>,
+    // `finish_send_file`'s decision; the copy it keeps depends on the same one.
+    use_vault_only: bool,
     local_peer: &str,
     device_peer_id: &str,
     event_tx: &mpsc::Sender<NetworkEvent>,
@@ -2125,71 +2241,10 @@ async fn send_channel_file(
     // OFFLINE member and never entered the relay's per-channel offline ring, so
     // catch-up replayed the FileHeader with no message row to hang it on and the
     // chat showed NOTHING. Restricted channels encrypt under the subgroup.
-    //
-    // PUBLIC channels mirror message_ops' text branch: plaintext
-    // `PublicChannelMessage` carrying `file_meta`, so guests can render the file
-    // card live. Members ignore `file_meta` and dedup the row by message_id.
-    let is_public_channel = server_states
-        .get(sid)
-        .is_some_and(|s| s.is_channel_public(cid));
-    if is_public_channel {
-        let msg = HavenMessage::PublicChannelMessage {
-            server_id: sid.to_string(),
-            channel_id: cid.to_string(),
-            text: signing_payload_text.to_string(),
-            ts: timestamp,
-            sig: sig.clone(),
-            pk: pk.clone(),
-            mid: message_id.to_string(),
-            reply_to: None,
-            file_id: Some(file_id.to_string()),
-            link_preview: None,
-            order_us: Some(order_us),
-            album: album.map(|a| Box::new(a.to_owned())),
-            file_meta: Some(Box::new(super::types::SyncFileMetaItem {
-                fid: file_id.to_string(),
-                name: original_name.to_string(),
-                ext: final_ext.to_string(),
-                mime: final_mime.to_string(),
-                size: file_size,
-                img: is_image,
-                w: width,
-                h: height,
-                mid: Some(message_id.to_string()),
-                ts: timestamp,
-                sender: local_peer.to_string(),
-                vthumb: vthumb.clone(),
-                thumb: thumb.clone(),
-                sha256: Some(sha256.to_string()),
-                dev: meta_dev.clone(),
-                blob: None,
-            }.into())),
-            dev: dev.clone(),
-            blob_pin: v4.blob_pin.map(|p| Box::new(p.to_owned())),
-            msg_ext: v4.ext.map(|e| Box::new(e.clone())),
-        };
-        if let Some(server) = server_states.get(sid) {
-            super::message_ops::send_public_channel_msg(ws_cmd_tx, server, cid, &msg);
-        }
-    } else {
-        broadcast_channel_caption_mls(mls, server_states, ws_cmd_tx, crypto_store, sid, cid, &envelope);
-    }
-
-    // Skip full-file streaming in erasure coding mode (6+ members): vault shards
-    // are distributed separately via VaultUploadFile.
-    let member_count = server_states.get(sid)
-        .map(|s| s.members.len())
-        .unwrap_or(0);
-    // Stream images to online peers even in vault mode (instant display).
-    // Non-image files in 6+ servers use vault shards only, except in a restricted
-    // channel, which the vault never takes.
-    let restricted = server_states.get(sid).is_some_and(|s| s.channel_uses_subgroup(cid));
-    let use_vault_only = member_count >= 6 && !is_image && !restricted;
-
-    let has_share_ref = share_ref.is_some();
+    broadcast_channel_caption_mls(mls, server_states, ws_cmd_tx, crypto_store, sid, cid, &envelope);
 
     let Some((aes_key_hex, aes_nonce_hex, temp_path, ct_size)) =
-        prepare_channel_file_ciphertext(use_vault_only, has_share_ref, final_data, file_id).await
+        prepare_channel_file_ciphertext(use_vault_only, final_data, file_id).await
     else {
         return;
     };
@@ -2215,7 +2270,6 @@ async fn send_channel_file(
             aes_nonce: Some(aes_nonce_hex),
             target: None,
             vthumb: vthumb.clone(),
-            share_ref: share_ref.clone(),
             order_us: Some(order_us),
             album: album.map(str::to_owned),
             inline_bytes: None,
@@ -2238,10 +2292,8 @@ async fn send_channel_file(
             sid, cid, &header, &header_json, local_peer,
         ).await;
 
-        if has_share_ref {
-            hollow_log!("[HOLLOW-FILE] Share-backed file {file_id} — skipping binary streaming");
-        } else if use_vault_only {
-            hollow_log!("[HOLLOW-FILE] Erasure coding active ({member_count} members) — skipping full-file streaming, vault handles shard distribution");
+        if use_vault_only {
+            hollow_log!("[HOLLOW-FILE] Vault-only channel file {file_id}: no full-file streaming (vault shards, or the sender's copy of a voice note)");
         } else if gossip_overlays.contains_key(sid) {
             // Members of a server this size pull the bytes from whoever holds them.
             let _ = tokio::fs::remove_file(&temp_path).await;
@@ -2286,11 +2338,10 @@ fn broadcast_channel_caption_mls(
 }
 
 /// AES material and sender-side ciphertext temp for a channel file send. Vault-only
-/// mode generates key and nonce WITHOUT encrypting; share-backed sends skip writing
-/// the temp. None after logging when AES setup fails, and the caller aborts.
+/// mode generates key and nonce WITHOUT encrypting. None after logging when AES
+/// setup fails, and the caller aborts.
 async fn prepare_channel_file_ciphertext(
     use_vault_only: bool,
-    has_share_ref: bool,
     final_data: &[u8],
     file_id: &str,
 ) -> Option<(String, String, PathBuf, u64)> {
@@ -2311,10 +2362,8 @@ async fn prepare_channel_file_ciphertext(
                 let key_hex = hex::encode(&enc.key);
                 let nonce_hex = hex::encode(&enc.nonce);
                 let temp_path = file_transfer::files_dir().join(format!(".stream_send_{file_id}.tmp"));
-                if !has_share_ref {
-                    let _ = tokio::fs::write(&temp_path, &enc.ciphertext).await;
-                }
-                let ct_size = if has_share_ref { 0 } else { enc.ciphertext.len() as u64 };
+                let _ = tokio::fs::write(&temp_path, &enc.ciphertext).await;
+                let ct_size = enc.ciphertext.len() as u64;
                 Some((key_hex, nonce_hex, temp_path, ct_size))
             }
             Err(e) => {
@@ -2462,7 +2511,6 @@ pub(crate) async fn reask_dead_file_streams(
     webrtc_peers: &std::collections::HashSet<String>,
     pending_ws_transfers: &mut HashMap<String, ws_stream_transfer::WsTransferState>,
     pending_file_streams: &HashMap<String, PendingFileStream>,
-    pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     server_states: &HashMap<String, ServerState>,
@@ -2486,7 +2534,7 @@ pub(crate) async fn reask_dead_file_streams(
     }
     for (id, from) in dropped {
         let Some(fid) = stream_file_label(
-            &id, &from, device_peer_id, pending_file_streams, pending_file_asks, pending_public_file_requests,
+            &id, &from, device_peer_id, pending_file_streams, pending_file_asks,
         ) else {
             continue;
         };
@@ -2496,7 +2544,6 @@ pub(crate) async fn reask_dead_file_streams(
     }
     again.retain(|(fid, _)| {
         pending_file_asks.contains_key(fid)
-            || pending_public_file_requests.contains_key(fid)
             || pending_file_streams.get(fid).is_some_and(pushed_stream_may_reask)
     });
     if again.is_empty() {
@@ -2554,7 +2601,7 @@ pub(crate) fn channel_holder_candidates(
 }
 
 /// Handle NodeCommand::RequestFile: the explicit pull (the Download button, the
-/// chat-open sweep, a guest download).
+/// chat-open sweep).
 ///
 /// The request goes through the PENDING ASK TABLE (`node/file_asks.rs`) whenever we
 /// hold a row for the file, which is what lets an unanswerable request be QUEUED
@@ -2702,7 +2749,7 @@ async fn request_file_inner(
         return;
     }
 
-    // No row of our own (a guest pull, a file we only know by id): a single direct
+    // No row of our own (a file we only know by id): a single direct
     // send to whichever device of the named identity is reachable. There is no
     // context to queue against, so there is no ask to keep.
     let target = if ws_room_peers.values().any(|peers| peers.contains(&peer_id_str)) {
@@ -2802,16 +2849,6 @@ pub(crate) fn handle_webrtc_send_complete(
             let _ = std::fs::remove_file(&path);
         }
     }
-    // Share chunk temps bypass pending_webrtc_sends — clean by transfer_id pattern.
-    // Share transfer_ids are "{short_root}:{chunk_index}".
-    if transfer_id.contains(':') {
-        let short_root = transfer_id.split(':').next().unwrap_or("");
-        let idx_str = transfer_id.split(':').nth(1).unwrap_or("");
-        if let Ok(shares_dir) = super::share_handler::shares_dir() {
-            let tmp = shares_dir.join(format!(".send_{short_root}_{idx_str}.tmp"));
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
 }
 
 /// Handle NodeCommand::WebRtcTransferFailed — failed transfer with retry.
@@ -2878,17 +2915,8 @@ const AES_GCM_TAG: u64 = 16;
 /// Room for a packed shard's own header (`erasure::pack_shard`) on top of its data.
 const SHARD_HEADER_SLACK: u64 = 4096;
 
-/// How long an explicit pull keeps its receipt (the header arms consume it).
-const RECEIPT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// How long a guest's pull of a public file waits for its header.
-const GUEST_PULL_TTL: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Whether a public file header answers a guest pull made in `asked_sid` at `asked_at`:
-/// it names that server and the pull is still fresh.
-pub(crate) fn guest_answer_fresh(asked_sid: &str, asked_at: std::time::Instant, sid: &str) -> bool {
-    asked_sid == sid && asked_at.elapsed() <= GUEST_PULL_TTL
-}
+/// The most bytes any shard stream may declare: a shard of a file at the send limit.
+pub(crate) const SHARD_STREAM_MAX: u64 = file_transfer::DEFAULT_MAX_FILE_SIZE + AES_GCM_TAG + SHARD_HEADER_SLACK;
 
 /// The wire id of the stream carrying file `fid` from device `from` to device `to`.
 /// One file streams to several devices at once and its id fills the 64-byte id field
@@ -2939,14 +2967,12 @@ fn expected_file(
     us: &str,
     pending_file_streams: &HashMap<String, PendingFileStream>,
     pending_file_asks: &HashMap<String, super::file_asks::PendingFileAsk>,
-    pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
 ) -> Option<(String, bool)> {
     if let Some(fid) = file_of_stream(pending_file_streams, id, from, us) {
         return Some((fid, true));
     }
     let asked = pending_file_asks.iter().filter(|(_, ask)| ask.asked.contains(from)).map(|(f, _)| f);
-    let pulled = pending_public_file_requests.iter().filter(|(_, (_, asked, _))| asked == from).map(|(f, _)| f);
-    stream_names(id, from, us, asked.chain(pulled)).map(|fid| (fid.clone(), false))
+    stream_names(id, from, us, asked).map(|fid| (fid.clone(), false))
 }
 
 /// The file a stream carries, for showing its progress.
@@ -2956,14 +2982,14 @@ pub(crate) fn stream_file_label(
     us: &str,
     pending_file_streams: &HashMap<String, PendingFileStream>,
     pending_file_asks: &HashMap<String, super::file_asks::PendingFileAsk>,
-    pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
 ) -> Option<String> {
-    expected_file(id, from, us, pending_file_streams, pending_file_asks, pending_public_file_requests).map(|(fid, _)| fid)
+    expected_file(id, from, us, pending_file_streams, pending_file_asks).map(|(fid, _)| fid)
 }
 
 /// The most bytes a stream `from` opens for `id` may declare: what we expect of it.
-/// A file without its sender's header, or our own fresh pull from that very device,
-/// stays within the send limit; a share chunk never rides the WS lane, and a link
+/// A file stream stays within its sender's header, and within the send limit while
+/// no header has landed (a pull we asked of that very device too, since no header
+/// over the limit lands); a shard stream within what our pull of it expects; a link
 /// snapshot comes only from its offerer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_ceiling(
@@ -2972,21 +2998,17 @@ pub(crate) fn stream_ceiling(
     from: &str,
     us: &str,
     pending_file_streams: &HashMap<String, PendingFileStream>,
-    requested_file_receipts: &super::file_asks::FileReceipts,
     pending_file_asks: &HashMap<String, super::file_asks::PendingFileAsk>,
-    pending_public_file_requests: &HashMap<String, (String, String, std::time::Instant)>,
     pending_link_snapshots: &HashMap<String, LinkSnapshotState>,
 ) -> u64 {
     use ws_stream_transfer::StreamKind;
     let send_limit = file_transfer::DEFAULT_MAX_FILE_SIZE + AES_GCM_TAG;
     match kind {
-        StreamKind::File => match expected_file(id, from, us, pending_file_streams, pending_file_asks, pending_public_file_requests) {
-            Some((fid, true)) => pending_file_streams.get(&fid).map_or(send_limit, |h| h.size.saturating_add(AES_GCM_TAG)),
-            Some((fid, false)) if requested_file_receipts.get(&fid).is_some_and(|r| r.at.elapsed() < RECEIPT_TTL) => u64::MAX,
+        StreamKind::File => match expected_file(id, from, us, pending_file_streams, pending_file_asks) {
+            Some((fid, true)) => pending_file_streams.get(&fid).map_or(send_limit, |h| h.size.saturating_add(AES_GCM_TAG).min(send_limit)),
             _ => send_limit,
         },
-        StreamKind::Shard { .. } => send_limit + SHARD_HEADER_SLACK,
-        StreamKind::ShareChunk { .. } => 0,
+        StreamKind::Shard { .. } => super::vault_ops::shard_stream_ceiling(id, from),
         StreamKind::LinkSnapshot => {
             if pending_link_snapshots.get(id).is_some_and(|link| link.sender == from) {
                 u64::MAX
@@ -3014,6 +3036,10 @@ pub(crate) fn park_early_stream(
 ) -> Vec<PathBuf> {
     let mut evicted = Vec::new();
     let (sender, path) = (stream.sender.clone(), stream.temp_path.clone());
+    let mut stream = stream;
+    if let Some(prior) = early.get(&stream_id) {
+        stream.displaced |= prior.displaced || prior.temp_path != path;
+    }
     if let Some(replaced) = early.insert(stream_id, stream)
         && replaced.temp_path != path
     {
@@ -3042,25 +3068,90 @@ pub(crate) fn park_early_stream(
     evicted
 }
 
+/// The bytes of `sender`'s declined push under `stream_id` that an answer's header may
+/// meet: parked ones that took no other bytes' place, else a stream arriving now.
+/// Either may instead be the answer's own, which its key opens.
+pub(crate) fn declined_push_bytes(
+    stream_id: &str,
+    sender: &str,
+    receiving: &HashMap<String, ws_stream_transfer::WsTransferState>,
+    early: &HashMap<String, EarlyStream>,
+) -> Option<PathBuf> {
+    if let Some(parked) = early.get(stream_id).filter(|e| e.sender == sender) {
+        return (!parked.displaced).then(|| parked.temp_path.clone());
+    }
+    receiving
+        .get(stream_id)
+        .filter(|s| s.sender == sender && matches!(s.kind, ws_stream_transfer::StreamKind::File))
+        .map(|s| s.temp_path.clone())
+}
+
+/// The most bytes a file sent into `sid` may hold: the send limit, or a server's
+/// `max_file_size_mb` when that is lower. A server can only lower it: nothing carries
+/// a larger file since Hollow Share went.
+pub(crate) fn file_size_limit(server_states: &HashMap<String, ServerState>, sid: Option<&str>) -> u64 {
+    sid.and_then(|s| server_states.get(s))
+        .and_then(|state| state.settings.get("max_file_size_mb"))
+        .and_then(|mb| mb.read().parse::<u64>().ok())
+        .map_or(file_transfer::DEFAULT_MAX_FILE_SIZE, |mb| mb.saturating_mul(1024 * 1024).min(file_transfer::DEFAULT_MAX_FILE_SIZE))
+}
+
+/// The size of the file at `path` when it is over `limit`, judged before anything
+/// reads it: its plaintext length, or its length on disk when its header cannot be read.
+pub(crate) fn file_over_limit(path: &std::path::Path, limit: u64) -> Option<u64> {
+    crate::node::at_rest::plaintext_len(path)
+        .or_else(|_| std::fs::metadata(path).map(|m| m.len()))
+        .ok()
+        .filter(|len| *len > limit)
+}
+
+/// Why a held file may not be served, judged before anything reads it: `too_large` when
+/// its recorded size or its length on disk is over the send limit, `gone` when it is not
+/// there. A file over the limit (an old Hollow Share download) answers like one we no
+/// longer hold: no receiver takes its header, so it ends the ask instead of streaming
+/// bytes that every holder in turn would stream again.
+pub(crate) fn file_unservable(recorded_size: u64, path: &std::path::Path) -> Option<&'static str> {
+    let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
+    let Ok(on_disk) = crate::node::at_rest::plaintext_len(path).or_else(|_| std::fs::metadata(path).map(|m| m.len())) else {
+        return Some("gone");
+    };
+    (recorded_size > limit || on_disk > limit).then_some("too_large")
+}
+
+/// The bytes of a held file we may serve to an asker, or the `FileUnavailable` reason
+/// why not ([`file_unservable`], then the length read).
+pub(crate) fn servable_file_bytes(recorded_size: u64, path: &std::path::Path) -> Result<Vec<u8>, &'static str> {
+    let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
+    if let Some(reason) = file_unservable(recorded_size, path) {
+        return Err(reason);
+    }
+    let bytes = crate::node::at_rest::read_all(path).map_err(|_| "gone")?;
+    if bytes.len() as u64 > limit {
+        return Err("too_large");
+    }
+    Ok(bytes)
+}
+
 /// Why a FileHeader's size may not land, `None` when it may: a declared size over
-/// the server's file limit (the send limit outside a server) unless Share delivers
-/// the file or a storage node does (`node_backed`: the CARD lands, and its bytes come only from
-/// a node, `blob_ref::node_only`), or inline bytes too long to be such a file, judged before
-/// decoding.
+/// [`file_size_limit`] unless a storage node also holds the file (`node_backed`, DMs
+/// only, an unasked header: the card lands, its bytes only from a node,
+/// `blob_ref::node_only`), or inline bytes too long to be such a file, judged before
+/// decoding. An explicit pull is held to the send limit, so a server limit lowered
+/// later never strands an older file, and no node exemption reaches it (HOL-SEC-270).
 pub(crate) fn header_size_refused(
     server_states: &HashMap<String, ServerState>,
     sid: Option<&str>,
     size: u64,
-    share_backed: bool,
     node_backed: bool,
     inline_b64_len: usize,
+    explicit_pull: bool,
 ) -> Option<&'static str> {
-    let max_bytes = sid
-        .and_then(|s| server_states.get(s))
-        .and_then(|state| state.settings.get("max_file_size_mb"))
-        .and_then(|mb| mb.read().parse::<u64>().ok())
-        .map_or(file_transfer::DEFAULT_MAX_FILE_SIZE, |mb| mb.saturating_mul(1024 * 1024));
-    if !share_backed && !(node_backed && sid.is_none()) && size > max_bytes {
+    let max_bytes = if explicit_pull {
+        file_transfer::DEFAULT_MAX_FILE_SIZE
+    } else {
+        file_size_limit(server_states, sid)
+    };
+    if !(node_backed && sid.is_none() && !explicit_pull) && size > max_bytes {
         return Some("the file is over the size limit");
     }
     let max_inline_b64 = max_bytes.saturating_add(AES_GCM_TAG).div_ceil(3).saturating_mul(4);
@@ -3118,16 +3209,7 @@ async fn completed_stream_inner(
 ) -> Option<super::vault_ops::VaultRepull> {
     use ws_stream_transfer::StreamKind;
 
-    // Share chunks have their own completion path (handle_webrtc_share_chunk_complete)
-    // and never ride the WS stream lane, so one arriving here is nobody's: drop it
-    // with its temp.
-    if matches!(request.kind, StreamKind::ShareChunk { .. }) {
-        let _ = tokio::fs::remove_file(&request.temp_path).await;
-        return None;
-    }
-
     match request.kind {
-        StreamKind::ShareChunk { .. } => unreachable!(),
         StreamKind::LinkSnapshot => {
             handle_link_snapshot_stream(
                 &request, sender_peer, pending_link_snapshots,
@@ -3245,6 +3327,7 @@ async fn handle_file_stream_complete(
             size: request.size,
             sender: sender_peer.to_string(),
             parked_at: std::time::Instant::now(),
+            displaced: false,
         };
         for evicted in park_early_stream(early_file_streams, stream_id, parked) {
             let _ = tokio::fs::remove_file(&evicted).await;
@@ -3255,6 +3338,12 @@ async fn handle_file_stream_complete(
     match try_decrypt_file_stream(request, &file_id, &pfs, db_path, db_passphrase).await {
         StreamOutcome::Done(disk_path) => {
             let _ = tokio::fs::remove_file(&request.temp_path).await;
+            // Bytes still parked under this stream id (a declined push's) complete nothing now.
+            if let Some(stale) = early_file_streams.remove(&stream_id)
+                && stale.temp_path != request.temp_path
+            {
+                let _ = tokio::fs::remove_file(&stale.temp_path).await;
+            }
             let _ = event_tx.send(NetworkEvent::FileCompleted { file_id, disk_path }).await;
         }
         StreamOutcome::WrongKey(fail_reason) => {
@@ -3372,6 +3461,14 @@ fn hold_early_arrival_and_retry(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
 ) {
+    // The declined push's own bytes, still arriving when we asked: no header carries
+    // their key again, and the answer's stream is a separate one behind them.
+    if pfs.stale_push.as_deref() == Some(request.temp_path.as_path()) {
+        hollow_log!("[HOLLOW-STREAM] File {file_id}: dropped the declined push's bytes; waiting for the answer's stream");
+        let _ = std::fs::remove_file(&request.temp_path);
+        pending_file_streams.insert(file_id.to_string(), PendingFileStream { stale_push: None, ..pfs });
+        return;
+    }
     hollow_log!(
         "[HOLLOW-STREAM] File {file_id} {fail_reason} — bytes arrived before their header; holding as early-arrival for the matching key"
     );
@@ -3380,6 +3477,7 @@ fn hold_early_arrival_and_retry(
         size: request.size,
         sender: sender_peer.to_string(),
         parked_at: std::time::Instant::now(),
+        displaced: false,
     };
     for evicted in park_early_stream(early_file_streams, request.id.clone(), parked) {
         let _ = std::fs::remove_file(&evicted);
@@ -3702,7 +3800,6 @@ pub(crate) async fn stream_to_peer(
     if let Some(staged) = staged {
         let kind_str = match kind {
             ws_stream_transfer::StreamKind::Shard { .. } => "shard",
-            ws_stream_transfer::StreamKind::ShareChunk { .. } => "share_chunk",
             // LinkSnapshot is relay-only and never routed over WebRTC; treat as file.
             ws_stream_transfer::StreamKind::File | ws_stream_transfer::StreamKind::LinkSnapshot => "file",
         };
@@ -3720,7 +3817,6 @@ pub(crate) async fn stream_to_peer(
             total_size,
             kind: kind_str.to_string(),
             shard_index,
-            chunk_index: 0,
         }).await;
         hollow_log!("[HOLLOW-WEBRTC] Routing {id} to {peer_str} via WebRTC data channel");
         return;
@@ -3763,7 +3859,6 @@ pub(crate) async fn stream_to_peer_bytes(
         let total_size = data.len() as u64;
         let kind_str = match kind {
             ws_stream_transfer::StreamKind::Shard { .. } => "shard",
-            ws_stream_transfer::StreamKind::ShareChunk { .. } => "share_chunk",
             // LinkSnapshot is relay-only and never routed over WebRTC; treat as file.
             ws_stream_transfer::StreamKind::File | ws_stream_transfer::StreamKind::LinkSnapshot => "file",
         };
@@ -3781,7 +3876,6 @@ pub(crate) async fn stream_to_peer_bytes(
             total_size,
             kind: kind_str.to_string(),
             shard_index,
-            chunk_index: 0,
         }).await;
         hollow_log!("[HOLLOW-WEBRTC] Routing {id} to {peer_str} via WebRTC data channel (from bytes)");
         return;
@@ -3822,15 +3916,11 @@ pub(crate) async fn handle_envelope_file_header(
     aes_key: Option<String>,
     aes_nonce: Option<String>,
     vthumb: Option<VideoThumbRef>,
-    share_ref: Option<super::types::ShareRef>,
     thumb: Option<String>,
     voice: bool,
     author: Option<String>,
     sha256: Option<String>,
     meta_dev: Option<Box<crate::crdt::operations::DevProof>>,
-    // The answer to a guest pull, from the peer we asked (the caller checked the
-    // receipt): we hold no membership to judge the channel by.
-    from_guest_pull: bool,
     requested_file_receipts: &mut super::file_asks::FileReceipts,
     declined_file_ids: &mut DeclinedFiles,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -3839,18 +3929,22 @@ pub(crate) async fn handle_envelope_file_header(
     db_path: &str,
     db_passphrase: &str,
 ) {
-    hollow_log!("[HOLLOW-FILE] MLS FileHeader: {fid} ({size} bytes, {chunks} chunks, share_ref={})", share_ref.is_some());
+    hollow_log!("[HOLLOW-FILE] MLS FileHeader: {fid} ({size} bytes, {chunks} chunks)");
     // The stream this header's bytes ride from its sender to us.
     let stream_id = file_stream_id(&fid, &sender_peer_id, local_device);
 
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-    let judged_sid = if from_guest_pull { None } else { sid.as_deref() };
+    let local_master = bundle_keypair.peer_id();
     if let Some(reason) = file_header_refused(
-        &store, server_states, &fid, judged_sid, cid.as_deref(), &sender_peer_id, from_guest_pull,
+        &store, server_states, &fid, sid.as_deref(), cid.as_deref(), &sender_peer_id, false,
     ).or_else(|| super::file_commit::header_claim_refused(
         &fid, author.as_deref(), mid.as_deref(), size, sha256.as_deref(), &name, &ext,
-        vthumb.as_ref(), &sender_peer_id, from_guest_pull,
-    )) {
+        vthumb.as_ref(), &sender_peer_id, false,
+    )).or_else(|| {
+        let card_author = super::file_commit::header_card_author(&fid, author.as_deref(), &sender_peer_id);
+        let context = super::file_commit::header_card_context(sid.as_deref(), cid.as_deref(), &card_author, &local_master);
+        super::file_commit::card_mid_refused(mid.as_deref(), &card_author, context.as_deref())
+    }) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {fid} from {sender_peer_id}: {reason}");
         return;
     }
@@ -3868,17 +3962,14 @@ pub(crate) async fn handle_envelope_file_header(
         _ => sender_peer_id.clone(),
     };
 
-    // Explicit pull: bypasses the size cap and the auto-download gate (mirrors the
-    // DM/Olm header arm in swarm.rs; issue #41). Spent only once every gate below
-    // passed, so a refused push leaves the pull's answer its receipt.
+    // Explicit pull: bypasses the auto-download gate and the server's own cap, never
+    // the send limit (mirrors the DM/Olm header arm in swarm.rs; issue #41). Spent only
+    // once every gate below passed, so a refused push leaves the pull's answer its receipt.
     let receipt = super::file_asks::fresh_receipt(requested_file_receipts, &fid);
     let explicitly_requested = receipt.is_some();
     let refill_refused = evicted_refill_refused(&store, &fid, receipt, tap_admitted(pending_file_streams, &fid));
 
-    if share_ref.is_none()
-        && !explicitly_requested
-        && mls_file_header_exceeds_cap(server_states, server_id, size, &sender_peer_id)
-    {
+    if mls_file_header_exceeds_cap(server_states, server_id, size, &sender_peer_id, explicitly_requested) {
         return;
     }
 
@@ -3895,11 +3986,11 @@ pub(crate) async fn handle_envelope_file_header(
     };
 
     let meta_digest = super::post_proof::file_meta_digest(&fid, &mime, img, w, h, thumb.as_deref());
-    let place = if from_guest_pull { None } else { sid.as_deref().zip(cid.as_deref()).zip(mid.as_deref()) };
+    let place = sid.as_deref().zip(cid.as_deref()).zip(mid.as_deref());
     let Ok(meta_proof) = header_meta_judged(&store, server_states, place, &card_owner, ts, &meta_digest, meta_dev, None) else { return };
     requested_file_receipts.remove(&fid);
     if explicitly_requested {
-        declined_file_ids.remove(&fid);
+        declined_file_ids.lift(&fid);
     }
 
     // Envelope-borne thumb: image blur placeholder or video poster,
@@ -3920,11 +4011,6 @@ pub(crate) async fn handle_envelope_file_header(
         );
         if sid.is_some() {
             keep_meta_proof(&store, &fid, &meta_digest, meta_proof.as_deref());
-        }
-        // Persist the share back-reference (issue #41) so a manual
-        // download can rejoin the share swarm after a restart.
-        if let Some(sr) = share_ref.as_ref() {
-            let _ = store.set_file_share_ref(&fid, sr);
         }
     }
     drop(store);
@@ -3947,10 +4033,11 @@ pub(crate) async fn handle_envelope_file_header(
             || channel_push_allows(
                 size, &name, &ext, sid.as_deref().unwrap_or(server_id), cid.as_deref(), voice,
             ));
-    if !complete && !auto_ok && share_ref.is_none() && aes_key.is_some() {
+    if !complete && !auto_ok && aes_key.is_some() {
         declined_file_ids.insert(&fid, &sender_peer_id);
         if let Some(early) = early_file_streams.remove(&stream_id) {
             let _ = tokio::fs::remove_file(&early.temp_path).await;
+            declined_file_ids.note_discarded(&fid);
         }
         hollow_log!("[HOLLOW-FILE] Auto-download gate declined pushed MLS file {fid} ({size} bytes, server:{server_id}) — metadata kept, manual download available");
         // Header-time decline signal — see the DM/Olm arm twin.
@@ -3961,8 +4048,7 @@ pub(crate) async fn handle_envelope_file_header(
     }
 
     // Register pending stream so binary file bytes can be decrypted on arrival.
-    // Skip for share-backed files — no binary data arrives via P2P, Share handles delivery.
-    if !complete && auto_ok && share_ref.is_none() && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
+    if !complete && auto_ok && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
         let pushed = header_is_push(explicitly_requested, pending_file_streams.get(&fid));
         let tapped = header_is_tap(receipt, pending_file_streams.get(&fid));
         register_pending_file_stream_and_reprocess(
@@ -3986,17 +4072,14 @@ pub(crate) async fn handle_envelope_file_header(
         server_id: sid.unwrap_or_else(|| server_id.to_string()),
         channel_id: cid.unwrap_or_default(),
         video_thumb: vthumb,
-        // Dart starts a share download from this, so only the card's owner names one,
-        // and never for bytes the media budget took that no tap asked back.
-        share_ref: share_ref.filter(|_| meta_written && !refill_refused),
         thumb_b64: thumb,
     }).await;
 }
 
 /// Whether a header may NOT refill `fid`: the media budget took its bytes, and only a tap
 /// brings them back (S10). A push, a sweep's pull or a holder re-sending the header leaves
-/// the card as the budget left it: no stream, and no share for Dart to start. `admitted` =
-/// a stream a TAP already let in: its decrypt-fail re-request asks again without a receipt.
+/// the card as the budget left it: no stream. `admitted` = a stream a TAP already let in:
+/// its decrypt-fail re-request asks again without a receipt.
 pub(crate) fn evicted_refill_refused(
     store: &crate::storage::MessageStore,
     fid: &str,
@@ -4011,15 +4094,17 @@ pub(crate) fn tap_admitted(pending_file_streams: &HashMap<String, PendingFileStr
     pending_file_streams.get(fid).is_some_and(|p| p.tapped)
 }
 
-/// Size-cap gate for a non-share-backed MLS FileHeader (server-configurable
-/// max_file_size_mb, default 34). Logs + returns true when it must be dropped.
+/// Size-cap gate for an MLS FileHeader (server-configurable max_file_size_mb, default
+/// 34; see [`header_size_refused`] for an explicit pull). Logs + returns true when it must be dropped.
 fn mls_file_header_exceeds_cap(
     server_states: &HashMap<String, ServerState>,
     server_id: &str,
     size: u64,
     sender_peer_id: &str,
+    explicit_pull: bool,
 ) -> bool {
-    match header_size_refused(server_states, Some(server_id), size, false, false, 0) {
+    // Never node-backed: phase 1 keeps storage-node blobs for DMs only.
+    match header_size_refused(server_states, Some(server_id), size, false, 0, explicit_pull) {
         Some(reason) => {
             hollow_log!("[HOLLOW-SECURITY] REJECTED MLS FileHeader from {sender_peer_id} (size {size}): {reason}");
             true
@@ -4151,6 +4236,9 @@ async fn register_pending_file_stream_and_reprocess(
         size,
         pushed,
         tapped,
+        // Only the Olm answer to our ask names a declined push's bytes: a push header
+        // drops the mark, which costs at worst one extra re-request.
+        stale_push: None,
     });
     hollow_log!("[HOLLOW-FILE] Registered pending stream for {fid} (MLS streamed transfer)");
 
@@ -4181,6 +4269,90 @@ async fn register_pending_file_stream_and_reprocess(
 
 #[cfg(test)]
 mod tests {
+    /// #181: the FFI send returns only once the node has read the file, since the
+    /// composer deletes a voice recording as soon as it does; the harness proves the
+    /// wait itself (`v181_*`), this pins the FFI to it.
+    #[test]
+    fn the_ffi_file_send_waits_for_the_read() {
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/network.rs")).unwrap();
+        let at = src.find("pub fn send_file(").expect("the FFI send");
+        let body = &src[at..at + src[at..].find("\n}\n").expect("its end")];
+        assert!(body.contains("send_file_after_read("), "the FFI send no longer waits for the read");
+        assert!(!body.contains("NodeCommand::SendFile("), "the FFI send queues a send that nothing waits for");
+    }
+
+    fn send_of(mid: &str) -> super::super::types::SendFilePayload {
+        super::super::types::SendFilePayload {
+            peer_id: Some("peer".to_string()),
+            server_id: None,
+            channel_id: None,
+            file_path: "voice_1.ogg".to_string(),
+            message_id: mid.to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: true,
+            poster: None,
+            album: None,
+            read: None,
+        }
+    }
+
+    fn read_signal(cmd: Option<super::super::types::NodeCommand>) -> super::SendRead {
+        match cmd {
+            Some(super::super::types::NodeCommand::SendFile(p)) => super::SendRead(p.read),
+            _ => panic!("not a file send"),
+        }
+    }
+
+    /// #181 review F2: a send the node drops unread (it stopped) ends the call at once
+    /// and says "not read", so the composer keeps the recording.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_send_dropped_unread_ends_the_call_at_once_unread() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move { drop(rx.recv().await) });
+        let started = std::time::Instant::now();
+        assert_eq!(super::send_file_after_read(&tx, send_of("m1")).await, Ok(false), "a dropped send reads as read");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "a dropped send held the call {:?}", started.elapsed());
+    }
+
+    /// #181 review F2: the node read the file = `true`; a node too busy to read it in
+    /// time = `false`, never a success the composer would delete the recording on.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_read_file_reads_as_read() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            drop(read_signal(rx.recv().await));
+            let held = rx.recv().await;
+            std::future::pending::<()>().await;
+            drop(held);
+        });
+        assert_eq!(super::send_file_after_read(&tx, send_of("m1")).await, Ok(true), "a read file");
+        assert_eq!(super::send_file_after_read(&tx, send_of("m2")).await, Ok(false), "a file the node never read in time");
+    }
+
+    /// #181 review F4: two sends with one message id never share a waiter, so the read
+    /// of one never releases the other.
+    #[tokio::test(start_paused = true)]
+    async fn two_sends_with_one_message_id_wait_for_their_own_read() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let first = rx.recv().await;
+            drop(read_signal(rx.recv().await));
+            std::future::pending::<()>().await;
+            drop(first);
+        });
+        let first = super::send_file_after_read(&tx, send_of("same"));
+        let second = async {
+            tokio::task::yield_now().await;
+            super::send_file_after_read(&tx, send_of("same")).await
+        };
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(second, Ok(true), "the second send was read");
+        assert_eq!(first, Ok(false), "the second send's read released the first");
+    }
+
     /// AR-28 on the send side: a photo whose bytes a receiver would refuse never
     /// leaves (every arm, including the ones that send the original).
     #[test]
@@ -4238,6 +4410,21 @@ mod tests {
         path: &str,
         pass: &str,
     ) {
+        deliver_header_sized(states, pending, early, sender, fid, 10, path, pass).await;
+    }
+
+    /// [`deliver_header`] for a file of `size` bytes.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_header_sized(
+        states: &HashMap<String, ServerState>,
+        pending: &mut HashMap<String, PendingFileStream>,
+        early: &mut HashMap<String, EarlyStream>,
+        sender: &str,
+        fid: &str,
+        size: u64,
+        path: &str,
+        pass: &str,
+    ) {
         let (tx, _rx) = mpsc::channel(64);
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut receipts = HashMap::from([(fid.to_string(), super::super::file_asks::FileReceipt::now(false))]);
@@ -4245,12 +4432,37 @@ mod tests {
             states, pending, &mut HashMap::new(), early,
             &crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[9; 32]), &tx,
             "srv", sender.to_string(),
-            fid.to_string(), "a.png".into(), "png".into(), "image/png".into(), 10, 0, true, None, None,
+            fid.to_string(), "a.png".into(), "png".into(), "image/png".into(), size, 0, true, None, None,
             Some("m1".into()), Some("srv".into()), Some("srv-general".into()), 1,
-            Some("11".repeat(32)), Some("22".repeat(12)), None, None, None, false, None, None, None, false,
+            Some("11".repeat(32)), Some("22".repeat(12)), None, None, false, None, None, None,
             &mut receipts, &mut DeclinedFiles::default(), &ws_tx, &HashMap::new(),
             "us", path, pass,
         ).await;
+    }
+
+    /// Hollow Share is gone: an MLS header over the send limit registers nothing even
+    /// as the answer to our own pull, while the same member's header within it does.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn an_mls_header_over_the_limit_registers_nothing_even_when_asked() {
+        let _g = super::super::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("big.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        drop(crate::storage::MessageStore::open(&path, &pass).unwrap());
+        let (mut state, _owner) = crate::crdt::testkeys::owned_state("srv", "S", 1);
+        let bob = crate::crdt::testkeys::keys(2).1;
+        let op = state.create_op(crate::crdt::operations::CrdtPayload::MemberAdded {
+            peer_id: bob.clone(), display_name: "m".into(), follow: None, ask: None,
+        });
+        state.apply_op(&op).unwrap();
+        let states = HashMap::from([("srv".to_string(), state)]);
+        let (mut pending, mut early) = (HashMap::new(), HashMap::new());
+        let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
+        deliver_header_sized(&states, &mut pending, &mut early, &bob, "big1", limit + 1, &path, &pass).await;
+        assert!(!pending.contains_key("big1"), "an asked-for header over the limit registered a stream");
+        deliver_header_sized(&states, &mut pending, &mut early, &bob, "small1", limit, &path, &pass).await;
+        assert!(pending.contains_key("small1"), "a header within the limit was refused, so the refusal proves nothing");
     }
 
     /// A push the card gate refuses past the cut leaves the pull's receipt and its
@@ -4289,7 +4501,7 @@ mod tests {
                 "srv", owner.clone(),
                 "f1".into(), "a.png".into(), "png".into(), "image/png".into(), 10, 0, true, None, None,
                 Some("m1".into()), Some("srv".into()), Some("srv-general".into()), 1,
-                Some("11".repeat(32)), Some("22".repeat(12)), None, None, None, false, None, None, meta_dev, false,
+                Some("11".repeat(32)), Some("22".repeat(12)), None, None, false, None, None, meta_dev,
                 &mut receipts, &mut declined, &ws_tx, &HashMap::new(),
                 "us", &path, &pass,
             ).await;
@@ -4299,9 +4511,8 @@ mod tests {
         }
     }
 
-    /// S10: bytes the media budget took come back only on a tap. A push, a sweep's
-    /// receipt and a share header leave the evicted card as it is (no stream, no share
-    /// for Dart to start); a tap's receipt refills it.
+    /// S10: bytes the media budget took come back only on a tap. A push and a sweep's
+    /// receipt leave the evicted card as it is (no stream); a tap's receipt refills it.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
     async fn s10_an_evicted_row_refills_only_on_a_tapped_receipt() {
@@ -4326,9 +4537,8 @@ mod tests {
         store.mark_file_complete("f1", &bytes.to_string_lossy()).unwrap();
         assert!(store.mark_file_evicted("f1", &bytes.to_string_lossy(), 5).unwrap());
         drop(store);
-        let share = super::super::types::ShareRef { root_hash: "ab".repeat(32), key: "cd".repeat(32) };
 
-        let header = |receipt: Option<bool>, share_ref: Option<super::super::types::ShareRef>| {
+        let header = |receipt: Option<bool>| {
             let (states, bob, path, pass) = (&states, bob.clone(), path.clone(), pass.clone());
             async move {
                 let (tx, mut rx) = mpsc::channel(64);
@@ -4344,7 +4554,7 @@ mod tests {
                     "srv", bob,
                     "f1".into(), "a.png".into(), "png".into(), "image/png".into(), 10, 0, true, None, None,
                     Some("m1".into()), Some("srv".into()), Some("srv-general".into()), 1,
-                    Some("11".repeat(32)), Some("22".repeat(12)), None, share_ref, None, false, None, None, None, false,
+                    Some("11".repeat(32)), Some("22".repeat(12)), None, None, false, None, None, None,
                     &mut receipts, &mut DeclinedFiles::default(), &ws_tx, &HashMap::new(),
                     "us", &path, &pass,
                 ).await;
@@ -4357,18 +4567,13 @@ mod tests {
             }
         };
         let declined = |events: &[NetworkEvent]| events.iter().any(|e| matches!(e, NetworkEvent::FileFailed { error, .. } if error == "auto_download_off"));
-        let share_named = |events: &[NetworkEvent]| events.iter().any(|e| matches!(e, NetworkEvent::FileHeaderReceived { share_ref: Some(_), .. }));
 
-        let (stream, events) = header(None, None).await;
+        let (stream, events) = header(None).await;
         assert!(!stream && declined(&events), "a push refilled an evicted file");
-        let (stream, events) = header(Some(false), None).await;
+        let (stream, events) = header(Some(false)).await;
         assert!(!stream && declined(&events), "a sweep's pull refilled an evicted file");
-        let (_, events) = header(Some(false), Some(share.clone())).await;
-        assert!(!share_named(&events), "Dart was handed a share to start for an evicted file");
-        let (stream, _) = header(Some(true), None).await;
+        let (stream, _) = header(Some(true)).await;
         assert!(stream, "a tap must bring the bytes back");
-        let (_, events) = header(Some(true), Some(share)).await;
-        assert!(share_named(&events), "a tapped share header names its share");
     }
 
     /// A receipt-less header for an evicted file while a stream for it is pending
@@ -4407,7 +4612,7 @@ mod tests {
             "srv", from,
             "f1".into(), "a.png".into(), "png".into(), "image/png".into(), 10, 0, true, None, None,
             Some("m1".into()), Some("srv".into()), Some("srv-general".into()), 1,
-            Some("11".repeat(32)), Some("22".repeat(12)), None, None, None, false, None, None, None, false,
+            Some("11".repeat(32)), Some("22".repeat(12)), None, None, false, None, None, None,
             &mut receipts, &mut DeclinedFiles::default(), &ws_tx, &HashMap::new(),
             "us", &path, &pass,
         ).await;
@@ -4482,6 +4687,7 @@ mod tests {
         }
         let retired = arm(&swarm, "Ok(MessageEnvelope::FileHeader { inner }) => {", "file_asks::retire(");
         assert!(retired.contains("requested_file_receipts.remove(&fid)"), "swarm.rs: the Olm header arm ends a pull before its gates");
+        assert!(retired.contains("declined_file_ids.lift(&fid)"), "swarm.rs: the Olm header arm un-declines without lift");
         assert!(retired.contains("meta_dev, asked.then_some(fid.as_str()),"), "swarm.rs: a header we did not ask for is judged by the proof we keep");
         assert!(read("file_handler.rs").contains("&meta_digest, meta_dev, None)"), "file_handler.rs: an MLS push is judged by the proof we keep");
         let push = arm(&fetch, "fn handle_file_header(", "inline_bytes.is_some()");
@@ -4494,7 +4700,8 @@ mod tests {
         assert!(sized.contains("file_handler::header_size_refused("), "A-T06: the Olm header arm skips the size gate");
         assert!(push.contains("header_size_refused("), "A-T06: the push header skips the size gate");
         let mls_arm = |to: &str| arm(&read("file_handler.rs"), "pub(crate) async fn handle_envelope_file_header(", to);
-        for to in ["requested_file_receipts.remove(&fid)", "declined_file_ids.remove(&fid)"] {
+        assert!(mls_arm("\n}\n").contains("declined_file_ids.lift(&fid)"), "file_handler.rs: the MLS header arm un-declines without lift");
+        for to in ["requested_file_receipts.remove(&fid)", "declined_file_ids.lift(&fid)"] {
             let before = mls_arm(to);
             for gate in ["file_header_refused(", "mls_file_header_exceeds_cap(", "mls_file_header_dropped(", "header_meta_judged("] {
                 assert!(before.contains(gate), "file_handler.rs: the MLS header arm reaches {to} before {gate}");
@@ -4511,23 +4718,77 @@ mod tests {
         let none = HashMap::new();
         let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
         let b64_len = |ciphertext: u64| (ciphertext.div_ceil(3) * 4) as usize;
-        assert_eq!(header_size_refused(&none, None, limit, false, false, b64_len(limit + 16)), None);
-        assert_eq!(header_size_refused(&none, None, limit + 1, false, false, 0), Some("the file is over the size limit"));
-        assert_eq!(header_size_refused(&none, None, limit + 1, true, false, 0), None, "Share delivers any size");
+        assert_eq!(header_size_refused(&none, None, limit, false, b64_len(limit + 16), false), None);
+        assert_eq!(header_size_refused(&none, None, limit + 1, false, 0, false), Some("the file is over the size limit"));
+        assert_eq!(header_size_refused(&none, None, limit + 1, false, 0, true), Some("the file is over the size limit"), "an explicit pull is exempt");
         let one_group_over = b64_len(limit + 16) + 4;
         assert_eq!(
-            header_size_refused(&none, None, 1, false, false, one_group_over),
+            header_size_refused(&none, None, 1, false, one_group_over, false),
             Some("the inline bytes are over the size limit"),
             "A-T06: inline bytes past the limit under a claimed size of 1",
         );
-        assert_eq!(header_size_refused(&none, None, 1, true, false, one_group_over), Some("the inline bytes are over the size limit"));
+    }
+
+    /// W2: a storage node delivers an unasked DM card of any size (its bytes never ride a
+    /// header), never a channel card, never to an explicit pull (HOL-SEC-270), and its
+    /// inline bytes face the limit like any header's.
+    #[test]
+    fn a_channel_node_only_header_stays_refused() {
+        let none = HashMap::new();
+        let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
+        assert_eq!(header_size_refused(&none, None, limit + 1, true, 0, false), None, "a node-pinned DM card lands");
+        assert_eq!(header_size_refused(&none, None, limit + 1, true, 0, true), Some("the file is over the size limit"), "a pull takes no node exemption");
+        assert_eq!(
+            header_size_refused(&none, Some("srv"), limit + 1, true, 0, false),
+            Some("the file is over the size limit"),
+            "phase 1 keeps no channel file on a storage node",
+        );
+        let over = ((limit + 16).div_ceil(3) * 4) as usize + 4;
+        assert_eq!(header_size_refused(&none, None, limit + 1, true, over, false), Some("the inline bytes are over the size limit"));
+        // The MLS arm, channels only, never asks for the exemption.
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/file_handler.rs"))
+            .expect("read source")
+            .replace("\r\n", "\n");
+        let start = src.find("fn mls_file_header_exceeds_cap(").expect("the MLS size gate");
+        let mls = &src[start..start + src[start..].find("\n}").expect("its end")];
+        assert!(mls.contains("header_size_refused(server_states, Some(server_id), size, false, 0, explicit_pull)"), "the MLS header arm asks for no node exemption");
+    }
+
+    /// Hollow Share is gone, so nothing over the send limit lands, asked for or not
+    /// (HOL-SEC-270): a push is held to the server's limit where it is lower, an explicit
+    /// pull to the send limit, so a limit lowered later strands no older file and a
+    /// raised one lifts nothing.
+    #[test]
+    fn an_explicit_pull_takes_no_size_exemption() {
+        use crate::crdt::admin_lww::AdminLwwReg;
+        use crate::crdt::hlc::HlcTimestamp;
+        let mb: u64 = 1024 * 1024;
+        let server = |limit_mb: u64| {
+            let mut state = ServerState::new("srv".into(), "S".into(), "owner".into());
+            state.settings.insert("max_file_size_mb".into(), AdminLwwReg::new(limit_mb.to_string(), HlcTimestamp::zero(""), 0));
+            HashMap::from([("srv".to_string(), state)])
+        };
+        let send = file_transfer::DEFAULT_MAX_FILE_SIZE;
+        let none = HashMap::new();
+        assert!(header_size_refused(&none, None, send + 1, false, 0, true).is_some(), "a DM pull over the send limit landed");
+        let lowered = server(10);
+        assert!(header_size_refused(&lowered, Some("srv"), 20 * mb, false, 0, false).is_some(), "a push over the server limit landed");
+        assert_eq!(header_size_refused(&lowered, Some("srv"), 20 * mb, false, 0, true), None, "a lowered limit stranded an older file");
+        assert!(header_size_refused(&lowered, Some("srv"), send + 1, false, 0, true).is_some(), "a pull over the send limit landed");
+        let raised = server(100);
+        assert_eq!(header_size_refused(&raised, Some("srv"), send, false, 0, false), None);
+        assert!(header_size_refused(&raised, Some("srv"), send + 1, false, 0, false).is_some(), "a raised server limit lifted the send limit for a push");
+        assert!(header_size_refused(&raised, Some("srv"), 50 * mb, false, 0, true).is_some(), "a raised server limit lifted the send limit for a pull");
+        assert_eq!(file_size_limit(&raised, Some("srv")), send, "a raised server limit lifted the send limit");
+        assert_eq!(file_size_limit(&lowered, Some("srv")), 10 * mb);
+        assert_eq!(file_size_limit(&raised, None), send);
     }
 
     fn pending_header(sender: &str, size: u64) -> PendingFileStream {
         PendingFileStream {
             aes_key: String::new(), aes_nonce: String::new(), file_name: "a.bin".into(), ext: "bin".into(),
             sender: sender.into(), server_id: String::new(), channel_id: String::new(), message_id: String::new(),
-            is_image: false, width: None, height: None, retry_count: 0, size, pushed: true, tapped: false,
+            is_image: false, width: None, height: None, retry_count: 0, size, pushed: true, tapped: false, stale_push: None,
         }
     }
 
@@ -4548,6 +4809,41 @@ mod tests {
         assert!(d.remove("honest-1") && !d.contains("honest-1") && !d.remove("honest-1"));
         d.insert("flood-0", "mallory");
         assert_eq!(d.files.len(), DeclinedFiles::CAP, "a removal's room went unused");
+        assert!(d.owed.len() <= DeclinedFiles::CAP, "the owed pushes outgrew the declined set");
+    }
+
+    /// An ask remembers a declined push only while its bytes are still owed, names only
+    /// the device that pushed, answers once, and stays bounded under a flood.
+    #[test]
+    fn a_lifted_decline_remembers_only_an_owed_push_once() {
+        let mut d = DeclinedFiles::default();
+        d.insert("owed", "alice-dev");
+        d.insert("arrived", "alice-dev");
+        d.note_discarded("arrived");
+        d.lift("owed");
+        d.lift("arrived");
+        d.lift("never-declined");
+        assert!(!d.contains("owed") && !d.contains("arrived"), "a lift left the decline pin on");
+        assert!(!d.take_lifted("arrived", "alice-dev"), "a push whose bytes were deleted is still owed");
+        assert!(!d.take_lifted("never-declined", "alice-dev"));
+        assert!(!d.take_lifted("owed", "bob-dev"), "another device's bytes are not the push's");
+        assert!(d.take_lifted("owed", "alice-dev"));
+        assert!(!d.take_lifted("owed", "alice-dev"), "a lift answered twice");
+
+        d.insert("again", "alice-dev");
+        d.lift("again");
+        d.insert("again", "alice-dev");
+        assert!(!d.take_lifted("again", "alice-dev"), "a fresh decline kept the older lift");
+
+        d.insert("honest", "alice-dev");
+        d.lift("honest");
+        for i in 0..DeclinedFiles::CAP * 2 {
+            let f = format!("flood-{i}");
+            d.insert(&f, "mallory-dev");
+            d.lift(&f);
+        }
+        assert_eq!(d.lifted.len(), DeclinedFiles::CAP, "the lifted set grew past its cap");
+        assert!(d.take_lifted("honest", "alice-dev"), "a flood evicted another sender's lift");
     }
 
     /// A channel push cut mid-stream is asked for again only while its channel is on
@@ -4670,7 +4966,7 @@ mod tests {
     }
 
     /// A send whose data channel failed rides the relay at the rank it was admitted
-    /// at: a guest's ask stays below a member's, our own send stays outside the caps.
+    /// at: a member's ask stays inside the caps, our own send stays outside them.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // HOLLOW_DATA_DIR is process-global
     async fn a_data_channel_send_falls_back_to_the_relay_at_its_own_rank() {
@@ -4682,7 +4978,7 @@ mod tests {
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let rooms = HashMap::from([("room".to_string(), std::collections::HashSet::from(["bob".to_string()]))]);
         let us = "fallback_rank_us";
-        for rank in [RelayRank::Guest, RelayRank::Own] {
+        for rank in [RelayRank::Member, RelayRank::Own] {
             let mut webrtc = std::collections::HashSet::from(["bob".to_string()]);
             let mut sends = HashMap::new();
             let id = file_stream_id(&format!("{rank:?}").repeat(16), us, "bob");
@@ -4699,18 +4995,35 @@ mod tests {
         }
     }
 
+    /// MR-3 (HOL-SEC-270 meets the node exemption): a node-only card's header declares a size
+    /// past the send limit, and no stream for it, pushed or asked, may declare more than the limit.
+    #[test]
+    fn mr3_a_node_only_header_never_raises_a_stream_ceiling() {
+        use ws_stream_transfer::StreamKind;
+        let node_sized = 4 * file_transfer::DEFAULT_MAX_FILE_SIZE;
+        let mut tapped = pending_header("bob", node_sized);
+        tapped.pushed = false;
+        tapped.tapped = true;
+        let headers = HashMap::from([("pushed".to_string(), pending_header("bob", node_sized)), ("tapped".to_string(), tapped)]);
+        let send_limit = file_transfer::DEFAULT_MAX_FILE_SIZE + AES_GCM_TAG;
+        for fid in ["pushed", "tapped"] {
+            let id = file_stream_id(fid, "bob", "us");
+            let ceiling = stream_ceiling(&StreamKind::File, &id, "bob", "us", &headers, &HashMap::new(), &HashMap::new());
+            assert_eq!(ceiling, send_limit, "{fid}: a node-sized header raised the stream ceiling");
+        }
+    }
+
     /// A-F7: what a stream may declare follows what we expect of it: its own header's
-    /// size, anything for a file we asked for, a link snapshot only from the device
-    /// that offered it, and the send limit otherwise. A file stream names its file by
+    /// size, never past the send limit (a file we asked for too, HOL-SEC-270), a link
+    /// snapshot only from the device that offered it. A file stream names its file by
     /// the id its sender derives for us.
     #[test]
     fn a_stream_ceiling_follows_the_header_the_ask_or_the_link() {
         use ws_stream_transfer::StreamKind;
-        let headers = HashMap::from([("hdr".to_string(), pending_header("bob", 100 << 20))]);
-        let mut receipts = HashMap::from([("asked".to_string(), super::super::file_asks::FileReceipt::now(false))]);
-        if let Some(old) = std::time::Instant::now().checked_sub(RECEIPT_TTL) {
-            receipts.insert("stale".to_string(), super::super::file_asks::FileReceipt { at: old, tapped: false });
-        }
+        let headers = HashMap::from([
+            ("hdr".to_string(), pending_header("bob", 10 << 20)),
+            ("big".to_string(), pending_header("bob", 100 << 20)),
+        ]);
         let link = LinkSnapshotState {
             passphrase: zeroize::Zeroizing::new("k".into()),
             sender: "bob".into(),
@@ -4729,16 +5042,15 @@ mod tests {
             node: Default::default(),
             tapped: false,
         };
-        let asks = HashMap::from([("asked".to_string(), ask("bob")), ("stale".to_string(), ask("bob"))]);
-        receipts.insert("guest".to_string(), super::super::file_asks::FileReceipt { at: now, tapped: false });
-        let guest = HashMap::from([("guest".to_string(), ("srv".to_string(), "carol".to_string(), now))]);
+        let asks = HashMap::from([("asked".to_string(), ask("bob"))]);
         let ceiling = |kind: &StreamKind, id: &str, from: &str| {
-            stream_ceiling(kind, id, from, "us", &headers, &receipts, &asks, &guest, &links)
+            stream_ceiling(kind, id, from, "us", &headers, &asks, &links)
         };
         // A file stream from `from` carrying `fid`, as `from` derives its id for us.
         let file = |fid: &str, from: &str| ceiling(&StreamKind::File, &file_stream_id(fid, from, "us"), from);
         let send_limit = file_transfer::DEFAULT_MAX_FILE_SIZE + 16;
-        assert_eq!(file("hdr", "bob"), (100 << 20) + 16);
+        assert_eq!(file("hdr", "bob"), (10 << 20) + 16);
+        assert_eq!(file("big", "bob"), send_limit, "a held header outran the send limit");
         assert_eq!(file("hdr", "mallory"), send_limit, "another device rode bob's header");
         assert_eq!(
             ceiling(&StreamKind::File, &file_stream_id("hdr", "bob", "us"), "mallory"),
@@ -4751,39 +5063,18 @@ mod tests {
             "bob's stream to another device took the size of his header to us",
         );
         assert_eq!(ceiling(&StreamKind::File, "hdr", "bob"), send_limit, "a stream under the bare file id");
-        assert_eq!(file("asked", "bob"), u64::MAX, "the device we asked outruns its header");
-        assert_eq!(
-            file("asked", "mallory"),
-            send_limit,
-            "a device we never asked opened an unlimited stream for a file we pull",
-        );
-        assert_eq!(file("guest", "carol"), u64::MAX, "the peer a guest pull went to");
-        assert_eq!(file("guest", "mallory"), send_limit, "another peer answered a guest pull");
-        assert_eq!(file("stale", "bob"), send_limit, "an expired ask");
+        assert_eq!(file("asked", "bob"), send_limit, "the device we asked declared past the send limit before its header");
+        assert_eq!(file("asked", "mallory"), send_limit, "a device we never asked, for a file we pull");
         assert_eq!(file("unknown", "mallory"), send_limit);
-        let label = |fid: &str, from: &str| stream_file_label(&file_stream_id(fid, from, "us"), from, "us", &headers, &asks, &guest);
+        let label = |fid: &str, from: &str| stream_file_label(&file_stream_id(fid, from, "us"), from, "us", &headers, &asks);
         assert_eq!(label("hdr", "bob").as_deref(), Some("hdr"));
         assert_eq!(label("asked", "bob").as_deref(), Some("asked"));
-        assert_eq!(label("guest", "carol").as_deref(), Some("guest"));
         assert_eq!(label("hdr", "mallory"), None, "progress shown for a stream nobody expects");
         assert_eq!(ceiling(&StreamKind::LinkSnapshot, "link_ab", "bob"), u64::MAX);
         assert_eq!(ceiling(&StreamKind::LinkSnapshot, "link_ab", "mallory"), 0, "another device's link snapshot");
         assert_eq!(ceiling(&StreamKind::LinkSnapshot, "link_xy", "bob"), 0, "a link we never registered");
-        assert_eq!(ceiling(&StreamKind::ShareChunk { chunk_index: 0 }, "x", "bob"), 0);
         let shard = ceiling(&StreamKind::Shard { shard_index: 0 }, "x", "bob");
         assert!(shard > send_limit && shard < send_limit + 64 * 1024, "{shard}");
-    }
-
-    /// A-F5: a guest's public file header counts only for the server the pull was made
-    /// in, and only while the pull is fresh.
-    #[test]
-    fn a_guest_pull_is_answered_only_for_its_server_while_fresh() {
-        let now = std::time::Instant::now();
-        assert!(guest_answer_fresh("srv", now, "srv"));
-        assert!(!guest_answer_fresh("srv", now, "other-srv"), "A-F5: a header for another server answered the pull");
-        if let Some(old) = now.checked_sub(GUEST_PULL_TTL + std::time::Duration::from_secs(1)) {
-            assert!(!guest_answer_fresh("srv", old, "srv"), "A-F5: an expired pull was answered");
-        }
     }
 
     /// A-F7, A-T20: a completed stream with no header yet parks, but one sender holds
@@ -4793,6 +5084,7 @@ mod tests {
     fn early_streams_cap_each_sender_and_evict_its_own_oldest() {
         let base = std::time::Instant::now();
         let parked = |who: &str, size: u64, n: u64| EarlyStream {
+            displaced: false,
             temp_path: PathBuf::from(format!("{who}_{n}.tmp")),
             size,
             sender: who.into(),
@@ -4872,6 +5164,16 @@ mod tests {
             file_header_refused(&store(), &states, "f1", Some("srv"), Some("srv-general"), &mallory, true).is_none(),
             "the holder we asked answers for Bob's file",
         );
+        // HOL-SEC-286: a server whose leave waits on its restore takes no file in.
+        crate::node::settled_out::with_kept_leaves(async {
+            assert!(crate::node::settled_out::Desk::default().keep_leave(&store(), "srv"));
+            assert_eq!(
+                file_header_refused(&store(), &states, "f1", Some("srv"), Some("srv-general"), &mallory, true),
+                Some("our leave of the server waits for its restore"),
+            );
+        })
+        .await;
+        let _ = store().delete_setting("leave_pending:srv");
 
         deliver_header(&states, &mut pending, &mut early, &bob, "f1", &path, &pass).await;
         assert_eq!(pending.remove("f1").map(|p| (p.sender, p.size)), Some((bob.clone(), 10)), "A-F7: the header's size bounds its stream");
@@ -4881,7 +5183,7 @@ mod tests {
         let parked = |name: &str| {
             let temp = tmp.path().join(name);
             std::fs::write(&temp, b"ciphertext").unwrap();
-            EarlyStream { temp_path: temp, size: 10, sender: bob.clone(), parked_at: std::time::Instant::now() }
+            EarlyStream { temp_path: temp, size: 10, sender: bob.clone(), parked_at: std::time::Instant::now(), displaced: false }
         };
         let (named, other) = (file_stream_id("f1", &bob, "us"), file_stream_id("f1", &bob, "sibling"));
         early.insert(named.clone(), parked("named.tmp"));
@@ -4946,7 +5248,7 @@ mod tests {
             vthumb: None, thumb: None, sha256: Some(sha.clone()),
         };
         let lands = |fm: &super::super::types::SyncFileMetaItem, mid: &str, author: &str| {
-            synced_file_meta(&store, Some(fm), Some(&fid), Some(mid), author).is_some()
+            synced_file_meta(&store, Some(fm), Some(&fid), Some(mid), author, "s:c").is_some()
         };
         assert!(lands(&card, "m1", "bob"));
         let renamed = super::super::types::SyncFileMetaItem { name: "invoice.exe".into(), ..card.clone() };
@@ -4989,6 +5291,32 @@ mod tests {
             Some(super::super::media_strip::REFUSED.to_string()),
             "a photo nothing can clean is refused, not sent as it is",
         );
+    }
+
+    /// HOL-SEC-283: only the names whose every arm re-encodes or strips skip
+    /// the send read's clean; every other file (an `.svg`, a `.heics`, no name)
+    /// is cleaned by what its bytes are.
+    #[test]
+    fn only_converted_photos_skip_the_send_reads_clean() {
+        for ext in ["png", "jpg", "jpeg", "bmp", "webp", "gif", "PNG"] {
+            assert!(converts_as_image(&ext.to_lowercase()), "{ext}");
+        }
+        for ext in ["svg", "heic", "heics", "jfif", "mpo", "mp4", "qt", "insv", "bin", "", "pdf"] {
+            assert!(!converts_as_image(ext), "{ext}");
+        }
+    }
+
+    /// HOL-SEC-267: a GIF the encoder cannot read whose kept block runs past
+    /// the end is refused on the photo path; 0.14's strip panicked on it.
+    #[test]
+    fn a_gif_the_strip_refuses_is_not_sent() {
+        use super::super::media_strip::fixtures::gifs_with_a_kept_block_past_the_end;
+        for gif in gifs_with_a_kept_block_past_the_end() {
+            assert_eq!(
+                convert_image_for_send(gif, "gif", image_convert::WebpQuality::Balanced, None, None).err(),
+                Some(super::super::media_strip::REFUSED.to_string()),
+            );
+        }
     }
 
     /// FILE-2 regression. The auto-download exemption is the one way a pushed
@@ -5061,7 +5389,7 @@ mod tests {
             "an ordinary push does not",
         );
 
-        set_auto_download_conf(169, HashMap::new()); // the permissive default
+        set_auto_download_conf(AUTO_DOWNLOAD_DEFAULT_MB, HashMap::new()); // the default, on
         assert!(
             auto_download_allows(SMALL, "holiday.png", "png", key, false),
             "an ordinary push rides through a permissive threshold",
@@ -5071,8 +5399,8 @@ mod tests {
             "and stops at it",
         );
 
-        // Leave the permissive default behind for the rest of the suite.
-        set_auto_download_conf(169, HashMap::new());
+        // Leave the default behind for the rest of the suite.
+        set_auto_download_conf(AUTO_DOWNLOAD_DEFAULT_MB, HashMap::new());
     }
 
     /// HOL-SEC-117: a shard landing for a download whose other copies fail their manifest
@@ -5228,6 +5556,116 @@ mod tests {
         assert!(
             arm.contains("channel_chat_open(") || arm.contains("live_channel_change_refusal("),
             "swarm.rs: the Olm FileHeader arm takes a file into a voice room whose chat is off",
+        );
+    }
+
+    /// Automatic downloads are on or off: an old stored size reads as on, at the send
+    /// limit, and only "0" turns them off.
+    #[test]
+    fn a_stored_auto_download_size_reads_as_on_or_off() {
+        assert_eq!(AUTO_DOWNLOAD_DEFAULT_MB as u64 * 1024 * 1024, file_transfer::DEFAULT_MAX_FILE_SIZE);
+        for stored in [None, Some("169"), Some("2048"), Some("34"), Some("5"), Some("junk")] {
+            assert_eq!(auto_download_mb_from_setting(stored), AUTO_DOWNLOAD_DEFAULT_MB, "{stored:?}");
+        }
+        assert_eq!(auto_download_mb_from_setting(Some("0")), 0);
+        assert_eq!(auto_download_mb_from_setting(Some(" 0 ")), 0);
+    }
+
+    /// HOL-SEC-270: a held file over the send limit is never served, judged by the
+    /// size we recorded and by the bytes on disk alike, so neither can carry it out.
+    #[test]
+    fn a_held_file_over_the_send_limit_is_not_served() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let limit = file_transfer::DEFAULT_MAX_FILE_SIZE;
+        let small = tmp.path().join("small.bin");
+        std::fs::write(&small, b"hello").unwrap();
+        assert_eq!(servable_file_bytes(5, &small).as_deref(), Ok(&b"hello"[..]));
+        assert_eq!(servable_file_bytes(limit + 1, &small), Err("too_large"), "a row recorded over the limit was served");
+        let big = tmp.path().join("big.bin");
+        std::fs::File::create(&big).unwrap().set_len(limit + 1).unwrap();
+        assert_eq!(servable_file_bytes(5, &big), Err("too_large"), "bytes on disk over the limit were served");
+        #[cfg(unix)]
+        {
+            // Judged before it is read: an unreadable file says why, not "gone".
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let judged = servable_file_bytes(5, &big);
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(judged, Err("too_large"), "a file over the limit was read before its size was judged");
+        }
+        let at_limit = tmp.path().join("at_limit.bin");
+        std::fs::File::create(&at_limit).unwrap().set_len(limit).unwrap();
+        assert_eq!(servable_file_bytes(limit, &at_limit).map(|b| b.len() as u64), Ok(limit));
+        assert_eq!(servable_file_bytes(5, &tmp.path().join("missing.bin")), Err("gone"));
+    }
+
+    // HOL-SEC-270 proof tests (t7-share hostile review).
+
+    /// R1: a holder we asked (fresh receipt, no header yet) may declare a WS stream of
+    /// any size, though no header over the send limit lands any more: a disk-fill path
+    /// past every size rule. A DM ask, so the only limit is the send limit.
+    #[test]
+    #[allow(clippy::await_holding_lock)]
+    fn review_an_asked_holder_cannot_declare_past_the_pull_limit() {
+        use ws_stream_transfer::{StreamExpect, StreamKind};
+        let _g = super::super::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+        let now = std::time::Instant::now();
+        let ask = super::super::file_asks::PendingFileAsk {
+            context: super::super::file_asks::FileAskContext::Dm { peer: "bob-master".into() },
+            sender: "bob-master".into(),
+            asked: std::collections::HashSet::from(["bob".to_string()]),
+            in_flight: Some(("bob".to_string(), now)),
+            negatives: Vec::new(),
+            first_asked_at: now,
+            last_asked_at: now.into(),
+            node: Default::default(),
+            tapped: false,
+        };
+        let asks = HashMap::from([("asked".to_string(), ask)]);
+        let none_h: HashMap<String, PendingFileStream> = HashMap::new();
+        let none_l = HashMap::new();
+        let id = file_stream_id("asked", "bob", "us");
+        let ceiling = stream_ceiling(&StreamKind::File, &id, "bob", "us", &none_h, &asks, &none_l);
+        let send_limit = file_transfer::DEFAULT_MAX_FILE_SIZE + AES_GCM_TAG;
+
+        // The stream itself: 10 GiB declared by the device we asked.
+        let declared: u64 = 10 << 30;
+        let mut frame = vec![0u8];
+        let mut padded = [0u8; 64];
+        padded[..id.len()].copy_from_slice(id.as_bytes());
+        frame.extend_from_slice(&padded);
+        frame.extend_from_slice(&declared.to_le_bytes());
+        frame.extend_from_slice(&[7u8; 8]);
+        let mut pending = HashMap::new();
+        ws_stream_transfer::ws_stream_receive(&mut pending, "bob", &frame, |_k, _i| StreamExpect { ceiling, file_id: None });
+        let opened = pending.contains_key(&id);
+        drop(pending);
+        assert!(
+            ceiling <= send_limit && !opened,
+            "an asked holder opened a {declared}-byte stream (ceiling {ceiling}) before its header was judged; \
+             any header over {send_limit} is refused, so nothing larger can ever complete"
+        );
+    }
+
+    /// R2: the 34 MB rule holds only for honest senders: a server admin's
+    /// `max_file_size_mb` raises what every member's receive gate takes, push included.
+    #[test]
+    fn review_a_raised_server_limit_does_not_lift_the_send_limit() {
+        use crate::crdt::admin_lww::AdminLwwReg;
+        use crate::crdt::hlc::HlcTimestamp;
+        let mut state = ServerState::new("srv".into(), "S".into(), "owner".into());
+        state.settings.insert("max_file_size_mb".into(), AdminLwwReg::new("4096".into(), HlcTimestamp::zero(""), 0));
+        let states = HashMap::from([("srv".to_string(), state)]);
+        let over = file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+        assert!(
+            header_size_refused(&states, Some("srv"), over, false, 0, false).is_some(),
+            "a pushed header over the 34 MB send limit landed because an admin raised the server limit"
+        );
+        assert!(
+            header_size_refused(&states, Some("srv"), 4 << 30, false, 0, true).is_some(),
+            "an explicit pull of a 4 GiB file landed under a raised server limit"
         );
     }
 }

@@ -6,6 +6,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_peek_provider.dart';
@@ -192,5 +193,17 @@ void main() {
     expect(c.read(channelPeekProvider)['$_b:c2'], isNotNull, reason: 'a visible channel lost its peek');
     expect(c.read(channelPeekProvider)['$_a:c1'], isNotNull, reason: 'another server was judged by this update');
     expect(closed, ['$_b:c1']);
+  });
+
+  test('a peeked change routes to the peek cache only, never the saved rows (T5b)', () {
+    final c = _container(<String>[]);
+    final events = c.read(eventStreamProvider.notifier);
+    _peeked(c, _a, 'c1', land: events.debugDispatch);
+    final id = c.read(channelPeekProvider)['$_a:c1']!.rows.single.messageId!;
+    final saved = ChannelChatMessage(senderId: 'peer', text: 'kept', isMe: false, timestamp: DateTime.fromMillisecondsSinceEpoch(_t0), messageId: id);
+    c.read(channelChatProvider.notifier).state = {'$_a:c1': [saved]};
+    events.debugDispatch(network_api.NetworkEvent.channelPeekedChanged(serverId: _a, channelId: 'c1', messageId: id, deletedAt: _t0 + 1));
+    expect(c.read(channelPeekProvider)['$_a:c1']!.rows, isEmpty, reason: 'the peeked change never reached the peek cache');
+    expect(c.read(channelChatProvider)['$_a:c1']!.single.hiddenAt, isNull, reason: 'a peeked change reached a saved row sharing its id');
   });
 }

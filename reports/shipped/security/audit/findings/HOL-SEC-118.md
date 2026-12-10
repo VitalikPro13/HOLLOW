@@ -13,6 +13,7 @@ Boundary:    TB-2 (contacts), TB-3 (server members)
 Traces to:   phase B matrix channel A-CH05 (session 32)
 Attacker:    any device holding an Olm session with us
 Found:       2026-10-03 (matrix rebuild)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

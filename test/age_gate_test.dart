@@ -5,7 +5,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
@@ -15,10 +14,12 @@ import 'package:hollow/src/core/providers/system_notification_provider.dart';
 import 'package:hollow/src/core/services/push_notification_service.dart';
 import 'package:hollow/src/core/providers/gif_provider.dart';
 import 'package:hollow/src/core/providers/mention_preview_provider.dart';
+import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
+import 'package:hollow/src/rust/api/age_gate.dart' show AgeGateFfi;
 import 'package:hollow/src/rust/api/crdt.dart';
 import 'package:hollow/src/rust/api/identity.dart' as identity_api;
 import 'package:hollow/src/rust/api/network.dart';
@@ -39,6 +40,24 @@ import 'helpers/test_app.dart';
 class _Api implements RustLibApi {
   List<ServerFfi> servers = const [];
 
+  /// Answers to the gate reads, in the order the reads were made; null = pending.
+  final List<Completer<AgeGateFfi>> gateReads = [];
+  final List<Completer<List<String>>> hiddenReads = [];
+
+  @override
+  Future<AgeGateFfi> crateApiAgeGateAgeGateStatus() {
+    final c = Completer<AgeGateFfi>();
+    gateReads.add(c);
+    return c.future;
+  }
+
+  @override
+  Future<List<String>> crateApiAgeGateAgeHiddenServers() {
+    final c = Completer<List<String>>();
+    hiddenReads.add(c);
+    return c.future;
+  }
+
   @override
   Future<List<ServerFfi>> crateApiCrdtGetJoinedServers() async => servers;
 
@@ -46,19 +65,6 @@ class _Api implements RustLibApi {
   Future<List<ChannelFfi>> crateApiCrdtGetServerChannels(
           {required String serverId}) async =>
       const [];
-
-  final shareStarts = <String?>[];
-
-  @override
-  Future<void> crateApiShareShareStartFromRef({
-    required String rootHash,
-    required String keyHex,
-    required String saveDir,
-    required bool sequential,
-    String? serverId,
-    String? contextType,
-  }) async =>
-      shareStarts.add(serverId);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
@@ -77,11 +83,26 @@ class _Gate extends AgeGateNotifier {
   Future<void> load() async {}
 }
 
+/// A closed phone's gate whose load reads what Rust says now: [rustHidden].
+class _SettlingGate extends AgeGateNotifier {
+  _SettlingGate(this.initial);
+  final AgeGateState initial;
+  Set<String> rustHidden = const {};
+
+  @override
+  AgeGateState build() => initial;
+
+  @override
+  Future<void> load() async {
+    state = AgeGateState(allowedHere: false, hidden: rustHidden, held: state.held);
+  }
+}
+
 const _closed = AgeGateState(allowedHere: false, hidden: {'hidden'});
 const _open = AgeGateState(allowedHere: true);
 
 ServerFfi _server(String id, {bool nsfw = false}) => ServerFfi(
-    serverId: id, name: id, memberCount: 2, channelCount: 1, isNsfw: nsfw);
+    serverId: id, name: id, memberCount: 2, channelCount: 1, isNsfw: nsfw, heldOut: false, restoring: false);
 
 ProviderContainer _container(AgeGateState gate,
     {AgeGateMode mode = AgeGateMode.phoneRemote, List<Override> extra = const []}) {
@@ -89,6 +110,15 @@ ProviderContainer _container(AgeGateState gate,
     ageGateModeProvider.overrideWithValue(mode),
     ageGateProvider.overrideWith(() => _Gate(gate)),
     ...extra,
+  ]);
+  addTearDown(c.dispose);
+  return c;
+}
+
+ProviderContainer _settling(_SettlingGate gate) {
+  final c = ProviderContainer(overrides: [
+    ageGateModeProvider.overrideWithValue(AgeGateMode.phoneRemote),
+    ageGateProvider.overrideWith(() => gate),
   ]);
   addTearDown(c.dispose);
   return c;
@@ -125,6 +155,73 @@ void main() {
     final open = _container(_open, mode: AgeGateMode.desktop);
     open.read(serverListProvider.notifier).onServerCreated('new', 'Adult');
     expect(open.read(serverListProvider).keys, ['new']);
+  });
+
+  // b15-joinfix: a settle reaches Rust's list and the hidden set together, so the
+  // tile never waits for the next AgeGateChanged.
+  test('a server Rust lists after its settle shows at once on a closed phone',
+      () async {
+    final gate =
+        _SettlingGate(const AgeGateState(allowedHere: false, hidden: {'new'}));
+    final c = _settling(gate);
+    gate.rustHidden = const {};
+    _api.servers = [_server('new')];
+    await c.read(serverListProvider.notifier).onServerUpdated('new');
+    expect(c.read(serverListProvider).keys, ['new'],
+        reason: 'the stale hidden set kept a server Rust lists off the tab');
+
+    // Rust still hides it: the fresh read keeps it off, the flag too.
+    gate.rustHidden = const {'held'};
+    _api.servers = [_server('held'), _server('flagged', nsfw: true)];
+    await c.read(serverListProvider.notifier).onServerUpdated('held');
+    await c.read(serverListProvider.notifier).onServerUpdated('flagged');
+    expect(c.read(serverListProvider).keys, ['new']);
+  });
+
+  test('our join on a closed phone keeps its joining row until Rust lists it',
+      () async {
+    final gate =
+        _SettlingGate(const AgeGateState(allowedHere: false, hidden: {'new'}));
+    final c = _settling(gate);
+    c.read(pendingJoinsProvider.notifier).joining('new');
+    gate.rustHidden = const {};
+    _api.servers = [_server('new')];
+    applyServerJoined(c.read,
+        serverId: 'new', name: 'new', quiet: false, fromSibling: false);
+    expect(c.read(pendingJoinsProvider)['new']?.isJoining, isTrue,
+        reason: 'the row went before anything showed the server');
+    await pumpEventQueue();
+    expect(c.read(serverListProvider).keys, ['new']);
+    expect(c.read(pendingJoinsProvider), isEmpty,
+        reason: 'the listed server replaces its row');
+  });
+
+  test('an older gate read landing last never replaces a newer one', () async {
+    final c = ProviderContainer(overrides: [
+      ageGateModeProvider.overrideWithValue(AgeGateMode.phoneRemote),
+    ]);
+    addTearDown(c.dispose);
+    _api.gateReads.clear();
+    _api.hiddenReads.clear();
+    AgeGateFfi gate(bool allowed) => AgeGateFfi(
+        platform: 'ios', phonesAllow: allowed, localAllow: false, allowedHere: allowed, asked: false);
+    final notifier = c.read(ageGateProvider.notifier);
+    final older = notifier.load();
+    await pumpEventQueue();
+    final newer = notifier.load();
+    await pumpEventQueue();
+    // The newer read (our computer's OFF) answers first, the older one after it.
+    _api.gateReads[1].complete(gate(false));
+    await pumpEventQueue();
+    _api.hiddenReads.last.complete(['adult']);
+    await newer;
+    _api.gateReads[0].complete(gate(true));
+    await pumpEventQueue();
+    _api.hiddenReads.last.complete(const []);
+    await older;
+    expect(c.read(ageGateProvider).allowedHere, isFalse);
+    expect(c.read(ageGateProvider).hidden, {'adult'},
+        reason: 'a stale read put an 18+ server back');
   });
 
   test('a hidden server counts no unread and keeps no mention preview', () {
@@ -272,38 +369,6 @@ void main() {
     expect(lists(AgeGateMode.phoneRemote), isFalse);
     expect(lists(AgeGateMode.phoneLocal), isTrue);
     expect(lists(AgeGateMode.desktop), isTrue);
-  });
-
-  testWidgets("a hidden server's media is never pulled on its own", (tester) async {
-    // Both channels on screen: only the age gate may hold the hidden one back.
-    await pumpWith(tester, AgeGateMode.phoneRemote, _closed, const SizedBox(),
-        extra: [
-          channelsOnScreenProvider.overrideWithValue({
-            (serverId: 'hidden', channelId: 'ch'),
-            (serverId: 'shown', channelId: 'ch'),
-          }),
-        ]);
-    final container = ProviderScope.containerOf(
-        tester.element(find.byType(SizedBox).first));
-    final events = container.read(eventStreamProvider.notifier);
-    _api.shareStarts.clear();
-    for (final sid in ['hidden', 'shown']) {
-      events.debugDispatch(
-          NetworkEvent.messageSyncCompleted(serverId: sid, newMessageCount: 0));
-      events.debugDispatch(NetworkEvent.fileHeaderReceived(
-          fileId: 'f-$sid',
-          fileName: 'photo.webp',
-          sizeBytes: BigInt.from(1024),
-          isImage: true,
-          messageId: 'm-$sid',
-          senderId: 'poster',
-          serverId: sid,
-          channelId: 'ch',
-          shareRootHash: 'ab' * 32,
-          shareKeyHex: 'cd' * 16));
-      await tester.pump(const Duration(milliseconds: 100));
-    }
-    expect(_api.shareStarts, ['shown'], reason: 'control: a shown server pulls its small file');
   });
 
   testWidgets('a hidden server posts no unread from a live message',

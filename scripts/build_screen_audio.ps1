@@ -4,6 +4,12 @@
 
 $ErrorActionPreference = "Stop"
 
+# Visual Studio's cmake: Strawberry Perl's, first on the PC's PATH, cannot use
+# the Visual Studio generator.
+$cmake = 'cmake'
+$vsCmake = 'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+if (Test-Path $vsCmake) { $cmake = $vsCmake }
+
 $testAppDir = Join-Path $PSScriptRoot "..\packages\flutter_webrtc\test_apps\screen_audio_test"
 $buildDir = Join-Path $testAppDir "build"
 
@@ -18,11 +24,14 @@ try {
     # Configure if needed
     if (-not (Test-Path "CMakeCache.txt")) {
         Write-Host "Configuring CMake..." -ForegroundColor Yellow
-        cmake .. -G "Visual Studio 17 2022" -A x64
+        & $cmake .. -G "Visual Studio 17 2022" -A x64
+        if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: configure failed" -ForegroundColor Red; exit 1 }
     }
 
     Write-Host "Building Release..." -ForegroundColor Yellow
-    cmake --build . --config Release
+    & $cmake --build . --config Release
+    # A failed build leaves the previous exe in place: never report that one.
+    if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: build failed" -ForegroundColor Red; exit 1 }
 
     $exe = Join-Path $buildDir "Release\screen_audio_test.exe"
     if (Test-Path $exe) {

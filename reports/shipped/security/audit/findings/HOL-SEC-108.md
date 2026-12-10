@@ -11,6 +11,7 @@ Boundary:    TB-1 (relay)
 Traces to:   phase B re-check media A-MED-08; HOL-SEC-037 (call ids)
 Attacker:    P-01 the relay running its own identity
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

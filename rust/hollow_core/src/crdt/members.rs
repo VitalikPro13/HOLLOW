@@ -78,6 +78,29 @@ pub(crate) fn insert(events: &mut Vec<MemberEvent>, e: MemberEvent) -> bool {
     true
 }
 
+/// Whether `e` may join `events` at all (HOL-SEC-265), so no author can grow one record
+/// without bound. An admission inside a span lands only in an open one, at most
+/// `MAX_ADMITTERS_PER_SPAN` of them, and from an author already there only on a newer ask
+/// (a rejoin it admitted without seeing the leave, which a late leave turns into the next
+/// span's opener). A leave or removal only closes a span open at its clock: one closer
+/// per span. The very event already held passes, as a repeat.
+pub(crate) fn bounded(events: &[MemberEvent], e: &MemberEvent) -> bool {
+    if holds(events, e) {
+        return true;
+    }
+    let spans = derive(events);
+    let Some(holder) = spans.iter().find(|s| span_contains(s, e.at())) else {
+        return matches!(e, MemberEvent::Admit { .. });
+    };
+    if holder.until_ms != u64::MAX {
+        return false;
+    }
+    let MemberEvent::Admit { by, ask, .. } = e else { return true };
+    let inside: Vec<&MemberEvent> = events.iter().filter(|x| matches!(x, MemberEvent::Admit { .. }) && span_contains(holder, x.at())).collect();
+    inside.len() < super::limits::MAX_ADMITTERS_PER_SPAN
+        && !inside.iter().any(|x| matches!(x, MemberEvent::Admit { by: b, ask: a, .. } if b == by && a >= ask))
+}
+
 /// The spans `events` fold into: an admission opens a span only on an ask newer than every
 /// one that opened a span before and than the member's last own leave before it (HOL-SEC-092,
 /// F9); while open, it only records its author. A removal closes the open span but sets no

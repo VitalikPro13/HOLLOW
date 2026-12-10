@@ -16,6 +16,7 @@ Traces to:   C-25; candidate A29 (the DM typing half is HOL-SEC-062)
 Attacker:    P-01 relay replaying a recorded public frame; a compromised own device (stamps)
 Found:       2026-09-27 (design A inventories: dm_identity ReadMarkers and PersonalEmoteSync,
              server_mls PublicChannelRemoveReaction and PublicLinkPreviewSet)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

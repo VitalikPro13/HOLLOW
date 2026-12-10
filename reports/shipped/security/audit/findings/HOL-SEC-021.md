@@ -15,6 +15,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-17; candidate E10 (evidence crdt:S11); decision 2c
 Attacker:    P-06 admin with a modified client
 Found:       2026-09-26, phase B CRDT pass; confirmed by reading 2026-09-27
+Affected:    every release through 0.11.1
 ```
 
 ## Description

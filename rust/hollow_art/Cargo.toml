@@ -17,7 +17,7 @@
 
 [package]
 name = "hollow_art"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 publish = false
 
@@ -39,7 +39,7 @@ libwebp-sys2 = { version = "0.1", features = ["0_5", "0_6", "1_2", "demux", "mux
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Support credentials: the exact crate and version hollow_core pins, so the
 # shop signs blind with the implementation the app unblinds and verifies with.
-blind-rsa-signatures = "=0.17.2"
+blind-rsa-signatures = "=0.19.0"
 base64 = "0.22"
 
 [profile.release]

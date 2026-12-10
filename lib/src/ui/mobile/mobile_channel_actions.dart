@@ -190,15 +190,14 @@ class _ChannelActionsSheetState extends ConsumerState<_ChannelActionsSheet> {
               () => setState(() => _view = _SheetView.posting),
               trailing: _accessSummary(_posting, _postingLabels),
             ),
-          if (!channel.isPublic)
-            _closingRow(LucideIcons.userPlus, 'Temporary access', () {
-              showChannelGrantsDialog(
-                _host,
-                serverId: widget.serverId,
-                channelId: channel.channelId,
-                channelName: channel.name,
-              );
-            }),
+          _closingRow(LucideIcons.userPlus, 'Temporary access', () {
+            showChannelGrantsDialog(
+              _host,
+              serverId: widget.serverId,
+              channelId: channel.channelId,
+              channelName: channel.name,
+            );
+          }),
           const HollowDivider(),
           _closingRow(LucideIcons.trash2, 'Delete channel', _delete),
         ],

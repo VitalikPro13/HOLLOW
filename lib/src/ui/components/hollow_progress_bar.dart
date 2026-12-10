@@ -24,6 +24,9 @@ class HollowProgressBar extends StatelessWidget {
 
   static const double height = 4;
 
+  /// A short bar standing beside a line of text in place of a spinner.
+  static const double inlineWidth = 64;
+
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);

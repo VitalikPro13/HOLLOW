@@ -29,7 +29,12 @@ bool LicenseState::load_from_file(const std::string& path) {
         file.reset();
     }
     if (!file) {
-        if (stamp.exists) fprintf(stderr, "[license] Failed to parse %s\n", path.c_str());
+        // A members-only relay whose file broke must not open to everyone (HOL-SEC-220).
+        if (stamp.exists) {
+            refuse_unread();
+            fprintf(stderr, "[license] %s is there but does not read: every login is refused until it does\n",
+                    path.c_str());
+        }
         return false;
     }
     enabled = file->enabled;
@@ -41,47 +46,51 @@ bool LicenseState::load_from_file(const std::string& path) {
     return true;
 }
 
-LicenseResult LicenseState::validate_key(const std::string* key,
-                                          const std::string& peer_id) {
-    return validate(key, peer_id);
+LicenseResult LicenseState::validate_key(const std::string* key, const std::string& peer_id, SeatToken socket) {
+    return validate(key, peer_id, socket);
 }
 
-void LicenseState::release_key(const std::string& peer_id) {
-    release(peer_id);
+void LicenseState::release_seat(SeatToken socket) {
+    release(socket);
 }
 
-void LicenseState::try_reload(RelayState& state) {
-    if (file_path.empty()) return;
+bool LicenseState::try_reload(RelayState& state) {
+    if (file_path.empty()) return false;
 
     const FileStamp stamp = file_stamp(file_path);
-    if (!stamp.exists || stamp == last_stamp) return;
+    if (!stamp.exists || stamp == last_stamp) return false;
 
     // Judged once per change: the previous keys stay until the file reads.
     last_stamp = stamp;
-    std::vector<std::string> peers_to_kick;
+    Kicks sockets_to_kick;
     bool read = false;
     try {
         std::optional<std::string> text = read_text(file_path);
-        read = text && reload_text(*text, peers_to_kick);
+        read = text && reload_text(*text, sockets_to_kick);
     } catch (...) {
         read = false;
     }
     if (!read) {
-        fprintf(stderr, "[license] Failed to parse on reload, keeping the previous keys\n");
-        return;
+        fprintf(stderr, unread ? "[license] Still does not read on reload, every login stays refused\n"
+                               : "[license] Failed to parse on reload, keeping the previous keys\n");
+        return false;
     }
     // No logging of the revoked peer_ids (user-identifying).
 
     fprintf(stderr, "[license] Reloaded: %zu key(s), enabled=%s\n",
             keys.size(), enabled ? "true" : "false");
 
-    // Kick peers with revoked keys
-    for (auto& pid : peers_to_kick) {
-        auto it = state.peer_sockets.find(pid);
-        if (it != state.peer_sockets.end()) {
-            std::string err = R"({"type":"auth_failed","error":"invalid_license_key"})";
-            it->second->send(err, uWS::OpCode::TEXT);
-            it->second->end(1008, "license_revoked");
-        }
-    }
+    // Every socket a revoked key let in goes, fetch and guest sockets too, and with the
+    // gate turned on every socket the open gate let in. Each was still open (its close
+    // gives its seat back), so the lookup only guards a close one of these ends brought
+    // about. The 1008 ends each one's session too, so a relogin is judged afresh.
+    auto end = [&state](SeatToken token, const char* error, const char* reason) {
+        auto* ws = reinterpret_cast<SSLWebSocket*>(token);
+        if (!state.open_sockets.count(ws) || ws->getUserData()->closing) return;
+        ws->send(std::string(R"({"type":"auth_failed","error":")") + error + "\"}", uWS::OpCode::TEXT);
+        ws->end(1008, reason);
+    };
+    for (SeatToken token : sockets_to_kick.revoked) end(token, "invalid_license_key", "license_revoked");
+    for (SeatToken token : sockets_to_kick.keyless) end(token, "license_key_required", "license_required");
+    return true;
 }

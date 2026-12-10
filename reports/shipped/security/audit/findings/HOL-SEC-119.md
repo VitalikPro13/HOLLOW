@@ -14,6 +14,7 @@ Boundary:    TB-3 (server members)
 Traces to:   phase B re-check channel A-CH04 (suspicion S12, never carried), A-CH05
 Attacker:    any sender of a channel delete or reaction
 Found:       2026-09-26 (S12), confirmed 2026-10-03 (matrix rebuild)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

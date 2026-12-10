@@ -30,6 +30,7 @@ void main() {
     int totalSize = 1000,
     int firstPayload = 100,
     DateTime? now,
+    int? ceiling,
   }) =>
       rtcStreamOpen(open,
           id: id,
@@ -37,12 +38,13 @@ void main() {
           kind: kind,
           totalSize: totalSize,
           firstPayload: firstPayload,
-          now: now ?? _t0);
+          now: now ?? _t0,
+          ceiling: ceiling);
 
   group('ceiling', () {
     test('a stream declaring past the send limit is refused before it opens',
         () {
-      for (final kind in ['file', 'shard', 'share_chunk']) {
+      for (final kind in ['file', 'shard']) {
         final over = rtcStreamCeiling(kind) + 1;
         expect(openFirst({}, kind: kind, totalSize: over).refusal, isNotNull,
             reason: '$kind declaring $over bytes was opened');
@@ -50,7 +52,35 @@ void main() {
             reason: '$kind at its ceiling was refused');
       }
       expect(rtcStreamCeiling('file'), 34 * 1024 * 1024 + 16);
-      expect(rtcStreamCeiling('share_chunk'), 262144 + 16);
+    });
+
+    // HOL-SEC-270: a shard our pull asked for is held to the size its manifest
+    // names, which Rust tells the data channel lane.
+    test('a shard stream past the size Rust expects of it is refused', () {
+      expect(
+          openFirst({}, kind: 'shard', totalSize: 1301, ceiling: 1300).refusal,
+          isNotNull,
+          reason: 'a pinned shard past its manifest size was opened');
+      expect(
+          openFirst({}, kind: 'shard', totalSize: 1300, ceiling: 1300).refusal,
+          isNull);
+      final over = rtcStreamCeiling('shard') + 1;
+      expect(
+          openFirst({}, kind: 'shard', totalSize: over, ceiling: over).refusal,
+          isNotNull,
+          reason: 'a ceiling from Rust raised the shard send limit');
+    });
+
+    test('the data channel asks Rust for the size of every shard stream', () {
+      final src = File('lib/src/core/services/webrtc_service.dart')
+          .readAsStringSync()
+          .replaceAll('\r\n', '\n');
+      expect(
+          src.contains(
+              "ceiling: kind == 'shard' ? _shardStreamCeiling(id, sender) : null"),
+          isTrue,
+          reason: 'shard streams open without the bound their pull expects');
+      expect(src.contains('network_api.webrtcShardStreamCeiling('), isTrue);
     });
 
     test('a declared size with the top bit set is refused', () {
@@ -72,8 +102,6 @@ void main() {
       final bob = _Stream('bob', _t0);
       expect(rtcChunkVerdict(bob, 'mallory', 10), RtcChunk.drop,
           reason: "another peer's chunk was appended to bob's stream");
-      expect(rtcChunkVerdict(bob, 'bob#share', 10), RtcChunk.drop,
-          reason: "bob's Share channel extended his general stream");
       expect(rtcChunkVerdict(bob, 'bob', 10), RtcChunk.append);
       expect(rtcChunkVerdict(null, 'bob', 10), RtcChunk.drop);
     });
@@ -187,8 +215,6 @@ void main() {
       expect(rustConst('$node/file_handler.rs', 'AES_GCM_TAG'), kRtcGcmTag);
       expect(rustConst('$node/file_handler.rs', 'SHARD_HEADER_SLACK'),
           kRtcShardHeaderSlack);
-      expect(rustConst('$node/share_handler.rs', 'CHUNK_SIZE'),
-          kRtcShareChunkSize);
       expect(
           rustConst(
               '$node/ws_stream_transfer.rs', 'MAX_RECV_STREAMS_PER_SENDER'),
@@ -239,15 +265,9 @@ void main() {
     });
 
     test('a file or shard send rides only its own device\'s channel', () {
-      expect(rtcSendMayUseSibling('file'), isFalse);
-      expect(rtcSendMayUseSibling('shard'), isFalse);
-      expect(rtcSendMayUseSibling('share_chunk'), isTrue);
       final send = body('Future<void> sendFile(');
-      expect(
-          send,
-          contains('rtcSendMayUseSibling(kind)\n'
-              '        ? _openConnForIdentity(peerId, lane)\n'
-              '        : _openConnForDevice(peerId, lane);'));
+      expect(send, contains('final conn = _openConnForDevice(peerId);'));
+      expect(send, isNot(contains('_openConnForIdentity')));
       expect(body('_PeerConn? _openConnForDevice('),
           isNot(contains('resolveIdentity')));
     });
@@ -277,11 +297,6 @@ void main() {
             contains('return;'),
             reason: step);
       }
-      expect(
-          body('static String _streamSender(').contains(
-              "lane == _Lane.share ? '\$peerId#share' : peerId"),
-          isTrue,
-          reason: 'the sender key must name the lane');
     });
 
     test('sends hold a slot of their connection', () {

@@ -310,10 +310,9 @@ void main() {
         posting: 'admin',
         slowModeSecs: 30,
         mediaOnly: true,
-        isPublic: true,
       );
       expect(channelSummary(ch, grants: 2),
-          'Mod+ can see · Admin+ can post · Slow 30s · Media only · Public · '
+          'Mod+ can see · Admin+ can post · Slow 30s · Media only · '
           '2 members with temporary access');
     });
 

@@ -358,6 +358,10 @@ async fn handle_signal(
             }
         }
         MessageEnvelope::FwdIngestOffer { origin, sdp } => {
+            if let Some(why) = crate::node::sdp_gate::refusal(&sdp) {
+                hollow_log!("[HOLLOW-FWD] ingest offer from {sender} refused: {why}");
+                return;
+            }
             let key = stream_key(&origin);
             // The owner OR its delegated feeder may supply the ingest. This is the only
             // relaxation of the owner binding; everything else stays owner-only.
@@ -490,6 +494,10 @@ async fn handle_signal(
             }
         }
         MessageEnvelope::FwdEgressAnswer { origin, sdp } => {
+            if let Some(why) = crate::node::sdp_gate::refusal(&sdp) {
+                hollow_log!("[HOLLOW-FWD] egress answer from {sender} refused: {why}");
+                return;
+            }
             let key = stream_key(&origin);
             if let Some(leg) = streams.get(&key).and_then(|s| s.egress.get(&sender)) {
                 let _ = leg.cmd_tx.send(LegCmd::AcceptAnswer(sdp));

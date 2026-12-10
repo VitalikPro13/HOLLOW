@@ -210,4 +210,68 @@ void main() {
       expect(MicLevelCapture.rmsDbFromPcm16(view), closeTo(-6.02, 0.01));
     });
   });
+
+  group('the Settings threshold meter (#160)', () {
+    late List<String> meterEvents;
+    late FakeMic meterMic;
+
+    setUp(() {
+      meterEvents = [];
+      meterMic = FakeMic(meterEvents, closeDelay: Duration.zero);
+      listen = OverlayMic(
+        newCapture: () => MicLevelCapture(backend: () => mic),
+        newMeter: () => MicLevelCapture(backend: () => meterMic),
+        resumeDelay: Duration.zero,
+        log: (_) {},
+      );
+    });
+
+    test('a call yield waits until the meter has let the mic go', () async {
+      expect(await listen.openMeter(onLevel: (_) {}), isTrue);
+      expect(meterMic.isOpen, isTrue);
+      await listen.yieldToCall(OverlayMicHold.dmCall);
+      expect(meterMic.isOpen, isFalse);
+      expect(await listen.openMeter(onLevel: (_) {}), isFalse,
+          reason: 'the meter opened under a call');
+    });
+
+    test('a call yield landing while the meter opens keeps it shut',
+        () async {
+      final opening = listen.openMeter(onLevel: (_) {});
+      final yielding = listen.yieldToCall(OverlayMicHold.voiceChannel);
+      await yielding;
+      expect(await opening, isFalse);
+      await settle();
+      expect(meterMic.isOpen, isFalse,
+          reason: 'the meter opened after the call took the mic');
+    });
+
+    test('closing and reopening keeps listening off the mic', () async {
+      await listen.turnOn();
+      expect(listen.status.value.listening, isTrue);
+      expect(await listen.openMeter(onLevel: (_) {}), isTrue);
+      expect(listen.status.value.listening, isFalse);
+      final closing = listen.closeMeter();
+      final reopening = listen.openMeter(onLevel: (_) {});
+      await closing;
+      await reopening;
+      await settle();
+      expect(meterMic.isOpen, isTrue);
+      expect(listen.holds, contains(OverlayMicHold.thresholdMeter),
+          reason: 'the late close let go of the meter\'s hold');
+      expect(mic.isOpen, isFalse, reason: 'listening opened beside the meter');
+      await listen.closeMeter();
+      await settle();
+      expect(listen.status.value.listening, isTrue);
+    });
+
+    test('a stray release never opens listening beside the meter', () async {
+      await listen.turnOn();
+      expect(await listen.openMeter(onLevel: (_) {}), isTrue);
+      listen.release(OverlayMicHold.thresholdMeter);
+      await settle();
+      expect(mic.isOpen, isFalse);
+      await listen.closeMeter();
+    });
+  });
 }

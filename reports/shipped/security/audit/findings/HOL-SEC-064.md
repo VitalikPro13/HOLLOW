@@ -14,6 +14,7 @@ Boundary:    TB-1 (client <-> relay), TB-2 (stranger <-> person)
 Traces to:   C-24 (presence), C-25; candidate I4 (inbox half; the DM-room half is HOL-SEC-062)
 Attacker:    P-06 anyone holding a master id (profiles, member lists, friend requests, nicknames)
 Found:       2026-09-26 (phase B), re-confirmed 2026-09-27 in the design A inventory (B.3, B.5 item 4)
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

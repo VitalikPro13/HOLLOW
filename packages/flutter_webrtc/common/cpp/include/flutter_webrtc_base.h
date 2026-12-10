@@ -123,6 +123,10 @@ class FlutterWebRTCBase {
 
   virtual scoped_refptr<RTCMediaTrack> MediaTrackForId(const std::string& id);
 
+  // One of OUR local video tracks by id (a capture we made); null for a
+  // remote track, an audio track or an unknown id.
+  scoped_refptr<RTCVideoTrack> LocalVideoTrackForId(const std::string& id);
+
   std::string GenerateUUID();
 
   RTCPeerConnection* PeerConnectionForId(const std::string& id);

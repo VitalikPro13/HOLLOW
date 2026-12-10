@@ -132,4 +132,38 @@ void main() {
       expect(lines.single, contains('worstRaster=40.0ms'));
     });
   });
+
+  group('RssWatch', () {
+    const mb = 1024 * 1024;
+
+    test('one line at start, then one per step climbed past the mark', () {
+      final lines = <String>[];
+      final watch = RssWatch(sink: lines.add, stepMb: 64);
+      watch.sample(300 * mb);
+      expect(lines, ['[SENTINEL] rss 300MB at start']);
+
+      watch.sample(340 * mb);
+      watch.sample(363 * mb);
+      expect(lines, hasLength(1), reason: 'below the next step');
+
+      watch.sample(364 * mb);
+      expect(lines.last, '[SENTINEL] rss 364MB (+64MB since start)');
+
+      watch.sample(1000 * mb);
+      expect(lines.last, '[SENTINEL] rss 1000MB (+700MB since start)');
+      expect(lines, hasLength(3));
+    });
+
+    test('memory that holds or falls stays silent', () {
+      final lines = <String>[];
+      final watch = RssWatch(sink: lines.add, stepMb: 64);
+      watch.sample(500 * mb);
+      for (var i = 0; i < 100; i++) {
+        watch.sample((500 - i) * mb);
+      }
+      watch.sample(560 * mb);
+      expect(lines, hasLength(1),
+          reason: 'a fall then a climb back below mark + step is no news');
+    });
+  });
 }

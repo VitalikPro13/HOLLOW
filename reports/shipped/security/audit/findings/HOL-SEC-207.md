@@ -20,8 +20,8 @@ Attacker:    a member of the server with a modified client
 Found:       2026-11-16 (track t15-verify-probe, the w2-d follow-up "sign follows_leave
              into JoinAsk")
 Affected:    0.14.0
-Fix commit:  not committed (t15-verify-probe worktree)
-Disclosure:  with the next release's notes
+Fix commit:  82090231a
+Disclosure:  published with 0.14.1
 ```
 
 ## Description

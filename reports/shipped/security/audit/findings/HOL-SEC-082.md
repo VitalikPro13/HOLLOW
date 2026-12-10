@@ -14,6 +14,7 @@ Boundary:    TB-3 (own identity and its devices), TB-1 (relay)
 Traces to:   C-03, C-04; HOL-SEC-077 (design ID-1), HOL-SEC-078 (design ID-1R)
 Attacker:    someone holding a backup and its passphrase
 Found:       2026-10-02 (session 26, driving the backup-wait toggle on screen)
+Affected:    the official relay until Oct 2, 2026; no released client used it
 ```
 
 ## Description

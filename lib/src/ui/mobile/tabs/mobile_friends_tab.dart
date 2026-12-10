@@ -114,6 +114,7 @@ class _MobileFriendsTabState extends ConsumerState<MobileFriendsTab> {
     favFriends.sort((a, b) => favRank(a.peerId).compareTo(favRank(b.peerId)));
 
     final showRequests = _searchQuery.isEmpty;
+    final waiting = ref.watch(waitingFriendRequestsProvider) > 0;
     final friendsLoad = ref.watch(friendsLoadStateProvider);
     // Presence rides OUR relay link: while it is down every friend would read
     // "Offline", blaming them, so one note says it is us instead.
@@ -162,7 +163,7 @@ class _MobileFriendsTabState extends ConsumerState<MobileFriendsTab> {
             ),
           ),
 
-        if (showRequests && incoming.isNotEmpty) ...[
+        if (showRequests && (incoming.isNotEmpty || waiting)) ...[
           _sectionHeaderSliver('Received', incoming.length),
           SliverList.builder(
             itemCount: incoming.length,
@@ -172,6 +173,14 @@ class _MobileFriendsTabState extends ConsumerState<MobileFriendsTab> {
               isIncoming: true,
             ),
           ),
+          if (waiting)
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(HollowSpacing.lg, HollowSpacing.sm,
+                    HollowSpacing.lg, HollowSpacing.sm),
+                child: FriendRequestsWaitingNote(),
+              ),
+            ),
         ],
 
         if (showRequests && outgoing.isNotEmpty) ...[
@@ -562,48 +571,56 @@ class _PendingRowState extends ConsumerState<_PendingRow> {
             maxLines: 1, overflow: TextOverflow.ellipsis),
       ],
     );
-    // Larger Text: the buttons cannot share a phone's line with the name, so
-    // they wrap under it.
-    final stacked = MediaQuery.textScalerOf(context).scale(10) > 13;
+    final largeText = MediaQuery.textScalerOf(context).scale(10) > 13;
+    return LayoutBuilder(builder: (context, constraints) {
+      // Larger Text or a narrow row (a 320 px phone): the buttons cannot
+      // share the line with the name, so they wrap under it.
+      final stacked =
+          largeText || constraints.maxWidth < _kRequestActionsInlineWidth;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(
-        horizontal: HollowSpacing.lg, vertical: HollowSpacing.sm,
-      ),
-      child: Row(
-        crossAxisAlignment:
-            stacked ? CrossAxisAlignment.start : CrossAxisAlignment.center,
-        children: [
-          HollowAvatar(peerId: displayId, size: 40),
-          const SizedBox(width: HollowSpacing.md),
-          Expanded(
-            child: stacked
-                ? Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      info,
-                      const SizedBox(height: HollowSpacing.sm),
-                      Wrap(
-                        spacing: HollowSpacing.sm,
-                        runSpacing: HollowSpacing.sm,
-                        children: actions,
-                      ),
-                    ],
-                  )
-                : info,
-          ),
-          if (!stacked) ...[
-            const SizedBox(width: HollowSpacing.sm),
-            for (var i = 0; i < actions.length; i++) ...[
-              if (i > 0) const SizedBox(width: HollowSpacing.sm),
-              actions[i],
+      return Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: HollowSpacing.lg, vertical: HollowSpacing.sm,
+        ),
+        child: Row(
+          crossAxisAlignment:
+              stacked ? CrossAxisAlignment.start : CrossAxisAlignment.center,
+          children: [
+            HollowAvatar(peerId: displayId, size: 40),
+            const SizedBox(width: HollowSpacing.md),
+            Expanded(
+              child: stacked
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        info,
+                        const SizedBox(height: HollowSpacing.sm),
+                        Wrap(
+                          spacing: HollowSpacing.sm,
+                          runSpacing: HollowSpacing.sm,
+                          children: actions,
+                        ),
+                      ],
+                    )
+                  : info,
+            ),
+            if (!stacked) ...[
+              const SizedBox(width: HollowSpacing.sm),
+              for (var i = 0; i < actions.length; i++) ...[
+                if (i > 0) const SizedBox(width: HollowSpacing.sm),
+                actions[i],
+              ],
             ],
           ],
-        ],
-      ),
-    );
+        ),
+      );
+    });
   }
 }
+
+/// The narrowest row on which a request's Decline and Accept fit beside its
+/// name (they overflowed a 320 px phone by 13 px).
+const _kRequestActionsInlineWidth = 360.0;
 
 class _AddFriendSheet extends ConsumerStatefulWidget {
   const _AddFriendSheet();

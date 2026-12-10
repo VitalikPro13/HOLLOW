@@ -771,6 +771,7 @@ class _RequestsTabState extends ConsumerState<_RequestsTab> {
     final links = ref.watch(deviceLinkProvider);
     ref.watch(localNicknameProvider);
     final friends = ref.read(friendsProvider.notifier);
+    final waiting = ref.watch(waitingFriendRequestsProvider) > 0;
 
     Widget requestRow(FriendInfo req, {required bool incoming}) {
       // DISPLAY only: a request added by nickname can be keyed under a device
@@ -840,7 +841,7 @@ class _RequestsTabState extends ConsumerState<_RequestsTab> {
           .copyWith(bottom: HollowSpacing.lg),
       children: [
         const _ListLabel('Received'),
-        if (widget.incoming.isEmpty)
+        if (widget.incoming.isEmpty && !waiting)
           const Padding(
             padding: EdgeInsets.symmetric(vertical: HollowSpacing.xs),
             child: HollowEmptyState(title: 'No requests waiting', dense: true),
@@ -851,6 +852,11 @@ class _RequestsTabState extends ConsumerState<_RequestsTab> {
               key: ValueKey('in:${r.peerId}'),
               child: requestRow(r, incoming: true),
             ),
+        if (waiting)
+          const Padding(
+            padding: EdgeInsets.only(top: HollowSpacing.sm),
+            child: FriendRequestsWaitingNote(),
+          ),
         if (widget.outgoing.isNotEmpty) ...[
           const SizedBox(height: HollowSpacing.lg),
           const _ListLabel('Sent'),
@@ -861,6 +867,25 @@ class _RequestsTabState extends ConsumerState<_RequestsTab> {
             ),
         ],
       ],
+    );
+  }
+}
+
+/// Shown under the received requests while more wait for room: the pending
+/// requests are at their limit and the rest arrive once some are answered.
+const kFriendRequestsWaitingNote =
+    'More requests are waiting. Accept or decline some to make room for them.';
+
+/// [kFriendRequestsWaitingNote] in its quiet style; shared with the phone.
+class FriendRequestsWaitingNote extends StatelessWidget {
+  const FriendRequestsWaitingNote({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      kFriendRequestsWaitingNote,
+      style: HollowTypography.bodySmall
+          .copyWith(color: HollowTheme.of(context).textSecondary),
     );
   }
 }

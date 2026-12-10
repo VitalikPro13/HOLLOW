@@ -30,8 +30,7 @@ pub(crate) fn with_heard_routes<F: std::future::Future>(loop_: F) -> impl std::f
 }
 
 /// `peer`, whom no room shows us, spoke to us from `room`. Only a room where answering
-/// a stranger is the point (a server with a public channel, one we browse as a guest)
-/// should keep a way back, or a stranger who knows a member's id learns from the
+/// a stranger is the point (a server we are joining) should keep a way back, or a stranger who knows a member's id learns from the
 /// answer that it is there.
 pub(crate) fn note_heard(peer: &str, room: &str) {
     let _ = HEARD.try_with(|heard| {
@@ -46,13 +45,6 @@ pub(crate) fn note_heard(peer: &str, room: &str) {
 /// The room a hidden `peer` last spoke to us from.
 pub(crate) fn heard_room(peer: &str) -> Option<String> {
     HEARD.try_with(|heard| heard.borrow().get(peer).cloned()).ok().flatten()
-}
-
-/// The hidden peers we heard in `room`.
-pub(crate) fn heard_in(room: &str) -> Vec<String> {
-    HEARD
-        .try_with(|heard| heard.borrow().iter().filter(|(_, r)| r.as_str() == room).map(|(p, _)| p.clone()).collect())
-        .unwrap_or_default()
 }
 
 /// A new relay connection: who was in which room then says nothing now.

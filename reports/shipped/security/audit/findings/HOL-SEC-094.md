@@ -18,6 +18,7 @@ Boundary:    TB-1 (client to relay), TB-4 (server members)
 Traces to:   C-16; decision D6 (2026-10-02, "hidden channels must never show")
 Attacker:    none (an honest admin's order of actions), or P-05 admin
 Found:       2026-10-02 (phase B re-check, while checking D6)
+Affected:    every release with public channels through 0.11.1
 ```
 
 ## Description

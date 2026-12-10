@@ -1,10 +1,5 @@
-/// Dialogs pass, share / shop / large-file dialogs: each test pins a bug the
-/// pass fixed.
+/// Dialogs pass, shop dialogs: each test pins a bug the pass fixed.
 ///
-/// - Open a share link: a failed request for the file went invisible (the
-///   spinner kept running) and then blamed "nobody sharing"; it now returns to
-///   the field with the honest cause. A failed download start stays in the
-///   dialog instead of crashing the zone.
 /// - Imported pack: one primary, never a row of outlines.
 /// - Redeem: a lookup problem sits on the field.
 /// - Pack import failures read as a next step, never the Rust string.
@@ -18,58 +13,21 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart'
     show AnyhowException;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hollow/src/core/providers/connection_status_provider.dart';
-import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/core/providers/owned_art_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
-import 'package:hollow/src/rust/api/share.dart' as share_api;
 import 'package:hollow/src/rust/api/shop.dart' as shop_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
-import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_text_field.dart';
-import 'package:hollow/src/ui/components/large_file_share_dialog.dart';
-import 'package:hollow/src/ui/share/paste_link_dialog.dart';
 import 'package:hollow/src/ui/shop/hollowpack_import.dart';
 import 'package:hollow/src/ui/shop/owned_art_panel.dart';
 import 'package:hollow/src/ui/shop/redeem_code_dialog.dart';
 
 import '../helpers/test_app.dart';
 
-const _root = 'r00t';
-
 class _Api implements RustLibApi {
-  Object? openError;
-  Object? downloadError;
-  bool decodeFails = false;
   shop_api.RedeemLookup? lookup;
-
-  @override
-  Future<share_api.ShareLinkInfo> crateApiShareShareDecodeLink(
-      {required String link}) async {
-    if (decodeFails) throw AnyhowException('bad base32');
-    return const share_api.ShareLinkInfo(rootHash: _root, roomId: 'room');
-  }
-
-  @override
-  Future<void> crateApiShareShareOpenLink({required String link}) async {
-    if (openError != null) throw openError!;
-  }
-
-  @override
-  Future<void> crateApiShareShareStartDownload({
-    required String rootHash,
-    required String saveDir,
-    required String link,
-    required bool sequential,
-  }) async {
-    if (downloadError != null) throw downloadError!;
-  }
-
-  @override
-  Future<void> crateApiShareShareCancel({required String rootHash}) async {}
 
   @override
   Future<String?> crateApiStorageLoadSetting({required String key}) async =>
@@ -164,98 +122,7 @@ void main() {
   final api = _Api();
   setUpAll(() => RustLib.initMock(api: api));
   setUp(() {
-    api
-      ..openError = null
-      ..downloadError = null
-      ..decodeFails = false
-      ..lookup = null;
-  });
-
-  group('Open a share link', () {
-    Future<void> openWith(WidgetTester tester, String link,
-        {bool online = true, bool refused = false}) async {
-      await _pumpHost(tester, extra: [
-        overallConnectionProvider.overrideWithValue(online
-            ? OverallConnection.connected
-            : refused
-                ? OverallConnection.refused
-                : OverallConnection.offline),
-        if (refused)
-          relayLoginDenialProvider.overrideWith((_) => 'account_denied'),
-      ]);
-      unawaited(showHollowDialog<void>(
-          context: _host, builder: (_) => const PasteLinkDialog()));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), link);
-      await tester.tap(find.text('Open'));
-      await tester.pump();
-      await tester.pump();
-    }
-
-    testWidgets('a failed request returns to the field with its cause',
-        (tester) async {
-      api.openError = AnyhowException('relay not connected');
-      await openWith(tester, 'hollow://share/abc');
-
-      expect(find.text('Open'), findsOneWidget,
-          reason: 'back on the input step, not a spinner');
-      expect(_fieldError(tester), contains("can't reach the relay"));
-
-      // The countdown never runs on to blame the people sharing the file.
-      await tester.pump(const Duration(seconds: 11));
-      expect(find.textContaining('Nobody sharing'), findsNothing);
-      expect(_fieldError(tester), isNot(contains("isn't a share link")));
-    });
-
-    testWidgets('offline, the dialog blames our own link', (tester) async {
-      await openWith(tester, 'hollow://share/abc', online: false);
-      expect(find.text('Open'), findsOneWidget);
-      expect(_fieldError(tester),
-          "You're offline. Reconnect to fetch this file.");
-    });
-
-    testWidgets('refused, the dialog says the relay refused us, not offline',
-        (tester) async {
-      await openWith(tester, 'hollow://share/abc',
-          online: false, refused: true);
-      expect(_fieldError(tester),
-          'This relay refused your account. Switch relays to fetch this file.');
-    });
-
-    testWidgets('text that is not a link says so', (tester) async {
-      api.decodeFails = true;
-      await openWith(tester, 'hello');
-      expect(_fieldError(tester), "That isn't a share link");
-    });
-
-    testWidgets('a failed download start stays in the dialog', (tester) async {
-      api.downloadError = AnyhowException('relay not connected');
-      await openWith(tester, 'hollow://share/abc');
-      final container =
-          ProviderScope.containerOf(tester.element(find.byType(PasteLinkDialog)));
-      container
-          .read(shareTabProvider.notifier)
-          .handleShareManifestReady(_root, 'clip.mp4', 2048, 1);
-      await tester.pump();
-      await tester.pump();
-      expect(find.text('clip.mp4'), findsOneWidget);
-
-      await tester.tap(find.text('Download'));
-      await tester.pump();
-      await tester.pump();
-
-      expect(find.byType(PasteLinkDialog), findsOneWidget);
-      expect(find.textContaining("can't reach the relay"), findsOneWidget);
-      expect(container.read(shareTabProvider), isEmpty,
-          reason: 'the optimistic download row is rolled back');
-      expect(
-          container
-              .read(shareTabProvider.notifier)
-              .pendingManifests
-              .containsKey(_root),
-          isTrue,
-          reason: 'kept for a retry');
-    });
+    api.lookup = null;
   });
 
   testWidgets('an imported bundle offers ONE primary and no outlines',
@@ -360,17 +227,5 @@ void main() {
         'Its frame leaves Your art on this device.');
     expect(ownedKindsLeaveSentence(['frame', 'avatar', 'banner']),
         'Its frame, avatar and banner leave Your art on this device.');
-  });
-
-  testWidgets('the large-file question speaks plainly', (tester) async {
-    await _pumpHost(tester);
-    unawaited(confirmLargeFileShare(_host,
-        fileName: 'film.mkv', sizeBytes: 40 * 1024 * 1024));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('Heads up'), findsNothing);
-    expect(find.textContaining('STUN'), findsNothing);
-    expect(find.text("Don't send it"), findsOneWidget);
-    expect(find.text('Send as Share'), findsOneWidget);
-    expect(find.textContaining('Keep Hollow open'), findsOneWidget);
   });
 }

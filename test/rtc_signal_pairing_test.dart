@@ -83,7 +83,7 @@ void main() {
       }
       expect(
           body('_PeerConn? _pairSignal(')
-              .contains('pairRtcSignal(_connsFor(lane), peerId, connId, '
+              .contains('pairRtcSignal(_connections, peerId, connId, '
                   'resolveIdentity)'),
           isTrue);
       expect(src.contains('PendingRtcIce<RTCIceCandidate>'), isTrue);

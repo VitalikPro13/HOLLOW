@@ -13,6 +13,7 @@ Boundary:    TB-1 / TB-3
 Traces to:   phase B re-check crdt B-05 (second half)
 Attacker:    a member, a sibling, or anyone handing out a link
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

@@ -11,6 +11,7 @@ Boundary:    TB-4 (own devices)
 Traces to:   phase B re-check identity S14
 Attacker:    none (a stale sibling)
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

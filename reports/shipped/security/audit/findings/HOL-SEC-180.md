@@ -13,6 +13,7 @@ Boundary:    TB-1, TB-2
 Traces to:   HOL-SEC-053, HOL-SEC-068 (seal time orders cards)
 Attacker:    none needed
 Found:       2026-10-23 (wave g13, while proving the message-store track)
+Affected:    0.12.0 to 0.12.2
 ```
 
 ## Description

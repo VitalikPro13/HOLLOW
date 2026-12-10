@@ -15,6 +15,7 @@ Boundary:    TB-1 (client and relay), TB-3 (own identity and its devices)
 Traces to:   C-01, C-03; AR-15 (its inbox half); HOL-SEC-077
 Attacker:    P-08 (own removed device), P-09 (a holder of a backup file and its passphrase)
 Found:       2026-09-30 (design ID-1, left as its own item ID-1R)
+Affected:    the official relay and every relay build through 0.11.1
 ```
 
 ## Description

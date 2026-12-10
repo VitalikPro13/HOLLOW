@@ -2,7 +2,9 @@
 //! RSABSSA-SHA384-PSS-Deterministic over RSA-3072. The app compiles this file and
 //! the shop's `hollowpack` binary `#[path]`-includes it, because a second
 //! definition of the variant anywhere else would be a second protocol. Keys
-//! travel as PKCS#1 DER; the only dependency is the RFC 9474 crate.
+//! travel as DER (SPKI public, PKCS#8 secret; PKCS#1 also parses), and the
+//! bytes the issuer signed are never re-encoded. The only dependency is the
+//! RFC 9474 crate; `support_rsa_fixtures/` pins what its 0.17.2 made.
 
 // The issuing half (keygen, secret keys, blind_sign) belongs to the CLI; the app
 // compiles it, because this is one file, and never calls it.
@@ -25,7 +27,7 @@ pub const MODULUS_BITS: usize = 3072;
 /// modulus in bytes.
 pub const MODULUS_BYTES: usize = MODULUS_BITS / 8;
 
-/// A fresh issuing key pair, as (secret PKCS#1 DER, public PKCS#1 DER).
+/// A fresh issuing key pair, as (secret PKCS#8 DER, public SPKI DER).
 pub fn generate_issuing_key() -> Result<(Vec<u8>, Vec<u8>), String> {
     let kp = SupportKeyPair::generate(&mut DefaultRng, MODULUS_BITS)
         .map_err(|e| format!("RSA key generation failed: {e}"))?;
@@ -97,4 +99,114 @@ pub fn finalize(
 pub fn verify(pk: &SupportPublicKey, signature: &[u8], message: &[u8]) -> bool {
     signature.len() == MODULUS_BYTES
         && pk.verify(&Signature(signature.to_vec()), None, message).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blind_rsa_signatures::{BlindMessage, Secret};
+
+    /// Keys and signatures made by blind-rsa-signatures 0.17.2, the crate every
+    /// shipped app and the shop's stored listing keys were made with.
+    const V0172: &str = include_str!("support_rsa_fixtures/blind_rsa_0_17_2.json");
+
+    fn fixture() -> serde_json::Value {
+        serde_json::from_str(V0172).expect("fixture")
+    }
+
+    fn hx(v: &serde_json::Value, k: &str) -> Vec<u8> {
+        hex::decode(v[k].as_str().expect(k)).expect(k)
+    }
+
+    #[test]
+    fn keys_made_by_0_17_2_parse_and_encode_unchanged() {
+        let f = fixture();
+        let (pk_der, sk_der) = (hx(&f, "pk_der"), hx(&f, "sk_der"));
+        let pk = public_key_from_der(&pk_der).expect("0.17.2 public key");
+        let sk = secret_key_from_der(&sk_der).expect("0.17.2 secret key");
+        assert_eq!(pk.to_der().unwrap(), pk_der);
+        assert_eq!(sk.to_der().unwrap(), sk_der);
+        assert_eq!(sk.public_key().unwrap().to_der().unwrap(), pk_der);
+
+        // A key made today has the 0.17.2 shape: SPKI public, PKCS#8 secret,
+        // e = 65537, so a shipped app parses what the shop mints next.
+        let (new_sk, new_pk) = generate_issuing_key().expect("keygen");
+        assert_eq!(new_pk.len(), pk_der.len());
+        assert_eq!(new_pk[..32], pk_der[..32], "SPKI header and modulus length");
+        assert_eq!(new_pk[new_pk.len() - 5..], pk_der[pk_der.len() - 5..], "exponent");
+        assert_eq!(new_sk[4..23], sk_der[4..23], "PKCS#8 version, algorithm, key tag");
+        secret_key_from_der(&new_sk).expect("new secret key");
+        public_key_from_der(&new_pk).expect("new public key");
+    }
+
+    #[test]
+    fn blind_signatures_made_by_0_17_2_reproduce_byte_for_byte() {
+        let f = fixture();
+        let pk = public_key_from_der(&hx(&f, "pk_der")).unwrap();
+        let sk = secret_key_from_der(&hx(&f, "sk_der")).unwrap();
+        let samples = f["samples"].as_array().unwrap();
+        assert!(!samples.is_empty());
+        for s in samples {
+            let (message, blinded) = (hx(s, "message"), hx(s, "blinded"));
+            let (blind_sig, sig) = (hx(s, "blind_sig"), hx(s, "sig"));
+            // The shop's side: the RSA private operation is deterministic, so
+            // the same blinded message must give the same bytes.
+            assert_eq!(blind_sign(&sk, &blinded).unwrap(), blind_sig);
+            // The app's side: the 0.17.2 blinding state unblinds to the same
+            // signature, which verifies.
+            let state = BlindingResult {
+                blind_message: BlindMessage(blinded),
+                secret: Secret(hx(s, "unblinder")),
+                msg_randomizer: None,
+            };
+            assert_eq!(finalize(&pk, &state, &blind_sig, &message).unwrap(), sig);
+            assert!(verify(&pk, &sig, &message));
+        }
+    }
+
+    #[test]
+    fn verify_refuses_a_changed_signature_or_message() {
+        let f = fixture();
+        let pk = public_key_from_der(&hx(&f, "pk_der")).unwrap();
+        let s = &f["samples"][0];
+        let (message, sig) = (hx(s, "message"), hx(s, "sig"));
+        assert!(verify(&pk, &sig, &message));
+        let mut bad = sig.clone();
+        bad[100] ^= 1;
+        assert!(!verify(&pk, &bad, &message));
+        let mut other = message.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert!(!verify(&pk, &sig, &other));
+        assert!(!verify(&pk, &sig[..MODULUS_BYTES - 1], &message));
+        let mut long = sig.clone();
+        long.push(0);
+        assert!(!verify(&pk, &long, &message));
+        // Another sample's signature is not this message's.
+        assert!(!verify(&pk, &hx(&f["samples"][1], "sig"), &message));
+    }
+
+    #[test]
+    fn finalize_refuses_a_blind_signature_that_does_not_verify() {
+        let f = fixture();
+        let pk = public_key_from_der(&hx(&f, "pk_der")).unwrap();
+        let s = &f["samples"][0];
+        let state = BlindingResult {
+            blind_message: BlindMessage(hx(s, "blinded")),
+            secret: Secret(hx(s, "unblinder")),
+            msg_randomizer: None,
+        };
+        let mut blind_sig = hx(s, "blind_sig");
+        blind_sig[7] ^= 1;
+        assert!(finalize(&pk, &state, &blind_sig, &hx(s, "message")).is_err());
+        assert!(finalize(&pk, &state, &hx(s, "blind_sig")[1..], &hx(s, "message")).is_err());
+        let sk = secret_key_from_der(&hx(&f, "sk_der")).unwrap();
+        assert!(blind_sign(&sk, &hx(s, "blinded")[1..]).is_err());
+    }
+
+    #[test]
+    fn a_key_that_is_not_rsa_3072_is_refused() {
+        let kp = SupportKeyPair::generate(&mut DefaultRng, 2048).expect("keygen");
+        assert!(public_key_from_der(&kp.pk.to_der().unwrap()).is_err());
+        assert!(secret_key_from_der(&kp.sk.to_der().unwrap()).is_err());
+    }
 }

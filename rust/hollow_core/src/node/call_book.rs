@@ -66,14 +66,24 @@ impl CallBook {
             .retain(|_, r| r.answered.is_some() || r.at.elapsed() < UNANSWERED_TTL);
     }
 
-    /// `device` rang us for `call_id`.
-    pub(crate) fn note_incoming(&mut self, call_id: &str, device: &str) {
+    /// `device` rang us for `call_id`. False when another device already holds
+    /// that call id: a second invite must never re-point where the call's answers go.
+    #[must_use]
+    pub(crate) fn note_incoming(&mut self, call_id: &str, device: &str) -> bool {
+        if let Some((held, at)) = self.incoming.get_mut(call_id) {
+            if held != device {
+                return false;
+            }
+            *at = Instant::now();
+            return true;
+        }
         if self.incoming.len() >= MAX_RINGS
             && let Some(oldest) = self.incoming.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone())
         {
             self.incoming.remove(&oldest);
         }
         self.incoming.insert(call_id.to_string(), (device.to_string(), Instant::now()));
+        true
     }
 
     /// The device that rang us for `call_id`.
@@ -295,12 +305,23 @@ mod tests {
     #[test]
     fn an_answer_goes_back_to_the_device_that_rang() {
         let mut book = CallBook::default();
-        book.note_incoming("c1", "caller-d2");
+        assert!(book.note_incoming("c1", "caller-d2"));
         assert_eq!(book.caller_device("c1"), Some("caller-d2"));
         assert!(book.is_call_device("c1", "caller-d2"));
         assert!(!book.is_call_device("c1", "caller-d1"), "the caller's sibling is not in this call");
         book.forget_incoming("c1");
         assert_eq!(book.caller_device("c1"), None);
+    }
+
+    #[test]
+    fn a_second_device_never_takes_over_a_call_id_that_rang_us() {
+        let mut book = CallBook::default();
+        assert!(book.note_incoming("c1", "caller-d1"));
+        assert!(!book.note_incoming("c1", "caller-d2"), "another device's invite for a held call");
+        assert_eq!(book.caller_device("c1"), Some("caller-d1"));
+        assert!(book.note_incoming("c1", "caller-d1"), "the same device again is the same call");
+        book.forget_incoming("c1");
+        assert!(book.note_incoming("c1", "caller-d2"), "a call id nobody holds is free");
     }
 
     #[test]

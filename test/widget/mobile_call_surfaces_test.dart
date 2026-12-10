@@ -14,11 +14,20 @@ import 'package:hollow/src/core/providers/call_records_provider.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
+import 'package:hollow/src/core/providers/link_health_provider.dart';
+import 'package:hollow/src/core/providers/lost_call_provider.dart';
+import 'package:hollow/src/core/providers/media_route_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/status_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
+import 'package:hollow/src/core/services/link_resilience.dart';
+import 'package:hollow/src/core/services/os_call_service.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
+import 'package:hollow/src/ui/components/call_duration_text.dart';
+import 'package:hollow/src/ui/components/drop_when_tight.dart';
+import 'package:hollow/src/ui/components/hollow_badge.dart';
+import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/chat/message_row.dart';
 import 'package:hollow/src/ui/dialogs/incoming_call_dialog.dart';
 import 'package:hollow/src/ui/mobile/mobile_call_chrome.dart';
@@ -37,8 +46,9 @@ Future<ProviderContainer> _pump(
   Widget child, {
   List<Override> extra = const [],
   Widget Function(BuildContext, Widget?)? builder,
+  Size size = const Size(390, 844),
 }) async {
-  tester.view.physicalSize = const Size(390, 844);
+  tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
   addTearDown(() {
     tester.view.resetPhysicalSize();
@@ -151,8 +161,8 @@ void main() {
       expect(_semantic('Leave the call'), findsNothing);
     });
 
-    testWidgets('floating on the shell, outside any Scaffold, its text '
-        'carries no fallback underline', (tester) async {
+    testWidgets('outside any Scaffold, its text carries no fallback '
+        'underline', (tester) async {
       await _pump(
         tester,
         const Stack(children: [MobileMinimisedCall()]),
@@ -165,8 +175,8 @@ void main() {
                 startedAt: DateTime.now(),
               ))),
         ],
-        // The shell's stack sits outside any Scaffold, so the app's fallback
-        // text style (yellow double underline) is what reaches the bar.
+        // Outside any Scaffold the app's fallback text style (a yellow
+        // double underline) is what reaches the bar.
         builder: (context, child) => Stack(children: [
           child!,
           const MobileMinimisedCall(),
@@ -187,6 +197,163 @@ void main() {
       await _pump(tester, const Stack(children: [MobileMinimisedCall()]));
       expect(find.byType(DecoratedBox), findsNothing);
     });
+  });
+
+  group('the minimised call says what the link is doing', () {
+    Finder inBar(Finder f) =>
+        find.descendant(of: find.byType(MobileMinimisedCall), matching: f);
+    // What the bar says aloud: only the words it shows (a shed or dropped
+    // form stays in the tree, unpainted and unread).
+    Finder said(String words) =>
+        find.bySemanticsLabel(RegExp(RegExp.escape(words)));
+    // A dropped word stays in the tree, laid out but never painted.
+    bool wordShows(WidgetTester tester) => tester
+        .renderObject<RenderDropWhenTight>(inBar(find.byType(DropWhenTight)))
+        .showsExtra;
+
+    testWidgets('a healthy DM call shows the timer, never its route',
+        (tester) async {
+      final c = await _pump(
+        tester,
+        const Stack(children: [MobileMinimisedCall()]),
+        extra: [callProvider.overrideWith(() => _InCall(_live()))],
+      );
+      for (final route in MediaRoute.values) {
+        c.read(callMediaRouteProvider.notifier).set(route);
+        await tester.pump();
+        expect(inBar(find.byType(CallDurationText)), findsOneWidget);
+        expect(inBar(find.byType(HollowBadge)), findsNothing,
+            reason: 'no Direct or Relayed on the bar (Vitalik, Nov 25)');
+      }
+    });
+
+    testWidgets('a link in trouble shows its state, and the route goes',
+        (tester) async {
+      final c = await _pump(
+        tester,
+        const Stack(children: [MobileMinimisedCall()]),
+        extra: [callProvider.overrideWith(() => _InCall(_live()))],
+      );
+      c.read(callMediaRouteProvider.notifier).set(MediaRoute.direct);
+      c.read(callLinkHealthProvider.notifier)
+          .set(const LinkHealthSnapshot(health: LinkHealth.reconnecting));
+      await tester.pump();
+      expect(said('Reconnecting'), findsOneWidget);
+      expect(wordShows(tester), isTrue, reason: 'trouble is never dropped');
+      expect(said('Direct'), findsNothing);
+
+      c.read(callLinkHealthProvider.notifier).clear();
+      await tester.pump();
+      expect(said('Reconnecting'), findsNothing);
+      expect(inBar(find.byType(HollowBadge)), findsNothing);
+      expect(inBar(find.byType(CallDurationText)), findsOneWidget);
+    });
+
+    for (final (status, word) in [
+      (CallStatus.ringing, 'Calling'),
+      (CallStatus.connecting, 'Connecting'),
+    ]) {
+      testWidgets('$word says nothing more', (tester) async {
+        final c = await _pump(
+          tester,
+          const Stack(children: [MobileMinimisedCall()]),
+          extra: [
+            callProvider.overrideWith(() => _InCall(CallState(
+                  status: status,
+                  peerId: kFriendPeerId1,
+                  callId: 'c1',
+                  direction: CallDirection.outgoing,
+                ))),
+          ],
+        );
+        c.read(callMediaRouteProvider.notifier).set(MediaRoute.relayed);
+        c.read(callLinkHealthProvider.notifier)
+            .set(const LinkHealthSnapshot(health: LinkHealth.reconnecting));
+        await tester.pump();
+        expect(inBar(find.text(word)), findsOneWidget);
+        expect(inBar(find.byType(HollowBadge)), findsNothing);
+      });
+    }
+
+    testWidgets('a room never says its route', (tester) async {
+      final c = await _pump(
+        tester,
+        const Stack(children: [MobileMinimisedCall()]),
+        extra: [voiceChannelProvider.overrideWith(() => _Room(_inRoom()))],
+      );
+      c.read(vcMediaRouteProvider.notifier)
+        ..setFor('dev-a', MediaRoute.direct)
+        ..setFor('dev-b', MediaRoute.relayed);
+      await tester.pump();
+      expect(said('Partly relayed'), findsNothing);
+      expect(said('Direct'), findsNothing);
+      expect(inBar(find.byType(HollowBadge)), findsNothing);
+      expect(inBar(find.byType(CallDurationText)), findsOneWidget);
+    });
+
+    testWidgets('a room shows trouble only when every leg is in it',
+        (tester) async {
+      final c = await _pump(
+        tester,
+        const Stack(children: [MobileMinimisedCall()]),
+        extra: [voiceChannelProvider.overrideWith(() => _Room(_inRoom()))],
+      );
+      final health = c.read(vcLinkHealthProvider.notifier);
+      c.read(vcMediaRouteProvider.notifier).setFor('dev-a', MediaRoute.direct);
+      health.setFor('dev-a',
+          const LinkHealthSnapshot(health: LinkHealth.reconnecting));
+      await tester.pump();
+      expect(said('Reconnecting'), findsNothing,
+          reason: "one member's bad leg is that member's, not the room's");
+      expect(inBar(find.byType(HollowBadge)), findsNothing);
+
+      health.setFor(
+          'dev-b', const LinkHealthSnapshot(health: LinkHealth.unstable));
+      await tester.pump();
+      expect(said('Unstable connection'), findsOneWidget,
+          reason: 'the mildest state every leg shares');
+
+      health.setFor(
+          'dev-b', const LinkHealthSnapshot(health: LinkHealth.reconnecting));
+      await tester.pump();
+      expect(said('Reconnecting'), findsOneWidget);
+    });
+
+  });
+
+  testWidgets('a toast keeps clear of the bar and its Connection lost countdown',
+      (tester) async {
+    const message = 'The connection was lost and the call ended.';
+    final c = await _pump(
+      tester,
+      // The shell: the bar docks right above the 56 px nav bar, where a
+      // phone toast rests.
+      const Column(children: [
+        Expanded(child: SizedBox.expand()),
+        MobileMinimisedCall(),
+        SizedBox(height: 56),
+      ]),
+    );
+    c.read(lostCallProvider.notifier)
+        .show(callId: 'c1', peerMaster: kFriendPeerId1);
+    await tester.pump();
+    expect(find.text('Connection lost'), findsOneWidget);
+    HollowToast.show(
+      _nav.currentContext!,
+      message,
+      type: HollowToastType.error,
+      duration: const Duration(seconds: 15),
+      overlayState: _nav.currentState!.overlay,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final toast = tester.getRect(find
+        .ancestor(of: find.text(message), matching: find.byType(Container))
+        .first);
+    final bar = tester.getRect(find.byType(MobileMinimisedCall));
+    expect(toast.overlaps(bar), isFalse, reason: 'toast $toast, bar $bar');
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pump(const Duration(milliseconds: 300));
   });
 
   group('incoming', () {
@@ -527,6 +694,100 @@ void main() {
       );
     });
   });
+
+  // #154, Vitalik Nov 21: while the OS holds the call (a carrier call took
+  // it), opening the call screen only shows it; only the person's explicit
+  // Unmute or Undeafen asks the OS to resume.
+  group('a call the OS holds', () {
+    testWidgets('opening it only shows it; Unmute asks the OS to resume',
+        (tester) async {
+      final held = _HeldOsCall();
+      final call = _InCall(CallState(
+        status: CallStatus.active,
+        peerId: kFriendPeerId1,
+        callId: 'c1',
+        direction: CallDirection.outgoing,
+        startedAt: DateTime.now(),
+        isMuted: true,
+        isDeafened: true,
+      ));
+      await _pump(
+        tester,
+        const Stack(children: [MobileMinimisedCall()]),
+        extra: [
+          callProvider.overrideWith(() => call),
+          osCallServiceProvider.overrideWithValue(held),
+        ],
+      );
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^Open the call with')));
+      await tester.pumpAndSettle();
+      expect(find.byType(MobileCallScreen), findsOneWidget);
+      expect(held.unholdAsks, 0, reason: 'opening the screen resumes nothing');
+
+      await tester.tap(_semantic('Unmute'));
+      await tester.pump();
+      expect(held.unholdAsks, 1);
+      await tester.tap(_semantic('Undeafen'));
+      await tester.pump();
+      expect(held.unholdAsks, 2);
+      expect(call.state.isMuted && call.state.isDeafened, isTrue,
+          reason: 'the OS decides; nothing changes here');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('opening a held room only shows it', (tester) async {
+      final held = _HeldOsCall();
+      final room = _Room(const VoiceChannelState(
+        currentServerId: 's1',
+        currentChannelId: 'v1',
+        currentChannelName: 'Jam room',
+        isMuted: true,
+        isDeafened: true,
+      ));
+      await _pump(
+        tester,
+        const Stack(children: [MobileMinimisedCall()]),
+        extra: [
+          voiceChannelProvider.overrideWith(() => room),
+          osCallServiceProvider.overrideWithValue(held),
+        ],
+      );
+      await tester.tap(_semantic('Open the room Jam room'));
+      await tester.pumpAndSettle();
+      expect(find.byType(MobileVoiceChannelRoute), findsOneWidget);
+      expect(held.unholdAsks, 0, reason: 'opening the room resumes nothing');
+      await tester.tap(_semantic('Undeafen'));
+      await tester.pump();
+      expect(held.unholdAsks, 1);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+}
+
+/// An OS call service whose call the OS holds; counts the resume asks.
+class _HeldOsCall extends OsCallService {
+  int unholdAsks = 0;
+  _HeldOsCall() : super(_noRead, _NoNative());
+
+  @override
+  bool get held => true;
+
+  @override
+  void requestUnhold() => unholdAsks++;
+}
+
+T _noRead<T>(ProviderListenable<T> provider) =>
+    throw UnimplementedError('not read in this test');
+
+class _NoNative implements OsCallChannel {
+  @override
+  Future<Object?> invoke(String method, [Map<String, Object?>? args]) async =>
+      null;
+
+  @override
+  void setHandler(
+      Future<Object?> Function(String method, Map<Object?, Object?> args)?
+          handler) {}
 }
 
 class _InCall extends CallNotifier {
@@ -572,6 +833,27 @@ class _Room extends VoiceChannelNotifier {
     leaves++;
   }
 }
+
+CallState _live() => CallState(
+      status: CallStatus.active,
+      peerId: kFriendPeerId1,
+      callId: 'c1',
+      direction: CallDirection.outgoing,
+      startedAt: DateTime.now().subtract(const Duration(minutes: 12)),
+    );
+
+/// A room with us and two other members' devices.
+VoiceChannelState _inRoom({String name = 'Jam room'}) => VoiceChannelState(
+      currentServerId: 's1',
+      currentChannelId: 'v1',
+      currentChannelName: name,
+      joinedAt: DateTime.now().subtract(const Duration(minutes: 3)),
+      participants: const {
+        's1': {
+          'v1': {kLocalPeerId, 'dev-a', 'dev-b'},
+        },
+      },
+    );
 
 /// The relay status feed polls on a timer; nothing here needs it.
 class _QuietStatus extends StatusNotifier {

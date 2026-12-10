@@ -23,6 +23,7 @@ getrandom = "0.3"
 hex = "0.4"
 base64 = "0.22"
 sha2 = "0.10"
+serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 ureq = "2"
 # relay-feed / feed-sign --feed relay open every relay tarball before signing.

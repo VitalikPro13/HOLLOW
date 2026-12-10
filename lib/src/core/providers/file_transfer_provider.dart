@@ -1,17 +1,18 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
+import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
-import 'package:hollow/src/rust/api/share.dart' as share_api;
 import 'package:path/path.dart' as p;
 
 import '../services/at_rest.dart';
 import '../services/video_thumbnail_service.dart';
 import 'channel_provider.dart';
+import 'settings_provider.dart' show isGenuineVoiceNote;
 
 /// Why the bytes of a file are not here yet, as Rust's pending-ask walk sees it.
 ///
@@ -115,12 +116,6 @@ class FileTransferState {
   /// for the vault-stored video at `videoThumb.cid`, so the UI draws a play button.
   final network_api.VideoThumbRef? videoThumb;
 
-  /// Share root hash — set for share-backed files (>34 MB channel files).
-  final String? shareRootHash;
-
-  /// Number of active seeders — updated from ShareProgress events.
-  final int? seeders;
-
   /// Declined by the auto-download gate (issue #41). While true, progress from
   /// ANY byte source is ignored: the sender pushes regardless and the bytes are
   /// discarded, so the bubble must keep its Download button, not a spinner.
@@ -147,8 +142,6 @@ class FileTransferState {
     this.width,
     this.height,
     this.videoThumb,
-    this.shareRootHash,
-    this.seeders,
     this.declined = false,
     this.availability,
   });
@@ -167,7 +160,6 @@ class FileTransferState {
     String? error,
     String? diskPath,
     network_api.VideoThumbRef? videoThumb,
-    int? seeders,
     bool? declined,
     FileAvailabilityState? availability,
     bool clearAvailability = false,
@@ -189,8 +181,6 @@ class FileTransferState {
       width: width,
       height: height,
       videoThumb: videoThumb ?? this.videoThumb,
-      shareRootHash: shareRootHash,
-      seeders: seeders ?? this.seeders,
       declined: declined ?? this.declined,
       availability: clearAvailability
           ? null
@@ -199,40 +189,10 @@ class FileTransferState {
   }
 }
 
-/// Context for a pending share-backed file send. Stored until ShareCreated
-/// fires, then the FileHeader is sent with share_ref.
-class _PendingShareSend {
-  /// DM target (null for channel sends).
-  final String? peerId;
-  final String? serverId;
-  final String? channelId;
-  final String messageText;
-  final String fileName;
-  final String messageId;
-  final String filePath;
-  final bool isVideo;
-  final VideoThumbnailResult? videoThumb;
-  final String? album;
-  _PendingShareSend({
-    this.peerId,
-    this.serverId,
-    this.channelId,
-    required this.messageText,
-    required this.fileName,
-    required this.messageId,
-    required this.filePath,
-    required this.isVideo,
-    this.videoThumb,
-    this.album,
-  });
-}
-
 /// Tracks active file transfers.
 class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   @override
   Map<String, FileTransferState> build() => {};
-
-  final Map<String, _PendingShareSend> _pendingShareSends = {};
 
   /// Video file extensions handled by the Phase 6.75 video preview path.
   static const _videoExtensions = {'mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'};
@@ -242,7 +202,10 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// flag exempting it from the receiver's auto-download gate (the wire name is
   /// the recorder's temp basename, so Rust can't tell). [album] is the id every
   /// item of one album shares, null for a lone file.
-  Future<void> sendFile({
+  ///
+  /// Returns true only once nothing will read [filePath] again, so the caller
+  /// may delete it; false (not read yet, or the send failed) means keep it.
+  Future<bool> sendFile({
     String? peerId,
     String? serverId,
     String? channelId,
@@ -255,6 +218,17 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   }) async {
     final parts = filePath.replaceAll('\\', '/').split('/');
     final fileName = parts.isNotEmpty ? parts.last : 'file';
+
+    // The backstop for any caller that skipped the composer's admit step: no
+    // lane carries a file over the limit. A file that cannot be stat'ed fails
+    // below, as before.
+    int? size;
+    try {
+      size = await File(filePath).length();
+    } catch (_) {}
+    if (size != null && fileTooLargeToSend(size)) {
+      throw FriendlyException(fileTooLargeNotice(fileName));
+    }
 
     final updated = Map<String, FileTransferState>.from(state);
     updated[messageId] = FileTransferState(
@@ -273,11 +247,18 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     final restricted =
         channelId != null &&
         (ref.read(channelListProvider)[channelId]?.usesSubgroup ?? false);
+    // A genuine voice note is never vaulted either: its sender keeps it whole
+    // and members pull it from there (Rust `is_voice_note_exempt`, the same
+    // test), and nothing plays a voice note from the vault (#181).
+    final voiceNote = size != null &&
+        isGenuineVoiceNote(
+            voice: isVoice, name: fileName, ext: ext, sizeBytes: size);
     final isVaultMode =
         serverId != null &&
         channelId != null &&
         memberCount >= 6 &&
-        !restricted;
+        !restricted &&
+        !voiceNote;
 
     // Pre-extract a thumbnail for ALL video files so the FileHeader can carry the
     // SOURCE pixel dimensions and receivers size the bubble without their own
@@ -295,38 +276,6 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     }
 
     try {
-      // Large files (>34 MB): host as a hidden Hollow Share for chunked P2P
-      // delivery, then send the FileHeader with share_ref. The caller already
-      // showed the >34 MB confirmation, so an oversized file is never rejected here.
-      final fileSize = File(filePath).lengthSync();
-      const maxDirectSize = 34 * 1024 * 1024;
-      if (fileSize > maxDirectSize) {
-        debugPrint(
-          '[HOLLOW] File >34 MB ($fileSize bytes) — creating hidden Share',
-        );
-        _pendingShareSends[filePath] = _PendingShareSend(
-          peerId: peerId,
-          serverId: serverId,
-          channelId: channelId,
-          messageText: messageText,
-          fileName: fileName,
-          messageId: messageId,
-          filePath: filePath,
-          isVideo: isVideo,
-          videoThumb: videoThumb,
-          album: album,
-        );
-        try {
-          // A photo or video is shared from a copy without its location and
-          // camera details; one that cannot be cleaned throws here.
-          await share_api.shareCreateForSend(sourcePath: filePath);
-        } catch (_) {
-          _pendingShareSends.remove(filePath);
-          rethrow;
-        }
-        return;
-      }
-
       if (isVideo && isVaultMode) {
         await _sendVaultVideo(
           serverId: serverId,
@@ -339,11 +288,11 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
           preExtractedThumb: videoThumb,
           album: album,
         );
-        return;
+        return false;
       }
 
       // Default path: P2P streaming for everything else.
-      await network_api.sendFile(
+      final read = await network_api.sendFile(
         peerId: peerId,
         serverId: serverId,
         channelId: channelId,
@@ -384,6 +333,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
           debugPrint('[HOLLOW] Vault upload failed (P2P still ok): $e');
         }
       }
+      return read;
     } catch (e) {
       final err = Map<String, FileTransferState>.from(state);
       err[messageId] = FileTransferState(
@@ -395,6 +345,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         error: e.toString(),
       );
       state = err;
+      return false;
     }
   }
 
@@ -478,6 +429,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     await stage.create(recursive: true);
     final tempDir = await stage.createTemp('vthumb_');
     final thumbPath = p.join(tempDir.path, '$messageId.${thumb.posterExt}');
+    // A poster the node has not read yet stays for it; the next launch clears it.
+    var keepPoster = false;
     try {
       await AtRest.write(thumbPath, thumb.posterBytes);
 
@@ -493,7 +446,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       // Send the thumbnail through the image P2P path with the link. Pass the
       // SOURCE VIDEO dimensions through override_width/height: the .webp's own
       // size is the scaled-down one, not what the bubble should size to.
-      await network_api.sendFile(
+      keepPoster = !await network_api.sendFile(
         peerId: null,
         serverId: serverId,
         channelId: channelId,
@@ -520,60 +473,16 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         '[HOLLOW] Vault video sent: cid=$contentId thumb=${thumb.posterBytes.length} bytes',
       );
     } finally {
-      // Through AtRest first, so the file's key row goes with it.
-      try {
-        await AtRest.remove(thumbPath);
-      } catch (_) {}
-      try {
-        await tempDir.delete(recursive: true);
-      } catch (_) {}
+      if (!keepPoster) {
+        // Through AtRest first, so the file's key row goes with it.
+        try {
+          await AtRest.remove(thumbPath);
+        } catch (_) {}
+        try {
+          await tempDir.delete(recursive: true);
+        } catch (_) {}
+      }
     }
-  }
-
-  /// Called when a ShareCreated event fires — if this share was triggered by a
-  /// large file send, send the FileHeader with share_ref via the normal file path.
-  void onShareCreatedForFile(String link, String fileName, String rootHash) {
-    final matchKey = _pendingShareSends.keys.cast<String?>().firstWhere(
-      (k) => k != null && k.endsWith(fileName),
-      orElse: () => null,
-    );
-    if (matchKey == null) return;
-    final ctx = _pendingShareSends.remove(matchKey)!;
-    debugPrint(
-      '[HOLLOW] Share ready for large file — sending FileHeader with share_ref',
-    );
-
-    final info = share_api.shareDecodeLink(link: link);
-    info
-        .then((decoded) async {
-          final keyHex = _extractKeyHexFromLink(link);
-          await network_api.sendFile(
-            peerId: ctx.peerId,
-            serverId: ctx.serverId,
-            channelId: ctx.channelId,
-            filePath: ctx.filePath,
-            messageId: ctx.messageId,
-            messageText: ctx.messageText,
-            vthumb: null,
-            overrideWidth: ctx.videoThumb?.sourceWidth,
-            overrideHeight: ctx.videoThumb?.sourceHeight,
-            shareRootHash: decoded.rootHash,
-            shareKeyHex: keyHex,
-            posterBytes: ctx.videoThumb?.posterBytes,
-            album: ctx.album,
-          );
-        })
-        .catchError((e) {
-          debugPrint('[HOLLOW] Failed to send share-backed file: $e');
-        });
-  }
-
-  String _extractKeyHexFromLink(String link) {
-    final payload = link.replaceFirst('hollow://share/', '');
-    final bytes = base64Url.decode(base64Url.normalize(payload));
-    if (bytes.length != 65) return '';
-    final keyBytes = bytes.sublist(33, 65);
-    return keyBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 
   /// Handle FileHeaderReceived. [isVaultMode] means data arrives via vault
@@ -588,7 +497,6 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     int? height,
     bool isVaultMode = false,
     network_api.VideoThumbRef? videoThumb,
-    String? shareRootHash,
   }) {
     // Don't overwrite an existing entry (a sync batch may have set isComplete).
     final existing = state[fileId];
@@ -615,7 +523,6 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       // "Downloading..." forever; FileProgress or the button sets it.
       isDownloading: false,
       videoThumb: videoThumb,
-      shareRootHash: shareRootHash,
     );
     state = updated;
   }
@@ -636,7 +543,6 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       width: current?.width,
       height: current?.height,
       videoThumb: current?.videoThumb,
-      shareRootHash: current?.shareRootHash,
       declined: true,
     );
     state = updated;
@@ -770,15 +676,6 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         diskPath: diskPath,
       );
     }
-    state = updated;
-  }
-
-  /// Update seeder count from ShareProgress events.
-  void onSeedersUpdate(String fileId, int seeders) {
-    final current = state[fileId];
-    if (current == null) return;
-    final updated = Map<String, FileTransferState>.from(state);
-    updated[fileId] = current.copyWith(seeders: seeders);
     state = updated;
   }
 

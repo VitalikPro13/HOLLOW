@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
@@ -151,17 +152,16 @@ List<HollowMenuEntry> _channelTileEntries(
             forVisibility: false,
           ),
         ),
-      if (!channel.isPublic)
-        HollowMenuItem(
-          icon: LucideIcons.userPlus,
-          label: 'Temporary access',
-          onTap: () => showChannelGrantsDialog(
-            context,
-            serverId: serverId,
-            channelId: channel.channelId,
-            channelName: channel.name,
-          ),
+      HollowMenuItem(
+        icon: LucideIcons.userPlus,
+        label: 'Temporary access',
+        onTap: () => showChannelGrantsDialog(
+          context,
+          serverId: serverId,
+          channelId: channel.channelId,
+          channelName: channel.name,
         ),
+      ),
       const HollowMenuDivider(),
       HollowMenuItem(
         icon: LucideIcons.trash2,
@@ -406,6 +406,9 @@ void renameChannelFlow(BuildContext context, WidgetRef ref, String serverId,
     initial: channel.name,
     confirmLabel: 'Rename',
     maxLength: 32,
+    inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
+    validator: (name) =>
+        FoldText.nameFits(name) ? null : foldTooLong('That name'),
     onSubmit: (name) async {
       if (name == channel.name) return;
       await crdt_api.renameChannel(
@@ -517,6 +520,9 @@ void _renameCategory(BuildContext context, WidgetRef ref, String serverId,
     hintText: 'Category name',
     initial: currentName,
     confirmLabel: 'Rename',
+    inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
+    validator: (name) =>
+        FoldText.nameFits(name) ? null : foldTooLong('That name'),
     onSubmit: (name) async {
       if (name == currentName) return;
       _mutateLayout(ref, serverId, (layout) {
@@ -546,9 +552,7 @@ Future<void> _bulkCategoryAccess(BuildContext context, WidgetRef ref,
     final item = layout[i];
     if (item is CategoryItem || item is SeparatorItem) break;
     if (item is ChannelItem) {
-      // Public channels have no access gates: they are plaintext by design.
-      final info = channels[item.channelId];
-      if (info != null && !info.isPublic) channelIds.add(item.channelId);
+      if (channels.containsKey(item.channelId)) channelIds.add(item.channelId);
     }
   }
   return runCategoryBulkAccess(
@@ -636,6 +640,9 @@ void _createCategory(BuildContext context, WidgetRef ref, String serverId) {
     hintText: 'Category name',
     initial: '',
     confirmLabel: 'Create',
+    inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
+    validator: (name) =>
+        FoldText.nameFits(name) ? null : foldTooLong('That name'),
     onSubmit: (name) async {
       // Appended AFTER every channel, so a new category starts empty at the
       // bottom instead of appearing to swallow everything below it.

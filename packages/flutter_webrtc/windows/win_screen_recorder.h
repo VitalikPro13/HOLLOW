@@ -15,11 +15,16 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "rtc_video_frame.h"
+#include "rtc_video_renderer.h"
+#include "rtc_video_track.h"
 
 namespace flutter_webrtc_plugin {
 
@@ -40,10 +45,19 @@ class WinScreenRecorder {
   // to and capture the mic Hollow actually uses; the eConsole defaults were
   // why "headset selected in Hollow + speakers as Windows default" produced
   // a silent recording (issue #53).
+  //
+  // The picture (#171): `video_track` is our share's own video track, so the
+  // file shows exactly what we share; null = Hollow's own window, never the
+  // whole screen. The output size is the first frame's; later frames of
+  // another size are fitted inside it with black bars.
   void Start(const std::string& output_path,
              const std::string& render_device_id,
              const std::string& capture_device_id,
+             libwebrtc::scoped_refptr<libwebrtc::RTCVideoTrack> video_track,
              Completion completion);
+  // Our share moved to a new source (#172): film its new track from now on.
+  void FollowTrack(
+      libwebrtc::scoped_refptr<libwebrtc::RTCVideoTrack> video_track);
   void Stop(Completion completion);
 
   bool IsRecording() const { return recording_.load(); }
@@ -53,16 +67,40 @@ class WinScreenRecorder {
   WinScreenRecorder();
   ~WinScreenRecorder();
 
+  // Delivers our share's frames to the recorder, never doing work on the
+  // capture thread: a slow encoder here must not slow the share itself.
+  class TrackSink : public libwebrtc::RTCVideoRenderer<
+                        libwebrtc::scoped_refptr<libwebrtc::RTCVideoFrame>> {
+   public:
+    explicit TrackSink(WinScreenRecorder* owner) : owner_(owner) {}
+    void OnFrame(
+        libwebrtc::scoped_refptr<libwebrtc::RTCVideoFrame> frame) override;
+
+   private:
+    WinScreenRecorder* owner_;
+  };
+
   bool InitD3D11();
   bool InitSinkWriter(const std::wstring& path, UINT32 w, UINT32 h);
-  bool InitGraphicsCapture(HMONITOR monitor, UINT32 w, UINT32 h);
+  bool InitWindowCapture(HWND window);
+  void AttachTrack(libwebrtc::scoped_refptr<libwebrtc::RTCVideoTrack> track);
+  void DetachTrack();
+  void OnTrackFrame(libwebrtc::scoped_refptr<libwebrtc::RTCVideoFrame> frame);
+  void TrackVideoThread();
+  void SubmitBgra(const uint8_t* data, int stride, UINT32 w, UINT32 h,
+                  INT64 qpc);
+  // The *Locked variants run with mtx_ held.
+  void SubmitBgraLocked(const uint8_t* data, int stride, UINT32 w, UINT32 h,
+                        INT64 qpc);
+  bool FrameDue(INT64 qpc);
+  bool FrameDueLocked(INT64 qpc);
   void StartAudioCapture();
   void AudioThread(bool loopback);
   void MixThread();
   void OnFrameArrived(
       winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const& pool,
       winrt::Windows::Foundation::IInspectable const&);
-  void WriteVideoFrame(ID3D11Texture2D* tex, INT64 qpc);
+
   void WriteMixedPcm(const int16_t* data, UINT32 frames);
   void Cleanup();
 
@@ -85,7 +123,25 @@ class WinScreenRecorder {
   bool has_audio_ = false;
   INT64 last_frame_qpc_ = 0;
 
-  // Graphics Capture
+  // Picture from our share's track: a one-slot mailbox the video thread
+  // drains (the newest frame wins).
+  TrackSink track_sink_{this};
+  libwebrtc::scoped_refptr<libwebrtc::RTCVideoTrack> track_;
+  std::mutex frame_mtx_;
+  std::condition_variable frame_cv_;
+  libwebrtc::scoped_refptr<libwebrtc::RTCVideoFrame> pending_frame_;
+  std::atomic<bool> video_running_{false};
+  std::thread video_thread_;
+  std::vector<uint8_t> convert_buf_;
+
+  // The writer is made at the first frame, whose size fixes the output.
+  std::wstring out_path_;
+  bool writer_failed_ = false;
+  std::vector<uint8_t> out_buf_;
+  UINT32 pool_w_ = 0;
+  UINT32 pool_h_ = 0;
+
+  // Graphics Capture (Hollow's own window)
   winrt::Windows::Graphics::Capture::GraphicsCaptureItem item_{nullptr};
   winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool pool_{nullptr};
   winrt::Windows::Graphics::Capture::GraphicsCaptureSession session_{nullptr};

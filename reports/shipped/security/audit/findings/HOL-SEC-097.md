@@ -12,6 +12,7 @@ Boundary:    TB-3 (server members)
 Traces to:   C-16; phase B re-check crdt A-09, server_mls A-06
 Attacker:    P-05 a moderator
 Found:       2026-10-02 (phase B re-check)
+Affected:    every release through 0.11.1
 ```
 
 ## Description

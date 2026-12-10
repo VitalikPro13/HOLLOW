@@ -11,6 +11,7 @@ Boundary:    TB-3 (own identity and its devices)
 Traces to:   C-01, C-03; HOL-SEC-077 (design ID-1, "a removed device's later vouches are void")
 Attacker:    P-08 (own removed device)
 Found:       2026-10-02 (session 25, while mirroring the fold on the relay for ID-1R)
+Affected:    none (caught before release)
 ```
 
 ## Description

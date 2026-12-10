@@ -492,7 +492,7 @@ class OverlayPublisher {
       me: me,
       selfName: displayNameFor(profiles, me),
       selfColour: overlayHexColour(
-          chosenNamePaint(theme, _c.read(shownNameColorProvider(me)), self: true)
+          chosenNamePaint(theme, _c.read(shownNameColorProvider(me)))
                   ?.color ??
               theme.accentText),
       ownLook: own?.look ?? OverlayLook(effects: OverlayEffects.defaults),

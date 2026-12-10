@@ -356,6 +356,12 @@ pub(crate) enum NetworkEvent {
     EmoteAssetsReceived { hashes: Vec<String> },
     /// A sibling changed the personal emote set; Dart re-reads its emote list.
     PersonalEmotesUpdated,
+    /// A server we own left a join ask unanswered: the day's room for brand-new identities
+    /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+    JoinsWaiting { server_id: String },
+    /// A server we own could not write its checkpoint: the state no longer fits one
+    /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+    CheckpointTooLarge { server_id: String },
     ChannelAdded { server_id: String, channel_id: String, name: String, channel_type: String },
     ChannelRemoved { server_id: String, channel_id: String },
     ChannelRenamed { server_id: String, channel_id: String, new_name: String },
@@ -376,7 +382,9 @@ pub(crate) enum NetworkEvent {
     MessageSyncStarted { server_id: String, peer_id: String },
     MessageSyncCompleted { server_id: String, new_message_count: u32 },
     MessageSyncFailed { server_id: String, error: String },
-    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool },
+    /// `older`: a newest-first fill's line, `received_count` = rows landed so far in it,
+    /// `reached` = how far down its span (0..1, `None` = unknown), `done` = it ended.
+    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
     // -- Profile events --
@@ -431,6 +439,8 @@ pub(crate) enum NetworkEvent {
     FriendRemoved { peer_id: String },
     /// A sibling sent our identity's friend list and we inserted `count` new rows.
     FriendsBackfilled { count: u32 },
+    /// Friend requests turned away for a full share started or stopped waiting.
+    FriendRequestsWaitingChanged,
     /// One of our own devices blocked or unblocked someone: the block list changed.
     BlockListChanged,
     /// Which servers this device hides as age-restricted may have changed: the
@@ -502,8 +512,6 @@ pub(crate) enum NetworkEvent {
         channel_id: String,   // peer_id for DMs
         /// Present when this FileHeader is the thumbnail for a vault video.
         video_thumb: Option<VideoThumbRef>,
-        /// Hidden Share back-reference for large files / progressive video streaming.
-        share_ref: Option<ShareRef>,
         /// Tiny base64 WebP placeholder shown blurred under the Download button.
         /// None for non-images and pre-0.9.4 senders.
         thumb_b64: Option<String>,
@@ -603,8 +611,7 @@ pub(crate) enum NetworkEvent {
     // -- WebRTC events --
     WebRtcSignal { peer_id: String, signal_type: String, payload: String, conn_id: String },
     /// Tell Dart to send a file over WebRTC data channel.
-    /// `chunk_index` is only meaningful when kind == "share_chunk"; otherwise 0.
-    WebRtcSendFile { peer_id: String, transfer_id: String, file_path: String, total_size: u64, kind: String, shard_index: u16, chunk_index: u32 },
+    WebRtcSendFile { peer_id: String, transfer_id: String, file_path: String, total_size: u64, kind: String, shard_index: u16 },
     // -- Voice call events --
     CallSignal { peer_id: String, signal_type: String, payload: String },
     /// One of our other devices entered or left a call, a voice channel or a
@@ -612,6 +619,9 @@ pub(crate) enum NetworkEvent {
     SiblingCallState { device: String, active: bool, kind: String, with: String, channel: String, started_ms: i64 },
     /// A sibling told us what kind of device it is ("desktop" or "phone").
     DeviceKindsChanged,
+    /// A prune (this device's history window or a server's retention) deleted rows of
+    /// these channels.
+    ChannelHistoryPruned { channels: Vec<crate::storage::messages::PrunedChannel> },
     // -- Voice channel events --
     /// `is_self` = this is OUR OWN join or leave, set by the emitting handler. Dart
     /// must branch on it and never compare `peer_id` against a local id: the
@@ -672,22 +682,6 @@ pub(crate) enum NetworkEvent {
     RecoveryPoolShardTransferred { server_id: String, content_id: String, shard_index: u16 },
     RecoveryPoolFileRecovered { server_id: String, content_id: String, disk_path: String },
     RecoveryPoolStopped { server_id: String },
-    // -- Hollow Share --
-    ShareManifestReady { root_hash: String, file_name: String, total_size: u64, chunk_count: u32 },
-    ShareProgress { root_hash: String, chunks_have: u32, chunks_total: u32, seeders: u8, leechers: u8, bytes_per_sec: u64 },
-    ShareCompleted { root_hash: String, disk_path: String },
-    /// Download/seed encountered a fatal error; swarm state has been dropped.
-    ShareFailed { root_hash: String, error: String },
-    ShareSeedingChanged { root_hash: String, seeding: bool, seeders: u8, leechers: u8, bytes_uploaded: u64 },
-    ShareCreated { root_hash: String, link: String, file_name: String, total_size: u64 },
-    /// Hidden share created for a large file or video streaming; carries the
-    /// root_hash and key a `ShareRef` on the FileHeader needs.
-    ShareCreatedHidden { root_hash: String, key_hex: String, file_name: String, total_size: u64 },
-    /// Result of share_list (returned via stream so it stays uniform with other queries).
-    ShareList { entries: Vec<ShareEntryRef> },
-    /// A share peer needs a WebRTC connection — Dart should call ensureConnection.
-    /// `hidden` indicates this is a hidden share (use TURN-enabled ICE config).
-    ShareNeedWebRtc { peer_id: String, hidden: bool },
     // -- License key events --
     LicenseError { reason: String },
     // -- Relay operator denylist (t14-deny) --
@@ -705,10 +699,6 @@ pub(crate) enum NetworkEvent {
     // -- Room budget events --
     RoomBudgetUpdate { joined: u32, limit: u32 },
     RoomCapHit { room: String },
-    // -- Guest sync events (Public Channels Phase 3) --
-    PublicChannelListReceived { server_id: String, server_name: String, channels: Vec<PublicChannelEntryFfi>, server_avatar: Option<Vec<u8>>, server_banner_thumb: Option<Vec<u8>> },
-    PublicChannelSyncReceived { server_id: String, channel_id: String, messages: Vec<GuestSyncMessageFfi>, has_more: bool, sender_profiles: Vec<SyncSenderProfileFfi> },
-    PublicChannelConfigChanged { server_id: String, channel_id: String, is_public: bool, channel_name: String, category: Option<String> },
     // -- Stream overlay (#97) --
     /// A look for `master` arrived (theirs, or ours from a sibling): reload it.
     OverlayLookReceived { master: String },
@@ -726,6 +716,13 @@ pub(crate) enum NetworkEvent {
     /// The one answer to a `PeekChannelHistory` command: rows another member holds past
     /// this device's history window, judged and kept in memory only (never stored).
     ChannelOlderPage(Box<super::history_peek::PeekPage>),
+    // -- Live changes to peeked rows (e15-t5b) --
+    /// The author deleted or edited a row Dart shows from a peek, verified as a kept
+    /// row's change would be. Only the peek caches hear it.
+    ChannelPeekedChanged(Box<super::history_peek::PeekedChange>),
+    /// The answer to a `PeekPinned` command: the pinned posts found (all events but the
+    /// last end `More`), read-only and in memory only.
+    ChannelPinnedPage(Box<super::history_peek::PeekPage>),
     // -- Storage node offers (S3) --
     /// A friend offered its storage node and our default is to ask.
     NodeOfferReceived { owner: String },
@@ -742,92 +739,6 @@ pub(crate) enum NetworkEvent {
     MediaEvicted { file_ids: Vec<String> },
 }
 
-/// Lightweight ShareEntry for streaming lists to Dart; the persisted row is
-/// wider (manifest JSON, encryption key) and Dart only needs what it renders.
-#[derive(Clone)]
-pub(crate) struct ShareEntryRef {
-    pub root_hash: String,
-    pub file_name: String,
-    pub total_size: u64,
-    pub chunks_have: u32,
-    pub chunks_total: u32,
-    pub state: String,           // "downloading" | "completed" | "paused" | "failed"
-    pub seeding: bool,
-    pub disk_path: Option<String>,
-    pub bytes_uploaded: u64,
-    pub share_link: String,
-    pub created_at: i64,
-    pub server_id: Option<String>,
-    pub context_type: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct PublicChannelEntry {
-    pub channel_id: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct PublicChannelEntryFfi {
-    pub channel_id: String,
-    pub name: String,
-    pub category: Option<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct GuestSyncMessageFfi {
-    pub sender_id: String,
-    pub text: String,
-    pub timestamp: i64,
-    pub message_id: Option<String>,
-    pub signature: Option<String>,
-    pub public_key: Option<String>,
-    pub edited_at: Option<i64>,
-    pub reply_to: Option<String>,
-    pub hidden_at: Option<i64>,
-    pub reactions: Vec<GuestReactionFfi>,
-    /// Attachment metadata: name, size and type only, never bytes.
-    pub file_meta: Option<GuestFileMetaFfi>,
-    /// The message's link preview. Guests hold no rows, so the card comes straight
-    /// off the wire; `guest_item_accepted` folds it into the signature check, which
-    /// is what stops a relay pasting its own card onto a plaintext public batch.
-    pub link_preview: Option<LinkPreviewRef>,
-}
-
-/// FFI-visible file metadata for a guest message. Metadata ONLY — a guest
-/// obtains bytes separately via the gated public-file request path.
-#[derive(Clone)]
-pub(crate) struct GuestFileMetaFfi {
-    pub file_id: String,
-    pub file_name: String,
-    pub file_ext: String,
-    pub mime_type: String,
-    pub size_bytes: u64,
-    pub is_image: bool,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    /// LOCAL branch only (previewing our own server): the completed file's path on
-    /// OUR disk, so the card renders with no peer fetch. Never populated from the
-    /// wire, where a responder's path is meaningless.
-    pub disk_path: Option<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct GuestReactionFfi {
-    pub emoji: String,
-    pub peer_id: String,
-    pub added_at: i64,
-}
-
-#[derive(Clone)]
-pub(crate) struct SyncSenderProfileFfi {
-    pub peer_id: String,
-    pub name: Option<String>,
-    pub avatar: Option<Vec<u8>>,
-}
-
 pub(crate) struct SendFilePayload {
     pub peer_id: Option<String>,
     pub server_id: Option<String>,
@@ -838,7 +749,6 @@ pub(crate) struct SendFilePayload {
     pub vthumb: Option<VideoThumbRef>,
     pub override_width: Option<u32>,
     pub override_height: Option<u32>,
-    pub share_ref: Option<ShareRef>,
     /// True for recorded voice messages. The wire name is the recorder's temp
     /// basename, so the auto-download-gate exemption has to come from Dart.
     pub voice: bool,
@@ -848,6 +758,9 @@ pub(crate) struct SendFilePayload {
     pub poster: Option<Vec<u8>>,
     /// Album grouping id, already shape-checked at the FFI boundary.
     pub album: Option<String>,
+    /// Fired once the node has read `file_path` (or never will); dropped unfired
+    /// with the command when the node stops (`file_handler::send_file_after_read`).
+    pub read: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Internal re-entry payload: an image SendFile whose WebP/GIF conversion ran
@@ -860,7 +773,6 @@ pub(crate) struct SendFileConvertedPayload {
     pub message_id: String,
     pub message_text: String,
     pub vthumb: Option<VideoThumbRef>,
-    pub share_ref: Option<ShareRef>,
     pub original_name: String,
     pub is_image: bool,
     pub final_data: Vec<u8>,
@@ -962,6 +874,10 @@ pub(crate) struct PendingJoin {
     pub(crate) avatar_b64: String,
     /// Our signed ask for the current `requested_at` ([`PendingJoin::ask_again`]).
     pub(crate) ask: Option<crate::crdt::operations::JoinAsk>,
+    /// Our signed withdrawal of every ask up to `requested_at`, sent if the user gives
+    /// the join up (`join_lane::withdraw`); `withdrawn` once it went.
+    pub(crate) withdrawal: Option<Box<crate::crdt::operations::JoinWithdrawal>>,
+    pub(crate) withdrawn: bool,
     /// Our own leave every copy of this ask follows (`ServerJoinRequest::follows_leave`).
     pub(crate) follows_leave: Option<crate::crdt::hlc::HlcTimestamp>,
     /// The `requested_at` the user's ask opened with, which `ask_again` keeps: the
@@ -980,12 +896,94 @@ pub(crate) struct PendingJoin {
     /// A friend said we share this server (`shared_servers`): it signs no ask, so only a
     /// member's state that already lists us completes it, and it keeps no row.
     pub(crate) reentry: bool,
+    /// A keyless re-entry (F5): the friend devices whose digest sync alone may complete
+    /// it, in ask order; no lock read and no join box. RAM only.
+    pub(crate) sync_from: Vec<String>,
+    /// Its asks so far, and when the last went (or an answer last arrived).
+    pub(crate) sync_asks: u8,
+    pub(crate) sync_asked_at: Option<std::time::Instant>,
+    /// No state of the server was held when it started: an end drops the one it built.
+    pub(crate) sync_fresh: bool,
+    /// Our own leave met this join while it could still land (`sync_handler::handle_leave_server`):
+    /// the leave runs once it lands. Kept in the row as `leaving`, which no tile shows.
+    pub(crate) leaving: Option<LeaveWait>,
+    /// Unix ms before which no live copy of this parked ask goes out; 0 = no wait running.
+    /// Persisted: a restart or reconnect inside the wait asks nothing (HOL-SEC-264).
+    pub(crate) next_ask_at: i64,
+    /// Unanswered waits in a row: each doubles the next ([`crate::crdt::limits::join_wait_ms`]).
+    pub(crate) wait_step: u8,
+    /// A wait ran out: the ask goes once more, live, on the lock read it asked for.
+    pub(crate) live_reask: bool,
+}
+
+/// A leave of ours waiting on the join it met ([`PendingJoin::leaving`]).
+#[derive(Debug, Clone)]
+pub(crate) struct LeaveWait {
+    /// When the wait began on this run: `sync_handler::LEAVE_WAITS_FOR_JOIN` counts from it.
+    pub(crate) since: Instant,
+    /// Unix ms of the leave, kept in the row: `sync_handler::LEAVING_JOIN_KEEPS` counts
+    /// from it across restarts.
+    pub(crate) at_ms: i64,
+    /// The wait ran out with nothing landed: the join stays, holding no state or group,
+    /// only for an answer still on its way.
+    pub(crate) outwaited: bool,
+    /// The one ask this leave allows on this run went out (`sync_handler::reask_join`).
+    pub(crate) reasked: bool,
+    /// An answer to this join came in, so a member may count us: a restart that lost
+    /// it asks once more (kept as the row's state).
+    pub(crate) answered: bool,
+    /// Restored with `answered`: one round of the ask goes out, as for a new join, so a
+    /// member that counts us answers again (`join_lane::went_out` ends it).
+    pub(crate) ask_on_lock: bool,
+}
+
+impl LeaveWait {
+    pub(crate) fn new(at_ms: i64) -> Self {
+        Self { since: Instant::now(), at_ms, outwaited: false, reasked: false, answered: false, ask_on_lock: false }
+    }
 }
 
 impl PendingJoin {
-    /// Nobody asked on this device: the join signs no ask, keeps no row, shows no refusal.
+    /// Nobody asked on this device, or the user left since: the join shows no tile or
+    /// refusal, and only a leaving join keeps a row (`leaving`).
     pub(crate) fn unasked(&self) -> bool {
-        self.from_sibling || self.reentry
+        self.from_sibling || self.reentry || self.leaving.is_some()
+    }
+
+    /// No copy of the ask goes out again: a member asked the user something, or the
+    /// user left (but for the one ask a restart that lost an answer owes,
+    /// `LeaveWait::ask_on_lock`). Answers to copies already out still land.
+    pub(crate) fn stops_asking(&self) -> bool {
+        self.asked || self.leaving.as_ref().is_some_and(|w| !w.ask_on_lock)
+    }
+
+    /// A parked ask is between two live copies: none goes out now, but for the one a
+    /// wait's end sends. Only an ask of our own waits: a join the user left (its owed
+    /// ask still goes), a sibling's announce and a re-entry admit nobody new.
+    pub(crate) fn waits_to_ask(&self, now_ms: i64) -> bool {
+        !self.unasked() && now_ms < self.next_ask_at
+    }
+
+    /// Start the next wait from `from_ms`, each one up to twice the last.
+    pub(crate) fn start_wait(&mut self, from_ms: i64) {
+        if self.unasked() {
+            return;
+        }
+        let wait = crate::crdt::limits::join_wait_ms(self.wait_step, super::roster_check::random_u64());
+        self.next_ask_at = from_ms.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
+        self.wait_step = self.wait_step.saturating_add(1).min(crate::crdt::limits::JOIN_WAIT_MAX_STEP);
+    }
+
+    /// A member answered (a refusal, an answer from an older door): the waits start over.
+    pub(crate) fn clear_wait(&mut self) {
+        self.next_ask_at = 0;
+        self.wait_step = 0;
+        self.live_reask = false;
+    }
+
+    /// A keyless re-entry, completed only by a sync from `sync_from` (F5).
+    pub(crate) fn sync_reentry(&self) -> bool {
+        self.reentry && !self.sync_from.is_empty()
     }
 }
 
@@ -993,7 +991,7 @@ impl PendingJoin {
     /// A new nonce for this join, and our master's ask signed over it; a join another
     /// device of ours announced keeps neither.
     pub(crate) fn ask_again(&mut self, server_id: &str, at: i64, master: &crate::identity::native_identity::NativeKeypair) {
-        if self.unasked() {
+        if self.from_sibling || self.reentry {
             return;
         }
         // Never back past the first ask: it may sit past our own last leave.
@@ -1002,6 +1000,16 @@ impl PendingJoin {
         // A key that is no key signs no ask: never a keyless one in its place.
         self.ask =
             crate::crdt::operations::JoinAsk::sign_rejoin(server_id, at, self.join_key.as_deref(), self.follows_leave.as_ref(), now_ms(), master);
+        self.sign_withdrawal(server_id, master);
+    }
+
+    /// Sign, for the current `requested_at`, the withdrawal a give-up sends.
+    pub(crate) fn sign_withdrawal(&mut self, server_id: &str, master: &crate::identity::native_identity::NativeKeypair) {
+        self.withdrawal = self
+            .join_key
+            .as_deref()
+            .and_then(|key| crate::crdt::operations::JoinWithdrawal::sign(server_id, self.requested_at, key, master))
+            .map(Box::new);
     }
 }
 
@@ -1018,7 +1026,8 @@ pub(crate) struct HeldAnswer {
     pub(crate) frame_nonce: [u8; super::frame_auth::NONCE_LEN],
 }
 
-/// Answers held per join at most: more waiting than this is a flood, not members.
+/// Answers held per join at most: more waiting than this is a flood, not members, and
+/// a full hold gives up the heaviest sender's oldest (`sync_handler::hold_join_answer`).
 pub(crate) const MAX_HELD_ANSWERS: usize = 16;
 
 /// A join that just completed. A sync answer sealed to its reply key from the door
@@ -1174,7 +1183,8 @@ pub(crate) enum NodeCommand {
     RemoveChannel { server_id: String, channel_id: String },
     RenameServer { server_id: String, new_name: String },
     /// The owner replaces the server's join key: every invite link made before stops working.
-    ResetInviteLink { server_id: String },
+    /// `reply`: what the reset did, or why nothing changed (`None` = nobody waits).
+    ResetInviteLink { server_id: String, reply: Option<tokio::sync::oneshot::Sender<Result<super::sync_handler::InviteReset, &'static str>>> },
     RenameChannel { server_id: String, channel_id: String, new_name: String },
     UpdateServerSetting { server_id: String, key: String, value: String },
     DeleteServer { server_id: String },
@@ -1195,7 +1205,6 @@ pub(crate) enum NodeCommand {
     UnbanMember { server_id: String, peer_id: String },
     SetChannelVisibility { server_id: String, channel_id: String, visibility: String },
     SetChannelPosting { server_id: String, channel_id: String, posting: String },
-    SetChannelPublic { server_id: String, channel_id: String, is_public: bool },
     /// Request/reply: a LIVE clone of one server's in-memory CRDT state. Preferred
     /// over the persisted snapshot because the CrdtStore flush is fire-and-forget,
     /// so a DB read racing a fresh toggle returns the PREVIOUS value and reverts
@@ -1203,6 +1212,11 @@ pub(crate) enum NodeCommand {
     GetServerStateSnapshot {
         server_id: String,
         reply: tokio::sync::oneshot::Sender<Option<crate::crdt::server_state::ServerState>>,
+    },
+    /// Request/reply: how the app lists each server the event loop holds, judged on the
+    /// live state with the pending joins in hand (`sync_handler::own_listing`).
+    GetOwnServerListings {
+        reply: tokio::sync::oneshot::Sender<Vec<(String, super::sync_handler::OwnListing)>>,
     },
     MuteMember { server_id: String, peer_id: String, expires_at: u64 },
     UnmuteMember { server_id: String, peer_id: String },
@@ -1215,16 +1229,6 @@ pub(crate) enum NodeCommand {
     /// `expires_at` epoch ms; `u64::MAX` = until revoked.
     GrantChannelAccess { server_id: String, channel_id: String, peer_id: String, expires_at: u64 },
     RevokeChannelAccess { server_id: String, channel_id: String, peer_id: String },
-    // -- Guest sync commands (Public Channels Phase 3) --
-    RequestPublicChannels { server_id: String },
-    RequestPublicChannelSync { server_id: String, channel_id: String, before_timestamp: Option<i64> },
-    /// Guest download of a PUBLIC-channel file: one FileRequest to a single room
-    /// peer (`peer_hint` preferred when live), arming the receipt cap. ONE target
-    /// only, because each holder re-encrypts with its own AES key and a fan-out
-    /// would poison the single header key.
-    /// `explicit` = a tap; only a tap refills bytes the media budget took (S10).
-    RequestPublicFile { server_id: String, file_id: String, peer_hint: Option<String>, explicit: bool },
-    LeaveGuestRoom { server_id: String },
     CreateLabel { server_id: String, name: String, color: String, access: bool },
     DeleteLabel { server_id: String, label_id: String },
     UpdateLabel { server_id: String, label_id: String, name: String, color: String, access: bool },
@@ -1286,7 +1290,8 @@ pub(crate) enum NodeCommand {
     RemoveFriend { peer_id: String },
     /// File a report against a peer with the relay (deduped relay-side, one per
     /// reporter per target per category). Blocking itself is FFI-direct and local.
-    ReportUser { target: String, category: String },
+    /// `reply` hears true once the relay acks this report, false when it cannot.
+    ReportUser { target: String, category: String, reply: Option<tokio::sync::oneshot::Sender<bool>> },
     /// The FFI just stored a block (or its removal) of `master`; the node acts on it.
     BlockChanged { master: String, blocked: bool },
     /// The FFI just stored the identity's age-restricted choice (or this phone's own):
@@ -1415,18 +1420,8 @@ pub(crate) enum NodeCommand {
     // -- WebRTC commands --
     WebRtcPeerConnected { peer_id: String },
     WebRtcPeerDisconnected { peer_id: String },
-    /// Hollow Share's DEDICATED STUN-only data channel. Tracked in its own set
-    /// (`webrtc_share_peers`), never mixed with the general one: that channel
-    /// carries TURN, and multi-GB Share payloads must not land on the relay.
-    WebRtcSharePeerConnected { peer_id: String },
-    WebRtcSharePeerDisconnected { peer_id: String },
-    /// A Share chunk transfer failed on the Share channel. Separate from
-    /// `WebRtcTransferFailed` so a Share hiccup cannot evict the peer from the
-    /// general set and knock DM/channel files onto the WS relay.
-    WebRtcShareTransferFailed { transfer_id: String, peer_id: String, error: String },
     WebRtcSendSignal { peer_id: String, signal_type: String, payload: String, conn_id: String },
-    /// `chunk_index` is only meaningful when kind == "share_chunk"; for "file" / "shard" it's ignored.
-    WebRtcTransferComplete { transfer_id: String, temp_path: String, sender_peer_id: String, kind: String, shard_index: u16, chunk_index: u32 },
+    WebRtcTransferComplete { transfer_id: String, temp_path: String, sender_peer_id: String, kind: String, shard_index: u16 },
     WebRtcSendComplete { transfer_id: String },
     /// Bytes of a data-channel file stream received so far; shown on the card of the file
     /// the stream id names, never on an id alone.
@@ -1552,27 +1547,6 @@ pub(crate) enum NodeCommand {
     InitiateRecoveryPool { server_id: String, token: String },
     JoinRecoveryPool { server_id: String, token: String },
     StopRecoveryPool { server_id: String },
-    // -- Hollow Share --
-    /// Build a ShareManifest from a local file, persist it, generate the link, start auto-seeding.
-    /// Emits ShareCreated on success.
-    ShareCreate { source_path: String },
-    /// Create a hidden Share (not shown in Share tab) for large file / video streaming.
-    /// Emits ShareCreatedHidden on success.
-    ShareCreateHidden { source_path: String },
-    /// Decode a hollow://share/ link, join the swarm room, fetch the manifest from any peer.
-    /// Emits ShareManifestReady or ShareFailed.
-    ShareOpenLink { link: String, server_id: Option<String>, context_type: Option<String> },
-    /// After ShareManifestReady, begin downloading chunks into save_dir.
-    /// When `sequential` is true, chunks are fetched in order (for video streaming).
-    ShareStart { root_hash: String, save_dir: String, link: String, sequential: bool },
-    /// Stop an in-flight download (keeps partial file + bitmap for resume).
-    ShareCancel { root_hash: String },
-    /// Toggle seeding for a completed share (joins/leaves the swarm room).
-    ShareSetSeeding { root_hash: String, seeding: bool },
-    /// Drop a share entry. If delete_file = true, also unlinks the file/partial.
-    ShareRemove { root_hash: String, delete_file: bool },
-    /// Enumerate persisted shares; result returned via NetworkEvent::ShareList.
-    ShareList,
 
     /// TEST-ONLY: read a live snapshot of the event loop's in-memory MLS/Olm state,
     /// which the running loop owns and nothing outside can otherwise read, and
@@ -1595,6 +1569,14 @@ pub(crate) enum NodeCommand {
     #[cfg(test)]
     TestCarry {
         device: String,
+        msg: Box<HavenMessage>,
+    },
+    /// TEST-ONLY: as `TestCarry`, pinned to `room` as the HOL-SEC-286 sends are (a
+    /// member the relay hides reaches the owner's devices only so).
+    #[cfg(test)]
+    TestCarryIn {
+        device: String,
+        room: String,
         msg: Box<HavenMessage>,
     },
     /// TEST-ONLY: any envelope, already serialized, to one device through this node's
@@ -1624,6 +1606,17 @@ pub(crate) enum NodeCommand {
     /// Absent in release builds.
     #[cfg(test)]
     TestAgeHeldCommits { by: std::time::Duration },
+    /// TEST-ONLY: whether the MLS store still holds the private half of a KeyPackage.
+    #[cfg(test)]
+    TestHoldsKeyPackage { kp_b64: String, reply: tokio::sync::oneshot::Sender<bool> },
+    /// TEST-ONLY: whether this node's join stash holds `master`'s ask for `server_id`.
+    #[cfg(test)]
+    TestJoinStashHolds { server_id: String, master: String, reply: tokio::sync::oneshot::Sender<bool> },
+    /// TEST-ONLY: any join-lane message sealed to the members of `server_id` (the door and
+    /// invite key of our pending join, else of our state), into the ring or live, as a
+    /// modified client holding the invite could send it. Absent in release builds.
+    #[cfg(test)]
+    TestSealJoinBox { server_id: String, msg: Box<HavenMessage>, parked: bool },
     // -- Stream overlay (#97) --
     /// Re-sign our `stream_overlay` field for the two toggles and announce it.
     OverlaySetFlags { allow: bool, share: bool, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
@@ -1635,17 +1628,19 @@ pub(crate) enum NodeCommand {
     /// The person chose how to restore a server after a phrase recovery (section 8.4):
     /// a witnessed point, or `None` for "I don't know".
     ChooseRestore { server_id: String, cp: Option<String>, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    /// A server's invite link as the live state judges it (`api::crdt::invite_link`);
+    /// `None` for a server we do not hold.
+    InviteLink { server_id: String, reply: tokio::sync::oneshot::Sender<Option<crate::api::crdt::InviteLinkFfi>> },
     /// The owner's re-fold review lists of one server (section 8.3).
     RefoldReviews { server_id: String, reply: tokio::sync::oneshot::Sender<Result<crate::api::device_proof::RefoldReviews, String>> },
-    /// The owner answered one re-fold review: per chosen item and put-back channel,
-    /// whether it still stood when the answer was taken.
+    /// The owner answered one re-fold review: per chosen item, whether it still stood
+    /// when the answer was taken.
     AnswerRefold {
         server_id: String,
         member: String,
         device: String,
         below: Option<crate::crdt::hlc::HlcTimestamp>,
         chosen: Vec<String>,
-        put_back: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Result<crate::crdt::refold_write::Outcomes, String>>,
     },
     /// The channel pane reached the top of what this device holds: ask the hole's next
@@ -1659,6 +1654,9 @@ pub(crate) enum NodeCommand {
     PeekChannelHistory { server_id: String, channel_id: String, request: u32, dir: super::history_peek::PeekDir, from: Option<(i64, String)> },
     /// The pane showing peeked rows of a channel closed: forget its peek.
     PeekClosed { server_id: String, channel_id: String },
+    /// Show a channel's pinned posts this device lacks past its window (T5b): page
+    /// `page` of its newest unheld pins, 32 a page; one or more events answer.
+    PeekPinned { server_id: String, channel_id: String, request: u32, page: u8 },
     // -- Storage node offers (S3, `node_offer_wire`) --
     /// One of our own node settings changed on this device.
     NodeOwnSet { body: super::node_offer::OwnBody, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
@@ -1712,8 +1710,8 @@ impl NodeCommand {
             Self::UnbanMember { .. } => "UnbanMember",
             Self::SetChannelVisibility { .. } => "SetChannelVisibility",
             Self::SetChannelPosting { .. } => "SetChannelPosting",
-            Self::SetChannelPublic { .. } => "SetChannelPublic",
             Self::GetServerStateSnapshot { .. } => "GetServerStateSnapshot",
+            Self::GetOwnServerListings { .. } => "GetOwnServerListings",
             Self::MuteMember { .. } => "MuteMember",
             Self::UnmuteMember { .. } => "UnmuteMember",
             Self::SetChannelSlowMode { .. } => "SetChannelSlowMode",
@@ -1723,10 +1721,6 @@ impl NodeCommand {
             Self::SetChannelPostingLabels { .. } => "SetChannelPostingLabels",
             Self::GrantChannelAccess { .. } => "GrantChannelAccess",
             Self::RevokeChannelAccess { .. } => "RevokeChannelAccess",
-            Self::RequestPublicChannels { .. } => "RequestPublicChannels",
-            Self::RequestPublicChannelSync { .. } => "RequestPublicChannelSync",
-            Self::RequestPublicFile { .. } => "RequestPublicFile",
-            Self::LeaveGuestRoom { .. } => "LeaveGuestRoom",
             Self::CreateLabel { .. } => "CreateLabel",
             Self::DeleteLabel { .. } => "DeleteLabel",
             Self::UpdateLabel { .. } => "UpdateLabel",
@@ -1804,9 +1798,6 @@ impl NodeCommand {
             Self::RequestShardFromPeer { .. } => "RequestShardFromPeer",
             Self::WebRtcPeerConnected { .. } => "WebRtcPeerConnected",
             Self::WebRtcPeerDisconnected { .. } => "WebRtcPeerDisconnected",
-            Self::WebRtcSharePeerConnected { .. } => "WebRtcSharePeerConnected",
-            Self::WebRtcSharePeerDisconnected { .. } => "WebRtcSharePeerDisconnected",
-            Self::WebRtcShareTransferFailed { .. } => "WebRtcShareTransferFailed",
             Self::WebRtcSendSignal { .. } => "WebRtcSendSignal",
             Self::WebRtcTransferComplete { .. } => "WebRtcTransferComplete",
             Self::WebRtcSendComplete { .. } => "WebRtcSendComplete",
@@ -1846,20 +1837,14 @@ impl NodeCommand {
             Self::InitiateRecoveryPool { .. } => "InitiateRecoveryPool",
             Self::JoinRecoveryPool { .. } => "JoinRecoveryPool",
             Self::StopRecoveryPool { .. } => "StopRecoveryPool",
-            Self::ShareCreate { .. } => "ShareCreate",
-            Self::ShareCreateHidden { .. } => "ShareCreateHidden",
-            Self::ShareOpenLink { .. } => "ShareOpenLink",
-            Self::ShareStart { .. } => "ShareStart",
-            Self::ShareCancel { .. } => "ShareCancel",
-            Self::ShareSetSeeding { .. } => "ShareSetSeeding",
-            Self::ShareRemove { .. } => "ShareRemove",
-            Self::ShareList => "ShareList",
             #[cfg(test)]
             Self::DebugSnapshot { .. } => "DebugSnapshot",
             #[cfg(test)]
             Self::DebugCommitSelfUpdate { .. } => "DebugCommitSelfUpdate",
             #[cfg(test)]
             Self::TestCarry { .. } => "TestCarry",
+            #[cfg(test)]
+            Self::TestCarryIn { .. } => "TestCarryIn",
             #[cfg(test)]
             Self::TestEnvelopeJson { .. } => "TestEnvelopeJson",
             #[cfg(test)]
@@ -1868,16 +1853,24 @@ impl NodeCommand {
             Self::TestEnvelope { .. } => "TestEnvelope",
             #[cfg(test)]
             Self::TestAgeHeldCommits { .. } => "TestAgeHeldCommits",
+            #[cfg(test)]
+            Self::TestHoldsKeyPackage { .. } => "TestHoldsKeyPackage",
+            #[cfg(test)]
+            Self::TestJoinStashHolds { .. } => "TestJoinStashHolds",
+            #[cfg(test)]
+            Self::TestSealJoinBox { .. } => "TestSealJoinBox",
             Self::OverlaySetFlags { .. } => "OverlaySetFlags",
             Self::OverlaySetOwnLook { .. } => "OverlaySetOwnLook",
             Self::OverlayRefresh => "OverlayRefresh",
             Self::ChooseRestore { .. } => "ChooseRestore",
+            Self::InviteLink { .. } => "InviteLink",
             Self::RefoldReviews { .. } => "RefoldReviews",
             Self::AnswerRefold { .. } => "AnswerRefold",
             Self::RequestOlderChannelHistory { .. } => "RequestOlderChannelHistory",
             Self::HistoryWindowChanged => "HistoryWindowChanged",
             Self::PeekChannelHistory { .. } => "PeekChannelHistory",
             Self::PeekClosed { .. } => "PeekClosed",
+            Self::PeekPinned { .. } => "PeekPinned",
             Self::NodeOwnSet { .. } => "NodeOwnSet",
             Self::NodeOfferAnswer { .. } => "NodeOfferAnswer",
             Self::NodeOffersReconcile { .. } => "NodeOffersReconcile",
@@ -1927,6 +1920,10 @@ pub(crate) struct DebugSnapshotReply {
     pub olm_one_time_keys: usize,
     /// server_id -> the pending join's (`opened_at`, parked).
     pub pending_asks: std::collections::HashMap<String, (i64, bool)>,
+    /// Groups we minted a KeyPackage for that no Welcome or sweep has taken yet.
+    pub mls_minted: Vec<String>,
+    /// server_id -> whether the join our leave waits on is past its wait (quiet).
+    pub leaving: std::collections::HashMap<String, bool>,
     /// Peers this session already synced with (`synced_peers`).
     pub synced_peers: Vec<String>,
     /// Stream ids of the WS transfers we are receiving.
@@ -1939,6 +1936,8 @@ pub(crate) struct DebugSnapshotReply {
     pub mls_lapsed_commits: Vec<String>,
     /// Group keys holding a staged Welcome for a retry.
     pub mls_held_welcomes: Vec<String>,
+    /// group key -> the masters our probes found silent there (`LeadBook::skipped`).
+    pub mls_silent: std::collections::HashMap<String, Vec<String>>,
     /// server_id -> its whole-log resync mark (`crdt_resync`).
     pub resync_marks: std::collections::HashMap<String, super::crdt_resync::Mark>,
     /// server_id -> the device asked for its whole log now.
@@ -2180,6 +2179,21 @@ pub(crate) enum HavenMessage {
         op_json: Option<String>,
     },
 
+    /// A joiner gave up its ask (Leave while pending, or Discard): its own signed
+    /// withdrawal, sealed to the members like the ask, into the `~join` ring and live.
+    /// Members record it as a `JoinWithdrawn` op, so the ask admits nobody after it.
+    /// A 0.14 member cannot open it and keeps its old behaviour.
+    #[serde(rename = "join_withdrawn")]
+    ServerJoinWithdrawn {
+        server_id: String,
+        /// The joiner's MASTER identity, the withdrawal's signer.
+        joiner_master: String,
+        withdrawal: Box<crate::crdt::operations::JoinWithdrawal>,
+        /// The ring copy, read back by members as they return.
+        #[serde(default)]
+        parked: bool,
+    },
+
     /// A join-lane message sealed to the server's join key or to a joiner's reply key
     /// (`node/join_lane.rs`), always in the server's own room.
     #[serde(rename = "join_sealed")]
@@ -2204,6 +2218,24 @@ pub(crate) enum HavenMessage {
         /// Fresh per ask: salts the answerers' order so no member can grind ids into it.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         nonce: String,
+    },
+
+    /// HOL-SEC-286: an owner device on its settled line tells a member its restore dropped
+    /// it (`settled_out::judge`). Olm only; never folded, served or stored by anyone else.
+    #[serde(rename = "settled_out")]
+    SettledOut {
+        notice: Box<super::settled_out::SettledOutNotice>,
+    },
+
+    /// HOL-SEC-286: a member in a recovery hold its fold does not count asks the owner's
+    /// devices whether the settling dropped it, proving its admission by a device that
+    /// opened the hold. Olm only.
+    #[serde(rename = "settled_ask")]
+    SettledAsk {
+        server: String,
+        #[serde(default)]
+        devices: Vec<String>,
+        admission: Box<crate::crdt::operations::CrdtOp>,
     },
 
     /// The newest door of a server, sealed to the asking device's own key: what it
@@ -2279,6 +2311,12 @@ pub(crate) enum HavenMessage {
         /// Continue the differing CHANGE days past this cursor (a continuation).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         changes_after: Option<Box<RowCursor>>,
+        /// Pinned posts asked by id (T5b): the page carries only those rows of the
+        /// channel, at most 32, and only from a shape asking nothing else. An older
+        /// responder ignores it and serves the rows after `since_timestamp` (i64::MAX:
+        /// none).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mids: Option<Vec<String>>,
     },
 
     #[serde(rename = "dm_sync_req")]
@@ -2703,8 +2741,7 @@ pub(crate) enum HavenMessage {
         /// Owner MASTER public key (base64 protobuf) paired with `profile_sig`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile_pk: Option<String>,
-        /// The sender's own signed card, which a member may show a guest beside the
-        /// sender's public posts (D6).
+        /// The sender's own signed card (D6).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         card: Option<Box<SignedCard>>,
         /// The stream overlay field. Absent (an older client) = `show`; a field that
@@ -2930,192 +2967,27 @@ pub(crate) enum HavenMessage {
         reply_to_sender: Option<String>,
     },
 
-    // -- Public channels --
+    // -- Public channels: removed --
 
-    /// Plaintext channel message for public channels. Ed25519-signed but NOT
-    /// MLS-encrypted. Broadcast via SendToRoom so guests (non-members) receive it.
-    #[serde(rename = "pub_ch_msg")]
-    PublicChannelMessage {
-        server_id: String,
-        channel_id: String,
-        text: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        mid: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reply_to: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        link_preview: Option<LinkPreviewRef>,
-        /// Microsecond send stamp (Lamport). The v2 message signature binds it, so the
-        /// receive path must persist the SENDER's value, never a local `ts*1000`
-        /// default. `None` from a pre-0.8.3 sender, whose v1 signature omits it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        order_us: Option<i64>,
-        /// Album grouping id, bound by the v3 message signature.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        album: Option<BoxedAlbumId>,
-        /// Attachment metadata for GUESTS, who cannot decrypt the MLS FileHeader
-        /// (never bytes). The v2 signature binds `file_id`, not this blob, so receivers
-        /// require `file_meta.fid == file_id`; members ignore it entirely and take
-        /// their metadata from the MLS header.
-        /// Boxed: this variant is the enum's largest (serde-transparent, wire unchanged).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_meta: Option<Box<PublicFileMeta>>,
-        /// The sending device's proof of the post (`post_proof`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-        /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
-        /// message signature. Never a blob id or key.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        blob_pin: Option<BoxedPin>,
-        /// Signed extension map, bound by the v4 message signature.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        msg_ext: Option<BoxedExt>,
-    },
-
-    #[serde(rename = "pub_ch_edit")]
-    PublicChannelEdit {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        text: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The editing device's proof (`post_proof`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-    },
-
-    /// Attach (or clear) a link preview on an existing PUBLIC channel message.
-    /// Plaintext twin of `MessageEnvelope::LinkPreviewSet` — see that variant
-    /// for why this is not an edit. Issue #45.
-    #[serde(rename = "pub_lp_set")]
-    PublicLinkPreviewSet {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        /// `None` clears the card (an edit removed the URL).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        lp: Option<Box<LinkPreviewRef>>,
-        /// The ORIGINAL message timestamp, not "now".
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The device proof of the change (`post_proof::Change`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<CardProof>>,
-    },
-
-    #[serde(rename = "pub_ch_del")]
-    PublicChannelDelete {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The device proof of the change (`post_proof::Change`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-    },
-
-    #[serde(rename = "pub_ch_react")]
-    PublicChannelAddReaction {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        emoji: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The device proof of the change (`post_proof::Change`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-    },
-
-    #[serde(rename = "pub_ch_unreact")]
-    PublicChannelRemoveReaction {
-        server_id: String,
-        channel_id: String,
-        mid: String,
-        emoji: String,
-        ts: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pk: Option<String>,
-        /// The device proof of the change (`post_proof::Change`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dev: Option<Box<crate::crdt::operations::DevProof>>,
-    },
-
-    // -- Guest sync (Public Channels Phase 3) --
-
-    #[serde(rename = "pub_ch_list_req")]
-    PublicChannelListRequest {
-        server_id: String,
-    },
-
-    #[serde(rename = "pub_ch_list_resp")]
-    PublicChannelListResponse {
-        server_id: String,
-        #[serde(default)]
-        server_name: String,
-        #[serde(default)]
-        channels: Vec<PublicChannelEntry>,
-        #[serde(default)]
-        server_avatar_b64: String,
-        /// 400x133 still THUMBNAIL of the server banner — never the full
-        /// blob (this is a pre-join wire path to strangers).
-        #[serde(default)]
-        server_banner_thumb_b64: String,
-    },
-
-    #[serde(rename = "pub_ch_sync_req")]
-    PublicChannelSyncRequest {
-        server_id: String,
-        channel_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        before_timestamp: Option<i64>,
-    },
-
-    #[serde(rename = "pub_ch_sync_resp")]
-    PublicChannelSyncResponse {
-        server_id: String,
-        channel_id: String,
-        #[serde(default)]
-        messages: Vec<PublicSyncItem>,
-        #[serde(default)]
-        has_more: bool,
-        /// Each sender's own signed card, keyed by master: the only names a guest shows.
-        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-        sender_cards: std::collections::HashMap<String, SenderCard>,
-    },
-
-    #[serde(rename = "pub_ch_config")]
-    PublicChannelConfigChanged {
-        server_id: String,
-        channel_id: String,
-        is_public: bool,
-        #[serde(default)]
-        channel_name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        category: Option<String>,
-    },
+    /// Every frame of the removed public channels (0.14.x and older): posts, edits,
+    /// link cards, deletions, reactions, the guest list and page, the channel config
+    /// notice and the guest file header. It parses so that one arriving from an old
+    /// client is refused by name; nothing in it is read, and it is never sent.
+    #[serde(
+        rename = "pub_ch_msg",
+        alias = "pub_ch_edit",
+        alias = "pub_lp_set",
+        alias = "pub_ch_del",
+        alias = "pub_ch_react",
+        alias = "pub_ch_unreact",
+        alias = "pub_ch_list_req",
+        alias = "pub_ch_list_resp",
+        alias = "pub_ch_sync_req",
+        alias = "pub_ch_sync_resp",
+        alias = "pub_ch_config",
+        alias = "pub_file_hdr"
+    )]
+    RetiredPublic {},
 
     // -- Typing indicators --
 
@@ -3181,37 +3053,6 @@ pub(crate) enum HavenMessage {
         reason: String,
     },
 
-    /// FileHeader answering a FileRequest from a NON-member for a file in a PUBLIC
-    /// channel, over the Olm lane like the request. Members get
-    /// `MessageEnvelope::FileHeader` instead, whose ingest requires membership.
-    /// Receivers accept it ONLY for a file they explicitly requested, against the
-    /// `pending_public_file_requests` receipt cap.
-    #[serde(rename = "pub_file_hdr")]
-    PublicFileHeader {
-        file_id: String,
-        name: String,
-        ext: String,
-        mime: String,
-        size: u64,
-        img: bool,
-        #[serde(default)]
-        w: Option<u32>,
-        #[serde(default)]
-        h: Option<u32>,
-        #[serde(default)]
-        mid: Option<String>,
-        sid: String,
-        cid: String,
-        ts: i64,
-        aes_key: String,
-        aes_nonce: String,
-        /// The commitment a committed file id hashes from (`node::file_commit`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        author: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sha256: Option<String>,
-    },
-
     // -- WebRTC signaling --
 
     /// SDP offer for WebRTC data channel connection.
@@ -3231,39 +3072,6 @@ pub(crate) enum HavenMessage {
     /// ICE candidate for WebRTC connection establishment.
     #[serde(rename = "rtc_ice")]
     RtcIceCandidate {
-        candidate: String,
-        sdp_mid: String,
-        sdp_mline_index: u32,
-        conn_id: String,
-    },
-
-    // -- Hollow Share data-channel signaling --
-    //
-    // Share negotiates a SECOND, dedicated peer connection per peer from the
-    // STUN-only Share ICE config so its bytes never touch the relay (HOLLOW_PLAN
-    // §7A). It gets its own variants rather than a flag on RtcOffer/RtcAnswer on
-    // purpose: a client that predates the Share lane cannot parse these and DROPS
-    // them at the envelope layer, instead of handing a Share offer to its single
-    // data-channel layer, where the glare tiebreaker would tear down the live
-    // hollow-data connection its DMs and file transfers depend on.
-
-    /// SDP offer for the dedicated Hollow Share data channel.
-    #[serde(rename = "rtc_share_offer")]
-    RtcShareOffer {
-        sdp: String,
-        conn_id: String,
-    },
-
-    /// SDP answer for the dedicated Hollow Share data channel.
-    #[serde(rename = "rtc_share_answer")]
-    RtcShareAnswer {
-        sdp: String,
-        conn_id: String,
-    },
-
-    /// ICE candidate for the dedicated Hollow Share data channel.
-    #[serde(rename = "rtc_share_ice")]
-    RtcShareIceCandidate {
         candidate: String,
         sdp_mid: String,
         sdp_mline_index: u32,
@@ -3690,63 +3498,6 @@ pub(crate) enum HavenMessage {
         ct: String,
     },
 
-    // -- Hollow Share --
-    // Share control lives in HavenMessage, not MessageEnvelope: MessageEnvelope
-    // assumes a stable MLS group membership and a share swarm has none, since
-    // anyone with the link joins and leaves freely. On the wire each rides inside
-    // `ShareSealed`.
-
-    /// Sent by a peer that just joined a share swarm and needs the manifest.
-    /// Any seeder in the room responds with ShareManifestResponse.
-    #[serde(rename = "share_manifest_req")]
-    ShareManifestRequest {
-        root_hash: String,
-    },
-
-    /// Manifest payload (raw JSON bytes of ShareManifest, base64-encoded).
-    /// Receiver verifies SHA-256(manifest_bytes) == root_hash before trusting.
-    #[serde(rename = "share_manifest_resp")]
-    ShareManifestResponse {
-        root_hash: String,
-        manifest_b64: String,
-    },
-
-    /// Periodic broadcast of which chunks the sender holds.
-    /// bitmap_b64 is base64(little-endian-packed bits, MSB-first within each byte).
-    #[serde(rename = "share_have")]
-    ShareHave {
-        root_hash: String,
-        bitmap_b64: String,
-        chunk_count: u32,
-    },
-
-    /// Request a batch of chunks from a specific peer.
-    #[serde(rename = "share_chunk_req")]
-    ShareChunkRequest {
-        root_hash: String,
-        indices: Vec<u32>,
-    },
-
-    /// Inline chunk delivery for very small chunks; bulk path uses the existing
-    /// ws_stream binary frames + WebRtcSendFile pipeline with kind = "share_chunk".
-    /// Receiver verifies SHA-256(data) == manifest.chunk_hashes[index] then AES-GCM decrypts.
-    #[serde(rename = "share_chunk_resp")]
-    ShareChunkResponse {
-        root_hash: String,
-        index: u32,
-        data_b64: String,
-    },
-
-    /// A share control message sealed under a key derived from the share link
-    /// (`share_handler::seal_control`). The swarm is open to anyone who knows the
-    /// room, the relay included, so only the link key keeps its manifest and
-    /// requests to the link's holders.
-    #[serde(rename = "share_sealed")]
-    ShareSealed {
-        root_hash: String,
-        nonce: String,
-        ct: String,
-    },
 
     // -- Storage node offers (storage nodes phase 1, S3, `node_offer`) --
 
@@ -3781,30 +3532,6 @@ pub(crate) enum HavenMessage {
         #[serde(default)]
         note: Box<super::node_offer::NodeHealthNote>,
     },
-}
-
-// -- Hollow Share manifest --
-
-/// Manifest describing a shared file. Its SHA-256 IS the root_hash in the share
-/// link, which also names the swarm room; it travels sealed under the link key
-/// like the rest of the share's control traffic.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ShareManifest {
-    /// Format version; bump if the chunk hash domain or nonce derivation changes.
-    pub version: u16,
-    pub file_name: String,
-    pub mime: String,
-    pub total_size: u64,
-    /// 262_144 (256 KiB) for v1.
-    pub chunk_size: u32,
-    pub chunk_count: u32,
-    /// SHA-256 of each *encrypted* chunk (ciphertext || GCM tag), in order.
-    pub chunk_hashes: Vec<[u8; 32]>,
-    /// Unix seconds at creation time.
-    pub created_at: u64,
-    /// Optional creator-supplied note.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3946,8 +3673,6 @@ pub(crate) struct FileHeaderPayload {
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vthumb: Option<VideoThumbRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share_ref: Option<ShareRef>,
     /// Microsecond send stamp of the companion message (Lamport). The
     /// captionless-offline-image path creates the MESSAGE row from this header, and
     /// the v2 message signature binds `order_us`, so inserting with a local
@@ -4889,6 +4614,7 @@ impl HavenMessage {
             | Self::ServerJoinRequest { parked: true, .. }
             | Self::ServerJoinRejected { .. }
             | Self::ServerJoinResolved { .. }
+            | Self::ServerJoinWithdrawn { .. }
             | Self::JoinSealed { .. }
             | Self::DoorGrant { .. }
             | Self::MemberKickBroadcast { .. }
@@ -4902,13 +4628,6 @@ impl HavenMessage {
             | Self::FriendReject { .. }
             | Self::FriendRemove { .. }
             | Self::IdentityDestroyed { .. }
-            | Self::PublicChannelMessage { .. }
-            | Self::PublicChannelEdit { .. }
-            | Self::PublicLinkPreviewSet { .. }
-            | Self::PublicChannelDelete { .. }
-            | Self::PublicChannelAddReaction { .. }
-            | Self::PublicChannelRemoveReaction { .. }
-            | Self::PublicChannelSyncResponse { .. }
             | Self::ProfileCard { .. }
             | Self::RosterNotice { .. }
             | Self::RosterSync { .. }
@@ -4923,8 +4642,11 @@ impl HavenMessage {
             | Self::NodeOffer { .. }
             | Self::NodeChoice { .. }
             | Self::NodeBookSync { .. }
-            | Self::ShareManifestResponse { .. } => false,
+            // Meant to arrive late (the relay's buffer to an app that was down); the
+            // signature, its binding to the hold and idempotence are its replay defence.
+            | Self::SettledOut { .. } => false,
             Self::KeyRequest { .. }
+            | Self::SettledAsk { .. }
             | Self::KeyBundle { .. }
             | Self::DoorAsk { .. }
             | Self::SharedServers { .. }
@@ -4961,22 +4683,15 @@ impl HavenMessage {
             | Self::LinkDeclined
             | Self::LinkSnapshotAck { .. }
             | Self::ChannelNotificationHint { .. }
-            | Self::PublicChannelListRequest { .. }
-            | Self::PublicChannelListResponse { .. }
-            | Self::PublicChannelSyncRequest { .. }
-            | Self::PublicChannelConfigChanged { .. }
+            | Self::RetiredPublic {}
             | Self::TypingIndicator { .. }
             | Self::StatusUpdate { .. }
             | Self::AutoDownloadPref { .. }
             | Self::FileRequest { .. }
             | Self::FileUnavailable { .. }
-            | Self::PublicFileHeader { .. }
             | Self::RtcOffer { .. }
             | Self::RtcAnswer { .. }
             | Self::RtcIceCandidate { .. }
-            | Self::RtcShareOffer { .. }
-            | Self::RtcShareAnswer { .. }
-            | Self::RtcShareIceCandidate { .. }
             | Self::CallInvite { .. }
             | Self::CallAccept { .. }
             | Self::CallReject { .. }
@@ -5016,11 +4731,6 @@ impl HavenMessage {
             | Self::RecoveryStop
             | Self::RecoverySealed { .. }
             | Self::MeetingSealed { .. }
-            | Self::ShareManifestRequest { .. }
-            | Self::ShareHave { .. }
-            | Self::ShareChunkRequest { .. }
-            | Self::ShareChunkResponse { .. }
-            | Self::ShareSealed { .. }
             | Self::NodeHealth { .. } => true,
         }
     }
@@ -5040,6 +4750,7 @@ impl HavenMessage {
     /// must pick one.
     pub(crate) fn lane(&self) -> Lane {
         match self {
+            Self::RetiredPublic {} => Lane::Retired,
             Self::FriendListSync { .. }
             | Self::TypingIndicator { .. }
             | Self::StatusUpdate { .. }
@@ -5067,7 +4778,6 @@ impl HavenMessage {
             | Self::AutoDownloadPref { .. }
             | Self::FileRequest { .. }
             | Self::FileUnavailable { .. }
-            | Self::PublicFileHeader { .. }
             | Self::EmoteRequest { .. }
             | Self::EmoteAssets { .. }
             | Self::OverlayLookAsk { .. }
@@ -5078,6 +4788,8 @@ impl HavenMessage {
             | Self::ProfileRelay { .. }
             | Self::ProfileCard { .. }
             | Self::RosterSync { .. }
+            | Self::SettledOut { .. }
+            | Self::SettledAsk { .. }
             | Self::SharedServers { .. }
             | Self::IdentityDestroyed { .. }
             | Self::MlsKeyPackage { .. }
@@ -5091,12 +4803,8 @@ impl HavenMessage {
             Self::ServerJoinRequest { .. }
             | Self::ServerStateSnapshot { .. }
             | Self::ServerJoinRejected { .. }
-            | Self::ServerJoinResolved { .. } => Lane::Join,
-            Self::ShareManifestRequest { .. }
-            | Self::ShareManifestResponse { .. }
-            | Self::ShareHave { .. }
-            | Self::ShareChunkRequest { .. }
-            | Self::ShareChunkResponse { .. } => Lane::Share,
+            | Self::ServerJoinResolved { .. }
+            | Self::ServerJoinWithdrawn { .. } => Lane::Join,
             Self::RecoveryHello { .. }
             | Self::RecoveryWelcome { .. }
             | Self::RecoveryTransferPlan { .. }
@@ -5141,13 +4849,6 @@ impl HavenMessage {
             | Self::FriendAccept { .. }
             | Self::FriendReject { .. }
             | Self::FriendRemove { .. }
-            | Self::PublicChannelMessage { .. }
-            | Self::PublicChannelEdit { .. }
-            | Self::PublicLinkPreviewSet { .. }
-            | Self::PublicChannelDelete { .. }
-            | Self::PublicChannelAddReaction { .. }
-            | Self::PublicChannelRemoveReaction { .. }
-            | Self::PublicChannelSyncResponse { .. }
             | Self::KeyRequest { .. }
             | Self::KeyBundle { .. }
             | Self::MlsKeyPackageRequest { .. }
@@ -5161,21 +4862,13 @@ impl HavenMessage {
             | Self::LinkSealed { .. }
             | Self::LinkDeclined
             | Self::LinkSnapshotAck { .. }
-            | Self::PublicChannelListRequest { .. }
-            | Self::PublicChannelListResponse { .. }
-            | Self::PublicChannelSyncRequest { .. }
-            | Self::PublicChannelConfigChanged { .. }
             | Self::RtcOffer { .. }
             | Self::RtcAnswer { .. }
             | Self::RtcIceCandidate { .. }
-            | Self::RtcShareOffer { .. }
-            | Self::RtcShareAnswer { .. }
-            | Self::RtcShareIceCandidate { .. }
             | Self::PeerExchange { .. }
             | Self::RosterNotice { .. }
             | Self::RecoverySealed { .. }
-            | Self::MeetingSealed { .. }
-            | Self::ShareSealed { .. } => Lane::Relay,
+            | Self::MeetingSealed { .. } => Lane::Relay,
         }
     }
 
@@ -5197,6 +4890,7 @@ impl HavenMessage {
             | Self::ServerJoinRequest { server_id, .. }
             | Self::ServerJoinRejected { server_id, .. }
             | Self::ServerJoinResolved { server_id, .. }
+            | Self::ServerJoinWithdrawn { server_id, .. }
             | Self::DoorAsk { server_id, .. }
             | Self::DoorGrant { server_id, .. }
             | Self::MemberKickBroadcast { server_id, .. }
@@ -5215,17 +4909,6 @@ impl HavenMessage {
             | Self::MlsUpdateTurnDeclined { server_id, .. }
             | Self::MlsCommitCatchup { server_id, .. }
             | Self::ChannelNotificationHint { server_id, .. }
-            | Self::PublicChannelMessage { server_id, .. }
-            | Self::PublicChannelEdit { server_id, .. }
-            | Self::PublicLinkPreviewSet { server_id, .. }
-            | Self::PublicChannelDelete { server_id, .. }
-            | Self::PublicChannelAddReaction { server_id, .. }
-            | Self::PublicChannelRemoveReaction { server_id, .. }
-            | Self::PublicChannelListRequest { server_id, .. }
-            | Self::PublicChannelListResponse { server_id, .. }
-            | Self::PublicChannelSyncRequest { server_id, .. }
-            | Self::PublicChannelSyncResponse { server_id, .. }
-            | Self::PublicChannelConfigChanged { server_id, .. }
             | Self::TypingIndicator { server_id, .. }
             | Self::PeerExchange { server_id, .. }
             | Self::VoiceChannelJoin { server_id, .. }
@@ -5235,7 +4918,8 @@ impl HavenMessage {
             | Self::VoiceChannelCameraState { server_id, .. }
             | Self::VoiceChannelRecordingState { server_id, .. }
             | Self::RecoveryHello { server_id, .. } => server(server_id),
-            Self::PublicFileHeader { sid, .. } => server(sid),
+            Self::SettledAsk { server: id, .. } => server(id),
+            Self::SettledOut { notice } => server(&notice.server),
             Self::ConferenceJoinRequest { conf_id, .. }
             | Self::ConferenceJoinDenied { conf_id, .. }
             | Self::ConferenceLobbyInfo { conf_id, .. }
@@ -5243,6 +4927,7 @@ impl HavenMessage {
             | Self::ConferenceEnded { conf_id, .. }
             | Self::ConferenceKicked { conf_id, .. } => meeting(conf_id),
             Self::KeyRequest { .. }
+            | Self::RetiredPublic {}
             | Self::KeyBundle { .. }
             | Self::Encrypted { .. }
             | Self::JoinSealed { .. }
@@ -5276,9 +4961,6 @@ impl HavenMessage {
             | Self::RtcOffer { .. }
             | Self::RtcAnswer { .. }
             | Self::RtcIceCandidate { .. }
-            | Self::RtcShareOffer { .. }
-            | Self::RtcShareAnswer { .. }
-            | Self::RtcShareIceCandidate { .. }
             | Self::CallInvite { .. }
             | Self::CallAccept { .. }
             | Self::CallReject { .. }
@@ -5313,12 +4995,6 @@ impl HavenMessage {
             | Self::RecoveryShardReceived { .. }
             | Self::RecoveryStop
             | Self::RecoverySealed { .. }
-            | Self::ShareManifestRequest { .. }
-            | Self::ShareManifestResponse { .. }
-            | Self::ShareHave { .. }
-            | Self::ShareChunkRequest { .. }
-            | Self::ShareChunkResponse { .. }
-            | Self::ShareSealed { .. }
             // Personal: between friends and our own devices, about no server.
             | Self::NodeOffer { .. }
             | Self::NodeChoice { .. }
@@ -5337,8 +5013,6 @@ pub(crate) enum Lane {
     Carried,
     /// Only inside [`MessageEnvelope::CallSignal`], whose arm whitelists it again.
     CallSignal,
-    /// Only inside [`HavenMessage::ShareSealed`], under the share's link key.
-    Share,
     /// Only inside [`HavenMessage::JoinSealed`], under a server's join key or a
     /// joiner's reply key.
     Join,
@@ -5346,6 +5020,8 @@ pub(crate) enum Lane {
     Recovery,
     /// Only inside [`HavenMessage::MeetingSealed`], under the meeting link's key.
     Meeting,
+    /// Nowhere: a removed feature's frame, which every lane check refuses.
+    Retired,
 }
 
 impl MessageEnvelope {
@@ -5564,6 +5240,10 @@ pub(crate) struct PendingFileStream {
     /// A TAP's ask let this stream in (its header carried a tapped receipt, or re-sent the
     /// header of a stream that did): only such a stream may refill bytes the media budget took.
     pub tapped: bool,
+    /// The temp file of this sender's declined push, when an ask un-declined it while
+    /// those bytes were still arriving: they fail this header's key and are deleted with
+    /// no re-request. Any other bytes failing it keep the safety re-request.
+    pub stale_push: Option<std::path::PathBuf>,
 }
 
 /// A completed file stream whose FileHeader has not landed yet, held under its stream id.
@@ -5572,6 +5252,9 @@ pub(crate) struct EarlyStream {
     pub size: u64,
     pub sender: String,
     pub parked_at: std::time::Instant,
+    /// These bytes took the place of other bytes parked under the same stream id, which
+    /// may have been the ones a header names: never taken for a declined push's.
+    pub displaced: bool,
 }
 
 /// Pending streamed shard transfer — metadata stored here until stream bytes arrive.
@@ -5595,15 +5278,6 @@ pub(crate) struct PendingShardStream {
     pub asked: bool,
     /// A recovery plan's transfer: awaited, so never a store nobody asked for.
     pub recovery: bool,
-}
-
-/// A public post's author as a guest is shown it: the author's own signed card, and the
-/// avatar whose hash it signs when the answer had room for it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct SenderCard {
-    pub card: SignedCard,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub avatar_b64: String,
 }
 
 /// A single message in a sync batch.
@@ -5638,8 +5312,7 @@ pub(crate) struct SyncMessageItem {
     /// Author's own deletion signature for `hidden_at`: the "ch-delete" proof
     /// stored in `message_deletions` at deletion time. Receivers REJECT-ABSENT,
     /// because a bare `hidden_at` in a sync batch is a censorship primitive: any
-    /// responder, or a relay tampering with a plaintext public-channel batch,
-    /// could hide arbitrary messages on the victim.
+    /// responder could hide arbitrary messages on the victim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_sig: Option<String>,
     /// Author public key (base64 protobuf) paired with `hidden_sig`.
@@ -5763,47 +5436,6 @@ pub(crate) struct SyncFileMetaItem {
     pub blob: Option<Box<super::blob_ref::BlobRef>>,
 }
 
-/// A file card on a Relay-lane frame (public posts, guest sync): it can never hold a blob ref,
-/// whichever way it was made (W1 review H3). `From` is the only constructor and strips it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(from = "SyncFileMetaItem")]
-pub(crate) struct PublicFileMeta(SyncFileMetaItem);
-
-impl From<SyncFileMetaItem> for PublicFileMeta {
-    fn from(mut card: SyncFileMetaItem) -> Self {
-        card.blob = None;
-        Self(card)
-    }
-}
-
-impl std::ops::Deref for PublicFileMeta {
-    type Target = SyncFileMetaItem;
-    fn deref(&self) -> &SyncFileMetaItem {
-        &self.0
-    }
-}
-
-/// A sync item on a Relay-lane frame (guest sync): its card can never hold a blob ref.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(from = "SyncMessageItem")]
-pub(crate) struct PublicSyncItem(SyncMessageItem);
-
-impl From<SyncMessageItem> for PublicSyncItem {
-    fn from(mut item: SyncMessageItem) -> Self {
-        if let Some(card) = item.file_meta.as_mut() {
-            card.blob = None;
-        }
-        Self(item)
-    }
-}
-
-impl std::ops::Deref for PublicSyncItem {
-    type Target = SyncMessageItem;
-    fn deref(&self) -> &SyncMessageItem {
-        &self.0
-    }
-}
-
 impl SyncFileMetaItem {
     /// The card for a stored file, as a sync responder re-serves it.
     pub(crate) fn from_stored(f: &crate::storage::StoredFile, sender: String) -> Self {
@@ -5848,19 +5480,6 @@ pub struct VideoThumbRef {
     /// Video duration in milliseconds.
     #[serde(default)]
     pub dur_ms: u32,
-}
-
-/// Back-reference to a hidden Share providing chunked P2P delivery for large
-/// files (>34 MB) or progressive video streaming, so the receiver joins the
-/// share swarm instead of waiting for a direct P2P binary stream.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShareRef {
-    /// Root hash of the share manifest (hex, 64 chars).
-    #[serde(default)]
-    pub root_hash: String,
-    /// AES-256-GCM encryption key for the share chunks (hex, 64 chars).
-    #[serde(default)]
-    pub key: String,
 }
 
 /// Identifies the ORIGINATOR of a (potentially forwarded) media stream
@@ -5929,8 +5548,7 @@ pub struct LinkPreviewRef {
     /// Social-post extras (issue #45), absent for a plain OpenGraph card.
     ///
     /// BOXED ON PURPOSE. A `LinkPreviewRef` sits BY VALUE inside
-    /// `ChannelMessagePayload`, `DirectMessagePayload` and
-    /// `HavenMessage::PublicChannelMessage`, all of which live in the swarm event
+    /// `ChannelMessagePayload` and `DirectMessagePayload`, both of which live in the swarm event
     /// loop's async state machines; five inline fields grew every one of those
     /// frames by ~80 bytes and overflowed the 2 MB tokio worker stack in debug
     /// builds. Behind one pointer the same data costs 8 bytes, so anything added
@@ -5994,6 +5612,11 @@ pub(crate) struct GapDigest {
     pub from: i64,
     pub until: i64,
     pub days: Vec<GapDay>,
+    /// A channel CHANGE digest only: it covers held rows from here, below the ask's
+    /// `from_row` (rows a server's retention keeps since first sight), so a missed change
+    /// to them heals too. Absent = from `from_row`; a gap or DM digest never sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_from: Option<i64>,
 }
 
 /// A position in (timestamp, message id) order: "strictly after" it. `mid` "" sorts
@@ -6371,6 +5994,40 @@ mod epoch_catchup_wire_tests {
     fn retired_file_chunk_is_refused_at_parse() {
         let envelope = r#"{"t":"file_chunk","fid":"f","idx":0,"data":""}"#;
         assert!(serde_json::from_str::<MessageEnvelope>(envelope).is_err());
+    }
+
+    /// Hollow Share is gone (Nov 2026): an older client's share control, its sealed
+    /// lane and its data-channel signals never parse, so no handler sees one.
+    #[test]
+    fn retired_share_frames_are_refused_at_parse() {
+        for frame in [
+            r#"{"type":"share_manifest_req","root_hash":"ab"}"#,
+            r#"{"type":"share_manifest_resp","root_hash":"ab","manifest_b64":""}"#,
+            r#"{"type":"share_have","root_hash":"ab","bitmap_b64":"","chunk_count":1}"#,
+            r#"{"type":"share_chunk_req","root_hash":"ab","indices":[0]}"#,
+            r#"{"type":"share_chunk_resp","root_hash":"ab","index":0,"data_b64":""}"#,
+            r#"{"type":"share_sealed","root_hash":"ab","nonce":"","ct":""}"#,
+            r#"{"type":"rtc_share_offer","sdp":"v=0","conn_id":"c"}"#,
+            r#"{"type":"rtc_share_answer","sdp":"v=0","conn_id":"c"}"#,
+            r#"{"type":"rtc_share_ice","candidate":"x","sdp_mid":"0","sdp_mline_index":0,"conn_id":"c"}"#,
+        ] {
+            assert!(serde_json::from_str::<HavenMessage>(frame).is_err(), "{frame}");
+        }
+    }
+
+    /// An older client's header for a file over the direct cap still names its share:
+    /// the key is ignored, so the header is judged like any other (and its size refuses it).
+    #[test]
+    fn an_old_share_backed_header_parses_without_its_share() {
+        let old = r#"{"t":"file_hdr","fid":"f","name":"big.bin","ext":"bin","mime":"application/octet-stream","size":40000000,"chunks":0,"ts":1,"share_ref":{"root_hash":"ab","key":"cd"}}"#;
+        match serde_json::from_str::<MessageEnvelope>(old).expect("an old header still parses") {
+            MessageEnvelope::FileHeader { inner } => {
+                assert_eq!(inner.size, 40_000_000);
+                let wire = serde_json::to_string(&inner).unwrap();
+                assert!(!wire.contains("share"), "the share reference survived: {wire}");
+            }
+            other => panic!("unexpected envelope: {other:?}"),
+        }
     }
 
     /// Tag pin: the probe's wire name is part of the protocol.

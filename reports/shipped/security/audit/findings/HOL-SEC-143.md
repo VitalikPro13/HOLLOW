@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   phase E+F olm C-OLM-01; class 10
 Attacker:    P-04 friend, P-05 member
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release with v2 message signatures through 0.11.1
 ```
 
 ## Description

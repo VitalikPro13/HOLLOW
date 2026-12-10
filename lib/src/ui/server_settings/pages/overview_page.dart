@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/server_avatar_anim_provider.dart';
 import 'package:hollow/src/core/providers/server_avatar_provider.dart';
@@ -385,6 +386,7 @@ class _Editor extends ConsumerWidget {
           controller: draft.name,
           hintText: 'Server name',
           maxLength: 32,
+          inputFormatters: FoldText.nameFormatters(FoldText.serverNameChars),
         ),
         const SizedBox(height: HollowSpacing.md),
         const SettingsFieldLabel(label: 'Description'),
@@ -394,6 +396,7 @@ class _Editor extends ConsumerWidget {
           hintText: 'What is this server about?',
           maxLines: 3,
           maxLength: 256,
+          inputFormatters: FoldText.descriptionFormatters(),
         ),
       ],
     );

@@ -121,6 +121,10 @@ pub fn compute_repair_plan(
     members: &[String],
     pledges: &HashMap<String, u64>,
 ) -> Option<RepairPlan> {
+    // A repair pulls shards like a download, so it takes no manifest a download refuses.
+    if manifest.shape_refused().is_some() {
+        return None;
+    }
     let k = manifest.k as usize;
     let m = manifest.m as usize;
 
@@ -318,6 +322,21 @@ mod tests {
         let plan = plan.unwrap();
         assert_eq!(plan.missing_indices.len(), 2);
         assert_eq!(plan.available_shards.len(), 3);
+    }
+
+    /// HOL-SEC-270: a repair pulls shards like a download, so a manifest for a file over
+    /// the send limit plans nothing.
+    #[test]
+    fn repair_plan_refuses_a_manifest_over_the_send_limit() {
+        let mut manifest = make_manifest("cid1", 3, 2);
+        manifest.original_size = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+        let placements: Vec<PlacementRecord> = (0..5)
+            .map(|i| make_placement("cid1", i, &format!("peer_{i}"), i < 3))
+            .collect();
+        let online: HashSet<String> = (0..5).map(|i| format!("peer_{i}")).collect();
+        let members: Vec<String> = (0..8).map(|i| format!("peer_{i}")).collect();
+        let pledges: HashMap<String, u64> = members.iter().map(|m| (m.clone(), 1000)).collect();
+        assert!(compute_repair_plan(&manifest, &placements, &online, &members, &pledges).is_none());
     }
 
     #[test]

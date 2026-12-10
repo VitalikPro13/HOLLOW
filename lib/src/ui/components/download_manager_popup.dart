@@ -2,9 +2,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/ui/components/attachment_image.dart';
-import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/download_manager_provider.dart';
-import 'package:hollow/src/core/providers/share_tab_provider.dart';
 import 'package:hollow/src/core/services/reveal_in_folder.dart';
 import 'package:hollow/src/theme/hollow_colors.dart';
 import 'package:hollow/src/theme/hollow_shadows.dart';
@@ -16,9 +14,7 @@ import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/overlay_hosts.dart';
-import 'package:hollow/src/ui/share/share_card.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import 'package:hollow/src/ui/components/hollow_spinner.dart';
 
 /// Shows a download manager popup anchored near the tap position.
 void showDownloadManagerPopup({
@@ -106,10 +102,6 @@ class _DownloadManagerOverlayState
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
     final entries = ref.watch(downloadManagerEntriesProvider);
-    final allShares = ref.watch(shareTabProvider);
-    final shareItems = downloadingShares(allShares)
-        .where((s) => s.contextType == null)
-        .toList();
 
     const cardWidth = 340.0;
     const maxHeight = 420.0;
@@ -191,7 +183,7 @@ class _DownloadManagerOverlayState
                               ),
                             ),
                             const Spacer(),
-                            if (entries.isNotEmpty || shareItems.isNotEmpty)
+                            if (entries.isNotEmpty)
                               HollowPressable(
                                 onTap: () {
                                   ref.read(downloadManagerStateProvider.notifier).clearAll();
@@ -215,7 +207,7 @@ class _DownloadManagerOverlayState
 
                       Container(height: 1, color: hollow.border),
 
-                      if (entries.isEmpty && shareItems.isEmpty)
+                      if (entries.isEmpty)
                         const HollowEmptyState(
                           title: 'No downloads yet',
                           description:
@@ -228,7 +220,7 @@ class _DownloadManagerOverlayState
                             padding: const EdgeInsets.symmetric(
                               vertical: HollowSpacing.xs,
                             ),
-                            itemCount: shareItems.length + entries.length,
+                            itemCount: entries.length,
                             separatorBuilder: (_, _) => Padding(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: HollowSpacing.md,
@@ -239,10 +231,7 @@ class _DownloadManagerOverlayState
                               ),
                             ),
                             itemBuilder: (context, index) {
-                              if (index < shareItems.length) {
-                                return _ShareDownloadTile(item: shareItems[index]);
-                              }
-                              final entry = entries[index - shareItems.length];
+                              final entry = entries[index];
                               if (entry.type == DownloadEntryType.rebalance) {
                                 return _RebalanceTile(entry: entry);
                               }
@@ -381,98 +370,6 @@ class _SavedFileTile extends ConsumerWidget {
             : (entry.isImage ? LucideIcons.image : LucideIcons.file),
         size: 18,
         color: hollow.textSecondary,
-      ),
-    );
-  }
-}
-
-class _ShareDownloadTile extends StatelessWidget {
-  final ShareItemState item;
-
-  const _ShareDownloadTile({required this.item});
-
-  @override
-  Widget build(BuildContext context) {
-    final hollow = HollowTheme.of(context);
-    final completed = item.state == 'completed';
-    final failed = item.state == 'failed';
-    final progress = item.chunksTotal > 0
-        ? item.chunksHave / item.chunksTotal
-        : 0.0;
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(
-        horizontal: HollowSpacing.md,
-        vertical: HollowSpacing.sm,
-      ),
-      child: Row(
-        children: [
-          if (completed)
-            Container(
-              width: 40,
-              height: 40,
-              decoration: BoxDecoration(
-                color: hollow.success.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(hollow.radiusMd),
-              ),
-              alignment: Alignment.center,
-              child: Icon(LucideIcons.check, size: 16, color: hollow.success),
-            )
-          else
-            SizedBox(
-              width: 40,
-              height: 40,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  HollowSpinner.large(
-                    value: progress,
-                    color: failed ? hollow.error : null,
-                  ),
-                  Text(
-                    '${(progress * 100).round()}%',
-                    style: HollowTypography.micro.copyWith(
-                      color: hollow.textSecondary,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          const SizedBox(width: HollowSpacing.sm),
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  item.fileName,
-                  style: HollowTypography.bodySmall.copyWith(
-                    color: hollow.textPrimary,
-                    fontWeight: FontWeight.w500,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const SizedBox(height: HollowSpacing.xxs),
-                Text(
-                  completed
-                      ? ShareCard.formatSize(item.totalSize)
-                      : failed
-                          ? friendlyError(item.error ?? '',
-                              fallback: 'This download stopped. Try again.')
-                          : '${item.chunksHave}/${item.chunksTotal} chunks  ·  ${ShareCard.formatSpeed(item.bytesPerSec)}/s',
-                  style: HollowTypography.micro.copyWith(
-                    color: completed ? hollow.success
-                        : failed ? hollow.error
-                        : hollow.textSecondary,
-                  ),
-                  maxLines: 1,
-                ),
-              ],
-            ),
-          ),
-        ],
       ),
     );
   }

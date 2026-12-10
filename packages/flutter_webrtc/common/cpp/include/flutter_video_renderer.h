@@ -3,6 +3,7 @@
 
 #include "flutter_common.h"
 #include "flutter_webrtc_base.h"
+#include "task_runner.h"
 
 #include "rtc_video_frame.h"
 #include "rtc_video_renderer.h"
@@ -33,6 +34,10 @@ class FlutterVideoRenderer
 
   void SetVideoTrack(scoped_refptr<RTCVideoTrack> track);
 
+  // Drops the last frame of a disposed renderer, which stays alive (with the
+  // pixels it last handed out) until the engine stops reading its texture.
+  void ReleaseFrame();
+
   int64_t texture_id() { return texture_id_; }
 
   bool CheckMediaStream(std::string mediaId);
@@ -55,7 +60,8 @@ class FlutterVideoRenderer
   scoped_refptr<RTCVideoFrame> frame_;
   std::unique_ptr<flutter::TextureVariant> texture_;
   std::shared_ptr<FlutterDesktopPixelBuffer> pixel_buffer_;
-  mutable std::shared_ptr<uint8_t> rgb_buffer_;
+  // HOLLOW (#166): an array type, so the pixels are freed with delete[].
+  mutable std::shared_ptr<uint8_t[]> rgb_buffer_;
   mutable std::mutex mutex_;
   RTCVideoFrame::VideoRotation rotation_ = RTCVideoFrame::kVideoRotation_0;
 };

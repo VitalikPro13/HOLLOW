@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::crdt::server_state::ServerState;
+use crate::crdt::server_state::{Anchor, ServerState};
 use crate::storage::MessageStore;
 
 /// The identity's choice for its phones, as JSON [`AgeGateEntry`].
@@ -263,6 +263,42 @@ pub(crate) fn own_consent_at(db_path: &str, db_passphrase: &str, server_id: &str
     join_consent_at(db_path, db_passphrase, server_id, false)
 }
 
+/// What our answer to a join says of the server's 18+ flag (HOL-SEC-285): our own fold's
+/// bit, and only while we are the owner of an anchored server.
+pub(crate) fn owner_word(state: &ServerState, local_master: &str) -> Option<bool> {
+    (state.anchor() != Anchor::Legacy && state.current_owner().as_deref() == Some(local_master)).then(|| state.is_nsfw())
+}
+
+/// How old a join answer's seal may be for its owner's word to count (the live join
+/// window): an answer that waited at the relay may predate a flag set since.
+pub(crate) const JOIN_WORD_FRESH_MS: i64 = 15_000;
+
+/// Whether the answer completing our join settles the server at once (HOL-SEC-285): the
+/// anchored owner's own "not 18+" in a LIVE answer (never a parked or refused join's, and
+/// sealed within [`JOIN_WORD_FRESH_MS`]), from a device the
+/// server's view places under that owner, while our fold does not say 18+. The fold alone
+/// never settles: a join answer is budgeted, so a missing or "false" register may be
+/// missing a newer op. The owner may set the flag whenever it likes, and no partial answer
+/// can hide its role.
+pub(crate) fn join_answer_settles(
+    state: &ServerState,
+    answerer_master: Option<&str>,
+    word: Option<bool>,
+    live: bool,
+    sealed_ms: i64,
+    now_ms: i64,
+) -> bool {
+    let owner = state.current_owner();
+    live
+        && now_ms.saturating_sub(sealed_ms) <= JOIN_WORD_FRESH_MS
+        && word == Some(false)
+        && !state.is_nsfw()
+        && state.anchor() != Anchor::Legacy
+        && owner.is_some()
+        && state.anchor_owner() == owner
+        && answerer_master.is_some_and(|m| owner.as_deref() == Some(m))
+}
+
 /// [`note_settled`] on the node's database.
 pub(crate) fn note_settled_at(db_path: &str, db_passphrase: &str, server_id: &str) -> bool {
     MessageStore::lease(db_path, db_passphrase).is_ok_and(|store| note_settled(&store, server_id))
@@ -340,6 +376,15 @@ pub(crate) fn overlay_push_prefs(prefs_json: &str, hidden: &[String]) -> Option<
     serde_json::to_string(&prefs).ok()
 }
 
+/// What the relay mutes: the servers this device hides, and every server we left with
+/// the leave kept for a restore's outcome (HOL-SEC-286), which nothing may wake us for.
+fn relay_muted(store: &MessageStore, hidden: &[String]) -> Vec<String> {
+    let mut muted: Vec<String> = hidden.iter().cloned().chain(super::settled_out::kept_leaves_in(store)).collect();
+    muted.sort_unstable();
+    muted.dedup();
+    muted
+}
+
 /// The hidden set the relay last got and the one Dart last heard, kept apart so a
 /// resend of the filters never swallows a move Dart has not heard.
 #[derive(Default)]
@@ -385,7 +430,8 @@ impl Sent {
             })
             .flatten();
         let force = force || (view.is_some() && view != self.view);
-        let (prefs, moved) = self.step(hidden, dart_prefs, force, tell_dart);
+        let muted = relay_muted(&store, &hidden);
+        let (prefs, moved) = self.step(hidden, muted, dart_prefs, force, tell_dart);
         let prefs = prefs.map(|json| {
             self.view = view;
             // Only this phone's own yes lifts its siblings' marks for it, never a computer's.
@@ -394,22 +440,22 @@ impl Sent {
         (prefs, moved.then(|| allowed_here(&store, platform)))
     }
 
-    /// The push filters to send now (Dart's own, hidden servers muted) when the hidden
-    /// set moved since the relay's copy or `force`, and whether a `tell_dart` caller
-    /// must report a move since Dart last heard. Nothing goes before Dart's own prefs:
-    /// the relay replaces the whole filter set, `~dm` mutes included.
-    fn step(&mut self, hidden: Vec<String>, dart_prefs: Option<&str>, force: bool, tell_dart: bool) -> (Option<String>, bool) {
+    /// The push filters to send now (Dart's own, `muted` servers at "nothing") when the
+    /// muted set moved since the relay's copy or `force`, and whether a `tell_dart` caller
+    /// must report a move of the `hidden` set since Dart last heard. Nothing goes before
+    /// Dart's own prefs: the relay replaces the whole filter set, `~dm` mutes included.
+    fn step(&mut self, hidden: Vec<String>, muted: Vec<String>, dart_prefs: Option<&str>, force: bool, tell_dart: bool) -> (Option<String>, bool) {
         let moved = tell_dart && self.told.as_ref().is_some_and(|before| *before != hidden);
         if tell_dart || self.told.is_none() {
-            self.told = Some(hidden.clone());
+            self.told = Some(hidden);
         }
         let Some(dart_prefs) = dart_prefs else { return (None, moved) };
-        if !force && self.relay.as_ref() == Some(&hidden) {
+        if !force && self.relay.as_ref() == Some(&muted) {
             return (None, moved);
         }
         let first = self.relay.is_none();
-        let prefs = if first && !force && hidden.is_empty() { None } else { overlay_push_prefs(dart_prefs, &hidden) };
-        self.relay = Some(hidden);
+        let prefs = if first && !force && muted.is_empty() { None } else { overlay_push_prefs(dart_prefs, &muted) };
+        self.relay = Some(muted);
         (prefs, moved)
     }
 }
@@ -858,28 +904,49 @@ mod tests {
     fn agegate_a_move_seen_by_a_prefs_resend_still_reaches_dart() {
         let mut sent = Sent::default();
         let prefs = Some("{}");
-        assert_eq!(sent.step(vec![], prefs, true, false), (Some("{}".into()), false), "Dart's first prefs, the baseline");
-        let (resend, moved) = sent.step(vec!["s".into()], prefs, true, false);
+        assert_eq!(sent.step(vec![], vec![], prefs, true, false), (Some("{}".into()), false), "Dart's first prefs, the baseline");
+        let (resend, moved) = sent.step(vec!["s".into()], vec!["s".into()], prefs, true, false);
         assert_eq!(level_of(&resend.unwrap(), "s"), "nothing", "a resend mutes the newly hidden server");
         assert!(!moved, "a caller that tells Dart nothing reports no move");
-        assert_eq!(sent.step(vec!["s".into()], prefs, false, true), (None, true), "the next tick still tells Dart");
-        assert_eq!(sent.step(vec!["s".into()], prefs, false, true), (None, false), "and only once");
-        let (_, moved) = sent.step(vec![], prefs, true, false);
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], prefs, false, true), (None, true), "the next tick still tells Dart");
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], prefs, false, true), (None, false), "and only once");
+        let (_, moved) = sent.step(vec![], vec![], prefs, true, false);
         assert!(!moved);
-        assert_eq!(sent.step(vec![], prefs, false, true), (None, true), "the server settling shows again");
+        assert_eq!(sent.step(vec![], vec![], prefs, false, true), (None, true), "the server settling shows again");
+    }
+
+    /// HOL-SEC-286: a server whose leave waits for a restore's outcome is muted at the
+    /// relay from the moment the leave is kept, and Dart never hears it as an age-gate move.
+    #[test]
+    fn hs286_a_kept_leave_is_muted_at_the_relay_and_no_age_move() {
+        let (_t, st) = store();
+        assert!(relay_muted(&st, &["a".into()]) == vec!["a".to_string()], "nothing kept yet");
+        st.save_setting("leave_pending:k", "1").unwrap();
+        assert_eq!(relay_muted(&st, &["a".into()]), vec!["a".to_string(), "k".to_string()], "the kept leave joins the muted set");
+        assert_eq!(relay_muted(&st, &["k".into()]), vec!["k".to_string()], "once");
+        let mut sent = Sent::default();
+        let prefs = Some("{}");
+        let (first, moved) = sent.step(vec![], relay_muted(&st, &[]), prefs, false, true);
+        assert_eq!(level_of(&first.expect("a kept leave alone sends the filters"), "k"), "nothing");
+        assert!(!moved, "a kept leave is no age-gate move");
+        assert_eq!(sent.step(vec![], relay_muted(&st, &[]), prefs, false, true), (None, false), "the relay holds it already");
+        st.delete_setting("leave_pending:k").unwrap();
+        let (lifted, moved) = sent.step(vec![], relay_muted(&st, &[]), prefs, false, true);
+        assert_eq!(lifted.as_deref(), Some("{}"), "a resolved kept leave lifts the mute");
+        assert!(!moved);
     }
 
     #[test]
     fn agegate_no_overlay_is_sent_before_darts_prefs() {
         let mut sent = Sent::default();
-        assert_eq!(sent.step(vec!["s".into()], None, false, true), (None, false), "a tick before Dart's prefs");
-        assert_eq!(sent.step(vec!["s".into()], None, true, false), (None, false), "a reconnect before Dart's prefs");
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], None, false, true), (None, false), "a tick before Dart's prefs");
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], None, true, false), (None, false), "a reconnect before Dart's prefs");
         let dart = r#"{"~dm":{"level":"nothing","channels":{"d1":"nothing"}}}"#;
-        let (first, _) = sent.step(vec!["s".into()], Some(dart), true, false);
+        let (first, _) = sent.step(vec!["s".into()], vec!["s".into()], Some(dart), true, false);
         let first = first.expect("Dart's prefs carry the overlay");
         assert_eq!(level_of(&first, "s"), "nothing");
         assert_eq!(level_of(&first, "~dm"), "nothing", "the DM mutes survive");
-        assert_eq!(sent.step(vec!["s".into()], Some(dart), false, true), (None, false), "the relay holds it already");
+        assert_eq!(sent.step(vec!["s".into()], vec!["s".into()], Some(dart), false, true), (None, false), "the relay holds it already");
     }
 
     #[test]
@@ -932,5 +999,63 @@ mod tests {
         let next = sibling_mute(&slow, Platform::Desktop, after.iter().map(|(k, v)| (k, v)), "me").unwrap();
         assert!(next.servers.contains(&b.to_string()));
         assert!(next.set_at > first.set_at, "the relay keeps the older set: the new flag never reaches the sleeping phone");
+    }
+
+    /// An anchored server (a 40-hex genesis id) owned by "owner", flagged as given.
+    fn joinfix_state(flag: Option<bool>) -> ServerState {
+        let mut s = ServerState::new("ab".repeat(20), "S".into(), "owner".into());
+        if let Some(on) = flag {
+            s.settings.insert("is_nsfw".into(), AdminLwwReg::new(on.to_string(), HlcTimestamp::zero(""), 0));
+        }
+        s
+    }
+
+    /// [`join_answer_settles`] for an answer sealed just now.
+    fn settles(state: &ServerState, answerer: Option<&str>, word: Option<bool>) -> bool {
+        join_answer_settles(state, answerer, word, true, NOW - 1_000, NOW)
+    }
+
+    #[test]
+    fn joinfix_a_stale_answer_settles_nothing() {
+        let clean = joinfix_state(None);
+        assert!(join_answer_settles(&clean, Some("owner"), Some(false), true, NOW - JOIN_WORD_FRESH_MS, NOW));
+        assert!(
+            !join_answer_settles(&clean, Some("owner"), Some(false), true, NOW - JOIN_WORD_FRESH_MS - 1, NOW),
+            "an answer that waited at the relay may predate a flag",
+        );
+        assert!(
+            !join_answer_settles(&clean, Some("owner"), Some(false), false, NOW - 1_000, NOW),
+            "a parked or refused join's answer settles nothing, however fresh its seal",
+        );
+    }
+
+    #[test]
+    fn joinfix_only_the_anchored_owners_not_18_plus_settles_a_join() {
+        let clean = joinfix_state(None);
+        assert_eq!(clean.anchor(), Anchor::Genesis, "precondition: anchored");
+        assert!(settles(&clean, Some("owner"), Some(false)), "the owner's own no settles");
+        assert!(!settles(&clean, Some("owner"), None), "an owner that said nothing (an old build) settles nothing");
+        assert!(!settles(&clean, Some("owner"), Some(true)), "an owner's yes never settles");
+        assert!(!settles(&clean, Some("admin"), Some(false)), "anyone but the owner settles nothing");
+        assert!(!settles(&clean, None, Some(false)), "a device the view does not place settles nothing");
+        assert!(!settles(&joinfix_state(Some(true)), Some("owner"), Some(false)), "our fold's 18+ wins");
+        assert!(settles(&joinfix_state(Some(false)), Some("owner"), Some(false)));
+
+        let legacy = ServerState::new("s".repeat(32), "S".into(), "owner".into());
+        assert_eq!(legacy.anchor(), Anchor::Legacy);
+        assert!(!settles(&legacy, Some("owner"), Some(false)), "a legacy server's owner is not fixed");
+
+        let mut pinned = joinfix_state(None);
+        pinned.owner_pin = Some("someone-else".into());
+        assert!(!settles(&pinned, Some("owner"), Some(false)), "an owner the anchor does not name");
+    }
+
+    #[test]
+    fn joinfix_only_the_anchored_owner_gives_its_word() {
+        assert_eq!(owner_word(&joinfix_state(None), "owner"), Some(false));
+        assert_eq!(owner_word(&joinfix_state(Some(true)), "owner"), Some(true));
+        assert_eq!(owner_word(&joinfix_state(None), "member"), None, "a member answering a join says nothing");
+        let legacy = ServerState::new("s".repeat(32), "S".into(), "owner".into());
+        assert_eq!(owner_word(&legacy, "owner"), None);
     }
 }

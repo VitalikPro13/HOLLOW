@@ -204,9 +204,55 @@ pub(crate) fn hash_at_rest(path: &std::path::Path) -> Option<(u64, String)> {
     Some((len, hex::encode(h.finalize())))
 }
 
+/// Why a file card may not hang under its message id (HOL-SEC-300): an m1 id names its
+/// post's author and context, and a card under it is that author's or none. `context` is
+/// the one the card's author signs there (`"{sid}:{cid}"`, or the DM recipient's master);
+/// `None` = our own DM card, whose recipient a sibling's header does not name and whose
+/// unasked delivery [`header_claim_refused`] already holds to our own devices.
+pub(crate) fn card_mid_refused(mid: Option<&str>, card_author: &str, context: Option<&str>) -> Option<&'static str> {
+    let (Some(mid), Some(context)) = (mid, context) else { return None };
+    super::mid_commit::refused(mid, card_author, context)
+        .then_some("the card hangs under a message id another author's post holds")
+}
+
+/// The context a FileHeader's card is judged in: its channel, or in a DM the recipient
+/// its author signs for, which is us unless the card is our own.
+pub(crate) fn header_card_context(sid: Option<&str>, cid: Option<&str>, card_author: &str, local_master: &str) -> Option<String> {
+    match (sid, cid) {
+        (Some(s), Some(c)) => Some(format!("{s}:{c}")),
+        _ => (card_author != local_master).then(|| local_master.to_string()),
+    }
+}
+
+/// The author a FileHeader's card belongs to: the one a committed id names, else the
+/// master of the device that sent it.
+pub(crate) fn header_card_author(fid: &str, author: Option<&str>, sender: &str) -> String {
+    match author {
+        Some(a) if is_committed_id(fid) => a.to_string(),
+        _ => super::resolver::resolve(sender),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_under_another_authors_m1_id_is_refused() {
+        let (a, e, us) = ("12D3KooWAuthor", "12D3KooWOther", "12D3KooWUs");
+        let x = super::super::mid_commit::mint(a, "srv:chan");
+        assert!(card_mid_refused(Some(&x), e, Some("srv:chan")).is_some(), "E's card under A's channel post");
+        assert!(card_mid_refused(Some(&x), a, Some("srv:chan")).is_none(), "A's own card");
+        assert!(card_mid_refused(Some(&x), a, Some("srv:other")).is_some(), "A's post id in another channel");
+        assert!(card_mid_refused(Some("0123456789abcdef0123456789abcdef"), e, Some("srv:chan")).is_none(), "legacy ids unchanged");
+        let dm = super::super::mid_commit::mint(a, us);
+        let ctx = header_card_context(None, None, e, us);
+        assert!(card_mid_refused(Some(&dm), e, ctx.as_deref()).is_some(), "E's DM card under A's DM id");
+        let ctx = header_card_context(None, None, a, us);
+        assert!(card_mid_refused(Some(&dm), a, ctx.as_deref()).is_none(), "A's DM card to us");
+        assert_eq!(header_card_context(None, None, us, us), None, "our own DM card names no recipient here");
+        assert_eq!(header_card_context(Some("s"), Some("c"), e, us).as_deref(), Some("s:c"));
+    }
 
     fn commit<'a>(sha: &'a str) -> FileCommit<'a> {
         FileCommit { author: "alice", mid: "m1", size: 3, sha256: sha, name: "a.png", ext: "png", vthumb: None }

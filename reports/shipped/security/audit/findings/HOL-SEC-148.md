@@ -9,6 +9,7 @@ Boundary:    TB-7
 Traces to:   phase E+F files C-FILES-01
 Attacker:    P-12 third-party web
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release with link previews through 0.11.1
 ```
 
 ## Description

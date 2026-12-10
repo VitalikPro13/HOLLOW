@@ -25,7 +25,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   `api::storage::unlink_cleared_files` removes only our own download directly inside
   `files/` (through `at_rest::remove`) before the names are forgotten. vault_cache/, shards
   and anything held for other members are never touched; a DM sharing the id keeps its
-  evidence. Wiki `security_write_gates` §82.
+  evidence. Wiki `security_write_gates` §91.
 
 ## Packs, support credentials, shop codes (moved from CLAUDE.md, 0.14)
 
@@ -42,7 +42,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 
 ## Storage nodes, client side (0.16, tracks S3, S4)
 
-Gates and tests: `security_write_gates.md` section 87 (the node itself: section 86; the HTTP client: section 88). Traps:
+Gates and tests: `security_write_gates.md` section 99 (the node itself: section 98; the HTTP client: section 100). Traps:
 - Anything naming a node endpoint (an offer, a NodeBook page, an own node setting) goes only to devices `Roster::authority()` counts (`node_offer::endpoint_audience`), never by the DM fan-out's or `devices_for`'s list alone: those hold devices that only waited seven days.
 - The node's clock comes only from a `/status` signed over OUR challenge (`storage_nodes::fresh_status`); `Hbp-Time` and pass times are node time, so a skewed phone still writes. Passes live in RAM, one per device and node, minted again under 7 days left.
 - Request bytes are signed in ONE place, `storage_nodes::signed_headers`, over `hbp_auth::req_bytes` (S2's file, copied unchanged; never edit it here).
@@ -58,19 +58,19 @@ Gates and tests: `security_write_gates.md` section 87 (the node itself: section 
 
 ## Storage node blobs (0.16, track S5)
 
-Gates and tests: `security_write_gates.md` section 89. Traps:
+Gates and tests: `security_write_gates.md` section 101. Traps:
 - A blob ref is a claim: it is used only through `blob_ref::bound_blob` (pin recomputed against the author's own v4 row at every read). Never read `files.blob_json` anywhere else and never add it to FILE_COLS or StoredFile (source guard).
 - A bad ref is STRIPPED (`blob_ref::lenient`, `ingest_*`), never a refusal of its header, card or item; any new carrier of a `blob` slot uses `deserialize_with = "blob_ref::lenient"`.
 - The supply rule and the serve rule are the same rule: a holder serves a ref only to devices that would accept it from that holder (`serve_for`); keep them in step.
-- A new Relay-lane carrier of a file card uses `PublicFileMeta` / `PublicSyncItem`, never `SyncFileMetaItem`.
+- No Relay-lane frame carries a file card (public channels are gone, 0.14.4); a new one would need a type that can never hold a `blob` ref.
 - v4 only behind `blob_send::sends_allowed(device)` (the relay's stated floor on THIS session); a seal and the file id come from ONE pass (`seal_for_send`).
-- A node-only card (`blob_ref::node_only`) takes bytes only from a node: every new peer-bytes path asks it. Node-only is a RECORDED mark (`files.node_only`, set where a ref landed the card), never "over the limit and no share ref": a Share card synced by catch-up has no share ref and must stay pullable.
+- A node-only card (`blob_ref::node_only`) takes bytes only from a node: every new peer-bytes path asks it. Node-only is a RECORDED mark (`files.node_only`, set where a ref landed the card), never "over the limit": a card over the limit that came without a ref stays pullable from its holder. Only an UNASKED header takes the node exemption; an asked holder's answer is held to the send limit (MR-1).
 - Our own post's placement job goes to the placer only after its DM row is written; the placer re-checks `bound_blob` first.
 - The relay floor (`blob_send::note_relay_floor`) is written only by the main node's session: the push fetch logs in as the same device.
 
 ## Storage node fills (0.16, track S6)
 
-Gates and tests: `security_write_gates.md` section 90. Traps:
+Gates and tests: `security_write_gates.md` section 102. Traps:
 - A fill reads its ref only through `bound_blob` (source guard `s6_only_bound_blob_feeds_a_fill`) and re-judges ref, node and block before every window and at completion.
 - A node can never strip a ref: only a Ref fault or bytes whose hash differs from the committed one do. A gate refusal of bytes that hash right is OUR slip (`Local`).
 - The partial's name is bound to (file id, blob key); never reopen a partial for another ref (GCM nonce reuse). The path route refuses only partials and transfer temps by their exact prefixes (`at_rest_server::in_flight_name`); a dot-named user file plays, so never refuse dot-files wholesale (HOL-SEC-254). Only the `~fill/` stream serves a partial.
@@ -95,44 +95,69 @@ Gates and tests: `security_write_gates.md` section 90. Traps:
   never). Otherwise it is declined like #41 (card kept, bytes
   deleted, `auto_download_off` pin); the viewport sweep (`requestVisibleFiles`, desktop pane
   AND phone route) pulls on view within the limit and re-runs when the channel comes back
-  on screen; share auto-start asks the same; a cut push is re-asked only while on screen;
+  on screen; a cut push is re-asked only while on screen;
   the post-link `recent_files_sweep` takes DM files only. The push fetch node keeps no channel bytes. A
   new path that writes peer content from a server to disk asks the same question. The set
   (`node/on_screen.rs`) is process-global and defaults to "nothing" in builds, "everything" under `cfg(test)`
   (tests that predate it); its own tests set channels under `OnScreenReset`. Wiki
   `security_write_gates` §77.
+- A declined push and the answer to a later ask share ONE stream id (`file_stream_id`), so
+  everything that un-declines goes through `DeclinedFiles::lift`, never `remove`: it remembers
+  a push whose bytes are still on their way, and the answering Olm header names those exact
+  bytes (`declined_push_bytes`, a temp path in `PendingFileStream.stale_push`; none found =
+  no mark), so only they are dropped without the safety re-request. Never skip "the next
+  failure": the push may already be gone and the failure the answer's own. On the sender, a
+  peer's ask REPLACES our own push of that stream (`relay_plan`); only a running answer meets
+  `Running`. Fixed Nov 26 (a16-flakes), wiki `rust_file_handler` "A declined push still on
+  its way".
 - The sender side needs the `FileCompleted` emit too: a new `FileHeader`/`StoredFile`
   field misses the sender's UI unless the send path emits it. `feedback_sender_file_completed`.
-- Share-backed large files (>34 MB): `FileHeader.share_ref` bypasses the size checks in 3
-  places; skip `PendingFileStream` when `share_ref.is_some()`; >34 MB prompts
-  `confirmLargeFileShare`. `feedback_share_backed_files`.
-  DM headers carry it too (`DmFileMsg.share_ref`; a share-backed DM file sends the caption
-  and a metadata-only header, never bytes): until 2026-10-01 `build_dm_file_header` dropped it,
-  so a DM file over 34 MB was refused for its size. Harness
-  `a_share_backed_dm_file_reaches_the_friend_as_a_share`; fleet `regress_media`.
+- Nothing sends a file over 34 MB (Hollow Share REMOVED Nov 2026; 0.16's own-node large send comes with S7): a
+  notice at every Dart send site (`admitStagedAttachments` covers picker, drop and paste; the
+  three voice sites), `FileTransferNotifier.sendFile` throws the same sentence for any path
+  that skips them, and Rust `handle_send_file` refuses before reading. Every header arm
+  refuses a size over the limit, a server's own limit can only LOWER it, an explicit pull is held to the send limit, a stream with no
+  header of its own never declares past it, and a holder answers a pull of a bigger held file as unavailable (HOL-SEC-270); an old client's
+  `share_ref` is ignored at parse. Device linking is not a file send. Wiki
+  `security_write_gates` §84.
+- 0.15's node-pinned cards (W2): 0.16 lands an over-limit DM header only by a ref of its size
+  (S5), never by a pin alone. The refs 0.15 kept in `files.held_blob_ref` are judged ONCE at node
+  start (`blob_ref::ingest_held_refs`, the live sync rules, after the resolver warms) and erased;
+  bind, node-only mark and erasure are one transaction (`bind_held_blob_ref`);
+  0.15's `node_pinned` mark grants nothing. Wiki `security_write_gates` §94.
+- FFI `send_file` answers whether the node has READ the file (`send_file_after_read`, the
+  waiter rides `SendFilePayload.read`; a dropped command or 15 s = `false`). A caller
+  deletes a temp it sent ONLY on `true` (the three composers' voice recording, the vault
+  video's poster): a queued send that lost that race failed silently (#181).
+- Vault-only is decided ONCE (`finish_send_file`, passed to `send_channel_file`); the
+  sender keeps whole every file the vault will not hold (`store_full_file =
+  !use_vault_only || voice note`). A restricted channel's file and a genuine voice note
+  (`is_voice_note_exempt` = Dart `isGenuineVoiceNote`, never vaulted by Dart either: nothing
+  plays one from the vault) are pulled from the sender. Two decisions in two places once
+  left a restricted file on a 6+ server held by nobody.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
   `feedback_stream_send_temp_cleanup`.
 - Storage Manager: `enforce_storage_caps` on `FileCompleted` enforces the emotes and GIFs cap
   only; server media has the media budget (below). `project_storage_manager`.
-- **Media budget (0.16, track S10, `node/media_budget.rs`, wiki `security_write_gates` §91):** the
-  ONLY evictor of server media (files/, shares/, vault_cache/; audio_cache trimmed by age and size).
+- **Media budget (0.16, track S10, `node/media_budget.rs`, wiki `security_write_gates` §103):** the
+  ONLY evictor of server media (files/, vault_cache/; audio_cache trimmed by age and size).
   Traps: stamp a view only at DISPLAY entry points (`read_at_rest_image`, `at_rest_media_url`,
   `export_at_rest`, `convert_image_format`, cached `vault_download_file`, each at-rest server
   request), never in `node/at_rest.rs` (sends and peer requests read too). Mark the row
   (compare-and-set) THEN remove via `at_rest::remove_if_uid` with the uid read before the mark,
-  never `fs::remove_file`. The exempt set (streams, asks, sends, live shares) is built ON the
+  never `fs::remove_file`. The exempt set (streams, asks, sends) is built ON the
   event loop, the pass runs in `spawn_blocking`. Own posts are judged by identity (`own_ids`: the
   stored roster's devices, removed ones too), never `is_mine` alone (sibling posts land with
   `is_mine = 0`). Count `disk_bytes`, never `size_bytes`. An evicted row refills only through a
   TAP (`FileReceipt.tapped`) or a stream that tap let in (`tap_admitted`); a new pull path that
   is not a tap must stay non-tapped, and a new header arm must call `evicted_refill_refused`. Only
   bytes that are there count (`candidates`, shared with the usage line: never a second count). A
-  `vault_cache/` name is a content key only when `is_content_id` (sender-named share downloads
-  are paths). A pass step that fails skips its file and still reports the rest; bytes that stay
+  `vault_cache/` name is a content key only when `is_content_id`; only `files/{fid}.{ext}` and
+  `vault_cache/{content_id}.{ext}` named by THAT row's own `content_id` are counted (`removable_path`), so an old Keep & Seed copy or an
+  old Share download a sender named stays until cleared (decision 4, Dec 4). A pass step that fails skips its file and still reports the rest; bytes that stay
   put the row back. Never flush the view book on a display call's or the at-rest server's thread.
-  Clear vault cache takes only spare reconstructions (no row or share names them, not in use);
-  Keep & Seed moves the card rows with the bytes. A harness test shares one files folder across
+  Clear vault cache takes only spare reconstructions (no row names them, not in use). A harness test shares one files folder across
   nodes: write a holder's copy back by hand after a pass.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without
   `completed_at`.
@@ -140,13 +165,63 @@ Gates and tests: `security_write_gates.md` section 90. Traps:
   menu and sheet via `fileBarAction` (stop = `cancel_file_request`).
   `project_file_card_honest_states`.
 - A photo or video leaves WITHOUT its location (C-FILES-03): every read of a file being
-  sent goes through `media_strip::read_for_send` (`handle_send_file` for videos and HEIF,
-  `vault_upload_file`, `share_create_for_send`, which shares a cleaned copy from
-  `shares/send_*/`); the image conversion's fallback arms strip the container too. A video
-  keeps every byte position (metadata becomes `free`/Void/JUNK padding), so the file id,
-  `vthumb.size` and the share manifest still match. Media that does not parse is REFUSED
+  sent goes through `media_strip::read_for_send` (`handle_send_file` for EVERY file the image
+  path does not convert, `converts_as_image`; `vault_upload_file`); the image conversion's
+  fallback arms strip the container too. The strip is chosen by the file's BYTES
+  (`content_of`), never its name (HOL-SEC-283): `.heics`, `.jfif`, `.mpo`, `.qt`, no
+  extension or a wrong one all clean. A signature alone claims NOTHING: each format also
+  checks its header (a text starting "MMORPG", "GIF89a" or "8BPS" stays a text, swept with
+  every signature in front of the repo's text files); a failed check falls back to the
+  by-name answer. An ISO movie is SOUND when every track is `soun`/`text` (damaged: the
+  handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its tags and loses
+  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A GIF is never cut
+  (a broken block or junk past `;` refuses), a Motion JPEG keeps every frame, a PSB
+  cleans like a PSD, a file ending in Insta360's trailer magic refuses. A video
+  keeps every byte position (metadata becomes `free`/Void/JUNK padding), so the file id
+  and `vthumb.size` still match. A timed GPS track goes with its
+  samples; in a fragmented file it keeps its `trak` and loses the samples its own tables
+  list (ffmpeg's `frag_keyframe` first fragment) and its `moof` runs (HOL-SEC-305); a HEIF
+  holding a movie has the movie walked too (HOL-SEC-307), and so is a HEIC motion photo's clip
+  (top-level `mpvd`, offsets from the clip's start, one budget, unparseable = refused); a JPEG
+  motion photo's clip after EOI never leaves (WebP decode, or `strip_jpeg` ends the file at the
+  first EOI) (HOL-SEC-308); a `udta`/`meta`/`meco` the movie walk frees first loses the Exif/XMP
+  ITEMS it names (their bytes sit in `mdat`, outside the box: freeing the list alone leaves them),
+  an `mpvd` inside a movie becomes padding, and a HEIF still holding an Exif/XMP start (or XMP's
+  namespaces, any prefix) outside its primary `iinf` is REFUSED; a freed box naming an `iinf` the
+  walk did not read, a second `iinf`/`iloc`, a second HEIF `meta` and an unplaced Exif/XMP item
+  REFUSE; a new walk site that frees an item-bearing box calls `free_meta`, never `to_free`
+  (HOL-SEC-310); Samsung's `sefd` box (capture time, country code, path hash, embedded media) becomes `free` at a video's, a clip's or a HEIF's top level and inside `moov`, unread (HOL-SEC-309); `camm` tracks, `gps ` boxes and
+  Matroska attached files that are not fonts go too, fonts and Chapters STAY (Vitalik,
+  HOL-SEC-306). TIFF/DNG are cleaned in place by an ALLOWLIST (`TIFF_KEEP`; a new tag stays
+  out unless it only lays out or colours a picture; a JPEG it keeps, thumbnail, JPEG strips/tiles or
+  `JPEGTables`, loses its APPn/COM payloads in place via `embedded_jpeg`, unwalkable = refused; the
+  IFD walk charges every pointer array to a `Budget`, since zero pointers reach no IFD and dodge
+  `MAX_IFDS`), JPEG XL keeps its codestream boxes (bare `FF 0A` codestream only as `.jxl`), PSD its
+  picture resources (smart objects and PSB refused), 3GP/3G2 ride the MP4 strip (HOL-SEC-277).
+  Camera RAW (`RAW_EXTS`, HOL-SEC-278) loses location AND who/when outside the maker note (`RAW_IDENTITY_TAGS`: times, offsets, artist/copyright/owner, serials, image id; Make/Model stay, decoders key on them), never the `TIFF_KEEP` clean: a raw's
+  maker note and private tags hold its curves, white balance and black levels, so zeroing them
+  breaks its colours. `strip_raw_tiff` (NEF/NRW, CR2, ARW/ARQ/SR2/SRF, PEF, SRW, ORF/ORI) empties
+  every GPS IFD in place, zeroes `RAW_PLACE_TAGS` values (XMP, IPTC, Photoshop, GeoTIFF,
+  description and the other free text: document/page name, host computer, Exif 3.0 title/photographer/editor, user comment, XP*) and walks every kept JPEG like `embedded_jpeg`; the maker note
+  is judged by the format's maker (`maker_note`: Canon/Sony by Make, Pentax/Olympus by header,
+  Nikon's own TIFF loses `0x0039`/`0x00C3`, an Olympus/OM note its manometer `0x2020`->`0x0900`/`0x0901` at the note's base (old `OLYMP\0` whole), a Samsung note naming a place REFUSES, any other note
+  refuses). `strip_cr3` empties CMT4 to a valid empty GPS TIFF, cleans CMT1/CMT2 the same way, frees
+  the XMP `uuid`, keeps CMT3 and the raw. Every cleaned raw then passes `metadata_left` (a `METADATA_MARKS` start left anywhere,
+  e.g. a preview inside a maker note, REFUSES; JPEG comments and bare IPTC records are too short to check, a residual). Every other raw
+  (RAF, RW2/RWL, 3FR, DCR/KDC, MOS, IIQ, X3F, MRW, CRW...) is refused; a `.raw` refuses only when
+  its bytes start like a camera file. A GPR is a DNG (`IMAGE_EXTS`). A new raw format joins
+  `raw_maker` only with ExifTool's tag tables checked for maker-note place tags. A
+  file is covered when `content_of` claims its bytes; `IMAGE_EXTS`/`VIDEO_EXTS` only refuse
+  bytes no format claims under a media name, `RAW_EXTS` picks a raw's maker clean (a new format
+  joins `content_of` by signature AND a header check, never by name only; run the
+  text sweep). Residuals: subtitle tracks, dashcam GPS blocks inside `mdat`, chapter
+  titles, MPEG-TS/AVCHD, WMV, FLV, JPEG 2000, WAV/AIFF chunks, a photo inside an SVG. Media that does not parse is REFUSED
   (`media_strip::REFUSED`), never sent raw; other files keep their bytes. Harness
-  `dm_video_send_strips_location_before_it_leaves`.
+  `dm_video_send_strips_location_before_it_leaves`. The strip parses a stranger's
+  bytes (a received file sent on): it never panics, never recurses or walks a table
+  without a bound, holds nothing per sample (HOL-SEC-267..269, 301, 302), and an honest file's output stays byte for byte
+  what it was (`strip_answers_as_0_14_did` digests every answer; change it only with
+  a reason).
 - A received file reaches NO decoder before a tap (C-FILES-02): `VideoMessageBubble` cuts
   its own poster only for `isMine` or after the user opens it (the sender's header poster
   stands in); a voice note's duration comes from its Ogg pages in Dart
@@ -193,18 +268,27 @@ Gates and tests: `security_write_gates.md` section 90. Traps:
 - A thumbnail from a peer (file-card blur, video poster, link-card thumb) reaches Dart
   ONLY via `image_convert::peer_thumb_for_display` (pure-Rust decode + our own re-encode,
   or dropped); never change the stored bytes, they sit inside the author's signature.
-  Since 0.13 every peer image that renders without a tap passes `node/image_gate.rs` (a pure-Rust full decode) before Skia sees it (AR-28 closed); HEIC and AVIF are never drawn as images, they go as plain file cards (convert on send = follow-up). HOL-SEC-151.
+  Since 0.13 every peer image that renders without a tap passes `node/image_gate.rs` (a pure-Rust full decode) before Skia sees it (AR-28 closed; a check the process died in is tried once more, two deaths hold the bytes a day, a third refuses them for good: `image_gate::step`); HEIC and AVIF are never drawn as images, they go as plain file cards (convert on send = follow-up). HOL-SEC-151.
 - Every place lib/ hands bytes to Skia (`Image.memory`, `MemoryImage`, `Image.network`,
   `FadeInImage.memory*`, `instantiateImageCodec*`, `decodeImageFromList`, `ImmutableBuffer.from*`,
   `ImageDescriptor`, the byte-taking widgets `AnimatedGifImage`, `HollowAvatar(imageBytes:)`,
   the showcase views, and the caches those widgets paint from: `setAvatar`, frame and profile
-  animation `seed`, the server icon/banner `applyLocalWrite`, the `guestServer*Provider` writes;
+  animation `seed`, the server icon/banner `applyLocalWrite`;
   tear-offs and calls split across lines count too) is counted per file in
   `test/image_file_decode_guard_test.dart`, each file
   with where its bytes come from (gated, own, or a catalog our own search asked). A new site
   fails CI until it is listed; peer bytes get there only through a gated getter
   (`AttachmentImage`, `emoteBytesProvider`, `get_avatar`/`get_banner`, the server and showcase
   getters). Swept 2026-10-31 (track b14-images): no peer site bypassed the gate.
+- No OS decoder parses a peer's image (#154): an OS notification gets only bytes or pixels we
+  made. Message banners and desktop toasts take `get_push_profile`'s avatar, the iOS
+  push hints `get_notification_avatar` (Rust `notification_icon`: our PNG of the checked
+  still, rendered in the check's slots, cached by digest; the hints file `<master>.png`
+  holds only that PNG and the NSE attaches nothing else, by name and PNG signature), the
+  Android call face and a voice room's server picture raw RGBA (`renderOsCallAvatar` from
+  `get_avatar` / `get_server_avatar`, the only reads `os_call_service.dart` may make, pinned
+  by the guard; a still over 4x the side decodes scaled, aspect kept, `osCallDecodeSize`).
+  A new site is listed in `image_file_decode_guard_test.dart`.
 - Sender-side link-preview fetches go through the `PublicResolver` client: no loopback,
   private, link-local or metadata address on any hop, no proxy. HOL-SEC-148.
 - Vault shard streams ride `vault_ops::shard_stream_id(cid, si, from, to)`, never the

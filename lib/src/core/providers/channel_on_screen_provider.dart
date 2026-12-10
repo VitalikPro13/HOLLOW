@@ -52,20 +52,9 @@ bool appOnScreenOf({
 }) =>
     windowVisible && !windowMinimized && !appBackground && !appLocked;
 
-/// The window and lifecycle half of the on-screen rule, for a pane that is not
-/// a member's channel (the guest view).
-final appOnScreenProvider = Provider<bool>((ref) => appOnScreenOf(
-      windowVisible: ref.watch(windowVisibleProvider),
-      windowMinimized: ref.watch(windowMinimizedProvider),
-      // Only phones feed the lifecycle; a desktop's stays at its first value.
-      appBackground: (Platform.isAndroid || Platform.isIOS) &&
-          ref.watch(appLifecycleProvider).isBackground,
-      appLocked: ref.watch(appLockedProvider),
-    ));
-
 /// The server channels on screen, from the parts that decide it. A hidden or
 /// minimized window, a backgrounded or locked app, a meeting and any centre tab
-/// (Settings, the guest view, Archive...) show none: only a member's own server
+/// (Settings, Archive...) show none: only a member's own server
 /// channel counts.
 @visibleForTesting
 Set<ScreenChannel> channelsOnScreenOf({

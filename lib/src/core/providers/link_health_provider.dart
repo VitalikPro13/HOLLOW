@@ -93,6 +93,21 @@ final vcLinkHealthProvider =
     NotifierProvider<VcLinkHealthNotifier, Map<String, LinkHealthSnapshot>>(
         VcLinkHealthNotifier.new);
 
+/// The trouble a whole voice room is in: the mildest state EVERY remote leg
+/// in [devices] shares, null while any leg is healthy, unreported, or the room
+/// holds no one else. One member on a bad connection is that member's
+/// trouble, never the room's.
+LinkHealth? roomLinkTrouble(
+    Iterable<String> devices, Map<String, LinkHealthSnapshot> legs) {
+  LinkHealth? mildest;
+  for (final device in devices) {
+    final health = legs[device]?.health ?? LinkHealth.healthy;
+    if (health == LinkHealth.healthy) return null;
+    if (mildest == null || health.index < mildest.index) mildest = health;
+  }
+  return mildest;
+}
+
 class VcLinkHealthNotifier extends Notifier<Map<String, LinkHealthSnapshot>> {
   @override
   Map<String, LinkHealthSnapshot> build() => const {};

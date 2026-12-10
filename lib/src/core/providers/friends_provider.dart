@@ -58,6 +58,7 @@ class FriendsNotifier extends Notifier<Map<String, FriendInfo>> {
       }
       state = map;
       load.state = (loaded: true, error: null);
+      await _loadWaiting();
       // Refresh the iOS push-hints cache. Debounced + iOS-gated internally, and
       // covers every friend mutation since they all funnel through loadAll().
       PushHintsCache.scheduleWrite(map.keys);
@@ -65,6 +66,17 @@ class FriendsNotifier extends Notifier<Map<String, FriendInfo>> {
       debugPrint('[HOLLOW] Failed to load friends: $e');
       // A list already on screen stays; only one never read fails.
       if (!load.state.loaded) load.state = (loaded: false, error: e);
+    }
+  }
+
+  /// Requests Rust turned away for a full share, read after the list: a share
+  /// that shrank since forgets them there.
+  Future<void> _loadWaiting() async {
+    try {
+      ref.read(waitingFriendRequestsProvider.notifier).state =
+          await storage_api.waitingFriendRequests();
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to read waiting friend requests: $e');
     }
   }
 
@@ -120,6 +132,10 @@ class FriendsNotifier extends Notifier<Map<String, FriendInfo>> {
 final friendsProvider =
     NotifierProvider<FriendsNotifier, Map<String, FriendInfo>>(
         FriendsNotifier.new);
+
+/// Friend requests turned away because the pending ones are at their limit,
+/// still waiting for room. Only whether it is above 0 is shown.
+final waitingFriendRequestsProvider = StateProvider<int>((_) => 0);
 
 /// ALL accepted friends, master-collapsed + deduped, sorted by online status
 /// then display name.

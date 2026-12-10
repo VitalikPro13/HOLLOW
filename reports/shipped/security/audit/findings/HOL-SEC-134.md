@@ -9,6 +9,7 @@ Boundary:    TB-2
 Traces to:   phase E+F mls C-MLS-05; RFC 9750 section 5.1
 Attacker:    P-05 meeting guest holding the link
 Found:       2026-10-04 (merged phase E+F pass, session 34)
+Affected:    every release with meetings through 0.11.1
 ```
 
 ## Description

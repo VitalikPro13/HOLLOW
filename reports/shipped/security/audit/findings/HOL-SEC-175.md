@@ -13,6 +13,7 @@ Boundary:    TB-2 (peer <-> peer)
 Traces to:   C-15; design E
 Attacker:    none needed
 Found:       2026-10-22 (wave g13, track s1a, from the G1 scale probe; confirmed by a failing test)
+Affected:    every release through 0.12.2
 ```
 
 ## Description

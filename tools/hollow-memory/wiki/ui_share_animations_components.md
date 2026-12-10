@@ -1,71 +1,8 @@
-# Share UI, Animations, and Reusable Components
+# Animations and Reusable Components (Share UI removed)
 
-## ShareDashboard (redesigned 2026-09-25)
+## Share UI (REMOVED Nov 2026)
 
-File: `lib/src/ui/share/share_dashboard.dart`. Desktop only (no phone Share place).
-
-- `PlaceHeader`: "Share", `HollowChip`s "My shares" / "Server files" (counts in `hint`); on My shares, ghost "Paste a link" (`PasteLinkDialog`) + filled "Share a file" (`loading:` while hashing).
-- **STUN-only warning strip, ALWAYS shown** (Vitalik: "it's really important"; a session-20 move to a quiet footnote was reverted the same day): `noticeSurface(warning)` + `alertTriangle`, text in `hollow.warning`; while `alwaysRelayCallsProvider` is on it adds that Always relay calls does not cover Share and the other side sees your IP. Memory `feedback_share_stun_warning_stays`.
-- `userShares` = `contextType == null`, `serverFileShares` = `serverId != null`. **Known gap:** a file YOU send in a server channel (>34 MB, `file_transfer_provider` -> `shareCreateFromFile`) carries no server context, so it lands in My shares; Server files only lists channel files you downloaded (`share_start_from_ref` passes server_id/context_type).
-- `_ShareList`: dense `HollowSectionHeader`s with counts (Downloading = downloading + failed, Seeding; or one per server); list inset `xs` so row text sits on the title's edge.
-
-## ShareRow
-
-File: `lib/src/ui/share/share_card.dart`. A flush list row (no card), right-clickable (`ContextMenuTarget`). File icon, name + size (textTertiary), one state line:
-- downloading: `HollowProgressBar` + "12.0 MB of 40.0 MB · 1.2 MB/s · from 2 people" (or "looking for someone to download from"); ghost Cancel.
-- completed: "Seeding to N people" / "Seeding" / "Paused" (+ "· X sent"); `HollowToggle` (with a tooltip), compact OUTLINE "Copy link", More.
-- failed: the error in `error`; outline Retry (if there is a link), More.
-
-More / right-click menu: Copy link (right-click only; the row has the button), Show in folder (`core/services/reveal_in_folder.dart`, shared with the download manager: explorer /select on Windows, `open -R` on macOS, the folder on Linux; was `explorer.exe` on every platform), Cancel download, Remove (danger, confirm, the file stays on disk). Every action awaits and toasts a failure. `ShareCard` survives only as the static `formatSize` / `formatSpeed` holder.
-
-## PasteLinkDialog
-
-File: `lib/src/ui/share/paste_link_dialog.dart`
-
-`ConsumerStatefulWidget` implementing a three-state dialog for opening share links.
-
-### Dialog States (`_DialogState` enum)
-
-- `input` — text field for pasting link.
-- `loading` — spinner with countdown timer, waiting for seeders.
-- `confirm` — shows file details and download button.
-
-### State Fields
-
-- `_controller` — `TextEditingController` for link input.
-- `_state` — current dialog state.
-- `_errorText` — validation error.
-- `_rootHash`, `_shareLink` — decoded share info.
-- `_fileName`, `_totalSize`, `_chunkCount` — manifest details from seeders.
-- `_loadingStartMs` — timestamp for 10-second timeout.
-- `_countdownTimer` — `Timer.periodic(1s)` to update countdown display.
-- Optional `initialLink` constructor param — auto-submits on mount via `addPostFrameCallback`.
-
-### Input State
-
-- `HollowTextField` with hint "hollow://share/...", autofocus.
-- Cancel + Open buttons.
-- `_onOpen()`: validates non-empty, calls `share_api.shareDecodeLink(link:)`, checks for duplicates in `shareTabProvider`, transitions to loading state, calls `share_api.shareOpenLink(link:)`.
-
-### Loading State
-
-- Watches `shareTabProvider` for `pendingManifests[_rootHash]`.
-- When manifest arrives: cancels countdown, transitions to confirm state, populates file info.
-- 10-second timeout: cleans up, returns to input state with "No seeders found" error.
-- Shows `HollowSpinner.medium()` + "Looking for seeders... {remaining}s".
-
-### Confirm State
-
-- File name, formatted size + chunk count.
-- Download path display: reads `shareDownloadPathProvider`, defaults to "Default Shares folder".
-- "Change" button: calls `FilePicker.platform.getDirectoryPath()`.
-- Cancel + Download buttons.
-- `_onDownload()`: calls `shareTabProvider.notifier.startDownload()` then `share_api.shareStartDownload(rootHash:, saveDir:, link:, sequential: false)`.
-
-### Cleanup
-
-`_cleanup()` clears pending manifest and calls `share_api.shareCancel(rootHash:)`.
-
+The Share place, its dashboard, rows and the paste-link dialog went with Hollow Share (tmp7 item 13). A file over 34 MB gets a notice at send instead (wiki `rules_files_assets`).
 
 ## DownloadManagerPopup
 
@@ -85,7 +22,6 @@ Top-level function. Takes `context`, `anchor` (Offset), `anchorBottom` (bool). C
 
 **Data sources:**
 - `downloadManagerEntriesProvider` — `List<DownloadManagerEntry>` for saved files and rebalance ops.
-- `shareTabProvider` — filtered through `downloadingShares()` utility, further filtered to `contextType == null`.
 
 **Layout constants:** `cardWidth = 340`, `maxHeight = 420`.
 
@@ -102,9 +38,9 @@ Top-level function. Takes `context`, `anchor` (Offset), `anchorBottom` (bool). C
 
 **Empty state:** Inbox icon at 40% alpha + "Nothing here yet" + subtitle.
 
-**Entry list:** `ListView.separated` with `shrinkWrap: true`. Combined list: share download tiles first, then regular entries. Separator: 1px border line at 30% alpha.
+**Entry list:** `ListView.separated` with `shrinkWrap: true`. Entries in order. Separator: 1px border line at 30% alpha.
 
-Item routing: share items render as `_ShareDownloadTile`; rebalance entries as `_RebalanceTile`; saved files as `_SavedFileTile`.
+Item routing: rebalance entries render as `_RebalanceTile`; saved files as `_SavedFileTile`.
 
 ### _SavedFileTile
 
@@ -120,22 +56,6 @@ Item routing: share items render as `_ShareDownloadTile`; rebalance entries as `
 - **Linux:** Opens parent directory via `launchUrl(Uri.file(parent))`.
 
 On error: shows error toast "Could not open folder".
-
-### _ShareDownloadTile
-
-`StatelessWidget` for active share downloads.
-
-**Layout:** Row with 40x40 indicator + file details.
-
-**Indicator states:**
-- Completed: green checkmark on `success` at 12% alpha background.
-- In-progress: `HollowSpinner.large(value:)` with percentage text (8px, w600) centered inside.
-- Failed: progress ring in `hollow.error` color.
-
-**Details:** File name + status line:
-- Completed: formatted total size in success color.
-- Failed: error message in error color.
-- Downloading: "X/Y chunks  ·  speed/s" in secondary text.
 
 ### _RebalanceTile
 
@@ -760,7 +680,7 @@ File: `lib/src/ui/components/notification_overlay.dart`
 **Dismiss:** Reverse animation then remove card via `systemNotificationProvider.notifier.dismissCard(sourceKey)`.
 
 **Tap navigation (`_onTap`):**
-- DM notifications: sets `selectedPeerProvider`, clears server/channel/archive/share state, marks DM seen.
+- DM notifications: sets `selectedPeerProvider`, clears server/channel/archive state, marks DM seen.
 - Channel notifications: fetches channels + layout for server, sets all server/channel providers atomically (canonical batch pattern), updates `lastChannelPerServerProvider`.
 
 **Card visual:** 320px wide, max height 260px. Elevated surface at 95% alpha, accent border at 20%, heavy shadow.

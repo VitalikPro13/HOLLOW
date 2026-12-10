@@ -25,6 +25,7 @@ import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
 import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/dialogs/no_turn_dialog.dart';
+import 'package:hollow/src/ui/shell/voice_room_switch.dart';
 
 /// Whether the desktop center pane shows the Conferences tab
 /// (Archive/Share tab pattern).
@@ -227,6 +228,24 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
   @override
   ConferenceState build() => const ConferenceState();
 
+  /// The start in flight: a second Start tap (or our own link opened twice)
+  /// waits on it instead of stacking a second question (review F4).
+  Future<void>? _starting;
+
+  /// The voice room we agreed, at the knock, to leave for [confId]: being let
+  /// in from that same room asks nothing more (review F3).
+  ({String confId, String? serverId, String? channelId})? _leaveAgreed;
+
+  ({String confId, String? serverId, String? channelId}) _roomNowFor(
+      String confId) {
+    final vc = ref.read(voiceChannelProvider);
+    return (
+      confId: confId,
+      serverId: vc.currentServerId,
+      channelId: vc.currentChannelId,
+    );
+  }
+
   /// Open the desktop Conferences center tab: set our flag, clear every sibling
   /// tab and selection provider in one synchronous block, then refresh the rooms.
   void openTab() {
@@ -424,21 +443,42 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
   }
 
   /// (Host) start a meeting for [room] and join its call.
-  Future<void> startMeeting(ConferenceRoom room) async {
+  Future<void> startMeeting(ConferenceRoom room) {
+    final running = _starting;
+    if (running != null) return running;
+    final start = _startMeeting(room);
+    _starting = start;
+    return start.whenComplete(() {
+      if (identical(_starting, start)) _starting = null;
+    });
+  }
+
+  bool _inOrJoining(String confId) =>
+      state.activeConfId == confId &&
+      (state.lobbyStatus == ConferenceLobbyStatus.inCall ||
+          state.lobbyStatus == ConferenceLobbyStatus.admitted);
+
+  Future<void> _startMeeting(ConferenceRoom room) async {
     if (state.activeConfId == room.confId &&
         meetingOutOfSeat(state, ref.read(voiceChannelProvider))) {
       if (await _relayStillRefuses(room.confId)) return;
       return rejoin();
     }
     if (_callBlocksMeeting()) return;
-    if (state.activeConfId == room.confId &&
-        (state.lobbyStatus == ConferenceLobbyStatus.inCall ||
-            state.lobbyStatus == ConferenceLobbyStatus.admitted)) {
-      return; // Already in this meeting, or joining it.
-    }
+    if (_inOrJoining(room.confId)) return; // Already in it, or joining it.
     // The voice join would decline on its own, after the meeting started.
     if (!await ensureTurnForCallFromRef(ref)) return;
     if (await _relayStillRefuses(room.confId)) return;
+    if (!await confirmMeetingVoiceSwitch(ref,
+        confId: room.confId,
+        starting: true,
+        endsOwnMeeting: state.meetingActive &&
+            state.isHost &&
+            state.activeConfId != room.confId)) {
+      return;
+    }
+    // The question waits on a person: whatever changed meanwhile wins.
+    if (_callBlocksMeeting() || _inOrJoining(room.confId)) return;
     if (state.meetingActive) {
       // Hosting/attending another meeting — leave it first.
       if (state.isHost) {
@@ -498,6 +538,7 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
     }
     if (await _relayStillRefuses(confId)) return;
     if (_callBlocksMeeting() || !await ensureTurnForCallFromRef(ref)) return;
+    if (!await confirmMeetingVoiceSwitch(ref, confId: confId)) return;
     if (state.activeConfId != confId) return;
     state = state.copyWith(lobbyStatus: ConferenceLobbyStatus.admitted);
     if (await _takeSeatOrGiveUp(confId, keepMeeting: true) &&
@@ -613,6 +654,14 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
       return;
     }
     if (await _relayStillRefuses(confId)) return;
+    // Asked once per meeting: a wrong-code retry keeps the first answer.
+    if (state.activeConfId != confId &&
+        !await confirmMeetingVoiceSwitch(ref,
+            confId: confId,
+            endsOwnMeeting: state.meetingActive && state.isHost,
+            onAgreed: () => _leaveAgreed = _roomNowFor(confId))) {
+      return;
+    }
     if (state.meetingActive && state.activeConfId != confId) {
       if (state.isHost) {
         await endMeeting();
@@ -750,6 +799,18 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
 
   /// (Joiner) admitted — the conference MLS Welcome landed; join the call.
   Future<void> onAdmitted(String confId) async {
+    if (state.activeConfId != confId || state.isHost) return;
+    // We may have joined a busy voice room, or been joined, while we waited;
+    // the room we already agreed to leave at the knock asks nothing more.
+    final agreed = _leaveAgreed == _roomNowFor(confId);
+    _leaveAgreed = null;
+    if (!agreed && !await confirmMeetingVoiceSwitch(ref, confId: confId)) {
+      // Let in but not seated: the meeting stays one Rejoin away.
+      if (state.activeConfId == confId && !state.isHost) {
+        state = state.copyWith(lobbyStatus: ConferenceLobbyStatus.steppedOut);
+      }
+      return;
+    }
     if (state.activeConfId != confId || state.isHost) return;
     state = state.copyWith(lobbyStatus: ConferenceLobbyStatus.admitted);
     if (await _takeSeatOrGiveUp(confId) && state.activeConfId == confId) {
