@@ -121,9 +121,19 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   the walk refuses it) and a sound name over unclaimed bytes refuses (not `.aac`); the only cut
   read as whole is a last `mdat` past the end AFTER a walked `moov`, sent untouched only when
   the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
-  (a broken block or junk past `;` refuses), a Motion JPEG keeps every frame (a later frame
-  whose walk FAILS ends the stream where the walk stopped, if a kept kind was cut or the next
-  picture starts there; any other failure refuses; unwalked bytes never leave, HOL-SEC-287), a PSB
+  (a broken block or junk past `;` refuses), a JPEG keeps an ALLOWLIST of blocks
+  (`keeps_jpeg_segment`: SOFn, DHT, DAC, DQT, DRI, SOS, DNL, JFIF/AVI1 APP0, ICC APP2,
+  Adobe APP14): tables and headers exactly as long as their fields say (`jpeg_segment_fits`,
+  libjpeg's own checks), JFIF/AVI1/Adobe CUT to their fields (`jpeg_fields_len`; a damaged
+  length otherwise carries the next block out; Apple's `AMPF` stays), ICC chunks add up
+  (`IccChunks`), no `METADATA_MARKS` in a kept APPn; drops other APPn (JFXX too)/COM, and
+  REFUSES any other marker, `FF D8` inside a picture included (`jpeg_segment_judged`,
+  picture walk AND `embedded_jpeg`, which zeroes instead of cutting). `jpeg_header` tells a
+  JPEG by its first payload whatever its marker bytes; a picture without EOI whose last scan
+  run holds a trailer mark refuses (HOL-SEC-289). A Motion JPEG keeps every frame (a later frame
+  whose walk FAILS ends the stream where the walk stopped if a kept kind was cut, goes on at
+  the next picture if one starts there (HOL-SEC-289); any other failure refuses; unwalked
+  bytes never leave, HOL-SEC-287), a PSB
   cleans like a PSD, a file ending in Insta360's trailer magic refuses. A video
   keeps every byte position (metadata becomes `free`/Void/JUNK padding), so the file id
   and `vthumb.size` still match. A timed GPS track goes with its
