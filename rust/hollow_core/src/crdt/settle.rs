@@ -560,6 +560,57 @@ pub(crate) mod tests {
         (w.owner, view_of(&[&before]), w.cp1, w.thief_cp, keys(PHONE).0, keys(OWNER).1)
     }
 
+    /// Review 3: `n` checkpoints of `world()`'s server the stolen laptop signs after T
+    /// (owner master, the laptop's own device proof).
+    pub(crate) fn thief_checkpoints(n: usize) -> (ServerState, CrdtOp, crate::identity::native_identity::NativeKeypair, String, Vec<CrdtOp>) {
+        let mut w = world();
+        let junk = (0..n).map(|i| {
+            rename(&mut w.laptop, &format!("j{i}"));
+            checkpoint(&mut w.laptop)
+        }).collect();
+        (w.owner, w.cp1, keys(PHONE).0, keys(OWNER).1, junk)
+    }
+
+    /// A checkpoint of `replica`'s server signed by its owner device (owner master, the
+    /// device's own proof) whose state says the server is deleted: no base of it.
+    pub(crate) fn checkpoint_no_base(replica: &ServerState) -> CrdtOp {
+        let mut s = replica.clone();
+        let covers = s.checkpoint_covers();
+        let json = s.checkpoint_json(&keys(OWNER).1, &[], crate::crdt::hlc::wall_clock_ms()).unwrap();
+        let mut state: serde_json::Value = serde_json::from_str(&json).unwrap();
+        state["deleted"] = serde_json::Value::Bool(true);
+        s.create_op(P::ServerCheckpoint { state: state.to_string(), covers })
+    }
+
+    /// A witness flood: the phone's checkpoint X (before T) whose state lists `honest`
+    /// as members, and `n` checkpoints the stolen laptop chains on it after T, each also
+    /// listing `puppets` (a thief writes any state into its own checkpoint). Returns the
+    /// owner's replica, X, the thief checkpoints oldest first, and the owner's master.
+    pub(crate) fn flood_world(honest: &[String], puppets: &[String], n: usize) -> (ServerState, CrdtOp, Vec<CrdtOp>, String) {
+        let (before, _) = rosters();
+        let r_pub = before.r_pub.clone();
+        let (master, m_id, pk) = keys(OWNER);
+        let (phone, phone_id, _) = keys(PHONE);
+        let (mut owner, _) = ServerState::found_on("s".into(), m_id.clone(), Founder { device_peer_id: &phone_id, device: Some(&phone), r_pub: Some(&r_pub) }, master, pk);
+        judged_by(&mut owner, before.clone());
+        let member = |id: &String| (id.clone(), crate::crdt::server_state::MemberInfo { peer_id: id.clone(), display_name: String::new() });
+        owner.members.extend(honest.iter().map(member));
+        let mut log: Vec<CrdtOp> = owner.op_log.clone();
+        let x = checkpoint(&mut owner);
+        log.push(x.clone());
+        let mut laptop = device_replica(&owner.server_id, LAPTOP);
+        judged_by(&mut laptop, before);
+        laptop.ingest_remote(&log);
+        let junk = (0..n)
+            .map(|i| {
+                rename(&mut laptop, &format!("j{i}"));
+                laptop.members.extend(puppets.iter().map(member));
+                checkpoint(&mut laptop)
+            })
+            .collect();
+        (owner, x, junk, m_id)
+    }
+
     fn settle(w: &mut World) -> (CrdtOp, CrdtOp) {
         let (before, after) = rosters();
         let s = Settling { before: view_of(&[&before]), dropped: &[keys(LAPTOP).1], t_ms: 3_000, seen: &w.seen, roster: after.clone(), home: None, keys_after_ms: None };

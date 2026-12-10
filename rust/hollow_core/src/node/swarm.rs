@@ -9582,7 +9582,7 @@ async fn handle_sync_response(
         {
             let cp = x.as_ref().and_then(|x| x.witness_cp.as_deref()).and_then(super::sync_ext::read_base_op);
             let ids = x.as_ref().map(|x| x.witness_rec.clone()).unwrap_or_default();
-            crdt_resync.witness.receive(peer_str, w, cp, ids, super::types::now_ms());
+            crdt_resync.witness.receive(peer_str, w, cp, ids, server_states.get(&server_id), super::types::now_ms());
         }
         // A sync re-entry (F5) hears only the friend devices it asked (finding 5), and its
         // join completes only on the answer that ends that device's digest round.
