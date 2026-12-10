@@ -1343,9 +1343,11 @@ ask names it as unknown.
    longest ago, as step 1 takes the oldest of devices that disagree (a "none" or a newer
    sibling answer never moves the charge off it). So at most 64 distinct contents (one
    per asked identity) and every one of them is checked: a count of puppet answers never
-   leaves the honest X unchecked (HOL-SEC-288). F keeps at most 3 answers per asked
-   identity (its oldest gives way), so devices puppets bring each round never fill the
-   book against a member that answers later. Past 64 MiB the heaviest share gives way (a
+   leaves the honest X unchecked (HOL-SEC-288). F takes one answer per ask (a re-answer
+   to the same nonce is dropped) and keeps at most 3 answers per asked identity (its
+   oldest "none" gives way first, else its oldest; a "none" never takes the place of an
+   answer naming something), so devices puppets bring each round never fill the book
+   against a member that answers later. Past 64 MiB the heaviest share gives way (a
    content's bytes split across the identities naming it, then the fewest namers, then
    one no contact or friend's entry names), never by age or size alone.
 3. SUPPORTERS of X: identities that are members of X and whose own witness is X or a
@@ -1367,9 +1369,13 @@ ask names it as unknown.
    sibling forks of one ancestor, make the choice AMBIGUOUS (R3-8).
 7. THE WAIT (R3-2). F shows a pick only after every asked identity answered, or after a
    bounded window: W after a pick first exists, restarted by each new counted witness, at
-   most 2 minutes after the first ask round. A record a taken witness names that was never
-   checked holds the wait past that bound (fail closed); records are checked one fold a
-   tick, fewest ids first, and a record listing an op F does not hold costs only lookups.
+   most 2 minutes after the first ask round. A record named by a witness that arrived
+   within those 2 minutes and was never checked holds the wait past that bound (fail
+   closed), for at most one 2-second tick more per answer the wait can bring (3 devices
+   of each of 64 asked identities, `RECORD_WAIT_MAX_MS`, 504 s from the first ask);
+   past that, or for a witness that came later, a never-checked record counts for nothing
+   (no identity, no point) until it is checked. Records are checked one fold a tick,
+   fewest ids first, and a record listing an op F does not hold costs only lookups.
    Until then it shows progress. A witness that
    arrives later, before the person taps Restore, re-runs steps 1 to 6 and the screen
    follows. W = 30 s (decided 2026-11-01), so a recovery waits at most 2 minutes for
@@ -2518,7 +2524,7 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | A hidden F's `RosterNotice` per server room | 3 frames, 10 s apart | none |
 | Witness contents | one per asked identity (64), 64 MiB per server | heaviest share (bytes over namers) gives way past the bytes (HOL-SEC-288) |
 | Witness answers taken | 3 per asked identity (192 per server), 64 servers | that identity's oldest answer |
-| Record checks | one fold of the replica per batch tick on the event loop; a record not fully held costs its lookups in one shared index | waits, judged by its last check; a never-checked one holds the wait |
+| Record checks | one fold of the replica per batch tick on the event loop; a record not fully held costs its lookups in one shared index | waits, judged by its last check; a never-checked one answered within the wait holds it, at most 192 ticks past it, and counts for nothing until checked |
 | Missing or uncounted roster asks | once per (server, master) per 10 min, two carriers (a refused post's: one device of another identity, 64 queued per server, 16 channels per ask) | dropped |
 | View-triggered rebuilds | once per 10 s per server; at most 4 per tick; a save that stops counting one of the owner's devices on a server not in recovery rebuilds it first (oldest such mark first) inside the gap, its new owner entry installed only on that tick (HOL-SEC-234) | coalesced |
 | Lock grants | 8 devices per owner, admin or mod identity per op, keys of two peer ids at most; grants of the 2 newest change keys whose door is held only, per change key an owner pool (what ops the owner authored filed for its own devices, 8 keys, 4 newest grants each) and a shared pool (256 keys less the owner pool's, the newest grant each) (HOL-SEC-260) | best rank first; past the shared pool's keys the holder with the most loses its last by key order (a round order the change key reshuffles); a door-less sibling never counts; a keeper offers only keys the fold keeps |
