@@ -76084,6 +76084,8 @@ async fn pr216_a_device_that_held_nothing_before_t_keeps_what_the_lost_device_di
     assert!(wait_until(15, async || f.store().load_setting(&lost_restore).unwrap().is_none()).await, "the restore row outlived the restore");
     let kept = format!("{}{server_id}", super::restore_flow::KEPT_WITNESSES);
     assert!(f.store().load_setting(&kept).unwrap().is_none(), "the kept witnesses outlived the restore");
+    let kept_contents = format!("{}{server_id}:", super::restore_flow::KEPT_CONTENT);
+    assert!(f.store().setting_sizes_with_prefix(&kept_contents).unwrap().is_empty(), "the kept contents outlived the restore");
     drop((d1, k));
 }
 

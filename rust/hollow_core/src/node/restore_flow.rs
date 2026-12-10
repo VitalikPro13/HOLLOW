@@ -102,38 +102,115 @@ pub(crate) fn note_lost_restore(store: &MessageStore, state: &ServerState, local
 
 /// `app_settings` prefix of what a restart keeps of a restore (`WitnessDesk::kept`):
 /// members answer one asking device once per 10 minutes, so answers held only in RAM
-/// would leave a restarted restore at "Checking" that long. This device's own row, never
+/// would leave a restarted restore at "Checking" that long. This device's own rows, never
 /// in a copy; deleted when the restore settles or no longer stands.
 pub(crate) const KEPT_WITNESSES: &str = "restore_witness:";
-/// A kept restore larger than this is neither written nor read (its checked contents
-/// are bounded by [`super::witness::CONTENT_BYTES_MAX`], escaped once in the row).
-const KEPT_BYTES_MAX: usize = 2 * super::witness::CONTENT_BYTES_MAX;
+/// One held content of a restore per row, `{KEPT_CONTENT}{sid}:{content id}`, written once.
+pub(crate) const KEPT_CONTENT: &str = "restore_witness_cp:";
+/// A kept answers row past this is read as stale (answers, asks and records stay far
+/// below it; past it the records are left out, never the answers).
+const KEPT_ROW_MAX: usize = 16 * 1024 * 1024;
+/// A kept content row past this (one checkpoint op as the wire carries it) is not kept.
+const KEPT_CONTENT_MAX: usize = super::sync_ext::MAX_BASE_OP_BYTES;
 
-/// Write what the desk holds of `server_id` when it changed since the last write.
+fn content_key(server_id: &str, cp: &str) -> String {
+    format!("{KEPT_CONTENT}{server_id}:{cp}")
+}
+
+/// The content rows of `server_id`: (key, content id, value length).
+fn content_rows(store: &MessageStore, server_id: &str) -> Vec<(String, String, usize)> {
+    let prefix = format!("{KEPT_CONTENT}{server_id}:");
+    let rows = store.setting_sizes_with_prefix(&prefix).unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|(key, len)| {
+            let cp = key.strip_prefix(&prefix).filter(|cp| crate::crdt::record::hex64(cp))?.to_string();
+            Some((key, cp, len))
+        })
+        .collect()
+}
+
+/// Delete everything kept of `server_id`'s restore.
+pub(crate) fn forget_kept(store: &MessageStore, server_id: &str) {
+    let _ = store.delete_setting(&format!("{KEPT_WITNESSES}{server_id}"));
+    for (key, _, _) in content_rows(store, server_id) {
+        let _ = store.delete_setting(&key);
+    }
+}
+
+/// Write what changed of `server_id`'s restore: each newly held content once in its own
+/// row, rows of contents no longer held deleted, the answers row when it changed.
 pub(crate) fn keep_witnesses(desk: &mut WitnessDesk, store: &MessageStore, server_id: &str) {
+    keep_witnesses_within(desk, store, server_id, KEPT_ROW_MAX, KEPT_CONTENT_MAX);
+}
+
+fn keep_witnesses_within(desk: &mut WitnessDesk, store: &MessageStore, server_id: &str, row_max: usize, content_max: usize) {
+    let (fresh, gone) = desk.take_content_changes(server_id);
+    for (cp, op) in fresh {
+        if let Ok(json) = serde_json::to_string(op)
+            && json.len() <= content_max
+        {
+            let _ = store.save_setting(&content_key(server_id, &cp), &json);
+        }
+    }
+    for cp in gone {
+        let _ = store.delete_setting(&content_key(server_id, &cp));
+    }
     if !desk.take_dirty(server_id) {
         return;
     }
-    let key = format!("{KEPT_WITNESSES}{server_id}");
-    match desk.kept(server_id).and_then(|k| serde_json::to_string(&k).ok()) {
-        Some(json) if json.len() <= KEPT_BYTES_MAX => {
-            let _ = store.save_setting(&key, &json);
-        }
-        Some(_) => {}
-        None => {
-            let _ = store.delete_setting(&key);
-        }
+    let Some(kept) = desk.kept(server_id) else {
+        forget_kept(store, server_id);
+        return;
+    };
+    let whole = serde_json::to_string(&kept).ok().filter(|j| j.len() <= row_max);
+    if let Some(json) = whole.or_else(|| serde_json::to_string(&kept.without_records()).ok()) {
+        let _ = store.save_setting(&format!("{KEPT_WITNESSES}{server_id}"), &json);
     }
 }
 
 /// Once per process, after the first registration: each kept restore the desk still
-/// runs from the same T is taken back (every answer checked again, `restore_kept`); the
-/// rest are deleted.
+/// runs from the same T is taken back (every answer checked again, `restore_kept`), with
+/// at most [`super::witness::CONTENTS_MAX`] content rows and
+/// [`super::witness::CONTENT_BYTES_MAX`], each size read before its value; the rest go.
 pub(crate) fn load_kept_witnesses(desk: &mut WitnessDesk, store: &MessageStore, device_id: &str, now_ms: i64) {
-    for (key, json) in store.load_settings_with_prefix(KEPT_WITNESSES).unwrap_or_default() {
+    load_kept_within(desk, store, device_id, now_ms, KEPT_ROW_MAX, KEPT_CONTENT_MAX);
+}
+
+fn load_kept_within(desk: &mut WitnessDesk, store: &MessageStore, device_id: &str, now_ms: i64, row_max: usize, content_max: usize) {
+    let mut live = std::collections::HashSet::new();
+    for (key, len) in store.setting_sizes_with_prefix(KEPT_WITNESSES).unwrap_or_default() {
         let Some(sid) = key.strip_prefix(KEPT_WITNESSES) else { continue };
-        let kept = (json.len() <= KEPT_BYTES_MAX).then(|| serde_json::from_str::<super::witness::KeptRestore>(&json).ok()).flatten();
-        if !kept.is_some_and(|k| desk.restore_kept(sid, device_id, k, now_ms)) {
+        let kept = (len <= row_max)
+            .then(|| store.load_setting(&key).ok().flatten())
+            .flatten()
+            .and_then(|j| serde_json::from_str::<super::witness::KeptRestore>(&j).ok())
+            .filter(|k| desk.is_restoring(sid) && desk.t_ms(sid) == Some(k.t_ms()));
+        let Some(kept) = kept else {
+            forget_kept(store, sid);
+            continue;
+        };
+        let (mut contents, mut bytes) = (Vec::new(), 0usize);
+        for (ckey, cp, clen) in content_rows(store, sid) {
+            let fits = clen <= content_max && contents.len() < super::witness::CONTENTS_MAX && bytes.saturating_add(clen) <= super::witness::CONTENT_BYTES_MAX;
+            match fits.then(|| store.load_setting(&ckey).ok().flatten()).flatten().and_then(|j| super::sync_ext::read_base_op(&j)) {
+                Some(op) => {
+                    bytes += clen;
+                    contents.push((cp, op));
+                }
+                None => {
+                    let _ = store.delete_setting(&ckey);
+                }
+            }
+        }
+        if desk.restore_kept(sid, device_id, kept, contents, now_ms) {
+            live.insert(sid.to_string());
+        } else {
+            forget_kept(store, sid);
+        }
+    }
+    for (key, _) in store.setting_sizes_with_prefix(KEPT_CONTENT).unwrap_or_default() {
+        let sid = key.strip_prefix(KEPT_CONTENT).and_then(|rest| rest.rsplit_once(':')).map(|(sid, _)| sid);
+        if !sid.is_some_and(|sid| live.contains(sid)) {
             let _ = store.delete_setting(&key);
         }
     }
@@ -172,7 +249,7 @@ pub(crate) fn register(desk: &mut WitnessDesk, server_states: &ServerStates, sto
 fn checked_contents(
     state: &ServerState,
     seen: &[Seen],
-    contents: &HashMap<String, CrdtOp>,
+    contents: &HashMap<String, &CrdtOp>,
     records: &HashMap<String, Vec<CrdtOp>>,
     contact: &dyn Fn(&str) -> bool,
     me: &str,
@@ -193,7 +270,7 @@ fn checked_contents(
             sets.push((cp, ids));
             continue;
         }
-        let Some(op) = contents.get(&cp) else { continue };
+        let Some(op) = contents.get(&cp).copied() else { continue };
         if op.author != me || op.verify_author().is_err() || op.proven_device().is_none() {
             continue;
         }
@@ -219,15 +296,11 @@ fn checked_contents(
 fn rejudge(desk: &mut WitnessDesk, state: &ServerState, store: &MessageStore, db_path: &str, contacts: &std::collections::HashSet<String>, me: &str, now_ms: i64) -> Vec<String> {
     let sid = state.server_id.clone();
     let mut seen = Vec::new();
-    let mut contents: HashMap<String, CrdtOp> = HashMap::new();
     let mut records: HashMap<String, Vec<CrdtOp>> = HashMap::new();
-    for super::witness::Taken { witness: w, content, received_ms: at, .. } in desk.taken(&sid) {
+    for super::witness::Taken { witness: w, received_ms: at, .. } in desk.taken(&sid) {
         let Some(identity) = super::server_rosters::place(store, db_path, state, &w.by) else { continue };
         if identity == me {
             continue;
-        }
-        if let Some(op) = content {
-            contents.entry(w.cp.clone()).or_insert_with(|| op.clone());
         }
         // A record names a point once every op it lists is held here and checks; one
         // that fails a check names none, one still syncing waits.
@@ -247,13 +320,17 @@ fn rejudge(desk: &mut WitnessDesk, state: &ServerState, store: &MessageStore, db
         };
         seen.push(Seen { identity, cp, folded_age_ms: w.folded_age_ms, received_ms: *at });
     }
-    let facts = checked_contents(state, &seen, &contents, &records, &|m| contacts.contains(m), me);
+    // One copy per content id, whichever taken witness carried it (an answer that changes
+    // or stops counting never takes a point's content with it).
+    let held = desk.held(&sid);
+    let facts = checked_contents(state, &seen, &held, &records, &|m| contacts.contains(m), me);
+    let checked = held.keys().filter(|cp| facts.contains_key(*cp)).cloned().collect();
     let mut named: Vec<String> = facts.values().flat_map(|f| f.members.iter().cloned()).collect();
     named.sort();
     named.dedup();
     let judged = super::witness::judge(&seen, &facts, &|m| desk.listed(&sid, m));
     desk.update(&sid, judged, now_ms);
-    desk.keep_contents(&sid, contents.into_iter().filter(|(cp, _)| facts.contains_key(cp)).collect());
+    desk.keep_contents(&sid, checked);
     named
 }
 
@@ -276,6 +353,7 @@ pub(crate) fn tick(
     db_passphrase: &str,
 ) {
     let now_ms = super::types::now_ms();
+    crdt_resync.witness.set_identity(local_master);
     if crdt_resync.witness.has_deferred() {
         answer_deferred(crdt_resync, server_states, frame_budget, ws_cmd_tx, device, db_path, db_passphrase, now_ms);
     }
@@ -476,7 +554,7 @@ fn settle(
         super::sync_handler::broadcast_op_mls_first(mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_master, server_id, op, crypto_store);
     }
     desk.finish(server_id);
-    let _ = store.delete_setting(&format!("{KEPT_WITNESSES}{server_id}"));
+    forget_kept(store, server_id);
     // HOL-SEC-286: the members this settling drops hear it from us.
     crdt_resync.settled.after_settling(server_id, &members_before, state, device, &|m| super::settled_out::roster_devices(store, m));
     let back = super::floor::settled_newcomers(&counted, state, local_master);
@@ -593,47 +671,99 @@ mod tests {
     use crate::identity::native_identity::NativeKeypair;
     use crate::identity::roster::Roster;
 
-    /// A restore's witnesses survive a restart in its own row, are taken back while the
-    /// server restores from the same T, and the row goes once the restore no longer
-    /// stands there (another T, or no restore) or does not read.
+    /// A restore's witnesses survive a restart: the answers in one small row, each held
+    /// content once in its own row. Taken back while the server restores from the same T;
+    /// every row goes once the restore no longer stands there (another T, no restore) or
+    /// does not read, and content rows of no kept restore go too.
     #[test]
     fn kept_witnesses_survive_a_restart_and_a_stale_row_goes() {
-        use super::super::witness::tests::{desk_with_a_taken_witness, KEPT_T};
+        use super::super::witness::tests::{desk_with_a_taken_witness, TakenWorld, KEPT_T};
         let store = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
-        let (mut desk, sid, us, ..) = desk_with_a_taken_witness();
-        let key = format!("{KEPT_WITNESSES}{sid}");
+        let TakenWorld { mut desk, sid, us, owner, w, .. } = desk_with_a_taken_witness();
+        let (key, ckey) = (format!("{KEPT_WITNESSES}{sid}"), content_key(&sid, &w.cp));
+        let row = |k: &str| store.load_setting(k).unwrap();
         keep_witnesses(&mut desk, &store, &sid);
-        assert!(store.load_setting(&key).unwrap().is_some(), "the taken witness was not kept");
+        assert!(row(&key).is_some(), "the taken witness was not kept");
+        assert!(row(&ckey).is_some_and(|j| super::super::sync_ext::read_base_op(&j).is_some()), "its content was not kept in its own row");
+        assert!(!row(&key).unwrap().contains("ServerCheckpoint"), "the answers row carries the content");
         let now = super::super::types::now_ms();
         let restoring = |t: i64| {
             let mut d = WitnessDesk::default();
+            d.set_identity(&owner);
             d.recover(&sid, t);
             d
+        };
+        let keep_again = |desk: &mut WitnessDesk| {
+            desk.mark_unwritten_for_test(&sid);
+            keep_witnesses(desk, &store, &sid);
+            assert!(row(&key).is_some() && row(&ckey).is_some(), "precondition: kept again");
         };
 
         let mut back = restoring(KEPT_T);
         assert!(back.kept_due() && !back.kept_due(), "kept restores load once per desk");
         load_kept_witnesses(&mut back, &store, &us, now);
         assert_eq!(back.taken(&sid).len(), 1, "the restart lost the witness");
-        assert!(store.load_setting(&key).unwrap().is_some(), "a row still in use went");
+        assert!(back.held_content(&sid, &w.cp).is_some(), "the restart lost its content");
+        assert!(row(&key).is_some() && row(&ckey).is_some(), "rows still in use went");
 
         let mut moved = restoring(KEPT_T + 1);
         load_kept_witnesses(&mut moved, &store, &us, now);
-        assert!(moved.taken(&sid).is_empty() && store.load_setting(&key).unwrap().is_none(), "a row for another T stayed");
-        keep_again(&mut desk, &store, &sid);
+        assert!(moved.taken(&sid).is_empty() && row(&key).is_none() && row(&ckey).is_none(), "rows for another T stayed");
+        keep_again(&mut desk);
         load_kept_witnesses(&mut WitnessDesk::default(), &store, &us, now);
-        assert!(store.load_setting(&key).unwrap().is_none(), "a row no restore uses stayed");
+        assert!(row(&key).is_none() && row(&ckey).is_none(), "rows no restore uses stayed");
+        keep_again(&mut desk);
         store.save_setting(&key, "not json").unwrap();
         load_kept_witnesses(&mut restoring(KEPT_T), &store, &us, now);
-        assert!(store.load_setting(&key).unwrap().is_none(), "an unreadable row stayed");
+        assert!(row(&key).is_none() && row(&ckey).is_none(), "an unreadable row stayed");
+        keep_again(&mut desk);
+        let _ = store.delete_setting(&key);
+        load_kept_witnesses(&mut restoring(KEPT_T), &store, &us, now);
+        assert!(row(&ckey).is_none(), "a content row of no kept restore stayed");
+
+        // Sizes are read before values: a row past its cap is never read.
+        keep_again(&mut desk);
+        let answers_len = row(&key).unwrap().len();
+        let mut small = restoring(KEPT_T);
+        load_kept_within(&mut small, &store, &us, now, answers_len - 1, KEPT_CONTENT_MAX);
+        assert!(small.taken(&sid).is_empty() && row(&key).is_none(), "an answers row past its cap was read");
+        keep_again(&mut desk);
+        let content_len = row(&ckey).unwrap().len();
+        let mut small = restoring(KEPT_T);
+        load_kept_within(&mut small, &store, &us, now, KEPT_ROW_MAX, content_len - 1);
+        assert_eq!(small.taken(&sid).len(), 1, "a content past its cap cost the answers");
+        assert!(small.held_content(&sid, &w.cp).is_none() && row(&ckey).is_none(), "a content row past its cap was read");
     }
 
-    fn keep_again(desk: &mut WitnessDesk, store: &MessageStore, sid: &str) {
-        let contents = desk.taken(sid).iter().filter_map(|t| t.content.clone().map(|op| (t.witness.cp.clone(), op))).collect();
-        desk.keep_contents(sid, HashMap::new());
-        desk.keep_contents(sid, contents);
-        keep_witnesses(desk, store, sid);
-        assert!(store.load_setting(&format!("{KEPT_WITNESSES}{sid}")).unwrap().is_some(), "precondition: kept again");
+    /// Past its cap a content is not written, never the answers; past the row cap the
+    /// answers row drops its records, never its answers.
+    #[test]
+    fn kept_rows_over_their_caps_keep_the_answers() {
+        use super::super::witness::tests::{desk_with_a_taken_witness, TakenWorld};
+        let store = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let TakenWorld { mut desk, sid, w, .. } = desk_with_a_taken_witness();
+        let (key, ckey) = (format!("{KEPT_WITNESSES}{sid}"), content_key(&sid, &w.cp));
+        keep_witnesses_within(&mut desk, &store, &sid, KEPT_ROW_MAX, 10);
+        assert!(store.load_setting(&ckey).unwrap().is_none(), "a content past its cap was written");
+        assert!(store.load_setting(&key).unwrap().is_some(), "the answers were not written beside a content past its cap");
+
+        let me = NativeKeypair::from_secret_bytes(&[0x51; 32]);
+        let us = NativeKeypair::from_secret_bytes(&[0x52; 32]).peer_id();
+        let ids = vec!["a".repeat(64), "b".repeat(64)];
+        let rec = crate::crdt::record::record_id("r", &ids);
+        let ask = crate::crdt::authority::WitnessAsk { nonce: "n1".into(), t_age_ms: 1_000 };
+        let v3 = crate::crdt::authority::CpWitness::sign_with("r", &us, &ask, String::new(), rec, 5, &me).unwrap();
+        let mut d = WitnessDesk::default();
+        d.recover("r", 5_000);
+        assert!(d.asked(&us, &me.peer_id(), "r", "n1", 1_000, 6_000));
+        d.receive(&me.peer_id(), v3, None, ids, 6_000);
+        assert_eq!(d.taken("r").len(), 1, "precondition: the record's witness is taken");
+        let kept = d.kept("r").unwrap();
+        let bare = serde_json::to_string(&kept.clone().without_records()).unwrap().len();
+        assert!(serde_json::to_string(&kept).unwrap().len() > bare, "precondition: the records weigh");
+        keep_witnesses_within(&mut d, &store, "r", bare, KEPT_CONTENT_MAX);
+        let saved = store.load_setting(&format!("{KEPT_WITNESSES}r")).unwrap().expect("the answers were not written past the row cap");
+        assert_eq!(saved.len(), bare, "past the row cap the records stayed, or the answers went");
     }
 
     /// A "not sure" recovery (T = 0) has each server's T at its oldest restore point
