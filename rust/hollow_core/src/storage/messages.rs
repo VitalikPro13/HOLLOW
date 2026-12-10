@@ -33,10 +33,16 @@ fn channel_gap_window(since: i64) -> Option<(i64, i64)> {
     gap_window(since).map(|(from, until)| (from.div_euclid(DAY_MS) * DAY_MS, until))
 }
 
+/// The ordering stamp a message row stores: exactly the one a signed row's signature
+/// binds (none included), else the sender's or the legacy `timestamp * 1000` default.
+fn stored_stamp(order_us: Option<i64>, timestamp: i64, signature: Option<&str>) -> Option<i64> {
+    if signature.is_some() { order_us } else { Some(order_us.unwrap_or(timestamp.saturating_mul(1000))) }
+}
+
 /// A responder ignores a digest it did not ask for the shape of: empty, inverted
 /// or wider than the window, so a peer cannot make it hash and scan an entire
 /// history per request.
-fn gap_span_ok(g: &crate::node::types::GapDigest) -> bool {
+pub(crate) fn gap_span_ok(g: &crate::node::types::GapDigest) -> bool {
     g.from < g.until && g.until - g.from <= SYNC_GAP_MAX_SPAN_MS
 }
 
@@ -176,6 +182,10 @@ pub(crate) struct StoredMessage {
     pub order_us: Option<i64>,
     /// Signed album grouping id, `None` for a standalone message.
     pub album_id: Option<String>,
+    /// Signed v4 blob commitment, `None` without one.
+    pub blob_pin: Option<String>,
+    /// Signed v4 extension map, `None` without one.
+    pub ext: Option<crate::node::signed_ext::SignedExt>,
 }
 
 /// A stored channel message.
@@ -201,6 +211,10 @@ pub(crate) struct StoredChannelMessage {
     pub order_us: Option<i64>,
     /// Signed album grouping id, `None` for a standalone message.
     pub album_id: Option<String>,
+    /// Signed v4 blob commitment, `None` without one.
+    pub blob_pin: Option<String>,
+    /// Signed v4 extension map, `None` without one.
+    pub ext: Option<crate::node::signed_ext::SignedExt>,
 }
 
 /// One message row's signature-relevant fields (v2 message signing). Not a display
@@ -216,9 +230,14 @@ pub(crate) struct MessageSigRow {
     pub order_us: Option<i64>,
     pub link_preview: Option<crate::node::LinkPreviewRef>,
     pub album_id: Option<String>,
+    /// Signed v4 blob commitment, `None` without one.
+    pub blob_pin: Option<String>,
+    /// Signed v4 extension map, `None` without one.
+    pub ext: Option<crate::node::signed_ext::SignedExt>,
 }
 
 /// A channel message's place and claimed author, for the sync row-mutation guard.
+#[derive(Clone)]
 pub(crate) struct ChannelRowOwner {
     pub server_id: String,
     pub channel_id: String,
@@ -267,6 +286,29 @@ pub(crate) struct StoredFile {
     /// Plaintext SHA-256 a committed file id hashes from (`node::file_commit`), kept
     /// so a card can be re-served with its commitment.
     pub sha256: Option<String>,
+    /// A DM file over the send limit its author's verified post pins to a storage node
+    /// (`node_placeholder`): an ordinary pullable card, captioned for an update when no
+    /// peer holds it.
+    pub node_pinned: bool,
+}
+
+/// One [`MessageStore::pin_node_card`] write.
+pub(crate) struct NodeCardWrite<'a> {
+    pub fid: &'a str,
+    pub mid: &'a str,
+    pub author: &'a str,
+    pub local_master: &'a str,
+    pub pin: &'a str,
+    pub limit: u64,
+    pub held: Option<HeldRefWrite<'a>>,
+}
+
+/// A blob ref to hold: `json` from device `from`, landing only in an empty slot or over the
+/// ref `over` supplied (a supplier judged replaceable by the caller, re-checked in the write).
+pub(crate) struct HeldRefWrite<'a> {
+    pub json: &'a str,
+    pub from: &'a str,
+    pub over: Option<&'a str>,
 }
 
 /// One sticker of the user's personal vault. `pack` is a free-form group name (`""`
@@ -288,6 +330,17 @@ pub(crate) struct PersonalStickerRow {
 /// What a push fetch took from the relay but left for the app (HOL-SEC-244).
 mod fetch_kept;
 pub(crate) use fetch_kept::{KeptFrame, KeptPool};
+mod change_keys;
+mod dm_change_keys;
+pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
+mod keep_window;
+pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
+mod mid_sweep;
+#[cfg(test)]
+pub(crate) use mid_sweep::{no_reask_for_test, Swept, REASK_IDS_MAX};
+#[cfg(test)]
+pub(crate) use keep_window::{clock_trusted, peer_now, retention_arm, trust_clock_for_test};
+pub(crate) use change_keys::{differing as differing_change_days, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX, REFRESH_BATCH};
 
 /// Encrypted SQLite message store.
 pub(crate) struct MessageStore {
@@ -345,6 +398,76 @@ const BLOCK_LIFTED_PREFIX: &str = "block_lifted:";
 pub(crate) fn stored_profile_stamp_limit() -> i64 {
     crate::node::frame_auth::stored_stamp_limit(crate::node::frame_auth::now_ms())
 }
+
+/// The latest change stamp (a reaction, removal, edit, card or deletion date) a store
+/// write may keep. A later one is REFUSED, never clamped (a clamp breaks the signed
+/// date): a far-future stamp would outrank every genuine change and date its row out
+/// of every catch-up comparison (HOL-SEC-245).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StampLimit(i64);
+
+impl StampLimit {
+    /// A live change: its frame's seal time plus the skew a message date may carry
+    /// (`MAX_FUTURE_SKEW_MS`, the #107 allowance), so a peer whose clock runs ahead
+    /// within it is never refused.
+    pub(crate) fn live(frame_ts_ms: i64) -> Self {
+        Self(frame_ts_ms.saturating_add(crate::node::crypto_handler::MAX_FUTURE_SKEW_MS))
+    }
+
+    /// A synced, pushed or own change, judged at `now_ms`: a date refused live lands
+    /// once it is no longer ahead of our clock.
+    pub(crate) fn stored(now_ms: i64) -> Self {
+        Self(crate::node::frame_auth::stored_stamp_limit(now_ms))
+    }
+
+    /// [`Self::stored`] at our clock now.
+    pub(crate) fn stored_now() -> Self {
+        Self::stored(crate::node::frame_auth::now_ms())
+    }
+
+    pub(crate) fn allows(self, at: i64) -> bool {
+        at <= self.0
+    }
+}
+
+/// What [`MessageStore::add_reaction`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddOutcome {
+    /// Nothing changed: a bad emoji, a stamp past its limit, a removal no older, an
+    /// add no newer than the one held, or older than the reactor's three latest.
+    Refused,
+    /// A new reaction; `displaced` = the reactor's oldest, which it replaced.
+    Added { displaced: Option<String> },
+    /// A newer add of a reaction already held replaced the older one.
+    Replaced,
+}
+
+impl AddOutcome {
+    pub fn landed(&self) -> bool {
+        !matches!(self, Self::Refused)
+    }
+}
+
+/// Reactions one person keeps on one post: the three latest win.
+pub(crate) const REACTIONS_PER_REACTOR: usize = 3;
+
+/// Removals one channel sync item carries (and its change key hashes).
+pub(crate) const UNREACTS_MAX: usize = 64;
+
+/// Per (emoji, reactor) of post ?1 with no present add, its newest removal; at most ?2
+/// of them, taken in turns: every reactor's newest before any reactor's second (rank,
+/// then removed_at DESC, emoji, reactor), so no reactor's removals push another's out
+/// of what is hashed and served (review S1).
+const UNREACTS_SQL: &str = "SELECT emoji, peer_id, removed_at, signature, public_key, dev FROM (
+       SELECT r.emoji, r.peer_id, r.removed_at, r.signature, r.public_key, r.dev,
+              ROW_NUMBER() OVER (PARTITION BY r.peer_id ORDER BY r.removed_at DESC, r.emoji) AS rank
+       FROM reaction_removals r
+       WHERE r.message_id = ?1
+         AND NOT EXISTS (SELECT 1 FROM message_reactions a WHERE a.message_id = r.message_id AND a.emoji = r.emoji AND a.peer_id = r.peer_id)
+         AND NOT EXISTS (SELECT 1 FROM reaction_removals n WHERE n.message_id = r.message_id AND n.emoji = r.emoji AND n.peer_id = r.peer_id
+                           AND (n.removed_at > r.removed_at OR (n.removed_at = r.removed_at AND n.id < r.id))))
+     ORDER BY rank, removed_at DESC, emoji, peer_id
+     LIMIT ?2";
 
 /// One ended DM call as stored in `call_records`. Times are milliseconds;
 /// `outcome` is the Dart side's word for how it ended.
@@ -425,9 +548,52 @@ fn seed_cp_seen(conn: &Connection) {
     }
 }
 
+/// A held blob ref carries its file's key: it goes when its DM post is hidden or deleted
+/// and when the file expires, whichever process writes that.
+const HELD_REF_TRIGGERS: [(&str, &str); 3] = [
+    ("held ref hide trigger",
+     "CREATE TRIGGER IF NOT EXISTS held_ref_dies_on_hide AFTER UPDATE OF hidden_at ON messages
+      WHEN new.hidden_at IS NOT NULL BEGIN
+        UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL
+         WHERE message_id = new.message_id AND context_type = 'dm' AND held_blob_ref IS NOT NULL;
+      END"),
+    ("held ref delete trigger",
+     "CREATE TRIGGER IF NOT EXISTS held_ref_dies_with_row AFTER DELETE ON messages BEGIN
+        UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL
+         WHERE message_id = old.message_id AND context_type = 'dm' AND held_blob_ref IS NOT NULL;
+      END"),
+    ("held ref expiry trigger",
+     "CREATE TRIGGER IF NOT EXISTS held_ref_dies_on_expiry AFTER UPDATE OF expired_at ON files
+      WHEN new.expired_at IS NOT NULL AND new.held_blob_ref IS NOT NULL BEGIN
+        UPDATE files SET held_blob_ref = NULL, held_blob_from = NULL WHERE file_id = new.file_id;
+      END"),
+];
+
 /// One stored row per message id; rows from before ids carry none and are not keyed.
 const CHANNEL_MID_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_msgs_msg_id
      ON channel_messages (message_id) WHERE message_id IS NOT NULL;";
+
+/// Whether `mid` may key a new channel row: present and shaped as a signed id (every
+/// id an honest client mints is). The unique index keys only present ids, so a row
+/// without one would be stored again by every page that re-serves it (HOL-SEC-241).
+pub(crate) fn is_row_message_id(mid: Option<&str>) -> bool {
+    mid.is_some_and(crate::node::crypto_handler::is_signed_id_shape)
+}
+
+/// The channel rows a holder serves, digests or counts for another device: ones with an
+/// id, never an absent or empty one, as no ingest takes those (`is_row_message_id`) and a
+/// receiver older than that stores every copy it is served (HOL-SEC-241).
+const SERVED_CHANNEL_ROW: &str = "message_id IS NOT NULL AND message_id <> ''";
+
+/// What an ascending page from `since` counts. Index-only once the time index carries
+/// the message id (`upgrade_channel_time_index`); on the timestamp-only form it reads
+/// every row (F1).
+fn served_count_since_sql() -> String {
+    format!("SELECT COUNT(*) FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp > ?3 AND {SERVED_CHANNEL_ROW}")
+}
+
+/// App setting marking that [`MessageStore::collapse_id_less_channel_copies`] ran.
+const ID_LESS_COLLAPSED_KEY: &str = "sec241_id_less_collapsed";
 
 /// The sync watermarks seek each sender's first and last row on it
 /// (`channel_sender_spans`).
@@ -447,12 +613,107 @@ const CHANNEL_FTS_TRIGGERS: &str = "
         INSERT INTO channel_messages_fts(rowid, text) VALUES (new.id, new.text);
     END;";
 
+/// A newest-first page of channel rows ([`MessageStore::channel_page_before`]).
+pub(crate) struct NewestPage {
+    /// Oldest first.
+    pub(crate) rows: Vec<StoredChannelMessage>,
+    /// Rows remain below the page's bottom in the stretch.
+    pub(crate) more_below: bool,
+}
+
+/// The time index, keyed to the message id inside a millisecond so a newest-first page
+/// seeks a (timestamp, message id) cursor in any crowd of rows, never sorts it.
+const CHANNEL_TIME_INDEX: &str =
+    "CREATE INDEX idx_channel_msgs ON channel_messages (server_id, channel_id, timestamp, message_id)";
+
+/// `channel_history_known.source`: two identities confirmed the start.
+pub const KNOWN_START2: &str = "start2";
+/// `channel_history_known.source`: the channel's creator confirmed it alone.
+pub const KNOWN_CREATOR: &str = "creator";
+/// `channel_history_known.source`: one catch-up compared every row and change from
+/// `top_ts` on with another member's copy and nothing differed (the archive's line
+/// only; it confirms no start and moves no hole).
+pub const KNOWN_CHECK: &str = "check";
+
 /// What a channel's history still lacks: every sender's rows from `from` up to `below`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelHole {
     pub below: i64,
     pub from: i64,
+    /// With `below`, the composite top: the hole lacks rows strictly below (below, mid).
+    pub below_mid: Option<String>,
+    /// The identity whose unconfirmed start claim stopped the fill here.
+    pub claimed_by: Option<String>,
+    /// An eager hole's mark: what came since we joined (or came to see the channel).
+    pub live_from: Option<i64>,
+    /// Opened by a return taken newest first (A2): rows held below its floor are history
+    /// before a gap in the middle, never a later start.
+    pub returned: bool,
 }
+
+impl ChannelHole {
+    /// Taken from the top, not yet narrowed by any landed row.
+    pub fn eager(&self) -> bool {
+        self.below == i64::MAX
+    }
+
+    /// The top as a cursor; `None` for an eager hole (no cursor = the newest).
+    pub fn top(&self) -> Option<(i64, Option<String>)> {
+        (!self.eager()).then(|| (self.below, self.below_mid.clone().filter(|m| !m.is_empty())))
+    }
+
+    /// Where a non-eager hole's device vouches from (`held_arm`'s hole mark).
+    pub fn top_mark(&self) -> Option<i64> {
+        self.top().map(|(below, mid)| if mid.is_some() { below.saturating_add(1) } else { below })
+    }
+}
+
+/// Whether an edit dated `edited_at` may replace a row last edited at `last_edit`: every
+/// edit is signed with its own time, so an older one replayed (the relay holds every
+/// plaintext copy, sync serves stale ones) would put back text its author already
+/// replaced (B10). Compared with the last edit only, never the row's own date.
+pub(crate) fn edit_supersedes(last_edit: Option<i64>, edited_at: i64) -> bool {
+    last_edit.is_none_or(|prev| edited_at > prev)
+}
+
+/// Why this device's history of a channel begins later than the channel's. A new reason
+/// (the history window) is a new value here and in the archive's `history_reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryReason {
+    /// Our own clear: its floor is the line.
+    Cleared,
+    /// A late join or a copy of a device that cleared it: an open hole.
+    JoinedLater,
+    /// This device's history window.
+    Window,
+    /// The server's message retention, while it binds at least as tight as the window.
+    Retention,
+}
+
+impl HistoryReason {
+    /// The value an archive manifest and the FFI carry.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HistoryReason::Cleared => "cleared",
+            HistoryReason::JoinedLater => "joined_later",
+            HistoryReason::Window => "window",
+            HistoryReason::Retention => "retention",
+        }
+    }
+}
+
+/// Where this device's history of a channel begins, for a device lacking the start. Only
+/// where it begins: a gap in the middle is not knowable and never claimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCoverage {
+    /// The oldest row this device vouches from (`channel_held_from`); `None` when it holds
+    /// none past its mark.
+    pub from: Option<i64>,
+    pub reason: HistoryReason,
+}
+
+/// Ids one by-id read names at most.
+pub const BY_ID_MAX: usize = 64;
 
 /// Rows one history-clear transaction deletes, so the node's writers never wait on
 /// the whole clear.
@@ -477,6 +738,27 @@ const CLEAR_BATCH_SELECT: &str = "INSERT OR IGNORE INTO temp.clear_batch (id, mi
          SELECT id, message_id FROM channel_messages WHERE id IN (SELECT id FROM temp.clear_near)
      ) LIMIT ?1";
 
+/// Delete the rows in `temp.clear_batch` with what hangs off them, naming their channel
+/// files in `channel_cleared_files` for the caller to unlink. Ids are sender-chosen: a
+/// DM sharing one keeps its evidence.
+const CLEAR_BATCH_DELETE: &str = "INSERT OR IGNORE INTO channel_cleared_files (file_id, file_ext)
+    SELECT file_id, file_ext FROM files
+         WHERE context_type = 'channel' AND message_id IN (SELECT mid FROM temp.clear_batch);
+    DELETE FROM file_chunks WHERE file_id IN (SELECT file_id FROM files
+         WHERE context_type = 'channel' AND message_id IN (SELECT mid FROM temp.clear_batch));
+    DELETE FROM files
+         WHERE context_type = 'channel' AND message_id IN (SELECT mid FROM temp.clear_batch);
+    DELETE FROM message_edits WHERE message_id IN (SELECT mid FROM temp.clear_batch)
+         AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.message_id = message_edits.message_id);
+    DELETE FROM message_deletions WHERE message_id IN (SELECT mid FROM temp.clear_batch)
+         AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.message_id = message_deletions.message_id);
+    DELETE FROM message_reactions WHERE message_id IN (SELECT mid FROM temp.clear_batch)
+         AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.message_id = message_reactions.message_id);
+    DELETE FROM reaction_removals WHERE message_id IN (SELECT mid FROM temp.clear_batch)
+         AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.message_id = reaction_removals.message_id);
+    DELETE FROM channel_messages WHERE id IN (SELECT id FROM temp.clear_batch);
+    DELETE FROM temp.clear_near WHERE id IN (SELECT id FROM temp.clear_batch);";
+
 /// The held rows at a remembered cleared id's time past the outright refusal, floors
 /// outermost as above.
 const CLEARED_NEAR_SELECT: &str = "SELECT DISTINCT m.id, m.message_id, f.server_id, f.channel_id FROM channel_floors f
@@ -493,6 +775,11 @@ fn cleared_id_hash(mid: &str) -> i64 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::new().chain_update(b"hollow-cleared-id1:").chain_update(mid.as_bytes()).finalize();
     i64::from_be_bytes(digest[..8].try_into().unwrap_or_default())
+}
+
+#[cfg(test)]
+pub(crate) fn cleared_id_hash_for_test(mid: &str) -> i64 {
+    cleared_id_hash(mid)
 }
 
 /// SQL true for a row this device cleared, given the placeholders of its server,
@@ -524,6 +811,73 @@ fn release_free_pages(conn: &Connection, pages: Option<u32>) {
         if let Ok(mut rows) = stmt.query([]) {
             while let Ok(Some(_)) = rows.next() {}
         }
+    }
+}
+
+/// How long one step of [`release_free_pages_in_steps`] aims to hold the write lock.
+const FREE_STEP_HOLD: std::time::Duration = std::time::Duration::from_millis(150);
+/// The pause after each step: longer than the longest sleep of SQLite's busy handler
+/// between tries (100 ms), so a writer waiting on the lock always takes it in the pause.
+pub(crate) const WRITER_GAP: std::time::Duration = std::time::Duration::from_millis(110);
+
+/// [`release_free_pages`] of every free page, a bounded step per statement with the lock
+/// let go between steps: one statement over a big prune's pages held the write lock for
+/// seconds, and a write waiting longer than `busy_timeout` (4 s) failed as "database is
+/// locked". Stops when a step frees nothing (busy, or not `INCREMENTAL`).
+pub(crate) fn release_free_pages_in_steps(conn: &Connection) {
+    release_free_pages_paced(conn, &mut std::thread::sleep);
+}
+
+/// The next step's page count: doubled after a quick step, halved after one that held
+/// the lock past [`FREE_STEP_HOLD`], so a step holds it about that long on any device.
+pub(crate) fn next_free_step(pages: u32, took: std::time::Duration) -> u32 {
+    if took < FREE_STEP_HOLD / 4 {
+        pages.saturating_mul(2).min(16_384)
+    } else if took > FREE_STEP_HOLD {
+        (pages / 2).max(16)
+    } else {
+        pages
+    }
+}
+
+/// [`release_free_pages_in_steps`], each pause through `pause` (a test seam).
+pub(crate) fn release_free_pages_paced(conn: &Connection, pause: &mut dyn FnMut(std::time::Duration)) {
+    let mut release = FreePages::new();
+    while release.step(conn) {
+        pause(WRITER_GAP);
+    }
+}
+
+/// One stepped release of free pages, driven a step at a time, so a caller can let go of
+/// its own lock in each pause.
+pub(crate) struct FreePages {
+    pages: u32,
+    left: Option<i64>,
+}
+
+impl FreePages {
+    pub(crate) fn new() -> Self {
+        Self { pages: 64, left: None }
+    }
+
+    /// One bounded step; whether pages remain after it (the pause comes next).
+    pub(crate) fn step(&mut self, conn: &Connection) -> bool {
+        let free = |conn: &Connection| conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        let left = self.left.unwrap_or_else(|| free(conn));
+        if left <= 0 {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        release_free_pages(conn, Some(self.pages));
+        let took = started.elapsed();
+        let now_left = free(conn);
+        if now_left >= left {
+            self.left = Some(0);
+            return false;
+        }
+        self.left = Some(now_left);
+        self.pages = next_free_step(self.pages, took);
+        now_left > 0
     }
 }
 
@@ -953,10 +1307,43 @@ pub(crate) type MlsRow = (String, Vec<u8>, zeroize::Zeroizing<Vec<u8>>);
 pub(crate) type MlsIdentityRow = (zeroize::Zeroizing<Vec<u8>>, Vec<u8>, Option<zeroize::Zeroizing<Vec<u8>>>);
 
 /// Column list every DM-message query selects, in [`dm_message_from_row`] order.
-const DM_MSG_COLS: &str = "id, peer_id, text, is_mine, timestamp, signature, public_key, message_id, edited_at, hidden_at, reply_to_mid, file_id, link_preview_json, order_us, album_id";
+const DM_MSG_COLS: &str = "id, peer_id, text, is_mine, timestamp, signature, public_key, message_id, edited_at, hidden_at, reply_to_mid, file_id, link_preview_json, order_us, album_id, blob_pin, signed_ext";
 
 /// Column list every channel-message query selects, in [`channel_message_from_row`] order.
-const CHANNEL_MSG_COLS: &str = "id, server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key, message_id, edited_at, hidden_at, reply_to_mid, file_id, link_preview_json, order_us, album_id";
+const CHANNEL_MSG_COLS: &str = "id, server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key, message_id, edited_at, hidden_at, reply_to_mid, file_id, link_preview_json, order_us, album_id, blob_pin, signed_ext";
+
+/// The order of a channel's chat pane, newest first: the first load and every local page
+/// share it, so a page continues exactly where the rows on screen end. `message_id` is
+/// nullable, and a row-value compare with NULL matches nothing.
+const CHANNEL_LOAD_ORDER_DESC: &str =
+    "timestamp DESC, COALESCE(order_us, timestamp * 1000) DESC, sender_id DESC, COALESCE(message_id, '') DESC, id DESC";
+const CHANNEL_LOAD_ORDER_ASC: &str =
+    "timestamp ASC, COALESCE(order_us, timestamp * 1000) ASC, sender_id ASC, COALESCE(message_id, '') ASC, id ASC";
+
+/// The local page query of [`MessageStore::load_channel_messages_page`]: ?1 server, ?2
+/// channel, ?3 cursor time, ?4 limit, and with a cursor row ?5..?8 its order key after
+/// the time.
+fn channel_page_sql(older: bool, with_cursor: bool) -> String {
+    let (range, tie, order) = if older {
+        ("timestamp <= ?3", "<", CHANNEL_LOAD_ORDER_DESC)
+    } else {
+        ("timestamp >= ?3", ">", CHANNEL_LOAD_ORDER_ASC)
+    };
+    // The row value walks the rows sharing the cursor's millisecond; the plain range
+    // keeps the read on the time index.
+    let after_cursor = if with_cursor {
+        format!("AND (timestamp != ?3 OR (COALESCE(order_us, timestamp * 1000), sender_id, COALESCE(message_id, ''), id) {tie} (?5, ?6, ?7, ?8))")
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {CHANNEL_MSG_COLS}
+         FROM channel_messages
+         WHERE server_id = ?1 AND channel_id = ?2 AND hidden_at IS NULL AND {range} {after_cursor}
+         ORDER BY {order}
+         LIMIT ?4"
+    )
+}
 
 /// The column tail shared by DM and channel message rows, in select order.
 struct MsgTail {
@@ -973,6 +1360,48 @@ struct MsgTail {
     link_preview: Option<crate::node::LinkPreviewRef>,
     order_us: Option<i64>,
     album_id: Option<String>,
+    blob_pin: Option<String>,
+    ext: Option<crate::node::signed_ext::SignedExt>,
+}
+
+/// A stored extension map; rows keep only maps that verified, so one that no
+/// longer parses is dropped (its row then fails verification, never passes).
+fn parse_signed_ext(json: Option<String>) -> Option<crate::node::signed_ext::SignedExt> {
+    json.and_then(|j| serde_json::from_str(&j).ok())
+}
+
+/// A row's v4 fields as an insert writes them, the map as its canonical JSON.
+fn signed_ext_json(ext: Option<&crate::node::signed_ext::SignedExt>) -> Option<String> {
+    ext.filter(|e| !e.is_empty()).and_then(|e| serde_json::to_string(e).ok())
+}
+
+/// The v4 fields an insert stores with a message row ([`RowV4::NONE`] for v2/v3).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct RowV4<'a> {
+    pub blob_pin: Option<&'a str>,
+    pub ext: Option<&'a crate::node::signed_ext::SignedExt>,
+}
+
+impl<'a> RowV4<'a> {
+    #[cfg(test)]
+    pub(crate) const NONE: RowV4<'static> = RowV4 { blob_pin: None, ext: None };
+
+    /// The v4 fields a verified signature bound.
+    pub(crate) fn of(x: &crate::node::crypto_handler::SignedExtras<'a>) -> Self {
+        Self::new(x.blob_pin, x.ext)
+    }
+
+    /// The v4 fields as a message, a header or a row carries them. An empty pin or map
+    /// is absent, as the signature reads it.
+    pub(crate) fn new(blob_pin: Option<&'a str>, ext: Option<&'a crate::node::signed_ext::SignedExt>) -> Self {
+        Self { blob_pin: blob_pin.filter(|p| !p.is_empty()), ext: ext.filter(|e| !e.is_empty()) }
+    }
+
+    /// Whether `row` holds these v4 fields. A signature binding others speaks for
+    /// another version of the message and never moves onto the row.
+    pub(crate) fn held_by(self, row: &MessageSigRow) -> bool {
+        self == RowV4::new(row.blob_pin.as_deref(), row.ext.as_ref())
+    }
 }
 
 /// Read the shared message-column tail starting at column index `base` (2 for DM
@@ -993,6 +1422,8 @@ fn msg_tail_from_row(row: &rusqlite::Row<'_>, base: usize) -> rusqlite::Result<M
             .and_then(|s| serde_json::from_str(&s).ok()),
         order_us: row.get(base + 11)?,
         album_id: row.get(base + 12)?,
+        blob_pin: row.get(base + 13)?,
+        ext: parse_signed_ext(row.get(base + 14)?),
     })
 }
 
@@ -1015,11 +1446,13 @@ fn dm_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessag
         link_preview: t.link_preview,
         order_us: t.order_us,
         album_id: t.album_id,
+        blob_pin: t.blob_pin,
+        ext: t.ext,
     })
 }
 
 /// Column list every files query selects, in [`stored_file_from_row`] order.
-const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, thumb_b64, sha256";
+const FILE_COLS: &str = "file_id, file_name, file_ext, mime_type, size_bytes, chunk_count, chunks_received, is_image, width, height, message_id, context_type, context_id, sender_id, is_mine, created_at, completed_at, disk_path, hidden_at, video_thumb_json, expired_at, thumb_b64, sha256, node_pinned";
 
 /// Map one row selected via [`FILE_COLS`] to a StoredFile.
 fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile> {
@@ -1047,6 +1480,7 @@ fn stored_file_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFile>
         video_thumb: MessageStore::parse_video_thumb_json(row.get::<_, Option<String>>(19)?),
         thumb_b64: row.get(21)?,
         sha256: row.get(22)?,
+        node_pinned: row.get::<_, Option<i64>>(23)? == Some(1),
     })
 }
 
@@ -1145,6 +1579,8 @@ fn channel_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredC
         link_preview: t.link_preview,
         order_us: t.order_us,
         album_id: t.album_id,
+        blob_pin: t.blob_pin,
+        ext: t.ext,
     })
 }
 
@@ -1166,6 +1602,47 @@ pub struct ClearedHistory {
     /// The cleared messages' files (`file_id`, `file_ext`), whose rows are gone: the
     /// caller unlinks our own download of each through `at_rest`.
     pub files: Vec<(String, String)>,
+    /// The channels a prune took rows from, for the app to drop them from memory too.
+    pub channels: Vec<PrunedChannel>,
+}
+
+/// One channel's prune: rows deleted, and the oldest and newest of their timestamps.
+pub(crate) type PrunedSpan = (u64, i64, i64);
+
+/// A prune that failed partway: what it had committed before the error, which the
+/// app must still drop from memory.
+#[derive(Debug)]
+pub struct PartialPrune {
+    pub done: ClearedHistory,
+    pub error: String,
+}
+
+impl From<String> for PartialPrune {
+    fn from(error: String) -> Self {
+        Self { done: ClearedHistory::default(), error }
+    }
+}
+
+impl ClearedHistory {
+    /// Counts one channel's prune.
+    pub(crate) fn note_pruned(&mut self, server_id: String, channel_id: String, (rows, from_ms, to_ms): PrunedSpan, whole: bool) {
+        self.messages += rows;
+        if rows > 0 {
+            self.channels.push(PrunedChannel { server_id, channel_id, from_ms, to_ms, whole });
+        }
+    }
+}
+
+/// One channel's rows a prune deleted, all dated in `[from_ms, to_ms]`. `whole` = no row
+/// of the channel in that span is left (a retention band can keep rows this device held
+/// at its first sight of the server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrunedChannel {
+    pub server_id: String,
+    pub channel_id: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub whole: bool,
 }
 
 /// How a channel row fared at [`MessageStore::insert_channel_message_judged`].
@@ -1176,6 +1653,29 @@ pub enum ChannelInsert {
     Duplicate,
     /// History this device cleared: nothing about it may show or be stored.
     Cleared,
+    /// The id was minted for another author or channel (HOL-SEC-300): nothing about it
+    /// may show or be stored.
+    Refused,
+}
+
+/// The error a DM row writer returns for an id minted for another author or
+/// conversation (HOL-SEC-300), distinct from the `Ok(0)` of a duplicate.
+pub(crate) const MID_REFUSED: &str = "the message id names another author or conversation";
+
+/// Whether a channel row's m1 id names someone other than `sender_id` (or the master a
+/// device id of it resolves to) in this channel.
+pub(crate) fn channel_mid_refused(mid: &str, sender_id: &str, server_id: &str, channel_id: &str) -> bool {
+    use crate::node::mid_commit;
+    let context = format!("{server_id}:{channel_id}");
+    mid_commit::refused(mid, sender_id, &context)
+        && mid_commit::refused(mid, &crate::node::resolver::resolve(sender_id), &context)
+}
+
+/// Whether a DM row's m1 id names someone other than the row's author in its
+/// conversation with `peer_id`, as `local_master` holds it.
+pub(crate) fn dm_mid_refused(mid: &str, local_master: &str, peer_id: &str, is_mine: bool) -> bool {
+    let (author, context) = crate::node::mid_commit::dm_row_claim(is_mine, local_master, peer_id);
+    crate::node::mid_commit::refused(mid, author, context)
 }
 
 #[cfg(test)]
@@ -1679,6 +2179,12 @@ impl MessageStore {
         // bound by the v3 message signature.
         migrate(conn, "ALTER TABLE messages ADD COLUMN album_id TEXT;");
         migrate(conn, "ALTER TABLE channel_messages ADD COLUMN album_id TEXT;");
+        // hollow-msg4 (storage nodes W1): the signed blob commitment and extension map,
+        // kept so the row re-serves and re-verifies under its v4 signature.
+        migrate(conn, "ALTER TABLE messages ADD COLUMN blob_pin TEXT;");
+        migrate(conn, "ALTER TABLE messages ADD COLUMN signed_ext TEXT;");
+        migrate(conn, "ALTER TABLE channel_messages ADD COLUMN blob_pin TEXT;");
+        migrate(conn, "ALTER TABLE channel_messages ADD COLUMN signed_ext TEXT;");
         // The device proof of a post (DEVICE_PROOF_DESIGN section 13), served back with it.
         migrate(conn, "ALTER TABLE channel_messages ADD COLUMN dev_device TEXT;");
         migrate(conn, "ALTER TABLE channel_messages ADD COLUMN dev_sig TEXT;");
@@ -1686,7 +2192,19 @@ impl MessageStore {
         migrate(conn, "ALTER TABLE channel_messages ADD COLUMN lp_dev TEXT;");
         migrate(conn, "ALTER TABLE message_deletions ADD COLUMN dev TEXT;");
         migrate(conn, "ALTER TABLE message_reactions ADD COLUMN dev TEXT;");
+        // The device proof of a removal, served back with it (e15-t9t4).
+        migrate(conn, "ALTER TABLE reaction_removals ADD COLUMN dev TEXT;");
         migrate(conn, "ALTER TABLE files ADD COLUMN meta_dev TEXT;");
+        // 1 = an over-limit DM card its author's verified post pins to a storage node (W2's
+        // own column: 0.16's `node_only` refuses peer bytes, and this build never sets it).
+        migrate(conn, "ALTER TABLE files ADD COLUMN node_pinned INTEGER;");
+        // A node-pinned card's blob ref as it arrived, for a later build to judge; never read
+        // here (`node_placeholder`), and it dies with its post.
+        migrate(conn, "ALTER TABLE files ADD COLUMN held_blob_ref TEXT;");
+        migrate(conn, "ALTER TABLE files ADD COLUMN held_blob_from TEXT;");
+        for (what, sql) in HELD_REF_TRIGGERS {
+            ddl(conn, what, sql)?;
+        }
 
         // updated_at tracks the last edit or delete, so sync queries catch changes to old
         // messages they would otherwise miss.
@@ -1729,7 +2247,7 @@ impl MessageStore {
         ddl(conn, "idx_cleared_ids_ts",
             "CREATE INDEX IF NOT EXISTS idx_cleared_ids_ts ON channel_cleared_ids (server_id, channel_id, ts)")?;
         // What a channel's history lacks when it begins here later than the channel's
-        // (`note_held_page`, a copy's floors): every sender from `all_from` to `below`,
+        // (`open_top_holes` / `note_top_page`, a copy's floors): every sender from `all_from` to `below`,
         // asked for by itself until a holder serves it whole.
         ddl(conn, "channel_sync_holes table",
             "CREATE TABLE IF NOT EXISTS channel_sync_holes (
@@ -1739,6 +2257,34 @@ impl MessageStore {
                 all_from   INTEGER,
                 PRIMARY KEY (server_id, channel_id)
             )")?;
+        // The newest-first fill (T2): `below_mid` = the hole's top is the composite
+        // (below, below_mid), NULL = strictly below `below`; `live_from` = an EAGER hole's
+        // (below = i64::MAX) vouching mark, the join; `claimed_by` = one identity said the
+        // channel starts at the top and no second one has confirmed it yet.
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN below_mid TEXT;");
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN live_from INTEGER;");
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN claimed_by TEXT;");
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN claimed_at INTEGER;");
+        // A2: 1 = opened by a return taken newest first (`open_return_hole`).
+        migrate(conn, "ALTER TABLE channel_sync_holes ADD COLUMN returned INTEGER;");
+        // What this device KNOWS it holds of a channel, one row per source ('start2': two
+        // identities confirmed the channel's start). Written only by our own confirmed
+        // asks, never copied to another install, forgotten with any new hole or clear.
+        ddl(conn, "channel_history_known table",
+            "CREATE TABLE IF NOT EXISTS channel_history_known (
+                server_id  TEXT    NOT NULL,
+                channel_id TEXT    NOT NULL,
+                source     TEXT    NOT NULL,
+                witnesses  TEXT    NOT NULL,
+                top_ts     INTEGER NOT NULL,
+                top_mid    TEXT,
+                at_ms      INTEGER NOT NULL,
+                PRIMARY KEY (server_id, channel_id, source)
+            ) WITHOUT ROWID")?;
+        // The device a 'check' row was stamped on: a copy of the database elsewhere reads
+        // it absent.
+        migrate(conn, "ALTER TABLE channel_history_known ADD COLUMN device TEXT;");
+        keep_window::create(conn)?;
         // What a clear took, as the asks of a cleared channel still count it held
         // (`count_cleared_batch`): each sender's newest stamp, the id hashes of the
         // newest rows one by one (a digest may end among them), the rest per UTC day as
@@ -2180,6 +2726,9 @@ impl MessageStore {
         migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN reply_secret TEXT;");
         // When our leave met the join while it could still land (state 'leaving').
         migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0;");
+        // A parked join's wait between live asks (HOL-SEC-264); 0 = none running.
+        migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN next_ask_at INTEGER NOT NULL DEFAULT 0;");
+        migrate(conn, "ALTER TABLE pending_server_joins ADD COLUMN wait_step INTEGER NOT NULL DEFAULT 0;");
 
         // Art imported from a `.hollowpack`, keyed by the art's HASH because that is its
         // identity everywhere else. The bytes live in `emote_blobs` under the ordinary
@@ -2252,6 +2801,15 @@ impl MessageStore {
                 pk           TEXT NOT NULL
             )")?;
         fetch_kept::create(conn)?;
+        change_keys::create(conn)?;
+        if let Err(e) = change_keys::upgrade_if_empty(conn) {
+            crate::hollow_log!("[HOLLOW] channel change keys wait for the startup window: {e}");
+        }
+        dm_change_keys::create(conn)?;
+        if let Err(e) = dm_change_keys::upgrade_if_empty(conn) {
+            crate::hollow_log!("[HOLLOW] DM change keys wait for the startup window: {e}");
+        }
+        mid_sweep::create(conn)?;
 
         Ok(())
     }
@@ -2433,6 +2991,18 @@ impl MessageStore {
                 false
             }
         };
+        if let Err(e) = Self::upgrade_channel_time_index(&conn) {
+            crate::hollow_log!("[HOLLOW] channel time index kept its old form for now: {e}");
+        }
+        if let Err(e) = Self::collapse_id_less_channel_copies(&conn) {
+            crate::hollow_log!("[HOLLOW] id-less channel copies kept for now: {e}");
+        }
+        if let Err(e) = change_keys::upgrade(&conn, crate::node::frame_auth::now_ms()) {
+            crate::hollow_log!("[HOLLOW] channel change keys wait for the next start: {e}");
+        }
+        if let Err(e) = dm_change_keys::upgrade(&conn) {
+            crate::hollow_log!("[HOLLOW] DM change keys wait for the next start: {e}");
+        }
 
         let auto_vac: i32 = conn
             .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
@@ -2501,6 +3071,7 @@ impl MessageStore {
             let held: i64 = conn
                 .query_row("SELECT COUNT(*) FROM channel_messages", [], |r| r.get(0))
                 .map_err(|e| format!("count: {e}"))?;
+            change_keys::drop_triggers(conn)?;
             run("drop", "DROP TABLE channel_messages")?;
             run("rename", "ALTER TABLE channel_messages_rebuild RENAME TO channel_messages")?;
             // A dropped copy's id is never handed out again.
@@ -2508,11 +3079,14 @@ impl MessageStore {
                 conn.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'channel_messages'", [seq])
                     .map_err(|e| format!("sequence: {e}"))?;
             }
-            run("time index", "CREATE INDEX idx_channel_msgs ON channel_messages (server_id, channel_id, timestamp)")?;
+            run("time index", CHANNEL_TIME_INDEX)?;
             run("id index", CHANNEL_MID_INDEX)?;
             run("sender index", CHANNEL_SENDER_INDEX)?;
             if has("updated_at") {
                 run("updated index", "CREATE INDEX idx_channel_msgs_updated ON channel_messages (server_id, channel_id, updated_at)")?;
+            }
+            if table_exists(conn, "channel_change_keys") {
+                change_keys::create(conn)?;
             }
             if table_exists(conn, "channel_messages_fts") {
                 run("search triggers", CHANNEL_FTS_TRIGGERS)?;
@@ -2525,9 +3099,63 @@ impl MessageStore {
         Ok(true)
     }
 
+    /// Once per database: keep one row of each id-less channel post (the oldest per
+    /// server, channel, sender, timestamp and text, the content key such rows had
+    /// before 0.14) and delete the copies re-served pages stored since (HOL-SEC-241).
+    /// It reads every row, so it runs in the startup window, never in `open()`; one
+    /// transaction with its mark, so a crash leaves both for the next start.
+    pub(crate) fn collapse_id_less_channel_copies(conn: &Connection) -> Result<bool, String> {
+        let done = conn
+            .query_row("SELECT 1 FROM app_settings WHERE key = ?1", [ID_LESS_COLLAPSED_KEY], |_| Ok(()))
+            .optional()
+            .map_err(|e| format!("mark: {e}"))?
+            .is_some();
+        if done {
+            return Ok(false);
+        }
+        in_write_tx(conn, |conn| {
+            conn.execute(
+                "DELETE FROM channel_messages WHERE message_id IS NULL AND id NOT IN (
+                     SELECT MIN(id) FROM channel_messages WHERE message_id IS NULL
+                     GROUP BY server_id, channel_id, sender_id, timestamp, text)",
+                [],
+            )
+            .map_err(|e| format!("collapse: {e}"))?;
+            conn.execute("INSERT INTO app_settings (key, value) VALUES (?1, '1')", [ID_LESS_COLLAPSED_KEY])
+                .map_err(|e| format!("mark: {e}"))?;
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     pub fn wal_checkpoint(&self) -> Result<(), String> {
         self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(|e| format!("WAL checkpoint failed: {e}"))
+    }
+
+    /// Runs `f` inside one read transaction, so every read in it sees the same state of
+    /// the database whatever other connections commit meanwhile (WAL). Under a rollback
+    /// journal it would hold a shared lock against every writer until `f` returns. Inside
+    /// a transaction already open, `f` runs in that one.
+    pub fn in_read_snapshot<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if !self.conn.is_autocommit() {
+            return f();
+        }
+        self.conn
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|e| format!("Failed to begin a read snapshot: {e}"))?;
+        // Ends the snapshot on every way out, an unwind included, so the connection
+        // never stays pinned to an old state.
+        struct End<'a>(&'a Connection);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                if !self.0.is_autocommit() {
+                    let _ = self.0.execute_batch("ROLLBACK");
+                }
+            }
+        }
+        let _end = End(&self.conn);
+        f()
     }
 
     /// True while a transaction this connection began is still open, or a statement
@@ -2605,10 +3233,13 @@ impl MessageStore {
     /// with any mid is another message (a burst puts several in one millisecond), and the
     /// direction keeps the row's author the item's signer, as `change_may_touch_row` asks.
     /// The row becomes exactly the signed item, so it re-serves under that signature.
+    /// Words it replaces are kept as an edit (`message_edits`) and the row shows as
+    /// edited at the date the item's signature covers, so it still verifies.
     /// Returns true when that happened, in which case the caller must NOT insert.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_dm_by_timestamp(
         &self,
+        local_master: &str,
         peer_id: &str,
         is_mine: bool,
         new_text: &str,
@@ -2619,39 +3250,74 @@ impl MessageStore {
         extras: &crate::node::crypto_handler::SignedExtras<'_>,
     ) -> Result<bool, String> {
         let Some(message_id) = extras.mid else { return Ok(false) };
-        let existing_id: Option<i64> = self
+        if !is_row_message_id(Some(message_id)) {
+            return Ok(false);
+        }
+        if dm_mid_refused(message_id, local_master, peer_id, is_mine) {
+            return Err(MID_REFUSED.to_string());
+        }
+        // id, text, signature, public key
+        type HeldRow = (i64, String, Option<String>, Option<String>);
+        let existing: Option<HeldRow> = self
             .conn
             .query_row(
-                "SELECT id FROM messages
+                "SELECT id, text, signature, public_key FROM messages
                  WHERE peer_id = ?1 AND timestamp = ?2 AND is_mine = ?3 AND message_id IS NULL
                  LIMIT 1",
                 params![peer_id, timestamp, is_mine as i32],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .ok();
 
-        let Some(row_id) = existing_id else {
+        let Some((row_id, old_text, prev_sig, prev_pk)) = existing else {
             return Ok(false);
         };
 
-        let order_us = extras.order_us.unwrap_or(timestamp.saturating_mul(1000));
-        crate::chat_clock::observe(order_us.max(timestamp.saturating_mul(1000)));
-        self.conn
-            .execute(
-                "UPDATE messages
-                 SET message_id = ?1, text = ?2, edited_at = ?3,
-                     signature = COALESCE(?4, signature),
-                     public_key = COALESCE(?5, public_key),
-                     reply_to_mid = ?6, file_id = ?7, order_us = ?8, album_id = ?9,
-                     updated_at = ?10
-                 WHERE id = ?11",
-                params![
-                    message_id, new_text, edited_at, signature, public_key,
-                    extras.reply_to, extras.file_id, order_us, extras.album,
-                    edited_at.unwrap_or(timestamp), row_id,
-                ],
+        let signed_at = edited_at.unwrap_or(timestamp);
+        let replaced = old_text != new_text;
+        let edited_at = if replaced { Some(signed_at) } else { edited_at };
+        let order_us = stored_stamp(extras.order_us, timestamp, signature);
+        crate::chat_clock::observe(order_us.unwrap_or(0).max(timestamp.saturating_mul(1000)));
+        self.conn.execute_batch("SAVEPOINT reconcile_dm").map_err(|e| format!("SAVEPOINT: {e}"))?;
+        let undo = || self.conn.execute_batch("ROLLBACK TO reconcile_dm; RELEASE reconcile_dm");
+        if replaced
+            && let Err(e) = self.conn.execute(
+                "INSERT INTO message_edits (message_id, old_text, new_text, edited_at, signature, public_key, prev_signature, prev_public_key, prev_timestamp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![message_id, old_text, new_text, signed_at, signature, public_key, prev_sig, prev_pk, timestamp],
             )
-            .map_err(|e| format!("Failed to reconcile DM row: {e}"))?;
+        {
+            let _ = undo();
+            return Err(format!("Failed to keep the reconciled DM's words: {e}"));
+        }
+        let updated = self.conn.execute(
+            "UPDATE messages
+             SET message_id = ?1, text = ?2, edited_at = ?3,
+                 signature = COALESCE(?4, signature),
+                 public_key = COALESCE(?5, public_key),
+                 reply_to_mid = ?6, file_id = ?7, order_us = ?8, album_id = ?9,
+                 updated_at = ?10, blob_pin = ?12, signed_ext = ?13
+             WHERE id = ?11 AND NOT EXISTS (SELECT 1 FROM channel_messages WHERE message_id = ?1)",
+            params![
+                message_id, new_text, edited_at, signature, public_key,
+                extras.reply_to, extras.file_id, order_us, extras.album,
+                signed_at, row_id,
+                RowV4::of(extras).blob_pin, signed_ext_json(RowV4::of(extras).ext),
+            ],
+        );
+        match updated {
+            Err(e) => {
+                let _ = undo();
+                return Err(format!("Failed to reconcile DM row: {e}"));
+            }
+            // A channel post holds the id (HOL-SEC-252): the row keeps no edit of it.
+            Ok(0) => {
+                let _ = undo();
+                return Ok(false);
+            }
+            Ok(_) => {}
+        }
+        let _ = self.conn.execute_batch("RELEASE reconcile_dm");
         Ok(true)
     }
 
@@ -2703,9 +3369,59 @@ impl MessageStore {
 
     /// Insert a message. Returns the row ID.
     ///
-    /// `order_us` is the SENDER's microsecond send timestamp; pass `None` at receive
-    /// or backfill sites that do not carry it and it defaults to `timestamp * 1000`,
-    /// which orders identically to the legacy millisecond timestamp.
+    /// `order_us` is the SENDER's microsecond send timestamp. A signed row keeps exactly
+    /// the stamp its signature binds, none included (every ordering query reads a
+    /// missing one as `timestamp * 1000`); an unsigned row without one stores that.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_dm(
+        &self,
+        local_master: &str,
+        peer_id: &str,
+        text: &str,
+        is_mine: bool,
+        timestamp: i64,
+        signature: Option<&str>,
+        public_key: Option<&str>,
+        message_id: Option<&str>,
+        reply_to_mid: Option<&str>,
+        file_id: Option<&str>,
+        order_us: Option<i64>,
+        album_id: Option<&str>,
+        v4: RowV4<'_>,
+    ) -> Result<i64, String> {
+        // A present id must be shaped as a signed one (HOL-SEC-253: an empty id made every
+        // later empty-id DM a duplicate), and never one a channel post holds (HOL-SEC-252:
+        // the reaction tables are keyed by id alone). Refused = stored nothing, as a duplicate.
+        if message_id.is_some_and(|m| !crate::node::crypto_handler::is_signed_id_shape(m)) {
+            return Ok(0);
+        }
+        // HOL-SEC-300: an m1 id lands only under the author and conversation it names.
+        if message_id.is_some_and(|m| dm_mid_refused(m, local_master, peer_id, is_mine)) {
+            return Err(MID_REFUSED.to_string());
+        }
+        let order_us = stored_stamp(order_us, timestamp, signature);
+        // Every persisted stamp advances the Lamport send clock, so our NEXT send stamps
+        // after everything we have seen and clock skew can no longer sort a reply above
+        // the message it answers.
+        crate::chat_clock::observe(order_us.unwrap_or(0).max(timestamp.saturating_mul(1000)));
+        let rows = self.conn
+            .execute(
+                "INSERT OR IGNORE INTO messages (peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, blob_pin, signed_ext)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+                 WHERE NOT EXISTS (SELECT 1 FROM channel_messages WHERE message_id = ?7)",
+                params![peer_id, text, is_mine as i32, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, v4.blob_pin, signed_ext_json(v4.ext)],
+            )
+            .map_err(|e| format!("Failed to insert message: {e}"))?;
+        if rows > 0 {
+            Ok(self.conn.last_insert_rowid())
+        } else {
+            Ok(0) // Duplicate — ignored.
+        }
+    }
+
+    /// Tests: [`Self::insert_dm`] on a store whose owner no test names, so a legacy id
+    /// lands as it always did and an m1 id never does.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &self,
@@ -2720,23 +3436,12 @@ impl MessageStore {
         file_id: Option<&str>,
         order_us: Option<i64>,
         album_id: Option<&str>,
+        v4: RowV4<'_>,
     ) -> Result<i64, String> {
-        let order_us = order_us.unwrap_or(timestamp.saturating_mul(1000));
-        // Every persisted stamp advances the Lamport send clock, so our NEXT send stamps
-        // after everything we have seen and clock skew can no longer sort a reply above
-        // the message it answers.
-        crate::chat_clock::observe(order_us.max(timestamp.saturating_mul(1000)));
-        let rows = self.conn
-            .execute(
-                "INSERT OR IGNORE INTO messages (peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![peer_id, text, is_mine as i32, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id],
-            )
-            .map_err(|e| format!("Failed to insert message: {e}"))?;
-        if rows > 0 {
-            Ok(self.conn.last_insert_rowid())
-        } else {
-            Ok(0) // Duplicate — ignored.
-        }
+        self.insert_dm(
+            "", peer_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid,
+            file_id, order_us, album_id, v4,
+        )
     }
 
     /// Overwrite a DM row's text and signature with the caption's ONLY when the current
@@ -2792,7 +3497,11 @@ impl MessageStore {
         signature: Option<&str>,
         public_key: Option<&str>,
         sealed_at: Option<i64>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
+        if sealed_at.is_some_and(|at| !limit.allows(at)) {
+            return Ok(false);
+        }
         self.update_link_preview_and_sig_in(
             "messages", message_id, link_preview_json, signature, public_key, sealed_at,
         )
@@ -2806,7 +3515,11 @@ impl MessageStore {
         signature: Option<&str>,
         public_key: Option<&str>,
         sealed_at: Option<i64>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
+        if sealed_at.is_some_and(|at| !limit.allows(at)) {
+            return Ok(false);
+        }
         self.update_link_preview_and_sig_in(
             "channel_messages", message_id, link_preview_json, signature, public_key, sealed_at,
         )
@@ -3327,7 +4040,7 @@ impl MessageStore {
         let latest = self.channel_ask_since(server_id, channel_id);
         let (from, until) = channel_gap_window((latest - SYNC_LOOKBACK_MS).max(0))?;
         let held = self.channel_held_from(server_id, channel_id);
-        let counted = held.is_some() && self.counts_cleared(server_id, channel_id);
+        let counted = held.is_some() && self.counts_cleared_unbound(server_id, channel_id);
         let from = match held {
             // What we cleared counts as held, so a day we cleared compares as a full
             // holder's and the posts we missed after the clear show as missing.
@@ -3341,9 +4054,11 @@ impl MessageStore {
         }
         let mut digest = self
             .gap_digest(
-                "SELECT message_id, timestamp FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
-                   AND message_id IS NOT NULL",
+                &format!(
+                    "SELECT message_id, timestamp FROM channel_messages
+                     WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
+                       AND {SERVED_CHANNEL_ROW}"
+                ),
                 &[&server_id, &channel_id, &from, &until],
                 from,
                 until,
@@ -3398,7 +4113,7 @@ impl MessageStore {
         self.gap_digest(
             "SELECT message_id, timestamp FROM messages
              WHERE peer_id = ?1 AND timestamp >= ?2 AND timestamp < ?3
-               AND message_id IS NOT NULL",
+               AND message_id IS NOT NULL AND message_id <> ''",
             &[&peer_id, &from, &until],
             from,
             until,
@@ -3430,6 +4145,7 @@ impl MessageStore {
         Ok(crate::node::types::GapDigest {
             from,
             until,
+            rows_from: None,
             days: days
                 .into_iter()
                 .map(|(d, (n, h))| crate::node::types::GapDay { d, n, h })
@@ -3484,9 +4200,11 @@ impl MessageStore {
             return Ok(Vec::new());
         }
         let ours = self.gap_digest(
-            "SELECT message_id, timestamp FROM channel_messages
-             WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
-               AND message_id IS NOT NULL",
+            &format!(
+                "SELECT message_id, timestamp FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
+                   AND {SERVED_CHANNEL_ROW}"
+            ),
             &[&server_id, &channel_id, &theirs.from, &theirs.until],
             theirs.from,
             theirs.until,
@@ -3500,7 +4218,7 @@ impl MessageStore {
                 "SELECT {CHANNEL_MSG_COLS}
                  FROM channel_messages
                  WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
-                   AND message_id IS NOT NULL
+                   AND {SERVED_CHANNEL_ROW}
                    AND (timestamp / {DAY_MS}) IN ({days})
                  ORDER BY timestamp ASC
                  LIMIT ?5",
@@ -3513,6 +4231,59 @@ impl MessageStore {
             )
             .map_err(|e| format!("Failed to query channel gap: {e}"))?;
         collect_rows(rows, "channel_gap_messages")
+    }
+
+    /// The rows of each day where the requester's gap digest differs from ours, strictly
+    /// after `after` in (timestamp, message id) order, oldest first, at most `limit`;
+    /// `cut` = more remain. `None` = the span was refused: nothing was compared.
+    pub(crate) fn get_channel_gap_rows(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        theirs: &crate::node::types::GapDigest,
+        after: Option<&crate::node::types::RowCursor>,
+        limit: usize,
+    ) -> Result<Option<(Vec<StoredChannelMessage>, bool)>, String> {
+        if !gap_span_ok(theirs) {
+            return Ok(None);
+        }
+        let ours = self.gap_digest(
+            &format!(
+                "SELECT message_id, timestamp FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
+                   AND {SERVED_CHANNEL_ROW}"
+            ),
+            &[&server_id, &channel_id, &theirs.from, &theirs.until],
+            theirs.from,
+            theirs.until,
+        )?;
+        let Some(days) = differing_days(&ours, theirs) else {
+            return Ok(Some((Vec::new(), false)));
+        };
+        let (after_ts, after_mid) = after.map_or((i64::MIN, ""), |c| (c.ts, c.mid.as_str()));
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {CHANNEL_MSG_COLS}
+                 FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND timestamp < ?4
+                   AND {SERVED_CHANNEL_ROW}
+                   AND (timestamp / {DAY_MS}) IN ({days})
+                   AND (timestamp, message_id) > (?5, ?6)
+                 ORDER BY timestamp ASC, message_id ASC
+                 LIMIT ?7",
+            ))
+            .map_err(|e| format!("Failed to prepare channel gap query: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![server_id, channel_id, theirs.from, theirs.until, after_ts, after_mid, limit as i64 + 1],
+                channel_message_from_row,
+            )
+            .map_err(|e| format!("Failed to query channel gap: {e}"))?;
+        let mut rows = collect_rows(rows, "channel_gap_rows")?;
+        let cut = rows.len() > limit;
+        rows.truncate(limit);
+        Ok(Some((rows, cut)))
     }
 
     // -- CRDT persistence methods --
@@ -3530,6 +4301,10 @@ impl MessageStore {
                 params![server_id, state_json, now],
             )
             .map_err(|e| format!("Failed to save server state: {e}"))?;
+        // A server joined on 0.15 is first seen here; its rows from now on follow its retention.
+        if let Err(e) = self.note_retention_seen(server_id, now) {
+            crate::hollow_log!("[HOLLOW-STORAGE] {e}");
+        }
         Ok(())
     }
 
@@ -3579,9 +4354,11 @@ impl MessageStore {
         self.conn
             .execute("DELETE FROM floor_pending WHERE server_id = ?1", params![server_id])
             .map_err(|e| format!("Failed to delete the recovery row: {e}"))?;
-        // A hole would ask the server's members for history after we left it; what a clear
-        // counted goes with it (a floor without it asks as a device whose history begins later).
-        for table in ["channel_sync_holes", "channel_cleared_senders", "channel_cleared_tail", "channel_cleared_days", "channel_cleared_devices"] {
+        // The rows stay, so their holes stay too: a rejoin must vouch only from where its
+        // history here begins, never as a full holder (inert while we hold no server: the
+        // fill reads held servers only). What a clear counted, and what we knew we held
+        // whole, go (a floor without the counts asks as a device whose history begins later).
+        for table in ["channel_history_known", "channel_cleared_senders", "channel_cleared_tail", "channel_cleared_days", "channel_cleared_devices"] {
             self.conn
                 .execute(&format!("DELETE FROM {table} WHERE server_id = ?1"), params![server_id])
                 .map_err(|e| format!("Failed to delete server holes: {e}"))?;
@@ -3929,10 +4706,11 @@ impl MessageStore {
         file_id: Option<&str>,
         order_us: Option<i64>,
         album_id: Option<&str>,
+        v4: RowV4<'_>,
     ) -> Result<usize, String> {
         self.insert_channel_message_judged(
             server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key,
-            message_id, reply_to_mid, file_id, order_us, album_id,
+            message_id, reply_to_mid, file_id, order_us, album_id, v4,
         )
         .map(|outcome| usize::from(outcome == ChannelInsert::Stored))
     }
@@ -3954,25 +4732,39 @@ impl MessageStore {
         file_id: Option<&str>,
         order_us: Option<i64>,
         album_id: Option<&str>,
+        v4: RowV4<'_>,
     ) -> Result<ChannelInsert, String> {
-        let order_us = order_us.unwrap_or(timestamp.saturating_mul(1000));
+        if !is_row_message_id(message_id) {
+            return Err("A channel message without a well-formed id is never stored".to_string());
+        }
+        // HOL-SEC-300: an m1 id lands only under the author and channel it names.
+        if message_id.is_some_and(|m| channel_mid_refused(m, sender_id, server_id, channel_id)) {
+            return Ok(ChannelInsert::Refused);
+        }
+        let order_us = stored_stamp(order_us, timestamp, signature);
         // Lamport chat clock — see [`Self::insert`] and chat_clock.rs.
-        crate::chat_clock::observe(order_us.max(timestamp.saturating_mul(1000)));
+        crate::chat_clock::observe(order_us.unwrap_or(0).max(timestamp.saturating_mul(1000)));
         // History this device cleared is refused in the same statement, on every path:
         // live, sync and push alike.
         let hash = message_id.map(cleared_id_hash);
+        // So is history below this device's window or in the server's retention band.
+        let keep = self.keep_bounds(server_id, crate::node::frame_auth::now_ms());
+        let (band_from, band_to) = keep.band.unwrap_or((i64::MAX, i64::MAX));
         let rows = self.conn
             .execute(
                 &format!(
-                    "INSERT OR IGNORE INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
-                     WHERE NOT {}",
+                    "INSERT OR IGNORE INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, blob_pin, signed_ext)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?15, ?16
+                     WHERE NOT {} AND ?6 >= ?17 AND NOT (?6 >= ?18 AND ?6 < ?19)",
                     floor_refuses_sql("?1", "?2", "?6", "?14"),
                 ),
-                params![server_id, channel_id, sender_id, text, is_mine as i32, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, hash],
+                params![server_id, channel_id, sender_id, text, is_mine as i32, timestamp, signature, public_key, message_id, reply_to_mid, file_id, order_us, album_id, hash, v4.blob_pin, signed_ext_json(v4.ext), keep.window_refuses_below.unwrap_or(i64::MIN), band_from, band_to],
             )
             .map_err(|e| format!("Failed to insert channel message: {e}"))?;
         if rows > 0 {
+            if !is_mine {
+                keep_window::saw_peer_row(timestamp);
+            }
             return Ok(ChannelInsert::Stored);
         }
         Ok(if self.channel_floor_refuses(server_id, channel_id, timestamp, message_id) {
@@ -4134,15 +4926,28 @@ impl MessageStore {
         newest
     }
 
-    /// Whether a channel row, or a header, reaction or card riding one, is history
-    /// this device cleared.
+    /// Whether a channel row, or a header, reaction or card riding one, is history this
+    /// device does not keep (KEPT_REFUSES): what it cleared, what lies below its window,
+    /// or what its server's retention band covers. The window and the band refuse only a
+    /// row this channel does not hold: one retention keeps (first sight) still takes its
+    /// changes. A window refusal raises the mark.
     pub fn channel_floor_refuses(&self, server_id: &str, channel_id: &str, timestamp: i64, message_id: Option<&str>) -> bool {
-        self.conn
+        let floor = self.conn
             .prepare_cached(&format!("SELECT {}", floor_refuses_sql("?1", "?2", "?3", "?4")))
             .and_then(|mut s| {
                 s.query_row(params![server_id, channel_id, timestamp, message_id.map(cleared_id_hash)], |r| r.get(0))
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        floor || (!self.channel_holds_message(server_id, channel_id, message_id) && self.keep_refuses(server_id, channel_id, timestamp))
+    }
+
+    /// Whether `server_id/channel_id` holds the row `message_id` (unreadable = not held).
+    pub(crate) fn channel_holds_message(&self, server_id: &str, channel_id: &str, message_id: Option<&str>) -> bool {
+        let Some(mid) = message_id.filter(|m| !m.is_empty()) else { return false };
+        self.conn
+            .prepare_cached("SELECT 1 FROM channel_messages WHERE message_id = ?1 AND server_id = ?2 AND channel_id = ?3 LIMIT 1")
+            .and_then(|mut s| s.query_row(params![mid, server_id, channel_id], |_| Ok(())).optional())
+            .is_ok_and(|r| r.is_some())
     }
 
     /// Test-only: the connection, for writing a row past every gate.
@@ -4153,7 +4958,11 @@ impl MessageStore {
 
     /// Clear every server channel's history on THIS device; see [`Self::clear_history_in`].
     pub fn clear_channel_history(&self, now_ms: i64) -> Result<ClearedHistory, String> {
-        self.clear_history_in(None, &[], now_ms)
+        let cleared = self.clear_history_in(None, &[], now_ms)?;
+        if cleared.messages > 0 {
+            self.release_cleared_pages(true);
+        }
+        Ok(cleared)
     }
 
     /// Clear the history of every channel of `server_id` (every server when `None`) on
@@ -4161,7 +4970,8 @@ impl MessageStore {
     /// its floor: its newest row but never past `now_ms`, or `now_ms` for a channel of
     /// `channels` (server, channel) holding nothing yet. The ids cleared within
     /// `CLEAR_SKEW_MS` of it are remembered, and the senders it held. Then every row
-    /// the floors refuse goes with what hangs off it, and the file shrinks. Nothing is
+    /// the floors refuse goes with what hangs off it; the caller gives the pages back
+    /// (`release_cleared_pages`, or a step at a time outside its own lock). Nothing is
     /// sent: other members keep theirs.
     pub fn clear_history_in(&self, server_id: Option<&str>, channels: &[(String, String)], now_ms: i64) -> Result<ClearedHistory, String> {
         in_write_tx(&self.conn, |conn| {
@@ -4195,22 +5005,27 @@ impl MessageStore {
                 remember_cleared_ids(conn, &sid, &cid, floor, old_exact).map_err(err("cleared ids"))?;
             }
             fetch_kept::purge(conn, KeptPool::Server, server_id)?;
-            // A clear's floor is its line: a hole would ask for what it threw away.
-            conn.execute(
-                "DELETE FROM channel_sync_holes WHERE EXISTS (SELECT 1 FROM channel_floors f
-                     WHERE f.server_id = channel_sync_holes.server_id AND f.channel_id = channel_sync_holes.channel_id)",
-                [],
-            )
-            .map(|_| ())
-            .map_err(err("holes"))
+            // A clear's floor is its line: a hole would ask for what it threw away, and
+            // what the device knew it held is gone.
+            for table in ["channel_sync_holes", "channel_history_known"] {
+                conn.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE EXISTS (SELECT 1 FROM channel_floors f
+                             WHERE f.server_id = {table}.server_id AND f.channel_id = {table}.channel_id)"
+                    ),
+                    [],
+                )
+                .map_err(err("holes"))?;
+            }
+            Ok(())
         })
         .map_err(|e| format!("Failed to mark the cleared history: {e}"))?;
         self.finish_cleared_history()
     }
 
     /// Delete every row the floors refuse, with its edits, deletions, reactions and file
-    /// rows, a batch per transaction, then give the file's pages back. The second half
-    /// of a clear, and at start the rest of one a crash or kill cut short.
+    /// rows, a batch per transaction; the pages go back after (`release_cleared_pages`).
+    /// The second half of a clear, and at start the rest of one a crash or kill cut short.
     pub fn finish_cleared_history(&self) -> Result<ClearedHistory, String> {
         let pending: bool = self
             .conn
@@ -4237,26 +5052,7 @@ impl MessageStore {
                     .map_err(|e| e.to_string())?;
                 if rows > 0 {
                     count_cleared_batch(conn).map_err(|e| e.to_string())?;
-                    // Ids are sender-chosen: a DM sharing one keeps its evidence.
-                    run(
-                        "INSERT OR IGNORE INTO channel_cleared_files (file_id, file_ext)
-                             SELECT file_id, file_ext FROM files
-                             WHERE context_type = 'channel' AND message_id IN (SELECT mid FROM temp.clear_batch);
-                         DELETE FROM file_chunks WHERE file_id IN (SELECT file_id FROM files
-                             WHERE context_type = 'channel' AND message_id IN (SELECT mid FROM temp.clear_batch));
-                         DELETE FROM files
-                             WHERE context_type = 'channel' AND message_id IN (SELECT mid FROM temp.clear_batch);
-                         DELETE FROM message_edits WHERE message_id IN (SELECT mid FROM temp.clear_batch)
-                             AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.message_id = message_edits.message_id);
-                         DELETE FROM message_deletions WHERE message_id IN (SELECT mid FROM temp.clear_batch)
-                             AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.message_id = message_deletions.message_id);
-                         DELETE FROM message_reactions WHERE message_id IN (SELECT mid FROM temp.clear_batch)
-                             AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.message_id = message_reactions.message_id);
-                         DELETE FROM reaction_removals WHERE message_id IN (SELECT mid FROM temp.clear_batch)
-                             AND NOT EXISTS (SELECT 1 FROM messages d WHERE d.message_id = reaction_removals.message_id);
-                         DELETE FROM channel_messages WHERE id IN (SELECT id FROM temp.clear_batch);
-                         DELETE FROM temp.clear_near WHERE id IN (SELECT id FROM temp.clear_batch);",
-                    )?;
+                    run(CLEAR_BATCH_DELETE)?;
                 }
                 Ok(rows)
             })
@@ -4277,10 +5073,25 @@ impl MessageStore {
         if cleared.messages > 0 {
             // Space only: a failure here leaves a larger file, never a wrong one.
             let _ = self.conn.execute_batch("INSERT INTO channel_messages_fts(channel_messages_fts) VALUES('optimize');");
-            release_free_pages(&self.conn, None);
-            let _ = self.wal_checkpoint();
         }
         Ok(cleared)
+    }
+
+    /// Give a clear's pages back and checkpoint the log, in paced steps or (`paced` false:
+    /// nothing else writes meanwhile) one statement. Space only: a failure leaves a larger
+    /// file, never a wrong one.
+    pub(crate) fn release_cleared_pages(&self, paced: bool) {
+        if paced {
+            release_free_pages_in_steps(&self.conn);
+        } else {
+            release_free_pages(&self.conn, None);
+        }
+        let _ = self.wal_checkpoint();
+    }
+
+    /// One step of a stepped release (see [`FreePages`]); whether more remain.
+    pub(crate) fn free_pages_step(&self, release: &mut FreePages) -> bool {
+        release.step(&self.conn)
     }
 
     /// Forget the names of cleared files once the caller has unlinked them.
@@ -4331,24 +5142,115 @@ impl MessageStore {
         channel_id: &str,
         limit: i32,
     ) -> Result<Vec<StoredChannelMessage>, String> {
+        // As the newest page: its time range keeps the read on the time index, where a
+        // bare ORDER BY let the planner sort the whole channel. That plan holds only with
+        // no sqlite_stat1 (after ANALYZE it sorts the channel again): nothing runs ANALYZE
+        // or PRAGMA optimize (test/channel_page_plan_guard_test.dart).
+        self.channel_page(server_id, channel_id, i64::MAX, None, true, limit)
+    }
+
+    /// The next page of a channel's chat pane, read from this device only: the `limit`
+    /// visible rows just older (`older`) or just newer than the cursor row, oldest-first,
+    /// in [`Self::load_channel_messages`]' order and under its filter. The cursor is the
+    /// row named by `cursor_mid` (hidden or not); without one, or once it is gone, the
+    /// page starts AT `cursor_ts` inclusive, so a row sharing that millisecond comes again
+    /// (the caller dedups by message id) rather than never.
+    pub fn load_channel_messages_page(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        cursor_ts: i64,
+        cursor_mid: Option<&str>,
+        older: bool,
+        limit: i32,
+    ) -> Result<Vec<StoredChannelMessage>, String> {
+        self.channel_page(server_id, channel_id, cursor_ts, cursor_mid, older, limit.clamp(1, 500))
+    }
+
+    fn channel_page(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        cursor_ts: i64,
+        cursor_mid: Option<&str>,
+        older: bool,
+        limit: i32,
+    ) -> Result<Vec<StoredChannelMessage>, String> {
+        let cursor: Option<(i64, i64, String, String, i64)> = match cursor_mid {
+            Some(mid) => self
+                .conn
+                .query_row(
+                    "SELECT timestamp, COALESCE(order_us, timestamp * 1000), sender_id, COALESCE(message_id, ''), id
+                     FROM channel_messages WHERE message_id = ?1 AND server_id = ?2 AND channel_id = ?3",
+                    params![mid, server_id, channel_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to read the page cursor: {e}"))?,
+            None => None,
+        };
+        let mut stmt = self
+            .conn
+            .prepare(&channel_page_sql(older, cursor.is_some()))
+            .map_err(|e| format!("Failed to prepare the channel page query: {e}"))?;
+        let ts = cursor.as_ref().map_or(cursor_ts, |c| c.0);
+        let rows = match &cursor {
+            Some((_, ord, sender, mid, id)) => stmt.query_map(
+                params![server_id, channel_id, ts, limit, ord, sender, mid, id],
+                channel_message_from_row,
+            ),
+            None => stmt.query_map(params![server_id, channel_id, ts, limit], channel_message_from_row),
+        }
+        .map_err(|e| format!("Failed to query the channel page: {e}"))?;
+        let mut messages = collect_rows(rows, "channel page")?;
+        if older {
+            messages.reverse();
+        }
+        Ok(messages)
+    }
+
+    /// The visible rows of a channel among `mids` (at most [`BY_ID_MAX`], others ignored),
+    /// in the pane's order: what a jump to a row not in memory reads first.
+    pub fn load_channel_messages_by_ids(&self, server_id: &str, channel_id: &str, mids: &[String]) -> Result<Vec<StoredChannelMessage>, String> {
+        let mids: Vec<&String> = mids.iter().take(BY_ID_MAX).collect();
+        if mids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = (0..mids.len()).map(|i| format!("?{}", i + 3)).collect::<Vec<_>>().join(", ");
         let mut stmt = self
             .conn
             .prepare(&format!(
-                "SELECT {CHANNEL_MSG_COLS}
-                 FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND hidden_at IS NULL
-                 ORDER BY timestamp DESC, COALESCE(order_us, timestamp * 1000) DESC, sender_id DESC, message_id DESC, id DESC
-                 LIMIT ?3",
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND hidden_at IS NULL AND message_id IN ({marks})
+                 ORDER BY {CHANNEL_LOAD_ORDER_ASC}"
             ))
-            .map_err(|e| format!("Failed to prepare channel_messages query: {e}"))?;
+            .map_err(|e| format!("Failed to prepare the by-id read: {e}"))?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&server_id, &channel_id];
+        args.extend(mids.iter().map(|m| *m as &dyn rusqlite::ToSql));
+        let rows = stmt.query_map(args.as_slice(), channel_message_from_row).map_err(|e| format!("Failed to read rows by id: {e}"))?;
+        collect_rows(rows, "row by id")
+    }
 
-        let rows = stmt
-            .query_map(params![server_id, channel_id, limit], channel_message_from_row)
-            .map_err(|e| format!("Failed to query channel_messages: {e}"))?;
-
-        let mut messages = collect_rows(rows, "channel_messages")?;
-        messages.reverse(); // Oldest first for display.
-        Ok(messages)
+    /// The rows of a channel among `mids` that a by-id page serves (T5b pins): deleted
+    /// ones too (with their proofs, as every member page), only at or after `from` (where
+    /// the holder vouches, so every holder answers alike), oldest first.
+    pub fn channel_rows_by_ids(&self, server_id: &str, channel_id: &str, mids: &[String], from: i64) -> Result<Vec<StoredChannelMessage>, String> {
+        if mids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = (0..mids.len()).map(|i| format!("?{}", i + 4)).collect::<Vec<_>>().join(", ");
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW} AND timestamp >= ?3 AND message_id IN ({marks})
+                 ORDER BY {CHANNEL_LOAD_ORDER_ASC}"
+            ))
+            .map_err(|e| format!("Failed to prepare the by-id page: {e}"))?;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&server_id, &channel_id, &from];
+        args.extend(mids.iter().map(|m| m as &dyn rusqlite::ToSql));
+        let rows = stmt.query_map(args.as_slice(), channel_message_from_row).map_err(|e| format!("Failed to read the by-id page: {e}"))?;
+        collect_rows(rows, "by-id page row")
     }
 
     /// How far this device's history of a channel reaches, for sync asks and catch-up:
@@ -4375,27 +5277,71 @@ impl MessageStore {
     /// and one whose history begins later (a late join, a return, a copy): the value
     /// names a row the page serves or the asker holds, never the clear or the hole.
     pub fn channel_held_from(&self, server_id: &str, channel_id: &str) -> Option<i64> {
-        let mark: i64 = self
-            .conn
-            .prepare_cached(
-                "SELECT MAX(m) FROM (
-                     SELECT MAX(f.floor_ts, COALESCE((SELECT MAX(k.ts) FROM channel_cleared_ids k
-                         WHERE k.server_id = f.server_id AND k.channel_id = f.channel_id
-                           AND k.ts > f.floor_ts AND k.ts <= f.floor_ts + ?3), f.floor_ts)) + 1 AS m
-                     FROM channel_floors f WHERE f.server_id = ?1 AND f.channel_id = ?2
-                     UNION ALL
-                     SELECT below FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2
-                 )",
-            )
-            .and_then(|mut s| s.query_row(params![server_id, channel_id, CLEAR_SKEW_MS], |r| r.get::<_, Option<i64>>(0)))
-            // Unreadable: lacking everything, never vouching for what we may not hold.
-            .unwrap_or(Some(i64::MAX))?;
+        // Unreadable: lacking everything, never vouching for what we may not hold.
+        self.try_channel_held_from(server_id, channel_id).unwrap_or(Some(i64::MAX))
+    }
+
+    /// [`Self::channel_held_from`], with a read error as an error.
+    fn try_channel_held_from(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<Option<i64>> {
+        let Some((mark, _)) = self.held_arm(server_id, channel_id)? else {
+            return Ok(None);
+        };
+        self.oldest_row_from(server_id, channel_id, mark).map(Some)
+    }
+
+    /// The oldest row of a channel at or after `mark`, `i64::MAX` with none.
+    fn oldest_row_from(&self, server_id: &str, channel_id: &str, mark: i64) -> rusqlite::Result<i64> {
         let oldest: Option<i64> = self
             .conn
             .prepare_cached("SELECT MIN(timestamp) FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3")
-            .and_then(|mut s| s.query_row(params![server_id, channel_id, mark], |r| r.get(0)))
-            .unwrap_or(None);
-        Some(oldest.unwrap_or(i64::MAX))
+            .and_then(|mut s| s.query_row(params![server_id, channel_id, mark], |r| r.get(0)))?;
+        Ok(oldest.unwrap_or(i64::MAX))
+    }
+
+    /// The highest point below which this device lacks a channel's rows, and which arm
+    /// set it: its clear's floor, its hole, or what it keeps (the window's mark, the
+    /// server's retention arm; on a tie the keep arm binds).
+    pub(crate) fn held_arm(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<Option<(i64, keep_window::HeldArm)>> {
+        self.held_arm_of(server_id, channel_id, true)
+    }
+
+    /// [`Self::held_arm`], the hole left out when `with_hole` is false.
+    fn held_arm_of(&self, server_id: &str, channel_id: &str, with_hole: bool) -> rusqlite::Result<Option<(i64, keep_window::HeldArm)>> {
+        use keep_window::HeldArm;
+        // Read typed: an unreadable floor is an error (lacking everything), never a number.
+        let floor: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT f.floor_ts, (SELECT MAX(k.ts) FROM channel_cleared_ids k
+                     WHERE k.server_id = f.server_id AND k.channel_id = f.channel_id
+                       AND k.ts > f.floor_ts AND k.ts <= f.floor_ts + ?3)
+                 FROM channel_floors f WHERE f.server_id = ?1 AND f.channel_id = ?2",
+            )
+            .and_then(|mut s| {
+                s.query_row(params![server_id, channel_id, CLEAR_SKEW_MS], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))).optional()
+            })?
+            .map(|(floor, near)| near.unwrap_or(floor).max(floor).saturating_add(1));
+        // A top inside a millisecond vouches from the next one (rows of its own millisecond
+        // below the cursor may be missing); an eager hole vouches from its first row since
+        // the join.
+        let hole: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT CASE WHEN below = 9223372036854775807 THEN COALESCE(live_from, below)
+                             WHEN COALESCE(below_mid, '') <> '' THEN below + 1
+                             ELSE below END
+                 FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2",
+            )
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)).optional())?
+            .filter(|_| with_hole);
+        let keep = self.keep_arm(server_id, channel_id, crate::node::frame_auth::now_ms());
+        let arms = [(keep, HeldArm::Keep), (floor, HeldArm::Floor), (hole, HeldArm::Hole)];
+        Ok(arms.into_iter().filter_map(|(m, arm)| m.map(|m| (m, arm))).fold(None, |best: Option<(i64, HeldArm)>, (m, arm)| {
+            match best {
+                Some((b, _)) if b >= m => best,
+                _ => Some((m, arm)),
+            }
+        }))
     }
 
     /// Whether a channel sync ask wants a row before `held_from`: a plain `since` (an ask
@@ -4452,8 +5398,15 @@ impl MessageStore {
     /// channel's: every sender's rows from `from` up to `below`.
     pub fn channel_hole(&self, server_id: &str, channel_id: &str) -> Option<ChannelHole> {
         self.conn
-            .prepare_cached("SELECT below, COALESCE(all_from, 0) FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2")
-            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| Ok(ChannelHole { below: r.get(0)?, from: r.get(1)? })))
+            .prepare_cached(
+                "SELECT below, COALESCE(all_from, 0), below_mid, claimed_by, live_from, COALESCE(returned, 0) = 1 FROM channel_sync_holes
+                 WHERE server_id = ?1 AND channel_id = ?2",
+            )
+            .and_then(|mut s| {
+                s.query_row(params![server_id, channel_id], |r| {
+                    Ok(ChannelHole { below: r.get(0)?, from: r.get(1)?, below_mid: r.get(2)?, claimed_by: r.get(3)?, live_from: r.get(4)?, returned: r.get(5)? })
+                })
+            })
             .ok()
     }
 
@@ -4465,7 +5418,7 @@ impl MessageStore {
             .map_err(|e| format!("Failed to close a channel hole: {e}"))
     }
 
-    /// Whether any row of a channel is held, for [`Self::note_held_page`].
+    /// Whether any row of a channel is held, for `sync_handler::needs_tail`.
     pub fn channel_holds_rows(&self, server_id: &str, channel_id: &str) -> Result<bool, String> {
         self.conn
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2)")
@@ -4473,69 +5426,269 @@ impl MessageStore {
             .map_err(|e| format!("Failed to read a channel: {e}"))
     }
 
-    /// A page of our own ask that vouched only from `held`, in the transaction landing its
-    /// rows (`landed` = the stamps of the rows ingest accepted), before any watermark
-    /// moves. Only a device that held no row of the channel before the page and never
-    /// cleared it opens a hole; one holding anything judges what it lacks by the gap
-    /// digest, as for any watermark a live post moved, and keeps vouching for all it
-    /// holds. A page of the hole's own ask narrows it to the oldest row it landed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn note_held_page(
+    /// Open an EAGER hole (take the channel from the top) in each of `channel_ids` that
+    /// has no floor, no hole and no row older than `older_than`: a device that just
+    /// joined holds nothing of the history yet, whatever posts land live first. It vouches
+    /// only from its first row at or after `live_from`. Returns the channels it opened.
+    pub fn open_top_holes(&self, server_id: &str, channel_ids: &[String], older_than: i64, live_from: i64) -> Result<Vec<String>, String> {
+        let err = |e: rusqlite::Error| format!("Failed to open a channel hole: {e}");
+        let mut opened = Vec::new();
+        for cid in channel_ids {
+            let n = self
+                .conn
+                .execute(
+                    "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from, live_from)
+                     SELECT ?1, ?2, ?3, ?4, ?5
+                     WHERE NOT EXISTS (SELECT 1 FROM channel_floors WHERE server_id = ?1 AND channel_id = ?2)
+                       AND NOT EXISTS (SELECT 1 FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2)
+                       AND NOT EXISTS (SELECT 1 FROM channel_messages WHERE server_id = ?1 AND channel_id = ?2 AND timestamp < ?6)",
+                    params![server_id, cid, i64::MAX, i64::MIN, live_from, older_than],
+                )
+                .map_err(err)?;
+            if n > 0 {
+                self.forget_channel_known(server_id, cid)?;
+                opened.push(cid.clone());
+            }
+        }
+        Ok(opened)
+    }
+
+    /// A2: a member back from a long absence takes a channel newest first. The hole lacks
+    /// every row from `all_from` (its catch-up's newest watermark) up to `top` (our
+    /// clock when it turned), so the device vouches only from `top` until the fill comes
+    /// down. Both bounds are ours, never a page's. Never over a clear's floor or another
+    /// hole. Whether it opened.
+    pub fn open_return_hole(&self, server_id: &str, channel_id: &str, all_from: i64, top: i64) -> Result<bool, String> {
+        self.conn
+            .execute(
+                "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from, returned)
+                 SELECT ?1, ?2, ?3, ?4, 1
+                 WHERE ?4 > 0 AND ?4 < ?3
+                   AND NOT EXISTS (SELECT 1 FROM channel_floors WHERE server_id = ?1 AND channel_id = ?2)
+                   AND NOT EXISTS (SELECT 1 FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2)",
+                params![server_id, channel_id, top, all_from],
+            )
+            .map(|n| n > 0)
+            .map_err(|e| format!("Failed to open a return's hole: {e}"))
+    }
+
+    /// A descending page of our own ask landed (in its transaction, after its rows):
+    /// `bottom` = the oldest row ingest ACCEPTED, `contiguous` = the ask's chain reached
+    /// down from at or above the hole's top. Only such a page moves a hole, only down.
+    /// A tail sent while we held nothing (`held_nothing`) opens the hole at its bottom
+    /// instead. A cleared channel never has one. Returns the hole after.
+    pub fn note_top_page(
         &self,
         server_id: &str,
         channel_id: &str,
-        held: i64,
-        held_rows_before: bool,
-        landed: &[i64],
-        answers_hole: bool,
-        now_ms: i64,
-    ) -> Result<(), String> {
+        contiguous: bool,
+        held_nothing: bool,
+        bottom: Option<(i64, &str)>,
+    ) -> Result<Option<ChannelHole>, String> {
+        let err = |e: rusqlite::Error| format!("Failed to note a channel page: {e}");
+        // A cleared channel has no hole but a widen's stretch above its floor.
+        if let Some(floor) = self.channel_floor(server_id, channel_id)
+            && !self.channel_hole(server_id, channel_id).is_some_and(|h| h.from > floor)
+        {
+            return Ok(None);
+        }
+        let (Some((ts, mid)), true) = (bottom, contiguous) else { return Ok(self.channel_hole(server_id, channel_id)) };
+        match self.channel_hole(server_id, channel_id) {
+            Some(hole) => {
+                let lower = hole.eager() || (ts, mid) < (hole.below, hole.below_mid.as_deref().unwrap_or(""));
+                if lower {
+                    self.conn
+                        .execute(
+                            "UPDATE channel_sync_holes SET below = ?3, below_mid = ?4, live_from = NULL WHERE server_id = ?1 AND channel_id = ?2",
+                            params![server_id, channel_id, ts, mid],
+                        )
+                        .map_err(err)?;
+                    self.drop_filled_hole(server_id, channel_id)?;
+                }
+            }
+            None if held_nothing => {
+                self.conn
+                    .execute(
+                        "INSERT INTO channel_sync_holes (server_id, channel_id, below, below_mid, all_from) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![server_id, channel_id, ts, mid, i64::MIN],
+                    )
+                    .map_err(err)?;
+                self.forget_channel_known(server_id, channel_id)?;
+            }
+            None => {}
+        }
+        Ok(self.channel_hole(server_id, channel_id))
+    }
+
+    /// One identity said the channel starts at the hole's top and nobody else could be
+    /// asked: the hole stays, so this device keeps saying where it vouches from and never
+    /// confirms anyone's claim, and is asked to confirm again later.
+    pub fn claim_channel_hole(&self, server_id: &str, channel_id: &str, by: &str, at_ms: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE channel_sync_holes SET claimed_by = ?3, claimed_at = ?4 WHERE server_id = ?1 AND channel_id = ?2",
+                params![server_id, channel_id, by, at_ms],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("Failed to keep a start claim: {e}"))
+    }
+
+    /// 0.14-interop: an old app's whole walk ended at `top`: the hole (opened if none)
+    /// stands there, claimed by `by`, waiting for a 0.15 member to confirm.
+    pub fn claim_hole_at(&self, server_id: &str, channel_id: &str, top: (i64, &str), by: &str, at_ms: i64) -> Result<(), String> {
         if self.channel_floor(server_id, channel_id).is_some() {
             return Ok(());
         }
-        let held = if held == i64::MAX { now_ms } else { held.min(now_ms.saturating_add(CLEAR_SKEW_MS)) };
-        let first = landed.iter().copied().filter(|ts| *ts >= held).min();
-        let err = |e: rusqlite::Error| format!("Failed to note a channel hole: {e}");
-        match self.channel_hole(server_id, channel_id) {
-            Some(hole) if answers_hole => {
-                let Some(first) = first.filter(|f| *f < hole.below) else { return Ok(()) };
-                self.conn
-                    .execute(
-                        "UPDATE channel_sync_holes SET below = ?3 WHERE server_id = ?1 AND channel_id = ?2",
-                        params![server_id, channel_id, first],
-                    )
-                    .map_err(err)?;
-                self.drop_filled_hole(server_id, channel_id)
-            }
-            Some(_) => Ok(()),
-            None if held_rows_before => Ok(()),
-            None => self
-                .conn
-                .execute(
-                    "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES (?1, ?2, ?3, 0)",
-                    params![server_id, channel_id, first.unwrap_or(held)],
-                )
+        in_write_tx(&self.conn, |conn| {
+            let err = |e: rusqlite::Error| format!("Failed to keep a claimed start: {e}");
+            conn.execute(
+                "INSERT INTO channel_sync_holes (server_id, channel_id, below, below_mid, all_from, claimed_by, claimed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(server_id, channel_id) DO UPDATE SET below = MIN(below, excluded.below),
+                     below_mid = CASE WHEN excluded.below <= below THEN excluded.below_mid ELSE below_mid END,
+                     live_from = NULL, claimed_by = excluded.claimed_by, claimed_at = excluded.claimed_at",
+                params![server_id, channel_id, top.0, top.1, i64::MIN, by, at_ms],
+            )
+            .map_err(err)?;
+            conn.execute("DELETE FROM channel_history_known WHERE server_id = ?1 AND channel_id = ?2", params![server_id, channel_id])
                 .map(|_| ())
-                .map_err(err),
-        }
+                .map_err(err)
+        })
     }
 
-    /// A page of the hole's own ask that vouched for all it served ends at `end`: below
-    /// it the hole is filled, so an ask cut short later starts there, not again from below.
-    pub fn raise_channel_hole(&self, server_id: &str, channel_id: &str, end: i64) -> Result<(), String> {
+    /// A holder served rows below a claimed top: the claim was wrong, the fill goes on.
+    pub fn unclaim_channel_hole(&self, server_id: &str, channel_id: &str) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE channel_sync_holes SET all_from = MAX(COALESCE(all_from, 0), ?3) WHERE server_id = ?1 AND channel_id = ?2",
-                params![server_id, channel_id, end],
+                "UPDATE channel_sync_holes SET claimed_by = NULL, claimed_at = NULL WHERE server_id = ?1 AND channel_id = ?2",
+                params![server_id, channel_id],
             )
-            .map_err(|e| format!("Failed to raise a channel hole: {e}"))?;
-        self.drop_filled_hole(server_id, channel_id)
+            .map(|_| ())
+            .map_err(|e| format!("Failed to drop a start claim: {e}"))
     }
 
+    /// Two identities said the channel starts at `top` (`None` = it holds nothing): the
+    /// hole closes and the device knows it holds the channel from its start. `witnesses`
+    /// are evidence only.
+    pub fn confirm_channel_start(&self, server_id: &str, channel_id: &str, witnesses: &[String], top: Option<(i64, &str)>, at_ms: i64) -> Result<(), String> {
+        self.confirm_channel_start_by(server_id, channel_id, KNOWN_START2, witnesses, top, at_ms)
+    }
+
+    /// [`Self::confirm_channel_start`] naming how it was confirmed: [`KNOWN_START2`] (two
+    /// identities) or [`KNOWN_CREATOR`] (the channel's creator alone).
+    pub fn confirm_channel_start_by(&self, server_id: &str, channel_id: &str, source: &'static str, witnesses: &[String], top: Option<(i64, &str)>, at_ms: i64) -> Result<(), String> {
+        if self.channel_floor(server_id, channel_id).is_some() {
+            return Ok(());
+        }
+        let mut names = witnesses.to_vec();
+        names.sort();
+        names.dedup();
+        let (top_ts, top_mid) = top.map_or((i64::MAX, None), |(ts, mid)| (ts, Some(mid)));
+        in_write_tx(&self.conn, |conn| {
+            let err = |e: rusqlite::Error| format!("Failed to confirm a channel's start: {e}");
+            conn.execute("DELETE FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2", params![server_id, channel_id])
+                .map_err(err)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO channel_history_known (server_id, channel_id, source, witnesses, top_ts, top_mid, at_ms)
+                 VALUES (?1, ?2, ?7, ?3, ?4, ?5, ?6)",
+                params![server_id, channel_id, names.join(","), top_ts, top_mid, at_ms, source],
+            )
+            .map(|_| ())
+            .map_err(err)
+        })
+    }
+
+    /// How where this channel starts was confirmed here ([`KNOWN_START2`], [`KNOWN_CREATOR`]).
+    pub fn channel_start_known_by(&self, server_id: &str, channel_id: &str) -> Option<String> {
+        self.conn
+            .prepare_cached("SELECT source FROM channel_history_known WHERE server_id = ?1 AND channel_id = ?2 AND source IN ('start2', 'creator')")
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
+            .ok()
+    }
+
+    /// Whether two identities, or the channel's creator, confirmed where this channel
+    /// starts on this device.
+    pub fn channel_start_confirmed(&self, server_id: &str, channel_id: &str) -> bool {
+        self.conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel_history_known WHERE server_id = ?1 AND channel_id = ?2 AND source IN ('start2', 'creator'))")
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
+            .unwrap_or(false)
+    }
+
+    /// The channel matched `witness`'s copy from `from` on, as of `at_ms` (our ask's send
+    /// time), on `device` (this device). One check is one comparison: it replaces any
+    /// older one.
+    pub(crate) fn note_channel_check(&self, server_id: &str, channel_id: &str, from: i64, at_ms: i64, witness: &str, device: &str) -> Result<(), String> {
+        if from > at_ms {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO channel_history_known (server_id, channel_id, source, witnesses, top_ts, top_mid, at_ms, device)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+                params![server_id, channel_id, KNOWN_CHECK, witness, from, at_ms, device],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("Failed to note a channel check: {e}"))
+    }
+
+    /// The channel's check as (from, at): only one stamped on `device`, dated no later
+    /// than `now_ms` allows, and from no lower than where the channel vouches now (an arm
+    /// may have moved while a prune waited).
+    pub(crate) fn channel_history_check(&self, server_id: &str, channel_id: &str, device: &str, now_ms: i64) -> Option<(i64, i64)> {
+        let (from, at): (i64, i64) = self
+            .conn
+            .prepare_cached(
+                "SELECT top_ts, at_ms FROM channel_history_known
+                 WHERE server_id = ?1 AND channel_id = ?2 AND source = 'check' AND device = ?3",
+            )
+            .and_then(|mut s| s.query_row(params![server_id, channel_id, device], |r| Ok((r.get(0)?, r.get(1)?))))
+            .ok()?;
+        let drift = i64::try_from(crate::crdt::hlc::MAX_DRIFT_MS).unwrap_or(i64::MAX);
+        if at > now_ms.saturating_add(drift) || from > at {
+            return None;
+        }
+        let from = from.max(self.channel_held_from(server_id, channel_id).unwrap_or(i64::MIN));
+        (from <= at).then_some((from, at))
+    }
+
+    /// Every record of what this device knew it held of a channel goes: a new hole means
+    /// it lacks part of it.
+    pub fn forget_channel_known(&self, server_id: &str, channel_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM channel_history_known WHERE server_id = ?1 AND channel_id = ?2", params![server_id, channel_id])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to forget a channel's record: {e}"))
+    }
+
+    /// Every channel's record goes: a database copied from a kept file may be older than
+    /// what its records say it held (a repair puts one back).
+    pub fn forget_every_channel_known(&self) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM channel_history_known", [])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to forget what a copy knew: {e}"))
+    }
+
+    /// The oldest held row of a channel at or after `from`, as a cursor.
+    pub fn channel_oldest_row(&self, server_id: &str, channel_id: &str, from: i64) -> Option<(i64, String)> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT timestamp, message_id FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW} AND timestamp >= ?3
+                 ORDER BY timestamp, message_id LIMIT 1"
+            ))
+            .and_then(|mut s| s.query_row(params![server_id, channel_id, from], |r| Ok((r.get(0)?, r.get(1)?))))
+            .ok()
+    }
+
+    /// Delete a hole that lacks nothing any more: below its stretch's floor, or at it with
+    /// no millisecond cursor.
     fn drop_filled_hole(&self, server_id: &str, channel_id: &str) -> Result<(), String> {
         self.conn
             .execute(
-                "DELETE FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2 AND COALESCE(all_from, 0) >= below",
+                "DELETE FROM channel_sync_holes WHERE server_id = ?1 AND channel_id = ?2
+                   AND (below < COALESCE(all_from, 0) OR (below = COALESCE(all_from, 0) AND COALESCE(below_mid, '') = ''))",
                 params![server_id, channel_id],
             )
             .map(|_| ())
@@ -4556,13 +5709,46 @@ impl MessageStore {
         self.channel_hole_open(server_id, channel_id) && self.channel_floor(server_id, channel_id).is_none()
     }
 
+    /// Where this device's history of a channel begins when it knows it lacks the start,
+    /// `None` when it knows of no gap at the start (never proof it holds the channel whole).
+    /// A read error is an error, never a reason it does not know.
+    pub fn channel_history_coverage(&self, server_id: &str, channel_id: &str) -> Result<Option<HistoryCoverage>, String> {
+        let read = |e: rusqlite::Error| format!("Failed to read where channel history begins: {e}");
+        // A return's hole (A2) lies in the middle, rows held below it: the history still
+        // begins where the other arms say. Only a return's: any other hole is a later start.
+        let middle = self.return_hole_has_rows_below(server_id, channel_id).map_err(read)?;
+        let Some((mark, arm)) = self.held_arm_of(server_id, channel_id, !middle).map_err(read)? else {
+            return Ok(None);
+        };
+        let held = self.oldest_row_from(server_id, channel_id, mark).map_err(read)?;
+        let reason = match arm {
+            keep_window::HeldArm::Keep if self.keep_by_retention(server_id, crate::node::frame_auth::now_ms()) => HistoryReason::Retention,
+            keep_window::HeldArm::Keep => HistoryReason::Window,
+            keep_window::HeldArm::Floor => HistoryReason::Cleared,
+            keep_window::HeldArm::Hole => HistoryReason::JoinedLater,
+        };
+        Ok(Some(HistoryCoverage { from: (held != i64::MAX).then_some(held), reason }))
+    }
+
+    /// Whether the channel's hole is a return's with held rows below its floor: a gap in
+    /// the middle (A2).
+    fn return_hole_has_rows_below(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<bool> {
+        self.conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM channel_sync_holes h JOIN channel_messages m
+                     ON m.server_id = h.server_id AND m.channel_id = h.channel_id AND m.timestamp < h.all_from
+                 WHERE h.server_id = ?1 AND h.channel_id = ?2 AND h.all_from IS NOT NULL AND h.returned = 1)",
+            )
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
+    }
+
     /// The senders a catch-up ask of a channel names, with their newest rows. A device
     /// that cleared the channel counts what it cleared as held, so it asks exactly as it
     /// would have without the clear; a device whose history begins later names only the
     /// rows it vouches for (`channel_held_from`), so its asks say no more than its answers.
     fn channel_ask_spans(&self, server_id: &str, channel_id: &str) -> Result<HashMap<String, i64>, String> {
         let held = self.channel_held_from(server_id, channel_id);
-        let counted = held.is_some() && self.counts_cleared(server_id, channel_id);
+        let counted = held.is_some() && self.counts_cleared_unbound(server_id, channel_id);
         let mut spans: HashMap<String, i64> = self
             .channel_sender_spans(server_id, channel_id)?
             .into_iter()
@@ -4591,11 +5777,17 @@ impl MessageStore {
     /// hole) or never held it (the oldest row a clear took), `None` for neither.
     pub fn channel_page_start(&self, server_id: &str, channel_id: &str) -> Option<i64> {
         let held = self.channel_held_from(server_id, channel_id)?;
-        if self.counts_cleared(server_id, channel_id) {
+        if self.counts_cleared_unbound(server_id, channel_id) {
             self.cleared_history_from(server_id, channel_id)
         } else {
             Some(held)
         }
+    }
+
+    /// [`Self::counts_cleared`] while no window or retention binds above the clear: one
+    /// that binds names rows only from where it vouches.
+    fn counts_cleared_unbound(&self, server_id: &str, channel_id: &str) -> bool {
+        self.counts_cleared(server_id, channel_id) && !self.window_binds(server_id, channel_id)
     }
 
     /// Whether a clear of this channel took rows its asks still count as held.
@@ -4633,10 +5825,14 @@ impl MessageStore {
 
     /// Where this device cleared a channel's history, if it did.
     pub fn channel_floor(&self, server_id: &str, channel_id: &str) -> Option<i64> {
+        self.try_channel_floor(server_id, channel_id).unwrap_or(None)
+    }
+
+    /// [`Self::channel_floor`], with a read error as an error.
+    fn try_channel_floor(&self, server_id: &str, channel_id: &str) -> rusqlite::Result<Option<i64>> {
         self.conn
             .prepare_cached("SELECT floor_ts FROM channel_floors WHERE server_id = ?1 AND channel_id = ?2")
-            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)))
-            .ok()
+            .and_then(|mut s| s.query_row(params![server_id, channel_id], |r| r.get(0)).optional())
     }
 
     /// Latest timestamp of the LOCAL user's own channel messages (`is_mine = 1`, so it
@@ -4693,7 +5889,8 @@ impl MessageStore {
     }
 
     /// Channel messages newer than a timestamp, for sync responses. Hidden rows
-    /// included: evidence must sync.
+    /// included: evidence must sync. A row without an id rides no page: no ingest
+    /// takes one, and an older one stores every copy it is served.
     pub fn get_channel_messages_since(
         &self,
         server_id: &str,
@@ -4706,7 +5903,8 @@ impl MessageStore {
             .prepare(&format!(
                 "SELECT {CHANNEL_MSG_COLS}
                  FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND (timestamp > ?3 OR updated_at > ?3)
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW}
+                   AND (timestamp > ?3 OR updated_at > ?3)
                  ORDER BY timestamp ASC
                  LIMIT ?4",
             ))
@@ -4720,6 +5918,121 @@ impl MessageStore {
             .map_err(|e| format!("Failed to query messages_since: {e}"))?;
 
         collect_rows(rows, "messages_since")
+    }
+
+    /// The newest rows of `[floor, ..)` strictly below the cursor `below` = (timestamp,
+    /// message id; `None` = below the timestamp alone) in (timestamp, message id) order,
+    /// oldest first, hidden rows included. Both keys are signed and the id is unique, so
+    /// every holder walks the same order. Reads stop at `limit` rows or once `cost`
+    /// passes `max_bytes` (the first row rides whatever it costs); either sets
+    /// `more_below`. Rows with no message id have no place in the order and ride no page.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn channel_page_before(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        floor: i64,
+        below: Option<(i64, Option<&str>)>,
+        limit: usize,
+        max_bytes: usize,
+        cost: &dyn Fn(&StoredChannelMessage) -> usize,
+    ) -> Result<NewestPage, String> {
+        let mut out = NewestPage { rows: Vec::new(), more_below: false };
+        if limit == 0 {
+            return Ok(out);
+        }
+        let cursor = if below.is_some() { "AND (timestamp, message_id) < (?4, ?5)" } else { "" };
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW}
+                   AND timestamp >= ?3 {cursor}
+                 ORDER BY timestamp DESC, message_id DESC LIMIT ?6",
+            ))
+            .map_err(|e| format!("Failed to prepare newest-first query: {e}"))?;
+        let (top, mid) = below.map_or((i64::MAX, ""), |(ts, mid)| (ts, mid.unwrap_or("")));
+        let mut rows = stmt
+            .query(params![server_id, channel_id, floor, top, mid, (limit + 1) as i64])
+            .map_err(|e| format!("Failed to query newest-first: {e}"))?;
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next().map_err(|e| format!("Failed to read newest-first: {e}"))? {
+            let m = channel_message_from_row(row).map_err(|e| format!("Failed to read newest-first row: {e}"))?;
+            bytes = bytes.saturating_add(cost(&m));
+            if out.rows.len() == limit || (bytes > max_bytes && !out.rows.is_empty()) {
+                out.more_below = true;
+                break;
+            }
+            out.rows.push(m);
+        }
+        out.rows.reverse();
+        Ok(out)
+    }
+
+    /// The oldest rows at or after `floor` strictly after the cursor `after` = (timestamp,
+    /// message id; "" = the whole millisecond) in (timestamp, message id) order: the keyset
+    /// next page of a catch-up, the mirror of [`Self::channel_page_before`] on the same
+    /// index. `more_below` here = more rows after the page.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn channel_page_after(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        floor: i64,
+        after: (i64, &str),
+        limit: usize,
+        max_bytes: usize,
+        cost: &dyn Fn(&StoredChannelMessage) -> usize,
+    ) -> Result<NewestPage, String> {
+        let mut out = NewestPage { rows: Vec::new(), more_below: false };
+        if limit == 0 {
+            return Ok(out);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+                 WHERE server_id = ?1 AND channel_id = ?2 AND {SERVED_CHANNEL_ROW}
+                   AND timestamp >= ?3 AND (timestamp, message_id) > (?4, ?5)
+                 ORDER BY timestamp ASC, message_id ASC LIMIT ?6",
+            ))
+            .map_err(|e| format!("Failed to prepare keyset query: {e}"))?;
+        let mut rows = stmt
+            .query(params![server_id, channel_id, floor, after.0, after.1, (limit + 1) as i64])
+            .map_err(|e| format!("Failed to query keyset page: {e}"))?;
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next().map_err(|e| format!("Failed to read keyset page: {e}"))? {
+            let m = channel_message_from_row(row).map_err(|e| format!("Failed to read keyset row: {e}"))?;
+            bytes = bytes.saturating_add(cost(&m));
+            if out.rows.len() == limit || (bytes > max_bytes && !out.rows.is_empty()) {
+                out.more_below = true;
+                break;
+            }
+            out.rows.push(m);
+        }
+        Ok(out)
+    }
+
+    /// Give the time index its message-id key (an older database has the timestamp
+    /// alone). Runs in the startup window, never in `open()`, as it reads every row;
+    /// one transaction, so a crash keeps the old index and the next start tries again.
+    /// Until then every page is still right, only a crowded millisecond costs more.
+    pub(crate) fn upgrade_channel_time_index(conn: &Connection) -> Result<bool, String> {
+        let columns = |name: &str| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM pragma_index_info(?1)", [name], |r| r.get(0)).unwrap_or(0)
+        };
+        let has_mid: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('channel_messages') WHERE name = 'message_id'")
+            .and_then(|mut s| s.exists([]))
+            .unwrap_or(false);
+        if !has_mid || has_content_key(conn) || columns("idx_channel_msgs") == 4 {
+            return Ok(false);
+        }
+        in_write_tx(conn, |conn| {
+            conn.execute_batch(&format!("DROP INDEX IF EXISTS idx_channel_msgs; {CHANNEL_TIME_INDEX};"))
+                .map_err(|e| format!("time index: {e}"))
+        })?;
+        Ok(true)
     }
 
     /// Total message count for a channel (for health check comparison).
@@ -4772,8 +6085,7 @@ impl MessageStore {
         let count: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND timestamp > ?3",
+                &served_count_since_sql(),
                 params![server_id, channel_id, since_timestamp],
                 |row| row.get(0),
             )
@@ -5066,6 +6378,7 @@ impl MessageStore {
             .prepare_cached(&format!(
                 "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
                  WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3 AND timestamp >= ?4
+                   AND {SERVED_CHANNEL_ROW}
                  ORDER BY timestamp ASC, COALESCE(order_us, timestamp * 1000) ASC, message_id ASC
                  LIMIT ?5",
             ))
@@ -5097,7 +6410,7 @@ impl MessageStore {
         let sql = format!(
             "SELECT {CHANNEL_MSG_COLS}
              FROM channel_messages
-             WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3{exclusion}
+             WHERE server_id = ?1 AND channel_id = ?2 AND timestamp >= ?3 AND {SERVED_CHANNEL_ROW}{exclusion}
              ORDER BY timestamp ASC, COALESCE(order_us, timestamp * 1000) ASC, message_id ASC
              LIMIT ?{}",
             param_values.len() + 1,
@@ -5112,7 +6425,7 @@ impl MessageStore {
         rows.extend(collect_rows(found, "per_sender")?);
 
         rows.sort_by(|a, b| {
-            let key = |m: &StoredChannelMessage| (m.timestamp, m.order_us.unwrap_or(m.timestamp * 1000));
+            let key = |m: &StoredChannelMessage| (m.timestamp, m.order_us.unwrap_or(m.timestamp.saturating_mul(1000)));
             key(a).cmp(&key(b)).then_with(|| a.message_id.cmp(&b.message_id)).then_with(|| a.id.cmp(&b.id))
         });
         rows.truncate(limit as usize);
@@ -5162,10 +6475,11 @@ impl MessageStore {
         }
         let mut count_from = self
             .conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT COUNT(*) FROM channel_messages
-                 WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3 AND timestamp >= ?4",
-            )
+                 WHERE server_id = ?1 AND channel_id = ?2 AND sender_id = ?3 AND timestamp >= ?4
+                   AND {SERVED_CHANNEL_ROW}"
+            ))
             .map_err(|e| format!("Failed to prepare per_sender count: {e}"))?;
         let mut total = 0i64;
         let senders = self.channel_sender_spans(server_id, channel_id)?;
@@ -5289,6 +6603,13 @@ impl MessageStore {
         self.conn.execute_batch(sql).unwrap();
     }
 
+    /// TEST-ONLY: what the startup window does to an existing database's indexes
+    /// (`upgrade_channel_time_index`): a store planted by a test then reads as a device's.
+    #[cfg(test)]
+    pub fn upgrade_time_index_for_test(&self) -> bool {
+        Self::upgrade_channel_time_index(&self.conn).expect("the time index upgrade")
+    }
+
     /// TEST-ONLY: lose every stored MLS row.
     #[cfg(test)]
     pub fn delete_mls_rows_for_test(&self) {
@@ -5347,6 +6668,18 @@ impl MessageStore {
                 params![CLEAR_SKEW_MS, i64::MAX],
             )
             .map_err(|e| format!("Failed to keep what a copy lacks: {e}"))?;
+        // So does what the window dropped: the copy has its own window, or none.
+        self.conn
+            .execute(
+                "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from)
+                 SELECT w.server_id, w.channel_id,
+                        COALESCE((SELECT MIN(m.timestamp) FROM channel_messages m
+                            WHERE m.server_id = w.server_id AND m.channel_id = w.channel_id AND m.timestamp >= w.kept_from), ?1), 0
+                 FROM channel_window_marks w WHERE true
+                 ON CONFLICT(server_id, channel_id) DO UPDATE SET below = MAX(below, excluded.below)",
+                params![i64::MAX],
+            )
+            .map_err(|e| format!("Failed to keep what a copy lacks: {e}"))?;
         self.conn
             .execute_batch(
                 "PRAGMA secure_delete = ON;
@@ -5361,17 +6694,23 @@ impl MessageStore {
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
                  DELETE FROM app_settings WHERE key >= 'lost_restore:' AND key < 'lost_restore;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness:' AND key < 'restore_witness;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness_cp:' AND key < 'restore_witness_cp;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness_rec:' AND key < 'restore_witness_rec;';
                  DELETE FROM app_settings WHERE key = 'welcome_restore';
                  DELETE FROM app_settings WHERE key = 'own_phrase_statement';
                  DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
                  DELETE FROM app_settings WHERE key >= 'age_consent:' AND key < 'age_consent;';
                  DELETE FROM image_verdicts;
+                 DELETE FROM channel_history_known;
                  DELETE FROM channel_floors;
                  DELETE FROM channel_cleared_ids;
                  DELETE FROM channel_cleared_senders;
                  DELETE FROM channel_cleared_tail;
                  DELETE FROM channel_cleared_days;
-                 DELETE FROM channel_cleared_files;",
+                 DELETE FROM channel_cleared_files;
+                 DELETE FROM channel_window_marks;
+                 DELETE FROM app_settings WHERE key = 'history_window_days';",
             )
             .map_err(|e| format!("Failed to scrub device secrets: {e}"))?;
         self.conn
@@ -5399,6 +6738,9 @@ impl MessageStore {
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
                  DELETE FROM app_settings WHERE key >= 'lost_restore:' AND key < 'lost_restore;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness:' AND key < 'restore_witness;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness_cp:' AND key < 'restore_witness_cp;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness_rec:' AND key < 'restore_witness_rec;';
                  DELETE FROM app_settings WHERE key = 'welcome_restore';
                  DELETE FROM app_settings WHERE key = 'own_phrase_statement';
                  DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
@@ -6627,7 +7969,7 @@ impl MessageStore {
             .query_row(
                 &format!(
                     "SELECT text, timestamp, signature, public_key, edited_at, \
-                     reply_to_mid, file_id, order_us, link_preview_json, album_id \
+                     reply_to_mid, file_id, order_us, link_preview_json, album_id, blob_pin, signed_ext \
                      FROM {table} WHERE message_id = ?1"
                 ),
                 params![message_id],
@@ -6645,6 +7987,8 @@ impl MessageStore {
                             .get::<_, Option<String>>(8)?
                             .and_then(|json| serde_json::from_str(&json).ok()),
                         album_id: row.get(9)?,
+                        blob_pin: row.get(10)?,
+                        ext: parse_signed_ext(row.get(11)?),
                     })
                 },
             )
@@ -6679,8 +8023,9 @@ impl MessageStore {
         signature: Option<&str>,
         public_key: Option<&str>,
         dev: Option<&crate::crdt::operations::DevProof>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
-        self.edit_message_in("channel_messages", message_id, new_text, edited_at, signature, public_key, Some(dev))
+        self.edit_message_in("channel_messages", message_id, new_text, edited_at, signature, public_key, Some(dev), limit)
     }
 
     /// Shared implementation of the edit methods. `table` is a fixed table name, never
@@ -6696,7 +8041,11 @@ impl MessageStore {
         signature: Option<&str>,
         public_key: Option<&str>,
         proof: Option<Option<&crate::crdt::operations::DevProof>>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
+        if !limit.allows(edited_at) {
+            return Ok(false);
+        }
         // text, signature, public key, previous timestamp, last edit
         type EditRow = (String, Option<String>, Option<String>, i64, Option<i64>);
         let row: Option<EditRow> = self
@@ -6712,14 +8061,28 @@ impl MessageStore {
             return Ok(false); // Message not found.
         };
 
-        if old_text == new_text {
-            return Ok(false); // No change.
-        }
-        // Every edit is signed with its own time, so an older one replayed (the
-        // relay holds every plaintext copy, sync serves stale ones) would put back
-        // text its author already replaced (B10).
-        if prev_edit.is_some_and(|prev| edited_at <= prev) {
+        if !edit_supersedes(prev_edit, edited_at) {
             return Ok(false);
+        }
+        if old_text == new_text {
+            // A newer edit back to the held words still dates a channel row, or a copy
+            // that saw x -> y -> x and one that saw only the last edit never agree. The
+            // caller verified the edit over the card the row holds (its signature must
+            // keep verifying); DM rows keep no change key and change nothing.
+            if table != "channel_messages" {
+                return Ok(false);
+            }
+            let result = match proof {
+                None => self.conn.execute(
+                    &format!("UPDATE {table} SET edited_at = ?1, signature = ?2, public_key = ?3, updated_at = ?1 WHERE message_id = ?4"),
+                    params![edited_at, signature, public_key, message_id],
+                ),
+                Some(dev) => self.conn.execute(
+                    &format!("UPDATE {table} SET edited_at = ?1, signature = ?2, public_key = ?3, updated_at = ?1, dev_device = ?5, dev_sig = ?6 WHERE message_id = ?4"),
+                    params![edited_at, signature, public_key, message_id, dev.map(|d| &d.device), dev.map(|d| &d.sig)],
+                ),
+            };
+            return result.map(|rows| rows > 0).map_err(|e| format!("Failed to date {table} row: {e}"));
         }
 
         // A savepoint, since sync applies an edit inside its own batch transaction.
@@ -6773,6 +8136,16 @@ impl MessageStore {
         signature: Option<&str>,
         public_key: Option<&str>,
     ) -> Result<bool, String> {
+        let place: Option<(String, String)> = self.conn
+            .query_row(
+                "SELECT server_id, channel_id FROM channel_messages WHERE message_id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if place.is_some_and(|(s, c)| channel_mid_refused(message_id, sender_id, &s, &c)) {
+            return Ok(false);
+        }
         self.conn
             .execute(
                 "UPDATE channel_messages SET sender_id = ?1, is_mine = ?2, signature = ?3, public_key = ?4 WHERE message_id = ?5",
@@ -6784,12 +8157,14 @@ impl MessageStore {
 
     /// Edit a DM message by message_id. Preserves old text in message_edits table.
     /// Returns true if the message was found and updated.
-    pub fn set_dm_message_edited_at(&self, message_id: &str, edited_at: i64) -> Result<(), String> {
+    pub fn set_dm_message_edited_at(&self, message_id: &str, edited_at: i64, limit: StampLimit) -> Result<bool, String> {
+        if !limit.allows(edited_at) {
+            return Ok(false);
+        }
         self.conn.execute(
             "UPDATE messages SET edited_at = ?1 WHERE message_id = ?2 AND edited_at IS NULL",
             params![edited_at, message_id],
-        ).map_err(|e| format!("set_dm_message_edited_at: {e}"))?;
-        Ok(())
+        ).map(|n| n > 0).map_err(|e| format!("set_dm_message_edited_at: {e}"))
     }
 
     pub fn edit_dm_message(
@@ -6799,8 +8174,9 @@ impl MessageStore {
         edited_at: i64,
         signature: Option<&str>,
         public_key: Option<&str>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
-        self.edit_message_in("messages", message_id, new_text, edited_at, signature, public_key, None)
+        self.edit_message_in("messages", message_id, new_text, edited_at, signature, public_key, None, limit)
     }
 
     // ── Message Deletion / Hiding (Phase 3.5) ──
@@ -6813,8 +8189,9 @@ impl MessageStore {
         deleted_at: i64,
         signature: Option<&str>,
         public_key: Option<&str>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
-        self.hide_message_in("channel_messages", message_id, deleted_at, signature, public_key)
+        self.hide_message_in("channel_messages", message_id, deleted_at, signature, public_key, limit)
     }
 
     /// Hide a DM message by message_id. Preserves text in message_deletions table.
@@ -6825,8 +8202,9 @@ impl MessageStore {
         deleted_at: i64,
         signature: Option<&str>,
         public_key: Option<&str>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
-        self.hide_message_in("messages", message_id, deleted_at, signature, public_key)
+        self.hide_message_in("messages", message_id, deleted_at, signature, public_key, limit)
     }
 
     /// Shared implementation of the hide methods. `table` is a fixed table name, never
@@ -6838,7 +8216,11 @@ impl MessageStore {
         deleted_at: i64,
         signature: Option<&str>,
         public_key: Option<&str>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
+        if !limit.allows(deleted_at) {
+            return Ok(false);
+        }
         let text: Option<String> = self
             .conn
             .query_row(
@@ -6908,6 +8290,14 @@ impl MessageStore {
     }
 
     /// `hidden_at` of a channel message row (`None` = visible or no such row).
+    /// When a channel row was last edited (`None`: never, or no such row).
+    pub fn get_channel_message_edited_at(&self, message_id: &str) -> Option<i64> {
+        self.conn
+            .query_row("SELECT edited_at FROM channel_messages WHERE message_id = ?1", params![message_id], |row| row.get(0))
+            .ok()
+            .flatten()
+    }
+
     pub fn get_channel_message_hidden_at(&self, message_id: &str) -> Option<i64> {
         self.conn
             .query_row(
@@ -6940,8 +8330,9 @@ impl MessageStore {
         hidden_at: i64,
         signature: &str,
         public_key: &str,
-    ) -> Result<(), String> {
-        self.set_message_hidden_verified_in("channel_messages", message_id, hidden_at, signature, public_key)
+        limit: StampLimit,
+    ) -> Result<bool, String> {
+        self.set_message_hidden_verified_in("channel_messages", message_id, hidden_at, signature, public_key, limit)
     }
 
     /// DM twin of [`Self::set_channel_message_hidden_verified`].
@@ -6951,8 +8342,9 @@ impl MessageStore {
         hidden_at: i64,
         signature: &str,
         public_key: &str,
-    ) -> Result<(), String> {
-        self.set_message_hidden_verified_in("messages", message_id, hidden_at, signature, public_key)
+        limit: StampLimit,
+    ) -> Result<bool, String> {
+        self.set_message_hidden_verified_in("messages", message_id, hidden_at, signature, public_key, limit)
     }
 
     /// Shared verified-hidden setter. `table` is a fixed name, never user input.
@@ -6964,7 +8356,11 @@ impl MessageStore {
         hidden_at: i64,
         signature: &str,
         public_key: &str,
-    ) -> Result<(), String> {
+        limit: StampLimit,
+    ) -> Result<bool, String> {
+        if !limit.allows(hidden_at) {
+            return Ok(false);
+        }
         let have_signed: i64 = self
             .conn
             .query_row(
@@ -6990,7 +8386,7 @@ impl MessageStore {
                 )
                 .map_err(|e| format!("Failed to store synced deletion proof: {e}"))?;
         }
-        self.set_message_hidden_in(table, message_id, hidden_at)
+        self.set_message_hidden_in(table, message_id, hidden_at).map(|()| true)
     }
 
     // ── Emoji Reactions (Phase 3.5) ──────────────────────────────
@@ -7016,8 +8412,11 @@ impl MessageStore {
         held.map_or(now, |t| now.max(t.saturating_add(1)))
     }
 
-    /// Add a reaction, at most 3 distinct emojis per user per message. Returns true only
-    /// when a new reaction was inserted.
+    /// Add a reaction. The store is the ONE choke point every path reaches (live,
+    /// sync, push, our own; channels and DMs): a bad emoji (HOL-SEC-246) or a stamp
+    /// past `limit` is refused here. Per reactor and post the three latest adds win by
+    /// (added_at, emoji), so every copy keeps the same set in any arrival order.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_reaction(
         &self,
         message_id: &str,
@@ -7026,18 +8425,13 @@ impl MessageStore {
         added_at: i64,
         signature: Option<&str>,
         public_key: Option<&str>,
-    ) -> Result<bool, String> {
-        let count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(DISTINCT emoji) FROM message_reactions WHERE message_id = ?1 AND peer_id = ?2 AND emoji != ?3",
-                params![message_id, peer_id, emoji],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-
-        if count >= 3 {
-            return Ok(false); // Limit reached.
+        limit: StampLimit,
+    ) -> Result<AddOutcome, String> {
+        if !crate::node::emotes::valid_reaction_emoji(emoji) {
+            return Ok(AddOutcome::Refused);
+        }
+        if !limit.allows(added_at) {
+            return Ok(AddOutcome::Refused);
         }
         // An add signed no later than its reactor's own removal is a replay or a
         // reordered copy, and would bring back a reaction they took away (B11).
@@ -7049,24 +8443,76 @@ impl MessageStore {
                 params![message_id, emoji, peer_id, added_at],
                 |row| row.get(0),
             )
-            .unwrap_or(false);
+            .map_err(|e| format!("add_reaction floor: {e}"))?;
         if removed_after {
-            return Ok(false);
+            return Ok(AddOutcome::Refused);
         }
-
-        let rows = self
-            .conn
-            .execute(
-                "INSERT OR IGNORE INTO message_reactions (message_id, emoji, peer_id, added_at, signature, public_key)
+        let held: Vec<(String, i64)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT emoji, added_at FROM message_reactions WHERE message_id = ?1 AND peer_id = ?2")
+                .map_err(|e| format!("add_reaction held: {e}"))?;
+            let rows = stmt
+                .query_map(params![message_id, peer_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| format!("add_reaction held: {e}"))?;
+            rows.collect::<Result<_, _>>().map_err(|e| format!("add_reaction held: {e}"))?
+        };
+        if let Some((_, at)) = held.iter().find(|(e, _)| e == emoji) {
+            if added_at <= *at {
+                return Ok(AddOutcome::Refused);
+            }
+            // A newer add of the same reaction: its signature and date replace the old
+            // ones, so two copies that saw different adds still agree.
+            self.conn
+                .execute(
+                    "UPDATE message_reactions SET added_at = ?4, signature = ?5, public_key = ?6, dev = NULL
+                     WHERE message_id = ?1 AND emoji = ?2 AND peer_id = ?3",
+                    params![message_id, emoji, peer_id, added_at, signature, public_key],
+                )
+                .map_err(|e| format!("Failed to replace reaction: {e}"))?;
+            return Ok(AddOutcome::Replaced);
+        }
+        // The three latest by (added_at, emoji) among the held ones and this one.
+        let mut all: Vec<(i64, &str)> = held.iter().map(|(e, at)| (*at, e.as_str())).collect();
+        all.push((added_at, emoji));
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        let losers: Vec<&str> = all.iter().skip(REACTIONS_PER_REACTOR).map(|(_, e)| *e).collect();
+        if losers.contains(&emoji) {
+            return Ok(AddOutcome::Refused);
+        }
+        self.conn.execute_batch("SAVEPOINT add_reaction").map_err(|e| format!("SAVEPOINT: {e}"))?;
+        let write = || -> rusqlite::Result<()> {
+            for gone in &losers {
+                // Displaced, not removed: no removal record, so a copy that kept it
+                // can serve it back while a slot is free.
+                self.conn.execute(
+                    "DELETE FROM message_reactions WHERE message_id = ?1 AND emoji = ?2 AND peer_id = ?3",
+                    params![message_id, gone, peer_id],
+                )?;
+            }
+            self.conn.execute(
+                "INSERT INTO message_reactions (message_id, emoji, peer_id, added_at, signature, public_key)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![message_id, emoji, peer_id, added_at, signature, public_key],
-            )
-            .map_err(|e| format!("Failed to add reaction: {e}"))?;
-        Ok(rows > 0)
+            )?;
+            Ok(())
+        };
+        match write() {
+            Ok(()) => {
+                let _ = self.conn.execute_batch("RELEASE add_reaction");
+                Ok(AddOutcome::Added { displaced: losers.first().map(|e| (*e).to_string()) })
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK TO add_reaction; RELEASE add_reaction");
+                Err(format!("Failed to add reaction: {e}"))
+            }
+        }
     }
 
-    /// Remove a reaction, recording the removal as evidence. Returns true only when a
-    /// reaction went.
+    /// Remove a reaction, recording the removal as evidence (once per signed stamp)
+    /// with its device proof. `Ok(false)` covers a refused removal (bad emoji, a stamp
+    /// past `limit`) and one that took nothing away.
+    #[allow(clippy::too_many_arguments)]
     pub fn remove_reaction(
         &self,
         message_id: &str,
@@ -7075,7 +8521,28 @@ impl MessageStore {
         removed_at: i64,
         signature: Option<&str>,
         public_key: Option<&str>,
+        dev: Option<&crate::crdt::operations::DevProof>,
+        limit: StampLimit,
     ) -> Result<bool, String> {
+        Ok(self.remove_reaction_outcome(message_id, emoji, peer_id, removed_at, signature, public_key, dev, limit)?.0)
+    }
+
+    /// [`Self::remove_reaction`], also saying whether a new removal record landed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn remove_reaction_outcome(
+        &self,
+        message_id: &str,
+        emoji: &str,
+        peer_id: &str,
+        removed_at: i64,
+        signature: Option<&str>,
+        public_key: Option<&str>,
+        dev: Option<&crate::crdt::operations::DevProof>,
+        limit: StampLimit,
+    ) -> Result<(bool, bool), String> {
+        if !crate::node::emotes::valid_reaction_emoji(emoji) || !limit.allows(removed_at) {
+            return Ok((false, false));
+        }
         // Only a reaction added no later than the removal goes, or a replayed older
         // removal takes away a re-add (B11). A tie goes to the removal, as in
         // `add_reaction`, so both orders of delivery agree.
@@ -7088,16 +8555,21 @@ impl MessageStore {
             .map_err(|e| format!("Failed to remove reaction: {e}"))?;
 
         // Record removal evidence (Rat Files), and the floor `add_reaction` checks,
-        // even when the add has not arrived yet: a relay could deliver it second.
-        self.conn
+        // even when the add has not arrived yet: a relay could deliver it second. The
+        // same signed removal re-served by every catch-up keeps one row.
+        let dev_json = dev.and_then(|d| serde_json::to_string(d).ok());
+        let recorded = self
+            .conn
             .execute(
-                "INSERT INTO reaction_removals (message_id, emoji, peer_id, removed_at, signature, public_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![message_id, emoji, peer_id, removed_at, signature, public_key],
+                "INSERT INTO reaction_removals (message_id, emoji, peer_id, removed_at, signature, public_key, dev)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                 WHERE NOT EXISTS (SELECT 1 FROM reaction_removals
+                   WHERE message_id = ?1 AND emoji = ?2 AND peer_id = ?3 AND removed_at = ?4)",
+                params![message_id, emoji, peer_id, removed_at, signature, public_key, dev_json],
             )
             .map_err(|e| format!("Failed to insert reaction removal record: {e}"))?;
 
-        Ok(rows > 0)
+        Ok((rows > 0, recorded > 0))
     }
 
     /// Shared batch loader for the per-message evidence tables, grouping mapped rows by
@@ -7252,6 +8724,37 @@ impl MessageStore {
         )
     }
 
+    /// The removals a channel sync item carries, keyed by message_id: per (emoji,
+    /// reactor) with no present add, its newest removal, the first [`UNREACTS_MAX`] by
+    /// (removed_at DESC, emoji, reactor). Exactly what the change key hashes, so what is
+    /// compared is what can be served.
+    pub(crate) fn load_unreacts_for_sync(&self, message_ids: &[String]) -> Result<HashMap<String, Vec<crate::node::types::SyncReactionItem>>, String> {
+        let mut out: HashMap<String, Vec<crate::node::types::SyncReactionItem>> = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare_cached(UNREACTS_SQL)
+            .map_err(|e| format!("load_unreacts_for_sync: {e}"))?;
+        for mid in message_ids {
+            let rows = stmt
+                .query_map(params![mid, UNREACTS_MAX as i64], |r| {
+                    Ok(crate::node::types::SyncReactionItem {
+                        e: r.get(0)?,
+                        p: r.get(1)?,
+                        ts: r.get(2)?,
+                        sig: r.get(3)?,
+                        pk: r.get(4)?,
+                        dev: r.get::<_, Option<String>>(5)?.and_then(|j| serde_json::from_str(&j).ok()).map(Box::new),
+                    })
+                })
+                .map_err(|e| format!("load_unreacts_for_sync: {e}"))?;
+            let list: Vec<_> = rows.collect::<Result<_, _>>().map_err(|e| format!("load_unreacts_for_sync: {e}"))?;
+            if !list.is_empty() {
+                out.insert(mid.clone(), list);
+            }
+        }
+        Ok(out)
+    }
+
     /// Load reaction removal evidence for a batch of message IDs, keyed by message_id.
     pub fn load_reaction_removals_for_messages(
         &self,
@@ -7284,7 +8787,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT cm.id, cm.server_id, cm.channel_id, cm.sender_id, cm.text, cm.is_mine, cm.timestamp, cm.signature, cm.public_key, cm.message_id, cm.edited_at, cm.hidden_at, cm.reply_to_mid, cm.file_id, cm.link_preview_json, cm.order_us, cm.album_id
+                "SELECT cm.id, cm.server_id, cm.channel_id, cm.sender_id, cm.text, cm.is_mine, cm.timestamp, cm.signature, cm.public_key, cm.message_id, cm.edited_at, cm.hidden_at, cm.reply_to_mid, cm.file_id, cm.link_preview_json, cm.order_us, cm.album_id, cm.blob_pin, cm.signed_ext
                  FROM channel_messages cm
                  JOIN channel_messages_fts fts ON cm.id = fts.rowid
                  WHERE fts.text MATCH ?3 AND cm.server_id = ?1 AND cm.channel_id = ?2 AND cm.hidden_at IS NULL
@@ -7314,7 +8817,7 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT m.id, m.peer_id, m.text, m.is_mine, m.timestamp, m.signature, m.public_key, m.message_id, m.edited_at, m.hidden_at, m.reply_to_mid, m.file_id, m.link_preview_json, m.order_us, m.album_id
+                "SELECT m.id, m.peer_id, m.text, m.is_mine, m.timestamp, m.signature, m.public_key, m.message_id, m.edited_at, m.hidden_at, m.reply_to_mid, m.file_id, m.link_preview_json, m.order_us, m.album_id, m.blob_pin, m.signed_ext
                  FROM messages m
                  JOIN messages_fts fts ON m.id = fts.rowid
                  WHERE fts.text MATCH ?2 AND m.peer_id = ?1 AND m.hidden_at IS NULL
@@ -7525,8 +9028,8 @@ impl MessageStore {
                 "INSERT INTO pending_server_joins
                     (server_id, requested_at, nsfw_confirmed, twitch_proof_json,
                      state, reason, last_deposited_at, created_at, key_package, owner_pin,
-                     join_key, reply_secret, left_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     join_key, reply_secret, left_at, next_ask_at, wait_step)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(server_id) DO UPDATE SET
                     requested_at      = excluded.requested_at,
                     nsfw_confirmed    = excluded.nsfw_confirmed,
@@ -7538,7 +9041,9 @@ impl MessageStore {
                     owner_pin         = excluded.owner_pin,
                     join_key          = excluded.join_key,
                     reply_secret      = excluded.reply_secret,
-                    left_at           = excluded.left_at",
+                    left_at           = excluded.left_at,
+                    next_ask_at       = excluded.next_ask_at,
+                    wait_step         = excluded.wait_step",
                 params![
                     row.server_id,
                     row.requested_at,
@@ -7553,6 +9058,8 @@ impl MessageStore {
                     row.join_key,
                     row.reply_secret,
                     row.left_at,
+                    row.next_ask_at,
+                    row.wait_step,
                 ],
             )
             .map_err(|e| format!("Failed to upsert pending join: {e}"))?;
@@ -7574,7 +9081,7 @@ impl MessageStore {
             .prepare(
                 "SELECT server_id, requested_at, nsfw_confirmed, twitch_proof_json,
                         state, reason, last_deposited_at, created_at, key_package, owner_pin,
-                        join_key, reply_secret, left_at
+                        join_key, reply_secret, left_at, next_ask_at, wait_step
                  FROM pending_server_joins ORDER BY requested_at DESC",
             )
             .map_err(|e| format!("Failed to prepare pending join query: {e}"))?;
@@ -7594,6 +9101,8 @@ impl MessageStore {
                     join_key: row.get(10)?,
                     reply_secret: row.get(11)?,
                     left_at: row.get(12)?,
+                    next_ask_at: row.get(13)?,
+                    wait_step: row.get(14)?,
                 })
             })
             .map_err(|e| format!("Failed to query pending joins: {e}"))?;
@@ -8626,6 +10135,19 @@ impl MessageStore {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// Keys and value lengths (bytes) of every setting whose key starts with `prefix`,
+    /// without reading the values: a caller bounds what it reads before it reads it.
+    pub fn setting_sizes_with_prefix(&self, prefix: &str) -> Result<Vec<(String, usize)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT key, length(CAST(value AS BLOB)) FROM app_settings WHERE key >= ?1 AND key < ?1 || x'ff'")
+            .map_err(|e| format!("Failed to prepare settings size query: {e}"))?;
+        let rows = stmt
+            .query_map(params![prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|e| format!("Failed to query settings sizes: {e}"))?;
+        Ok(rows.filter_map(|r| r.ok()).map(|(k, n)| (k, usize::try_from(n).unwrap_or(usize::MAX))).collect())
+    }
+
     // ── Call records ──────────────────────────────────────────────
 
     /// Stores one ended DM call. A call id already recorded is left as it was, so a
@@ -9281,6 +10803,56 @@ impl MessageStore {
     /// Deserialize a VideoThumbRef JSON blob; `None` on null or a parse failure.
     fn parse_video_thumb_json(json: Option<String>) -> Option<crate::node::VideoThumbRef> {
         json.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub(crate) fn dm_row_pins_file(&self, mid: &str, fid: &str, author: &str, local_master: &str, pin: &str) -> bool {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages m
+                WHERE m.message_id = ?1 AND m.file_id = ?2 AND m.blob_pin = ?3 AND m.hidden_at IS NULL
+                  AND ((m.is_mine = 1 AND ?4 = ?5) OR (m.is_mine = 0 AND m.peer_id = ?4)))",
+            params![mid, fid, pin, author, local_master],
+            |r| r.get::<_, bool>(0),
+        ).unwrap_or(false)
+    }
+
+    /// Mark `c.fid`'s card node-pinned and keep the ref it carried, in ONE statement (the app
+    /// and the push fetch share the DB): only while `c.author`'s own DM row `c.mid` (not hidden)
+    /// names the file under `c.pin`, the card is that DM file over `c.limit` with no Share, and,
+    /// for the ref, the file has not expired and the slot holds what `c.held` says it may replace.
+    /// False when no card was marked (no ref is held then either).
+    pub(crate) fn pin_node_card(&self, c: &NodeCardWrite<'_>) -> Result<bool, String> {
+        let (json, from, over) = c.held.as_ref().map_or((None, None, None), |h| (Some(h.json), Some(h.from), h.over));
+        self.conn.execute(
+            "UPDATE files SET node_pinned = 1,
+                held_blob_ref = CASE WHEN ?7 IS NOT NULL AND expired_at IS NULL AND held_blob_from IS ?9
+                                     THEN ?7 ELSE held_blob_ref END,
+                held_blob_from = CASE WHEN ?7 IS NOT NULL AND expired_at IS NULL AND held_blob_from IS ?9
+                                      THEN ?8 ELSE held_blob_from END
+              WHERE file_id = ?1 AND context_type = 'dm' AND message_id = ?2
+                AND size_bytes > ?6
+                AND EXISTS (SELECT 1 FROM messages m
+                             WHERE m.message_id = ?2 AND m.file_id = ?1 AND m.blob_pin = ?5 AND m.hidden_at IS NULL
+                               AND ((m.is_mine = 1 AND ?3 = ?4) OR (m.is_mine = 0 AND m.peer_id = ?3)))",
+            params![c.fid, c.mid, c.author, c.local_master, c.pin, c.limit as i64, json, from, over],
+        ).map(|n| n > 0).map_err(|e| format!("Failed to pin a node card: {e}"))
+    }
+
+    /// The device that supplied `fid`'s held blob ref, if one is held.
+    pub(crate) fn held_blob_supplier(&self, fid: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT held_blob_from FROM files WHERE file_id = ?1 AND held_blob_ref IS NOT NULL", params![fid], |r| r.get(0))
+            .ok()
+    }
+
+    /// The held blob ref of `fid` and the device that supplied it.
+    #[cfg(test)]
+    pub(crate) fn held_blob_ref(&self, fid: &str) -> Option<(String, String)> {
+        self.conn.query_row(
+            "SELECT COALESCE(held_blob_ref, ''), COALESCE(held_blob_from, '') FROM files
+              WHERE file_id = ?1 AND (held_blob_ref IS NOT NULL OR held_blob_from IS NOT NULL)",
+            params![fid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).ok()
     }
 
     /// Mark a file as fully received.
@@ -10064,6 +11636,10 @@ pub struct PendingJoinRow {
     pub reply_secret: Option<String>,
     /// Unix MILLISECONDS of our leave, for a `leaving` row; 0 otherwise.
     pub left_at: i64,
+    /// Unix MILLISECONDS before which a parked join sends no live ask; 0 = no wait.
+    pub next_ask_at: i64,
+    /// Unanswered waits in a row, which double the next.
+    pub wait_step: i64,
 }
 
 /// The row state of a join our leave waits on.
@@ -10277,9 +11853,15 @@ mod tests {
         store.save_setting("retire_held:dev", "one").unwrap();
         store.save_setting("retire_heldx", "kept").unwrap();
         store.save_setting("settle_owed:lost:dev", "{}").unwrap();
+        store.save_setting("restore_witness:srv", "{}").unwrap();
+        store.save_setting("restore_witness_cp:srv:cp", "{}").unwrap();
+        store.save_setting("restore_witness_rec:srv:rec", "[]").unwrap();
         store.scrub_device_secrets().unwrap();
         assert_eq!(store.load_setting("retire_held:dev").unwrap(), None);
         assert_eq!(store.load_setting("settle_owed:lost:dev").unwrap(), None, "an owed settling is this device's own work too");
+        assert_eq!(store.load_setting("restore_witness:srv").unwrap(), None, "witness answers to this device's asks are its own");
+        assert_eq!(store.load_setting("restore_witness_cp:srv:cp").unwrap(), None, "so are the contents they carried");
+        assert_eq!(store.load_setting("restore_witness_rec:srv:rec").unwrap(), None, "and the records they named");
         assert_eq!(store.load_setting("retire_heldx").unwrap().as_deref(), Some("kept"));
     }
 
@@ -10306,7 +11888,7 @@ mod tests {
         store.save_olm_read_mark("peer", 5).unwrap();
         assert!(store.insert_live_frame_nonce("peer", &[1; 16], i64::MAX, "peer", false).unwrap());
         store.save_mls_identity(b"signer", b"credential", b"storage").unwrap();
-        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
+        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "restore_witness:srv", "restore_witness_cp:srv:cp", "restore_witness_rec:srv:rec", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
             store.save_setting(key, "x").unwrap();
         }
         store.save_setting("theme", "dark").unwrap();
@@ -10321,7 +11903,7 @@ mod tests {
         assert!(store.load_olm_read_marks().unwrap().is_empty());
         assert!(store.load_live_frame_nonces(0, i64::MAX).unwrap().is_empty());
         assert!(store.load_mls_identity().unwrap().is_none(), "the old device's MLS identity stayed");
-        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
+        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "restore_witness:srv", "restore_witness_cp:srv:cp", "restore_witness_rec:srv:rec", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
             assert_eq!(store.load_setting(key).unwrap(), None, "{key} stayed");
         }
         assert_eq!(store.image_verdict("h", 1), None);
@@ -10372,7 +11954,7 @@ mod tests {
     fn call_records_never_reach_the_dm_message_readers() {
         let store = mem_store();
         let convo = "mira";
-        store.insert(convo, "hello", false, 1_000, None, None, Some("m1"), None, None, None, None).unwrap();
+        store.insert(convo, "hello", false, 1_000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let digest_before = store.dm_gap_digest(convo, 0, 10_000_000).unwrap();
 
         let mut incoming = call("c1", convo, 5_000, "missed");
@@ -10402,12 +11984,12 @@ mod tests {
         let store = mem_store();
         let convo = "friend_master";
         // Three messages WE sent to the friend, three the friend sent to us.
-        store.insert(convo, "mine 1", true, 100, None, None, Some("m1"), None, None, None, None).unwrap();
-        store.insert(convo, "theirs 1", false, 110, None, None, Some("t1"), None, None, None, None).unwrap();
-        store.insert(convo, "mine 2", true, 120, None, None, Some("m2"), None, None, None, None).unwrap();
-        store.insert(convo, "theirs 2", false, 130, None, None, Some("t2"), None, None, None, None).unwrap();
-        store.insert(convo, "mine 3", true, 140, None, None, Some("m3"), None, None, None, None).unwrap();
-        store.insert(convo, "theirs 3", false, 150, None, None, Some("t3"), None, None, None, None).unwrap();
+        store.insert(convo, "mine 1", true, 100, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "theirs 1", false, 110, None, None, Some("t1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "mine 2", true, 120, None, None, Some("m2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "theirs 2", false, 130, None, None, Some("t2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "mine 3", true, 140, None, None, Some("m3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "theirs 3", false, 150, None, None, Some("t3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         // Friend path (one-directional): only the messages WE sent.
         let friend = store.get_dm_messages_since(convo, 0, 200).unwrap();
@@ -10436,12 +12018,12 @@ mod tests {
     #[test]
     fn deleted_message_ids_names_only_hidden_rows() {
         let store = mem_store();
-        store.insert("friend", "dm kept", false, 100, None, None, Some("dk"), None, None, None, None).unwrap();
-        store.insert("friend", "dm gone", false, 101, None, None, Some("dg"), None, None, None, None).unwrap();
-        store.insert_channel_message("s", "c", "peer", "ch gone", false, 102, None, None, Some("cg"), None, None, None, None).unwrap();
-        store.insert_channel_message("s", "c", "peer", "ch synced", false, 103, None, None, Some("cs"), None, None, None, None).unwrap();
-        store.hide_dm_message("dg", 200, None, None).unwrap();
-        store.hide_channel_message("cg", 201, None, None).unwrap();
+        store.insert("friend", "dm kept", false, 100, None, None, Some("dk"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert("friend", "dm gone", false, 101, None, None, Some("dg"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("s", "c", "peer", "ch gone", false, 102, None, None, Some("cg"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("s", "c", "peer", "ch synced", false, 103, None, None, Some("cs"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.hide_dm_message("dg", 200, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap();
+        store.hide_channel_message("cg", 201, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_channel_message_hidden("cs", 202).unwrap();
 
         let asked: Vec<String> =
@@ -10454,11 +12036,11 @@ mod tests {
     #[test]
     fn deletion_proof_load_and_verified_setter_idempotency() {
         let store = mem_store();
-        store.insert_channel_message("s", "c", "peer", "msg a", false, 100, None, None, Some("ma"), None, None, None, None).unwrap();
-        store.insert_channel_message("s", "c", "peer", "msg b", false, 110, None, None, Some("mb"), None, None, None, None).unwrap();
+        store.insert_channel_message("s", "c", "peer", "msg a", false, 100, None, None, Some("ma"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("s", "c", "peer", "msg b", false, 110, None, None, Some("mb"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         // A local (real) delete stores the proof; the loader returns it.
-        store.hide_channel_message("ma", 200, Some("sig-a"), Some("pk-a")).unwrap();
+        store.hide_channel_message("ma", 200, Some("sig-a"), Some("pk-a"), crate::storage::messages::StampLimit::stored_now()).unwrap();
         assert_eq!(
             store.load_deletion_proof("ma"),
             Some((200, "sig-a".to_string(), "pk-a".to_string())),
@@ -10470,9 +12052,9 @@ mod tests {
 
         // Verified sync setter: hides + stores the proof ONCE — a re-apply
         // (sync overlap) must not add a second, competing evidence row.
-        store.insert("friend", "dm msg", false, 120, None, None, Some("md"), None, None, None, None).unwrap();
-        store.set_dm_message_hidden_verified("md", 220, "sig-d", "pk-d").unwrap();
-        store.set_dm_message_hidden_verified("md", 220, "sig-DIFFERENT", "pk-DIFFERENT").unwrap();
+        store.insert("friend", "dm msg", false, 120, None, None, Some("md"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.set_dm_message_hidden_verified("md", 220, "sig-d", "pk-d", crate::storage::messages::StampLimit::stored_now()).unwrap();
+        store.set_dm_message_hidden_verified("md", 220, "sig-DIFFERENT", "pk-DIFFERENT", crate::storage::messages::StampLimit::stored_now()).unwrap();
         assert_eq!(store.get_dm_message_hidden_at("md"), Some(220));
         assert_eq!(
             store.load_deletion_proof("md"),
@@ -10541,15 +12123,15 @@ mod tests {
     #[test]
     fn authz_an_older_edit_never_reverts_a_newer_one() {
         let store = mem_store();
-        store.insert("peer", "v1", false, 1_000, None, None, Some("m1"), None, None, None, None).unwrap();
-        assert!(store.edit_dm_message("m1", "v2", 2_000, None, None).unwrap());
-        assert!(store.edit_dm_message("m1", "v3", 3_000, None, None).unwrap());
+        store.insert("peer", "v1", false, 1_000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        assert!(store.edit_dm_message("m1", "v2", 2_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap());
+        assert!(store.edit_dm_message("m1", "v3", 3_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap());
         assert!(
-            !store.edit_dm_message("m1", "v2", 2_000, None, None).unwrap(),
+            !store.edit_dm_message("m1", "v2", 2_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap(),
             "HOL-SEC-039: a replayed older edit was applied",
         );
         assert_eq!(store.get_dm_message_sig_row("m1").unwrap().text, "v3");
-        assert!(store.edit_dm_message("m1", "v4", 4_000, None, None).unwrap());
+        assert!(store.edit_dm_message("m1", "v4", 4_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap());
     }
 
     /// Sync applies a batch inside one transaction, so an edit riding it must not
@@ -10557,15 +12139,15 @@ mod tests {
     #[test]
     fn an_edit_inside_an_open_batch_applies() {
         let store = mem_store();
-        store.insert("peer", "v1", false, 1_000, None, None, Some("m1"), None, None, None, None).unwrap();
-        store.insert_channel_message("s", "c", "peer", "c1", false, 1_000, None, None, Some("m2"), None, None, None, None).unwrap();
+        store.insert("peer", "v1", false, 1_000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert_channel_message("s", "c", "peer", "c1", false, 1_000, None, None, Some("m2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.begin_transaction().unwrap();
-        assert!(store.edit_dm_message("m1", "v2", 2_000, None, None).unwrap(), "a DM edit inside a batch");
-        assert!(store.edit_channel_message("m2", "c2", 2_000, None, None, None).unwrap(), "a channel edit inside a batch");
+        assert!(store.edit_dm_message("m1", "v2", 2_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap(), "a DM edit inside a batch");
+        assert!(store.edit_channel_message("m2", "c2", 2_000, None, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap(), "a channel edit inside a batch");
         store.commit_transaction().unwrap();
         assert_eq!(store.get_dm_message_sig_row("m1").unwrap().text, "v2");
         assert_eq!(store.get_channel_message_sig_row("m2").unwrap().text, "c2");
-        assert!(store.edit_dm_message("m1", "v3", 3_000, None, None).unwrap(), "and still on its own");
+        assert!(store.edit_dm_message("m1", "v3", 3_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap(), "and still on its own");
     }
 
     /// HOL-SEC-039 (B11). A reaction removal left nothing an add was checked
@@ -10579,17 +12161,17 @@ mod tests {
                 .get("m1")
                 .is_some_and(|r| !r.is_empty())
         };
-        assert!(store.add_reaction("m1", "👍", "bob", 1_000, None, None).unwrap());
-        store.remove_reaction("m1", "👍", "bob", 2_000, None, None).unwrap();
-        assert!(!store.add_reaction("m1", "👍", "bob", 1_000, None, None).unwrap());
+        assert!(store.add_reaction("m1", "👍", "bob", 1_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap().landed());
+        store.remove_reaction("m1", "👍", "bob", 2_000, None, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap();
+        assert!(!store.add_reaction("m1", "👍", "bob", 1_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap().landed());
         assert!(!has(&store), "HOL-SEC-039: a replayed add resurrected a removed reaction");
 
         let reordered = mem_store();
-        reordered.remove_reaction("m1", "👍", "bob", 2_000, None, None).unwrap();
-        reordered.add_reaction("m1", "👍", "bob", 1_000, None, None).unwrap();
+        reordered.remove_reaction("m1", "👍", "bob", 2_000, None, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap();
+        reordered.add_reaction("m1", "👍", "bob", 1_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap().landed();
         assert!(!has(&reordered), "HOL-SEC-039: an add delivered after its removal landed");
 
-        assert!(store.add_reaction("m1", "👍", "bob", 3_000, None, None).unwrap(), "a later re-add counts");
+        assert!(store.add_reaction("m1", "👍", "bob", 3_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap().landed(), "a later re-add counts");
     }
 
     /// A29 (B11). A removal deleted the reaction whatever its time, so a replayed
@@ -10603,16 +12185,17 @@ mod tests {
                 .get("m1")
                 .is_some_and(|r| !r.is_empty())
         };
-        assert!(store.add_reaction("m1", "👍", "bob", 1_000, None, None).unwrap());
-        assert!(store.remove_reaction("m1", "👍", "bob", 2_000, None, None).unwrap());
-        assert!(store.add_reaction("m1", "👍", "bob", 3_000, None, None).unwrap());
-        assert!(!store.remove_reaction("m1", "👍", "bob", 2_000, None, None).unwrap());
+        assert!(store.add_reaction("m1", "👍", "bob", 1_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap().landed());
+        assert!(store.remove_reaction("m1", "👍", "bob", 2_000, None, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap());
+        assert!(store.add_reaction("m1", "👍", "bob", 3_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap().landed());
+        assert!(!store.remove_reaction("m1", "👍", "bob", 2_000, None, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap());
         assert!(has(&store), "a replayed older unreaction removed a later re-add");
-        assert!(store.remove_reaction("m1", "👍", "bob", 3_000, None, None).unwrap(), "a tie goes to the removal");
+        assert!(store.remove_reaction("m1", "👍", "bob", 3_000, None, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap(), "a tie goes to the removal");
 
         // Our own next change outranks a row a sibling stamped ahead of our clock.
-        store.add_reaction("m2", "👍", "me", i64::MAX / 2, None, None).unwrap();
-        assert!(store.next_reaction_stamp("m2", "👍", "me") > i64::MAX / 2);
+        let ahead = crate::node::frame_auth::now_ms() + 5 * 60_000;
+        assert!(store.add_reaction("m2", "👍", "me", ahead, None, None, StampLimit::stored_now()).unwrap().landed());
+        assert!(store.next_reaction_stamp("m2", "👍", "me") > ahead);
     }
 
     /// A29 (B11). A card re-signs its row with the message's own time, so nothing
@@ -10620,10 +12203,10 @@ mod tests {
     #[test]
     fn authz_an_older_card_never_replaces_a_newer_one() {
         let store = mem_store();
-        store.insert("peer", "see https://a", false, 1_000, None, None, Some("m1"), None, None, None, None).unwrap();
+        store.insert("peer", "see https://a", false, 1_000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let card = |title: &str| format!(r#"{{"url":"https://a","title":"{title}"}}"#);
         let title = || store.get_dm_message_sig_row("m1").unwrap().link_preview.map(|c| c.title);
-        let set = |t: &str, at: Option<i64>| store.update_link_preview_and_sig("m1", Some(&card(t)), None, None, at).unwrap();
+        let set = |t: &str, at: Option<i64>| store.update_link_preview_and_sig("m1", Some(&card(t)), None, None, at, StampLimit::stored_now()).unwrap();
 
         assert!(set("A", Some(2_000)));
         assert!(set("B", Some(3_000)));
@@ -10631,7 +12214,7 @@ mod tests {
         assert_eq!(title().as_deref(), Some("B"));
 
         // A card sealed before the row's last edit belongs to an earlier version of it.
-        assert!(store.edit_dm_message("m1", "see https://a again", 5_000, None, None).unwrap());
+        assert!(store.edit_dm_message("m1", "see https://a again", 5_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap());
         assert!(!set("C", Some(4_000)), "a card from before the edit was applied");
         assert!(set("D", Some(6_000)));
 
@@ -10695,8 +12278,8 @@ mod tests {
         let store = mem_store();
         let convo = "friend_master";
         // Our latest OUTGOING is newer than the latest INCOMING.
-        store.insert(convo, "theirs", false, 100, None, None, Some("t1"), None, None, None, None).unwrap();
-        store.insert(convo, "mine newer", true, 200, None, None, Some("m1"), None, None, None, None).unwrap();
+        store.insert(convo, "theirs", false, 100, None, None, Some("t1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(convo, "mine newer", true, 200, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         // is_mine=0-only high-water stops at the incoming message.
         assert_eq!(store.get_latest_dm_timestamp(convo).unwrap(), Some(100));
@@ -10713,11 +12296,11 @@ mod tests {
         let day = DAY_MS;
         let since = 10 * day;
         for store in [&full, &partial] {
-            store.insert(convo, "day2", true, 2 * day + 5, None, None, Some("a"), None, None, None, None).unwrap();
-            store.insert(convo, "day3 theirs", false, 3 * day + 5, None, None, Some("b"), None, None, None, None).unwrap();
-            store.insert(convo, "newest", false, since + 5, None, None, Some("z"), None, None, None, None).unwrap();
+            store.insert(convo, "day2", true, 2 * day + 5, None, None, Some("a"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+            store.insert(convo, "day3 theirs", false, 3 * day + 5, None, None, Some("b"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+            store.insert(convo, "newest", false, since + 5, None, None, Some("z"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
-        full.insert(convo, "day3 missed", true, 3 * day + 9, None, None, Some("c"), None, None, None, None).unwrap();
+        full.insert(convo, "day3 missed", true, 3 * day + 9, None, None, Some("c"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         let theirs = partial.dm_gap_digest(convo, day, since).unwrap();
         assert_eq!(theirs.days.len(), 2, "one entry per non-empty day");
@@ -10750,8 +12333,8 @@ mod tests {
     fn gap_digest_wider_than_the_window_is_ignored() {
         let store = mem_store();
         let convo = "friend_master";
-        store.insert(convo, "old", true, DAY_MS, None, None, Some("a"), None, None, None, None).unwrap();
-        let empty = |from, until| crate::node::types::GapDigest { from, until, days: Vec::new() };
+        store.insert(convo, "old", true, DAY_MS, None, None, Some("a"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        let empty = |from, until| crate::node::types::GapDigest { rows_from: None, from, until, days: Vec::new() };
         let too_wide = empty(0, SYNC_GAP_MAX_SPAN_MS + 2 * DAY_MS);
         assert!(store.get_dm_gap_messages(convo, &too_wide, false, 200).unwrap().is_empty());
         assert!(store.get_dm_gap_messages(convo, &empty(5, 5), false, 200).unwrap().is_empty());
@@ -10769,10 +12352,10 @@ mod tests {
         let (full, partial) = (mem_store(), mem_store());
         let newest = 10 * DAY_MS;
         for store in [&full, &partial] {
-            store.insert_channel_message("s", "c", "alice", "early", false, 2 * DAY_MS, None, None, Some("e"), None, None, None, None).unwrap();
-            store.insert_channel_message("s", "c", "bob", "newest", false, newest, None, None, Some("n"), None, None, None, None).unwrap();
+            store.insert_channel_message("s", "c", "alice", "early", false, 2 * DAY_MS, None, None, Some("e"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+            store.insert_channel_message("s", "c", "bob", "newest", false, newest, None, None, Some("n"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         }
-        full.insert_channel_message("s", "c", "alice", "missed", false, 3 * DAY_MS, None, None, Some("m"), None, None, None, None).unwrap();
+        full.insert_channel_message("s", "c", "alice", "missed", false, 3 * DAY_MS, None, None, Some("m"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
 
         let theirs = partial.channel_gap_anchor("s", "c").expect("history behind the newest row");
         assert_eq!(theirs.until, newest - SYNC_LOOKBACK_MS);
@@ -10800,7 +12383,7 @@ mod tests {
         // True send order: P1,P2,P3 then A1,A2,A3 — strictly increasing order_us.
         let send = |sender: &str, text: &str, mid: &str, ous: i64| {
             store.insert_channel_message(sid, cid, sender, text, false, ms,
-                None, None, Some(mid), None, None, Some(ous), None).unwrap();
+                None, None, Some(mid), None, None, Some(ous), None, crate::storage::messages::RowV4::NONE).unwrap();
         };
         send(pixel, "P1", "p1", ms * 1000 + 10);
         send(pixel, "P2", "p2", ms * 1000 + 20);
@@ -10831,7 +12414,7 @@ mod tests {
         let dm = |first: &str, second: &str| {
             let store = mem_store();
             for mid in [first, second] {
-                store.insert("peer", mid, false, ms, None, None, Some(mid), None, None, Some(ous), None).unwrap();
+                store.insert("peer", mid, false, ms, None, None, Some(mid), None, None, Some(ous), None, crate::storage::messages::RowV4::NONE).unwrap();
             }
             store.load_for_peer("peer", 10).unwrap().into_iter().map(|m| m.text).collect::<Vec<_>>()
         };
@@ -10839,7 +12422,7 @@ mod tests {
         let channel = |first: &str, second: &str| {
             let store = mem_store();
             for mid in [first, second] {
-                store.insert_channel_message("s", "c", "master", mid, false, ms, None, None, Some(mid), None, None, Some(ous), None).unwrap();
+                store.insert_channel_message("s", "c", "master", mid, false, ms, None, None, Some(mid), None, None, Some(ous), None, crate::storage::messages::RowV4::NONE).unwrap();
             }
             store.load_channel_messages("s", "c", 10).unwrap().into_iter().map(|m| m.text).collect::<Vec<_>>()
         };
@@ -10854,9 +12437,9 @@ mod tests {
         let (sid, cid) = ("s1", "c1");
         // Distinct timestamps, NULL order_us (legacy rows) → ordered by timestamp.
         store.insert_channel_message(sid, cid, "x", "first", false, 100,
-            None, None, Some("m1"), None, None, None, None).unwrap();
+            None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "y", "second", false, 200,
-            None, None, Some("m2"), None, None, None, None).unwrap();
+            None, None, Some("m2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let order: Vec<String> = store
             .load_channel_messages(sid, cid, 100)
             .unwrap()
@@ -10875,13 +12458,13 @@ mod tests {
 
         // DM: seen row at ts=1000.
         let peer = "friend_master";
-        store.insert(peer, "seen", false, 1000, None, None, Some("seen"), None, None, None, None).unwrap();
+        store.insert(peer, "seen", false, 1000, None, None, Some("seen"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         // Same-ms burst sibling (higher rowid, same millisecond) — NOT unread.
-        store.insert(peer, "same-ms", false, 1000, None, None, Some("m2"), None, None, None, None).unwrap();
+        store.insert(peer, "same-ms", false, 1000, None, None, Some("m2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         // Sync backfill: OLDER timestamp, higher rowid — NOT unread.
-        store.insert(peer, "backfill", false, 500, None, None, Some("m3"), None, None, None, None).unwrap();
+        store.insert(peer, "backfill", false, 500, None, None, Some("m3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         // Genuinely newer — unread.
-        store.insert(peer, "newer", false, 2000, None, None, Some("m4"), None, None, None, None).unwrap();
+        store.insert(peer, "newer", false, 2000, None, None, Some("m4"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_dm(peer, "seen"), 1, "only the strictly-newer message is unread");
         // Missing seen row → 0, never count-everything.
         assert_eq!(store.count_unread_dm(peer, "no-such-mid"), 0);
@@ -10889,13 +12472,13 @@ mod tests {
         // Channel: same shape.
         let (sid, cid) = ("s-unread", "c-unread");
         store.insert_channel_message(sid, cid, "al", "seen", false, 1000,
-            None, None, Some("ch-seen"), None, None, None, None).unwrap();
+            None, None, Some("ch-seen"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "same-ms", false, 1000,
-            None, None, Some("ch2"), None, None, None, None).unwrap();
+            None, None, Some("ch2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "backfill", false, 500,
-            None, None, Some("ch3"), None, None, None, None).unwrap();
+            None, None, Some("ch3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "newer", false, 2000,
-            None, None, Some("ch4"), None, None, None, None).unwrap();
+            None, None, Some("ch4"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_channel(sid, cid, "ch-seen"), 1);
         assert_eq!(store.count_unread_channel(sid, cid, "gone"), 0);
         let (total, _) = store.count_unread_channel_with_mentions(sid, cid, Some("ch-seen"), &[]);
@@ -10908,10 +12491,10 @@ mod tests {
     fn own_message_floors_unread_counts() {
         let store = mem_store();
         let peer = "friend_master";
-        store.insert(peer, "theirs-old", false, 1000, None, None, Some("t1"), None, None, None, None).unwrap();
-        store.insert(peer, "theirs-2", false, 1500, None, None, Some("t2"), None, None, None, None).unwrap();
-        store.insert(peer, "mine", true, 2000, None, None, Some("m1"), None, None, None, None).unwrap();
-        store.insert(peer, "theirs-new", false, 3000, None, None, Some("t3"), None, None, None, None).unwrap();
+        store.insert(peer, "theirs-old", false, 1000, None, None, Some("t1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "theirs-2", false, 1500, None, None, Some("t2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "mine", true, 2000, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "theirs-new", false, 3000, None, None, Some("t3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         // Pointer at the oldest row, yet only the message after our reply counts.
         assert_eq!(store.count_unread_dm(peer, "t1"), 1);
         // Never opened on this device: same floor.
@@ -10919,11 +12502,11 @@ mod tests {
 
         let (sid, cid) = ("s-floor", "c-floor");
         store.insert_channel_message(sid, cid, "al", "theirs", false, 1000,
-            None, None, Some("c1"), None, None, None, None).unwrap();
+            None, None, Some("c1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "me", "mine", true, 2000,
-            None, None, Some("c2"), None, None, None, None).unwrap();
+            None, None, Some("c2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "@everyone later", false, 3000,
-            None, None, Some("c3"), None, None, None, None).unwrap();
+            None, None, Some("c3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_channel(sid, cid, "c1"), 1);
         assert_eq!(store.count_all_unread_channel(sid, cid), 1);
         let (total, mentions) = store.count_unread_channel_with_mentions(
@@ -10939,9 +12522,9 @@ mod tests {
     fn remote_read_marker_advances_by_time_and_never_regresses() {
         let store = mem_store();
         let peer = "friend_master";
-        store.insert(peer, "a", false, 1000, None, None, Some("d1"), None, None, None, None).unwrap();
-        store.insert(peer, "b", false, 2000, None, None, Some("d2"), None, None, None, None).unwrap();
-        store.insert(peer, "c", false, 3000, None, None, Some("d3"), None, None, None, None).unwrap();
+        store.insert(peer, "a", false, 1000, None, None, Some("d1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "b", false, 2000, None, None, Some("d2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert(peer, "c", false, 3000, None, None, Some("d3"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let key = format!("dm:{peer}");
 
         // The sibling read a row we do not hold (ts 2500): the newest row at or
@@ -10956,23 +12539,23 @@ mod tests {
         // Forward again: the pointer lands on the newest row, the mark keeps 9000
         // so a row backfilled later at 4000 stays read.
         assert_eq!(store.apply_remote_read_marker(&key, 9000).unwrap(), Some("d3".into()));
-        store.insert(peer, "late", false, 4000, None, None, Some("d4"), None, None, None, None).unwrap();
+        store.insert(peer, "late", false, 4000, None, None, Some("d4"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_dm(peer, "d3"), 0);
         assert_eq!(store.read_marker_floor(&key), Some(9000));
-        store.insert(peer, "after", false, 9500, None, None, Some("d5"), None, None, None, None).unwrap();
+        store.insert(peer, "after", false, 9500, None, None, Some("d5"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_dm(peer, "d3"), 1);
         // Earlier than every local row and no pointer yet: the mark alone is
         // kept, and the count without a pointer floors on it.
         assert_eq!(store.apply_remote_read_marker("dm:nobody", 5).unwrap(), Some(String::new()));
-        store.insert("nobody", "x", false, 3, None, None, Some("n1"), None, None, None, None).unwrap();
-        store.insert("nobody", "y", false, 8, None, None, Some("n2"), None, None, None, None).unwrap();
+        store.insert("nobody", "x", false, 3, None, None, Some("n1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert("nobody", "y", false, 8, None, None, Some("n2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_all_unread_dm("nobody"), 1);
 
         let (sid, cid) = ("s-rm", "c-rm");
         store.insert_channel_message(sid, cid, "al", "x", false, 100,
-            None, None, Some("k1"), None, None, None, None).unwrap();
+            None, None, Some("k1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.insert_channel_message(sid, cid, "al", "y", false, 200,
-            None, None, Some("k2"), None, None, None, None).unwrap();
+            None, None, Some("k2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         let ch_key = format!("ch:{sid}:{cid}");
         assert_eq!(store.apply_remote_read_marker(&ch_key, 150).unwrap(), Some("k1".into()));
         assert!(store.apply_remote_read_marker("bogus:key", 1).is_err());
@@ -11177,7 +12760,7 @@ mod tests {
         let store = mem_store();
         for (fid, mid, ts) in [("f1", "m1", 1000), ("f2", "m2", 2000), ("f3", "m3", 3000)] {
             store
-                .insert("alice", "[file:x]", false, ts, None, None, Some(mid), None, Some(fid), None, None)
+                .insert("alice", "[file:x]", false, ts, None, None, Some(mid), None, Some(fid), None, None, crate::storage::messages::RowV4::NONE)
                 .unwrap();
             // created_at is deliberately identical and far in the future.
             insert_media_row(&store, fid, "dm", "alice", "png", true, 9999, Some(mid), true);
@@ -11203,17 +12786,17 @@ mod tests {
     fn media_list_excludes_files_of_hidden_messages() {
         let store = mem_store();
         store
-            .insert("alice", "[file:x]", false, 1000, None, None, Some("m_gone"), None, Some("f_gone"), None, None)
+            .insert("alice", "[file:x]", false, 1000, None, None, Some("m_gone"), None, Some("f_gone"), None, None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         store
-            .insert("alice", "[file:x]", false, 1100, None, None, Some("m_ok"), None, Some("f_ok"), None, None)
+            .insert("alice", "[file:x]", false, 1100, None, None, Some("m_ok"), None, Some("f_ok"), None, None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         insert_media_row(&store, "f_gone", "dm", "alice", "png", true, 1000, Some("m_gone"), true);
         insert_media_row(&store, "f_ok", "dm", "alice", "png", true, 1100, Some("m_ok"), true);
         store.set_dm_message_hidden("m_gone", 5000).unwrap();
 
         store
-            .insert_channel_message("s1", "c1", "sender", "[file:x]", false, 1200, None, None, Some("cm_gone"), None, Some("f_ch"), None, None)
+            .insert_channel_message("s1", "c1", "sender", "[file:x]", false, 1200, None, None, Some("cm_gone"), None, Some("f_ch"), None, None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         insert_media_row(&store, "f_ch", "channel", "s1:c1", "png", true, 1200, Some("cm_gone"), true);
         store.set_channel_message_hidden("cm_gone", 5000).unwrap();
@@ -11314,7 +12897,7 @@ mod fs_review_tests {
     const TS: i64 = 1_791_548_513_366;
 
     fn extras(mid: &str) -> SignedExtras<'_> {
-        SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: None, lp_digest: None, album: None }
+        SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: None, lp_digest: None, album: None, blob_pin: None, ext: None }
     }
 
     fn store() -> MessageStore {
@@ -11327,10 +12910,10 @@ mod fs_review_tests {
     fn a_same_millisecond_dm_is_never_reconciled_onto_another_message() {
         let store = store();
         store
-            .insert("friend", "dm burst-1", false, TS, Some("sig1"), Some("pk"), Some("burst-1"), None, Some("file-1"), None, None)
+            .insert("friend", "dm burst-1", false, TS, Some("sig1"), Some("pk"), Some("burst-1"), None, Some("file-1"), None, None, crate::storage::messages::RowV4::NONE)
             .expect("first DM");
         let merged = store
-            .reconcile_dm_by_timestamp("friend", false, "dm burst-2", TS, None, Some("sig2"), Some("pk"), &extras("burst-2"))
+            .reconcile_dm_by_timestamp("", "friend", false, "dm burst-2", TS, None, Some("sig2"), Some("pk"), &extras("burst-2"))
             .expect("reconcile");
         assert!(store.dm_message_exists("burst-1"), "the first DM was overwritten by a different message");
         assert!(!merged, "a distinct same-millisecond DM was reconciled into another message's row");
@@ -11342,7 +12925,7 @@ mod fs_review_tests {
     fn a_row_without_a_mid_takes_its_synced_copy_whole() {
         let store = store();
         store
-            .insert("friend", "hello", false, TS, Some("old-sig"), Some("pk"), None, Some("stale-reply"), Some("stale-file"), None, None)
+            .insert("friend", "hello", false, TS, Some("old-sig"), Some("pk"), None, Some("stale-reply"), Some("stale-file"), None, None, crate::storage::messages::RowV4::NONE)
             .expect("legacy DM");
         let item = SignedExtras {
             mid: Some("m-1"),
@@ -11350,10 +12933,10 @@ mod fs_review_tests {
             file_id: Some("file-1"),
             order_us: Some(TS * 1000 + 7),
             lp_digest: None,
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let merged = store
-            .reconcile_dm_by_timestamp("friend", false, "hello", TS, None, Some("sig"), Some("pk"), &item)
+            .reconcile_dm_by_timestamp("", "friend", false, "hello", TS, None, Some("sig"), Some("pk"), &item)
             .expect("reconcile");
         assert!(merged, "the mid-less row must take its synced copy instead of a duplicate");
         let rows = store.load_all_dm_messages("friend").expect("rows");
@@ -11373,16 +12956,16 @@ mod fs_review_tests {
     fn a_synced_dm_never_reconciles_onto_a_row_of_the_other_direction() {
         let store = store();
         store
-            .insert("friend", "theirs", false, TS, Some("sig-a"), Some("pk-a"), None, None, None, None, None)
+            .insert("friend", "theirs", false, TS, Some("sig-a"), Some("pk-a"), None, None, None, None, None, crate::storage::messages::RowV4::NONE)
             .expect("their DM");
         store
-            .insert("friend", "ours", true, TS + 1, Some("sig-b"), Some("pk-b"), None, None, None, None, None)
+            .insert("friend", "ours", true, TS + 1, Some("sig-b"), Some("pk-b"), None, None, None, None, None, crate::storage::messages::RowV4::NONE)
             .expect("our DM");
         let ours_onto_theirs = store
-            .reconcile_dm_by_timestamp("friend", true, "mine", TS, None, Some("sig"), Some("pk"), &extras("m-ours"))
+            .reconcile_dm_by_timestamp("", "friend", true, "mine", TS, None, Some("sig"), Some("pk"), &extras("m-ours"))
             .expect("reconcile");
         let theirs_onto_ours = store
-            .reconcile_dm_by_timestamp("friend", false, "yours", TS + 1, None, Some("sig"), Some("pk"), &extras("m-theirs"))
+            .reconcile_dm_by_timestamp("", "friend", false, "yours", TS + 1, None, Some("sig"), Some("pk"), &extras("m-theirs"))
             .expect("reconcile");
         assert!(!ours_onto_theirs && !theirs_onto_ours, "a reconcile crossed directions");
         let texts: Vec<String> = store.load_all_dm_messages("friend").expect("rows").into_iter().map(|m| m.text).collect();
@@ -11762,7 +13345,7 @@ mod g13w3_sync_cost {
             let sender = if quiet { format!("quiet{}", rng.below(5)) } else { format!("author{:03}", rng.below(senders)) };
             let order_us = ts * 1000 + rng.below(1000) as i64;
             store
-                .insert_channel_message("srv", "ch", &sender, &format!("post {i}"), false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(order_us), None)
+                .insert_channel_message("srv", "ch", &sender, &format!("post {i}"), false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(order_us), None, crate::storage::messages::RowV4::NONE)
                 .unwrap();
         }
         store.commit_transaction().unwrap();
@@ -12048,7 +13631,7 @@ mod w2c_storage {
 
     fn post(store: &MessageStore, ch: &str, sender: &str, ts: i64, text: &str, mid: &str) -> usize {
         store
-            .insert_channel_message("srv", ch, sender, text, false, ts, None, None, Some(mid), None, None, None, None)
+            .insert_channel_message("srv", ch, sender, text, false, ts, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE)
             .unwrap()
     }
 
@@ -12126,8 +13709,134 @@ mod w2c_storage {
         assert_eq!(post(&store, "ch", "alice", 1_000, "first", "m1"), 1);
         assert_eq!(post(&store, "ch", "alice", 1_000, "edited copy", "m1"), 0, "a second row took the same id");
         assert_eq!(post(&store, "other", "alice", 5_000, "elsewhere", "m1"), 0, "a second row took the same id");
-        let legacy = |ts: i64| store.insert_channel_message("srv", "ch", "x", "no id", false, ts, None, None, None, None, None, None, None).unwrap();
-        assert_eq!((legacy(1), legacy(1)), (1, 1), "rows without an id are not keyed");
+    }
+
+    /// HOL-SEC-241 at the store: a channel row needs an id the unique index keys, so a
+    /// post without one (or with one no honest client mints) is never stored, however
+    /// often it is handed in. Every path inserts through here; the paths also refuse it
+    /// first (`fetch::tests::a_channel_post_without_a_message_id_is_stored_by_no_path`).
+    #[test]
+    fn sec241_the_store_takes_no_channel_row_without_a_well_formed_id() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = file_store(tmp.path());
+        let insert = |mid: Option<&str>| {
+            store.insert_channel_message_judged("srv", "ch", "x", "no id", false, 1, None, None, mid, None, None, None, None, crate::storage::messages::RowV4::NONE)
+        };
+        let too_long = "a".repeat(65);
+        for mid in [None, Some(""), Some("has space"), Some("m:1"), Some(too_long.as_str())] {
+            assert!(insert(mid).is_err(), "the store took a channel row keyed {mid:?}");
+            assert!(insert(mid).is_err(), "the store took a second channel row keyed {mid:?}");
+        }
+        assert_eq!(store.count_channel_messages("srv", "ch"), 0);
+        assert_eq!(insert(Some("0123456789abcdef0123456789abcdef")), Ok(ChannelInsert::Stored), "control: an honest id is stored");
+    }
+
+    /// HOL-SEC-241: an id-less row a holder already keeps (a legacy one, or a copy taken
+    /// before the fix) rides no ascending page, since an older client stores every copy
+    /// it is served; and the copies collapse to one row, once per database.
+    #[test]
+    fn sec241_id_less_rows_ride_no_page_and_their_copies_collapse_once() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = file_store(tmp.path());
+        let plant = |cid: &str, sender: &str, ts: i64, text: &str| {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp) VALUES ('srv', ?1, ?2, ?3, 0, ?4)",
+                    params![cid, sender, text, ts],
+                )
+                .unwrap();
+        };
+        for _ in 0..3 {
+            plant("ch", "x", 2_000, "copied");
+        }
+        plant("ch", "x", 2_000, "another post");
+        assert_eq!(post(&store, "ch", "alice", 3_000, "keyed", "m1"), 1);
+        let ids = |rows: Vec<StoredChannelMessage>| rows.into_iter().map(|m| m.message_id).collect::<Vec<_>>();
+        let keyed = |mid: &str| vec![Some(mid.to_string())];
+        assert_eq!(ids(store.get_channel_messages_since("srv", "ch", 0, 200).unwrap()), keyed("m1"), "an id-less row rode a page");
+        // x went quiet before alice posted, so x's rows come by the per-sender early read.
+        let marks: HashMap<String, i64> = [("x".to_string(), 0), ("alice".to_string(), 0)].into();
+        assert_eq!(ids(store.get_channel_messages_since_per_sender("srv", "ch", &marks, 200).unwrap()), keyed("m1"), "an id-less row rode a per-sender early read");
+        // One sender alone: its rows come by the timestamp pass.
+        assert_eq!(post(&store, "ch2", "x", 1_000, "keyed", "m2"), 1);
+        plant("ch2", "x", 2_000, "copied");
+        let marks: HashMap<String, i64> = [("x".to_string(), 0)].into();
+        assert_eq!(ids(store.get_channel_messages_since_per_sender("srv", "ch2", &marks, 200).unwrap()), keyed("m2"), "an id-less row rode a per-sender pass");
+
+        assert_eq!(store.count_channel_messages("srv", "ch"), 5);
+        assert!(MessageStore::collapse_id_less_channel_copies(&store.conn).unwrap());
+        assert_eq!(store.count_channel_messages("srv", "ch"), 3, "one row per id-less post and the keyed one");
+        assert_eq!(store.count_channel_messages("srv", "ch2"), 2);
+        plant("ch", "x", 2_000, "copied");
+        assert!(!MessageStore::collapse_id_less_channel_copies(&store.conn).unwrap(), "the collapse ran twice");
+        assert_eq!(store.count_channel_messages("srv", "ch"), 4);
+    }
+
+    /// HOL-SEC-241: a held row with an EMPTY id (a pre-fix copy a modified client sent; the
+    /// unique index keys it, so at most one) is served, digested and counted by no read
+    /// another device gets: one predicate with the ingest rule, which refuses it.
+    #[test]
+    fn sec241_a_held_empty_id_rides_no_page_digest_or_count() {
+        fn plant(store: &MessageStore, cid: &str, sender: &str, ts: i64, mid: &str) {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('srv', ?1, ?2, 'text', 0, ?3, ?4)",
+                    params![cid, sender, ts, mid],
+                )
+                .unwrap();
+        }
+        let mem = || MessageStore::open(":memory:", KEY).unwrap();
+        let ids = |rows: Vec<StoredChannelMessage>| rows.into_iter().map(|m| m.message_id).collect::<Vec<_>>();
+        let keyed = |mid: &str| vec![Some(mid.to_string())];
+
+        // x went quiet before alice posted: x's rows come by the per-sender early read.
+        let early = mem();
+        plant(&early, "ch", "x", 2_000, "");
+        plant(&early, "ch", "alice", 3_000, "m1");
+        let marks: HashMap<String, i64> = [("x".to_string(), 0), ("alice".to_string(), 0)].into();
+        assert_eq!(ids(early.get_channel_messages_since("srv", "ch", 0, 200).unwrap()), keyed("m1"), "an empty id rode a page");
+        assert_eq!(ids(early.get_channel_messages_since_per_sender("srv", "ch", &marks, 200).unwrap()), keyed("m1"), "an empty id rode a per-sender early read");
+        let page = early.channel_page_before("srv", "ch", 0, None, 10, usize::MAX, &|_: &StoredChannelMessage| 1).unwrap();
+        assert_eq!(ids(page.rows), keyed("m1"), "an empty id rode a newest-first page");
+        assert_eq!(early.count_channel_messages_since("srv", "ch", 0).unwrap(), 1, "an empty id counted toward a page");
+        assert_eq!(early.count_channel_messages_since_per_sender("srv", "ch", &marks).unwrap(), 1, "an empty id counted toward a per-sender page");
+
+        // One sender alone: its rows come by the timestamp pass.
+        let pass = mem();
+        plant(&pass, "ch", "x", 1_000, "m2");
+        plant(&pass, "ch", "x", 2_000, "");
+        let marks: HashMap<String, i64> = [("x".to_string(), 0)].into();
+        assert_eq!(ids(pass.get_channel_messages_since_per_sender("srv", "ch", &marks, 200).unwrap()), keyed("m2"), "an empty id rode a per-sender pass");
+
+        // Gap digests: both holders keep e (day 2), k (day 3) and n (newest); one also
+        // keeps the empty id on day 3, which must not make day 3 read as different.
+        let newest = 10 * DAY_MS;
+        let pair = || {
+            let (a, b) = (mem(), mem());
+            for s in [&a, &b] {
+                plant(s, "ch", "alice", 2 * DAY_MS, "e");
+                plant(s, "ch", "alice", 3 * DAY_MS, "k");
+                plant(s, "ch", "bob", newest, "n");
+            }
+            (a, b)
+        };
+        let served = |holder: &MessageStore, asker: &MessageStore| {
+            let theirs = asker.channel_gap_anchor("srv", "ch").expect("history behind the newest row");
+            ids(holder.get_channel_gap_messages("srv", "ch", &theirs, 200).unwrap())
+        };
+        let (holder, asker) = pair();
+        plant(&asker, "ch", "x", 3 * DAY_MS + 1, "");
+        assert_eq!(served(&holder, &asker), Vec::<Option<String>>::new(), "the asker's empty id made a day differ");
+        let (holder, asker) = pair();
+        plant(&holder, "ch", "x", 3 * DAY_MS + 1, "");
+        assert_eq!(served(&holder, &asker), Vec::<Option<String>>::new(), "the holder's empty id made a day differ");
+        // A day that does differ serves its keyed rows only.
+        let (holder, asker) = pair();
+        plant(&holder, "ch", "x", 3 * DAY_MS + 1, "");
+        plant(&holder, "ch", "carol", 3 * DAY_MS + 2, "g");
+        assert_eq!(served(&holder, &asker), vec![Some("k".to_string()), Some("g".to_string())], "an empty id rode a gap page");
     }
 
     /// The sync watermarks read each sender's first and last row by index seeks, on a
@@ -12326,9 +14035,9 @@ mod w2c_storage {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let store = file_store(tmp.path());
         post(&store, "ch", "alice", 1_000, "with a file", "cm1");
-        store.insert("friend", "a dm", false, 1_000, None, None, Some("dm1"), None, None, None, None).unwrap();
-        assert!(store.add_reaction("cm1", "+1", "bob", 1_100, None, None).unwrap());
-        assert!(store.add_reaction("dm1", "+1", "friend", 1_100, None, None).unwrap());
+        store.insert("friend", "a dm", false, 1_000, None, None, Some("dm1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        assert!(store.add_reaction("cm1", "+1", "bob", 1_100, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap().landed());
+        assert!(store.add_reaction("dm1", "+1", "friend", 1_100, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap().landed());
         store
             .conn
             .execute_batch(
@@ -12403,7 +14112,7 @@ mod w2c_storage {
                 let mid = format!("{:08x}-0000-4000-8000-{:012x}", i, i);
                 let text = format!("message {i} with an ordinary amount of text in it, about a line long");
                 store
-                    .insert_channel_message("srv", &format!("ch{}", i % 8), &format!("12D3KooWsender{:04}", i % 300), &text, false, 1_700_000_000_000 + i * 1_000, Some(&"s".repeat(88)), Some(&"p".repeat(60)), Some(&mid), None, None, None, None)
+                    .insert_channel_message("srv", &format!("ch{}", i % 8), &format!("12D3KooWsender{:04}", i % 300), &text, false, 1_700_000_000_000 + i * 1_000, Some(&"s".repeat(88)), Some(&"p".repeat(60)), Some(&mid), None, None, None, None, crate::storage::messages::RowV4::NONE)
                     .unwrap();
                 store.conn.execute("UPDATE channel_messages SET link_preview_json = ?1 WHERE message_id = ?2", params![card, mid]).unwrap();
             }
@@ -12470,7 +14179,7 @@ mod w2c_review_cases {
 
     fn post(store: &MessageStore, sender: &str, ts: i64, text: &str, mid: &str) -> usize {
         store
-            .insert_channel_message("srv", "ch", sender, text, false, ts, None, None, Some(mid), None, None, None, None)
+            .insert_channel_message("srv", "ch", sender, text, false, ts, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE)
             .unwrap()
     }
 
@@ -12521,15 +14230,13 @@ mod w2c_review_cases {
         .unwrap();
         assert_eq!(post(&j, "xavier", 100, "never held by J", "x1"), 0);
         assert_eq!(post(&j, "xavier", 200, "never held by J", "x2"), 0);
-        let end = crate::node::sync_handler::ChannelPageEnd::of(&served).unwrap();
-        let ask = crate::node::sync_handler::channel_next_page_request(&j, "srv", "ch", end, None);
-        let crate::node::types::HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, .. } = ask else {
+        let end = crate::node::sync_handler::asc_page_end(&served, false).unwrap();
+        let ask = crate::node::sync_handler::channel_next_page_request(&j, "srv", "ch", end, 1, false);
+        let crate::node::types::HavenMessage::ChannelSyncRequest { sender_timestamps, .. } = &ask else {
             panic!("a channel ask")
         };
-        let (env, _) = crate::node::sync_handler::build_channel_sync_batch(
-            &o, "srv", "ch", since_timestamp, &sender_timestamps, gap.as_ref(), false, None,
-        )
-        .unwrap();
+        let sender_timestamps = sender_timestamps.clone();
+        let env = crate::node::sync_handler::answer_request(&o, &ask);
         let crate::node::types::MessageEnvelope::ChannelSyncBatch { messages, .. } = env else { panic!("a batch") };
         // Only the skew window below the floor comes again, and J refuses it by id.
         assert!(messages.iter().all(|m| m.ts > t + 5_000 - CLEAR_SKEW_MS), "the next page re-served history past the skew; J asked {sender_timestamps:?}");
@@ -12550,12 +14257,12 @@ mod w2c_review_cases {
         let (a, b) = (alice.peer_id(), bob.peer_id());
         let (mid, ts, text) = ("5b1c2f0e-0000-4000-8000-000000000001", 1_000i64, "cleared");
         store
-            .insert_channel_message("srv", "ch", &a, text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None)
+            .insert_channel_message("srv", "ch", &a, text, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE)
             .unwrap();
         store.clear_channel_history(10_000).unwrap();
 
         let extras = crate::node::crypto_handler::SignedExtras {
-            mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None,
+            mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None
         };
         let (sig, pk) = crate::node::crypto_handler::sign_message_versioned(&alice, &pk_b64(&alice), "ch", "srv:ch", &a, ts, &extras, text);
         let (rsig, rpk) = crate::node::crypto_handler::sign_message(&bob, &pk_b64(&bob), &format!("reaction:{mid}:+1:{}", ts + 5));
@@ -12581,7 +14288,8 @@ mod w2c_review_cases {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let store = file_store(tmp.path(), "messages.db");
         post(&store, "alice", 1_000, "channel post", "shared");
-        store.insert("friend", "a dm", false, 1_000, None, None, Some("shared"), None, None, None, None).unwrap();
+        // A DM sharing the id from before 0.15: the insert refuses one now (HOL-SEC-252).
+        store.conn.execute("INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id) VALUES ('friend', 'a dm', 0, 1000, 'shared')", []).unwrap();
         store
             .conn
             .execute_batch(
@@ -12613,7 +14321,7 @@ mod w2c_floors {
     }
 
     fn post(store: &MessageStore, sid: &str, ch: &str, ts: i64, mid: Option<&str>) -> usize {
-        store.insert_channel_message(sid, ch, "alice", "x", false, ts, None, None, mid, None, None, None, None).unwrap()
+        store.insert_channel_message(sid, ch, "alice", "x", false, ts, None, None, mid, None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap()
     }
 
     fn count(store: &MessageStore, sql: &str) -> i64 {
@@ -12634,7 +14342,7 @@ mod w2c_floors {
         assert_eq!(post(&s, "srv", "ch", T + 500, Some("slow")), 1, "a slow clock's new post was refused");
         assert_eq!(post(&s, "srv", "ch", T + 1_000 - CLEAR_SKEW_MS, Some("old")), 0, "history past the skew came in");
         assert_eq!(post(&s, "srv", "ch", T + 1_001 - CLEAR_SKEW_MS, Some("near")), 1);
-        assert_eq!(post(&s, "srv", "ch", T + 500, None), 0, "a row without an id came in below the floor");
+        assert!(s.insert_channel_message("srv", "ch", "alice", "x", false, T + 500, None, None, None, None, None, None, None, crate::storage::messages::RowV4::NONE).is_err(), "a row without an id came in");
         assert!(s.channel_floor_refuses("srv", "ch", T + 999_999, Some("m2")), "a cleared id passed above its floor");
         // A second clear takes the slow post too, and still refuses the first one's ids.
         s.clear_channel_history(T + 6_000).unwrap();
@@ -12799,8 +14507,7 @@ mod w2c_floors {
 #[cfg(test)]
 mod w2c_round2 {
     use super::*;
-    use crate::node::channel_asks::Page;
-    use crate::node::sync_handler::{build_channel_sync_batch, channel_next_page_request, channel_sync_request, ChannelPageEnd};
+    use crate::node::sync_handler::{asc_page_end, build_channel_sync_batch, channel_next_page_request, channel_sync_request, AscPage as Page};
     use crate::node::types::{HavenMessage, MessageEnvelope, SyncMessageItem};
 
     const KEY: &str = "abababababababababababababababababababababababababababababababab";
@@ -12811,7 +14518,7 @@ mod w2c_round2 {
     }
 
     fn post_in(store: &MessageStore, ch: &str, sender: &str, mid: &str, ts: i64) -> usize {
-        store.insert_channel_message("srv", ch, sender, mid, false, ts, None, None, Some(mid), None, None, None, None).unwrap()
+        store.insert_channel_message("srv", ch, sender, mid, false, ts, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap()
     }
 
     fn post(store: &MessageStore, sender: &str, mid: &str, ts: i64) -> usize {
@@ -12827,9 +14534,9 @@ mod w2c_round2 {
     }
 
     fn answer(holder: &MessageStore, since: i64, marks: &HashMap<String, i64>) -> (Page, Vec<SyncMessageItem>) {
-        let (env, _) = build_channel_sync_batch(holder, "srv", "ch", since, marks, None, false, None).unwrap();
+        let (env, _) = build_channel_sync_batch(holder, "srv", "ch", since, marks, None, false, None, Default::default()).unwrap();
         let MessageEnvelope::ChannelSyncBatch { messages, has_more, .. } = env else { panic!("a batch") };
-        (Page::of(has_more, ChannelPageEnd::of(&messages).as_ref()), messages)
+        (Page::of(has_more, None, &messages), messages)
     }
 
     fn marks(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
@@ -12917,7 +14624,7 @@ mod w2c_round2 {
         post(&us, "bob", "later", T + 3 * day);
         let gap = us.channel_gap_anchor("srv", "ch").expect("a digest behind the newest post");
         assert!(gap.from < exact && gap.days.iter().any(|d| d.n == 1), "the digest stops at the floor: {gap:?}");
-        let (env, _) = build_channel_sync_batch(&responder, "srv", "ch", T + 3 * day, &HashMap::new(), Some(&gap), true, None).unwrap();
+        let (env, _) = build_channel_sync_batch(&responder, "srv", "ch", T + 3 * day, &HashMap::new(), Some(&gap), true, None, Default::default()).unwrap();
         let MessageEnvelope::ChannelSyncBatch { messages, .. } = env else { panic!("a batch") };
         assert!(messages.iter().any(|m| m.mid.as_deref() == Some("slow")), "the digest never brings the slow clock's post");
         let served: Vec<SyncMessageItem> = serde_json::from_value(serde_json::json!([
@@ -12925,12 +14632,12 @@ mod w2c_round2 {
             { "s": "xavier", "t": "x", "ts": 200, "mid": "x2" },
         ]))
         .unwrap();
-        let HavenMessage::ChannelSyncRequest { since_timestamp, .. } =
-            channel_next_page_request(&us, "srv", "ch", ChannelPageEnd::of(&served).unwrap(), None)
+        let HavenMessage::ChannelSyncRequest { from_row, .. } =
+            channel_next_page_request(&us, "srv", "ch", asc_page_end(&served, false).unwrap(), 1, false)
         else {
             panic!("a channel ask")
         };
-        assert_eq!(since_timestamp, T, "a next page asks again for what the clear took");
+        assert_eq!(from_row, Some(T), "a next page asks again for what the clear took");
     }
 
     /// A member whose clock runs ahead posted just before the clear: the post is stamped
@@ -13084,10 +14791,10 @@ mod w2c_round2 {
         post(&holder, "alice", "after", floor + 5_000);
         let past = marks(&[("alice", floor + 5_000)]);
         let with_gap = |from: i64| {
-            let gap = crate::node::types::GapDigest { from, until: floor + 10_000, days: Vec::new() };
-            let (env, _) = build_channel_sync_batch(&holder, "srv", "ch", 0, &past, Some(&gap), false, None).unwrap();
+            let gap = crate::node::types::GapDigest { rows_from: None, from, until: floor + 10_000, days: Vec::new() };
+            let (env, _) = build_channel_sync_batch(&holder, "srv", "ch", 0, &past, Some(&gap), false, None, Default::default()).unwrap();
             let MessageEnvelope::ChannelSyncBatch { messages, has_more, .. } = env else { panic!("a batch") };
-            Page::of(has_more, ChannelPageEnd::of(&messages).as_ref())
+            Page::of(has_more, None, &messages)
         };
         assert_eq!(with_gap(floor), Page::Stuck, "a gap at the floor was answered as complete");
         // The holder vouches from its oldest row past the floor (AR-39).
@@ -13100,8 +14807,7 @@ mod w2c_round2 {
 #[cfg(test)]
 mod w3_ar39 {
     use super::*;
-    use crate::node::channel_asks::Page;
-    use crate::node::sync_handler::{build_channel_sync_batch, channel_hole_request, channel_next_page_request, ChannelPageEnd};
+    use crate::node::sync_handler::{build_channel_sync_batch, channel_desc_request, AscPage as Page};
     use crate::node::types::{GapDigest, HavenMessage, MessageEnvelope, SyncMessageItem};
 
     const KEY: &str = "abababababababababababababababababababababababababababababababab";
@@ -13112,7 +14818,7 @@ mod w3_ar39 {
     }
 
     fn post(store: &MessageStore, sender: &str, mid: &str, ts: i64) {
-        store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+        store.insert_channel_message("srv", "ch", sender, mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
     }
 
     fn marks(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
@@ -13125,10 +14831,17 @@ mod w3_ar39 {
     }
 
     fn answer(holder: &MessageStore, since: i64, marks: &HashMap<String, i64>, gap: Option<&GapDigest>, partial_ok: bool) -> MessageEnvelope {
-        build_channel_sync_batch(holder, "srv", "ch", since, marks, gap, partial_ok, None).unwrap().0
+        build_channel_sync_batch(holder, "srv", "ch", since, marks, gap, partial_ok, None, Default::default()).unwrap().0
     }
 
     /// A holder that cleared (floor at T + 3000, posts at T + 5000 on).
+    /// A hole lacking every sender's rows from `all_from` up to `below`.
+    fn hole(s: &MessageStore, sid: &str, cid: &str, below: i64, all_from: i64) {
+        s.conn
+            .execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES (?1, ?2, ?3, ?4)", params![sid, cid, below, all_from])
+            .unwrap();
+    }
+
     fn cleared(tmp: &std::path::Path) -> MessageStore {
         let a = store(tmp, "cleared.db");
         for i in 0..4 {
@@ -13145,12 +14858,11 @@ mod w3_ar39 {
     /// the ask was cut short.
     fn late(tmp: &std::path::Path) -> MessageStore {
         let j = store(tmp, "late.db");
-        j.note_held_page("srv", "ch", T + 5_000, false, &[T + 5_000, T + 6_000], false, T + 20_000).unwrap();
+        hole(&j, "srv", "ch", T + 5_000, T - 40_000);
         post(&j, "alice", "p1", T + 5_000);
         post(&j, "bob", "p2", T + 6_000);
         post(&j, "alice", "older", T - 50_000);
         post(&j, "gone", "gone", T - 40_000);
-        j.raise_channel_hole("srv", "ch", T - 40_000).unwrap();
         j
     }
 
@@ -13163,7 +14875,7 @@ mod w3_ar39 {
         let (a, j) = (cleared(tmp.path()), late(tmp.path()));
         assert_eq!(a.channel_held_from("srv", "ch"), Some(T + 5_000));
         assert_eq!(j.channel_held_from("srv", "ch"), Some(T + 5_000));
-        let gap = GapDigest { from: T - 60_000, until: T + 7_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T - 60_000, until: T + 7_000, days: Vec::new() };
         let asks: Vec<(i64, HashMap<String, i64>, Option<&GapDigest>)> = vec![
             (-1, HashMap::new(), None),
             (T - 60_000, HashMap::new(), None),
@@ -13212,7 +14924,7 @@ mod w3_ar39 {
         let (a, j) = (cleared(tmp.path()), late(tmp.path()));
         for holder in [&a, &j] {
             let (rows, more, held) = served(&answer(holder, -1, &HashMap::new(), None, false));
-            assert_eq!((rows.len(), Page::of(more, None), held), (0, Page::Stuck, None));
+            assert_eq!((rows.len(), Page::of(more, held, &[]), held), (0, Page::Stuck, None));
         }
         // An older asker's request parses as one that does not honour it.
         let old = r#"{"type":"ch_sync_req","server_id":"srv","channel_id":"ch","since_timestamp":0}"#;
@@ -13231,9 +14943,10 @@ mod w3_ar39 {
         #[derive(serde::Deserialize)]
         #[allow(dead_code)]
         struct OlderAsk { server_id: String, channel_id: String, since_timestamp: i64, #[serde(default)] sender_timestamps: HashMap<String, i64> }
-        let ask = channel_hole_request(&j, "srv", "ch").expect("the late holder's hole");
+        let top = j.channel_hole("srv", "ch").and_then(|h| h.top());
+        let ask = channel_desc_request(&j, "srv", "ch", top, 200, 7);
         let ask = serde_json::to_value(&ask).unwrap();
-        assert!(ask.get("partial_ok").is_some() && ask.get("until").is_some());
+        assert!(ask.get("partial_ok").is_some() && ask.get("until").is_some() && ask.get("ask").is_some());
         assert!(serde_json::from_value::<OlderAsk>(ask).is_ok(), "an older peer cannot read a hole ask");
     }
 
@@ -13244,97 +14957,13 @@ mod w3_ar39 {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let (a, j) = (cleared(tmp.path()), late(tmp.path()));
         let past = marks(&[("alice", T + 5_000), ("bob", T + 6_000)]);
-        let gap = GapDigest { from: T - 60_000, until: T + 9_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T - 60_000, until: T + 9_000, days: Vec::new() };
         for holder in [&a, &j] {
             let (rows, _, held) = served(&answer(holder, 0, &past, Some(&gap), true));
             assert_eq!((rows, held), (vec![T + 5_000, T + 6_000], Some(T + 5_000)));
         }
-        let gap = GapDigest { from: T + 5_000, until: T + 9_000, days: Vec::new() };
+        let gap = GapDigest { rows_from: None, from: T + 5_000, until: T + 9_000, days: Vec::new() };
         assert_eq!(served(&answer(&a, 0, &past, Some(&gap), true)).2, None, "a digest from where it vouches");
-    }
-
-    /// Only a device that held no row of the channel, and never cleared it, opens a hole:
-    /// one holding anything keeps vouching for all it holds (a member catching up from a
-    /// cleared one included), and gap repair stays the gap digest's job.
-    #[test]
-    fn ar39_only_a_device_holding_nothing_opens_a_hole() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let k = store(tmp.path(), "k.db");
-        post(&k, "alice", "a", T);
-        k.note_held_page("srv", "ch", T + 5_000, true, &[T + 5_000, T + 9_000], false, T + 20_000).unwrap();
-        assert!(k.channel_hole("srv", "ch").is_none(), "a device holding rows opened a hole");
-        assert_eq!(k.channel_held_from("srv", "ch"), None);
-        // Holding nothing: everything below the oldest row the page landed.
-        let joiner = store(tmp.path(), "joiner.db");
-        joiner.note_held_page("srv", "ch", T + 5_000, false, &[T + 7_000, T + 6_000, T + 1_000], false, T + 20_000).unwrap();
-        assert_eq!(joiner.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 6_000, from: 0 }), "the oldest row it landed from where the page vouches");
-        let empty = store(tmp.path(), "empty.db");
-        empty.note_held_page("srv", "ch", i64::MAX, false, &[], false, T + 20_000).unwrap();
-        assert_eq!(empty.channel_hole("srv", "ch").map(|h| h.below), Some(T + 20_000));
-        assert_eq!(empty.channel_held_from("srv", "ch"), Some(i64::MAX), "a device holding nothing new serves as one lacking it");
-        // A cleared device: its floor is its line.
-        let cleared = store(tmp.path(), "cleared.db");
-        post(&cleared, "alice", "x", T);
-        cleared.clear_channel_history(T + 1).unwrap();
-        cleared.note_held_page("srv", "ch", T + 5_000, false, &[T + 5_000], false, T + 20_000).unwrap();
-        assert!(cleared.channel_hole("srv", "ch").is_none(), "a cleared device opened a hole below its floor");
-    }
-
-    /// The ask for a hole names every sender we hold from where the hole starts and stops
-    /// at its top; a full holder's answer ends there, and its next page keeps the bound.
-    #[test]
-    fn ar39_a_hole_is_asked_for_by_itself() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let k = store(tmp.path(), "k.db");
-        k.note_held_page("srv", "ch", T + 500_000, false, &[T + 500_000], false, T + 900_000).unwrap();
-        post(&k, "alice", "a9", T + 500_000);
-        post(&k, "bob", "b9", T + 600_000);
-        let Some(HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, partial_ok, until, .. }) = channel_hole_request(&k, "srv", "ch") else {
-            panic!("a hole ask")
-        };
-        assert_eq!((since_timestamp, gap, partial_ok, until), (-1, None, true, Some(T + 500_000)));
-        assert_eq!(sender_timestamps, marks(&[("alice", 0), ("bob", 0)]));
-        let full = store(tmp.path(), "full.db");
-        for i in 0..=250 {
-            post(&full, "alice", &format!("f{i}"), T + i * 1_000);
-        }
-        post(&full, "alice", "top", T + 600_000);
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", since_timestamp, &sender_timestamps, None, true, until).unwrap();
-        let MessageEnvelope::ChannelSyncBatch { messages, has_more, held_from, .. } = env else { panic!("a batch") };
-        assert_eq!((messages.len(), Page::of(has_more, ChannelPageEnd::of(&messages).as_ref()), held_from), (200, Page::Next(T + 199_000), None));
-        let HavenMessage::ChannelSyncRequest { sender_timestamps, until: next_until, since_timestamp, .. } =
-            channel_next_page_request(&k, "srv", "ch", ChannelPageEnd::of(&messages).unwrap(), until)
-        else {
-            panic!("a next page")
-        };
-        assert_eq!(next_until, until, "the next page of a hole ask lost its bound");
-        assert_eq!(since_timestamp, T + 199_000, "a hole's next page jumped to where we vouch");
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", since_timestamp, &sender_timestamps, None, true, next_until).unwrap();
-        let (rows, more, _) = served(&env);
-        assert!(rows.iter().all(|ts| *ts < T + 500_000) && rows.last() == Some(&(T + 250_000)), "{rows:?}");
-        assert_eq!(more, None, "the page past the hole's top asked for more");
-    }
-
-    /// An answer to the hole's own ask narrows it only to a row it landed; a catch-up page
-    /// never moves it, and a page vouching for all of it closes it once its rows are in.
-    #[test]
-    fn ar39_an_answer_to_the_hole_narrows_it() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let k = store(tmp.path(), "k.db");
-        k.note_held_page("srv", "ch", T + 500_000, false, &[T + 500_000], false, T + 900_000).unwrap();
-        post(&k, "alice", "a5", T + 500_000);
-        k.note_held_page("srv", "ch", T + 400_000, true, &[T + 450_000, T + 420_000], true, T + 900_000).unwrap();
-        assert_eq!(k.channel_hole("srv", "ch").map(|h| h.below), Some(T + 420_000), "narrowed to the oldest row it landed");
-        k.note_held_page("srv", "ch", T + 100_000, true, &[], true, T + 900_000).unwrap();
-        assert_eq!(k.channel_hole("srv", "ch").map(|h| h.below), Some(T + 420_000), "a page landing nothing narrowed it");
-        k.note_held_page("srv", "ch", T + 100_000, true, &[T + 150_000], false, T + 900_000).unwrap();
-        assert_eq!(k.channel_hole("srv", "ch").map(|h| h.below), Some(T + 420_000), "a catch-up page moved it");
-        k.raise_channel_hole("srv", "ch", T + 420_000).unwrap();
-        assert!(k.channel_hole("srv", "ch").is_none(), "a hole filled to its top is gone");
-        // A page vouching from far ahead of our clock opens no hole past it.
-        let j = store(tmp.path(), "j.db");
-        j.note_held_page("srv", "ch", T + 90 * DAY_MS, false, &[], false, T + 900_000).unwrap();
-        assert_eq!(j.channel_hole("srv", "ch").unwrap().below, T + 900_000 + CLEAR_SKEW_MS);
     }
 
     /// Where a cleared device vouches from counts the rows its clear took by id ahead of
@@ -13361,7 +14990,7 @@ mod w3_ar39 {
         let a = cleared(tmp.path());
         a.scrub_device_secrets().unwrap();
         assert_eq!(a.channel_floor("srv", "ch"), None);
-        assert_eq!(a.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 5_000, from: 0 }), "the copy's hole names its oldest row, never the floor");
+        assert_eq!(a.channel_hole("srv", "ch"), Some(ChannelHole { below: T + 5_000, from: 0, below_mid: None, claimed_by: None, live_from: None, returned: false }), "the copy's hole names its oldest row, never the floor");
         assert_eq!(a.channel_held_from("srv", "ch"), Some(T + 5_000));
         assert!(a.channel_history_begins_later("srv", "ch"));
         let j = late(tmp.path());
@@ -13373,8 +15002,10 @@ mod w3_ar39 {
         e.clear_channel_history(T + 1).unwrap();
         e.scrub_device_secrets().unwrap();
         assert_eq!(e.channel_hole("srv", "ch").map(|h| h.below), Some(i64::MAX));
-        let Some(HavenMessage::ChannelSyncRequest { until, since_timestamp, .. }) = channel_hole_request(&e, "srv", "ch") else { panic!("a hole ask") };
-        assert_eq!((until, since_timestamp), (None, -1));
+        assert_eq!(e.channel_held_from("srv", "ch"), Some(i64::MAX), "a copy holding nothing past the floor vouches for nothing");
+        let top = e.channel_hole("srv", "ch").and_then(|h| h.top());
+        let HavenMessage::ChannelSyncRequest { until, newest_first, .. } = channel_desc_request(&e, "srv", "ch", top, 100, 1) else { panic!("a tail") };
+        assert_eq!((until, newest_first), (None, true), "its fill starts from the top");
     }
 
     /// `until` ends a full holder's page there, as the last.
@@ -13385,26 +15016,11 @@ mod w3_ar39 {
         for i in 0..5 {
             post(&full, "alice", &format!("m{i}"), T + i * 1_000);
         }
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", -1, &HashMap::new(), None, true, Some(T + 3_000)).unwrap();
+        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", -1, &HashMap::new(), None, true, Some(T + 3_000), Default::default()).unwrap();
         assert_eq!(served(&env), (vec![T, T + 1_000, T + 2_000], None, None));
-        let gap = GapDigest { from: T, until: T + 5_000, days: Vec::new() };
-        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", 0, &marks(&[("alice", T + 4_000)]), Some(&gap), true, Some(T + 2_000)).unwrap();
+        let gap = GapDigest { rows_from: None, from: T, until: T + 5_000, days: Vec::new() };
+        let (env, _) = build_channel_sync_batch(&full, "srv", "ch", 0, &marks(&[("alice", T + 4_000)]), Some(&gap), true, Some(T + 2_000), Default::default()).unwrap();
         assert_eq!(served(&env).0, vec![T, T + 1_000], "a gap row past until");
-    }
-
-    /// A full holder's pages of the hole ask fill it from below as they land, so an ask
-    /// cut short (a dropped socket, a holder's tenure) never asks for the filled part again.
-    #[test]
-    fn ar39_pages_filling_a_hole_keep_their_progress() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
-        let j = store(tmp.path(), "j.db");
-        j.note_held_page("srv", "ch", i64::MAX, false, &[], false, T + 900_000).unwrap();
-        post(&j, "alice", "a9", T + 800_000);
-        j.raise_channel_hole("srv", "ch", T + 200_000).unwrap();
-        let Some(HavenMessage::ChannelSyncRequest { sender_timestamps, until, .. }) = channel_hole_request(&j, "srv", "ch") else { panic!("a hole ask") };
-        assert_eq!((sender_timestamps, until), (marks(&[("alice", T + 200_000)]), Some(T + 900_000)));
-        j.raise_channel_hole("srv", "ch", T + 900_000).unwrap();
-        assert!(j.channel_hole("srv", "ch").is_none(), "a hole filled to its top is gone");
     }
 
     fn count_of(store: &MessageStore, sql: &str) -> i64 {
@@ -13438,19 +15054,20 @@ mod w3_ar39 {
     /// reach `delete_server_state`); a clear drops the holes of the channels it floors, and
     /// a copy of the database keeps none of the counts.
     #[test]
-    fn ar39_holes_and_cleared_counts_go_with_the_server() {
+    fn ar39_holes_stay_with_their_rows_and_cleared_counts_go_with_the_server() {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let a = store(tmp.path(), "a.db");
         let put = |sid: &str, cid: &str, mid: &str, ts: i64| {
-            a.insert_channel_message(sid, cid, "alice", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None).unwrap();
+            a.insert_channel_message(sid, cid, "alice", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
         };
         for (sid, cid) in [("srv", "ch"), ("srv", "other"), ("srv2", "ch")] {
-            a.note_held_page(sid, cid, T, false, &[T], false, T + 1_000).unwrap();
+            hole(&a, sid, cid, T, 0);
             put(sid, cid, &format!("{sid}-{cid}"), T);
         }
         assert!(a.channel_hole_open("srv", "ch"), "precondition: holes");
         a.delete_server_state("srv").unwrap();
-        assert!(!a.channel_hole_open("srv", "ch") && !a.channel_hole_open("srv", "other"), "a server's holes outlived it");
+        // The rows stay with a leave, so their holes stay too (a rejoin vouches only from them).
+        assert!(a.channel_hole_open("srv", "ch") && a.channel_hole_open("srv", "other"), "a leave dropped holes and kept their rows");
         assert!(a.channel_hole_open("srv2", "ch"));
         a.clear_history_in(Some("srv2"), &[], T + 2_000).unwrap();
         assert!(!a.channel_hole_open("srv2", "ch"), "a clear kept a hole below its floor");
@@ -13526,5 +15143,993 @@ mod tests_t17_name_color {
         assert!(ms.set_name_color("p", "1:555555", signed("b", "P2"), 11).unwrap(), "a stale signature won the tie");
         assert_eq!(color(), "1:555555");
         assert!(!ms.set_name_color("p", "1:666666", signed("a", "P2"), 11).unwrap(), "the tie still holds for this profile");
+    }
+}
+
+// t1-history-sync
+#[cfg(test)]
+mod t1_storage {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const T: i64 = 1_000_000_000_000;
+    const KEY: &str = "abababababababababababababababababababababababababababababababab";
+    const NO_BYTE_CAP: usize = usize::MAX;
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", KEY).unwrap()
+    }
+
+    fn post(store: &MessageStore, mid: &str, ts: i64) {
+        store.insert_channel_message("srv", "ch", "al", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, RowV4::NONE).unwrap();
+    }
+
+    fn one(_: &StoredChannelMessage) -> usize {
+        1
+    }
+
+    fn mids(page: &NewestPage) -> Vec<String> {
+        page.rows.iter().filter_map(|m| m.message_id.clone()).collect()
+    }
+
+    fn index_columns(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_index_info('idx_channel_msgs') ORDER BY seqno").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    /// The read of `channel_page_before` with a cursor.
+    fn page_sql() -> String {
+        format!(
+            "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+             WHERE server_id = ?1 AND channel_id = ?2 AND message_id IS NOT NULL
+               AND timestamp >= ?3 AND (timestamp, message_id) < (?4, ?5)
+             ORDER BY timestamp DESC, message_id DESC LIMIT ?6"
+        )
+    }
+
+    fn plan(conn: &Connection) -> String {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", page_sql()))
+            .unwrap()
+            .query_map(params!["srv", "ch", 0i64, T, "m", 201i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        plan.join(" | ")
+    }
+
+    /// The cursor reads strictly below (timestamp, message id), the read stops at its
+    /// limit or byte cap (keeping the first row), and rows with no id never ride.
+    #[test]
+    fn desc_page_reads_below_its_cursor_and_stops_at_its_caps() {
+        let s = open();
+        for i in 0..5 {
+            post(&s, &format!("a{i}"), T);
+        }
+        post(&s, "b0", T + 1);
+        // A legacy row: no insert takes one now.
+        s.conn
+            .execute("INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp) VALUES ('srv', 'ch', 'al', 'no id', 0, ?1)", [T + 2])
+            .unwrap();
+        let page = s.channel_page_before("srv", "ch", 0, None, 10, NO_BYTE_CAP, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["a0", "a1", "a2", "a3", "a4", "b0"].into_iter().map(String::from).collect::<Vec<_>>(), false));
+        let page = s.channel_page_before("srv", "ch", 0, Some((T, Some("a3"))), 10, NO_BYTE_CAP, &one).unwrap();
+        assert_eq!(mids(&page), vec!["a0", "a1", "a2"]);
+        let page = s.channel_page_before("srv", "ch", 0, Some((T + 1, None)), 2, NO_BYTE_CAP, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["a3".to_string(), "a4".to_string()], true));
+        let page = s.channel_page_before("srv", "ch", 0, None, 10, 2, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["a4".to_string(), "b0".to_string()], true), "the byte cap");
+        let page = s.channel_page_before("srv", "ch", 0, None, 10, 0, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["b0".to_string()], true), "the first row rides past the cap");
+        let page = s.channel_page_before("srv", "ch", T + 1, Some((T + 1, Some("c"))), 10, NO_BYTE_CAP, &one).unwrap();
+        assert_eq!((mids(&page), page.more_below), (vec!["b0".to_string()], false), "the floor, inclusive");
+        let page = s.channel_page_before("srv", "ch", T + 1, Some((T + 1, None)), 10, NO_BYTE_CAP, &one).unwrap();
+        assert!(page.rows.is_empty() && !page.more_below);
+    }
+
+    fn vm_ops(store: &MessageStore, f: impl FnOnce()) -> u64 {
+        extern "C" fn count_ops(ctx: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: `ctx` is the counter below, alive for the handler's lifetime.
+            unsafe { (*(ctx as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+            0
+        }
+        let counter = AtomicU64::new(0);
+        // SAFETY: the handler is removed before `counter` goes out of scope.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(store.conn.handle(), 100, Some(count_ops), &counter as *const AtomicU64 as *mut std::ffi::c_void);
+        }
+        f();
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(store.conn.handle(), 0, None, std::ptr::null_mut()) };
+        counter.load(Ordering::Relaxed)
+    }
+
+    /// A newest-first page seeks its cursor on the time index: the same work at the top of
+    /// 100k rows, near their bottom and deep inside a 5,000-row millisecond; no scan, no
+    /// sort.
+    #[test]
+    fn desc_page_costs_the_same_at_any_depth() {
+        let s = open();
+        s.begin_transaction().unwrap();
+        for i in 0..100_000i64 {
+            let ts = T + i * 3 + (i % 2);
+            s.insert_channel_message("srv", "ch", &format!("a{:03}", i % 100), "x", false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(ts * 1000), None, RowV4::NONE).unwrap();
+            if i % 10 == 0 {
+                s.insert_channel_message("srv", "other", "a", "x", false, ts, None, None, Some(&format!("o{i:06}")), None, None, None, None, RowV4::NONE).unwrap();
+            }
+        }
+        let crowd = T + 150_001;
+        for i in 0..5_000 {
+            s.insert_channel_message("srv", "ch", "c", "x", false, crowd, None, None, Some(&format!("c{i:05}")), None, None, Some(crowd * 1000), None, RowV4::NONE).unwrap();
+        }
+        s.commit_transaction().unwrap();
+        assert!(MessageStore::upgrade_channel_time_index(&s.conn).unwrap());
+        let plan = plan(&s.conn);
+        assert!(plan.contains("USING INDEX idx_channel_msgs (server_id=? AND channel_id=? AND timestamp>? AND (timestamp,message_id)<(?,?))"), "plan: {plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "the page sorts: {plan}");
+        let at = |below: Option<(i64, Option<&str>)>| {
+            let started = std::time::Instant::now();
+            let ops = vm_ops(&s, || {
+                let page = s.channel_page_before("srv", "ch", 0, below, 200, NO_BYTE_CAP, &one).unwrap();
+                assert_eq!(page.rows.len(), 200);
+                assert!(page.more_below);
+            });
+            (ops, started.elapsed())
+        };
+        let (top, top_t) = at(None);
+        let (bottom, bottom_t) = at(Some((T + 3 * 1_000, None)));
+        let (crowd_low, crowd_t) = at(Some((crowd, Some("c00300"))));
+        let (crowd_high, _) = at(Some((crowd, Some("c04900"))));
+        for (what, ops) in [("near the bottom", bottom), ("deep in the crowd", crowd_low), ("high in the crowd", crowd_high)] {
+            assert!(ops < top * 2 && top < ops * 2, "a page costs {top} ops at the top, {ops} {what}");
+        }
+        hollow_log!("[t1] newest-first page of 200 at 100k rows: top {top} ops {top_t:?}, bottom {bottom} ops {bottom_t:?}, crowd {crowd_low} ops {crowd_t:?}");
+    }
+
+    /// The startup window gives an old database's time index its message-id key once
+    /// (twice is a no-op), keeps every row, and the page plan then seeks; a process that
+    /// never runs the window (push fetch, the NSE) serves the very same pages on the old
+    /// index, only slower; a failed upgrade keeps the old index usable.
+    #[test]
+    fn old_time_index_upgrades_in_the_startup_window() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("messages.db");
+        let path = db.to_str().unwrap();
+        let walk = |s: &MessageStore| {
+            let mut below: Option<(i64, Option<String>)> = None;
+            let mut seen = Vec::new();
+            loop {
+                let page = s.channel_page_before("srv", "ch", 0, below.as_ref().map(|(t, m)| (*t, m.as_deref())), 7, NO_BYTE_CAP, &one).unwrap();
+                seen.extend(mids(&page).into_iter().rev());
+                if !page.more_below {
+                    return seen;
+                }
+                let bottom = &page.rows[0];
+                below = Some((bottom.timestamp, bottom.message_id.clone()));
+            }
+        };
+        let old_walk = {
+            let s = MessageStore::open(path, KEY).unwrap();
+            for i in 0..40 {
+                post(&s, &format!("m{:02}", 39 - i), T + i / 9);
+            }
+            assert_eq!(index_columns(&s.conn), ["server_id", "channel_id", "timestamp"], "precondition: open() makes the old form");
+            assert!(!plan(&s.conn).contains("(timestamp,message_id)<(?,?)"));
+            walk(&s)
+        };
+        assert_eq!(old_walk.len(), 40);
+        // A writer holding the database: the upgrade fails whole and the old index stays.
+        {
+            let blocker = Connection::open(path).unwrap();
+            blocker.execute_batch(&format!("PRAGMA key = \"x'{KEY}'\"; BEGIN IMMEDIATE;")).unwrap();
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{KEY}'\"; PRAGMA busy_timeout = 0;")).unwrap();
+            assert!(MessageStore::upgrade_channel_time_index(&conn).is_err());
+            blocker.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(index_columns(&conn), ["server_id", "channel_id", "timestamp"]);
+        }
+        for _ in 0..2 {
+            MessageStore::migrate_auto_vacuum_once(path, KEY).unwrap();
+        }
+        let s = MessageStore::open(path, KEY).unwrap();
+        assert_eq!(index_columns(&s.conn), ["server_id", "channel_id", "timestamp", "message_id"]);
+        assert!(!MessageStore::upgrade_channel_time_index(&s.conn).unwrap(), "a second upgrade did work");
+        let plan = plan(&s.conn);
+        assert!(plan.contains("(timestamp,message_id)<(?,?)") && !plan.contains("TEMP B-TREE"), "plan: {plan}");
+        let count: i64 = s.conn.query_row("SELECT COUNT(*) FROM channel_messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 40);
+        assert_eq!(walk(&s), old_walk, "the two index forms serve different pages");
+    }
+}
+
+// w1: hollow-msg4 rows keep their blob commitment and extension map.
+#[cfg(test)]
+mod w1_v4_rows_tests {
+    use super::*;
+    use crate::node::signed_ext::SignedExt;
+
+    fn ext() -> SignedExt {
+        SignedExt::from_pairs([("k", "v:1"), ("z", "2")])
+    }
+
+    /// A 0.14 database (no v4 columns) opens, keeps its rows, and stores and serves
+    /// back a v4 row's pin and map on both message tables.
+    #[test]
+    fn w1_an_old_database_gains_the_v4_columns_and_rows_keep_them() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        {
+            let store = MessageStore::open(&path, &pass).unwrap();
+            store.insert("peer", "old dm", true, 1_000, None, None, Some("old-dm"), None, None, None, None, RowV4::NONE).unwrap();
+            store.insert_channel_message("s", "c", "peer", "old ch", true, 1_000, None, None, Some("old-ch"), None, None, None, None, RowV4::NONE).unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{pass}'\";")).unwrap();
+            for table in ["messages", "channel_messages"] {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} DROP COLUMN blob_pin; ALTER TABLE {table} DROP COLUMN signed_ext;"
+                )).unwrap();
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+        // A new path, as a fresh process sees it: the schema runs once per path per process.
+        let upgraded = tmp.path().join("old.db").to_string_lossy().into_owned();
+        std::fs::copy(&path, &upgraded).unwrap();
+        let store = MessageStore::open(&upgraded, &pass).unwrap();
+        let old = store.get_dm_message_sig_row("old-dm").expect("an old row survives the migration");
+        assert_eq!((old.blob_pin, old.ext), (None, None));
+
+        let (pin, map) = ("ab".repeat(32), ext());
+        let v4 = RowV4 { blob_pin: Some(&pin), ext: Some(&map) };
+        store.insert("peer", "new dm", false, 2_000, None, None, Some("v4-dm"), None, Some("f"), Some(2_000_000), None, v4).unwrap();
+        store.insert_channel_message("s", "c", "peer", "new ch", false, 2_000, None, None, Some("v4-ch"), None, Some("f"), None, None, v4).unwrap();
+        for row in [store.get_dm_message_sig_row("v4-dm").unwrap(), store.get_channel_message_sig_row("v4-ch").unwrap()] {
+            assert_eq!(row.blob_pin.as_deref(), Some(pin.as_str()));
+            assert_eq!(row.ext.as_ref(), Some(&map));
+        }
+        let page = store.get_channel_messages_since("s", "c", 0, 10).unwrap();
+        let served = page.iter().find(|m| m.message_id.as_deref() == Some("v4-ch")).unwrap();
+        assert_eq!((served.blob_pin.as_deref(), served.ext.as_ref()), (Some(pin.as_str()), Some(&map)), "a channel page re-serves them");
+        store.insert("peer", "mine", true, 3_000, None, None, Some("v4-mine"), None, Some("f"), None, None, v4).unwrap();
+        let dms = store.get_dm_messages_since("peer", 0, 10).unwrap();
+        let served = dms.iter().find(|m| m.message_id.as_deref() == Some("v4-mine")).unwrap();
+        assert_eq!((served.blob_pin.as_deref(), served.ext.as_ref()), (Some(pin.as_str()), Some(&map)), "a DM page re-serves them");
+    }
+
+    /// A map is stored exactly as it verified, never re-sorted: what we serve back is
+    /// what the author signed.
+    #[test]
+    fn w1_a_stored_map_keeps_its_bytes() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        let store = MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        let map = ext();
+        store.insert("peer", "t", false, 1, None, None, Some("m"), None, None, None, None, RowV4 { blob_pin: None, ext: Some(&map) }).unwrap();
+        let json: String = store.conn.query_row("SELECT signed_ext FROM messages WHERE message_id = 'm'", [], |r| r.get(0)).unwrap();
+        assert_eq!(json, r#"{"k":"v:1","z":"2"}"#);
+    }
+}
+
+// e15-t3 local scroll-up paging
+#[cfg(test)]
+mod tests_t3_local_paging {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const T: i64 = 1_700_000_000_000;
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", &"ab".repeat(32)).expect("open in-memory store")
+    }
+
+    fn post(s: &MessageStore, mid: &str, sender: &str, ts: i64) {
+        s.insert_channel_message("srv", "ch", sender, "x", false, ts, None, None, Some(mid), None, None, None, None, RowV4::NONE).unwrap();
+    }
+
+    fn mids(rows: &[StoredChannelMessage]) -> Vec<String> {
+        rows.iter().map(|r| r.message_id.clone().unwrap_or_default()).collect()
+    }
+
+    /// Walks from the first load to the top, one page at a time, as the pane does.
+    fn walk_up(s: &MessageStore, first: usize, page: i32) -> Vec<String> {
+        let held = s.load_channel_messages("srv", "ch", first as i32).unwrap();
+        let mut cursor = (held[0].timestamp, held[0].message_id.clone());
+        let mut out = mids(&held);
+        loop {
+            let older = s.load_channel_messages_page("srv", "ch", cursor.0, cursor.1.as_deref(), true, page).unwrap();
+            let Some(top) = older.first() else { return out };
+            cursor = (top.timestamp, top.message_id.clone());
+            out.splice(0..0, mids(&older));
+        }
+    }
+
+    fn walk_down(s: &MessageStore, from: (i64, &str), page: i32) -> Vec<String> {
+        let mut cursor = (from.0, Some(from.1.to_string()));
+        let mut out = vec![from.1.to_string()];
+        loop {
+            let newer = s.load_channel_messages_page("srv", "ch", cursor.0, cursor.1.as_deref(), false, page).unwrap();
+            let Some(last) = newer.last() else { return out };
+            cursor = (last.timestamp, last.message_id.clone());
+            out.extend(mids(&newer));
+        }
+    }
+
+    fn everything(s: &MessageStore) -> Vec<String> {
+        mids(&s.load_channel_messages("srv", "ch", 1_000_000).unwrap())
+    }
+
+    /// Pages cut inside one millisecond (250 rows from two senders) walk it row by row,
+    /// up and down, each row once and in the first load's order.
+    #[test]
+    fn local_page_walks_ties_at_one_timestamp() {
+        let s = open();
+        for i in 0..10 {
+            post(&s, &format!("low{i:02}"), "a", T + i);
+        }
+        for i in 0..250 {
+            post(&s, &format!("tie{i:03}"), if i % 3 == 0 { "b" } else { "a" }, T + 100);
+        }
+        for i in 0..10 {
+            post(&s, &format!("top{i:02}"), "a", T + 200 + i);
+        }
+        let all = everything(&s);
+        assert_eq!(all.len(), 270);
+        for (first, page) in [(50, 37), (15, 100), (1, 1), (200, 7)] {
+            assert_eq!(walk_up(&s, first, page), all, "up from {first} by {page}");
+        }
+        let oldest = s.load_channel_messages_page("srv", "ch", i64::MIN, None, false, 1).unwrap();
+        assert_eq!(mids(&oldest), vec!["low00"]);
+        for page in [1, 37, 500] {
+            assert_eq!(walk_down(&s, (oldest[0].timestamp, "low00"), page), all, "down by {page}");
+        }
+    }
+
+    /// The first load and a full walk of pages agree with the whole channel in order,
+    /// whatever the page size: no row lost or doubled where they meet.
+    #[test]
+    fn local_page_chains_meet_the_initial_load() {
+        let s = open();
+        for i in 0..1_000i64 {
+            post(&s, &format!("m{i:04}"), &format!("p{}", i % 7), T + i / 3);
+        }
+        let all = everything(&s);
+        assert_eq!(all.len(), 1_000);
+        assert_eq!(walk_up(&s, 200, 100), all);
+        assert_eq!(walk_up(&s, 200, 99), all);
+    }
+
+    /// Hidden rows never come in a page, the first load's filter; a row hidden after it
+    /// was shown still names where the next page starts.
+    #[test]
+    fn local_page_skips_hidden_rows() {
+        let s = open();
+        for i in 0..30 {
+            post(&s, &format!("m{i:02}"), "a", T + i);
+        }
+        for i in [5, 10, 11, 20, 29] {
+            assert!(s.hide_channel_message(&format!("m{i:02}"), T + 1_000, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap());
+        }
+        let page = s.load_channel_messages_page("srv", "ch", T + 20, Some("m20"), true, 100).unwrap();
+        assert_eq!(page.len(), 17, "rows 0..19 less the three hidden");
+        assert!(page.iter().all(|r| r.hidden_at.is_none()));
+        assert_eq!(page.last().unwrap().message_id.as_deref(), Some("m19"));
+        let newer = s.load_channel_messages_page("srv", "ch", T + 9, Some("m09"), false, 100).unwrap();
+        assert_eq!(mids(&newer), ["m12", "m13", "m14", "m15", "m16", "m17", "m18", "m19", "m21", "m22", "m23", "m24", "m25", "m26", "m27", "m28"]);
+    }
+
+    /// A clear deletes what it took, so no page reaches below it.
+    #[test]
+    fn local_page_never_crosses_a_clear() {
+        let s = open();
+        for i in 0..50 {
+            post(&s, &format!("old{i:02}"), "a", T + i);
+        }
+        s.clear_history_in(Some("srv"), &[], T + 1_000).unwrap();
+        s.finish_cleared_history().unwrap();
+        for i in 0..30 {
+            post(&s, &format!("new{i:02}"), "a", T + 2_000 + i);
+        }
+        assert_eq!(everything(&s).len(), 30);
+        let page = s.load_channel_messages_page("srv", "ch", T + 2_029, Some("new29"), true, 500).unwrap();
+        assert_eq!(page.len(), 29);
+        assert!(page.iter().all(|r| r.timestamp >= T + 2_000));
+        assert!(s.load_channel_messages_page("srv", "ch", T + 2_000, Some("new00"), true, 500).unwrap().is_empty());
+        // Even a cursor naming a time under the floor finds nothing there.
+        assert!(s.load_channel_messages_page("srv", "ch", T + 49, Some("old49"), true, 500).unwrap().is_empty());
+    }
+
+    /// A cursor row that is gone (or never named) pages from its time inclusive: a row of
+    /// the same millisecond may come twice, never not at all.
+    #[test]
+    fn local_page_cursor_gone_falls_back_to_time() {
+        let s = open();
+        for i in 0..5 {
+            post(&s, &format!("a{i}"), "a", T + i);
+        }
+        for i in 0..3 {
+            post(&s, &format!("tie{i}"), "b", T + 10);
+        }
+        post(&s, "gone", "c", T + 10);
+        s.conn.execute("DELETE FROM channel_messages WHERE message_id = 'gone'", []).unwrap();
+        let page = s.load_channel_messages_page("srv", "ch", T + 10, Some("gone"), true, 100).unwrap();
+        assert_eq!(mids(&page), ["a0", "a1", "a2", "a3", "a4", "tie0", "tie1", "tie2"]);
+        let none = s.load_channel_messages_page("srv", "ch", T + 10, None, false, 100).unwrap();
+        assert_eq!(mids(&none), ["tie0", "tie1", "tie2"]);
+        // The limit holds and the page is the rows nearest the cursor.
+        let near = s.load_channel_messages_page("srv", "ch", T + 10, None, true, 2).unwrap();
+        assert_eq!(mids(&near), ["tie1", "tie2"]);
+    }
+
+    fn vm_ops(store: &MessageStore, f: impl FnOnce()) -> u64 {
+        extern "C" fn count_ops(ctx: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: `ctx` is the counter below, alive for the handler's lifetime.
+            unsafe { (*(ctx as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+            0
+        }
+        let counter = AtomicU64::new(0);
+        // SAFETY: the handler is removed before `counter` goes out of scope.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(store.conn.handle(), 100, Some(count_ops), &counter as *const AtomicU64 as *mut std::ffi::c_void);
+        }
+        f();
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(store.conn.handle(), 0, None, std::ptr::null_mut()) };
+        counter.load(Ordering::Relaxed)
+    }
+
+    fn plan(s: &MessageStore, sql: &str, args: &[&dyn rusqlite::ToSql]) -> String {
+        s.conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(args, |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    /// The first load keeps the plan it had before the shared order (nullable message id
+    /// folded to ''), and a page walks the time index from its cursor: the same work at
+    /// the top of 100k rows as near their bottom, no scan, no whole sort.
+    #[test]
+    fn local_page_costs_the_same_at_any_depth() {
+        let s = open();
+        s.begin_transaction().unwrap();
+        for i in 0..100_000i64 {
+            let ts = T + i * 3 + (i % 2);
+            s.insert_channel_message("srv", "ch", &format!("a{:03}", i % 100), "x", false, ts, None, None, Some(&format!("m{i:06}")), None, None, Some(ts * 1000), None, RowV4::NONE).unwrap();
+            if i % 10 == 0 {
+                s.insert_channel_message("srv", "other", "a", "x", false, ts, None, None, Some(&format!("o{i:06}")), None, None, None, None, RowV4::NONE).unwrap();
+            }
+        }
+        s.commit_transaction().unwrap();
+        let load = |order: &str| format!(
+            "SELECT {CHANNEL_MSG_COLS} FROM channel_messages
+             WHERE server_id = ?1 AND channel_id = ?2 AND hidden_at IS NULL ORDER BY {order} LIMIT ?3"
+        );
+        let before = "timestamp DESC, COALESCE(order_us, timestamp * 1000) DESC, sender_id DESC, message_id DESC, id DESC";
+        let args: [&dyn rusqlite::ToSql; 3] = [&"srv", &"ch", &200i64];
+        // The first load before T3 sorted the whole channel (a bare ORDER BY, planned on
+        // idx_channel_msgs_updated); folding the nullable id into the order alone moves nothing.
+        let old_plan = plan(&s, &load(before), &args);
+        assert_eq!(plan(&s, &load(CHANNEL_LOAD_ORDER_DESC), &args), old_plan, "the order fold moved the plan");
+        hollow_log!("[t3] first load plan before: {old_plan}");
+        let first_plan = plan(&s, &channel_page_sql(true, false), &[&"srv", &"ch", &i64::MAX, &200i64]);
+        assert!(first_plan.contains("USING INDEX idx_channel_msgs (server_id=? AND channel_id=? AND timestamp"), "first load: {first_plan}");
+        assert!(!first_plan.contains("USE TEMP B-TREE FOR ORDER BY"), "first load sorts whole: {first_plan}");
+        for older in [true, false] {
+            for cursor in [true, false] {
+                let sql = channel_page_sql(older, cursor);
+                let p = if cursor {
+                    plan(&s, &sql, &[&"srv", &"ch", &T, &200i64, &(T * 1000), &"a000", &"m000000", &1i64])
+                } else {
+                    plan(&s, &sql, &[&"srv", &"ch", &T, &200i64])
+                };
+                assert!(p.contains("USING INDEX idx_channel_msgs (server_id=? AND channel_id=? AND timestamp"), "page {older}/{cursor}: {p}");
+                assert!(!p.contains("USE TEMP B-TREE FOR ORDER BY"), "page {older}/{cursor} sorts whole: {p}");
+                assert!(!p.starts_with("SCAN"), "page {older}/{cursor} scans: {p}");
+            }
+        }
+        let at = |mid: &str, older: bool| {
+            let row = s.conn.query_row("SELECT timestamp FROM channel_messages WHERE message_id = ?1", [mid], |r| r.get::<_, i64>(0)).unwrap();
+            vm_ops(&s, || {
+                let page = s.load_channel_messages_page("srv", "ch", row, Some(mid), older, 100).unwrap();
+                assert_eq!(page.len(), 100);
+            })
+        };
+        let (top, bottom) = (at("m099800", true), at("m000500", true));
+        assert!(bottom < top * 2 && top < bottom * 2, "an older page costs {top} ops at the top, {bottom} near the bottom");
+        let (low, high) = (at("m000500", false), at("m099000", false));
+        assert!(low < high * 2 && high < low * 2, "a newer page costs {low} ops near the bottom, {high} at the top");
+        let first = vm_ops(&s, || assert_eq!(s.load_channel_messages("srv", "ch", 100).unwrap().len(), 100));
+        assert!(first < top * 2 && top < first * 2, "a page costs {top} ops, the first load {first}");
+        hollow_log!("[t3] local page of 100 at 100k rows: top {top} ops, bottom {bottom} ops, first load {first} ops");
+    }
+}
+
+// t6-archive-honesty
+#[cfg(test)]
+mod t6_history_coverage {
+    use super::*;
+
+    const KEY: &str = "abababababababababababababababababababababababababababababababab";
+    const T: i64 = 100 * CLEAR_SKEW_MS;
+
+    fn store(tmp: &std::path::Path, name: &str) -> MessageStore {
+        MessageStore::open(tmp.join(name).to_str().unwrap(), KEY).unwrap()
+    }
+
+    fn post(store: &MessageStore, ch: &str, mid: &str, ts: i64) {
+        store.insert_channel_message("srv", ch, "alice", mid, false, ts, None, None, Some(mid), None, None, Some(ts * 1000), None, RowV4::NONE).unwrap();
+    }
+
+    /// A channel held whole states nothing; a clear names its floor's first row after it, a
+    /// late join the oldest row it vouches from, and a mark holding nothing past it no date.
+    #[test]
+    fn t6_coverage_says_where_history_begins_and_why() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let whole = store(tmp.path(), "whole.db");
+        post(&whole, "ch", "m1", T);
+        assert_eq!(whole.channel_history_coverage("srv", "ch").unwrap(), None, "a whole channel claimed a later start");
+
+        let cleared = store(tmp.path(), "cleared.db");
+        post(&cleared, "ch", "m1", T);
+        cleared.clear_channel_history(T + 1_000).unwrap();
+        assert_eq!(
+            cleared.channel_history_coverage("srv", "ch").unwrap(),
+            Some(HistoryCoverage { from: None, reason: HistoryReason::Cleared }),
+            "a clear holding nothing after it names no date"
+        );
+        post(&cleared, "ch", "m2", T + 50_000);
+        assert_eq!(
+            cleared.channel_history_coverage("srv", "ch").unwrap(),
+            Some(HistoryCoverage { from: Some(T + 50_000), reason: HistoryReason::Cleared })
+        );
+
+        let late = store(tmp.path(), "late.db");
+        late.open_top_holes("srv", &["ch".into()], T + 5_000, T + 5_000).unwrap();
+        post(&late, "ch", "m6", T + 6_000);
+        post(&late, "ch", "m7", T + 7_000);
+        assert_eq!(
+            late.channel_history_coverage("srv", "ch").unwrap(),
+            Some(HistoryCoverage { from: Some(T + 6_000), reason: HistoryReason::JoinedLater })
+        );
+        assert_eq!(late.channel_history_coverage("srv", "other").unwrap(), None, "another channel took the hole");
+        late.close_channel_hole("srv", "ch").unwrap();
+        assert_eq!(late.channel_history_coverage("srv", "ch").unwrap(), None, "a filled hole still claimed a later start");
+    }
+
+    /// A read that fails is an error, never a reason: an unreadable floor once read as a
+    /// late join, an unreadable hole table as lacking everything, and the export signed it.
+    #[test]
+    fn t6_coverage_fails_on_a_read_error() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let floor = store(tmp.path(), "floor.db");
+        post(&floor, "ch", "m1", T);
+        floor.conn.execute("INSERT INTO channel_floors (server_id, channel_id, floor_ts) VALUES ('srv', 'ch', 'not a time')", []).unwrap();
+        assert!(floor.channel_history_coverage("srv", "ch").is_err(), "an unreadable floor gave a reason");
+
+        let holes = store(tmp.path(), "holes.db");
+        post(&holes, "ch", "m1", T);
+        holes.conn.execute_batch("DROP TABLE channel_sync_holes").unwrap();
+        assert!(holes.channel_history_coverage("srv", "ch").is_err(), "an unreadable mark gave a reason");
+    }
+}
+
+// e15-t2: holes taken from the top, start claims and what a device knows it holds.
+#[cfg(test)]
+mod t2_storage {
+    use super::*;
+    use crate::node::sync_handler::{answer_request, channel_desc_request};
+    use crate::node::types::MessageEnvelope;
+
+    const T: i64 = 1_700_000_000_000;
+
+    fn open() -> MessageStore {
+        MessageStore::open(":memory:", &"ab".repeat(32)).expect("open in-memory store")
+    }
+
+    fn post(s: &MessageStore, mid: &str, ts: i64) {
+        s.insert_channel_message("srv", "ch", "alice", "x", false, ts, None, None, Some(mid), None, None, None, None, RowV4::NONE).unwrap();
+    }
+
+    fn eager(s: &MessageStore, join: i64) -> Vec<String> {
+        s.open_top_holes("srv", &["ch".to_string()], join, join).unwrap()
+    }
+
+    /// F1: what an empty ascending ask's page counts (`total`, and whether more follows)
+    /// reads only the time index once it carries the message id, as every device's does
+    /// after its first start; the timestamp-only form reads every row.
+    #[test]
+    fn the_served_count_reads_only_the_time_index() {
+        let s = open();
+        post(&s, "m1", T);
+        let plan = |s: &MessageStore| -> String {
+            let mut stmt = s.conn.prepare(&format!("EXPLAIN QUERY PLAN {}", served_count_since_sql())).unwrap();
+            stmt.query_map(params!["srv", "ch", 0], |r| r.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
+        };
+        assert!(!plan(&s).contains("COVERING INDEX"), "precondition: open() makes the timestamp-only form: {}", plan(&s));
+        assert!(s.upgrade_time_index_for_test());
+        assert!(plan(&s).contains("USING COVERING INDEX idx_channel_msgs"), "the served count reads rows: {}", plan(&s));
+        assert_eq!(s.count_channel_messages_since("srv", "ch", 0).unwrap(), 1);
+    }
+
+    fn top(s: &MessageStore) -> Option<(i64, Option<String>)> {
+        s.channel_hole("srv", "ch").map(|h| (h.below, h.below_mid))
+    }
+
+    fn known(s: &MessageStore) -> bool {
+        s.channel_start_confirmed("srv", "ch")
+    }
+
+    fn confirm(s: &MessageStore) {
+        s.confirm_channel_start("srv", "ch", &["m2".into(), "m1".into()], Some((T, "a")), T).unwrap();
+        assert!(known(s), "precondition: a known row");
+    }
+
+    #[test]
+    fn an_eager_hole_vouches_from_its_oldest_held_row() {
+        let s = open();
+        assert_eq!(eager(&s, T), vec!["ch".to_string()]);
+        assert!(s.channel_hole("srv", "ch").unwrap().eager());
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(i64::MAX), "an eager hole holding nothing vouches for nothing");
+        post(&s, "live2", T + 20);
+        post(&s, "live1", T + 10);
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(T + 10), "a joiner serves every live row it holds");
+        assert!(s.channel_history_begins_later("srv", "ch"));
+    }
+
+    #[test]
+    fn a_backdated_row_below_live_from_vouches_nothing() {
+        let s = open();
+        eager(&s, T);
+        post(&s, "backdated", T - 5);
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(i64::MAX), "a backdated live post moved X below rows we never had");
+        post(&s, "live", T + 10);
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(T + 10));
+    }
+
+    #[test]
+    fn open_top_holes_skips_floors_holes_and_older_rows() {
+        let s = open();
+        post(&s, "old", T - 1);
+        assert!(eager(&s, T).is_empty(), "a device holding older rows got a hole");
+        let fresh = open();
+        post(&fresh, "live", T + 1);
+        assert_eq!(eager(&fresh, T), vec!["ch".to_string()], "a live row first kept the hole shut");
+        assert!(eager(&fresh, T).is_empty(), "a second hole over the first");
+        let cleared = open();
+        post(&cleared, "c", T - 100);
+        cleared.clear_channel_history(T + 5).unwrap();
+        assert!(eager(&cleared, T + 10).is_empty() && cleared.channel_hole("srv", "ch").is_none(), "a cleared channel got a hole");
+    }
+
+    #[test]
+    fn note_top_page_lowers_never_raises_and_only_on_a_contiguous_chain() {
+        let s = open();
+        eager(&s, T);
+        assert!(s.note_top_page("srv", "ch", false, false, Some((T - 50, "b"))).unwrap().unwrap().eager(), "a non-contiguous page moved the hole");
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "b"))).unwrap();
+        assert_eq!(top(&s), Some((T - 50, Some("b".into()))));
+        s.note_top_page("srv", "ch", true, false, Some((T - 10, "z"))).unwrap();
+        assert_eq!(top(&s), Some((T - 50, Some("b".into()))), "a page raised the hole");
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "a"))).unwrap();
+        assert_eq!(top(&s), Some((T - 50, Some("a".into()))), "the composite top went down inside its millisecond");
+        s.note_top_page("srv", "ch", true, false, None).unwrap();
+        assert_eq!(top(&s), Some((T - 50, Some("a".into()))), "a page landing nothing moved the hole");
+    }
+
+    #[test]
+    fn composite_top_vouches_from_the_next_millisecond() {
+        let s = open();
+        eager(&s, T);
+        post(&s, "a", T - 50);
+        post(&s, "b", T - 49);
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "a"))).unwrap();
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(T - 49), "rows of the top's millisecond below its id may be missing");
+        // An old hole without an id lacks rows strictly below `below`.
+        let legacy = open();
+        legacy.conn.execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES ('srv', 'ch', ?1, 0)", params![T - 50]).unwrap();
+        post(&legacy, "a", T - 50);
+        assert_eq!(legacy.channel_held_from("srv", "ch"), Some(T - 50));
+    }
+
+    #[test]
+    fn a_tail_sent_holding_nothing_opens_the_hole_at_its_landed_bottom() {
+        let s = open();
+        assert!(s.note_top_page("srv", "ch", true, false, Some((T, "b"))).unwrap().is_none(), "a device holding rows got a hole from a page");
+        let hole = s.note_top_page("srv", "ch", true, true, Some((T, "b"))).unwrap().expect("a hole at the bottom");
+        assert_eq!((hole.below, hole.below_mid.as_deref(), hole.from), (T, Some("b"), i64::MIN));
+    }
+
+    #[test]
+    fn an_empty_start_opens_nothing() {
+        let s = open();
+        assert!(s.note_top_page("srv", "ch", true, true, None).unwrap().is_none());
+        assert!(!s.channel_hole_open("srv", "ch"));
+    }
+
+    #[test]
+    fn a_claimed_hole_keeps_serving_and_says_held_from() {
+        let s = open();
+        eager(&s, T);
+        post(&s, "a", T - 50);
+        post(&s, "b", T + 10);
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "a"))).unwrap();
+        s.claim_channel_hole("srv", "ch", "m1", T).unwrap();
+        assert_eq!(s.channel_hole("srv", "ch").unwrap().claimed_by.as_deref(), Some("m1"));
+        let MessageEnvelope::ChannelSyncBatch { messages, held_from, has_more, .. } = answer_request(&s, &channel_desc_request(&s, "srv", "ch", None, 100, 1)) else { panic!("a page") };
+        assert_eq!(held_from, Some(T + 10), "a claimed device answered as a whole holder");
+        assert!(!messages.is_empty() && has_more != Some(true));
+        s.unclaim_channel_hole("srv", "ch").unwrap();
+        assert!(s.channel_hole("srv", "ch").unwrap().claimed_by.is_none());
+    }
+
+    #[test]
+    fn a_confirmed_start_closes_the_hole_and_keeps_a_known_row() {
+        let s = open();
+        eager(&s, T);
+        s.confirm_channel_start("srv", "ch", &["m2".into(), "m1".into(), "m1".into()], None, T).unwrap();
+        assert!(known(&s) && !s.channel_hole_open("srv", "ch"));
+        let witnesses: String = s.conn.query_row("SELECT witnesses FROM channel_history_known", [], |r| r.get(0)).unwrap();
+        assert_eq!(witnesses, "m1,m2");
+        // A cleared channel keeps its floor as its line and no record.
+        let cleared = open();
+        post(&cleared, "c", T - 100);
+        cleared.clear_channel_history(T).unwrap();
+        cleared.confirm_channel_start("srv", "ch", &["m1".into(), "m2".into()], None, T).unwrap();
+        assert!(!known(&cleared));
+    }
+
+    #[test]
+    fn a_new_hole_forgets_the_known_row() {
+        let s = open();
+        confirm(&s);
+        eager(&s, T);
+        assert!(!known(&s), "an eager hole kept the record");
+        let t = open();
+        confirm(&t);
+        t.note_top_page("srv", "ch", true, true, Some((T, "b"))).unwrap();
+        assert!(!known(&t), "a tail's hole kept the record");
+        let u = open();
+        confirm(&u);
+        u.claim_hole_at("srv", "ch", (T, "b"), "m1", T).unwrap();
+        assert!(!known(&u), "an old app's walk kept the record");
+    }
+
+    #[test]
+    fn a_clear_forgets_the_known_row() {
+        let s = open();
+        post(&s, "a", T - 100);
+        confirm(&s);
+        s.clear_channel_history(T).unwrap();
+        assert!(!known(&s));
+    }
+
+    #[test]
+    fn server_delete_forgets_the_known_row() {
+        let s = open();
+        confirm(&s);
+        s.delete_server_state("srv").unwrap();
+        assert!(!known(&s));
+    }
+
+    /// A late joiner's hole outlives a leave with its rows: back in, it still vouches only
+    /// from where its history here begins, and a rejoin opens no second hole over it.
+    #[test]
+    fn a_late_joiner_who_leaves_and_rejoins_still_vouches_only_from_its_start() {
+        let s = open();
+        eager(&s, T);
+        post(&s, "a", T - 50);
+        post(&s, "b", T - 40);
+        s.note_top_page("srv", "ch", true, false, Some((T - 50, "a"))).unwrap();
+        let before = s.channel_held_from("srv", "ch");
+        assert_eq!(before, Some(T - 40));
+        s.delete_server_state("srv").unwrap();
+        assert!(s.channel_hole("srv", "ch").is_some_and(|h| h.below == T - 50), "a leave dropped the hole and kept the rows");
+        assert!(eager(&s, T + 1_000).is_empty(), "a rejoin opened a second hole");
+        assert_eq!(s.channel_held_from("srv", "ch"), before, "a rejoiner vouches as a full holder");
+        assert!(s.channel_history_begins_later("srv", "ch"));
+    }
+
+    #[test]
+    fn scrub_device_secrets_drops_known_rows() {
+        let s = open();
+        confirm(&s);
+        s.scrub_device_secrets().unwrap();
+        assert!(!known(&s), "a copy says it holds a channel whole");
+        let r = open();
+        confirm(&r);
+        r.forget_every_channel_known().unwrap();
+        assert!(!known(&r));
+    }
+
+    /// N1: an old hole's fill asks only down to its stretch floor (the last page of that
+    /// stretch closes it, `receive_channel_page`).
+    #[test]
+    fn legacy_hole_with_all_from_stops_at_its_floor() {
+        let s = open();
+        s.conn.execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES ('srv', 'ch', ?1, ?2)", params![T, T - 100]).unwrap();
+        let crate::node::types::HavenMessage::ChannelSyncRequest { since_timestamp, .. } = channel_desc_request(&s, "srv", "ch", Some((T, None)), 100, 1) else { panic!() };
+        assert_eq!(since_timestamp, T - 101);
+        s.note_top_page("srv", "ch", true, false, Some((T - 100, "a"))).unwrap();
+        assert!(s.channel_hole_open("srv", "ch"), "rows of the floor's millisecond below the cursor may be missing");
+        assert!(s.channel_hole("srv", "ch").is_some_and(|h| h.from == T - 100 && !h.eager()));
+    }
+
+    #[test]
+    fn hole_columns_migration_keeps_old_rows() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("old.db");
+        let key = "ab".repeat(32);
+        {
+            let s = MessageStore::open(path.to_str().unwrap(), &key).unwrap();
+            s.conn
+                .execute_batch(
+                    "DROP TABLE channel_sync_holes; DROP TABLE channel_history_known;
+                     CREATE TABLE channel_sync_holes (server_id TEXT NOT NULL, channel_id TEXT NOT NULL, below INTEGER NOT NULL, all_from INTEGER, PRIMARY KEY (server_id, channel_id));",
+                )
+                .unwrap();
+            s.conn.execute("INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES ('srv', 'ch', ?1, 0)", params![T]).unwrap();
+            post(&s, "a", T);
+            // The schema runs once per path per process: run it as an upgrade would.
+            MessageStore::init_schema(&s.conn).expect("the schema over a pre-T2 database");
+        }
+        let s = MessageStore::open(path.to_str().unwrap(), &key).unwrap();
+        let hole = s.channel_hole("srv", "ch").expect("the old hole survives");
+        assert_eq!((hole.below, hole.from, hole.below_mid, hole.claimed_by), (T, 0, None, None));
+        assert_eq!(s.channel_held_from("srv", "ch"), Some(T), "an old hole vouches as before");
+        assert!(!known(&s));
+    }
+}
+
+
+#[cfg(test)]
+mod tests_w2_node_card {
+    use super::*;
+
+    const LIMIT: u64 = crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE;
+    const PIN: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
+    const REF: &str = r#"{"id":"x","key":"k"}"#;
+
+    fn open(tmp: &crate::test_tmp::TestDir, name: &str) -> MessageStore {
+        MessageStore::open(tmp.path().join(name).to_str().unwrap(), &"ab".repeat(32)).unwrap()
+    }
+
+    /// A friend's DM card `fid` for post `mid`, `size` bytes, and the friend's pinned row.
+    fn card(s: &MessageStore, fid: &str, mid: &str, size: u64) {
+        s.insert_file_metadata(fid, "film.mkv", "mkv", "video/x-matroska", size, 0, false, None, None, Some(mid), "dm", "friend", "friend", false, 1_000, None, None, None).unwrap();
+        s.insert("friend", "the film", false, 1_000, Some("sig"), Some("pk"), Some(mid), None, Some(fid), Some(1_000_000), None, RowV4::new(Some(PIN), None)).unwrap();
+    }
+
+    fn write<'a>(fid: &'a str, mid: &'a str, held: Option<HeldRefWrite<'a>>) -> NodeCardWrite<'a> {
+        NodeCardWrite { fid, mid, author: "friend", local_master: "me", pin: PIN, limit: LIMIT, held }
+    }
+
+    fn held<'a>(json: &'a str, from: &'a str, over: Option<&'a str>) -> Option<HeldRefWrite<'a>> {
+        Some(HeldRefWrite { json, from, over })
+    }
+
+    fn pinned(s: &MessageStore, fid: &str) -> bool {
+        s.get_file_metadata(fid).unwrap().unwrap().node_pinned
+    }
+
+    #[test]
+    fn w2_only_an_over_limit_dm_card_its_post_pins_is_marked() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let s = open(&tmp, "w2.db");
+        card(&s, "big", "m-big", LIMIT + 1);
+        card(&s, "small", "m-small", LIMIT);
+        s.insert_file_metadata("chan", "a", "mkv", "v", LIMIT + 1, 0, false, None, None, Some("m-chan"), "channel", "srv:gen", "friend", false, 1, None, None, None).unwrap();
+        s.insert("friend", "the film", false, 1_000, Some("sig"), Some("pk"), Some("m-chan"), None, Some("chan"), Some(1_000_000), None, RowV4::new(Some(PIN), None)).unwrap();
+        card(&s, "other", "m-other", LIMIT + 1);
+        assert_eq!(s.pin_node_card(&write("big", "m-big", None)), Ok(true));
+        for (fid, mid, why) in [("small", "m-small", "within the limit"), ("chan", "m-chan", "a channel card"), ("other", "m-big", "another post")] {
+            assert_eq!(s.pin_node_card(&write(fid, mid, held(REF, "friend", None))), Ok(false), "{why}");
+            assert!(!pinned(&s, fid) && s.held_blob_ref(fid).is_none(), "{why}");
+        }
+        assert_eq!(s.pin_node_card(&NodeCardWrite { pin: &"bb".repeat(32), ..write("other", "m-other", None) }), Ok(false), "another pin");
+        assert_eq!(s.pin_node_card(&NodeCardWrite { author: "mallory", ..write("other", "m-other", None) }), Ok(false), "another author");
+        assert!(pinned(&s, "big") && !pinned(&s, "other"));
+    }
+
+    /// 0.15 never creates or sets 0.16's `node_only` mark: a pinned card, ref or not, stays
+    /// pullable here and reaches 0.16 unmarked.
+    #[test]
+    fn w2_a_pinned_card_never_carries_the_016_node_only_mark() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let s = open(&tmp, "w2.db");
+        card(&s, "bare", "m-bare", LIMIT + 1);
+        card(&s, "reffed", "m-reffed", LIMIT + 1);
+        s.pin_node_card(&write("bare", "m-bare", None)).unwrap();
+        s.pin_node_card(&write("reffed", "m-reffed", held(REF, "friend", None))).unwrap();
+        let has_column = |name: &str| {
+            s.conn.query_row("SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = ?1", params![name], |r| r.get::<_, i64>(0)).unwrap() > 0
+        };
+        assert!(!has_column("node_only") && !has_column("blob_json"), "0.15 writes none of 0.16's columns");
+        // 0.16's own migration and read: nothing here is marked.
+        s.conn.execute_batch("ALTER TABLE files ADD COLUMN node_only INTEGER;").unwrap();
+        let marked: i64 = s.conn.query_row("SELECT COUNT(*) FROM files WHERE node_only = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(marked, 0);
+        assert!(pinned(&s, "bare") && pinned(&s, "reffed"));
+    }
+
+    #[test]
+    fn w2_a_held_ref_lands_only_on_a_live_pinned_card() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let s = open(&tmp, "w2.db");
+        card(&s, "f1", "m1", LIMIT + 1);
+        assert_eq!(s.pin_node_card(&write("f1", "m1", held(REF, "dev-a", None))), Ok(true));
+        assert_eq!(s.held_blob_ref("f1"), Some((REF.to_string(), "dev-a".to_string())));
+        assert_eq!(s.held_blob_supplier("f1").as_deref(), Some("dev-a"));
+        s.pin_node_card(&write("f1", "m1", held("{}", "dev-b", None))).unwrap();
+        assert_eq!(s.held_blob_supplier("f1").as_deref(), Some("dev-a"), "a full slot takes nothing unless the caller may replace its supplier");
+        s.pin_node_card(&write("f1", "m1", held("{}", "dev-b", Some("dev-x")))).unwrap();
+        assert_eq!(s.held_blob_supplier("f1").as_deref(), Some("dev-a"), "a replacement names the supplier it replaces");
+        s.pin_node_card(&write("f1", "m1", held("{}", "dev-b", Some("dev-a")))).unwrap();
+        assert_eq!(s.held_blob_ref("f1"), Some(("{}".to_string(), "dev-b".to_string())), "and then replaces it");
+        card(&s, "f2", "m2", LIMIT + 1);
+        s.conn.execute("UPDATE files SET expired_at = 9 WHERE file_id = 'f2'", []).unwrap();
+        s.pin_node_card(&write("f2", "m2", held(REF, "dev-a", None))).unwrap();
+        assert_eq!(s.held_blob_ref("f2"), None, "an expired file holds no key");
+    }
+
+    /// Review F2: a deletion that lands between `lands` and the write (another process, or
+    /// the sync landing) holds nothing: the write re-checks the post itself.
+    #[test]
+    fn w2_review_a_ref_is_never_held_for_a_post_hidden_after_the_check() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let s = open(&tmp, "w2.db");
+        card(&s, "f1", "m1", LIMIT + 1);
+        assert!(s.dm_row_pins_file("m1", "f1", "friend", "me", PIN), "lands said yes");
+        s.set_dm_message_hidden("m1", 5_000).unwrap();
+        assert_eq!(s.pin_node_card(&write("f1", "m1", held(REF, "dev-a", None))), Ok(false));
+        assert_eq!(s.held_blob_ref("f1"), None, "a key was held for a deleted post");
+    }
+
+    /// The key a held ref carries goes with its post, on every path that ends it.
+    #[test]
+    fn w2_a_held_ref_dies_with_its_post() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let s = open(&tmp, "w2.db");
+        for (fid, mid) in [("hid", "m-hid"), ("del", "m-del"), ("exp", "m-exp"), ("keep", "m-keep")] {
+            card(&s, fid, mid, LIMIT + 1);
+            s.pin_node_card(&write(fid, mid, held(REF, "dev-a", None))).unwrap();
+        }
+        s.set_dm_message_hidden("m-hid", 5_000).unwrap();
+        s.conn.execute("DELETE FROM messages WHERE message_id = 'm-del'", []).unwrap();
+        s.conn.execute("UPDATE files SET expired_at = 9 WHERE file_id = 'exp'", []).unwrap();
+        for fid in ["hid", "del", "exp"] {
+            assert_eq!(s.held_blob_ref(fid), None, "{fid}: the key outlived its post");
+        }
+        assert!(s.held_blob_ref("keep").is_some());
+        // A history prune deletes the row too.
+        assert!(s.prune_dm_messages_before("friend", 2_000).is_ok_and(|n| n > 0));
+        assert_eq!(s.held_blob_ref("keep"), None, "a pruned post keeps no key");
+    }
+
+    /// An older database gains the columns and triggers; its cards are not pinned.
+    #[test]
+    fn w2_an_older_database_takes_the_node_card_columns() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("old.db");
+        let key = "ab".repeat(32);
+        {
+            let s = MessageStore::open(path.to_str().unwrap(), &key).unwrap();
+            card(&s, "f1", "m1", LIMIT + 1);
+            s.conn
+                .execute_batch(
+                    "DROP TRIGGER held_ref_dies_on_hide; DROP TRIGGER held_ref_dies_with_row; DROP TRIGGER held_ref_dies_on_expiry;
+                     ALTER TABLE files DROP COLUMN node_pinned; ALTER TABLE files DROP COLUMN held_blob_ref; ALTER TABLE files DROP COLUMN held_blob_from;",
+                )
+                .unwrap();
+            MessageStore::init_schema(&s.conn).expect("the schema over a pre-W2 database");
+        }
+        let s = MessageStore::open(path.to_str().unwrap(), &key).unwrap();
+        assert!(!pinned(&s, "f1"), "an old card is not pinned");
+        s.pin_node_card(&write("f1", "m1", held(REF, "dev-a", None))).unwrap();
+        assert!(pinned(&s, "f1"));
+        s.set_dm_message_hidden("m1", 5_000).unwrap();
+        assert_eq!(s.held_blob_ref("f1"), None, "the triggers came back");
     }
 }

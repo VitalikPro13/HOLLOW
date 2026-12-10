@@ -20,6 +20,19 @@ const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 64;
 const STREAM_PIECE: usize = 1024 * 1024;
 
+/// The data-root folders whose files are content (HOL-SEC-254). The token rides
+/// every URL a player is handed, so nothing else under the root (identity,
+/// database, logs, profiles.json, temp) is ever served.
+const CONTENT_FOLDERS: [&str; 4] = ["files", "audio_cache", "vault_cache", "shares"];
+
+/// The content folder `rel` (relative to the data root) lies in, or `None`.
+/// Dot-named temps inside a folder hold that folder's own content in flight, so
+/// they are not refused: refusing them guarded nothing and broke dot-named shares.
+fn content_folder(rel: &Path) -> Option<&'static str> {
+    let Some(Component::Normal(first)) = rel.components().next() else { return None };
+    CONTENT_FOLDERS.into_iter().find(|f| first == std::ffi::OsStr::new(f))
+}
+
 fn server_slot() -> &'static Mutex<Option<(u16, String)>> {
     static SLOT: OnceLock<Mutex<Option<(u16, String)>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
@@ -33,6 +46,9 @@ pub fn media_url(path: &Path) -> Result<String, String> {
     let rel = full
         .strip_prefix(&root)
         .map_err(|_| "Media must live under the Hollow data folder".to_string())?;
+    if content_folder(rel).is_none() {
+        return Err("Media must live in a Hollow content folder".to_string());
+    }
     let rel = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_string())
@@ -238,7 +254,7 @@ async fn write_status(
 }
 
 /// `/{token}/{rel}` to an absolute path, or `None` for a bad token or anything
-/// that does not resolve under the data root.
+/// that does not resolve inside the content folder `rel` names, links followed.
 fn resolve(target: &str, token: &str) -> Option<PathBuf> {
     let target = target.split(['?', '#']).next().unwrap_or(target);
     let rest = target.strip_prefix('/')?;
@@ -251,9 +267,15 @@ fn resolve(target: &str, token: &str) -> Option<PathBuf> {
     if relp.components().any(|c| !matches!(c, Component::Normal(_))) {
         return None;
     }
+    let folder = content_folder(&relp)?;
     let root = canonical_root().ok()?;
     let full = std::fs::canonicalize(root.join(relp)).ok()?;
-    full.starts_with(&root).then_some(full)
+    let resolved = full.strip_prefix(&root).ok()?;
+    // Windows opens a folder as a file of length 0, so only regular files pass.
+    if !full.is_file() {
+        return None;
+    }
+    (content_folder(resolved) == Some(folder)).then_some(full)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -499,5 +521,242 @@ mod tests {
             "the server must cut the connection short, got a full body of {} bytes",
             body.len(),
         );
+    }
+
+    fn status_of(port: u16, target: &str) -> String {
+        let (head, _) = http(port, &format!("GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+        head.lines().next().unwrap_or_default().to_string()
+    }
+
+    /// HOL-SEC-254: the token rides every URL a media player is handed, so it may
+    /// only ever open content, never the identity, database, logs or profiles.json
+    /// beside it at the data root.
+    #[test]
+    fn at_rest_server_serves_only_content_folders() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        at_rest::reset_for_test();
+        let db = dir.path().join("messages.db").to_string_lossy().to_string();
+        at_rest::init(&db, &"5d".repeat(32)).expect("ring");
+
+        let root = dir.path();
+        for folder in CONTENT_FOLDERS {
+            at_rest::write_all(&root.join(folder).join("clip.mp4"), b"content").expect("content");
+        }
+        std::fs::write(root.join("files").join("legacy.ogg"), b"old plaintext").expect("legacy");
+        std::fs::write(root.join("profiles.json"), b"{\"secret\":1}").expect("profiles");
+        std::fs::write(root.join("hollow_debug.log"), b"log").expect("log");
+        std::fs::create_dir_all(root.join("logs")).expect("logs");
+        std::fs::write(root.join("logs").join("x.mp4"), b"sibling").expect("sibling");
+        std::fs::create_dir_all(root.join("temp")).expect("temp");
+        std::fs::write(root.join("temp").join("voice.ogg"), b"staged").expect("staged");
+        at_rest::write_all(&root.join("shares").join(".clip.mp4"), b"dot-named share").expect("dot share");
+
+        let url = media_url(&root.join("files").join("clip.mp4")).expect("url");
+        let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback only");
+        let (port_s, path) = rest.split_once('/').expect("path");
+        let port: u16 = port_s.parse().expect("port");
+        let token = path.split('/').next().expect("token").to_string();
+
+        for folder in CONTENT_FOLDERS {
+            let s = status_of(port, &format!("/{token}/{folder}/clip.mp4"));
+            assert!(s.starts_with("HTTP/1.1 200"), "{folder} is content and must be served: {s}");
+        }
+        let s = status_of(port, &format!("/{token}/files/legacy.ogg"));
+        assert!(s.starts_with("HTTP/1.1 200"), "a plaintext file in a content folder still plays: {s}");
+        let s = status_of(port, &format!("/{token}/shares/.clip.mp4"));
+        assert!(s.starts_with("HTTP/1.1 200"), "a share named with a leading dot still plays: {s}");
+
+        let refused = [
+            "profiles.json",
+            "hollow_debug.log",
+            "messages.db",
+            "logs/x.mp4",
+            "temp/voice.ogg",
+            "files",
+            "files/../profiles.json",
+            "files%2F..%2Fprofiles.json",
+            "files/%2e%2e/profiles.json",
+            "files%5C..%5Cprofiles.json",
+            "%2Fprofiles.json",
+            "FILES/clip.mp4",
+            "files_x/clip.mp4",
+        ];
+        for rel in refused {
+            let s = status_of(port, &format!("/{token}/{rel}"));
+            assert!(s.starts_with("HTTP/1.1 404"), "{rel} must not be served: {s}");
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("profiles.json"), root.join("files").join("link.mp4"))
+                .expect("symlink out");
+            let s = status_of(port, &format!("/{token}/files/link.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a link out of files/ must not be served: {s}");
+            std::os::unix::fs::symlink(root.join("logs"), root.join("shares").join("logs"))
+                .expect("dir symlink out");
+            let s = status_of(port, &format!("/{token}/shares/logs/x.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a linked folder out of shares/ must not be served: {s}");
+            std::os::unix::fs::symlink(root.join("files").join("clip.mp4"), root.join("vault_cache").join("hop.mp4"))
+                .expect("symlink across");
+            let s = status_of(port, &format!("/{token}/vault_cache/hop.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a link must stay inside the folder it names: {s}");
+            std::os::unix::fs::symlink(root.join("files").join("clip.mp4"), root.join("logs").join("in.mp4"))
+                .expect("symlink in");
+            let s = status_of(port, &format!("/{token}/logs/in.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "the request itself must name a content folder: {s}");
+        }
+
+        // Each layer alone on Windows, through directory junctions (no privilege needed).
+        #[cfg(windows)]
+        {
+            junction(&root.join("logs").join("inj"), &root.join("files"));
+            let s = status_of(port, &format!("/{token}/logs/inj/clip.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "the request itself must name a content folder: {s}");
+            junction(&root.join("vault_cache").join("hop"), &root.join("files"));
+            let s = status_of(port, &format!("/{token}/vault_cache/hop/clip.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a junction must stay inside the folder it names: {s}");
+            junction(&root.join("shares").join("logs"), &root.join("logs"));
+            let s = status_of(port, &format!("/{token}/shares/logs/x.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a junction out of shares/ must not be served: {s}");
+            junction(&root.join("files").join("same"), &root.join("files"));
+            let s = status_of(port, &format!("/{token}/files/same/clip.mp4"));
+            assert!(s.starts_with("HTTP/1.1 200"), "a junction inside its own folder still plays: {s}");
+        }
+
+        let s = status_of(port, &format!("/{}/files/clip.mp4", "0".repeat(64)));
+        assert!(s.starts_with("HTTP/1.1 404"), "a wrong token must 404: {s}");
+        let s = status_of(port, &format!("/{}/files/clip.mp4", &token[..63]));
+        assert!(s.starts_with("HTTP/1.1 404"), "a short token must 404: {s}");
+    }
+
+    /// The URL builder names only content too, so a caller holding a path outside
+    /// the content folders gets an error it can fall back on, never a URL.
+    #[test]
+    fn media_url_names_only_content_folders() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        at_rest::reset_for_test();
+        let db = dir.path().join("messages.db").to_string_lossy().to_string();
+        at_rest::init(&db, &"5e".repeat(32)).expect("ring");
+
+        let root = dir.path();
+        at_rest::write_all(&root.join("audio_cache").join("a.wav"), b"wave").expect("content");
+        std::fs::write(root.join("profiles.json"), b"{}").expect("profiles");
+        std::fs::create_dir_all(root.join("temp")).expect("temp");
+        std::fs::write(root.join("temp").join("voice.ogg"), b"staged").expect("staged");
+
+        assert!(media_url(&root.join("audio_cache").join("a.wav")).is_ok());
+        assert!(media_url(&root.join("profiles.json")).is_err(), "a root file gets no URL");
+        assert!(media_url(&root.join("temp").join("voice.ogg")).is_err(), "temp/ gets no URL");
+        at_rest::write_all(&root.join("shares").join(".clip.mp4"), b"dot share").expect("dot share");
+        assert!(media_url(&root.join("shares").join(".clip.mp4")).is_ok(), "a dot-named share gets a URL");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("profiles.json"), root.join("audio_cache").join("l.wav"))
+                .expect("symlink out");
+            assert!(media_url(&root.join("audio_cache").join("l.wav")).is_err(), "a link out gets no URL");
+        }
+        #[cfg(windows)]
+        {
+            junction(&root.join("audio_cache").join("t"), &root.join("temp"));
+            assert!(media_url(&root.join("audio_cache").join("t").join("voice.ogg")).is_err(), "a junction out gets no URL");
+        }
+    }
+
+    /// A directory junction at `link` onto `target`: unlike a symlink it needs no
+    /// privilege, so it is what an unprivileged process could plant.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink");
+        assert!(out.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Probes beyond the list above (review of HOL-SEC-254): each stays refused,
+    /// while an older dot-named send copy and a linked data root still play.
+    #[test]
+    fn rev254_more_escape_probes_and_honest_paths() {
+        let _g = crate::node::resolver::test_lock();
+        let real = crate::test_tmp::tempdir().expect("tempdir");
+        let linkdir = crate::test_tmp::tempdir().expect("tempdir2");
+        #[cfg(unix)]
+        let rootp = {
+            let l = linkdir.path().join("root_link");
+            std::os::unix::fs::symlink(real.path(), &l).expect("root link");
+            l
+        };
+        #[cfg(windows)]
+        let rootp = {
+            let l = linkdir.path().join("root_link");
+            junction(&l, real.path());
+            l
+        };
+        #[cfg(not(any(unix, windows)))]
+        let rootp = {
+            let _ = &linkdir;
+            real.path().to_path_buf()
+        };
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", &rootp) };
+        at_rest::reset_for_test();
+        let db = rootp.join("messages.db").to_string_lossy().to_string();
+        at_rest::init(&db, &"6c".repeat(32)).expect("ring");
+        let root = rootp.as_path();
+        at_rest::write_all(&root.join("files").join("clip.mp4"), b"content").expect("content");
+        at_rest::write_all(&root.join("shares").join("send_00ff").join(".v.mp4"), b"copy").expect("copy");
+        std::fs::write(root.join("profiles.json"), b"{\"secret\":1}").expect("profiles");
+        std::fs::create_dir_all(root.join("files_x")).unwrap();
+        std::fs::write(root.join("files_x").join("a.mp4"), b"x").unwrap();
+        std::fs::create_dir_all(root.join(".replaced")).unwrap();
+        std::fs::write(root.join(".replaced").join("messages.db"), b"db").unwrap();
+
+        let url = media_url(&root.join("shares").join("send_00ff").join(".v.mp4")).expect("send copy gets a url");
+        let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback");
+        let (port_s, path) = rest.split_once('/').expect("path");
+        let port: u16 = port_s.parse().expect("port");
+        let token = path.split('/').next().expect("token").to_string();
+        let s = status_of(port, &format!("/{path}"));
+        assert!(s.starts_with("HTTP/1.1 200"), "a dot-named send copy plays through its own url: {s}");
+        let s = status_of(port, &format!("/{token}/files/clip.mp4"));
+        assert!(s.starts_with("HTTP/1.1 200"), "content plays under a linked root: {s}");
+
+        for rel in [
+            "files_x/a.mp4",
+            "files%2F..%2F.replaced%2Fmessages.db",
+            ".replaced/messages.db",
+            "./files/clip.mp4",
+            "/profiles.json",
+            "%2F%2Fserver%2Fshare%2Fx.mp4",
+            "files/clip.mp4%00",
+            "files/..%5Cprofiles.json",
+            "files%5C..%5C..%5Cprofiles.json",
+            "files/%252e%252e/profiles.json",
+            "files%00/../profiles.json",
+        ] {
+            let s = status_of(port, &format!("/{token}/{rel}"));
+            assert!(s.starts_with("HTTP/1.1 404"), "{rel} must not be served: {s}");
+        }
+        let s = status_of(port, &format!("http://127.0.0.1:{port}/{token}/profiles.json"));
+        assert!(s.starts_with("HTTP/1.1 404"), "absolute-form target: {s}");
+
+        // A linked dot-named folder at the root is outside every content folder.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join(".replaced"), root.join("files").join("r")).expect("dir link");
+        #[cfg(windows)]
+        junction(&root.join("files").join("r"), &root.join(".replaced"));
+        #[cfg(any(unix, windows))]
+        {
+            let s = status_of(port, &format!("/{token}/files/r/messages.db"));
+            assert!(s.starts_with("HTTP/1.1 404"), "linked dot folder at root: {s}");
+        }
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
     }
 }

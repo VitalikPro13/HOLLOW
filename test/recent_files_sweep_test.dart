@@ -67,6 +67,7 @@ StoredFileInfo _file(
   bool seconds = false,
   int? completedAt,
   int? expiredAt,
+  bool nodePinned = false,
 }) {
   final created = _now.subtract(age).millisecondsSinceEpoch;
   return StoredFileInfo(
@@ -85,6 +86,7 @@ StoredFileInfo _file(
     createdAt: seconds ? created ~/ 1000 : created,
     completedAt: completedAt,
     expiredAt: expiredAt,
+    nodePinned: nodePinned,
   );
 }
 
@@ -171,6 +173,15 @@ void main() {
     expect(picked, ['wanted']);
   });
 
+  test('a node-pinned file is asked for like any other, under the same threshold', () {
+    final mb = 169;
+    final picked = _select([
+      _file('pinned', nodePinned: true),
+      _file('pinned-big', nodePinned: true, size: (mb + 1) * 1024 * 1024, age: const Duration(minutes: 2)),
+    ], mb: {'dm:friend-master': mb});
+    expect(picked, ['pinned']);
+  });
+
   test('a long history asks for no more than the limit', () {
     final rows = [
       for (var i = 0; i < 10; i++) _file('f$i', age: Duration(minutes: i)),
@@ -216,6 +227,7 @@ void main() {
         senderId: f.senderId,
         isMine: f.isMine,
         createdAt: DateTime.now().subtract(age).millisecondsSinceEpoch,
+        nodePinned: false,
       );
     }
 

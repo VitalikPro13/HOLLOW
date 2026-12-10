@@ -116,6 +116,9 @@ pub enum WsCommand {
     /// held and fetch receivers are never listed): what the pacer prices a frame into it
     /// for (relay_pace). Never reaches the relay.
     RoomBound { room_code: String, devices: u32 },
+    /// The node holds no server for the room any more: it is priced as unknown again until
+    /// the node bounds it anew. Never reaches the relay.
+    RoomUnbound { room_code: String },
     LeaveRoom { room_code: String },
     /// Broadcast an encrypted message to all peers in a room.
     SendToRoom { room_code: String, data: Vec<u8> },
@@ -1248,6 +1251,10 @@ impl Client {
                 self.rooms.bounds.insert(room_code.clone(), *devices);
                 return;
             }
+            WsCommand::RoomUnbound { room_code } => {
+                self.rooms.bounds.remove(room_code);
+                return;
+            }
             WsCommand::RetryDenied { room } => {
                 self.retry_denied(room.as_deref());
                 return;
@@ -1607,7 +1614,7 @@ impl Client {
             .get(room)
             .and_then(|d| self.proof_door().and_then(|session| door_proof(session, room, &d.0)));
         let have = self.rooms.audit.asks_short(room).then_some(true);
-        let mut join = ClientMsg::Join { room: room.to_string(), inbox_roster, door_proof, pv: Some(2), have };
+        let mut join = ClientMsg::Join { room: room.to_string(), inbox_roster, door_proof, pv: Some(PRESENCE_V), have };
         let text = serde_json::to_string(&join).ok()?;
         // A replay's echo is the same join whether or not its answer arrived in between.
         if let ClientMsg::Join { have, .. } = &mut join {
@@ -2766,6 +2773,7 @@ fn command_frame(cmd: &WsCommand) -> Option<Frame> {
         | WsCommand::LeaveRoom { .. }
         | WsCommand::SetDoor { .. }
         | WsCommand::RoomBound { .. }
+        | WsCommand::RoomUnbound { .. }
         | WsCommand::Carry { .. }
         | WsCommand::AfterSave { .. }
         | WsCommand::AfterMlsSave { .. }
@@ -3268,6 +3276,16 @@ async fn sign_in(
             Ok(Opened { stream, door, ask, reply, path })
         }
     }
+}
+
+/// What every join says of how presence reaches us: in batches. The relay also reads it as
+/// the mark of an app since 0.14 and refuses a join without it (relay `old_clients.h`).
+pub(crate) const PRESENCE_V: u8 = 2;
+
+/// The join the push fetch and the forwarder send, outside the node's own loop.
+pub(crate) fn plain_join_text(room: &str) -> String {
+    let join = ClientMsg::Join { room: room.to_string(), inbox_roster: None, door_proof: None, pv: Some(PRESENCE_V), have: None };
+    serde_json::to_string(&join).unwrap_or_default()
 }
 
 /// A signed-in socket for the push fetch and the forwarder: today's v2 frame, never a
@@ -3864,7 +3882,8 @@ mod tests {
         assert_eq!(LicenseRefusal::from_code("account_denied"), None, "a denial is no license refusal");
     }
 
-    /// g13: the audit asks for a digest, and old asks are gone from the wire.
+    /// g13: the audit asks for a digest, and old asks are gone from the wire. A 0.13.0
+    /// relay answers a digest only when asked, and self-hosted relays update late.
     #[test]
     fn an_audit_asks_for_the_digest() {
         let Frame::Text(t) = command_frame(&WsCommand::DiscoverPeers { room_code: "r".into() }).unwrap() else { panic!() };
@@ -4029,6 +4048,38 @@ mod tests {
         let (sum, count) = super::super::presence_audit::digest([x.clone()].iter());
         feed(&tx, &mut rooms, false, &format!(r#"{{"type":"members","room":"gone","digest":{sum},"count":{count}}}"#));
         assert!(rooms.rejoin_full.is_empty(), "a room we do not hold is never joined again");
+    }
+
+    /// a15-relay: a 0.15 relay refuses a join without `pv:2` as an app before 0.14, so every
+    /// join this crate sends outside `render_join` goes through `plain_join_text`.
+    #[test]
+    fn every_relay_join_says_pv2() {
+        let plain: serde_json::Value = serde_json::from_str(&plain_join_text("fwd:x")).unwrap();
+        assert_eq!(plain, serde_json::json!({ "type": "join", "room": "fwd:x", "pv": 2 }));
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src];
+        let mut found = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
+                let live = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+                let joins = ["\"type\": \"join\"", "\"type\":\"join\"", "ClientMsg::Join { room"];
+                let n: usize = joins.iter().map(|j| live.matches(j).count()).sum();
+                let allowed = if p.ends_with("node/ws_client.rs") { 2 } else { 0 };
+                if n != allowed {
+                    found.push(format!("{}: {n} join(s) built, {allowed} allowed", p.display()));
+                }
+            }
+        }
+        assert!(found.is_empty(), "a join built outside render_join/plain_join_text: {found:?}");
     }
 
     #[tokio::test]
@@ -4728,5 +4779,32 @@ mod tests {
         assert_eq!(WsCommand::JoinRoom { room_code: "r".into() }.class(), Class::RoomState);
         assert_eq!(WsCommand::GetTurnCredentials.class(), Class::Ordinary);
         assert_eq!(binary_payload(b"\x05r\x00x"), None, "a relay opcode is no client frame");
+    }
+
+    /// HOL-SEC-282 review L1: a server left and joined again is priced as unknown, never by
+    /// the bound it held before the leave. A leave alone keeps the bound (a held server leaves
+    /// its room for other reasons, and the node would never send the unchanged value again):
+    /// the node unbinds the room once its server is gone (`room_bounds::forget_gone`).
+    #[test]
+    fn review_pace30_a_rejoined_server_is_priced_as_unknown() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut client = Client::new(
+            Dial { url: "wss://relay.example/ws".into(), peer_id: "me".into(), keypair_proto: vec![], pub_key_b64: String::new(), license_key: None, fetch: false },
+            Timing::default(),
+            tx,
+            false,
+        );
+        let room = "0123456789abcdef0123456789abcdef01234567";
+        client.enqueue(WsCommand::RoomBound { room_code: room.into(), devices: 2 });
+        client.enqueue(WsCommand::JoinRoom { room_code: room.into() });
+        client.enqueue(WsCommand::LeaveRoom { room_code: room.into() });
+        assert_eq!(relay_pace::devices(&client.rooms, room), 2, "a leave alone keeps the bound");
+        client.enqueue(WsCommand::RoomUnbound { room_code: room.into() });
+        client.enqueue(WsCommand::JoinRoom { room_code: room.into() });
+        assert_eq!(
+            relay_pace::devices(&client.rooms, room),
+            i64::from(relay_pace::UNKNOWN_SERVER_DEVICES),
+            "the rejoined server is priced by the bound it held before the leave"
+        );
     }
 }

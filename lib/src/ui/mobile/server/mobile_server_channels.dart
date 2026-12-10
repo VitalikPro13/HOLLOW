@@ -5,10 +5,8 @@ import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
-import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
-import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
@@ -399,26 +397,24 @@ class _ChannelRow extends ConsumerWidget {
     if (!live) return row;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [row, _VoicePeople(people: people)],
+      children: [row, _VoicePeople(serverId: serverId, people: people)],
     );
   }
 }
 
 /// Who is in a voice room: a few faces and their names.
 class _VoicePeople extends ConsumerWidget {
+  final String serverId;
   final List<String> people;
 
-  const _VoicePeople({required this.people});
+  const _VoicePeople({required this.serverId, required this.people});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final hollow = HollowTheme.of(context);
-    final profiles = ref.watch(profileProvider);
-    // displayNameFor reads the nickname cache, so a rename must rebuild.
-    ref.watch(localNicknameProvider);
     final neutral = NamePaint([hollow.textSecondary]);
     (String, NamePaint) named(String p) => (
-          displayNameFor(profiles, p),
+          ref.serverName(serverId, p),
           ref.chosenNamePaintOf(p, hollow) ?? neutral,
         );
     final style =

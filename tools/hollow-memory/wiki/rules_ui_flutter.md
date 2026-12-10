@@ -102,6 +102,19 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   More there); the side chat beside a call keeps Add reaction and More only. It lives in the Overlay, so it forwards a wheel AND a
   trackpad pan start to the list under it (#167): a new floating control over a scrolling list
   does the same, or the scroll stops dead over it. `test/widget/message_hover_test.dart`.
+- Holding the middle mouse button scrolls a desktop list (`MiddleDragScroll`, #188): chat lists in
+  `reversedChatList`, every other vertical list through `HollowScrollBehavior`. Hold only, never a
+  click toggle (Linux pastes on a middle click); raw pointer events, never a recognizer, so
+  selection keeps its arena. The innermost wrapper takes the press only when it can scroll
+  vertically (`canScroll`): a short nested list, a multiline field or a sideways list leaves the
+  hold to the page around it (`middle_drag_nested_test`). A new scrolling surface that opts out of the behaviour's scrollbars
+  (`copyWith(scrollbars: false)`) wraps itself. Wiki `ui_chat_pane_shared`.
+- A Unicode emoji drawn as a glyph in a box (reactions, picker cells, quick reactions,
+  autocomplete) is `EmojiGlyph`, never a `Text` with a font size (#183): a line taller than its box
+  is clipped by the paragraph, and each OS's emoji face places its picture differently
+  (`kEmojiInkLift`). Wiki `ui_message_bubbles` ReactionBar.
+- A person's name in a server voice room (rows, tiles, shares, menus) is `ref.serverName(serverId,
+  master)`, the member list's resolution, watched (#184). Wiki `ui_channel_sidebar`.
 - The chat scrollbar (`ChatScrollRail`) is sized from MEASURED row heights, never from the
   count of visible rows, and a thumb drag scrolls by pixels (#158: a narrow voice-room chat's
   thumb resized and the list flicked under a still pointer). Wiki `ui_chat_pane_shared`.
@@ -155,6 +168,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   edge never fire; inset by `kWindowEdgeDeadStrip`. Scrollbars = ONE app-wide gutter
   (`HollowScrollBehavior`), never a manual `Scrollbar` (double thumb).
   `feedback_window_edge_dead_strip`.
+- A box that paints an image under a scrim stops the image short of the scrim's opaque edge
+  (#182): an edge between physical pixels (restored windows, display scales) shows the image as a
+  line; the phone's folding server header does the same (`banner_header_seam_test`,
+  `mobile_server_page_test` "no banner row shows below the phone header").
 - Interface scale = ONE root scaled viewport (`UiScale`, `app.dart`): window coords are
   NOT overlay coords, so anchor via `overlayAnchorOf`/`overlayPositionOf`, never a bare
   `localToGlobal`; `MediaQuery.size` is the SLOT; zoom SHRINKS the viewport. Chat text =
@@ -192,6 +209,11 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   bottom-pinned, instant post-frame `jumpTo(0,0)` ONLY, scrolled-up reading FREEZES the
   display, `findChildIndexCallback` mandatory (CI-guarded). Extend the shared module,
   never copy it. `feedback_reverse_chat_lists`.
+- A second section in a chat list (the channel peek, T5) composes through a PURE filter
+  (`withPeekedRows` / `peekDisplayRows`), never `_displayMessages`' own side effects (its
+  freeze cut and `_albums`); anything added or cut at the near end of the list re-anchors
+  the row on screen before the frame (`ChannelPager.holdPlace` / `_restore`), and its rows
+  count as seen in `unreadDividerIndex` or the "New" line lands on them.
 - Never wrap `SelectionArea` AROUND a scrolling message list: under `UiScale` the
   selection delegate mis-locates the drag edge, so clicks jump the viewport and
   autoscroll never stops (#35). Scope to ROWS via `selectionMustBeScopedToRows()`.
@@ -216,9 +238,14 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   (pointer moved from CLAUDE.md).
 - A surface that would say "offline" reads `linkDownProvider`: a relay refusal reads "Refused
   by this relay" and opens the refusal dialog, never "offline" (874767c6).
-- A chat empty state claims where a channel starts only after both the cleared and the
-  begins-later reads answered: "Older messages were cleared from this device.", "Older
-  messages aren't on this device yet.", else "This is the beginning of the channel." (AR-39).
+- A chat empty state claims where a channel starts only after the coverage read answered
+  (`channelHistoryCoverageProvider`): "Older messages were cleared from this device.", "Older
+  messages aren't on this device yet.", no line for a window or a reason this build does not
+  know, else "This is the beginning of the channel." (AR-39). The Archive's viewers and export
+  dialog read the same coverage (one `HistoryNoticeRow`; this device's copy never says older
+  messages are absent, since older rows can be listed under it); an imported archive's
+  statement is always worded as the archive's claim, never this device's knowledge
+  (`archive_history_banner.dart`).
 - Desktop's channel-topic subscribe listener microtask-defers past the server-switch
   selection batch (the channel is written BEFORE the server); subscribes ALWAYS go through
   `subscribeChannelTopics()`. Moved from CLAUDE.md (`feedback_channel_topic_subscriptions`).

@@ -183,9 +183,14 @@ class AgeGateNotifier extends Notifier<AgeGateState> {
   /// Set once this process told Rust how Android was installed.
   static bool _installTold = false;
 
+  /// Loads started so far: only the newest-started one may land, since reads that
+  /// overlap (a list refresh, an AgeGateChanged) can answer out of order.
+  int _loads = 0;
+
   /// Re-read the gate and the hidden set from Rust.
   Future<void> load() async {
     final mode = ref.read(ageGateModeProvider);
+    final load = ++_loads;
     try {
       // Once per start, so a later sideload gets its toggle back.
       if (!_installTold && !kIsWeb && Platform.isAndroid) {
@@ -197,6 +202,7 @@ class AgeGateNotifier extends Notifier<AgeGateState> {
       final hidden = mode == AgeGateMode.desktop
           ? const <String>{}
           : (await age_api.ageHiddenServers()).toSet();
+      if (load != _loads) return;
       final next = AgeGateState(
         allowedHere: status.allowedHere,
         phonesAllow: status.phonesAllow,

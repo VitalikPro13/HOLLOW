@@ -63,6 +63,7 @@ StoredFileInfo _recent(String id,
       senderId: sender,
       isMine: false,
       createdAt: DateTime.now().subtract(const Duration(minutes: 5)).millisecondsSinceEpoch,
+      nodePinned: false,
     );
 
 void main() {

@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +11,7 @@ import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/system_notification_provider.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
@@ -16,6 +19,8 @@ import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/core/device_proof_copy.dart';
 import 'package:hollow/src/ui/chat/held_out_server.dart';
+import 'package:hollow/src/ui/components/hollow_count_badge.dart';
+import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_member_panel.dart';
@@ -116,14 +121,16 @@ late GlobalKey<NavigatorState> _nav;
 Future<void> _pumpHost(
   WidgetTester tester, {
   bool banner = true,
+  Uint8List? bannerBytes,
+  double dpr = 1,
   Size size = const Size(400, 800),
   TextScaler textScaler = TextScaler.noScaling,
   List<Override> extra = const [],
   List<MobileChannelEntry>? entries,
   Map<String, ServerInfo>? servers,
 }) async {
-  tester.view.physicalSize = size;
-  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = size * dpr;
+  tester.view.devicePixelRatio = dpr;
   addTearDown(tester.view.reset);
   _stack = _Stack();
   _nav = GlobalKey<NavigatorState>();
@@ -133,7 +140,8 @@ Future<void> _pumpHost(
       serverBannerProvider.overrideWith(() => _Banners({
             if (banner)
               kServerId1:
-                  ServerBannerEntry(bytes: _png, hash: 'h1', animated: false),
+                  ServerBannerEntry(
+                      bytes: bannerBytes ?? _png, hash: 'h1', animated: false),
           })),
       mobileServerChannelsProvider
           .overrideWith((ref, serverId) async => entries ?? _entries),
@@ -241,6 +249,66 @@ void main() {
     expect(find.text('Invite people'), findsNothing,
         reason: 'the server sheet offers no invite either');
   });
+
+  testWidgets('a server a restore holds us in opens to the wait, not channels',
+      (tester) async {
+    _tester = tester;
+    await _pumpHost(tester, servers: {
+      for (final e in testServers.entries)
+        e.key:
+            e.key == kServerId1 ? e.value.copyWith(restoring: true) : e.value,
+    });
+    await _openServer(tester);
+    expect(find.byType(HeldOutServerPane), findsOneWidget);
+    expect(find.text(restoringTitle('Test Server')), findsOneWidget);
+    expect(find.text(kRestoringDescription), findsOneWidget);
+    expect(find.text('general'), findsNothing);
+    expect(find.bySemanticsLabel('Invite people'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('Server options'));
+    await _settle(tester);
+    expect(find.text('Leave server'), findsWidgets);
+    expect(find.text('Invite people'), findsNothing,
+        reason: 'the server sheet offers no invite either');
+  });
+
+  // An owner notice (HOL-SEC-260/264) dots the way to it: More, then the
+  // sheet's Server settings row. Owner only, gone once the notice is.
+  for (final owner in [true, false]) {
+    testWidgets(
+        owner
+            ? 'an owner notice dots More and Server settings'
+            : 'a member sees no notice dot', (tester) async {
+      _tester = tester;
+      await _pumpHost(tester, extra: [
+        myRoleProvider.overrideWith(
+            (ref, serverId) async => owner ? 'owner' : 'member'),
+      ]);
+      _container
+          .read(ownerNoticeProvider.notifier)
+          .show(kServerId1, OwnerNotice.joinsWaiting);
+      await _openServer(tester);
+      final dotted = 'Server options. $kOwnerNoticeDotLabel';
+      expect(find.bySemanticsLabel(dotted), owner ? findsOneWidget : findsNothing);
+      expect(find.bySemanticsLabel('Server options'),
+          owner ? findsNothing : findsOneWidget);
+      expect(find.byType(HollowCountBadge), owner ? findsOneWidget : findsNothing,
+          reason: 'the dot itself, not only its label, on More');
+      await tester.tap(find.bySemanticsLabel(owner ? dotted : 'Server options'));
+      await _settle(tester);
+      final dot = find.descendant(
+          of: find.widgetWithText(HollowListRow, 'Server settings'),
+          matching: find.byWidgetPredicate((w) =>
+              w is HollowCountBadge && w.semanticLabel == kOwnerNoticeDotLabel));
+      expect(dot, owner ? findsOneWidget : findsNothing);
+      if (!owner) return;
+      _container
+          .read(ownerNoticeProvider.notifier)
+          .dismiss(kServerId1, OwnerNotice.joinsWaiting);
+      await _settle(tester);
+      expect(dot, findsNothing, reason: 'the dot goes with the notice');
+      expect(find.bySemanticsLabel('Server options'), findsOneWidget);
+    });
+  }
 
   testWidgets('a member server keeps its invite in the bar and the sheet',
       (tester) async {
@@ -704,6 +772,63 @@ void main() {
     await tester.pump(const Duration(seconds: 6));
     await _settle(tester);
   });
+
+  // #182 on the phone: a header folded part way ends between physical
+  // pixels, and the banner showed through the scrim's last row as a line.
+  for (final (scroll, dpr) in const [(33.3, 2.625), (47.7, 3.0), (21.1, 2.75)]) {
+    testWidgets('no banner row shows below the phone header at '
+        'scroll $scroll x$dpr', (tester) async {
+      _tester = tester;
+      final png = (await tester.runAsync(() async {
+        final recorder = ui.PictureRecorder();
+        Canvas(recorder).drawRect(const Rect.fromLTWH(0, 0, 64, 16),
+            Paint()..color = const Color(0xFFFFFF00));
+        final image = await recorder.endRecording().toImage(64, 16);
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        return data!.buffer.asUint8List();
+      }))!;
+      await _pumpHost(tester, bannerBytes: png, dpr: dpr);
+      await _openServer(tester);
+      final list = find.byType(Scrollable).last;
+      final position = tester.state<ScrollableState>(list).position;
+      position.jumpTo(scroll);
+      for (var i = 0; i < 10; i++) {
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      final header = find.byKey(kMobileServerHeaderKey);
+      final bottom = tester.getBottomLeft(header).dy;
+
+      var boundary = tester.renderObject(header);
+      while (boundary is! RenderRepaintBoundary) {
+        boundary = boundary.parent!;
+      }
+      final box = boundary;
+      final top = box.localToGlobal(Offset.zero).dy;
+      final rgba = (await tester.runAsync(() async {
+        final image = await box.toImage(pixelRatio: dpr);
+        final bytes =
+            await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+        return (image.width, bytes!);
+      }))!;
+      final (width, bytes) = rgba;
+      final edge = (bottom - top) * dpr;
+      int red(int x, int row) => bytes.getUint8((row * width + x) * 4);
+      var worst = 0;
+      // The far left and right columns: row padding, never text.
+      for (final x in [3, width - 4]) {
+        final canvas = red(x, edge.ceil() + 30);
+        for (var row = edge.floor() - 1; row <= edge.ceil() + 1; row++) {
+          final over = red(x, row) - canvas;
+          if (over > worst) worst = over;
+        }
+      }
+      expect(worst, lessThanOrEqualTo(3),
+          reason: 'banner shows $worst/255 above the canvas around the '
+              'header bottom ($edge physical)');
+    });
+  }
 }
 
 class _Cards extends SystemNotificationNotifier {

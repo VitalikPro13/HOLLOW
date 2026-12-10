@@ -77,6 +77,13 @@ death spiral). Iron rules: a hint can NEVER drop a group; catch-up frames apply 
 exactly `own_epoch + 1`; all commit application goes through
 `crypto_handler::handle_mls_commit_frame` (shared by the broadcast arm and the replay);
 new commit-broadcast sites MUST go through `broadcast_mls_commit` (it feeds the cache).
+The ring is keyed by the epoch the MERGE produced (`MlsManager::cache_commit` reads the
+group's own epoch; `process_commit_judged_then` and `retry_held_commit` feed it on every accepted merge;
+a committer MERGES then calls `broadcast_mls_commit`, debug-asserted), NEVER
+by the frame's `epoch` label: a commit labelled with a future epoch used to pin its bytes
+there, and the owner's genuine commit at that epoch then read as a fork (HOL-SEC-281).
+A commit still held, or refused, takes no slot; the newest commit at an epoch drops every entry
+above it.
 See memory `project_mls_epoch_catchup`.
 
 ### MLS coordinator election is deterministic
@@ -346,7 +353,7 @@ socket and tells nobody, mirroring the field.
 
 **Why:** The sender's UI initially displays an optimistic `FileAttachment` built by Dart's `addFileMessage`. This optimistic attachment may have wrong dimensions, no video thumbnail reference, or missing metadata. The `FileCompleted` event tells Dart to reload the file metadata from the database (where the real values were persisted during the send). Without this event on the sender side, the optimistic data persists in the UI.
 
-**Where:** `rust/hollow_core/src/node/file_handler.rs:handle_send_file()` -- step 9 in the flow. The emit occurs when `store_full_file` is true (DMs, small servers, images).
+**Where:** `rust/hollow_core/src/node/file_handler.rs:handle_send_file()` -- step 9 in the flow. The emit occurs when `store_full_file` is true (every file the vault will not hold, and voice notes).
 
 **Correct approach:** When `store_full_file` is true in `handle_send_file()`, always emit `NetworkEvent::FileCompleted { file_id, file_name, ext, width, height, ... }` after persisting file metadata. The Dart `FileCompleted` handler updates the file attachment in the chat provider.
 
@@ -368,7 +375,7 @@ socket and tells nobody, mirroring the field.
 
 ### Canonical signing payload must be used at ALL signing sites (v2 since 0.8.3)
 
-**Rule:** All message signing MUST go through `crypto_handler::sign_message_versioned(..., &SignedExtras, text)` and all verification through `verify_message_signature_v2` / `check_backfill_signature`. Payload is v2 ONLY since 0.8.5: `hollow-msg2:{type}:{context}:{sender}:{ts}:{mid}:{reply_to}:{file_id}:{order_us}:{lp_digest}:{text}`, or v3 `hollow-msg3:...:{lp_digest}:{album}:{text}` iff `SignedExtras.album` is present (album messages; the verifier picks the format from the received extras, never both, and rejects an album failing `is_album_id_shape`). Every carrier (wire payloads, sync items, rows, proofs) must keep `album` or an album item verifies as stripped. The legacy v1 fallback was REMOVED — never add one back; a verifier that accepts a weaker payload is a downgrade oracle (the attacker picks the format, so every field v1 omits stays graftable). The v1 builder survives only as `#[cfg(test)]`.
+**Rule:** All message signing MUST go through `crypto_handler::sign_message_versioned(..., &SignedExtras, text)` and all verification through `verify_message_signature_v2` / `check_backfill_signature`. Payload is v2 ONLY since 0.8.5: `hollow-msg2:{type}:{context}:{sender}:{ts}:{mid}:{reply_to}:{file_id}:{order_us}:{lp_digest}:{text}`, or v3 `hollow-msg3:...:{lp_digest}:{album}:{text}` iff `SignedExtras.album` is present (album messages; the verifier picks the format from the received extras, never both, and rejects an album failing `is_album_id_shape`). Every carrier (wire payloads, sync items, rows, proofs) must keep `album` or an album item verifies as stripped. The legacy v1 fallback was REMOVED — never add one back; a verifier that accepts a weaker payload is a downgrade oracle (the attacker picks the format, so every field v1 omits stays graftable). The v1 builder survives only as `#[cfg(test)]`. Since 0.15 the `mid` slot also names its author: a `ch`/`dm` signature over an m1 id not minted for (signer master, context) is refused by signer and verifier alike (`mid_commit`, HOL-SEC-300), so ids come only from `mid_commit::mint` (Dart: the mint FFIs), never a random string.
 
 **Why:** The verification side reconstructs the same payload — including the structured extras, from the same wire/row fields it persists — and checks the signature against it. Any signing site that constructs the payload differently, or any carrier path that LOSES an extras field (order_us defaulted to ts*1000, lp_digest missing from a sync item), makes verification fail: the message shows UNVERIFIED at best, and sync backfill DROPS it as Forged at worst.
 

@@ -18,14 +18,19 @@ use crate::identity::native_identity::NativeKeypair;
 /// Settings a member may have the re-fold put back without the owner (decision 20).
 pub const AUTO_SETTINGS: [&str; 7] =
     ["server_avatar", "server_banner", "description", "is_nsfw", "max_file_size_mb", "relay_catchup_secs", "voice_text_chat"];
-/// REVIEW items one entry lists; the rest open as continuation entries.
-pub const MAX_REVIEW: usize = 256;
+/// REVIEW items one entry lists; the rest open as a continuation once it is answered.
+pub const MAX_REVIEW: usize = 64;
 /// Entries listed at once per server, one per DR author.
 pub const MAX_LISTED: usize = 8;
 /// Unanswered entries one server keeps.
 pub const MAX_UNANSWERED: usize = 256;
+/// Answered entries one checkpoint carries (HOL-SEC-260): past it the lowest standing goes.
+pub const MAX_ANSWERED: usize = 128;
 /// Entries one checkpoint carries.
-pub const MAX_ENTRIES: usize = 1024;
+pub const MAX_ENTRIES: usize = MAX_ANSWERED + MAX_UNANSWERED;
+/// Item keys the answers of one checkpoint's entries list in all (HOL-SEC-260): past it
+/// the oldest answers are compacted to their outcome alone (`compact_answers`).
+pub const MAX_ANSWER_KEYS: usize = 1024;
 /// A listed entry closes as kept this long after it opened (owner clocks).
 pub const LISTED_TIMEOUT_MS: u64 = 30 * 24 * 3600 * 1000;
 /// R is never older than what this owner device first folded within this window.
@@ -140,6 +145,7 @@ pub fn payload_kind(p: &CrdtPayload) -> PayloadKind {
         | P::ChannelLayoutUpdated { .. }
         | P::MessagePinned { .. }
         | P::MessageUnpinned { .. }
+        | P::PinnedPostAuthor { .. }
         | P::StoragePledgeChanged { .. }
         | P::RolePermissionsChanged { .. }
         | P::LabelCreated { .. }
@@ -258,9 +264,11 @@ pub fn lane_writes(base: &ServerState, r: &ServerState, r_covers: &HlcTimestamp,
         }
     }
     for (c, msgs) in &bs.pins {
-        for (msg, s) in msgs {
+        for msg in msgs.keys() {
             let held = r.pinned_messages.get(c).is_some_and(|v| v.contains(msg));
-            take(ElementKey::Pin(c.clone(), msg.clone()), Some(s), r_stamp(r, r_covers, rs.pins.get(c).and_then(|x| x.get(msg)), held));
+            // The element's newest write: a companion bound to the pin is one too.
+            let s = base.pin_element_stamp(c, msg);
+            take(ElementKey::Pin(c.clone(), msg.clone()), s.as_ref(), r_stamp(r, r_covers, r.pin_element_stamp(c, msg).as_ref(), held));
         }
     }
     for (l, st) in &bs.labels {
@@ -562,7 +570,7 @@ pub fn winning_stamp(state: &ServerState, key: &ElementKey) -> Option<HlcTimesta
             }
             .clone()
         }),
-        K::Pin(c, msg) => st.pins.get(c).and_then(|x| x.get(msg)).cloned(),
+        K::Pin(c, msg) => state.pin_element_stamp(c, msg),
         K::LabelExist(l) => st.labels.get(l).and_then(|x| x.exist.clone()),
         K::LabelFields(l) => st.labels.get(l).and_then(|x| x.fields.clone()),
         K::Assigned(m, l) => st.assigned.get(m).and_then(|x| x.get(l)).cloned(),
@@ -679,21 +687,8 @@ pub fn apply_revert(state: &mut ServerState, r: &ServerState, key: &ElementKey, 
             }
         }
         K::Pin(c, msg) => {
-            let pinned = r.pinned_messages.get(c).is_some_and(|v| v.contains(msg));
-            let list = state.pinned_messages.entry(c.clone()).or_default();
-            list.retain(|x| x != msg);
-            if pinned {
-                list.push(msg.clone());
-            }
-            let back = r.stamps.pins.get(c).and_then(|x| x.get(msg)).cloned();
-            let per = state.stamps.pins.entry(c.clone()).or_default();
-            match back {
-                Some(s) => {
-                    per.insert(msg.clone(), s);
-                }
-                None => {
-                    per.remove(msg);
-                }
+            if !state.put_pin_back(c, msg, r) {
+                return false;
             }
         }
         K::Layout => {
@@ -726,11 +721,48 @@ pub fn apply_revert(state: &mut ServerState, r: &ServerState, key: &ElementKey, 
 }
 
 
+/// At most `MAX_ANSWERED` answered entries, then at most `MAX_ENTRIES` in all, answered
+/// ones going first; within each, the entries of the author lowest by standing (`rank`
+/// of the member, section 8.3 L3: never by clock alone) go first, then the oldest `at`.
+/// Left in pair order.
+pub(crate) fn cap_entries(entries: &mut Vec<Refolded>, rank: &dyn Fn(&str) -> usize) {
+    entries.sort_by(|a, b| {
+        b.answered.is_none().cmp(&a.answered.is_none()).then_with(|| rank(&a.member).cmp(&rank(&b.member))).then_with(|| b.at.cmp(&a.at))
+    });
+    let mut answered = 0;
+    entries.retain(|e| {
+        answered += usize::from(e.answered.is_some());
+        e.answered.is_none() || answered <= MAX_ANSWERED
+    });
+    entries.truncate(MAX_ENTRIES);
+    entries.sort_by(|a, b| a.pair().cmp(&b.pair()));
+}
+
+/// Past `MAX_ANSWER_KEYS` item keys in all answers, the oldest answered entries (by `at`)
+/// keep their outcome alone: the lists go and `device` signs the answer again. Their
+/// choices were applied when the answer was written, and nothing reads the lists but the
+/// owner's list of past answers; the timeout flag stays, so a person's answer still
+/// replaces a timeout once and never another person's.
+pub(crate) fn compact_answers(entries: &mut [Refolded], server: &str, device: &NativeKeypair) {
+    let keys = |e: &Refolded| e.answered.as_ref().map_or(0, |a| a.undone.len() + a.kept.len() + a.put_back.len());
+    let mut order: Vec<usize> = (0..entries.len()).filter(|i| keys(&entries[*i]) > 0).collect();
+    order.sort_by(|a, b| entries[*b].at.cmp(&entries[*a].at).then_with(|| entries[*a].pair().cmp(&entries[*b].pair())));
+    let mut total = 0;
+    for i in order {
+        total += keys(&entries[i]);
+        if total <= MAX_ANSWER_KEYS {
+            continue;
+        }
+        let Some(a) = entries[i].valid_answer(server).cloned() else { continue };
+        entries[i].answer(server, device, Vec::new(), Vec::new(), Vec::new(), a.timeout);
+    }
+}
+
 impl ServerState {
     /// What a new checkpoint carries as `cp_refolded` (section 8.3, "Shape"; section 8.2
     /// rule 3): the base's entries whose signature holds and whose writer this view counts
     /// for the owner; an answer stays only while the same holds for it (a dropped answer
-    /// re-opens its entry). Past `MAX_ENTRIES`, answered entries go first, oldest first.
+    /// re-opens its entry). Bounded by [`cap_entries`].
     pub(crate) fn carried_refolded(&self) -> Vec<Refolded> {
         let Some(owner) = self.anchor_owner() else { return Vec::new() };
         let sid = self.server_id.as_str();
@@ -746,12 +778,15 @@ impl ServerState {
             }
             out.push(e);
         }
-        if out.len() > MAX_ENTRIES {
-            out.sort_by(|a, b| b.answered.is_none().cmp(&a.answered.is_none()).then_with(|| b.at.cmp(&a.at)));
-            out.truncate(MAX_ENTRIES);
-        }
-        out.sort_by(|a, b| a.pair().cmp(&b.pair()));
+        self.cap_refolded(&mut out);
         out
+    }
+
+    /// [`cap_entries`] by this state's standing order of the entries' members.
+    pub(crate) fn cap_refolded(&self, entries: &mut Vec<Refolded>) {
+        let ranked = crate::node::standing::rank_masters(self, entries.iter().map(|e| e.member.clone()));
+        let rank: std::collections::HashMap<String, usize> = ranked.into_iter().enumerate().map(|(i, m)| (m, i)).collect();
+        cap_entries(entries, &|m| rank.get(m).copied().unwrap_or(usize::MAX));
     }
 
     /// Whether the base's `cp_refolded` stops a re-fold of (member, device) (R33-7, R34-1):

@@ -1265,10 +1265,8 @@ pub(crate) async fn handle_voice_sframe_heal(
         // Repair the failing peer: each fresh KeyPackage it answers with replaces
         // that device's leaf in one commit, and the Welcome brings it to our epoch.
         let peer_master = super::resolver::resolve(&peer_id);
-        let data = serde_json::to_vec(&HavenMessage::MlsKeyPackageRequest {
-            server_id: server_id.clone(),
-            channel_id: emit_cid,
-        }).unwrap_or_default();
+        let data = serde_json::to_vec(&super::crypto_handler::key_package_request(mls_mgr, state, &server_id, emit_cid.as_deref()))
+            .unwrap_or_default();
         send_raw_to_identity(ws_cmd_tx, ws_room_peers, &peer_master, data);
         hollow_log!("[HOLLOW-VC-SFRAME] HEAL (authority): requested a KeyPackage from {peer_master} to repair its leaf in {group_key}");
     } else if let Some(authority) = authority {

@@ -6,6 +6,7 @@ pub(crate) mod dominance;
 pub(crate) mod fold;
 pub(crate) mod hold;
 pub(crate) mod hlc;
+pub(crate) mod limits;
 pub(crate) mod lock_state;
 pub(crate) mod members;
 pub(crate) mod operations;
@@ -94,6 +95,11 @@ pub(crate) fn valid_emote_name(name: &str) -> bool {
 pub(crate) fn valid_channel_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A peer id as the relay's `is_peer_id_shape` reads one: 40 to 64 base58 characters.
+pub(crate) fn peer_id_shape(id: &str) -> bool {
+    (40..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
 }
 
 /// Emote hashes are full SHA-256 hex (content addressing IS the integrity

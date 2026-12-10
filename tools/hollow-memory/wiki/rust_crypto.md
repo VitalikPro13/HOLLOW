@@ -58,7 +58,12 @@ Current: `crypto_handler:message_signing_payload_v2(msg_type, context, sender, t
 ```
 hollow-msg2:{type}:{context}:{sender}:{ts}:{mid}:{reply_to}:{file_id}:{order_us}:{lp_digest}:{text}
 hollow-msg3:{type}:{context}:{sender}:{ts}:{mid}:{reply_to}:{file_id}:{order_us}:{lp_digest}:{album}:{text}
+hollow-msg4:{type}:{context}:{sender}:{ts}:{mid}:{extras_digest}:{text}
 ```
+
+**v4 (0.15, storage nodes W1, receive side; no 0.15 path creates one).** `signature_version(&SignedExtras)` is THE selector (signer, verifier, FFI proof): 4 iff `blob_pin` or a non-empty `ext`, else 3 iff album, else 2; v2/v3 bytes unchanged. `extras_digest` = lowercase hex SHA-256 over every PRESENT pair `u64_le(len name)||name||u64_le(len value)||value`, sorted by name bytes: typed `album, blob, file_id, lp, order_us, reply_to` (strings present iff non-empty, integers decimal, `lp` = `link_preview_digest`, `blob` = the pin) plus every ext entry. `blob_pin` = `blob_pin(salt, id, size)` = SHA-256(`"hollow-blob-pin1"`||salt(16)||u64_le(len id)||id||u64_le(8)||u64_le(size)), a SALTED hiding commitment: the salt rides only in the key-carrying BlobRef (0.16), so a blob id learned elsewhere cannot be tested against a public post or an archive. `ext` = `node/signed_ext.rs::SignedExt`, kept EXACTLY as parsed (order, duplicates, overflow), never re-sorted; `canonical()` (<= 16 entries, names `[a-z0-9_]{1,32}` strictly increasing, values 1..=1024 bytes, none of `album, blob, file_id, lp, mid, order_us, reply_to`) is checked by `well_formed` on BOTH sides before any digest; a map with bad names, order or counts still parses (one item cannot wedge a batch) and is refused by the judge; values must be JSON strings, so a non-string value fails the frame like any malformed typed field (later builds must keep string values). A pin requires a non-empty mid and a committed (64 lc hex) file id. Body rule for v4: text + ext names/values <= 64 KiB. Wire fields `blob_pin` / `msg_ext` (boxed) on DM, channel, FileHeader (the sentinel row is built from it), both sync items and `ArchiveMessage`; rows keep them (`messages`/`channel_messages` `blob_pin`, `signed_ext`), every insert takes `RowV4` positionally, row signers (edit, delete, card, pending rewrites) sign with the row's. Device proofs of a v4 post/edit sign `hollow-msg-dev2` / `hollow-edit-dev2` over `dev_extras_digest` (the digest WITHOUT `lp`), so a proof never crosses v2/v3 <-> v4. New sends get their fields only from `signed_ext::new_send_v4` (always none in a build; tests attach via `test_sign`, source-guarded). TRAP: a copy of a held message binding another pin or map is ANOTHER version; every path that moves a copy's signature, edit, card or proof onto a held row compares first (`RowV4::held_by`: channel sync `item_matches_row`, DM sync + sibling arms `copy_names_held_dm_row`, push caption promotion) and refuses, never rewrites the row. Inserts build `RowV4::of(&extras)` / `RowV4::new` so an empty pin or map is stored as none.
+
+**Message ids name their author (HOL-SEC-300, 0.15, `node/mid_commit.rs`).** A new post's id is `m1` + hex(12-byte nonce) + hex(first 16 bytes of SHA-256(`hollow-mid1`, then author MASTER, signed context and nonce, each as u64_le(len) + bytes)), 58 chars; context = exactly what the signature binds (`{sid}:{cid}`, or the DM recipient's master). The shape alone selects the rule (anything else is legacy, judged as before), and the nonce rides in the id, so no payload version, wire field or column changed and 0.14 verifies m1 posts as v2/v3. `crypto_handler::mid_names_another` runs right after `well_formed` in BOTH `sign_message_versioned` and `verify_message_signature_v2` (so `check_backfill_signature` too), for `ch`/`dm` only: posts, edits, late link cards and file sentinels; `ch-delete`/`dm-delete` are exempt (a moderator signs those; the row gate judges the deleter). KAT shared with Dart: `test/mid1_vectors.json` (`mid1_vectors_are_pinned`). Traps: never mint outside `mid_commit::mint` (the FFIs `mint_dm_message_id` / `mint_channel_message_id` wrap it); a DM's context is the RECIPIENT, so an id minted for one direction never certifies the other; `well_formed` stays shape-only (it knows no author).
 
 `SignedExtras { mid, reply_to, file_id, order_us, lp_digest, album }` — absent `Option` ≡ empty string (an empty album is no album, so non-album bytes stay identical to 0.8.5); the distinct prefixes make stripping, adding or moving an album fail verification, and a present album that fails `is_album_id_shape` (hyphenated UUID) is rejected even when signed (a colon there would make the layout ambiguous); `lp_digest` = `link_preview_digest()` (length-prefixed SHA-256 hex over the preview's fields + thumb). Legacy v1 (`hollow-msg:...`) is NO LONGER ACCEPTED anywhere (0.8.5); `message_signing_payload()` is `#[cfg(test)]`-only so tests can prove v1 is rejected. Signers: `sign_message_versioned()` (always v2). Verifiers: `verify_message_signature_v2()` (live) and `check_backfill_signature(... &SignedExtras ...)` → gate on `BackfillSig::is_acceptable()`, which under `REQUIRE_SIGNED_BACKFILL` refuses ABSENT as well as forged.
 
@@ -187,7 +192,7 @@ Convenience wrapper: checks if a group exists for `server_id`, gets the member l
 
 The coordinator is responsible for processing MLS membership changes (adding/removing members via commits).
 
-**0.14: lowest-id is the LEGACY rule only.** `standing::rule(mls, state, group_key)` decides per group: an anchored server (any non-Legacy anchor) leads every group by STANDING (`Rule::Standing`: the first online leaf holder by role tier, fold position, id; `standing::first_by_standing`); a Legacy-anchored server keeps the lowest-id election above (`Rule::Old`) until a checkpoint anchors it, or abstains when its tree already declares the tally. A leaf that predates the tally stands only while no online leaf declares it ("online" = a presence list or this device itself), so one fresh joiner never captures or freezes leadership. The ratchet (`ratchet_on`) refuses any commit writing a tally-less leaf in an anchored server, the owner's included, and groups founded from 0.14 put the tally in their context (meetings excepted). A responder is unfit only when none of its leaves declares the tally. Wiki `security_write_gates` §51.
+**0.14: lowest-id is the LEGACY rule only.** `standing::rule(mls, state, group_key)` decides per group: an anchored server (any non-Legacy anchor) leads every group by STANDING (`Rule::Standing`: the first online leaf holder by role tier, fold position, id; `standing::first_by_standing`); a Legacy-anchored server keeps the lowest-id election above (`Rule::Old`) until a checkpoint anchors it, or abstains when its tree already declares the tally. Every bound leaf of an online device stands, whatever it declares ("online" = a presence list or this device itself; since 0.15, `Rule::admits`), so the order alone decides and one fresh joiner never captures or freezes leadership. The ratchet (`ratchet_on`) refuses any commit writing a tally-less leaf in an anchored server, the owner's included, and groups founded from 0.14 put the tally in their context (meetings excepted). A responder is unfit only at its cap (`mls_rate::Duty::Answer`); in a Legacy server also while none of its leaves declares the tally (`Duty::AnswerLegacy`). Wiki `security_write_gates` §51.
 
 **KeyPackages ride Olm (c0410f9d, closes standing residual R6).** `MlsKeyPackage`, its forward and its ack go ONLY through `crypto_handler::carry_key_package` (Lane::Carried; a source scan test fails on any other send in swarm.rs), and `send_key_package_to_identity_of` fans that to every online device of the identity. The relay never reads a package, so it cannot hand one to a colluding member. A package that reached us inside a forward gets no ack in that dispatch. Every send passes `roster_check::gate` first (5103eeed, below). 0.13 and 0.14 no longer exchange KeyPackages.
 
@@ -252,52 +257,65 @@ repairing it; a digest-less hint (`SyncRequest.mls_epoch`) has its own cooldown 
 silences the digest probe. Tests `two_devices_of_the_owner_add_a_joiner_once`,
 `a_fork_between_the_owners_devices_heals_without_a_restart`.
 
-**A fork the election cannot see heals by the heal order (#135, 2026-11-17/18).** Under
-standing, `crypto_handler::heal_order` ranks (`standing::rank_masters`: role tier, fold position,
-id) the server's unbanned members that may see the channel and are online with a device holding a
-bound, unrevoked leaf in our tree (the anchored owner with ANY device online), never leaving
-us out. It reads the CRDT and presence, never which leaves DECLARE the
-tally: that view is what a missed commit leaves stale. Trap it closes: two 0.12.2 leaves that each
-upgraded while the other was away each refreshed their own leaf at one epoch, so each tree shows
-only its own leaf declaring; `Rule::admits` then admits only us on both sides, every election
-names nobody, and the fork sat silent forever (same epoch number, `AeadError` both ways, no probe,
-the VC SFrame key exported from two different secrets). A returning owner whose stale tree shows
-every member's leaf undeclared hits the same wall (`unfit_masters` counts a non-declaring master
-unfit as responder). Three readers, one answer: `heal_target` (whom `send_epoch_probe` asks when
-`epoch_catchup_responder` names nobody: the first in the order other than us), `heal_leader` (only
-when the presence-only tree authority, as `is_authoritys_acting_device` reads it, is us or nobody
-AND our responder election names nobody: the first in the order if not us) and `may_repair_held_leaf` (`may_repair_our_leaf` OR the
-requester is the heal leader AND we asked it to lead within 120 s, `LeadBook::heal_asked`; the
-swarm `MlsKeyPackageRequest` arm's gate). The ask is stamped only by a probe past our election
-(the `heal_target` branch of `send_epoch_probe`) or by `handle_epoch_hint`'s fork-stay deferring
-to the heal leader's acting device. Trap the stamp closes (review F1): in a HEALTHY group whose
-higher-ranked member keeps a tally-less leaf, the election keeps it out but the heal order does
-not, and unasked it could ask the stand-in for its KeyPackage at any time and move it onto its
-own chain (a Welcome is judged without the ratchet or rate cap). The stamp alone does not stop a
-hostile one (a forged digest in its probe earns the fork-stay deferral); the empty-election
-condition does: the heal order fills in only where the election has no answer, the same state
-#135 leaves each side in. Known dead end: when each side of a fork holds TWO members that both
-upgraded there, each side's election names its own other member, no probe crosses, and the heal
-order is never read (`t16_a_staggered_split_of_upgrades_with_the_owner_away_settles_when_everyone_returns`,
-ignored; healing it needs a verifiable claim, beyond this design). Symmetry is the point: the leader
-computes no heal leader, so it takes no repair and repairs the other; the follower names it,
-probes it, defers to its fork and takes its repair, so two sides never repair each other. The
-cap filter only steers the probe target (defence in depth): a capped master declares, so where it
-is online and ranks above us the tree election already names it and `heal_leader` is None first.
-Declaring is free, so ignoring it drops no defence. Our own cap never counts us out: a commit
-only we hold is exactly what puts us at it in our view alone, and the sides would then disagree.
-Legacy (old rule) servers are untouched. Traps: a leafless owner online heads the order, so a
-member-led heal waits until the owner holds a group again; the leader also probes the next in the
-order (only invites a repair ask). Harness `t16_a_silent_fork_from_two_upgrades_heals_at_vc_join`
-(owner and member), `t16_a_silent_fork_between_members_heals_without_the_owner_and_holds_when_it_returns`
-(two members, owner and a fourth gone, then the owner back: its stale tree's election names
-nobody, the probe reaches the leader, which serves the catch-up and repairs its stale leaf),
-`t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_side` (the fork-stay half;
-the leader refuses the led member's KeyPackage request),
-convergence checks that pass without it: `t16_a_fork_among_three_members_heals_to_the_first_by_fold_position`,
+**Forks heal through the election: no leader rule reads which leaves declare (#135; 0.15
+track a15-leader).** Under standing `Rule::admits` stands every bound leaf of an online device and a
+responder is unfit only at its cap (`mls_rate::Duty::Answer`). Which leaves DECLARE the tally is
+what a missed commit leaves stale: members on 0.12.2 leaves that upgraded while the others were
+away each refresh their own side's leaves, so each copy of the resulting fork shows only its own
+side declaring. 0.14 admitted only declaring leaves (while any was online) and counted a master
+none of whose leaves declares unfit to answer, so each side's election kept the far side out: with
+one member per side every election named nobody (#135; 0.14.1 added a "heal order" stand-in), and
+with two per side each pair named its partner and no probe ever crossed (the dead end accepted
+Nov 18). Now both copies rank the same masters from the CRDT and presence, name the same authority
+and catch-up responder, probe across, and the fork rule keeps the authority's copy
+(`is_authoritys_acting_device`, presence only). That needs 0.15 on every member of the side that does
+not hold the authority's copy: a 0.14 member there still keeps undeclared leaves out, so that side
+names only its own members, stays split as in 0.14 and heals once it updates (harness
+`a15_leader_mixed_staggered_split_waits_for_the_far_side_to_update`; the other mixed shapes heal,
+`a15_leader_mixed_*`, test knob `Knob::Rule014`). The 0.14.1 heal order (`heal_order`, `heal_target`,
+`heal_leader`, the 0.14.1 `may_repair_held_leaf` heal clause, `LeadBook` heal asks) is deleted: it stood in only for an
+empty election, which is now empty only where nobody else holds a leaf online, and its one
+remaining case (an owner online only through a leafless device) has no group to answer with. A
+member whose leaf predates the tally leads like any other: its first commit refreshes its own leaf
+(`mls_turns`, off the cadence; `commit_membership` rides a declaring path), which the ratchet
+takes. Traps: a responder may repair a leaf we hold only within 120 s after this device invited it (a
+probe, a sync epoch hint, a fork-stay deferral or a repair ask; `may_repair_held_leaf`, the name now
+of the HOL-SEC-209 gate), and when its `MlsKeyPackageRequest` states its copy (`view`, sent by every
+0.15 requester through `key_package_request`) only if that copy is ahead of ours or the fork-rule
+winner against our digest at ITS epoch (`stated_copy_needs_our_repair`, `epoch_auth_digest_at`:
+the copy that stays can be behind ours, never refuse a stated epoch for being earlier). `view` is
+optional, so it binds honest responders only; a modified client gets the window rule. A paced ask
+skips the carry stage, so its hint is noted from the pacer's (device, server) pair, and again when a
+pending queue releases it. So a new path that needs a responder's repair
+must start with one of those invitations and build its request with `key_package_request`; a PRE-0.14 device (auth v2 dates from 0.12.0, so
+0.12.2 and 0.13 log in to a 0.14 relay) that ranks first is elected too and, hearing no carried
+KeyPackage, leads nothing while online, so joins and repairs wait for it to leave or update. The
+0.15 relay refuses pre-0.14 clients (a room join without `pv:2`, track a15-relay), so this is left
+only on a relay not yet updated (wiki `security_write_gates` §51). Legacy (old rule) servers are untouched. Harness
+`t16_a_staggered_split_of_upgrades_with_the_owner_away_settles_when_everyone_returns` (the former
+dead end), `t16_a_silent_fork_from_two_upgrades_heals_at_vc_join`,
+`t16_a_silent_fork_between_members_heals_without_the_owner_and_holds_when_it_returns`,
+`t16_a_member_fork_only_the_leader_notices_still_heals_onto_its_side`,
+`a15_leader_an_admin_back_with_a_leaf_from_before_the_tally_leads`, `a15_leader_the_6ae8032a_fork_heals`
+(the field case: owner online, one member online, two gone, a same-epoch fork),
+`a15_leader_a_fork_heals_with_the_owner_away_for_good`; convergence checks
+`t16_a_fork_among_three_members_heals_to_the_first_by_fold_position`,
 `t16_a_staggered_split_with_the_owner_away_settles_when_everyone_returns`; units
-`both_sides_of_a_fork_name_one_heal_leader`, `review_a_tally_less_admin_never_repairs_the_stand_in_without_a_fork`, `the_heal_ask_is_stamped_by_a_probe_past_the_election_and_by_a_fork_stay`,
-`an_epoch_probe_asks_the_owner_the_election_leaves_out`.
+`both_copies_of_a_fork_elect_one_leader_whatever_their_trees_declare`,
+`trees_that_differ_only_in_who_declares_admit_the_same_masters`, `the_rule_matrix`,
+`an_epoch_probe_asks_the_owner_whose_leaf_predates_the_tally`,
+`unfit_masters_follow_each_masters_own_history`.
+
+**A lone join's commit comes early (b15-joinfix, 0.15, `node/mls_batch_pace.rs`).** A KeyPackage
+into a queue the last tick left EMPTY pulls the next tick in (`EarlyTick::due` before the loop's
+`select!`, `Interval::reset_after`): `BATCH_WINDOW` (250 ms) after it, never sooner than `MIN_SPACING`
+(500 ms) after the last tick, only at the quiet 2 s interval, and at most ONE early tick per regular
+period (`spent`), so a stream of KeyPackages (identities are free; the anchored owner's commits are
+rate-exempt) at most doubles the cadence. The tick itself is untouched, so every rule below (turns,
+one committer per identity, standing, budgets, holds) judges the early tick as any other; KeyPackages
+within the window still share one commit, and a queue the tick left non-empty (held ones) never pulls
+a tick in. Measured in the
+harness: queue to commit 250-560 ms instead of 0-2 s (`joinfix_a_lone_join_is_welcomed_without_waiting_for_the_batch_tick`).
 
 **No MLS turn while away or down (2026-10-07, plan decision 6).** The relay hides a phone the app
 left (`ws_client::backgrounded()`, the `relay_set_background` flag) from everyone, its own siblings
@@ -326,7 +344,7 @@ behind it (a Welcome its device holds, or never got); deferring to it stalled th
 until the owner asked again (up to 60 s, a16 a-ownseat). Any MLS frame or commit from its leaf ends
 the silence (`MlsManager::decrypt_fresh`, `process_commit_judged_then`). While we pass over it,
 `probe_silent_owners` (batch tick) probes it straight, subgroups too, so its first echo after it
-installs a copy gives it the lead back; its skip has its own slot and ends only by contact. Contact can come after both sides committed at one epoch (a late catch-up we skip): an owner commit into our epoch other than ours, skipped as a broadcast or a catch-up entry and sent by a leaf our copy certifies as the owner's (`note_fork_on_skip`), keeps `probe_silent_owners` probing that owner while our epoch stays there, else the subgroup stayed forked until the owner's next VC join. The join
+installs a copy gives it the lead back; its skip has its own slot and ends only by contact. Contact can come after both sides committed at one epoch (a late catch-up we skip): an owner commit into our epoch other than ours ("ours" = the commit-cache entry at that epoch, keyed by the epoch our MERGE produced, never the frame's label, HOL-SEC-281), skipped as a broadcast or a catch-up entry and sent by a leaf our copy certifies as the owner's (`note_fork_on_skip`), keeps `probe_silent_owners` probing that owner while our epoch stays there, else the subgroup stayed forked until the owner's next VC join. The join
 answerer reads `standing::join_rule` (no silence): the owner answers joins from the CRDT. Residual:
 an owner that installs a held Welcome just as the stand-in commits is one epoch behind and can commit
 there before the catch-up lands (a fork the heal resolves). `group_authority` mirrors that for "who speaks for this group".

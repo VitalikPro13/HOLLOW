@@ -1816,6 +1816,18 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
       [_captureGainProcessor setGain:[gain floatValue]];
     }
     result(nil);
+  } else if ([@"setInputGate" isEqualToString:call.method]) {
+    // Hollow fork (#160): the manual input threshold in the capture
+    // processor. Off leaves the audio untouched.
+    NSDictionary* argsMap = call.arguments;
+    NSNumber* enabled = argsMap[@"enabled"];
+    NSNumber* thresholdDb = argsMap[@"thresholdDb"];
+    if (enabled != nil && _captureGainProcessor != nil) {
+      [_captureGainProcessor
+          setInputGate:[enabled boolValue]
+           thresholdDb:thresholdDb != nil ? [thresholdDb floatValue] : -50.0f];
+    }
+    result(nil);
   } else if ([@"setVoiceEnhance" isEqualToString:call.method]) {
     // Hollow fork: toggles the EQ+compressor+limiter voice chain in the
     // post-APM capture processor (OFF = legacy flat gain + limiter).

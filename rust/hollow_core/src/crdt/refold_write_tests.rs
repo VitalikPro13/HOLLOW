@@ -167,6 +167,7 @@ fn answer_of(e: &Refolded, chosen: &[ElementKey]) -> LocalAnswer {
         device: e.device.clone(),
         dr: e.dr.clone(),
         below: e.below.clone(),
+        from: page_start(e).map(str::to_string),
         shown: e.review.clone(),
         chosen: chosen.iter().map(ElementKey::to_key).collect(),
     }
@@ -756,6 +757,88 @@ fn an_owner_answer_survives_a_restart_until_a_checkpoint_carries_it() {
     assert!(w.owner.settle_refold_answers() && w.owner.refold_answers_json().is_none(), "carried: the stored answer goes");
 }
 
+/// Review HOL-SEC-258: R's pins of a channel the lost lane deleted come back with it.
+#[test]
+fn review258_undoing_a_deletion_brings_the_channels_pins_back() {
+    let mut w = World::new();
+    let two = "c-two".to_string();
+    w.owner.author_checked(P::MessagePinned { channel_id: two.clone(), message_id: "m-r".into() }).expect("the owner pins");
+    w.cp_r = checkpoint(&mut w.owner);
+    let log = log_of(&w.owner);
+    w.phone.ingest_remote(&log);
+    w.laptop.ingest_remote(&log);
+    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() - 1;
+    assert_eq!(w.phone.get_pinned_messages(&two), vec!["m-r".to_string()], "precondition: R holds the pin");
+    w.write(false, P::ChannelRemoved { channel_id: two.clone() });
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    let entries = w.refold();
+    w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(two.clone())]));
+    w.refold();
+    assert!(w.owner.channels.contains_key(&two), "the channel is back");
+    assert_eq!(w.owner.get_pinned_messages(&two), vec!["m-r".to_string()], "R's pin comes back with its channel");
+}
+
+/// Review HOL-SEC-258: an AUTO revert of the lane's re-pin puts back R's pinner too.
+#[test]
+fn review258_a_reverted_repin_names_rs_pinner() {
+    let mut w = World::new();
+    let general = w.general.clone();
+    w.owner.author_checked(P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() }).expect("the owner pins");
+    w.cp_r = checkpoint(&mut w.owner);
+    let log = log_of(&w.owner);
+    w.phone.ingest_remote(&log);
+    w.laptop.ingest_remote(&log);
+    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() - 1;
+    w.write(false, P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() });
+    assert_eq!(w.owner.pin_author(&general, "m-r"), Some(keys(MOD).1), "precondition: the lane's re-pin names MOD");
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    w.refold();
+    assert_eq!(w.owner.get_pinned_messages(&general), vec!["m-r".to_string()]);
+    assert_eq!(w.owner.pin_author(&general, "m-r"), Some(keys(OWNER).1), "the revert puts R's pinner back with R's pin");
+}
+
+/// Review HOL-SEC-258: the lane's unpin reverted brings the pin back with its pinner.
+#[test]
+fn review258_a_reverted_unpin_keeps_a_pinner() {
+    let mut w = World::new();
+    let general = w.general.clone();
+    w.owner.author_checked(P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() }).expect("the owner pins");
+    w.cp_r = checkpoint(&mut w.owner);
+    let log = log_of(&w.owner);
+    w.phone.ingest_remote(&log);
+    w.laptop.ingest_remote(&log);
+    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() - 1;
+    w.write(false, P::MessageUnpinned { channel_id: general.clone(), message_id: "m-r".into() });
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    w.refold();
+    assert_eq!(w.owner.get_pinned_messages(&general), vec!["m-r".to_string()], "the unpin is undone");
+    assert_eq!(w.owner.pin_author(&general, "m-r"), Some(keys(OWNER).1), "and the pin names R's pinner");
+}
+
+/// HOL-SEC-258: undoing a channel the lane made takes the pinners and pin stamps in it too.
+#[test]
+fn undoing_a_channel_the_lane_made_takes_its_pin_state() {
+    let mut w = World::new();
+    let three = "c-three".to_string();
+    w.write(false, P::ChannelAdded { channel_id: three.clone(), name: "three".into(), category: None, channel_type: "text".into() });
+    // Someone else's pin there is no write of the lane, so only the channel's undoing takes it.
+    w.owner.author_checked(P::MessagePinned { channel_id: three.clone(), message_id: "m-o".into() }).expect("the owner pins");
+    assert_eq!(w.owner.pin_author(&three, "m-o"), Some(keys(OWNER).1), "precondition: the owner's pin");
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    let entries = w.refold();
+    if !entries.is_empty() {
+        w.owner.refold_answers.push(answer_of(&entries[0], &[ElementKey::ChannelExist(three.clone())]));
+        w.refold();
+    }
+    let base = &w.owner.base.as_ref().unwrap().state;
+    assert!(!base.channels.contains_key(&three), "the lane's channel is undone");
+    assert!(!base.pinned_by.contains_key(&three) && !base.stamps.pins.contains_key(&three), "and its pin state, in the checkpoint itself");
+}
+
 // t7-pubch5
 /// Public channels are removed: an undo that puts a channel back from R never carries
 /// R's 0.14 public flag into our checkpoint once our fold has closed the channel.
@@ -781,4 +864,252 @@ fn t7_b_our_checkpoint_never_carries_a_flag_a_refold_put_back() {
     let written = &w.owner.base.as_ref().expect("the re-fold checkpoint").state;
     assert!(written.channels.contains_key(&general), "precondition: the channel is put back from R");
     assert!(!written.channels[&general].is_public, "the checkpoint carries R's public flag on");
+}
+
+/// T5b F1: a companion the lost lane wrote for its identity's pin made on a kept device is
+/// one of the lane's writes: the revert undoes it, and the kept device's re-pin stands.
+#[test]
+fn t5b_a_lost_lanes_companion_is_reverted_with_its_pin() {
+    let mut w = World::new();
+    let general = w.general.clone();
+    w.owner.author_checked(P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() }).expect("the owner pins");
+    w.cp_r = checkpoint(&mut w.owner);
+    let log = log_of(&w.owner);
+    w.phone.ingest_remote(&log);
+    w.laptop.ingest_remote(&log);
+    w.t_ms = i64::try_from(super::super::hlc::wall_clock_ms()).unwrap() - 1;
+    let repin = w.write(true, P::MessagePinned { channel_id: general.clone(), message_id: "m-r".into() });
+    w.phone.ingest_remote(std::slice::from_ref(&repin));
+    w.write(false, P::PinnedPostAuthor { channel_id: general.clone(), message_id: "m-r".into(), pin: repin.hlc.clone(), author: keys(MEMBER).1 });
+    assert_eq!(w.owner.pin_post_author(&general, "m-r"), Some(keys(MEMBER).1.as_str()), "precondition: the lane bound an author");
+    let restore = Some(w.r_hex());
+    w.steal(restore, &laptop_counted());
+    w.refold();
+    assert_eq!(w.owner.get_pinned_messages(&general), vec!["m-r".to_string()]);
+    assert_eq!(w.owner.pin_post_author(&general, "m-r"), None, "the lost lane's companion outlived the revert");
+    assert_eq!(w.owner.pin_author(&general, "m-r"), Some(keys(MOD).1), "the kept device's re-pin was undone with the lane's companion");
+}
+
+/// Section 8.3 (R34-12), HOL-SEC-260: an answer to a full page of `MAX_REVIEW` items
+/// turns the entry into its continuation (`below` = the oldest stamp listed), which lists
+/// only the older items; answering that one closes the review.
+#[test]
+fn a_full_page_answered_continues_below_it() {
+    let mut w = World::new();
+    let extra = 6;
+    for i in 0..MAX_REVIEW + extra {
+        w.write(false, P::ChannelAdded { channel_id: format!("c-x{i:03}"), name: format!("x{i}"), category: None, channel_type: "text".into() });
+    }
+    w.steal(Some(w.r_hex()), &laptop_counted());
+    let entries = w.refold();
+    let [first] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert_eq!(first.review.len(), MAX_REVIEW, "precondition: a full page");
+    let oldest = first.review.iter().map(|i| i.stamp.clone()).min().unwrap();
+
+    w.owner.refold_answers.push(answer_of(first, &[]));
+    let entries = w.refold();
+    let [next] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    let sid = w.owner.server_id.clone();
+    assert!(next.answered.is_none() && next.sig_verifies(&sid), "the continuation is open and signed");
+    assert_eq!(next.below.as_ref(), Some(&oldest), "below the oldest stamp listed");
+    assert_eq!(next.review.len(), extra, "it lists only the older items");
+    assert!(next.review.iter().all(|i| i.stamp < oldest));
+    assert!(w.owner.refold_triggers().is_empty(), "the pair still re-folds nothing");
+    assert!(!w.owner.refold_due(super::super::hlc::wall_clock_ms()), "the first page's answer keeps no checkpoint due");
+    assert!(w.owner.settle_refold_answers(), "the first page's local answer goes");
+
+    w.owner.refold_answers.push(answer_of(next, &[]));
+    let entries = w.refold();
+    let a = entries[0].valid_answer(&sid).expect("the continuation is answered");
+    assert_eq!((a.kept.len(), a.timeout), (extra, false));
+    assert_eq!(entries[0].below.as_ref(), Some(&oldest), "and stays the continuation");
+}
+
+/// HOL-SEC-260: an owner checkpoint carries at most `MAX_ANSWERED` answered entries and
+/// `MAX_ANSWER_KEYS` answer keys, whatever its base held; every answer still verifies.
+#[test]
+fn a_checkpoint_bounds_the_answers_it_carries() {
+    use super::super::refold::{MAX_ANSWERED, MAX_ANSWER_KEYS};
+    let mut w = World::new();
+    checkpoint(&mut w.owner);
+    w.owner.authority = view(&laptop_counted(), false);
+    let sid = w.owner.server_id.clone();
+    let entries: Vec<Refolded> = (0..MAX_ANSWERED + 8)
+        .map(|i| {
+            let at = HlcTimestamp { physical_ms: 100 + i as u64, counter: 0, actor: keys(OWNER).1 };
+            let mut e = Refolded {
+                // One author: its standing ties, so `at` decides (F9 ranks by standing first).
+                member: "member".to_string(),
+                device: format!("dev-{i:04}"),
+                dr: "a".repeat(64),
+                r: "b".repeat(64),
+                at: at.clone(),
+                opened: Some(at),
+                below: None,
+                review: vec![],
+                unpublished: vec![],
+                by: String::new(),
+                sig: String::new(),
+                answered: None,
+            };
+            e.sign(&sid, &keys(PHONE).0);
+            let kept = (0..MAX_REVIEW).map(|k| ElementKey::Name.to_key() + &format!("{i}-{k}")).collect();
+            e.answer(&sid, &keys(PHONE).0, vec![], kept, vec![], false);
+            e
+        })
+        .collect();
+    let base = w.owner.base.as_mut().unwrap();
+    Arc::make_mut(&mut base.state).cp_refolded = entries;
+    checkpoint(&mut w.owner);
+    let carried = &w.owner.base.as_ref().unwrap().state.cp_refolded;
+    assert_eq!(carried.len(), MAX_ANSWERED, "the oldest answered entries went");
+    let listed: usize = carried.iter().map(|e| e.valid_answer(&sid).expect("every answer verifies").kept.len()).sum();
+    assert_eq!(listed, MAX_ANSWER_KEYS, "the oldest answers keep their outcome alone");
+    assert!(carried.iter().all(|e| e.at.physical_ms >= 108), "by `at`, the oldest first");
+}
+
+/// Hostile review (HOL-SEC-260 continuation): one op of the dropped lane writes several
+/// REVIEW elements at ONE stamp (a channel removal lifts its grants at its own clock). A
+/// page that ends inside that group sets `below` to that stamp, and the continuation
+/// lists only items strictly older: the rest of the group is never shown to the owner.
+#[test]
+fn review_a_page_cut_inside_one_ops_items_lists_the_rest_later() {
+    let mut w = World::new();
+    let two = "c-two".to_string();
+    for t in [MEMBER, OTHER_MOD] {
+        w.write(false, P::ChannelGrantSet { channel_id: two.clone(), peer_id: keys(t).1, expires_at: u64::MAX });
+    }
+    w.write(false, P::ChannelRemoved { channel_id: two.clone() });
+    for i in 0..MAX_REVIEW - 1 {
+        w.write(false, P::ChannelAdded { channel_id: format!("c-y{i:03}"), name: format!("y{i}"), category: None, channel_type: "text".into() });
+    }
+    w.steal(Some(w.r_hex()), &laptop_counted());
+    let entries = w.refold();
+    let [first] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert_eq!(first.review.len(), MAX_REVIEW, "precondition: a full page");
+    let oldest = first.review.iter().map(|i| i.stamp.clone()).min().unwrap();
+    let group: Vec<&RefoldItem> = first.review.iter().filter(|i| i.stamp == oldest).collect();
+    assert_eq!(group.len(), 1, "precondition: the page ends inside the removal's group: {group:?}");
+
+    w.owner.refold_answers.push(answer_of(first, &[]));
+    let entries = w.refold();
+    let [next] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert_eq!(next.below.as_ref(), Some(&oldest), "precondition: the continuation");
+    assert_eq!(next.review.len(), 2, "REVIEW: the removal's other two items are never listed: {next:?}");
+}
+
+/// HOL-SEC-260 F5: one op's REVIEW writes past two whole pages (a removed channel lifting
+/// grants of 134 members at its clock) list page by page inside that one stamp, then what
+/// is older; nothing is skipped, and the answer to one page never closes the next page of
+/// the same group (both share `below`).
+#[test]
+fn a_group_larger_than_a_page_lists_page_by_page() {
+    let mut w = World::new();
+    let tags: Vec<u8> = (0..2 * MAX_REVIEW as u8 + 6).map(|i| 100 + i).collect();
+    for t in &tags {
+        let ask = super::super::operations::JoinAsk::sign(&w.owner.server_id, 1, &keys(*t).0);
+        let op = w.owner.author_checked(P::MemberAdded { peer_id: keys(*t).1, display_name: "m".into(), follow: None, ask: Some(ask) }).unwrap();
+        w.phone.ingest_remote(std::slice::from_ref(&op));
+        w.laptop.ingest_remote(std::slice::from_ref(&op));
+    }
+    w.write(false, P::ChannelAdded { channel_id: "c-older".into(), name: "older".into(), category: None, channel_type: "text".into() });
+    let two = "c-two".to_string();
+    for t in &tags {
+        w.write(false, P::ChannelGrantSet { channel_id: two.clone(), peer_id: keys(*t).1, expires_at: u64::MAX });
+    }
+    w.write(false, P::ChannelRemoved { channel_id: two.clone() });
+    w.steal(Some(w.r_hex()), &laptop_counted());
+    let entries = w.refold();
+    let [first] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    let stamp = first.review[0].stamp.clone();
+    assert!(first.review.len() == MAX_REVIEW && first.review.iter().all(|i| i.stamp == stamp), "precondition: a page inside one group");
+
+    w.owner.refold_answers.push(answer_of(first, &[]));
+    let entries = w.refold();
+    let [second] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert_eq!(second.below.as_ref(), Some(&stamp), "precondition: the continuation");
+    assert!(second.review.len() == MAX_REVIEW && second.review.iter().all(|i| i.stamp == stamp), "REVIEW: the group's second page");
+    assert!(second.review.iter().all(|i| !first.review.contains(i)), "nothing listed twice");
+    assert!(w.owner.settle_refold_answers(), "the first page's local answer goes");
+
+    // The page is answered, then ranked out before a checkpoint applies the answer: the
+    // waiting entry keeps only its start item, and the answer still covers its full page.
+    w.owner.refold_answers.push(answer_of(second, &[]));
+    let sid = w.owner.server_id.clone();
+    let base = w.owner.base.as_mut().unwrap();
+    let held = &mut Arc::make_mut(&mut base.state).cp_refolded[0];
+    back_to_waiting(held);
+    held.sign(&sid, &keys(PHONE).0);
+    let entries = w.refold();
+    let [third] = entries.as_slice() else { panic!("one entry: {entries:?}") };
+    assert!(third.answered.is_none(), "REVIEW: a waiting page's answer covers the page it answered, not its start item");
+    assert_eq!(third.below.as_ref(), Some(&stamp), "precondition: both continuations share `below`");
+    let in_group = third.review.iter().filter(|i| i.stamp == stamp).count();
+    assert_eq!(in_group, tags.len() + 1 - 2 * MAX_REVIEW, "REVIEW: the rest of the group is listed");
+    assert!(third.review.iter().any(|i| i.stamp < stamp), "and what is older after it");
+    assert!(third.review.iter().all(|i| !first.review.contains(i) && !second.review.contains(i)), "nothing listed twice");
+
+    // The second page's answer, not yet settled, shares `below` with the third page.
+    assert!(!w.owner.refold_due(super::super::hlc::wall_clock_ms()), "REVIEW: a page's answer keeps no checkpoint due");
+    checkpoint(&mut w.owner);
+    let carried = &w.owner.base.as_ref().unwrap().state.cp_refolded;
+    assert!(carried[0].answered.is_none() && carried[0].review == third.review, "REVIEW: a page's answer never answers the next page");
+    assert!(w.owner.settle_refold_answers(), "the second page's local answer goes");
+}
+
+/// HOL-SEC-260 F5: a listed page ranked out keeps where it started inside its `below`
+/// group, and a page that starts below it (or a first page) keeps nothing.
+#[test]
+fn a_page_sent_back_to_waiting_keeps_its_start() {
+    let stamp = |ms: u64| HlcTimestamp { physical_ms: ms, counter: 0, actor: keys(OWNER).1 };
+    let item = |k: &str, ms: u64| RefoldItem { key: ElementKey::Pin("c".into(), k.into()).to_key(), stamp: stamp(ms) };
+    let listed = |below: Option<u64>, review: Vec<RefoldItem>| Refolded {
+        member: keys(MOD).1,
+        device: keys(MOD_PHONE).1,
+        dr: "a".repeat(64),
+        r: "b".repeat(64),
+        at: stamp(1),
+        opened: Some(stamp(1)),
+        below: below.map(stamp),
+        review,
+        unpublished: vec![],
+        by: String::new(),
+        sig: String::new(),
+        answered: None,
+    };
+    let mut inside = listed(Some(50), vec![item("x", 50), item("y", 50), item("z", 40)]);
+    back_to_waiting(&mut inside);
+    assert_eq!((inside.opened.clone(), inside.review.clone(), page_start(&inside)), (None, vec![item("x", 50)], Some(item("x", 50).key.as_str())));
+    let mut below = listed(Some(50), vec![item("z", 40)]);
+    back_to_waiting(&mut below);
+    assert!(below.review.is_empty() && page_start(&below).is_none());
+    let mut first = listed(None, vec![item("x", 50)]);
+    back_to_waiting(&mut first);
+    assert!(first.review.is_empty());
+}
+
+/// HOL-SEC-260 F5: an answering device that cannot walk the lane (its R or DR not held)
+/// starts the continuation at the page's last item of the `below` group, listing it
+/// again once rather than skipping what follows it.
+#[test]
+fn a_continuation_with_no_walkable_lane_lists_its_last_item_again() {
+    let w = World::new();
+    let stamp = |ms: u64| HlcTimestamp { physical_ms: ms, counter: 0, actor: keys(OWNER).1 };
+    let item = |k: &str, ms: u64| RefoldItem { key: ElementKey::Pin("c".into(), k.into()).to_key(), stamp: stamp(ms) };
+    let page = vec![item("a", 60), item("x", 50), item("y", 50)];
+    let e = Refolded {
+        member: keys(MOD).1,
+        device: keys(MOD_PHONE).1,
+        dr: "a".repeat(64),
+        r: "b".repeat(64),
+        at: stamp(1),
+        opened: Some(stamp(1)),
+        below: None,
+        review: page.clone(),
+        unpublished: vec![],
+        by: String::new(),
+        sig: String::new(),
+        answered: None,
+    };
+    assert_eq!(w.owner.continue_from(&e, &page, &stamp(50), &stamp(70)), Some(item("y", 50)));
 }

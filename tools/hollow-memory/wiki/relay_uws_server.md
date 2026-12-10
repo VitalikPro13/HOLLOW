@@ -172,6 +172,8 @@ Binary name: `hollow-relay`
   `test_fwd_room.cpp`; MockRelay mirrors it (`RelayInner::paired/shares`).
 - Live probe: `relay-uws/test/probes/door_probe.py <url> <domain> [connect host:port]`
   (versioned since t15; the box's `~/relay-next/door_probe.py` is a copy kept in sync).
+  Since 0.15 it logs in v3 with a new session and joins with `pv:2`, reading `presence`
+  batches as single frames, as a 0.15 relay refuses anything older (`old_clients.h`).
   28 checks on a 0.14 relay: the owner's device shows its roster on `inbox:{master}`,
   a master-only (0.13) first lock and a link from a device the fold does not count are
   refused, the counted device's links are taken, then the D1 door checks and a lock
@@ -456,6 +458,7 @@ in force and exits non-zero when a value was not taken as written; `check-host.s
 | `LOGIN_WINDOW_TOTAL` | 10,000 | Sockets not logged in yet on the whole relay |
 | `CONNECTED_LIMIT` | a quarter of RAM at 32 KB a socket (65,536 on 8 GB) | Open sockets of every kind |
 | `BREAKER_MODE` | `enforce` | `shadow` counts trips and closes nothing |
+| `OLD_CLIENTS` | `refuse` | `admit` lets apps before 0.14 in (`old_clients.h`, below) |
 
 - **Login window** (`login_window.h`): only a LATER login stage counts as progress (a repeated
   `auth_hello` is no step). Past a window, the sockets that took no step for `STALL_MS` (5 s) go
@@ -709,7 +712,7 @@ Everything the relay holds is RAM. A service restart used to empty it: three day
 
 **What is in the snapshot:** `offline_buffer` (room, frame, sender, age, is_image, is_channel, seq), `offline_optin`, `topic_buffers` (key, accepting, retention_secs, registered age, frames), `push_tokens`, `push_prefs`. Not: rooms and sockets, nickname and link-code claims (relay-scoped by design), push debounce counters, the two files. Since VERSION 9 also every resumable session, which carries its own rooms, subscriptions, nickname and link code (see Resumable sessions).
 
-**`snapshot_codec.h`** (header-only, no uWS, unit test `test/test_snapshot_codec.cpp`): `snapshot::Data` plus `encode`/`decode`. Magic `HRSN`, `VERSION` (12 since 0.14, t14-deny; the header comment lists what each version added), six counted sections (the sixth is the kill list, read only at version 2 or later; a version 1 snapshot decodes with an empty kill list, so a deploy keeps the live buffers), trailer `HRSE`; little-endian fixed-width ints, u32-length strings capped at 64 MB, flags must be 0/1, a count larger than the remaining bytes is refused. `decode` is all-or-nothing: any truncation, bad byte or a version outside the accepted range returns false and leaves the output untouched. Timestamps travel as AGES in seconds; the reader rebuilds `at = now - age`.
+**`snapshot_codec.h`** (header-only, no uWS, unit test `test/test_snapshot_codec.cpp`): `snapshot::Data` plus `encode`/`decode`. Magic `HRSN`, `VERSION` (13 since 0.15, a15-relay: one presence byte per session record after the denylist, so a refusing relay resumes no 0.13 session; 12 since 0.14, t14-deny; the header comment lists what each version added), six counted sections (the sixth is the kill list, read only at version 2 or later; a version 1 snapshot decodes with an empty kill list, so a deploy keeps the live buffers), trailer `HRSE`; little-endian fixed-width ints, u32-length strings capped at 64 MB, flags must be 0/1, a count larger than the remaining bytes is refused. `decode` is all-or-nothing: any truncation, bad byte or a version outside the accepted range returns false and leaves the output untouched. Timestamps travel as AGES in seconds; the reader rebuilds `at = now - age`.
 
 **`sd_fdstore.h`** (header-only): `store(fd, name)` sends `FDSTORE=1\nFDNAME=name` with the fd as SCM_RIGHTS over `NOTIFY_SOCKET` (abstract `@` paths handled); `remove(name)` sends `FDSTOREREMOVE=1`; `take(name)` parses `LISTEN_PID`/`LISTEN_FDS`/`LISTEN_FDNAMES`, marks every passed fd close-on-exec, closes the ones not taken, clears the variables. No libsystemd (its dev package is not on the box).
 
@@ -717,7 +720,7 @@ Everything the relay holds is RAM. A service restart used to empty it: three day
 
 **Unit requirements** (`deploy/hollow-relay.service` and the box): `NotifyAccess=main`, `FileDescriptorStoreMax=1` (without both systemd drops the datagram), `LimitCORE=0`. `FileDescriptorStorePreserve` stays at its default `restart`: the store survives restarts and is cleared on a full `stop`. Host: NO swap (a 2 GB swapfile was live until 2026-09-07) and apport disabled, because the heap and the memfd are ordinary pageable memory and a core dump is the heap on disk. Docker: no fd store, the handoff no-ops.
 
-**Rules:** a new RAM registry an offline peer cannot re-send joins the codec (bump `VERSION`; an old snapshot is then discarded whole, which is intended). VERSION 12 (0.14, t14-deny) carries the operator denylist in force and the devices learned for its identities; a rollback from a v12 relay to a v11 binary (0.13) discards the whole snapshot on that restart, buffers, rings, sessions and push tokens included. Snapshot BEFORE `app.close()`. Log counts, never keys. Memory peak at shutdown ≈ 3x buffered bytes, at restore ≈ 2x; stream-encode from state before a multi-GB budget.
+**Rules:** a new RAM registry an offline peer cannot re-send joins the codec (bump `VERSION`; an old snapshot is then discarded whole, which is intended). VERSION 12 (0.14, t14-deny) carries the operator denylist in force and the devices learned for its identities; a rollback from a v12 relay to a v11 binary (0.13) discards the whole snapshot on that restart, buffers, rings, sessions and push tokens included. VERSION 13 (0.15) adds each session's presence version; a rollback to a 0.14 binary likewise discards the whole v13 snapshot. Snapshot BEFORE `app.close()`. Log counts, never keys. Memory peak at shutdown ≈ 3x buffered bytes, at restore ≈ 2x; stream-encode from state before a multi-GB budget.
 
 **Proof:** `scripts/fleet_relay_restart.ps1` (on the TEST relay box, `FLEET_RELAY_SSH` + `FLEET_RELAY`; two real instances; b closed, a sends a DM and a channel message and closes, relay restarted with nobody connected, b returns alone and sees both). Journal at that restart: `handed to the fd store: 6 DM frames in 2 queues, 4 topic frames in 2 rings, 2 opt-ins` and `restored ... 10 frames live after expiry`.
 
@@ -1000,6 +1003,17 @@ Authentication protocol (first message after WebSocket open):
    - `KeyRequired`: send `{"type":"auth_failed","error":"license_key_required"}`, close with "bad_license".
    - `Unreadable` (keys.json did not read at boot, HOL-SEC-220): `close_once(1013, "keys_unreadable")` with `{"type":"auth_failed","error":"keys_unreadable"}`; the client reads it as a plain refusal and retries.
    `data->license_key` keeps the key only when it took a seat (`Ok`), "" otherwise; `enter_grace` copies it into the session. The seat an `Ok` took is the socket's from here on: the cooldown and ip_limit refusals below give it back through `.close` (#153).
+8. (0.15) Right after the denylist check, a FULL login without a session (auth v2, no `fetch`,
+   no `guest`) from anyone but `--forwarder-peer-id` is an app before 0.12.1
+   (`old_clients::login_is_old`): the device is marked in `old_clients::Book` (so the same
+   phone's push fetch socket is refused at its join), then
+   `{"type":"auth_failed","error":"client_outdated"}`, close `1008 client_outdated` via
+   `close_once`. Refused AT the login so 0.12.0 (which resets its backoff on every successful
+   login) climbs its 1 to 30 s ladder instead of looping.
+9. (0.15) A resume of a session restored from a snapshot passes `old_clients::resume_is_old`
+   first: unless its socket had joined with `pv:2` before the restart (`Session::restored_pv`,
+   snapshot v13), it gets `resume_failed: "unknown"` and a fresh session, so its next join is
+   judged.
 
 **On success:**
 1. Set `data->peer_id`, `data->authenticated = true`, `data->license_key`.
@@ -1063,6 +1077,46 @@ of the list. A room leaves the table ONLY through `erase_room`, which also drops
 in the subject table (else that table grows without bound); a session restored from a snapshot
 that turns to batched presence is stamped in its rooms so no change reaches it twice. Client side:
 `rust_networking` "Presence batches and the short members answer".
+
+**Apps before 0.14 are refused (0.15, `old_clients.h`, decision Nov 20).** Logins carry no
+version. Two marks do: a full login asks for a session (v3, since 0.12.1; only the media
+forwarder logs in full without one, see handle_auth step 8), and every join a 0.14 app sends
+says `pv:2` (since 0.14.0: `render_join` and, since 0.15, `ws_client::plain_join_text` for the
+push fetch and the forwarder; a source guard `every_relay_join_says_pv2` keeps it so). Two 0.14
+joins carry no `pv`: the push fetch socket's and the forwarder's join of its own `fwd:{self}`
+room. `refuses_old_client`, ahead of `handle_join` in the `join` dispatch:
+- `pv:2` (an unsigned number 2; `"2"` is no `pv:2`): passes, and clears the device's mark.
+- a GUEST join is never judged and neither marks nor clears: no app logs in as a guest, the
+  public-channel web viewer (anonlisten-sites `hollow/src/lib/ws.js`) does and joins without
+  `pv`, and resets its delay on every `auth_ok`, so refusing it would loop every open tab.
+- a full join without it, other than the forwarder's own room: the device is marked
+  (`old_clients::Book`, keyed by `breaker_hash('o', peer)`, 65,536 entries on `FairShare`, the
+  heaviest address share's oldest out first, RAM only, never snapshotted or logged), the socket
+  gets the uncounted hint `{"type":"reconnect","after_ms":86400000,"breaker":true}` and closes
+  `1008 client_outdated` via `close_once`. 1008 ends its session (the close handler), so nothing
+  is held for it. 0.13 reads the hint as a breaker pause (capped at 24 h, `MAX_BREAKER_WAIT`)
+  and tries again about once a day; 0.12.1/0.12.2 read it as a drain (capped at 30 s) and so
+  try again about every 30 s for as long as they run; 0.12.0 is refused at the login and
+  climbs its 1 to 30 s backoff. An app restart tries at once and is refused again.
+- a fetch join without it: closed `1008 client_outdated` only for a marked device, else passes
+  (a fetch socket alone shows no version). A 0.15 fetch join says `pv:2` and clears the mark.
+  Trap: a phone marked while on 0.13 that auto-updates to 0.14 keeps its mark until its full
+  app joins once (a 0.14 fetch join says no `pv`), so it gets no push until it is opened.
+The refusal costs a hash and one table write; the join's plan was judged by the breaker before
+it, and nothing is charged after the close. `OLD_CLIENTS=admit` (conn_limits.h, the one `.env`)
+turns all of it off, which is why the single-frame presence path (`presence_v` 1) stays: an
+admitted 0.13 app cannot read batches. Restored sessions: the snapshot (v13) carries each
+session's `presence_v`, kept apart as `Session::restored_pv` (a restored session's own
+`presence_v` stays 0 until its re-prove join, so the C4 log stamp still runs) and written back
+while no join of the new process fixed one. A refusing relay resumes a restored session only
+with `restored_pv == 2`; everything restored from a 0.14 relay's v12 snapshot carries 0, so
+at the first 0.15 deploy every app logs in once afresh (`resume_failed`), and 0.13 sessions
+never resume. Tests: unit `test_old_clients`, `test_conn_limits`, `test_snapshot_codec`,
+`test_session_bounds`; live `refuse` variant (`live_old_clients.inc`,
+`test_old_clients_refused`); restart `old_clients_restart` (fdstore_restart.py case
+`old_clients`: an admitting relay hands over to a refusing one); every other variant and the
+`hs_restart` case run `OLD_CLIENTS=admit` because their cases join the old way
+(`test_old_clients_admitted` pins that).
 
 ### ws_handler.cpp:leave_room() — Room leave
 
@@ -1465,6 +1519,9 @@ OVH VPS: 4 vCPU, 8 GB RAM, Ubuntu. Relay is single-threaded epoll.
 
 Custom Rust stress test tool (`bench/stress_test/`):
 - Each connection: open TLS WebSocket, authenticate with unique Ed25519 keypair, hold idle.
+  Since 0.15 every bench tool (`stress_test`, `room_bench`, `scale_probe`) logs in v3 with a
+  new session and joins with `pv:2`; `scale_probe --presence v1` still joins as 0.13 did and
+  `run_scale_probe.sh` then starts its relay with `OLD_CLIENTS=admit`.
 - Ramp: batches of 500, 100 concurrent TLS handshakes.
 - Measurement: relay process RSS via `ps -o rss=` at 5-second intervals.
 - Client uses `rustls` with shared `ClientConfig` (~28 KB/conn client-side vs ~700 KB with OpenSSL).
@@ -1651,7 +1708,7 @@ iOS build/config: classic non-UIScene AppDelegate + firebase pinned below the iO
 
 `lock_get {locks:[{server, owner}]}` answers one `lock_chain {server, owner, links}` per entry (empty when none; guests refused). `lock_put {server, owner, links}` offers a chain or next links; the answer is `lock_chain` with the chain held afterwards and `put: true` when the submitted newest lock is now the relay's (guests and fetch sockets refused). Rules in `join_lock::relay_put`, verification via libsodium (`verify_ed25519`, `derive_peer_id`, `genesis_server_id`). Records keyed by server id (40-hex) or server|owner; at most 256 links, 100,000 records, least recently used evicted. Rides the restart snapshot (codec v4, `Lock{key, links_json}`). Test: `test/test_join_lock.cpp` (a signed vector pinned with the Rust test). Deployed 2026-09-29; older clients never send these.
 
-**Device-bound (0.14, track R, DEVICE_PROOF_DESIGN section 12; `security_write_gates` §61).** Every link carries a device proof (`dev`: the device key, the identity it names, a `hollow-lock-dev1` signature by that device). The master key alone proves nothing: an owner base, or any new link after a proof link, is taken only from a device the relay's ROSTER AUTHORITY counts (the removal walk over the held roster, `Roster::authority()`, cached in the roster book until that roster changes and charged to the breaker; not the inbox fold, so after a mutual removal the device closest to the phrase still moves the lock). A broken proof is a forgery. A link whose proof names a device the relay no longer counts is DEAD: only a counted device of the owner, or of the dead link's own identity, holding the change key before it may extend an older lock past it (a stolen device's sibling recovers; an ex-mod's older change key moves nothing); a link without a proof is never dead. Resets jump at most `RESET_STEP` (2^20) past the newest lock, and a lock past `FROZEN_FROM` gives way to a counted owner device's new start. A put is priced at two signature checks per link plus the checks of the held chain it is judged against. `join_lock.rs` and `join_lock.h` stay twins with pinned vectors on both sides. Clients seal change keys per counted device (8 per identity, closest to the phrase first) once the fold accepts device grants, move the lock on ANY member device removal (a mod remover moves first, ahead of its own removal), and back off an owner whose offers the relay never keeps (a 0.13 relay drops the proof) up to ten minutes. 0.13 clients lose the door of a server once a 0.14 device moves its lock (AR-38).
+**Device-bound (0.14, track R, DEVICE_PROOF_DESIGN section 12; `security_write_gates` §61).** Every link carries a device proof (`dev`: the device key, the identity it names, a `hollow-lock-dev1` signature by that device). The master key alone proves nothing: an owner base, or ANY new link (since 0.15 also on a chain held from 0.13 without proofs, whose held links are still read; HOL-SEC-210), is taken only from a device the relay's ROSTER AUTHORITY counts (the removal walk over the held roster, `Roster::authority()`, cached in the roster book until that roster changes and charged to the breaker; not the inbox fold, so after a mutual removal the device closest to the phrase still moves the lock). A broken proof is a forgery. A link whose proof names a device the relay no longer counts is DEAD: only a counted device of the owner, or of the dead link's own identity, holding the change key before it may extend an older lock past it (a stolen device's sibling recovers; an ex-mod's older change key moves nothing); a link without a proof is never dead. Resets jump at most `RESET_STEP` (2^20) past the newest lock, and a lock past `FROZEN_FROM` gives way to a counted owner device's new start. A put is priced at two signature checks per link plus the checks of the held chain it is judged against. `join_lock.rs` and `join_lock.h` stay twins with pinned vectors on both sides. Clients seal change keys per counted device (8 per identity, closest to the phrase first) once the fold accepts device grants, move the lock on ANY member device removal (a mod remover moves first, ahead of its own removal), and back off an owner whose offers the relay never keeps (a 0.13 relay drops the proof) up to ten minutes. 0.13 clients lose the door of a server once a 0.14 device moves its lock (AR-38).
 
 **Hidden members' door asks (0.14).** A member the relay hides asks for its door only after the relay's chain read lands, or 15 s (a grant that beat the read was dropped; answerers hand one device a door only every 20 s), re-reads the chain every 20 s and asks again when it shows a lock past the door it holds (a settler that moved the lock on a kick before settling left such members hidden for good). Away (backgrounded) devices answer no door ask and serve no hidden join ask: they decide from a frozen view (`door_room.h` ReachPicks: only on-screen clients answer).
 
@@ -1677,5 +1734,6 @@ Two separate limits, neither of them a per-message rate limit (AR-01). Write gat
 - **Send budget** (`send_budget.h`): bounds the bytes the relay holds for slow readers, so a few addresses sending large broadcasts can no longer exhaust the box's memory (uWS used to buffer whole frames past `maxBackpressure`). At most 64 MB per socket, a global budget of a quarter of RAM (floor 512 MiB, `HOLLOW_SEND_BUDGET_BYTES` overrides), charged per address share. Under pressure the least progressed reader of the heaviest share is closed. Memory safety, not a volume quota. `/server-stats` shows `send_budget_bytes`.
 - **Circuit breaker** (`breaker.h`, `msg_plan.h`): charges every frame in work units W (frames + the writes they cause + 6 per signature check + 4 per door proof + members/32) against per-session buckets (`breaker::Limits`: start 400k, cap 800k, refill 1,000 W/s; joins start 2,500, cap 5,000, 2 a second; at most 50,000 distinct stranger targets per 10 minutes; fresh starts get 400k, 100k or 24k by how often their address block starts fresh sessions; a 1.2M pool per address block). A frame the bucket cannot pay for closes the socket 1013 with a reconnect hint (`close_once`, grace, resume); the frame is uncounted and resent, never dropped. The device ladder (1 m, 5 m, 30 m, 2 h, 24 h, one level forgotten per 6 h without a trip) steps only when a session overspends the whole honest budget within 10 minutes (cap plus 10 minutes of refill, 1.4M W); any other trip is a pause. A hidden sender reaches at most three provers per broadcast and writes no ring but `~join` (0.14, `security_write_gates` §55c), and is charged for those. The relay builds a hidden sender's picks once per frame and charges the room walk on top of the deliveries; the judged price of lock moves and leaves is pinned by plan-level tests (`test_breaker`), and guest refusals run before the send budget.
 - **Enforced by default since 0.14** (`BREAKER_MODE=enforce`, `conn_limits.h`; 0.13 shipped shadow). `BREAKER_MODE=shadow` is the operator's escape hatch: every trip is booked exactly as enforcement would and nothing closes; the setup shows "count only" only then. A live-test build compiles `HOLLOW_BREAKER_ENFORCE=0` to make shadow its default. `auth_ok`/`resumed` carry the credit and `enforced`; clients mirror the buckets (`relay_pace.rs`, `breaker_vectors.json`, change both) and wait only when `enforced`.
+- **Client pacing** (`node/relay_pace.rs`): the client mirrors the buckets and prices each frame at no less than the relay charges, a room by the node's device bound (`room_bounds.rs`: each member as the most devices the resolver, the server's authority view or its MLS leaves place under it, at least one, and ours; on a first join, a server with a join under way or no catch-up done at least 1,536, HOL-SEC-284; on connect, on the 30 s tick, and for a server we found before its first frame, HOL-SEC-282), else as the biggest of its kind (a server 1,536 devices). A server that leaves the node's states is unbound at once (`RoomUnbound`). Trap: an unbound room costs 1,729 W a post, so a burst into it holds every later frame for minutes; a joined server stays unbound until the tick on purpose (no bound known at join covers its room). Trap: the resolver never holds co-member rosters, so never count a member by the resolver alone. Residuals: a leafless device of a member we hold no roster for is uncounted, a returning device prices by its old member list until catch-up, and a member can hand the door to strangers (`security_write_gates` §52).
 - `/server-stats` carries a coarse `breaker` block (anonymous trip totals) while `PUBLIC_STATS` is on; `PUBLIC_STATS=off` drops it. An operator cannot lower the compiled-in numbers.
 - Tests: `test_breaker`, `test_send_budget`, `test_door_room`, `test_fair_share`; live suites `breaker_shadow`, `breaker_enforce`, `oom` (plain and SANITIZE).

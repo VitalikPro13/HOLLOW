@@ -16,6 +16,9 @@ import '../helpers/test_app.dart';
 const _hash = 'abababababababababababababababababababababababababababababababab';
 const _emote = '[e:pog:$_hash]';
 
+// A toggle makes the reactions chips; a bar without one shows read-only badges.
+void _toggle(String _) {}
+
 /// #82: custom emotes in reaction chips were too small to make out (16 px).
 /// A chip's glyph is one box for both kinds, so an emote chip and an emoji chip
 /// stand the same height and grow with the text scale; the count keeps its
@@ -56,6 +59,7 @@ void main() {
             '👍': ['c'],
           },
           localPeerId: 'me',
+          onToggleReaction: _toggle,
         ),
         scale: scale,
       );

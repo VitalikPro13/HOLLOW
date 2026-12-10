@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 
 import '../helpers/test_app.dart';
@@ -15,25 +17,25 @@ import '../helpers/test_app.dart';
 class _Api implements RustLibApi {
   final cleared = <String>{};
   final later = <String>{};
+  final reasons = <String, String>{};
   Object? readError;
-  Object? laterError;
 
   @override
-  Future<bool> crateApiStorageChannelHistoryBeginsLater({
-    required String serverId,
-    required String channelId,
-  }) async {
-    if (laterError != null) throw laterError!;
-    return later.contains('$serverId/$channelId');
-  }
-
-  @override
-  Future<bool> crateApiStorageChannelHistoryCleared({
+  Future<storage_api.ChannelHistoryCoverage?>
+      crateApiStorageChannelHistoryCoverage({
     required String serverId,
     required String channelId,
   }) async {
     if (readError != null) throw readError!;
-    return cleared.contains('$serverId/$channelId');
+    final key = '$serverId/$channelId';
+    final reason = cleared.contains(key)
+        ? 'cleared'
+        : later.contains(key)
+            ? 'joined_later'
+            : reasons[key];
+    return reason == null
+        ? null
+        : storage_api.ChannelHistoryCoverage(historyReason: reason);
   }
 
   @override
@@ -56,6 +58,9 @@ class _Api implements RustLibApi {
 }
 
 final _api = _Api();
+
+HistoryStatement historyStatementOf(String reason) =>
+    HistoryStatement.fromWire(null, reason)!;
 
 const _beginning = 'This is the beginning of the channel.';
 const _clearedLine = 'Older messages were cleared from this device.';
@@ -84,8 +89,8 @@ void main() {
   setUp(() {
     _api.cleared.clear();
     _api.later.clear();
+    _api.reasons.clear();
     _api.readError = null;
-    _api.laterError = null;
   });
 
   testWidgets('a channel never cleared here starts here', (tester) async {
@@ -124,21 +129,43 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a clear outranks a late start', (tester) async {
-    _api.cleared.add('srv/general');
-    _api.later.add('srv/general');
+  testWidgets('a history window says older messages are not kept here',
+      (tester) async {
+    _api.reasons['srv/general'] = 'window';
     await _pump(tester);
-    expect(find.text(_clearedLine), findsOneWidget);
+    expect(find.text('Welcome to #general'), findsOneWidget);
+    expect(find.text("Older messages aren't kept on this device."), findsOneWidget);
+    expect(find.text(_beginning), findsNothing);
+    expect(find.text(_clearedLine), findsNothing);
     expect(find.text(_laterLine), findsNothing);
   });
 
-  testWidgets('a late-start read that fails claims nothing about the start',
+  testWidgets('a server retention says the server keeps no older messages',
       (tester) async {
-    _api.laterError = 'Message store is not open';
+    _api.reasons['srv/general'] = 'retention';
     await _pump(tester);
     expect(find.text('Welcome to #general'), findsOneWidget);
+    expect(find.text("This server doesn't keep older messages."), findsOneWidget);
+    expect(find.text("Older messages aren't kept on this device."), findsNothing);
     expect(find.text(_beginning), findsNothing);
-    expect(find.text(_laterLine), findsNothing);
+  });
+
+  testWidgets('the archive banner names the server for a retention, the device for a window',
+      (tester) async {
+    expect(
+        localHistoryText(historyStatementOf('retention')),
+        'This server keeps only recent messages, so older ones may be missing.');
+    expect(
+        localHistoryText(historyStatementOf('window')),
+        'This device keeps only recent messages here, so older ones may be '
+        'missing.');
+  });
+
+  testWidgets('a reason this build does not know claims nothing about the start',
+      (tester) async {
+    _api.reasons['srv/general'] = 'something_newer';
+    await _pump(tester);
+    expect(find.text(_beginning), findsNothing);
   });
 
   testWidgets('a read that fails claims nothing about the start',

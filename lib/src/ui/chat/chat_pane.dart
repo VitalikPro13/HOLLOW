@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'package:hollow/src/ui/components/overlay_anchor.dart';
 import 'package:flutter/services.dart';
 import 'package:hollow/src/core/album_grouping.dart';
 import 'package:hollow/src/ui/chat/album_bubble.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/chat/chat_drop_zone.dart';
 import 'package:hollow/src/ui/chat/staged_attachments.dart';
 import 'package:hollow/src/ui/chat/chat_input_shortcuts.dart';
@@ -624,6 +626,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
+      mintId: () =>
+          ref.read(networkServiceProvider).mintDmMessageId(widget.peerId),
       addOptimistic: (item, messageId, text, albumId) {
         ref.read(chatProvider.notifier).addFileMessage(
               widget.peerId,
@@ -639,7 +643,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
-        await ref.read(fileTransferProvider.notifier).sendFile(
+        final read = await ref.read(fileTransferProvider.notifier).sendFile(
               peerId: widget.peerId,
               filePath: item.path,
               messageId: messageId,
@@ -649,7 +653,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
             );
-        if (item.name.endsWith('.ogg') && item.path.contains('temp')) {
+        // Only once the node has read it: a recording deleted first never
+        // sends (#181).
+        if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
       },
@@ -1718,7 +1724,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
 
   VoidCallback? _downloadFor(BuildContext context, ChatMessage msg) {
     final attachment = msg.fileAttachment;
-    if (attachment == null) return null;
+    if (attachment == null || !attachmentDownloadable(attachment)) {
+      return null;
+    }
     return () {
       final transfer = ref.read(fileTransferProvider)[attachment.fileId];
       if (transfer != null && transfer.isDownloading) {

@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 import 'network.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `backup_database`, `boot_gates_pending_at`, `build_snapshot_bytes`, `call_record_from_row`, `check_snapshot`, `clean_staged_database`, `clear_landing_leftovers`, `clear_link_throwaway_mark`, `commit_new_set`, `database_opens_with`, `databases_kept_in`, `db_key_of`, `decrypt_backup_bytes`, `derive_db_key_public`, `derive_db_key`, `dir_size_bytes`, `drop_pending_link`, `export_backup_bytes`, `export_scratch_name`, `finish_interrupted_clear`, `finish_landing`, `finish_wipe_before_a_new_identity`, `get_peer_id`, `get_store`, `identity_open_here`, `identity_set_gone`, `import_backup_bytes`, `import_snapshot_bytes`, `keep_aside_a_database_this_identity_cannot_open`, `land_snapshot`, `land_stashed_link`, `landing_in_progress`, `link_throwaway_digest`, `move_database_to`, `note_store_refusal`, `pending_link_blob_path`, `pending_link_code_path`, `pending_link_device_path`, `pending_link_tries_path`, `pending_wipe_marker_path`, `place_content`, `present`, `put_back_a_kept_database_this_identity_opens`, `put_database_back`, `raise`, `recover_interrupted_landing`, `referenced_asset_hashes`, `refuse_while_not_ready`, `remove_database`, `remove_landing_dir`, `remove_set_file`, `rename_when_free`, `roll_back_landing`, `scrubbed_copy_under`, `scrubbed_db_copy`, `set_aside_old_set`, `set_database_aside`, `shown`, `snapshot_landing`, `snapshot_leaf`, `snapshot_state_summary`, `spend_link_try`, `stage_new_set`, `stash_pending_link`, `stored_file_to_ffi`, `transfer_temp`, `unlink_cleared_files`, `utc_stamp`
+// These functions are ignored because they are not marked as `pub`: `backup_database`, `boot_gates_pending_at`, `build_snapshot_bytes`, `call_record_from_row`, `channel_page`, `channel_row_to_ffi`, `check_snapshot`, `clean_staged_database`, `clear_landing_leftovers`, `clear_link_throwaway_mark`, `commit_new_set`, `database_opens_with`, `databases_kept_in`, `db_key_of`, `decrypt_backup_bytes`, `derive_db_key_public`, `derive_db_key`, `dir_size_bytes`, `drop_pending_link`, `export_backup_bytes`, `export_scratch_name`, `finish_interrupted_clear`, `finish_landing`, `finish_wipe_before_a_new_identity`, `get_peer_id`, `get_store`, `identity_open_here`, `identity_set_gone`, `import_backup_bytes`, `import_snapshot_bytes`, `keep_aside_a_database_this_identity_cannot_open`, `land_snapshot`, `land_stashed_link`, `landing_in_progress`, `link_throwaway_digest`, `move_database_to`, `note_store_refusal`, `others_write_at_start`, `pending_link_blob_path`, `pending_link_code_path`, `pending_link_device_path`, `pending_link_tries_path`, `pending_wipe_marker_path`, `place_content`, `present`, `put_back_a_kept_database_this_identity_opens`, `put_database_back`, `raise`, `recover_interrupted_landing`, `referenced_asset_hashes`, `refuse_while_not_ready`, `release_pages_between_calls`, `remove_database`, `remove_landing_dir`, `remove_set_file`, `rename_when_free`, `roll_back_landing`, `scrubbed_copy_under`, `scrubbed_db_copy`, `set_aside_old_set`, `set_database_aside`, `shown`, `snapshot_landing`, `snapshot_leaf`, `snapshot_state_summary`, `spend_link_try`, `stage_new_set`, `stash_pending_link`, `stored_file_to_ffi`, `transfer_temp`, `unlink_cleared_files`, `utc_stamp`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CheckedSnapshot`, `LandingFlag`, `LinkImportFailure`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `drop`
 
@@ -105,6 +105,36 @@ Future<bool> channelHistoryBeginsLater({
   serverId: serverId,
   channelId: channelId,
 );
+
+/// Where this device's history of a channel begins when it knows it lacks the start,
+/// `None` when it knows of no gap at the start. Only where it begins: a gap in the middle
+/// is never claimed.
+Future<ChannelHistoryCoverage?> channelHistoryCoverage({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiStorageChannelHistoryCoverage(
+  serverId: serverId,
+  channelId: channelId,
+);
+
+/// This device's check of a channel, `None` when it holds none.
+Future<HistoryCheck?> channelHistoryCheck({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiStorageChannelHistoryCheck(
+  serverId: serverId,
+  channelId: channelId,
+);
+
+/// This device's history window in days (7, 30, 90 or 365), `None` = keep everything.
+Future<int?> historyWindow() =>
+    RustLib.instance.api.crateApiStorageHistoryWindow();
+
+/// Set this device's history window (`None` = keep everything). Never synced: other
+/// members and this person's other devices keep their own. A narrower window prunes now
+/// (when our clock looks right) and on every maintenance tick; a wider one fills back.
+Future<HistoryWindowChange> setHistoryWindow({int? days}) =>
+    RustLib.instance.api.crateApiStorageSetHistoryWindow(days: days);
 
 /// Get a profile for a specific peer (or ourselves). Returns None if no profile stored.
 Future<UserProfile?> getProfile({required String peerId}) =>
@@ -289,6 +319,60 @@ Future<List<StoredChannelMessage>> loadChannelMessages({
   serverId: serverId,
   channelId: channelId,
   limit: limit,
+);
+
+/// The `limit` channel messages just older than the row the pane shows at its top
+/// (`before_mid`, at `before_ts`), oldest-first, from this device only. Same rows and
+/// filter as [`load_channel_messages`]; nothing leaves the device.
+Future<List<StoredChannelMessage>> loadChannelMessagesBefore({
+  required String serverId,
+  required String channelId,
+  required PlatformInt64 beforeTs,
+  String? beforeMid,
+  required int limit,
+}) => RustLib.instance.api.crateApiStorageLoadChannelMessagesBefore(
+  serverId: serverId,
+  channelId: channelId,
+  beforeTs: beforeTs,
+  beforeMid: beforeMid,
+  limit: limit,
+);
+
+/// The `limit` channel messages just newer than the row the pane shows at its bottom,
+/// oldest-first, for a pane whose newest rows were let go while reading far back.
+Future<List<StoredChannelMessage>> loadChannelMessagesAfter({
+  required String serverId,
+  required String channelId,
+  required PlatformInt64 afterTs,
+  String? afterMid,
+  required int limit,
+}) => RustLib.instance.api.crateApiStorageLoadChannelMessagesAfter(
+  serverId: serverId,
+  channelId: channelId,
+  afterTs: afterTs,
+  afterMid: afterMid,
+  limit: limit,
+);
+
+/// This device's visible rows of a channel among `message_ids` (at most 64), oldest
+/// first: a jump to a row the pane does not hold in memory (a pin, a search hit, a reply's
+/// target). Nothing leaves the device.
+Future<List<StoredChannelMessage>> loadChannelMessagesByIds({
+  required String serverId,
+  required String channelId,
+  required List<String> messageIds,
+}) => RustLib.instance.api.crateApiStorageLoadChannelMessagesByIds(
+  serverId: serverId,
+  channelId: channelId,
+  messageIds: messageIds,
+);
+
+Future<PinnedHeld> loadPinnedMessages({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiStorageLoadPinnedMessages(
+  serverId: serverId,
+  channelId: channelId,
 );
 
 /// Get file metadata by file ID.
@@ -586,6 +670,30 @@ class CallRecord {
           endedAt == other.endedAt;
 }
 
+/// Where this device's history of a channel begins, when it lacks the channel's start.
+class ChannelHistoryCoverage {
+  /// The oldest message this device holds the channel from (ms); `None` when it holds
+  /// none past where it lacks history.
+  final PlatformInt64? historyFrom;
+
+  /// "cleared", "joined_later", "window" or "retention"; the archive's `history_reason`
+  /// takes the same values.
+  final String historyReason;
+
+  const ChannelHistoryCoverage({this.historyFrom, required this.historyReason});
+
+  @override
+  int get hashCode => historyFrom.hashCode ^ historyReason.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChannelHistoryCoverage &&
+          runtimeType == other.runtimeType &&
+          historyFrom == other.historyFrom &&
+          historyReason == other.historyReason;
+}
+
 /// What "Clear server messages" took away.
 class ClearedMessages {
   final BigInt messages;
@@ -641,6 +749,46 @@ class FriendFfi {
           direction == other.direction &&
           requestedAt == other.requestedAt &&
           updatedAt == other.updatedAt;
+}
+
+/// A channel's check (the archive's line): on `at` (ms, our ask's send time) this device
+/// compared every row and change of the channel dated from `from` on with one other
+/// member's copy and nothing differed. One member's word, never proof it is whole.
+class HistoryCheck {
+  final PlatformInt64 from;
+  final PlatformInt64 at;
+
+  const HistoryCheck({required this.from, required this.at});
+
+  @override
+  int get hashCode => from.hashCode ^ at.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HistoryCheck &&
+          runtimeType == other.runtimeType &&
+          from == other.from &&
+          at == other.at;
+}
+
+/// What a window change did: a narrower window prunes, a wider one fills.
+class HistoryWindowChange {
+  final bool narrowed;
+  final bool widened;
+
+  const HistoryWindowChange({required this.narrowed, required this.widened});
+
+  @override
+  int get hashCode => narrowed.hashCode ^ widened.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HistoryWindowChange &&
+          runtimeType == other.runtimeType &&
+          narrowed == other.narrowed &&
+          widened == other.widened;
 }
 
 /// One image or video of a conversation, for the media viewer.
@@ -712,6 +860,31 @@ class NotificationAvatar {
           pending == other.pending &&
           digest == other.digest &&
           unchanged == other.unchanged;
+}
+
+/// The pinned posts of a channel this device keeps, newest pin first (at most 64), and
+/// the pinned ids it keeps that are not the pin. The node judges each row
+/// (`history_peek::pinned_held`): a row under a pinned id is shown only as the pin
+/// vouches for its signed author, so another member's row is never shown as the pin.
+class PinnedHeld {
+  final List<StoredChannelMessage> rows;
+
+  /// Kept under a pinned id but not the pinned post: the panel says these are not
+  /// available here, never that they are further back.
+  final List<String> notShown;
+
+  const PinnedHeld({required this.rows, required this.notShown});
+
+  @override
+  int get hashCode => rows.hashCode ^ notShown.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PinnedHeld &&
+          runtimeType == other.runtimeType &&
+          rows == other.rows &&
+          notShown == other.notShown;
 }
 
 /// One read pointer a sibling reported, as Dart hands it back to the store.
@@ -963,6 +1136,11 @@ class StoredFileInfo {
   /// the real bytes are gated or undownloaded.
   final String? thumbB64;
 
+  /// A DM file a newer Hollow also put on a storage node (its author's verified post
+  /// says so): pulled from its author like any file, and when no peer holds it the card
+  /// asks for an update.
+  final bool nodePinned;
+
   const StoredFileInfo({
     required this.fileId,
     required this.fileName,
@@ -985,6 +1163,7 @@ class StoredFileInfo {
     this.expiredAt,
     this.videoThumb,
     this.thumbB64,
+    required this.nodePinned,
   });
 
   @override
@@ -1009,7 +1188,8 @@ class StoredFileInfo {
       diskPath.hashCode ^
       expiredAt.hashCode ^
       videoThumb.hashCode ^
-      thumbB64.hashCode;
+      thumbB64.hashCode ^
+      nodePinned.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1036,7 +1216,8 @@ class StoredFileInfo {
           diskPath == other.diskPath &&
           expiredAt == other.expiredAt &&
           videoThumb == other.videoThumb &&
-          thumbB64 == other.thumbB64;
+          thumbB64 == other.thumbB64 &&
+          nodePinned == other.nodePinned;
 }
 
 /// A message returned to Dart from the local database.

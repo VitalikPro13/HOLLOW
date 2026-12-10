@@ -1,0 +1,858 @@
+{
+ "_": [
+  "HISTORY_SYNC T8: the T5 peek fixture driven (D:\\dev\\fixtures\\t5-peek README). a = probe-n (owner, holds all 160 posts), (T8 fix: lazy list needs Jump/wheel, reveal only finds built rows)",
+  "b = probe-o; the posts are from Nov 23, so 1 week keeps only today's. Copy the fixture into the run dirs first; never onboard n or o.",
+  "run (Mac mini): FLEET_BACKEND=macos pwsh scripts/fleet.ps1 -Scenario t8_peek_fixture -ReuseData -StepTimeoutSeconds 600 -Relay hollowtest.duckdns.org -Peers a=windows:n,b=windows:o",
+  "wait_rows: the window keeps this run's fresh post and any earlier run's the relay still carries (a rerun adds one), never the 160 fixture posts: 1..8 rows.",
+  "The peek starts as the windowed channel opens (its few kept rows reach the top at once), so the divider is checked before scrolling."
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "T8 PEEK: a (owner, holds all 160) pins fixture 010 and posts one fresh message"
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "t5-peek-fixture"
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Jump to the oldest message",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:fixture 010",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "contains:fixture 010",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "contains:fixture 010",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Pin message",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Jump to the newest message",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "fresh ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:fresh ${RUN}",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "t8p-a-01-pinned-and-fresh"
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "t5-peek-fixture"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:fresh ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-01-before-window"
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "T8 PEEK: b narrows to 1 week"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "b",
+   "op": "reveal",
+   "target": "text:Files & storage",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Files & storage",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "b",
+   "op": "reveal",
+   "target": "text:Keep server messages",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:1 week",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "dialog > text:Keep 1 week",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-02-confirm"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "dialog > text:Keep 1 week",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-03-one-week"
+  },
+  {
+   "peer": "b",
+   "op": "wait_rows",
+   "server": "t5-peek-fixture",
+   "channel": "general",
+   "count": 1,
+   "timeout_ms": 60000,
+   "why": "the week keeps only the fresh post; earlier runs' fresh posts reach it from the relay too, so up to 8",
+   "max": 8
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "T8 PEEK: b scrolls up past its window"
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "t5-peek-fixture"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-04-channel-windowed"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Messages above this line aren't saved on this device.",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "contains:fixture 160",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-05-divider-and-peek"
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "contains:fixture 001",
+   "timeout_ms": 60000,
+   "soft": true
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-06-peek-top"
+  },
+  {
+   "peer": "b",
+   "op": "wait_rows",
+   "server": "t5-peek-fixture",
+   "channel": "general",
+   "count": 1,
+   "timeout_ms": 5000,
+   "why": "peeked rows stay in memory; earlier runs' fresh posts reach it from the relay too, so up to 8",
+   "max": 8
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "T8 PEEK: back down after the slide"
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": 600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:fresh ${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-07-back-down"
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "T8 PEEK: b opens the pins; the old pin is peeked by id and opens in the channel"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:1 pinned message",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Pinned messages",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "contains:fixture 010",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-08-pins"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Pinned message from probe-n. Show it in the channel",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-09-pin-opened"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape",
+   "soft": true
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "T8 PEEK: b's Archive export states where its history begins"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Archive",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 2000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Export t5-peek-fixture",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "dialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "contains:from the start",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-10-export-notice"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "dialog > text:Cancel",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "T8 PEEK: a goes away; b's next peek finds nobody"
+  },
+  {
+   "peer": "a",
+   "op": "pause"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 120000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "t5-peek-fixture"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "general"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wheel",
+   "target": "type:ChannelChatPane > type:ScrollablePositionedList",
+   "index": 0,
+   "dy": -600,
+   "frames": 12
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Older messages are on other devices, and none of them is online right now.",
+   "timeout_ms": 240000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "t8p-b-11-nobody-online"
+  },
+  {
+   "peer": "b",
+   "op": "wait_rows",
+   "server": "t5-peek-fixture",
+   "channel": "general",
+   "count": 1,
+   "timeout_ms": 5000,
+   "max": 8,
+   "why": "earlier runs' fresh posts reach it from the relay too, so up to 8"
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "a",
+   "op": "resume"
+  }
+ ]
+}

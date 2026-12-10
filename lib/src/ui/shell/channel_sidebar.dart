@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/ui/components/hollow_count_badge.dart';
@@ -32,6 +33,7 @@ import 'package:hollow/src/core/providers/member_panel_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
@@ -201,9 +203,9 @@ class ChannelSidebar extends StatelessWidget {
 
                 // Switching between Home and a server is instant.
                 Expanded(
-                  // A server that no longer counts us shows no channels; the
-                  // centre pane says why (HeldOutServerPane).
-                  child: selectedServer?.heldOut ?? false
+                  // A server that no longer counts us, or one a restore holds us
+                  // in, shows no channels; the centre pane says why.
+                  child: selectedServer?.channelsWithheld ?? false
                       ? const SizedBox.shrink()
                       : selectedServer != null
                         ? _ServerContent(
@@ -288,10 +290,14 @@ class ChannelSidebar extends StatelessWidget {
             // over that column instead.
             clipBehavior: Clip.none,
             children: [
+              // The image stops short of the bottom: an edge that falls
+              // between physical pixels (a restored window, any display
+              // scale) is drawn half by the image and half by the scrim, so
+              // the image showed through as a bright line (#182).
               Positioned(
                 left: 0,
                 top: 0,
-                bottom: 0,
+                bottom: HollowSpacing.xs,
                 right: -1,
                 child: AnimatedGifImage(
                   bytes: banner.bytes,
@@ -375,7 +381,7 @@ class ChannelSidebar extends StatelessWidget {
           if (selectedServer != null) ...[
             // A server that no longer counts us invites nobody: its key may be
             // retired.
-            if (!selectedServer!.heldOut)
+            if (!selectedServer!.channelsWithheld)
             HollowTooltip(
               message: 'Invite people',
               child: Consumer(
@@ -416,17 +422,34 @@ class ChannelSidebar extends StatelessWidget {
             ),
             HollowTooltip(
               message: 'Server settings',
-              child: HollowPressable(
-                semanticLabel: 'Server settings',
-                onTap: onOpenSettings,
-                borderRadius: BorderRadius.circular(hollow.radiusMd),
-                padding: const EdgeInsets.all(HollowSpacing.xs),
-                child: Icon(
-                  LucideIcons.settings,
-                  size: 16,
-                  color: hollow.textSecondary,
-                ),
-              ),
+              child: Consumer(builder: (context, ref, _) {
+                final dot = ref
+                    .watch(ownerNoticeDotProvider(selectedServer!.serverId));
+                return HollowPressable(
+                  semanticLabel: dot
+                      ? 'Server settings. $kOwnerNoticeDotLabel'
+                      : 'Server settings',
+                  onTap: onOpenSettings,
+                  borderRadius: BorderRadius.circular(hollow.radiusMd),
+                  padding: const EdgeInsets.all(HollowSpacing.xs),
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Icon(
+                        LucideIcons.settings,
+                        size: 16,
+                        color: hollow.textSecondary,
+                      ),
+                      if (dot)
+                        const Positioned(
+                          right: -HollowSpacing.xs,
+                          top: -HollowSpacing.xs,
+                          child: HollowCountBadge.dot(),
+                        ),
+                    ],
+                  ),
+                );
+              }),
             ),
           ],
         ],
@@ -1495,9 +1518,7 @@ class _VoiceParticipantRow extends ConsumerWidget {
     // Display (avatar, nickname, profile name) collapses to the MASTER, while
     // audio, speaking and volume state stay keyed by the routable id.
     final master = ref.watch(deviceLinkProvider).identityOf(peerId);
-    final peerProfile =
-        ref.watch(profileProvider.select((p) => p[master]));
-    final name = displayNameForPeer(peerProfile, master);
+    final name = ref.serverName(serverId, master);
     final hollow = HollowTheme.of(context);
     final vcState = ref.watch(voiceChannelProvider);
     final localPeerId = ref.watch(identityProvider).peerId ?? '';

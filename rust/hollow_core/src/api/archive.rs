@@ -21,6 +21,16 @@ pub struct ArchiveVerifyResult {
     pub channel_name: Option<String>,
     pub server_name: Option<String>,
     pub channels: Vec<ArchiveChannelInfoFfi>,
+    /// Channel archives: where the exporting device's history began, as the archive states
+    /// it (the exporter's claim, signed with the archive). `None` with no reason = no known
+    /// gap at the start, never a claim the channel is whole.
+    pub history_from: Option<i64>,
+    /// "cleared", "joined_later", "window" or "other" (anything else the file names).
+    pub history_reason: Option<String>,
+    /// Channel archives: the exporting device's last check, both or neither (the
+    /// exporter's claim: one member's copy matched from this date on).
+    pub history_checked_from: Option<i64>,
+    pub history_checked_at: Option<i64>,
 }
 
 /// Channel info for multi-channel (server) archives.
@@ -29,6 +39,26 @@ pub struct ArchiveChannelInfoFfi {
     pub channel_id: String,
     pub channel_name: String,
     pub message_count: u32,
+    /// As [`ArchiveVerifyResult::history_from`], per channel.
+    pub history_from: Option<i64>,
+    pub history_reason: Option<String>,
+    pub history_checked_from: Option<i64>,
+    pub history_checked_at: Option<i64>,
+}
+
+/// A server archive's channel entry as Dart may show it (its history statement shaped).
+fn channel_info_ffi(c: &at::ArchiveChannelInfo, export_timestamp: i64) -> ArchiveChannelInfoFfi {
+    let (history_from, history_reason) = at::shown_history(c.history_from, c.history_reason.as_deref(), export_timestamp);
+    let (history_checked_from, history_checked_at) = at::shown_check(c.history_checked_from, c.history_checked_at, export_timestamp);
+    ArchiveChannelInfoFfi {
+        channel_id: c.channel_id.clone(),
+        channel_name: c.channel_name.clone(),
+        message_count: c.message_count,
+        history_from,
+        history_reason,
+        history_checked_from,
+        history_checked_at,
+    }
 }
 
 /// A single message from an imported archive.
@@ -154,12 +184,13 @@ pub fn export_dm_archive(
     let id_data = crate::identity::load_or_create_identity()?;
     let data_dir = crate::identity::data_dir()?;
 
-    let zip_bytes = crate::archive::exporter::export_archive(
+    let zip_bytes = crate::archive::exporter::export_archive_checked(
         ms,
         &id_data.keypair,
         at::ArchiveTarget::Dm { peer_id },
         at::FileMode::from_str(&file_mode),
         &data_dir,
+        Some(&id_data.device_peer_id),
     )?;
 
     let size = zip_bytes.len() as u64;
@@ -185,7 +216,7 @@ pub fn export_channel_archive(
     let id_data = crate::identity::load_or_create_identity()?;
     let data_dir = crate::identity::data_dir()?;
 
-    let zip_bytes = crate::archive::exporter::export_archive(
+    let zip_bytes = crate::archive::exporter::export_archive_checked(
         ms,
         &id_data.keypair,
         at::ArchiveTarget::Channel {
@@ -195,6 +226,7 @@ pub fn export_channel_archive(
         },
         at::FileMode::from_str(&file_mode),
         &data_dir,
+        Some(&id_data.device_peer_id),
     )?;
 
     let size = zip_bytes.len() as u64;
@@ -232,7 +264,7 @@ pub fn export_server_archive(
         })
         .collect();
 
-    let zip_bytes = crate::archive::exporter::export_archive(
+    let zip_bytes = crate::archive::exporter::export_archive_checked(
         ms,
         &id_data.keypair,
         at::ArchiveTarget::Server {
@@ -242,6 +274,7 @@ pub fn export_server_archive(
         },
         at::FileMode::from_str(&file_mode),
         &data_dir,
+        Some(&id_data.device_peer_id),
     )?;
 
     let size = zip_bytes.len() as u64;
@@ -258,6 +291,10 @@ pub fn verify_archive(archive_path: String) -> Result<ArchiveVerifyResult, Strin
         .map_err(|e| format!("Failed to read archive file: {e}"))?;
 
     let result = crate::archive::loader::verify_archive(&zip_bytes)?;
+    let (history_from, history_reason) =
+        at::shown_history(result.history_from, result.history_reason.as_deref(), result.export_timestamp);
+    let (history_checked_from, history_checked_at) =
+        at::shown_check(result.history_checked_from, result.history_checked_at, result.export_timestamp);
 
     Ok(ArchiveVerifyResult {
         archive_type: result.archive_type,
@@ -274,11 +311,11 @@ pub fn verify_archive(archive_path: String) -> Result<ArchiveVerifyResult, Strin
         channel_id: result.channel_id,
         channel_name: result.channel_name,
         server_name: result.server_name,
-        channels: result.channels.into_iter().map(|c| ArchiveChannelInfoFfi {
-            channel_id: c.channel_id,
-            channel_name: c.channel_name,
-            message_count: c.message_count,
-        }).collect(),
+        channels: result.channels.iter().map(|c| channel_info_ffi(c, result.export_timestamp)).collect(),
+        history_from,
+        history_reason,
+        history_checked_from,
+        history_checked_at,
     })
 }
 
@@ -411,13 +448,13 @@ pub fn load_archive(archive_path: String) -> Result<ArchiveData, String> {
         }
     }
 
-    let channels_ffi: Vec<ArchiveChannelInfoFfi> = loaded.manifest.channels.iter().map(|c| {
-        ArchiveChannelInfoFfi {
-            channel_id: c.channel_id.clone(),
-            channel_name: c.channel_name.clone(),
-            message_count: c.message_count,
-        }
-    }).collect();
+    let exported = loaded.manifest.export_timestamp;
+    let channels_ffi: Vec<ArchiveChannelInfoFfi> =
+        loaded.manifest.channels.iter().map(|c| channel_info_ffi(c, exported)).collect();
+    let (history_from, history_reason) =
+        at::shown_history(loaded.manifest.history_from, loaded.manifest.history_reason.as_deref(), exported);
+    let (history_checked_from, history_checked_at) =
+        at::shown_check(loaded.manifest.history_checked_from, loaded.manifest.history_checked_at, exported);
 
     let verification = ArchiveVerifyResult {
         archive_type: loaded.manifest.archive_type.clone(),
@@ -435,6 +472,10 @@ pub fn load_archive(archive_path: String) -> Result<ArchiveData, String> {
         channel_name: loaded.manifest.channel_name.clone(),
         server_name: loaded.manifest.server_name.clone(),
         channels: channels_ffi.clone(),
+        history_from,
+        history_reason,
+        history_checked_from,
+        history_checked_at,
     };
 
     Ok(ArchiveData {
@@ -447,11 +488,7 @@ pub fn load_archive(archive_path: String) -> Result<ArchiveData, String> {
         channel_id: loaded.manifest.channel_id,
         channel_name: loaded.manifest.channel_name,
         server_name: loaded.manifest.server_name,
-        channels: loaded.manifest.channels.into_iter().map(|c| ArchiveChannelInfoFfi {
-            channel_id: c.channel_id,
-            channel_name: c.channel_name,
-            message_count: c.message_count,
-        }).collect(),
+        channels: channels_ffi,
         participants: loaded.manifest.participants,
         messages,
         edits,

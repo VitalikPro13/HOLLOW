@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
@@ -12,6 +13,7 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/held_out_server.dart';
 import 'package:hollow/src/ui/components/animated_gif_image.dart';
+import 'package:hollow/src/ui/components/hollow_count_badge.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/server_avatar.dart';
@@ -70,7 +72,7 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
     final serverId = widget.serverId;
     final hasBanner = ref.watch(
         serverBannerProvider.select((m) => m[serverId] != null));
-    final heldOut = ref.watch(serverHeldOutProvider(serverId));
+    final withheld = ref.watch(serverChannelsWithheldProvider(serverId));
     final lastChannel =
         ref.watch(mobileLastChannelProvider.select((m) => m[serverId]));
     final swipeIn = lastMobileChannelSwipeIn(
@@ -89,7 +91,7 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
       serverId: serverId,
       child: HollowPageSwipe(
         // No channel to swipe into while the server no longer counts us.
-        swipeIn: heldOut ? null : swipeIn,
+        swipeIn: withheld ? null : swipeIn,
         child: Scaffold(
           backgroundColor: hollow.opaqueBackground,
           body: Column(
@@ -106,7 +108,7 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
                         grow: grow,
                       ),
                     ),
-                    if (heldOut)
+                    if (withheld)
                       // The pane scrolls itself on a short screen.
                       SliverFillRemaining(
                         child: HeldOutServerPane(
@@ -217,7 +219,14 @@ class _ServerHeader extends ConsumerWidget {
 
     final children = <Widget>[
       if (art) ...[
-        Positioned.fill(
+        // The image stops short of the bottom, as on the desktop sidebar: a
+        // header folded part way ends between physical pixels, and the image
+        // showed through the scrim's last row as a line (#182).
+        Positioned(
+          left: 0,
+          right: 0,
+          top: 0,
+          bottom: HollowSpacing.xs,
           child: AnimatedGifImage(
             key: ValueKey(banner.hash),
             bytes: banner.bytes,
@@ -385,6 +394,7 @@ class _BarRow extends ConsumerWidget {
         ),
       ),
     );
+    final noticeDot = ref.watch(ownerNoticeDotProvider(serverId));
     return Padding(
       // Over the art the round scrims keep the screen edge's 8 px.
       padding: EdgeInsets.symmetric(
@@ -409,7 +419,7 @@ class _BarRow extends ConsumerWidget {
           ),
           // A server that no longer counts us invites nobody: its key may be
           // retired.
-          if (!ref.watch(serverHeldOutProvider(serverId))) ...[
+          if (!ref.watch(serverChannelsWithheldProvider(serverId))) ...[
             HollowIconButton(
               icon: LucideIcons.userPlus,
               label: 'Invite people',
@@ -419,12 +429,28 @@ class _BarRow extends ConsumerWidget {
             ),
             SizedBox(width: overArt ? HollowSpacing.sm : HollowSpacing.xs),
           ],
-          HollowIconButton(
-            icon: LucideIcons.ellipsis,
-            label: 'Server options',
-            size: 44,
-            onMedia: overArt,
-            onPressed: () => showMobileServerSheet(context, ref, serverId),
+          Stack(
+            clipBehavior: Clip.none,
+            children: [
+              HollowIconButton(
+                icon: LucideIcons.ellipsis,
+                label: noticeDot
+                    ? 'Server options. $kOwnerNoticeDotLabel'
+                    : 'Server options',
+                tooltip: 'Server options',
+                size: 44,
+                onMedia: overArt,
+                onPressed: () => showMobileServerSheet(context, ref, serverId),
+              ),
+              if (noticeDot)
+                const Positioned(
+                  right: HollowSpacing.sm,
+                  top: HollowSpacing.sm,
+                  child: IgnorePointer(
+                    child: HollowCountBadge.dot(),
+                  ),
+                ),
+            ],
           ),
         ],
       ),

@@ -83,8 +83,9 @@ Rules 2 and 3 of the post gate compare a date the author picks, so a removed dev
 still place content at an old date through a replica that has not heard of the removal.
 A removed device's operations from before the moment the person last had it stay, as the
 person chose when removing it. A replica with no route to the author's roster judges its
-ops `Missing` and parks them until the roster arrives. A retire written by a remover that
-lacks part of the server's history sets the post window from what it holds (AR-41). An
+ops `Missing` and parks them until the roster arrives. A retire's post window reaches at
+least the removal time, so a remover lacking part of the server's history keeps the
+retired device's real posts (AR-41, resolved in 0.15). An
 author whose recovery key a master-key holder forged and showed some replicas first is
 AR-15. A 0.13 member's posts without a proof are refused past the cut, which the 0.13
 status notice says.

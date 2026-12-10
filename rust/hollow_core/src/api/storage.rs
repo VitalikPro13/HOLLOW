@@ -350,6 +350,80 @@ pub fn channel_history_begins_later(server_id: String, channel_id: String) -> Re
     Ok(ms.channel_history_begins_later(&server_id, &channel_id))
 }
 
+/// Where this device's history of a channel begins, when it lacks the channel's start.
+pub struct ChannelHistoryCoverage {
+    /// The oldest message this device holds the channel from (ms); `None` when it holds
+    /// none past where it lacks history.
+    pub history_from: Option<i64>,
+    /// "cleared", "joined_later", "window" or "retention"; the archive's `history_reason`
+    /// takes the same values.
+    pub history_reason: String,
+}
+
+/// Where this device's history of a channel begins when it knows it lacks the start,
+/// `None` when it knows of no gap at the start. Only where it begins: a gap in the middle
+/// is never claimed.
+#[frb]
+pub fn channel_history_coverage(server_id: String, channel_id: String) -> Result<Option<ChannelHistoryCoverage>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    Ok(ms.channel_history_coverage(&server_id, &channel_id)?.map(|c| ChannelHistoryCoverage {
+        history_from: c.from,
+        history_reason: c.reason.as_str().to_string(),
+    }))
+}
+
+/// A channel's check (the archive's line): on `at` (ms, our ask's send time) this device
+/// compared every row and change of the channel dated from `from` on with one other
+/// member's copy and nothing differed. One member's word, never proof it is whole.
+pub struct HistoryCheck {
+    pub from: i64,
+    pub at: i64,
+}
+
+/// This device's check of a channel, `None` when it holds none.
+#[frb]
+pub fn channel_history_check(server_id: String, channel_id: String) -> Result<Option<HistoryCheck>, String> {
+    let Some(id) = crate::identity::load_existing_identity()? else { return Ok(None) };
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    Ok(ms
+        .channel_history_check(&server_id, &channel_id, &id.device_peer_id, crate::node::frame_auth::now_ms())
+        .map(|(from, at)| HistoryCheck { from, at }))
+}
+
+/// What a window change did: a narrower window prunes, a wider one fills.
+pub struct HistoryWindowChange {
+    pub narrowed: bool,
+    pub widened: bool,
+}
+
+/// This device's history window in days (7, 30, 90 or 365), `None` = keep everything.
+#[frb]
+pub fn history_window() -> Result<Option<u32>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    Ok(ms.history_window_days())
+}
+
+/// Set this device's history window (`None` = keep everything). Never synced: other
+/// members and this person's other devices keep their own. A narrower window prunes now
+/// (when our clock looks right) and on every maintenance tick; a wider one fills back.
+#[frb]
+pub fn set_history_window(days: Option<u32>) -> Result<HistoryWindowChange, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let change = ms.set_history_window(days, crate::node::frame_auth::now_ms())?;
+    drop(guard);
+    // The node prunes off its event loop and fills what a wider window opened.
+    let _ = crate::api::network::send_node_command(crate::node::NodeCommand::HistoryWindowChanged);
+    Ok(HistoryWindowChange { narrowed: change.narrowed, widened: change.widened })
+}
+
 /// A peer's still as Dart may paint it: through the image check, or nothing (AR-28).
 fn shown(bytes: Option<Vec<u8>>) -> Option<Vec<u8>> {
     crate::node::image_gate::shown(bytes)
@@ -999,27 +1073,108 @@ pub fn load_channel_messages(
 
     let rows = ms.load_channel_messages(&server_id, &channel_id, limit)?;
     drop(guard);
-    Ok(rows
-        .into_iter()
-        .map(|r| StoredChannelMessage {
-            id: r.id,
-            server_id: r.server_id,
-            channel_id: r.channel_id,
-            sender_id: r.sender_id,
-            text: r.text,
-            is_mine: r.is_mine,
-            timestamp: r.timestamp,
-            signature: r.signature,
-            public_key: r.public_key,
-            message_id: r.message_id,
-            edited_at: r.edited_at,
-            hidden_at: r.hidden_at,
-            reply_to_mid: r.reply_to_mid,
-            file_id: r.file_id,
-            link_preview: r.link_preview.map(Into::into),
-            album_id: r.album_id,
-        })
-        .collect())
+    Ok(rows.into_iter().map(channel_row_to_ffi).collect())
+}
+
+/// The `limit` channel messages just older than the row the pane shows at its top
+/// (`before_mid`, at `before_ts`), oldest-first, from this device only. Same rows and
+/// filter as [`load_channel_messages`]; nothing leaves the device.
+#[frb]
+pub fn load_channel_messages_before(
+    server_id: String,
+    channel_id: String,
+    before_ts: i64,
+    before_mid: Option<String>,
+    limit: i32,
+) -> Result<Vec<StoredChannelMessage>, String> {
+    channel_page(&server_id, &channel_id, before_ts, before_mid.as_deref(), true, limit)
+}
+
+/// The `limit` channel messages just newer than the row the pane shows at its bottom,
+/// oldest-first, for a pane whose newest rows were let go while reading far back.
+#[frb]
+pub fn load_channel_messages_after(
+    server_id: String,
+    channel_id: String,
+    after_ts: i64,
+    after_mid: Option<String>,
+    limit: i32,
+) -> Result<Vec<StoredChannelMessage>, String> {
+    channel_page(&server_id, &channel_id, after_ts, after_mid.as_deref(), false, limit)
+}
+
+/// This device's visible rows of a channel among `message_ids` (at most 64), oldest
+/// first: a jump to a row the pane does not hold in memory (a pin, a search hit, a reply's
+/// target). Nothing leaves the device.
+#[frb]
+pub fn load_channel_messages_by_ids(server_id: String, channel_id: String, message_ids: Vec<String>) -> Result<Vec<StoredChannelMessage>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let rows = ms.load_channel_messages_by_ids(&server_id, &channel_id, &message_ids)?;
+    drop(guard);
+    Ok(rows.into_iter().map(channel_row_to_ffi).collect())
+}
+
+/// The pinned posts of a channel this device keeps, newest pin first (at most 64), and
+/// the pinned ids it keeps that are not the pin. The node judges each row
+/// (`history_peek::pinned_held`): a row under a pinned id is shown only as the pin
+/// vouches for its signed author, so another member's row is never shown as the pin.
+pub struct PinnedHeld {
+    pub rows: Vec<StoredChannelMessage>,
+    /// Kept under a pinned id but not the pinned post: the panel says these are not
+    /// available here, never that they are further back.
+    pub not_shown: Vec<String>,
+}
+
+#[frb]
+pub fn load_pinned_messages(server_id: String, channel_id: String) -> Result<PinnedHeld, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let Some(state_json) = ms.load_server_state(&server_id)? else { return Ok(PinnedHeld { rows: Vec::new(), not_shown: Vec::new() }) };
+    let state = serde_json::from_str::<crate::crdt::server_state::ServerState>(&state_json)
+        .map_err(|e| format!("Failed to parse server state: {e}"))?;
+    let held = crate::node::history_peek::pinned_held(ms, &state, &server_id, &channel_id);
+    drop(guard);
+    Ok(PinnedHeld { rows: held.rows.into_iter().map(channel_row_to_ffi).collect(), not_shown: held.not_shown })
+}
+
+fn channel_page(
+    server_id: &str,
+    channel_id: &str,
+    cursor_ts: i64,
+    cursor_mid: Option<&str>,
+    older: bool,
+    limit: i32,
+) -> Result<Vec<StoredChannelMessage>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let rows = ms.load_channel_messages_page(server_id, channel_id, cursor_ts, cursor_mid, older, limit)?;
+    drop(guard);
+    Ok(rows.into_iter().map(channel_row_to_ffi).collect())
+}
+
+fn channel_row_to_ffi(r: crate::storage::messages::StoredChannelMessage) -> StoredChannelMessage {
+    StoredChannelMessage {
+        id: r.id,
+        server_id: r.server_id,
+        channel_id: r.channel_id,
+        sender_id: r.sender_id,
+        text: r.text,
+        is_mine: r.is_mine,
+        timestamp: r.timestamp,
+        signature: r.signature,
+        public_key: r.public_key,
+        message_id: r.message_id,
+        edited_at: r.edited_at,
+        hidden_at: r.hidden_at,
+        reply_to_mid: r.reply_to_mid,
+        file_id: r.file_id,
+        link_preview: r.link_preview.map(Into::into),
+        album_id: r.album_id,
+    }
 }
 
 // ── File sharing storage FFI ────────────────────────────────────
@@ -1051,6 +1206,10 @@ pub struct StoredFileInfo {
     /// Tiny base64 WebP placeholder, rendered blurred under the Download button while
     /// the real bytes are gated or undownloaded.
     pub thumb_b64: Option<String>,
+    /// A DM file a newer Hollow also put on a storage node (its author's verified post
+    /// says so): pulled from its author like any file, and when no peer holds it the card
+    /// asks for an update.
+    pub node_pinned: bool,
 }
 
 fn stored_file_to_ffi(f: crate::storage::messages::StoredFile) -> StoredFileInfo {
@@ -1079,6 +1238,7 @@ fn stored_file_to_ffi(f: crate::storage::messages::StoredFile) -> StoredFileInfo
             .thumb_b64
             .and_then(|t| crate::node::image_convert::peer_thumb_for_display(&t))
             .map(|(b64, _, _)| b64),
+        node_pinned: f.node_pinned,
     }
 }
 
@@ -1365,6 +1525,9 @@ pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessage
         .collect();
     let cleared = ms.clear_history_in(server_id.as_deref(), &channels, crate::node::frame_auth::now_ms())?;
     drop(guard);
+    if cleared.messages > 0 {
+        release_pages_between_calls(store);
+    }
     let (file_bytes, settled) = unlink_cleared_files(&cleared);
     // The rest stay named (an unlink or this forget failed): the next start tries again.
     if let Some(ms) = store.lock().ok().as_ref().and_then(|g| g.as_ref()) {
@@ -1377,11 +1540,38 @@ pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessage
     })
 }
 
+/// Give a clear's pages back a step at a time, taking the store's lock only for each step:
+/// held across the steps and their pauses, it kept every read of the open chat and the
+/// lists waiting for the whole release.
+fn release_pages_between_calls(store: &Mutex<Option<MessageStore>>) {
+    let mut release = crate::storage::messages::FreePages::new();
+    loop {
+        let more = store.lock().ok().is_some_and(|g| g.as_ref().is_some_and(|ms| ms.free_pages_step(&mut release)));
+        if !more {
+            break;
+        }
+        std::thread::sleep(crate::storage::messages::WRITER_GAP);
+    }
+    if let Some(ms) = store.lock().ok().as_ref().and_then(|g| g.as_ref()) {
+        let _ = ms.wal_checkpoint();
+    }
+}
+
+/// Whether anything else may write the database while the node starts: the app's own
+/// store once Dart opened it, and on a phone the push process. With neither, a cut-short
+/// clear's pages go back in one statement, without the writers' pauses.
+pub(crate) fn others_write_at_start() -> bool {
+    cfg!(any(target_os = "ios", target_os = "android")) || get_store().lock().map_or(true, |g| g.is_some())
+}
+
 /// Finish a history clear a crash or kill cut short, at start before anything shows
 /// the rows it had still to delete, and unlink the downloads it had still to unlink.
 pub(crate) fn finish_interrupted_clear(store: &MessageStore) {
     match store.finish_cleared_history() {
         Ok(rest) if rest.messages > 0 || !rest.files.is_empty() => {
+            if rest.messages > 0 {
+                store.release_cleared_pages(others_write_at_start());
+            }
             let (_, settled) = unlink_cleared_files(&rest);
             let _ = store.forget_cleared_files(&settled);
             hollow_log!("[HOLLOW-STORAGE] finished an interrupted clear: {} messages, {} files", rest.messages, rest.files.len());
@@ -3178,6 +3368,7 @@ mod tests {
             video_thumb: None,
             thumb_b64: Some(thumb),
             sha256: None,
+            node_pinned: false,
         };
         let img = image::RgbaImage::from_fn(96, 54, |x, y| image::Rgba([x as u8, y as u8, 9, 255]));
         let mut png = Vec::new();
@@ -3285,6 +3476,8 @@ mod tests {
             store.save_mls_state(&save).unwrap();
             store.save_setting("recovery_mnemonic", "abandon abandon about").unwrap();
             store.save_setting("kept", "yes").unwrap();
+            // T2: what this device knew it held whole is no copy's to claim.
+            store.confirm_channel_start("srv", "ch", &["a".into(), "b".into()], None, 1).unwrap();
             store.wal_checkpoint().unwrap();
         }
         let secrets = |path: &std::path::Path| {
@@ -3305,6 +3498,9 @@ mod tests {
             if store.load_setting("recovery_mnemonic").unwrap().is_some() {
                 left.push("recovery phrase");
             }
+            if store.channel_start_confirmed("srv", "ch") {
+                left.push("a known channel start");
+            }
             assert_eq!(store.load_setting("kept").unwrap().as_deref(), Some("yes"), "everything else travels");
             left
         };
@@ -3318,7 +3514,7 @@ mod tests {
         let exported_path = out.path().join("exported.db");
         std::fs::write(&exported_path, exported).unwrap();
         assert_eq!(secrets(&exported_path), Vec::<&str>::new(), "the export carries device secrets");
-        assert_eq!(secrets(&db).len(), 5, "the live database keeps its own");
+        assert_eq!(secrets(&db).len(), 6, "the live database keeps its own");
 
         // A transfer's temp file never travels, and what does an import takes back whole.
         std::fs::create_dir_all(tmp.path().join("files")).unwrap();
@@ -6253,6 +6449,7 @@ mod w2c_clear_files {
             files: [("f1", "png"), ("../escape", "png"), ("v1", "ogg"), ("gone", "png")]
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .to_vec(),
+            ..Default::default()
         };
         let (freed, _) = unlink_cleared_files(&cleared);
         unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
@@ -6276,9 +6473,9 @@ mod w2c_clear_files {
         unsafe { std::env::set_var("HOLLOW_DATA_DIR", &data) };
         let written = crate::node::file_transfer::final_file_path("f1abcdef", "c++");
         std::fs::write(&written, b"int main() {}").unwrap();
-        let cleared = crate::storage::messages::ClearedHistory { messages: 1, files: vec![("f1abcdef".to_string(), "c++".to_string())] };
+        let cleared = crate::storage::messages::ClearedHistory { messages: 1, files: vec![("f1abcdef".to_string(), "c++".to_string())], ..Default::default() };
         let (freed, _) = unlink_cleared_files(&cleared);
-        let nameless = crate::storage::messages::ClearedHistory { messages: 1, files: vec![("..".to_string(), "".to_string())] };
+        let nameless = crate::storage::messages::ClearedHistory { messages: 1, files: vec![("..".to_string(), "".to_string())], ..Default::default() };
         let (_, nameless_done) = unlink_cleared_files(&nameless);
         let files_kept = crate::vault::pipeline::files_dir().is_dir();
         unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
@@ -6302,7 +6499,7 @@ mod w2c_clear_files {
         let key = "ab".repeat(32);
         {
             let ms = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
-            ms.insert_channel_message("srv", "ch", "alice", "x", false, 1_000, None, None, Some("cm1"), None, None, None, None).unwrap();
+            ms.insert_channel_message("srv", "ch", "alice", "x", false, 1_000, None, None, Some("cm1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
             ms.insert_file_metadata("f1abcdef", "a", "png", "image/png", 5, 1, true, None, None, Some("cm1"), "channel", "srv:ch", "alice", false, 1_000, None, None, None)
                 .unwrap();
             assert_eq!(ms.clear_channel_history(10_000).unwrap().files.len(), 1);
@@ -6335,7 +6532,7 @@ mod w2c_clear_files {
         let key = "ab".repeat(32);
         let ms = MessageStore::open(db.to_str().unwrap(), &key).unwrap();
         for (mid, fid) in [("cm1", "f1abcdef"), ("cm2", "f2abcdef"), ("cm3", "f3abcdef")] {
-            ms.insert_channel_message("srv", "ch", "alice", "x", false, 1_000, None, None, Some(mid), None, None, None, None).unwrap();
+            ms.insert_channel_message("srv", "ch", "alice", "x", false, 1_000, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
             ms.insert_file_metadata(fid, "a", "png", "image/png", 5, 1, true, None, None, Some(mid), "channel", "srv:ch", "alice", false, 1_000, None, None, None)
                 .unwrap();
         }

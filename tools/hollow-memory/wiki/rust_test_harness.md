@@ -265,6 +265,14 @@ master-signed list path is relay-only (the mock models 0.12). `relay.inbox_owner
 reads who owns it; `relay.age_inbox_wait(master, device, ms)` moves the relay's first sight
 back. To prove a device's OWN report reaches the relay, make the device it removes deaf to it
 (`swallow_direct` + `set_broadcast_deaf`), or the removed device reports its removal itself.
+To prove a node learned a removal ONLY from a co-member (the sync roster trade), also close the
+relay's copy: `relay.silence_roster_check(node, master)` before the removal. The node's own
+`roster_check` answer carries the relay's fold into its BOOK (`ingest_relay`, by design), and
+whether that check runs before or after the removal is timing:
+`w3c2_a_co_member_learns_a_removal_through_the_sync_roster_trade` failed 3 runs in 4 on the
+Windows PC (Dec 10), never on Linux, until it was closed. Set every swallow before the removal
+too: the mock checks a swallow when a frame is SENT, so a frame buffered for an offline node
+before the swallow still reaches it on return.
 Tests: `mailbox_requires_a_roster_that_counts_the_device`,
 `authz_the_master_key_alone_never_owns_a_protected_inbox`,
 `authz_a_removed_device_loses_the_inbox_at_once`; mutation script `tmp_id1r_mutate.py`.
@@ -368,7 +376,8 @@ Tests: `mailbox_requires_a_roster_that_counts_the_device`,
   is a constant false in builds).
 - **A bound on product timers comes from their constants.**
   `g13w2f_review_a_mixed_server_seats_a_joiner_past_two_old_admins_within_two_walk_steps`
-  (was `_within_20s`) asserted a fixed 20 s for two silent walk targets, which costs two
+  (was `_within_20s`; since 0.15
+  `g13w2f_review_a_mixed_server_seats_a_joiner_at_the_first_admin_whose_leaf_predates_the_tally`) asserted a fixed 20 s for two silent walk targets, which costs two
   `WALK_STEP`s judged on 2 s batch ticks plus a commit tick, about 18 s at worst; a full PC
   suite took 20.046 s. The bound is now `2 * WALK_STEP + 13 s`, still far under the
   60 s bootstrap re-ask it exists to rule out.
@@ -381,6 +390,14 @@ Tests: `mailbox_requires_a_roster_that_counts_the_device`,
   overlay re-asks, share Have rebroadcast and coexistence pause). `earlier_by` stays for
   test agers; `types::booted_moments_ago` makes a test thread's clock start moments ago.
 
+## Mixed-version MLS nodes (a15-leader, 0.15)
+
+`standing::knobs` (harness `G13w3Knobs`, cleared on drop) switch single devices: `OldLeaf` mints
+0.12.2-shaped leaves, `NoRatchet` skips the ratchet, `Rule014` makes the device lead as 0.14.x did
+(the declares guard in `Rule::admits`, `Duty::AnswerLegacy` fitness, the plain `may_repair_our_leaf`
+gate, and KeyPackage requests that state no copy). Clearing `Rule014` mid-test models the update.
+It covers the leader rules only, not every 0.14 difference (the deleted 0.14.1 heal order is not
+modelled). Tests `a15_leader_mixed_*`.
 ## Flakes closed in track a16 rejoin-spare-ask (2026-11-26)
 
 - **The owner's admission is not the joiner's `ServerJoined`** (the mirror of the b14 rule).
@@ -391,6 +408,21 @@ Tests: `mailbox_requires_a_roster_that_counts_the_device`,
   (`drop_left_server`, the "Left room" right after the admission), hands no leave, and the
   join completes after it. A test whose joiner acts on the server waits for the joiner's own
   `expect_joined` first.
+
+## Flakes closed in track e15-ar41 (2026-12-06)
+
+- **A cut server's owner checkpoints on its own (part C, HOL-SEC-230).** Once a member
+  witnessed it, the owner's tick writes the first checkpoint after any cadence op
+  (admission, retire). `ar41_a_*` (built on a copy of the w3c1 setup without its
+  `early_off`) failed 9 in 10 on the VM and 3 in 5 on the mini: the checkpoint folded the
+  `DeviceRetired` the test then read from `op_log` ("the retire's window"; on a member, the
+  first mint gone from the window list). On a lineage founded before the cut, the first
+  checkpoint's clock (rule 3) also admits every post dated before it, so a post-gate
+  assertion after an unplanned checkpoint proves nothing there; a server founded under the
+  cut admits nothing by rule 3 since HOL-SEC-279 (`ar41b_checkpointed` turns part C on
+  after a retire to test exactly that). A test that reads retires, windows or the post gate on a cut server calls
+  `early_off(owner, true)` before the founding (as `w3c1_cut_server_by` does), and turns
+  part C on only where the checkpoint is the subject.
 
 ## Waits that a duplicate or an earlier frame can satisfy (session 22, 2026-10-01)
 

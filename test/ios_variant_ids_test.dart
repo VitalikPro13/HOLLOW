@@ -58,6 +58,7 @@ void main() {
     expect(prod['HOLLOW_BUNDLE_ID'], _prodId);
     expect(prod['HOLLOW_APS_ENVIRONMENT'], 'production');
     expect(prod['HOLLOW_FIREBASE_PLIST'], isEmpty);
+    expect(prod['HOLLOW_DEVELOPMENT_TEAM'], isNotEmpty);
     expect(dev['HOLLOW_BUNDLE_ID'], '$_prodId.dev');
     expect(dev['HOLLOW_APS_ENVIRONMENT'], 'development');
     expect(dev['HOLLOW_URL_SCHEME'], isNot('hollow'));
@@ -78,7 +79,7 @@ void main() {
     }
   });
 
-  test('dev configurations sign with the dev team and take the dev variant', () {
+  test('every configuration signs with its variant\'s team and takes its variant', () {
     var projectLevel = 0;
     for (final (name, body) in _configs()) {
       final isDev = name.endsWith('-dev');
@@ -87,10 +88,11 @@ void main() {
         expect(body, contains(isDev ? 'Variant-dev.xcconfig' : 'Variant-prod.xcconfig'),
             reason: name);
       }
-      if (!isDev) continue;
       final team = RegExp(r'DEVELOPMENT_TEAM = ([^;]+);').firstMatch(body);
       if (team != null) {
-        expect(team.group(1), r'"$(HOLLOW_DEV_TEAM)"', reason: name);
+        // A literal team on one target splits the app from its extensions.
+        expect(team.group(1), isDev ? r'"$(HOLLOW_DEV_TEAM)"' : r'"$(HOLLOW_DEVELOPMENT_TEAM)"',
+            reason: name);
       }
     }
     expect(projectLevel, 6);

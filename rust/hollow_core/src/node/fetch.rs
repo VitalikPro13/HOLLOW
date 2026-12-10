@@ -128,9 +128,8 @@ pub(crate) async fn run_fetch(
 
     let (mut write, mut read) = ws_stream.split();
 
-    let join_msg = serde_json::json!({"type": "join", "room": room});
     write
-        .send(Message::Text(join_msg.to_string().into()))
+        .send(Message::Text(ws_client::plain_join_text(&room).into()))
         .await
         .map_err(|e| format!("Failed to join room: {e}"))?;
 
@@ -654,11 +653,15 @@ fn try_process_channel_msg(
                 MessageEnvelope::ChannelMessage { inner } => {
                     let ChannelMessagePayload {
                         sid, cid, text, ts, sig, pk, mid, reply_to, file_id,
-                        link_preview, order_us, album, dev,
+                        link_preview, order_us, album, dev, blob_pin, msg_ext,
                     } = *inner;
                     // Conference chat is live-only — it must never be persisted
                     // by a push-fetch either (mirrors the live-ingest guard).
                     if crate::node::conference::is_conference_sid(&sid) {
+                        return None;
+                    }
+                    // HOL-SEC-241: no well-formed id, no row and no banner.
+                    if !crate::storage::messages::is_row_message_id(mid.as_deref()) {
                         return None;
                     }
                     // The leaf proves the sender's master: the message is signed by
@@ -678,7 +681,7 @@ fn try_process_channel_msg(
                         file_id: file_id.as_deref(),
                         order_us,
                         lp_digest: lp_digest.as_deref(),
-                        album: album.as_deref(),
+                        album: album.as_deref(), blob_pin: blob_pin.as_deref().map(String::as_str), ext: msg_ext.as_deref(),
                     };
                     if fetch_channel_sig_rejected(
                         &sender_master, &sid, &cid, ts, &text, sig.as_deref(), pk.as_deref(),
@@ -689,11 +692,19 @@ fn try_process_channel_msg(
                     ) {
                         return None;
                     }
-                    if insert_channel_row(
+                    if crate::node::mid_commit::live_legacy_held_back(mid.as_deref(), local_master, || {
+                        crate::storage::MessageStore::lease(db_path, db_passphrase)
+                            .is_ok_and(|s| mid.as_deref().is_some_and(|m| s.channel_message_exists(m)))
+                    }) {
+                        return None;
+                    }
+                    // Cleared history, and a copy refused for its id or for not being the
+                    // message held under it (HOL-SEC-300), show no banner.
+                    if matches!(insert_channel_row(
                         db_path, db_passphrase, &sid, &cid, &sender_master, &text, ts,
                         sig.as_deref(), pk.as_deref(), mid.as_deref(), reply_to.as_deref(),
-                        file_id.as_deref(), order_us, album.as_deref(), link_preview.as_ref(), dev.as_deref(),
-                    ) == Some(ChannelInsert::Cleared) {
+                        file_id.as_deref(), order_us, album.as_deref(), crate::storage::messages::RowV4::of(&extras), link_preview.as_ref(), dev.as_deref(),
+                    ), Some(ChannelInsert::Cleared | ChannelInsert::Refused)) {
                         return None;
                     }
                     if mid.as_deref().is_some_and(|mid| {
@@ -919,6 +930,11 @@ fn fetch_post_refused(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
+    // HOL-SEC-286: a server our kept leave waits on takes in nothing new.
+    if crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|store| super::settled_out::leave_pending_in(&store, sid)) {
+        hollow_log!("[HOLLOW-FETCH] DROPPED push channel post in {sid}/{cid}: our leave of the server waits for its restore");
+        return true;
+    }
     if let Some(reason) = crate::node::message_ops::live_channel_post_refusal(
         state, sender_master, cid, has_file, now_ms,
     ) {
@@ -988,6 +1004,7 @@ fn insert_channel_row(
     file_id: Option<&str>,
     order_us: Option<i64>,
     album: Option<&str>,
+    v4: crate::storage::messages::RowV4<'_>,
     link_preview: Option<&LinkPreviewRef>,
     dev: Option<&crate::crdt::operations::DevProof>,
 ) -> Option<ChannelInsert> {
@@ -1003,11 +1020,17 @@ fn insert_channel_row(
             server_id, channel_id, sender, mid, exists
         );
         if !exists {
-            let inserted = store.insert_channel_message(
+            let judged = store.insert_channel_message_judged(
                 server_id, channel_id, sender, text, false, ts, sig, pk, mid,
-                reply_to, file_id, order_us, album,
+                reply_to, file_id, order_us, album, v4,
             );
-            let x = crate::node::crypto_handler::SignedExtras { mid, reply_to, file_id, order_us, lp_digest: None, album };
+            match judged {
+                Ok(ChannelInsert::Refused) | Err(_) => return Some(ChannelInsert::Refused),
+                Ok(ChannelInsert::Cleared) => return Some(ChannelInsert::Cleared),
+                _ => {}
+            }
+            let inserted = judged.map(|outcome| usize::from(outcome == ChannelInsert::Stored));
+            let x = crate::node::crypto_handler::SignedExtras { mid, reply_to, file_id, order_us, lp_digest: None, album, blob_pin: v4.blob_pin, ext: v4.ext };
             let version = crate::node::post_proof::Version { sid: server_id, cid: channel_id, sender, ts, edited_at: None, text, x: &x };
             if let (Ok(1), Some(dev), Some(message_id)) = (&inserted, dev, mid)
                 && crate::node::post_proof::proven(Some(dev), &version).is_some()
@@ -1023,10 +1046,17 @@ fn insert_channel_row(
                     }
                 }
             }
-            return Some(if inserted == Ok(1) { ChannelInsert::Stored } else { ChannelInsert::Duplicate });
+            if inserted == Ok(1) {
+                return Some(ChannelInsert::Stored);
+            }
         }
     }
-    Some(ChannelInsert::Duplicate)
+    let scope = crate::node::message_ops::RowScope::Channel { sid: server_id, cid: channel_id, signer: sender };
+    Some(if crate::node::message_ops::held_copy_may_show(&store, &scope, mid) {
+        ChannelInsert::Duplicate
+    } else {
+        ChannelInsert::Refused
+    })
 }
 
 /// Attempt to decrypt a single incoming WS message as a DM.
@@ -1135,6 +1165,11 @@ fn try_decrypt_dm(
                     handle_link_preview_set(
                         &convo, local_master, mid, lp, ts, sig, pk, sealed_at, db_path, db_passphrase,
                     )
+                }
+                // A DM header a storage node backs goes to the app, whose live arm lands its
+                // node-pinned card once it judged the post that names it.
+                Ok(MessageEnvelope::FileHeader { inner }) if crate::node::node_placeholder::for_the_app(&inner) => {
+                    return (None, Keep::Opened { body, plaintext }, new_session);
                 }
                 Ok(MessageEnvelope::FileHeader { inner }) => {
                     handle_file_header(&convo, local_master, *inner, db_path, db_passphrase)
@@ -1278,6 +1313,8 @@ fn handle_direct_message(
         order_us,
         album,
         rd,
+        blob_pin,
+        msg_ext,
         ..
     } = inner;
 
@@ -1290,17 +1327,28 @@ fn handle_direct_message(
         file_id: file_id.as_deref(),
         order_us,
         lp_digest: lp_digest.as_deref(),
-        album: album.as_deref(),
+        album: album.as_deref(), blob_pin: blob_pin.as_deref().map(String::as_str), ext: msg_ext.as_deref(),
     };
+    // HOL-SEC-253: a DM is kept only under a well-formed id, before any write.
+    if !crate::storage::messages::is_row_message_id(mid.as_deref()) {
+        hollow_log!("[HOLLOW-SECURITY] REJECTED a fetched DM from {convo}: no well-formed message id");
+        return None;
+    }
     if fetch_dm_sig_rejected(convo, local_master, ts, &msg_text, sig.as_deref(), pk.as_deref(), &extras) {
+        return None;
+    }
+    if crate::node::mid_commit::live_legacy_held_back(mid.as_deref(), local_master, || {
+        crate::storage::MessageStore::lease(db_path, db_passphrase)
+            .is_ok_and(|s| mid.as_deref().is_some_and(|m| s.dm_message_exists(m)))
+    }) {
         return None;
     }
 
     let fresh = crate::storage::MessageStore::open(db_path, db_passphrase)
         .is_ok_and(|store| crate::node::roster_reach::first_signed_copy(&store, mid.as_deref()));
-    persist_direct_message(
-        from, convo, &msg_text, ts, mid.as_deref(), reply_to.as_deref(), file_id.as_deref(),
-        order_us, album.as_deref(), sig.as_deref(), pk.as_deref(), link_preview.as_ref(),
+    let shown = persist_direct_message(
+        local_master, from, convo, &msg_text, ts, mid.as_deref(), reply_to.as_deref(), file_id.as_deref(),
+        order_us, album.as_deref(), crate::storage::messages::RowV4::of(&extras), sig.as_deref(), pk.as_deref(), link_preview.as_ref(),
         db_path, db_passphrase,
     );
     if fresh && let Ok(store) = crate::storage::MessageStore::open(db_path, db_passphrase) {
@@ -1309,6 +1357,9 @@ fn handle_direct_message(
             &store, db_path, db_passphrase, local_master, local_peer_id, from, convo, rd.as_ref(),
         );
         crate::node::roster_reach::fetch_on_dm(&store, local_master, from, convo, ts, rd.as_ref());
+    }
+    if !shown {
+        return None;
     }
 
     Some(FetchedDm {
@@ -1328,6 +1379,7 @@ fn handle_direct_message(
 /// INSERT if it already exists, but still surface it for the notification.
 #[allow(clippy::too_many_arguments)]
 fn persist_direct_message(
+    local_master: &str,
     from: &str,
     convo: &str,
     msg_text: &str,
@@ -1339,15 +1391,18 @@ fn persist_direct_message(
     // the v2 signature binds it (a ts*1000 default would wedge later re-serves).
     order_us: Option<i64>,
     album: Option<&str>,
+    v4: crate::storage::messages::RowV4<'_>,
     sig: Option<&str>,
     pk: Option<&str>,
     link_preview: Option<&LinkPreviewRef>,
     db_path: &str,
     db_passphrase: &str,
-) {
+) -> bool {
+    let mut shown = false;
     if let Ok(store) =
         crate::storage::MessageStore::open(db_path, db_passphrase)
     {
+        let scope = crate::node::message_ops::RowScope::Dm { convo, is_mine: false };
         let already_exists = mid
             .map(|m| store.dm_message_exists(m))
             .unwrap_or(false);
@@ -1355,20 +1410,21 @@ fn persist_direct_message(
             "[HOLLOW-FETCH] insert DM from={} convo={} mid={:?} ts={} exists={} text_len={}",
             from, convo, mid, ts, already_exists, msg_text.len()
         );
+        // A copy of a held id banners only when the held row is this message (HOL-SEC-300).
+        shown = if already_exists {
+            crate::node::message_ops::held_copy_may_show(&store, &scope, mid)
+        } else {
+            match store.insert_dm(local_master, convo, msg_text, false, ts, sig, pk, mid, reply_to, file_id, order_us, album, v4) {
+                Ok(0) => crate::node::message_ops::held_copy_may_show(&store, &scope, mid),
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        };
+        if !shown {
+            crate::node::mid_commit::note_refused_copy(convo, mid.unwrap_or_default(), "not the message this device holds under that id");
+            return false;
+        }
         if !already_exists {
-            let _ = store.insert(
-                convo,
-                msg_text,
-                false,
-                ts,
-                sig,
-                pk,
-                mid,
-                reply_to,
-                file_id,
-                order_us,
-                album,
-            );
             if let (Some(lp), Some(message_id)) = (link_preview, mid) {
                 if let Ok(lp_json) = serde_json::to_string(lp) {
                     let _ = store.update_link_preview(message_id, &lp_json);
@@ -1379,10 +1435,18 @@ fn persist_direct_message(
             // the INSERT OR IGNORE and stored an unsigned "[file:<id>]" sentinel.
             // This is the real CAPTION, so promote the sentinel text AND its
             // sig/pk, or the captioned image renders as "Unsigned". Only the
-            // sender's own row: the signature says nothing about anyone else's.
-            let scope = crate::node::message_ops::RowScope::Dm { convo, is_mine: false };
+            // sender's own row, and only one holding every other field the caption
+            // signs, at the date it signs: the signature says nothing about anyone
+            // else's or another version.
+            let copy = crate::node::crypto_handler::SignedExtras {
+                mid, reply_to, file_id, order_us, lp_digest: None, album, blob_pin: v4.blob_pin, ext: v4.ext,
+            };
             if let Some(message_id) = mid.filter(|m| {
                 crate::node::message_ops::change_may_touch_row(&store, &scope, Some(m))
+                    && store.get_dm_message_sig_row(m).is_some_and(|row| {
+                        crate::node::message_ops::dm_copy_names_row(&copy, &row)
+                            && crate::node::message_ops::row_signed_at(&row) == ts
+                    })
             }) {
                 let _ = store.promote_file_sentinel_to_caption(
                     message_id,
@@ -1393,6 +1457,7 @@ fn persist_direct_message(
             }
         }
     }
+    shown
 }
 
 /// Apply a late link preview (#45) while the app is backgrounded.
@@ -1406,7 +1471,7 @@ fn handle_link_preview_set(
     local_master: &str,
     mid: String,
     lp: Option<Box<crate::node::LinkPreviewRef>>,
-    ts: i64,
+    _wire_ts: i64,
     sig: Option<String>,
     pk: Option<String>,
     sealed_at: i64,
@@ -1419,7 +1484,7 @@ fn handle_link_preview_set(
     crate::node::message_ops::live_dm_change(&store, &mid, convo, local_master)?;
     let row = store.get_dm_message_sig_row(&mid)?;
 
-    // Same gate as the live path: verify over OUR row's text and extras with
+    // Same gate as the live path: verify over OUR row's text, extras and date with
     // the NEW digest, and reject rather than log.
     let lp_digest = lp.as_deref().map(crate::node::crypto_handler::link_preview_digest);
     let extras = crate::node::crypto_handler::SignedExtras {
@@ -1428,17 +1493,17 @@ fn handle_link_preview_set(
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: row.album_id.as_deref(),
+        album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
     };
     if fetch_dm_sig_rejected(
-        convo, local_master, ts, &row.text, sig.as_deref(), pk.as_deref(), &extras,
+        convo, local_master, crate::node::message_ops::row_signed_at(&row), &row.text, sig.as_deref(), pk.as_deref(), &extras,
     ) {
         return None;
     }
 
     let lp_json = lp.as_deref().and_then(|c| serde_json::to_string(c).ok());
     let applied = store
-        .update_link_preview_and_sig(&mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at))
+        .update_link_preview_and_sig(&mid, lp_json.as_deref(), sig.as_deref(), pk.as_deref(), Some(sealed_at), crate::storage::messages::StampLimit::stored_now())
         .unwrap_or(false);
     hollow_log!("[HOLLOW-FETCH] link preview mid={mid} applied={applied}");
     None
@@ -1477,20 +1542,22 @@ fn handle_edit_message(
         order_us: row_extras.as_ref().and_then(|r| r.order_us),
         lp_digest: lp_digest.as_deref(),
         album: row_extras.as_ref().and_then(|r| r.album_id.as_deref()),
+        blob_pin: row_extras.as_ref().and_then(|r| r.blob_pin.as_deref()),
+        ext: row_extras.as_ref().and_then(|r| r.ext.as_ref()),
     };
     if fetch_dm_sig_rejected(convo, local_master, ts, &new_text, sig.as_deref(), pk.as_deref(), &extras) {
         return None;
     }
     let applied = store
-        .edit_dm_message(&mid, &new_text, ts, sig.as_deref(), pk.as_deref())
+        .edit_dm_message(&mid, &new_text, ts, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now())
         .unwrap_or(false);
     hollow_log!(
         "[HOLLOW-FETCH] edit DM mid={mid} ts={ts} applied={applied} text_len={}",
         new_text.len()
     );
     if !applied {
-        // Same text as the row: still stamp edited_at so the badge shows.
-        let _ = store.set_dm_message_edited_at(&mid, ts);
+        // Same text as the row (a drained edit): the badge shows, on that row only.
+        crate::node::message_ops::stamp_same_words_dm_edit(&store, &mid, ts, sig.as_deref(), crate::storage::messages::StampLimit::stored_now());
     }
     Some(FetchedDm {
         from_peer: convo.to_string(),
@@ -1522,7 +1589,7 @@ fn handle_file_header(
         return None;
     }
     if let Some(reason) = crate::node::file_handler::header_size_refused(
-        &std::collections::HashMap::new(), None, p.size,
+        &std::collections::HashMap::new(), None, p.size, false,
         p.inline_bytes.as_ref().map_or(0, String::len), false,
     ) {
         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {} from {convo} in fetch (size {}): {reason}", p.fid, p.size);
@@ -1535,7 +1602,11 @@ fn handle_file_header(
         ).or_else(|| crate::node::file_commit::header_claim_refused(
             &p.fid, p.author.as_deref(), p.mid.as_deref(), p.size, p.sha256.as_deref(),
             &p.name, &p.ext, p.vthumb.as_ref(), convo, false,
-        )) {
+        )).or_else(|| {
+            let card_author = crate::node::file_commit::header_card_author(&p.fid, p.author.as_deref(), convo);
+            let context = crate::node::file_commit::header_card_context(None, None, &card_author, local_master);
+            crate::node::file_commit::card_mid_refused(p.mid.as_deref(), &card_author, context.as_deref())
+        }) {
             hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {} from {convo} in fetch: {reason}", p.fid);
             return None;
         }
@@ -1693,21 +1764,23 @@ fn persist_inline_image(
             file_id: Some(&p.fid),
             order_us: p.order_us,
             lp_digest: None,
-            album: p.album.as_deref(),
+            album: p.album.as_deref(), blob_pin: p.blob_pin.as_deref().map(String::as_str), ext: p.msg_ext.as_deref(),
         };
         let sentinel_sig_ok = check_backfill_signature(
             convo, "dm", local_master, p.ts, None, &extras, msg_text,
             p.sig.as_deref(), p.pk.as_deref(), &mut PkCache::new(),
         ).is_acceptable();
         if sentinel_sig_ok
+            && crate::storage::messages::is_row_message_id(p.mid.as_deref())
+            && !crate::node::mid_commit::live_legacy_held_back(p.mid.as_deref(), local_master, || false)
             && !p.mid.as_deref()
                 .map(|m| store.dm_message_exists(m))
                 .unwrap_or(false)
         {
-            let _ = store.insert(
-                convo, msg_text, false, p.ts,
+            let _ = store.insert_dm(
+                local_master, convo, msg_text, false, p.ts,
                 p.sig.as_deref(), p.pk.as_deref(),
-                p.mid.as_deref(), None, Some(&p.fid), p.order_us, p.album.as_deref(),
+                p.mid.as_deref(), None, Some(&p.fid), p.order_us, p.album.as_deref(), crate::storage::messages::RowV4::of(&extras),
             );
         }
         // context_id + sender_id key on the MASTER so the file lands under the
@@ -1797,9 +1870,9 @@ mod tests {
         let (a, b, m) = (alice.peer_id(), bob.peer_id(), mallory.peer_id());
         {
             let store = open();
-            store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, Some(1_000_000), None).unwrap();
-            store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, Some(1_100_000), None).unwrap();
-            store.insert(&b, "[file:f1]", false, 1_200, None, None, Some("f1"), None, Some("f1"), Some(1_200_000), None).unwrap();
+            store.insert(&b, "from bob", false, 1_000, None, None, Some("b1"), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE).unwrap();
+            store.insert(&b, "to bob", true, 1_100, None, None, Some("a1"), None, None, Some(1_100_000), None, crate::storage::messages::RowV4::NONE).unwrap();
+            store.insert(&b, "[file:f1]", false, 1_200, None, None, Some("f1"), None, Some("f1"), Some(1_200_000), None, crate::storage::messages::RowV4::NONE).unwrap();
         }
         let text = |mid: &str| open().get_dm_message_sig_row(mid).unwrap().text;
 
@@ -1820,7 +1893,7 @@ mod tests {
             let digest = link_preview_digest(&card());
             let extras = SignedExtras {
                 mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(),
-                order_us: row.order_us, lp_digest: Some(&digest), album: row.album_id.as_deref(),
+                order_us: row.order_us, lp_digest: Some(&digest), album: row.album_id.as_deref(), blob_pin: None, ext: None
             };
             let ts = row.edited_at.unwrap_or(row.timestamp);
             let (sig, pk) = sign_message_versioned(k, &pk_b64(k), "dm", &a, &k.peer_id(), ts, &extras, &row.text);
@@ -1831,7 +1904,7 @@ mod tests {
         assert_eq!(open().get_dm_message_sig_row("b1").unwrap().link_preview, None);
 
         persist_direct_message(
-            &m, &m, "invoice attached", 1_300, Some("f1"), None, Some("f1"), Some(1_300_000), None,
+            "", &m, &m, "invoice attached", 1_300, Some("f1"), None, Some("f1"), Some(1_300_000), None, crate::storage::messages::RowV4::NONE,
             None, None, None, &path, &pass,
         );
         assert_eq!(text("f1"), "[file:f1]");
@@ -1842,7 +1915,7 @@ mod tests {
         attach(&bob, "b1");
         assert_eq!(open().get_dm_message_sig_row("b1").unwrap().link_preview, Some(card()));
         persist_direct_message(
-            &b, &b, "the photo", 1_200, Some("f1"), None, Some("f1"), Some(1_200_000), None,
+            "", &b, &b, "the photo", 1_200, Some("f1"), None, Some("f1"), Some(1_200_000), None, crate::storage::messages::RowV4::NONE,
             None, None, None, &path, &pass,
         );
         assert_eq!(text("f1"), "the photo");
@@ -1865,6 +1938,21 @@ mod tests {
             });
         }
         state
+    }
+
+    /// HOL-SEC-286: the push process stores no post of a server whose leave waits on its
+    /// restore, though the sender may post there.
+    #[test]
+    fn a_kept_leave_server_takes_no_pushed_post() {
+        let (_tmp, path, pass) = temp_store();
+        let owner = kp(191).peer_id();
+        let sid = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0";
+        let state = server_with(sid, &[(&owner, "o")]);
+        let cid = state.channels.keys().next().cloned().expect("the founder's channel");
+        let ts = crate::crdt::hlc::wall_clock_ms() as i64;
+        assert!(!fetch_post_refused(&state, &owner, sid, &cid, false, ts, &path, &pass), "precondition: the owner may post");
+        crate::storage::MessageStore::open(&path, &pass).unwrap().save_setting(&format!("leave_pending:{sid}"), "1").unwrap();
+        assert!(fetch_post_refused(&state, &owner, sid, &cid, false, ts, &path, &pass), "a kept leave's server took a pushed post");
     }
 
     /// A-T06: the push process holds a DM header to the same send limit as the live
@@ -1979,7 +2067,7 @@ mod tests {
             inner: Box::new(DirectMessagePayload {
                 text: "hi".into(), ts: 1_000, sig, pk, mid: Some("k2".into()), reply_to: None,
                 file_id: None, link_preview: None, convo: None, order_us: Some(1_000_000), album: None,
-                rd: None,
+                rd: None, blob_pin: None, msg_ext: None
             }),
         })
         .unwrap();
@@ -2026,7 +2114,7 @@ mod tests {
             inner: Box::new(DirectMessagePayload {
                 text: "hi".into(), ts: 1_000, sig, pk, mid: Some("mark".into()), reply_to: None,
                 file_id: None, link_preview: None, convo: None, order_us: Some(1_000_000), album: None,
-                rd: None,
+                rd: None, blob_pin: None, msg_ext: None
             }),
         })
         .unwrap();
@@ -2149,7 +2237,7 @@ mod tests {
             MessageEnvelope::DirectMessage {
                 inner: Box::new(DirectMessagePayload {
                     text: "hi".into(), ts, sig, pk, mid: Some(mid.into()), reply_to: None,
-                    file_id: None, link_preview: None, convo: None, order_us: Some(order_us), album: None, rd,
+                    file_id: None, link_preview: None, convo: None, order_us: Some(order_us), album: None, rd, blob_pin: None, msg_ext: None
                 }),
             }
         }
@@ -2175,6 +2263,40 @@ mod tests {
         assert!(matches!(push.read(&typing), (None, Keep::No)), "a live-only envelope is never kept");
         let dm = push.dm("s244-dm", None);
         assert!(matches!(push.read(&dm), (Some(_), Keep::No)), "a DM the fetch shows is not kept again");
+    }
+
+    /// W2: a DM header a storage node may back is left to the app's live arm with its
+    /// plaintext; any other over-limit header is refused here as before.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn w2_a_node_only_header_in_the_push_fetch_goes_to_the_app() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = b3_push();
+        let (big, bob) = (crate::node::file_transfer::DEFAULT_MAX_FILE_SIZE + 1, push.bm.peer_id());
+        let header = |extra: serde_json::Value| {
+            let mut h = serde_json::json!({
+                "fid": "w2f", "name": "film.mkv", "ext": "mkv", "mime": "video/x-matroska", "size": big, "chunks": 0,
+                "ts": 1_000, "mid": "w2m", "blob_pin": "aa".repeat(32), "author": bob,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                h[k] = v.clone();
+            }
+            MessageEnvelope::FileHeader { inner: Box::new(serde_json::from_value(h).unwrap()) }
+        };
+        match push.read(&header(serde_json::json!({}))) {
+            (None, Keep::Opened { plaintext, .. }) => {
+                assert!(matches!(serde_json::from_slice(&plaintext), Ok(MessageEnvelope::FileHeader { .. })));
+            }
+            _ => panic!("a possible node-only header is left to the app with its plaintext"),
+        }
+        for (why, extra) in [
+            ("no pin", serde_json::json!({ "blob_pin": null })),
+            ("a channel header", serde_json::json!({ "sid": "srv", "cid": "gen" })),
+        ] {
+            assert!(matches!(push.read(&header(extra)), (None, Keep::No)), "{why}: kept for the app");
+        }
     }
 
     /// `msg` sealed by `b1` for Alice's device in `room`, handed to the push fetch as the
@@ -2753,7 +2875,7 @@ mod tests {
             let inner = DirectMessagePayload {
                 text: text.into(), ts: 1_000, sig, pk, mid: Some(mid.into()), reply_to: None,
                 file_id: None, link_preview: None, convo: None, order_us: Some(1_000_000), album: None,
-                rd: None,
+                rd: None, blob_pin: None, msg_ext: None
             };
             handle_direct_message(&b, &b, &a, "a-dev", inner, &path, &pass)
         };
@@ -2791,7 +2913,7 @@ mod tests {
             inner: Box::new(DirectMessagePayload {
                 text: "hi".into(), ts: 1_000, sig, pk, mid: Some("t02".into()), reply_to: None,
                 file_id: None, link_preview: None, convo: None, order_us: Some(1_000_000), album: None,
-                rd: None,
+                rd: None, blob_pin: None, msg_ext: None
             }),
         })
         .unwrap();
@@ -2850,7 +2972,7 @@ mod tests {
             let dev = crate::node::post_proof::sign(&device, &version);
             let _ = insert_channel_row(
                 &path, &pass, sid, &cid, &a, "hello", ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None,
-                Some(ts * 1000), None, None, dev.as_deref(),
+                Some(ts * 1000), None, crate::storage::messages::RowV4::NONE, None, dev.as_deref(),
             );
             assert!(store.channel_message_exists(mid), "the fetch stores the post");
             store.channel_post_proofs(&[mid]).get(mid).map(|d| d.device.clone())
@@ -2859,6 +2981,120 @@ mod tests {
         assert_eq!(fetched("b15-other", "other words"), None, "a proof for other words is kept");
         crate::node::resolver::clear_all();
     }
+
+    /// HOL-SEC-241: a channel post with no message id has no key to deduplicate it by,
+    /// so every path refuses it before it writes or shows anything: live (the Olm and
+    /// MLS arms share one handler), a sync page and the push fetch's MLS arm. The store
+    /// refuses the row as well, so each case also checks what its path alone would leave
+    /// behind: an event, an item vouching for a page, a banner. Each case has an honest
+    /// control that does land.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn a_channel_post_without_a_message_id_is_stored_by_no_path() {
+        use crate::crypto::mls_manager_test_keys::{bound, keypair};
+        use crate::node::types::SyncMessageItem;
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let (_tmp, path, pass) = temp_store();
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        // The author is the master of `bound(1, 2)`, we the master of `bound(3, 4)`.
+        let (author, me) = (keypair(1), keypair(3));
+        let (a, m) = (author.peer_id(), me.peer_id());
+        let sid = "ab".repeat(16);
+        let mut state = server_with(&sid, &[(&a, "Ann"), (&m, "Me")]);
+        let cid = state.channels.keys().next().expect("the founder's channel").clone();
+        state.channels.get_mut(&cid).unwrap().is_public = true;
+        store.save_server_state(&sid, &serde_json::to_string(&state).unwrap()).unwrap();
+        let (context, author_pk) = (format!("{sid}:{cid}"), pk_b64(&author));
+        let signed = |mid: Option<&str>, ts: i64| {
+            let extras = SignedExtras { mid, order_us: Some(ts * 1000), ..SignedExtras::default() };
+            sign_message_versioned(&author, &author_pk, "ch", &context, &a, ts, &extras, "hello")
+        };
+        let rows = || store.count_channel_messages(&sid, &cid);
+        let mut stamp = crate::node::frame_auth::now_ms() - 60_000;
+        let mut next_ts = || {
+            stamp += 10;
+            stamp
+        };
+        let mut leaks: Vec<&'static str> = Vec::new();
+        let mut check = |path: &'static str, landed: bool, honest_landed: bool, before: u32, after: u32| {
+            assert!(honest_landed, "{path}: control, the honest post did not land");
+            if landed || after != before {
+                leaks.push(path);
+            }
+        };
+
+        // Live, as every transport's arm hands it in.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let live = async |mid: Option<&str>, ts: i64| {
+            let (sig, pk) = signed(mid, ts);
+            crate::node::message_ops::handle_envelope_channel_message(
+                &tx, &me, Some(&state), &mut crate::node::message_ops::SlowModeClock::default(), &m, a.clone(), sid.clone(),
+                cid.clone(), "hello".into(), ts, sig, pk, mid.map(String::from), None, None, None, Some(ts * 1000), None,
+                None, (None, None), &path, &pass,
+            )
+            .await;
+        };
+        live(Some("sec241-live"), next_ts()).await;
+        let honest = rx.try_recv().is_ok();
+        let before = rows();
+        live(None, next_ts()).await;
+        live(Some(""), next_ts()).await;
+        check("live", rx.try_recv().is_ok(), honest, before, rows());
+
+        // A sync page: the item lands nowhere and vouches for nothing.
+        let item = |mid: Option<&str>, ts: i64| -> SyncMessageItem {
+            let (sig, pk) = signed(mid, ts);
+            serde_json::from_value(serde_json::json!({ "s": a, "t": "hello", "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk }))
+                .unwrap()
+        };
+        let synced = |it: &SyncMessageItem| {
+            crate::node::sync_handler::ingest_synced_channel_item_judged(&store, &sid, &cid, it, &m, &mut PkCache::new()).2
+        };
+        let honest = synced(&item(Some("sec241-sync"), next_ts()));
+        let before = rows();
+        let id_less = item(None, next_ts());
+        let landed = synced(&id_less) | synced(&id_less) | synced(&item(Some(""), next_ts()));
+        check("sync", landed, honest, before, rows());
+
+        // The push fetch's MLS arm, from the author's leaf in the server's group.
+        let (mut sender, _) = bound(1, 2);
+        sender.create_group(&sid).unwrap();
+        let (receiver, receiver_dev) = bound(3, 4);
+        let crypto_store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+        let package = crate::node::crypto_handler::mint_key_package(&receiver, &crypto_store).unwrap();
+        let welcome = sender.add_members_batch(&sid, &[(receiver_dev, package)]).unwrap().1;
+        sender.merge_pending_commit(&sid).unwrap();
+        let mut mls = Some(receiver);
+        mls.as_mut().unwrap().join_from_welcome(&sid, &welcome).unwrap();
+        let mut mls_post = |mid: Option<&str>, ts: i64| {
+            let (sig, pk) = signed(mid, ts);
+            let envelope = MessageEnvelope::ChannelMessage {
+                inner: Box::new(ChannelMessagePayload {
+                    sid: sid.clone(), cid: cid.clone(), text: "hello".into(), ts, sig, pk, mid: mid.map(String::from),
+                    reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev: None,
+                    blob_pin: None, msg_ext: None,
+                }),
+            };
+            let body = sender.encrypt(&sid, serde_json::to_string(&envelope).unwrap().as_bytes()).unwrap();
+            let frame = serde_json::to_string(&HavenMessage::MlsChannelMessage {
+                server_id: sid.clone(),
+                body: base64::engine::general_purpose::STANDARD.encode(body),
+                channel_id: None,
+            })
+            .unwrap();
+            try_process_channel_msg(&frame, &mut mls, &mut Vec::new(), &path, &pass, &m).is_some()
+        };
+        let honest = mls_post(Some("sec241-mls"), next_ts());
+        let before = rows();
+        let landed = mls_post(None, next_ts()) | mls_post(Some(""), next_ts());
+        check("push mls", landed, honest, before, rows());
+
+        assert!(leaks.is_empty(), "an id-less channel post landed through {leaks:?}");
+        crate::node::resolver::clear_all();
+    }
+
     /// A push process never heard Dart's `set_relay_url`: an empty relay (the NSE, a
     /// cold Android fetch process) means the relay this install uses, from its own
     /// database, never the official one (a self-hosted install's wakes must not knock there).
@@ -2943,13 +3179,380 @@ mod w2c_cleared {
         let t = 10 * crate::crdt::hlc::MAX_DRIFT_MS as i64;
         {
             let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
-            store.insert_channel_message("srv", "ch", "alice", "a", false, t, None, None, Some("m1"), None, None, None, None).unwrap();
+            store.insert_channel_message("srv", "ch", "alice", "a", false, t, None, None, Some("m1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
             store.clear_channel_history(t + 5_000).unwrap();
         }
-        let row = |mid: &str, ts: i64| insert_channel_row(&path, &pass, "srv", "ch", "alice", "a", ts, None, None, Some(mid), None, None, None, None, None, None);
+        let row = |mid: &str, ts: i64| insert_channel_row(&path, &pass, "srv", "ch", "alice", "a", ts, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE, None, None);
         assert_eq!(row("m1", t), Some(ChannelInsert::Cleared), "a cleared message came back by push");
         assert_eq!(row("m2", t + 10), Some(ChannelInsert::Stored));
         assert_eq!(row("m2", t + 10), Some(ChannelInsert::Duplicate));
     }
 
+}
+
+// w1: the push fetch (and the NSE, which runs it) keeps and re-verifies v4 messages.
+#[cfg(test)]
+mod w1_fetch_tests {
+    use super::*;
+    use crate::identity::native_identity::NativeKeypair;
+    use crate::node::crypto_handler::{link_preview_digest, sign_message_versioned, signature_version, verify_message_signature_v2, PkCache, SignedExtras};
+    use crate::node::signed_ext::SignedExt;
+
+    fn kp(seed: u8) -> NativeKeypair {
+        NativeKeypair::from_secret_bytes(&[seed; 32])
+    }
+
+    fn pk_b64(k: &NativeKeypair) -> String {
+        base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf())
+    }
+
+    fn pin() -> String {
+        crate::node::crypto_handler::blob_pin(&[7; 16], &"b10b".repeat(16), 4_096)
+    }
+
+    fn fid() -> String {
+        "f1".repeat(32)
+    }
+
+    fn row_verifies(row: &crate::storage::messages::MessageSigRow, mid: &str, signer: &str, ty: &str, ctx: &str) -> bool {
+        let lp = row.link_preview.as_ref().map(link_preview_digest);
+        let x = SignedExtras {
+            mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(), order_us: row.order_us,
+            lp_digest: lp.as_deref(), album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
+        };
+        signature_version(&x) == 4
+            && verify_message_signature_v2(signer, row.signature.as_deref(), row.public_key.as_deref(), ty, ctx,
+                row.edited_at.unwrap_or(row.timestamp), &x, &row.text, &mut PkCache::new())
+    }
+
+    /// A v4 DM (pin + map) lands with both and re-verifies; the same signature with
+    /// the pin stripped lands nowhere. Then its author's edit and link card, each
+    /// signed over the row's v4 extras, apply on the push path too.
+    #[test]
+    fn w1_push_fetch_keeps_a_v4_dm_its_edit_and_card_and_drops_a_stripped_copy() {
+        let _g = crate::node::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("push.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let open = || crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let (alice, bob) = (kp(201), kp(202));
+        let (a, b) = (alice.peer_id(), bob.peer_id());
+        let (pin, f, map) = (pin(), fid(), SignedExt::from_pairs([("future_field", "x")]));
+        let text = format!("[file:{f}]");
+        let extras = SignedExtras {
+            mid: Some("w1-dm"), file_id: Some(&f), order_us: Some(1_000_000), blob_pin: Some(&pin), ext: Some(&map), ..SignedExtras::default()
+        };
+        let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 1_000, &extras, &text);
+        let payload = |mid: &str, keep_pin: bool| DirectMessagePayload {
+            text: text.clone(), ts: 1_000, sig: sig.clone(), pk: pk.clone(), mid: Some(mid.into()), reply_to: None,
+            file_id: Some(f.clone()), link_preview: None, convo: None, order_us: Some(1_000_000), album: None, rd: None,
+            blob_pin: keep_pin.then(|| Box::new(pin.clone())), msg_ext: Some(Box::new(map.clone())),
+        };
+        assert!(handle_direct_message(&b, &b, &a, "a-dev", payload("w1-dm", true), &path, &pass).is_some());
+        let row = open().get_dm_message_sig_row("w1-dm").expect("the v4 DM is stored");
+        assert_eq!((row.blob_pin.as_deref(), row.ext.as_ref()), (Some(pin.as_str()), Some(&map)));
+        assert!(row_verifies(&row, "w1-dm", &b, "dm", &a), "the stored row re-verifies under v4");
+
+        // The stripped copy is signed for its own mid, so no stored row stands in for it.
+        let mut stripped = payload("w1-dm-stripped", false);
+        let x2 = SignedExtras { mid: Some("w1-dm-stripped"), ..extras };
+        (stripped.sig, stripped.pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 1_000, &x2, &text);
+        assert!(handle_direct_message(&b, &b, &a, "a-dev", stripped, &path, &pass).is_none());
+        assert!(open().get_dm_message_sig_row("w1-dm-stripped").is_none(), "a pin stripped from a v4 DM drops it whole");
+
+        let rowx = crate::node::message_ops::RowExtras::load_dm(&open(), "w1-dm");
+        let (es, ep) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 5_000, &rowx.as_signed("w1-dm"), "caption now");
+        assert!(handle_edit_message(&b, &a, "w1-dm".into(), "caption now".into(), 5_000, es, ep, &path, &pass).is_some());
+        let row = open().get_dm_message_sig_row("w1-dm").unwrap();
+        assert_eq!(row.text, "caption now");
+        assert!(row_verifies(&row, "w1-dm", &b, "dm", &a), "the edited row verifies under its v4 edit signature");
+
+        let lp = LinkPreviewRef {
+            url: "https://example.com/".into(), title: "T".into(), description: String::new(), domain: "example.com".into(),
+            site_name: String::new(), thumb_webp_b64: None, thumb_w: None, thumb_h: None, rich: None,
+        };
+        let digest = link_preview_digest(&lp);
+        let rowx = crate::node::message_ops::RowExtras::load_dm(&open(), "w1-dm");
+        let carded = SignedExtras { lp_digest: Some(&digest), ..rowx.as_signed("w1-dm") };
+        let (cs, cp) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 5_000, &carded, "caption now");
+        handle_link_preview_set(&b, &a, "w1-dm".into(), Some(Box::new(lp.clone())), 5_000, cs, cp, crate::node::frame_auth::now_ms(), &path, &pass);
+        let row = open().get_dm_message_sig_row("w1-dm").unwrap();
+        assert_eq!(row.link_preview, Some(lp), "a card signed over the v4 row lands");
+        assert!(row_verifies(&row, "w1-dm", &b, "dm", &a));
+    }
+
+    /// An offline image's header builds the row (the captionless sentinel): the
+    /// header carries the message's v4 fields, so the row keeps and re-verifies them.
+    #[test]
+    fn w1_push_fetch_offline_image_row_keeps_the_headers_v4_fields() {
+        let _g = crate::node::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("push.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let (alice, bob) = (kp(203), kp(204));
+        let (a, b) = (alice.peer_id(), bob.peer_id());
+        let (pin, f) = (pin(), fid());
+        let text = format!("[file:{f}]");
+        let x = SignedExtras { mid: Some("w1-img"), file_id: Some(&f), order_us: Some(2_000_000), blob_pin: Some(&pin), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 2_000, &x, &text);
+        let header = |blob_pin: Option<String>| FileHeaderPayload { held_ref: None,
+            fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
+            img: true, w: None, h: None, mid: Some("w1-img".into()), sid: None, cid: None, ts: 2_000, sig: sig.clone(),
+            pk: pk.clone(), aes_key: None, aes_nonce: None, target: None, vthumb: None,
+            order_us: Some(2_000_000), album: None, inline_bytes: None, thumb: None, voice: false, author: None,
+            sha256: None, meta_dev: None, blob_pin: blob_pin.map(Box::new), msg_ext: None,
+        };
+        persist_inline_image(&b, &a, &header(None), &text, &path, &pass);
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        assert!(store.get_dm_message_sig_row("w1-img").is_none(), "a header with the pin stripped builds no row");
+        persist_inline_image(&b, &a, &header(Some(pin.clone())), &text, &path, &pass);
+        let row = store.get_dm_message_sig_row("w1-img").expect("the sentinel row");
+        assert_eq!(row.blob_pin.as_deref(), Some(pin.as_str()));
+        assert!(row_verifies(&row, "w1-img", &b, "dm", &a));
+    }
+
+    /// A wire pin of "" is absent: the message verifies as v2 and its row holds no pin.
+    #[test]
+    fn w1_an_empty_pin_is_stored_as_none() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("push.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let (author, me) = (kp(207), kp(208));
+        let (a, m) = (author.peer_id(), me.peer_id());
+
+        let x = SignedExtras { mid: Some("w1-dm-empty"), order_us: Some(1_000_000), blob_pin: Some(""), ..SignedExtras::default() };
+        assert_eq!(signature_version(&x), 2, "an empty pin is absent");
+        let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "dm", &m, &a, 1_000, &x, "hi");
+        let dm = DirectMessagePayload {
+            text: "hi".into(), ts: 1_000, sig, pk, mid: Some("w1-dm-empty".into()), reply_to: None, file_id: None,
+            link_preview: None, convo: None, order_us: Some(1_000_000), album: None, rd: None,
+            blob_pin: Some(Box::new(String::new())), msg_ext: None,
+        };
+        assert!(handle_direct_message(&a, &a, &m, "m-dev", dm, &path, &pass).is_some());
+        assert_eq!(store.get_dm_message_sig_row("w1-dm-empty").expect("the DM lands").blob_pin, None, "push DM");
+
+        crate::node::resolver::clear_all();
+    }
+
+    /// The caption of an offline image promotes the header's sentinel row only when it
+    /// binds the pin and map that row holds: a caption signed over another pin is
+    /// another version of the message and leaves the row as it was.
+    #[test]
+    fn w1_a_caption_with_another_pin_never_promotes_the_sentinel() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("push.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let (alice, bob) = (kp(209), kp(210));
+        let (a, b) = (alice.peer_id(), bob.peer_id());
+        let (held_pin, other_pin, f) = (pin(), "0d".repeat(32), fid());
+        let sentinel = format!("[file:{f}]");
+        let x = SignedExtras { mid: Some("w1-cap"), file_id: Some(&f), order_us: Some(2_000_000), blob_pin: Some(&held_pin), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 2_000, &x, &sentinel);
+        let header = FileHeaderPayload { held_ref: None,
+            fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
+            img: true, w: None, h: None, mid: Some("w1-cap".into()), sid: None, cid: None, ts: 2_000, sig, pk,
+            aes_key: None, aes_nonce: None, target: None, vthumb: None,
+            order_us: Some(2_000_000), album: None, inline_bytes: None, thumb: None, voice: false, author: None,
+            sha256: None, meta_dev: None, blob_pin: Some(Box::new(held_pin.clone())), msg_ext: None,
+        };
+        persist_inline_image(&b, &a, &header, &sentinel, &path, &pass);
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        assert_eq!(store.get_dm_message_sig_row("w1-cap").expect("the sentinel row").text, sentinel);
+
+        let caption = |p: &str| {
+            let x = SignedExtras { blob_pin: Some(p), ..x };
+            let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 2_000, &x, "the caption");
+            DirectMessagePayload {
+                text: "the caption".into(), ts: 2_000, sig, pk, mid: Some("w1-cap".into()), reply_to: None,
+                file_id: Some(f.clone()), link_preview: None, convo: None, order_us: Some(2_000_000), album: None, rd: None,
+                blob_pin: Some(Box::new(p.to_owned())), msg_ext: None,
+            }
+        };
+        let _ = handle_direct_message(&b, &b, &a, "a-dev", caption(&other_pin), &path, &pass);
+        let row = store.get_dm_message_sig_row("w1-cap").unwrap();
+        assert_eq!(row.text, sentinel, "a caption binding another pin never promotes the sentinel");
+        assert!(row_verifies(&row, "w1-cap", &b, "dm", &a), "the row still verifies under its own fields");
+
+        let _ = handle_direct_message(&b, &b, &a, "a-dev", caption(&held_pin), &path, &pass);
+        let row = store.get_dm_message_sig_row("w1-cap").unwrap();
+        assert_eq!(row.text, "the caption", "the caption binding the row's pin promotes it");
+        assert!(row_verifies(&row, "w1-cap", &b, "dm", &a));
+        crate::node::resolver::clear_all();
+    }
+}
+
+// e15-sec242: a held DM row takes a copy's signature only when the copy names every field it holds.
+#[cfg(test)]
+mod sec242_fetch_tests {
+    use super::*;
+    use crate::identity::native_identity::NativeKeypair;
+    use crate::node::crypto_handler::{sign_message_versioned, verify_message_signature_v2, PkCache, SignedExtras};
+
+    fn kp(seed: u8) -> NativeKeypair {
+        NativeKeypair::from_secret_bytes(&[seed; 32])
+    }
+
+    fn pk_b64(k: &NativeKeypair) -> String {
+        base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf())
+    }
+
+    /// Whether `row` verifies under its own fields, as a re-serve or a proof check reads it.
+    fn row_verifies(row: &crate::storage::messages::MessageSigRow, mid: &str, signer: &str, ctx: &str) -> bool {
+        let lp = row.link_preview.as_ref().map(crate::node::crypto_handler::link_preview_digest);
+        let x = SignedExtras {
+            mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(), order_us: row.order_us,
+            lp_digest: lp.as_deref(), album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
+        };
+        verify_message_signature_v2(signer, row.signature.as_deref(), row.public_key.as_deref(), "dm", ctx,
+            row.edited_at.unwrap_or(row.timestamp), &x, &row.text, &mut PkCache::new())
+    }
+
+    /// The push fetch twin of the sync arms: a caption promotes an offline image's
+    /// sentinel row only when it names the row's date, reply, file, stamp and album. A
+    /// caption naming any other is another version of the message and leaves the row
+    /// verifying as it was; the honest caption (its empty reply slot read as none, as
+    /// the signature reads it) still promotes it.
+    #[test]
+    fn a_caption_naming_another_file_or_stamp_never_promotes_the_sentinel() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("push.db").to_string_lossy().into_owned();
+        let pass = "ab".repeat(32);
+        let (alice, bob) = (kp(242), kp(243));
+        let (a, b) = (alice.peer_id(), bob.peer_id());
+        let (f, other_f) = ("f1".repeat(32), "f2".repeat(32));
+        let (album, other_album) = ("1e4f0c2a-0000-4000-8000-00000000a242", "1e4f0c2a-0000-4000-8000-00000000b242");
+        let sentinel = format!("[file:{f}]");
+        let x = SignedExtras { mid: Some("s242-cap"), file_id: Some(&f), order_us: Some(2_000_000), album: Some(album), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, 2_000, &x, &sentinel);
+        let header = FileHeaderPayload { held_ref: None,
+            fid: f.clone(), name: "p.webp".into(), ext: "webp".into(), mime: "image/webp".into(), size: 10, chunks: 0,
+            img: true, w: None, h: None, mid: Some("s242-cap".into()), sid: None, cid: None, ts: 2_000, sig, pk,
+            aes_key: None, aes_nonce: None, target: None, vthumb: None,
+            order_us: Some(2_000_000), album: Some(album.into()), inline_bytes: None, thumb: None, voice: false, author: None,
+            sha256: None, meta_dev: None, blob_pin: None, msg_ext: None,
+        };
+        persist_inline_image(&b, &a, &header, &sentinel, &path, &pass);
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let held = store.get_dm_message_sig_row("s242-cap").expect("the sentinel row");
+        assert_eq!(held.text, sentinel);
+        assert!(row_verifies(&held, "s242-cap", &b, &a), "precondition: the sentinel row verifies");
+
+        // (what differs, ts, reply_to, file_id, order_us, album)
+        type Case<'a> = (&'a str, i64, Option<&'a str>, Option<&'a str>, Option<i64>, Option<&'a str>);
+        let caption = |(_, ts, reply_to, file_id, order_us, album): Case| {
+            let x = SignedExtras { mid: Some("s242-cap"), reply_to, file_id, order_us, album, ..SignedExtras::default() };
+            let (sig, pk) = sign_message_versioned(&bob, &pk_b64(&bob), "dm", &a, &b, ts, &x, "the caption");
+            DirectMessagePayload {
+                text: "the caption".into(), ts, sig, pk, mid: Some("s242-cap".into()), reply_to: reply_to.map(Into::into),
+                file_id: file_id.map(Into::into), link_preview: None, convo: None, order_us, album: album.map(Into::into), rd: None,
+                blob_pin: None, msg_ext: None,
+            }
+        };
+        let honest: Case = ("nothing", 2_000, Some(""), Some(&f), Some(2_000_000), Some(album));
+        let cases: [Case; 8] = [
+            ("date", 2_001, None, Some(&f), Some(2_000_000), Some(album)),
+            ("reply", 2_000, Some("s242-parent"), Some(&f), Some(2_000_000), Some(album)),
+            ("file", 2_000, None, Some(&other_f), Some(2_000_000), Some(album)),
+            ("file dropped", 2_000, None, None, Some(2_000_000), Some(album)),
+            ("stamp", 2_000, None, Some(&f), Some(2_000_001), Some(album)),
+            ("stamp dropped", 2_000, None, Some(&f), None, Some(album)),
+            ("album", 2_000, None, Some(&f), Some(2_000_000), Some(other_album)),
+            ("album dropped", 2_000, None, Some(&f), Some(2_000_000), None),
+        ];
+        for case in cases {
+            let _ = handle_direct_message(&b, &b, &a, "a-dev", caption(case), &path, &pass);
+            let row = store.get_dm_message_sig_row("s242-cap").unwrap();
+            assert_eq!(row.text, sentinel, "{}: a caption naming another promoted the sentinel", case.0);
+            assert_eq!(row.signature, held.signature, "{}: the row kept its signature", case.0);
+            assert!(row_verifies(&row, "s242-cap", &b, &a), "{}: the row still verifies under its own fields", case.0);
+        }
+
+        let _ = handle_direct_message(&b, &b, &a, "a-dev", caption(honest), &path, &pass);
+        let row = store.get_dm_message_sig_row("s242-cap").unwrap();
+        assert_eq!(row.text, "the caption", "the honest caption promotes the sentinel");
+        assert!(row_verifies(&row, "s242-cap", &b, &a));
+        crate::node::resolver::clear_all();
+    }
+
+    fn setup(tag: &str) -> (crate::test_tmp::TestDir, String, String, NativeKeypair, String, String) {
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join(format!("{tag}.db")).to_string_lossy().into_owned();
+        let (us, author) = (kp(246), kp(247));
+        let (a, b) = (us.peer_id(), author.peer_id());
+        (tmp, path, "ab".repeat(32), author, a, b)
+    }
+
+    /// A held DM by `author` in its conversation with `a`, posted at `ts` with `text`.
+    fn held(store: &crate::storage::MessageStore, author: &NativeKeypair, a: &str, b: &str, mid: &str, ts: i64, text: &str) {
+        let x = SignedExtras { mid: Some(mid), order_us: Some(2_000_000), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(author, &pk_b64(author), "dm", a, b, ts, &x, text);
+        store.insert(b, text, false, ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None, Some(2_000_000), None, crate::storage::messages::RowV4::NONE).unwrap();
+        assert!(row_verifies(&store.get_dm_message_sig_row(mid).unwrap(), mid, b, a), "precondition");
+    }
+
+    fn card(title: &str) -> LinkPreviewRef {
+        serde_json::from_value(serde_json::json!({ "url": "https://example.com/r", "title": title, "domain": "example.com" })).unwrap()
+    }
+
+    /// A pushed card verifies over the date the row holds, never the frame's: one signed
+    /// over another date never lands, the author's lands whatever date the frame names.
+    #[test]
+    fn sec242_a_pushed_card_signed_over_another_date_never_lands() {
+        let _g = crate::node::resolver::test_lock();
+        let (_tmp, path, pass, author, a, b) = setup("card");
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        held(&store, &author, &a, &b, "rv-card", 2_000, "words");
+        let lp = card("r");
+        let d = crate::node::crypto_handler::link_preview_digest(&lp);
+        let x = SignedExtras { mid: Some("rv-card"), order_us: Some(2_000_000), lp_digest: Some(&d), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "dm", &a, &b, 2_500, &x, "words");
+        let _ = handle_link_preview_set(&b, &a, "rv-card".into(), Some(Box::new(lp.clone())), 2_500, sig, pk, crate::node::types::now_ms(), &path, &pass);
+        let row = store.get_dm_message_sig_row("rv-card").unwrap();
+        assert!(row_verifies(&row, "rv-card", &b, &a), "a pushed card signed over another date left the row verifying under none of its fields (card {:?})", row.link_preview.map(|c| c.title));
+
+        let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "dm", &a, &b, 2_000, &x, "words");
+        let _ = handle_link_preview_set(&b, &a, "rv-card".into(), Some(Box::new(lp.clone())), 2_500, sig, pk, crate::node::types::now_ms(), &path, &pass);
+        let row = store.get_dm_message_sig_row("rv-card").unwrap();
+        assert_eq!(row.link_preview.as_ref(), Some(&lp), "the author's card over the row's date lands under a frame naming another");
+        assert!(row_verifies(&row, "rv-card", &b, &a));
+        crate::node::resolver::clear_all();
+    }
+
+    /// A pushed edit with the row's own words stamps `edited_at` only on a row that
+    /// already holds that edit's signature (a drained edit); on any other row the
+    /// stamp would leave it verifying under none of its fields.
+    #[test]
+    fn sec242_a_pushed_same_words_edit_never_breaks_the_row() {
+        let _g = crate::node::resolver::test_lock();
+        let (_tmp, path, pass, author, a, b) = setup("edit");
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        held(&store, &author, &a, &b, "rv-edit", 2_000, "words");
+        let x = SignedExtras { mid: Some("rv-edit"), order_us: Some(2_000_000), ..SignedExtras::default() };
+        let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "dm", &a, &b, 2_700, &x, "words");
+        let _ = handle_edit_message(&b, &a, "rv-edit".into(), "words".into(), 2_700, sig, pk, &path, &pass);
+        let row = store.get_dm_message_sig_row("rv-edit").unwrap();
+        assert!(row_verifies(&row, "rv-edit", &b, &a), "a same-words pushed edit left the row verifying under none of its fields (edited_at {:?})", row.edited_at);
+
+        // The drained shape: the row came as the edit itself (its date, its signature).
+        held(&store, &author, &a, &b, "rv-drained", 2_700, "words");
+        let x = SignedExtras { mid: Some("rv-drained"), ..x };
+        let (sig, pk) = sign_message_versioned(&author, &pk_b64(&author), "dm", &a, &b, 2_700, &x, "words");
+        let _ = handle_edit_message(&b, &a, "rv-drained".into(), "words".into(), 2_700, sig, pk, &path, &pass);
+        let row = store.get_dm_message_sig_row("rv-drained").unwrap();
+        assert_eq!(row.edited_at, Some(2_700), "the drained edit shows as edited");
+        assert!(row_verifies(&row, "rv-drained", &b, &a));
+        crate::node::resolver::clear_all();
+    }
 }

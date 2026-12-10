@@ -399,6 +399,13 @@ fn export_copy(from: &Path, to: &Path, passphrase: &str) -> Result<(), String> {
     .map_err(|e| format!("copy export: {e}"))
 }
 
+/// A kept copy may be older than its records of channels held whole from their start:
+/// they go, as from every other copy (`MessageStore::scrub_device_secrets`).
+fn forget_known(db: &Path, passphrase: &str) -> Result<(), String> {
+    let store = crate::storage::MessageStore::open(db.to_str().ok_or("Invalid path encoding")?, passphrase)?;
+    store.forget_every_channel_known()
+}
+
 /// Sets the unreadable database aside in a new `unreadable-<day>` folder and puts a
 /// database this identity opens in its place: a kept copy when one opens, else a new one.
 /// Refuses, moving nothing, while another start-up step is unfinished or a file is held.
@@ -439,7 +446,7 @@ pub(crate) fn repair_at(root: &Path, passphrase: &str, device: &str, now: i64) -
     if REPAIR_CRASH.with(std::cell::Cell::get) {
         return Err("injected: the process died".into());
     }
-    let restored = copy.as_ref().is_some_and(|c| match export_copy(c, &db, passphrase) {
+    let restored = copy.as_ref().is_some_and(|c| match export_copy(c, &db, passphrase).and_then(|()| forget_known(&db, passphrase)) {
         Ok(()) => true,
         Err(e) => {
             hollow_log!("[HOLLOW-REPAIR] A kept copy opened but did not copy: {e}");
@@ -2080,6 +2087,28 @@ mod tests {
         assert_eq!(who(&root.join(&out.folder), 0x39).unwrap(), "a stranger's");
         assert!(root.join("files").join("f2.webp").exists(), "the restored copy may hold these files' keys");
         assert_eq!(who(&root.join(".replaced"), 0x38).unwrap(), "ours, kept", "the kept copy itself is never changed");
+    }
+
+    /// A kept copy may be older than its records of channels held whole from their start:
+    /// they go, as from every other copy (`scrub_device_secrets`), and its rows stay.
+    #[test]
+    fn a_repaired_database_carries_no_known_rows() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        root_with(&root, 0x38, 0x39, "a stranger's");
+        db_in(&root.join(".replaced"), 0x38, "ours, kept");
+        {
+            let kept = MessageStore::open(root.join(".replaced").join("messages.db").to_str().unwrap(), &pass_of(0x38)).unwrap();
+            kept.confirm_channel_start("srv", "ch", &["a".into(), "b".into()], None, 1).unwrap();
+            assert!(kept.channel_start_confirmed("srv", "ch"), "precondition");
+        }
+
+        let out = repair_at(&root, &pass_of(0x38), "dev", DAY).unwrap();
+
+        assert!(out.restored);
+        let store = MessageStore::open(root.join("messages.db").to_str().unwrap(), &pass_of(0x38)).unwrap();
+        assert!(!store.channel_start_confirmed("srv", "ch"), "a repaired database still says it holds a channel whole");
+        assert_eq!(store.load_setting("who").unwrap().as_deref(), Some("ours, kept"));
     }
 
     #[test]

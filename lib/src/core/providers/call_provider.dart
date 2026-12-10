@@ -414,6 +414,9 @@ class CallNotifier extends Notifier<CallState> {
             kEnhanceStrengthDefault);
     _voiceService!.enhanceDynamic =
         ref.read(voiceEnhanceDynamicProvider).valueOrNull ?? true;
+    // Loading these hands the input threshold to the capture processor.
+    ref.read(inputThresholdEnabledProvider);
+    ref.read(inputThresholdDbProvider);
     _voiceService!.noiseSuppressAi =
         ref.read(noiseSuppressAiProvider).valueOrNull ?? kNoiseSuppressAiDefault;
     _voiceService!.noiseSuppressEngine = noiseSuppressEngineToNative(
@@ -573,6 +576,35 @@ class CallNotifier extends Notifier<CallState> {
     return true;
   }
 
+  /// The call's receiver of the peer's share audio, while it holds the shared
+  /// `onScreenAudioReceived` slot (a voice channel sets the same slot).
+  void Function(String peerId, Uint8List data)? _shareAudioRx;
+
+  @visibleForTesting
+  void Function(String peerId, Uint8List data)? get debugShareAudioRx =>
+      _shareAudioRx;
+
+  @visibleForTesting
+  void debugListenForShareAudio() => _listenForShareAudio();
+
+  void _listenForShareAudio() {
+    final webrtc = ref.read(webRtcProvider.notifier).service;
+    final rx = _shareAudioRx = (fromPeer, data) async {
+      if (!acceptsShareAudioFrom(fromPeer)) return;
+      if (_screenAudioRenderer == null) {
+        _screenAudioRenderer = ScreenAudioReceiver.forPlatform();
+        final ok = await _screenAudioRenderer!.start();
+        if (!ok) {
+          _screenAudioRenderer = null;
+          return;
+        }
+        ShareAudioLevel.attach(_screenAudioRenderer!);
+      }
+      _screenAudioRenderer?.pushPacket(data);
+    };
+    webrtc.onScreenAudioReceived = rx;
+  }
+
   void _wireCallbacks() {
     _voiceService!.isCallLive = () => state.status != CallStatus.idle;
     _voiceService!.onMicResent =
@@ -653,22 +685,7 @@ class CallNotifier extends Notifier<CallState> {
         _voiceService!.pollInterval = ref.read(voicePollIntervalProvider);
         _voiceService!.startVad();
 
-        {
-          final webrtc = ref.read(webRtcProvider.notifier).service;
-          webrtc.onScreenAudioReceived = (fromPeer, data) async {
-            if (!acceptsShareAudioFrom(fromPeer)) return;
-            if (_screenAudioRenderer == null) {
-              _screenAudioRenderer = ScreenAudioReceiver.forPlatform();
-              final ok = await _screenAudioRenderer!.start();
-              if (!ok) {
-                _screenAudioRenderer = null;
-                return;
-              }
-              ShareAudioLevel.attach(_screenAudioRenderer!);
-            }
-            _screenAudioRenderer?.pushPacket(data);
-          };
-        }
+        _listenForShareAudio();
 
         // Both sides auto-enable the camera once audio is up; a side without a
         // camera sees toggleVideo() no-op and stays audio-only. The mid-call
@@ -1762,7 +1779,7 @@ class CallNotifier extends Notifier<CallState> {
 
       // Freeze the mic servo so speaker bleed can't re-calibrate the trim.
       if (shareAudio) {
-        ShareAudioLevel.setSendingShareAudio(true);
+        ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.dmCall, true);
       }
 
       _sendSignal(peerId, 'screen_state',
@@ -1778,7 +1795,7 @@ class CallNotifier extends Notifier<CallState> {
       _callLog('[HOLLOW-CALL] Failed to start screen share: $e');
       // Read before the teardown, which moves the share generation on.
       final ended = lost();
-      ShareAudioLevel.setSendingShareAudio(false);
+      ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.dmCall, false);
       await _disarmVoiceRedirect();
       await _teardownDmShareCapture();
       state = state.copyWith(
@@ -2128,7 +2145,7 @@ class CallNotifier extends Notifier<CallState> {
     if (state.isScreenSharing) {
       SoundService.instance.play(HollowSound.leaveStream, duringCall: true);
     }
-    ShareAudioLevel.setSendingShareAudio(false);
+    ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.dmCall, false);
     _dmPeerWantsShare = false;
     _dmViewerWidth = 0;
     _dmViewerHeight = 0;
@@ -3214,9 +3231,14 @@ class CallNotifier extends Notifier<CallState> {
       await _screenAudioRenderer!.stop();
       _screenAudioRenderer = null;
     }
-    ShareAudioLevel.setSendingShareAudio(false);
+    ShareAudioLevel.setSendingShareAudio(ShareAudioOwner.dmCall, false);
+    final rx = _shareAudioRx;
+    _shareAudioRx = null;
     try {
-      ref.read(webRtcProvider.notifier).service.onScreenAudioReceived = null;
+      ref
+          .read(webRtcProvider.notifier)
+          .service
+          .releaseScreenAudioReceived(rx);
     } catch (_) {}
     // Phase 6.25: Dispose screen share services to prevent GPU/memory leaks.
     await _takeOutgoingScreenShare()?.close();

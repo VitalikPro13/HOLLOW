@@ -1,5 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -90,6 +93,88 @@ bool proofFieldsWellFormed({
       fits(fileId, _signedIdShape) &&
       fits(lpDigest, _previewDigestShape) &&
       fits(album, _albumIdShape);
+}
+
+final _hex64 = RegExp(r'^[0-9a-f]{64}$');
+final _extName = RegExp(r'^[a-z0-9_]{1,32}$');
+const _reservedExtNames = {
+  'album', 'blob', 'file_id', 'lp', 'mid', 'order_us', 'reply_to', //
+};
+
+/// The v4 extras digest, as Rust's `crypto_handler::extras_digest` builds it:
+/// SHA-256 over each present (name, value) pair, sorted by name, every name and
+/// value prefixed by its UTF-8 length as a little-endian u64. `null` when the
+/// pin or the map has a shape no signer or verifier accepts; a map is judged as
+/// given (order and duplicates included), never re-sorted.
+@visibleForTesting
+String? proofExtrasDigestV4({
+  required String messageId,
+  required String replyTo,
+  required String fileId,
+  required String orderUs,
+  required String lpDigest,
+  required String album,
+  required String blobPin,
+  required List<List<String>> ext,
+}) {
+  if (blobPin.isNotEmpty &&
+      (!_hex64.hasMatch(blobPin) ||
+          messageId.isEmpty ||
+          !_hex64.hasMatch(fileId))) {
+    return null;
+  }
+  if (ext.length > 16) return null;
+  for (var i = 0; i < ext.length; i++) {
+    if (ext[i].length != 2) return null;
+    final (name, value) = (ext[i][0], ext[i][1]);
+    final valueBytes = utf8.encode(value).length;
+    if (!_extName.hasMatch(name) ||
+        _reservedExtNames.contains(name) ||
+        valueBytes < 1 ||
+        valueBytes > 1024) {
+      return null;
+    }
+    if (i > 0 && ext[i - 1][0].compareTo(name) >= 0) return null;
+  }
+  final pairs = <List<String>>[
+    if (album.isNotEmpty) ['album', album],
+    if (blobPin.isNotEmpty) ['blob', blobPin],
+    if (fileId.isNotEmpty) ['file_id', fileId],
+    if (lpDigest.isNotEmpty) ['lp', lpDigest],
+    if (orderUs.isNotEmpty) ['order_us', orderUs],
+    if (replyTo.isNotEmpty) ['reply_to', replyTo],
+    ...ext,
+  ]..sort((a, b) => a[0].compareTo(b[0]));
+  final out = BytesBuilder();
+  void put(String field) {
+    final bytes = utf8.encode(field);
+    out.add((ByteData(8)..setUint64(0, bytes.length, Endian.little))
+        .buffer
+        .asUint8List());
+    out.add(bytes);
+  }
+  for (final pair in pairs) {
+    put(pair[0]);
+    put(pair[1]);
+  }
+  return sha256.convert(out.toBytes()).toString();
+}
+
+/// Rust's `MAX_MESSAGE_BYTES`: every signer and verifier drops a body over it.
+const _maxMessageBytes = 64 * 1024;
+
+/// Whether a message body fits the limit Rust holds it to: the text's UTF-8 bytes
+/// plus, for a v4 message, every extension name and value. A proof Rust would
+/// refuse never verifies here either.
+@visibleForTesting
+bool proofBodyFits(String text, List<List<String>> ext) {
+  var bytes = utf8.encode(text).length;
+  for (final pair in ext) {
+    for (final field in pair) {
+      bytes += utf8.encode(field).length;
+    }
+  }
+  return bytes <= _maxMessageBytes;
 }
 
 /// Verify a proof: paste or import a proof JSON and check it with the same
@@ -235,11 +320,43 @@ class VerifyProofSectionState extends State<VerifyProofSection> {
         fail('Invalid message fields in the proof.');
         return;
       }
-      final fields = '${_canonicalMsgType(contextType)}:$contextId:$peerId:'
-          '$timestampMs:${messageId ?? ''}:$replyTo:$fileId:$orderUs:$lpDigest';
-      final reconstructed = album.isEmpty
-          ? 'hollow-msg2:$fields:$text'
-          : 'hollow-msg3:$fields:$album:$text';
+      final blobPin = message['blob_pin'] as String? ?? '';
+      final ext = <List<String>>[];
+      for (final pair in message['ext'] as List? ?? const []) {
+        if (pair is! List || pair.any((v) => v is! String)) {
+          fail('Invalid message fields in the proof.');
+          return;
+        }
+        ext.add(pair.cast<String>());
+      }
+      if (!proofBodyFits(text, ext)) {
+        fail('Invalid message fields in the proof.');
+        return;
+      }
+      final head = '${_canonicalMsgType(contextType)}:$contextId:$peerId:'
+          '$timestampMs:${messageId ?? ''}';
+      final String reconstructed;
+      if (blobPin.isNotEmpty || ext.isNotEmpty) {
+        final digest = proofExtrasDigestV4(
+            messageId: messageId ?? '',
+            replyTo: replyTo,
+            fileId: fileId,
+            orderUs: orderUs,
+            lpDigest: lpDigest,
+            album: album,
+            blobPin: blobPin,
+            ext: ext);
+        if (digest == null) {
+          fail('Invalid message fields in the proof.');
+          return;
+        }
+        reconstructed = 'hollow-msg4:$head:$digest:$text';
+      } else {
+        final fields = '$head:$replyTo:$fileId:$orderUs:$lpDigest';
+        reconstructed = album.isEmpty
+            ? 'hollow-msg2:$fields:$text'
+            : 'hollow-msg3:$fields:$album:$text';
+      }
       if (reconstructed != canonicalPayload) {
         fail('The message fields do not match the signed payload, so the '
             'proof may have been tampered with.\n\n'

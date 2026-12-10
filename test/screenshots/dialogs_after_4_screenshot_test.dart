@@ -15,6 +15,7 @@ import 'package:hollow/src/core/models/pending_join_info.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/avatar_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
@@ -26,6 +27,7 @@ import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/services/image_pick.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/emotes.dart';
+import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
@@ -309,6 +311,7 @@ void main() {
   final pinner = [
     myPermissionsProvider('s1')
         .overrideWith((ref) async => Permission.manageChannels),
+    pinnedReadProvider.overrideWithValue((sid, cid) async => (rows: pins, notShown: <String>{})),
   ];
   testWidgets('pinned desktop', (t) async {
     await pumpHost(t, _desk, extra: pinner);
@@ -316,7 +319,6 @@ void main() {
         serverId: 's1',
         channelId: 'c1',
         pinnedIds: const ['p1', 'p2', 'p-old', 'p-older'],
-        messages: pins,
         preview: (m) => m.text,
         onJump: (_) {});
     await settle(t);
@@ -335,7 +337,6 @@ void main() {
         serverId: 's1',
         channelId: 'c1',
         pinnedIds: const ['p1', 'p2', 'p-old'],
-        messages: pins,
         preview: (m) => m.text,
         onJump: (_) {},
         touch: true);
@@ -450,6 +451,51 @@ void main() {
     await tap(t, 'Delete server');
     await capture(t, 'server_delete_confirm_phone');
   });
+
+  // T5b fix round (F6): the pins panel's states on a device with a history window.
+  ChannelChatMessage pinRow(String id, String text, int hoursAgo) => ChannelChatMessage(
+      senderId: _ada,
+      text: text,
+      isMe: false,
+      messageId: id,
+      timestamp: DateTime.now().subtract(Duration(hours: hoursAgo)));
+  List<Override> pinsPanel(List<ChannelChatMessage> rows, Set<String> notShown) => [
+        peekWindowedProvider.overrideWithValue(() => true),
+        pinsSendProvider.overrideWithValue((sid, cid, request, page) async {}),
+        peekCloseProvider.overrideWithValue((sid, cid) async {}),
+        pinnedReadProvider.overrideWithValue((sid, cid) async => (rows: rows, notShown: notShown)),
+      ];
+  Future<void> openPins(WidgetTester t, List<String> ids, {network_api.PeekEndFfi? end, List<String> missing = const []}) async {
+    final peek = hostRef.read(channelPeekProvider.notifier)..paneOpened('s1', 'c1');
+    showPinnedMessages(host, serverId: 's1', channelId: 'c1', pinnedIds: ids, preview: (m) => m.text, onJump: (_) {},
+        touch: MediaQuery.sizeOf(host).width < 600);
+    await settle(t);
+    if (end == null) return;
+    peek.onPinnedPage(network_api.NetworkEvent.channelPinnedPage(
+      serverId: 's1', channelId: 'c1', request: 1, rows: const [], missing: missing, end: end, retryMs: 0,
+    ) as network_api.NetworkEvent_ChannelPinnedPage);
+  }
+  final held3 = [pinRow('h1', 'Meeting notes are in the shared folder.', 3), pinRow('h2', 'Rules: be kind, no spoilers.', 30), pinRow('h3', 'Welcome! Say hi in general.', 300)];
+  // Still asking: shot, then dropped so no safety timer outlives the test.
+  for (final (name, ids, rows) in [('pins_empty', const <String>[], const <ChannelChatMessage>[]), ('pins_loading', const ['h1', 'h2', 'h3', 'far1'], held3)]) {
+    for (final (size, tag) in [(_desk, 'desktop'), (_phone, 'phone')]) {
+      testWidgets('$name $tag', (t) async {
+        await pumpHost(t, size, extra: pinsPanel(rows, const {}));
+        await openPins(t, ids);
+        await settle(t);
+        await capture(t, '${name}_$tag');
+        hostRef.read(channelPeekProvider.notifier).drop('s1', 'c1');
+      });
+    }
+  }
+  both('pins_nobody', (t) => openPins(t, const ['h1', 'h2', 'h3', 'far1', 'far2'], end: network_api.PeekEndFfi.nobody, missing: const ['far1', 'far2']),
+      extra: pinsPanel(held3, const {}));
+  final forty = [for (var i = 0; i < 40; i++) 'p$i'];
+  both('pins_forty_stacked', (t) => openPins(t, forty, end: network_api.PeekEndFfi.nobody, missing: [for (var i = 3; i < 8; i++) 'p$i']),
+      extra: pinsPanel([pinRow('p0', 'Meeting notes are in the shared folder.', 3), pinRow('p1', 'Rules: be kind, no spoilers.', 30)], const {'p2'}));
+  both('pins_forty_done', (t) => openPins(t, forty, end: network_api.PeekEndFfi.done, missing: [for (var i = 3; i < 8; i++) 'p$i']),
+      extra: pinsPanel([pinRow('p0', 'Meeting notes are in the shared folder.', 3), pinRow('p1', 'Rules: be kind, no spoilers.', 30)], const {'p2'}));
+
 }
 
 const _png =

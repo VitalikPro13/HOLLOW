@@ -69,6 +69,10 @@ pub(crate) struct ReplyExt {
     /// themselves ride the digest sync.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub witness_rec: Vec<String>,
+    /// The owner's own word, in its answer to a join, on whether the server is 18+ in its
+    /// fold (HOL-SEC-285); a joiner reads it only from the anchored owner's devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adult: Option<bool>,
 }
 
 impl AskExt {

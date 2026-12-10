@@ -4,6 +4,7 @@ import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
@@ -85,6 +86,7 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
           channelCount: s.channelCount,
           isNsfw: s.isNsfw,
           heldOut: s.heldOut,
+          restoring: s.restoring,
         );
         (_shown(s.serverId, isNsfw: s.isNsfw) ? map : unlisted)[s.serverId] = info;
       }
@@ -121,6 +123,7 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
       channelCount: existing?.channelCount ?? 1, // #general
       isNsfw: existing?.isNsfw ?? false,
       heldOut: existing?.heldOut ?? false,
+      restoring: existing?.restoring ?? false,
     );
     state = updated;
     // Correct the counts (and name) from the DB without blocking the insert.
@@ -142,6 +145,7 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
         channelCount: match.channelCount,
         isNsfw: match.isNsfw,
         heldOut: match.heldOut,
+        restoring: match.restoring,
       );
       state = updated;
     } catch (_) {
@@ -169,6 +173,12 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
         final ids = Set.of(_dirty);
         _dirty.clear();
         try {
+          // A phone reads the hidden set with the list: a server Rust lists once it
+          // knows what it is (a settle) is otherwise filed under the stale set until
+          // the next AgeGateChanged. The hold is kept as it is.
+          if (ref.read(ageGateModeProvider) != AgeGateMode.desktop) {
+            await ref.read(ageGateProvider.notifier).load();
+          }
           final servers = await crdt_api.getJoinedServers();
           _applyUpdates(ids, servers);
         } catch (e) {
@@ -196,6 +206,7 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
         channelCount: match.channelCount,
         isNsfw: match.isNsfw,
         heldOut: match.heldOut,
+        restoring: match.restoring,
       );
       (_shown(serverId, isNsfw: match.isNsfw) ? listed : unlisted)[serverId] =
           info;
@@ -238,6 +249,17 @@ final keptServersProvider = Provider<Map<String, ServerInfo>>((ref) {
 /// Dart): the server then says we may no longer be a member and offers Leave.
 final serverHeldOutProvider = Provider.family<bool, String>((ref, serverId) =>
     ref.watch(keptServersProvider.select((m) => m[serverId]?.heldOut ?? false)));
+
+/// Whether we wait to learn if we are still a member of [serverId] while its
+/// owner's restore holds our seat (Rust decides, HOL-SEC-286).
+final serverRestoringProvider = Provider.family<bool, String>((ref, serverId) =>
+    ref.watch(keptServersProvider.select((m) => m[serverId]?.restoring ?? false)));
+
+/// Whether [serverId] shows no channels, members or invites: held out or
+/// restoring.
+final serverChannelsWithheldProvider = Provider.family<bool, String>(
+    (ref, serverId) => ref.watch(keptServersProvider
+        .select((m) => m[serverId]?.channelsWithheld ?? false)));
 
 /// The phone is holding back a flagged server it would otherwise list.
 final ageHoldHidesServersProvider = Provider<bool>((ref) =>
@@ -409,6 +431,23 @@ final serverNicknamesProvider =
     error: (_, _) => {},
   );
 });
+
+/// A person's name inside a server, as its member list shows it.
+extension ServerNameRef on WidgetRef {
+  /// [master] as [serverId] names them: their server nickname, else the local
+  /// nickname, profile name or short id. Watches all of those, so a rename
+  /// shows at once (#184). A meeting (`conf:`) has no member list to ask.
+  String serverName(String serverId, String master) {
+    final nickname = serverId.startsWith('conf:')
+        ? ''
+        : watch(serverNicknamesProvider(serverId)
+                .select((m) => m[master])) ??
+            '';
+    watch(localNicknameProvider.select((m) => m[master]));
+    final profile = watch(profileProvider.select((p) => p[master]));
+    return serverDisplayNameForPeer(profile, master, nickname: nickname);
+  }
+}
 
 /// Memoized set of display names for all members in a server, used by
 /// MessageText for @mention highlighting. Computed once per server.

@@ -9,8 +9,8 @@ import 'package:hollow/src/ui/dialogs/age_gate_dialogs.dart';
 import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/room_provider.dart';
+import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -24,7 +24,6 @@ import 'package:hollow/src/ui/dialogs/relay_switch_dialog.dart';
 import 'package:hollow/src/ui/mobile/mobile_conferences_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:hollow/src/core/shop_availability.dart';
-import 'package:hollow/src/ui/shell/mobile_nav.dart';
 import 'package:hollow/src/ui/shop/redeem_code_dialog.dart';
 
 /// Receives hollow:// deep links from the OS (browser clicks, other apps) on
@@ -195,17 +194,12 @@ class DeepLinkService {
       confirmLabel: 'Join',
     );
     if (confirmed != true) return;
-    // A phone lists servers on their own tab, not in Chats: land there to see
-    // the join arrive. The desktop shell never reads it.
-    _container?.read(mobileTabProvider.notifier).state = MobileTab.servers;
-
+    if (container == null) return;
     try {
-      await crdt_api.joinServer(
-          serverId: link.id,
-          nsfwConfirmed: false,
-          ownerPin: link.owner,
-          joinKey: link.key);
-      _toast('Joining server...', HollowToastType.info);
+      // A phone lands on its Servers tab, where the join's row shows at once.
+      // The "Joining server..." row on the Servers tab or the strip says so.
+      await joinServerFromInvite(container.read,
+          serverId: link.id, ownerPin: link.owner, joinKey: link.key);
     } catch (e) {
       _toast('Failed to join server: $e', HollowToastType.error);
     }

@@ -21,6 +21,7 @@ class StorageSettingsPage extends StatelessWidget {
       children: [
         const StorageBreakdownView(),
         const StorageDownloadsSection(),
+        const StorageHistorySection(),
         if (desktop)
           const SettingsSection(
             title: 'On this computer',

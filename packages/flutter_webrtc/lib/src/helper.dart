@@ -216,6 +216,11 @@ class Helper {
   static Future<void> setCaptureMuted(bool muted) =>
       NativeAudioManagement.setCaptureMuted(muted);
 
+  /// The manual input threshold (Hollow fork addition, #160); see
+  /// [NativeAudioManagement.setInputGate]. Process-global, live.
+  static Future<void> setInputGate(bool enabled, double thresholdDb) =>
+      NativeAudioManagement.setInputGate(enabled, thresholdDb);
+
   /// Record the PROCESSED capture signal (post AI-NS + full enhance chain —
   /// what a remote peer hears pre-Opus) to a mono 16-bit WAV (Hollow fork
   /// addition, issue #40 mic test). Requires a live capture pipeline (a PC
@@ -239,8 +244,12 @@ class Helper {
     bool dynamicMode = false,
     bool aiNs = false,
     int engine = nsEngineRnnoise,
+    bool inputGate = false,
+    double inputGateDb = -50.0,
   }) =>
       NativeAudioManagement.renderVoiceWav(
+        inputGate: inputGate,
+        inputGateDb: inputGateDb,
         inPath: inPath,
         outPath: outPath,
         gain: gain,

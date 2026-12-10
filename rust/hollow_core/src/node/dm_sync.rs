@@ -1,0 +1,1026 @@
+//! DM catch-up (#90, HOL-SEC-247): the friend and sibling responders, the landing of
+//! their pages, and the asks that compare a conversation's changes.
+//!
+//! A routine ask carries, beside its row gap digest, a CHANGE digest of the rows the
+//! asker holds (`storage::messages::dm_change_keys`). The responder serves the rows of
+//! each day that differs in BOTH directions (the asker is a party to every row), paged by
+//! a (timestamp, message id) cursor, and echoes its entries for those days with the
+//! ask's nonce; gap rows page the same way. A not-ready copy parks its change part until
+//! its keys are fresh. The asker lands every change under its own proof, settles a day a
+//! page applied nothing for, and continues a cut page one continuation at a time.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use super::crypto_handler::{self, check_backfill_signature, BackfillSig, PkCache};
+use super::dm_change_asks::{Book, BookAt, DmChangeAsks, DmSent, Due, Heard, ParkedAnswer, ParkedAsk, Part, DM_PAGES_PER_ASK, DM_SIBLING_COMPARE_MAX};
+use super::types::*;
+use super::{file_handler, message_ops};
+use crate::storage::messages::{StampLimit, StoredMessage, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX, DM_GAP_PAGE_ROWS};
+use crate::storage::MessageStore;
+
+/// What a sibling ask names a conversation it wants nothing more of.
+const NOTHING_NEWER: i64 = i64::MAX;
+
+/// A change-only ask starts its change compare here: before every row.
+fn chain_start() -> RowCursor {
+    RowCursor { ts: i64::MIN, mid: String::new() }
+}
+
+fn cursor_of(ts: i64, mid: Option<&str>) -> RowCursor {
+    RowCursor { ts, mid: mid.unwrap_or_default().to_string() }
+}
+
+/// A cursor names a row we could hold: an empty id (the chain start) or a signed id's
+/// shape. Any other compares nothing.
+fn cursor_ok(c: Option<&RowCursor>) -> bool {
+    c.is_none_or(|c| c.mid.is_empty() || crypto_handler::is_signed_id_shape(&c.mid))
+}
+
+// ── Asks ────────────────────────────────────────────────────────────────────
+//
+// Every store read of an ask runs before or after its book steps, never inside one
+// (review F2): the book is process-global, and the event loop takes it too.
+
+/// Our change digest of a conversation, read before the book is touched.
+enum OurChanges {
+    /// Blocked (review N3) or nothing to compare: no change part.
+    Skip,
+    /// Keys not fresh: the change part is parked (review B1).
+    NotReady,
+    Ready(GapDigest),
+}
+
+fn read_our_changes(store: &MessageStore, convo: &str) -> OurChanges {
+    if super::blocklist::is_blocked(convo) {
+        return OurChanges::Skip;
+    }
+    if !store.dm_change_keys_ready(convo) {
+        return OurChanges::NotReady;
+    }
+    match store.dm_change_ask(convo, super::types::now_ms()).ok().flatten() {
+        Some(ours) => OurChanges::Ready(ours),
+        None => OurChanges::Skip,
+    }
+}
+
+/// The ROUTINE catch-up ask of `convo` to `device`: our anchor and gap digest, and the
+/// change digest when the conversation holds a keyed row and is not blocked. A copy
+/// whose keys are not fresh sends none and parks a change-only ask for when they are
+/// (review B1). What was sent is recorded under a fresh nonce.
+pub(crate) fn dm_sync_request(store: &MessageStore, asks: &mut impl Book, device: &str, convo: &str, multi_device: bool, now: Instant) -> HavenMessage {
+    let (since, gap) = store.dm_sync_anchor(convo, multi_device);
+    // Once a session per device, the whole conversation while the HOL-SEC-300 sweep waits
+    // for a post: a DM page names no ids, and a squat's date says nothing of the real one's.
+    let since = if store.take_mid_reask("dm", convo, "", device, super::types::now_ms()).is_some() { 0 } else { since };
+    if !store.dm_has_keyed_row(convo) {
+        asks.with(|asks| asks.grant_pages(device, DM_PAGES_PER_ASK, now));
+        return HavenMessage::DmSyncRequest {
+            since_timestamp: since, both_directions: multi_device, gap, changes: None, changes_after: None, gap_after: None, ask: None,
+        };
+    }
+    let ours = read_our_changes(store, convo);
+    asks.with(|asks| {
+        asks.grant_pages(device, DM_PAGES_PER_ASK, now);
+        let nonce = asks.next_nonce();
+        let mut rec = DmSent::new(nonce, false, multi_device, now);
+        let gap_sent = gap.clone().map(|mut sent| {
+            asks.apply_settled(device, convo, Part::Gap, &mut sent, gap.as_ref().expect("mapped"), now);
+            sent
+        });
+        rec.our_gap = gap;
+        rec.sent_gap = gap_sent.clone();
+        let changes = change_digest_to_send(asks, ours, device, convo, multi_device, false, now);
+        if let Some((ours, sent)) = &changes {
+            rec.our_changes = Some(ours.clone());
+            rec.sent_changes = Some(sent.clone());
+        }
+        asks.record(device, convo, rec);
+        HavenMessage::DmSyncRequest {
+            since_timestamp: since,
+            both_directions: multi_device,
+            gap: gap_sent,
+            changes: changes.map(|(_, sent)| Box::new(sent)),
+            changes_after: None,
+            gap_after: None,
+            ask: Some(nonce),
+        }
+    })
+}
+
+/// [`dm_sync_request`] on a blocking thread: its digests are store scans the event loop
+/// never runs (review F2). `None` when the store does not open.
+pub(crate) async fn dm_sync_request_off_loop(db_path: &str, db_passphrase: &str, device: &str, convo: &str, multi_device: bool) -> Option<HavenMessage> {
+    let (path, pass, device, convo) = (db_path.to_string(), db_passphrase.to_string(), device.to_string(), convo.to_string());
+    tokio::task::spawn_blocking(move || {
+        let store = MessageStore::lease(&path, &pass).ok()?;
+        Some(dm_sync_request(&store, &mut BookAt(&path), &device, &convo, multi_device, Instant::now()))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Our change digest of `convo` for `device` (true, as sent) from what
+/// [`read_our_changes`] read; a not-ready one parks its change-only ask.
+#[allow(clippy::too_many_arguments)]
+fn change_digest_to_send(asks: &mut DmChangeAsks, ours: OurChanges, device: &str, convo: &str, both: bool, sibling: bool, now: Instant) -> Option<(GapDigest, GapDigest)> {
+    match ours {
+        OurChanges::Skip => None,
+        OurChanges::NotReady => {
+            asks.park_ask(device, convo, ParkedAsk { both, sibling, at: now });
+            None
+        }
+        OurChanges::Ready(ours) => {
+            let mut sent = ours.clone();
+            asks.apply_settled(device, convo, Part::Change, &mut sent, &ours, now);
+            Some((ours, sent))
+        }
+    }
+}
+
+/// The NEXT page of a paged friend answer: no digest, cursor or nonce, nothing recorded
+/// (review S3a).
+pub(crate) fn dm_next_page_request(since: i64, both: bool) -> HavenMessage {
+    HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: both, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }
+}
+
+/// The sibling backfill ask: every held conversation's anchor and gap digest, and the
+/// change digests of the next [`DM_SIBLING_COMPARE_MAX`] keyed conversations in a
+/// rotation (review S4a). One nonce; a record per conversation.
+pub(crate) fn dm_sibling_sync_request(store: &MessageStore, asks: &mut impl Book, device: &str, now: Instant) -> HavenMessage {
+    let convos = store.get_dm_peer_ids();
+    let mut per_convo_since: Vec<(String, i64)> = Vec::with_capacity(convos.len());
+    let mut gaps: HashMap<String, GapDigest> = HashMap::new();
+    let mut keyed: Vec<(String, Option<GapDigest>)> = Vec::new();
+    for convo in &convos {
+        let (since, gap) = store.dm_sync_anchor(convo, true);
+        per_convo_since.push((convo.clone(), since));
+        if !store.dm_has_keyed_row(convo) {
+            if let Some(gap) = gap {
+                gaps.insert(convo.clone(), gap);
+            }
+            continue;
+        }
+        keyed.push((convo.clone(), gap));
+    }
+    let names: Vec<String> = keyed.iter().map(|(c, _)| c.clone()).collect();
+    let (nonce, compared) = asks.with(|asks| {
+        asks.grant_sibling(device, now);
+        (asks.next_nonce(), asks.rotate(&names, DM_SIBLING_COMPARE_MAX))
+    });
+    let ours: Vec<(String, OurChanges)> = compared.into_iter().map(|c| {
+        let o = read_our_changes(store, &c);
+        (c, o)
+    }).collect();
+    let changes = asks.with(|asks| {
+        let mut records: HashMap<String, DmSent> = HashMap::new();
+        for (convo, gap) in keyed {
+            let mut rec = DmSent::new(nonce, true, true, now);
+            if let Some(true_gap) = gap {
+                let mut sent = true_gap.clone();
+                asks.apply_settled(device, &convo, Part::Gap, &mut sent, &true_gap, now);
+                gaps.insert(convo.clone(), sent.clone());
+                rec.sent_gap = Some(sent);
+                rec.our_gap = Some(true_gap);
+            }
+            records.insert(convo, rec);
+        }
+        let mut changes: HashMap<String, GapDigest> = HashMap::new();
+        for (convo, o) in ours {
+            if let Some((ours, sent)) = change_digest_to_send(asks, o, device, &convo, true, true, now)
+                && let Some(rec) = records.get_mut(&convo)
+            {
+                rec.our_changes = Some(ours);
+                rec.sent_changes = Some(sent.clone());
+                changes.insert(convo, sent);
+            }
+        }
+        for (convo, rec) in records {
+            asks.record(device, &convo, rec);
+        }
+        changes
+    });
+    HavenMessage::DmSiblingSyncRequest {
+        per_convo_since, gaps, changes, changes_after: HashMap::new(), gap_after: HashMap::new(), ask: Some(nonce),
+    }
+}
+
+/// A sibling continuation names every held conversation past its end: it serves only
+/// its cursor parts, and the responder serves a conversation an ask leaves out from 0.
+fn sibling_continuation_base(store: &MessageStore) -> Vec<(String, i64)> {
+    store.get_dm_peer_ids().into_iter().map(|c| (c, NOTHING_NEWER)).collect()
+}
+
+/// The change-only asks our parked change parts now send (review B1): each a chain's
+/// start, cursor before every row, no since or gap rows.
+pub(crate) fn ready_asks(store: &MessageStore, asks: &mut impl Book, now: Instant) -> Vec<(String, HavenMessage)> {
+    let (_, convos) = asks.with(|asks| asks.parked_convos(now));
+    if convos.is_empty() {
+        return Vec::new();
+    }
+    let ready: HashSet<String> = convos.into_iter().filter(|c| store.dm_change_keys_ready(c)).collect();
+    let ours: HashMap<String, GapDigest> = ready
+        .iter()
+        .filter(|c| !super::blocklist::is_blocked(c))
+        .filter_map(|c| store.dm_change_ask(c, super::types::now_ms()).ok().flatten().map(|d| (c.clone(), d)))
+        .collect();
+    let base = if ours.is_empty() { Vec::new() } else { sibling_continuation_base(store) };
+    let built = asks.with(|asks| {
+        let mut is_ready = |c: &str| ready.contains(c);
+        let parked = asks.take_ready_asks(&mut is_ready, now);
+        let mut built = Vec::new();
+        for (device, convo, p) in parked {
+            if super::blocklist::is_blocked(&convo) || !asks.change_only_allowed(&device, &convo, now) {
+                continue;
+            }
+            let Some(ours) = ours.get(&convo).cloned() else { continue };
+            let mut sent = ours.clone();
+            asks.apply_settled(&device, &convo, Part::Change, &mut sent, &ours, now);
+            let nonce = asks.next_nonce();
+            let mut rec = asks.record_of(&device, &convo).cloned().filter(|r| r.sibling == p.sibling).unwrap_or_else(|| DmSent::new(nonce, p.sibling, p.both, now));
+            rec.prev_nonce = Some(rec.nonce).filter(|n| *n != nonce);
+            rec.nonce = nonce;
+            rec.at = now;
+            rec.our_changes = Some(ours);
+            rec.sent_changes = Some(sent.clone());
+            rec.changes_after = None;
+            rec.echoed.1 = false;
+            asks.record(&device, &convo, rec);
+            if p.sibling {
+                asks.grant_sibling(&device, now);
+            } else {
+                asks.grant_pages(&device, DM_PAGES_PER_ASK, now);
+            }
+            built.push((device, convo, p, sent, nonce));
+        }
+        built
+    });
+    built
+        .into_iter()
+        .map(|(device, convo, p, sent, nonce)| {
+            let msg = if p.sibling {
+                HavenMessage::DmSiblingSyncRequest {
+                    per_convo_since: base.clone(),
+                    gaps: HashMap::new(),
+                    changes: HashMap::from([(convo.clone(), sent)]),
+                    changes_after: HashMap::from([(convo, chain_start())]),
+                    gap_after: HashMap::new(),
+                    ask: Some(nonce),
+                }
+            } else {
+                HavenMessage::DmSyncRequest {
+                    since_timestamp: NOTHING_NEWER, both_directions: p.both, gap: None,
+                    changes: Some(Box::new(sent)), changes_after: Some(Box::new(chain_start())), gap_after: None, ask: Some(nonce),
+                }
+            };
+            (device, msg)
+        })
+        .collect()
+}
+
+/// The continuations due now, each recorded under a fresh nonce: they repeat the
+/// digests SENT with the ask they continue (so a settled day stays settled, review N6),
+/// serve no since rows and never ask back.
+pub(crate) fn due_continuations(store: &MessageStore, asks: &mut impl Book, now: Instant) -> Vec<(String, HavenMessage)> {
+    let due: Vec<(Due, u64)> = asks.with(|asks| {
+        let due = asks.due_continuations(now);
+        due.into_iter()
+            .map(|d| {
+                let nonce = asks.next_nonce();
+                if d.sibling {
+                    asks.grant_sibling(&d.device, now);
+                } else {
+                    asks.grant_pages(&d.device, DM_PAGES_PER_ASK, now);
+                }
+                for c in &d.convos {
+                    let mut rec = DmSent::new(nonce, d.sibling, d.both, now);
+                    rec.sent_gap = c.gap.as_ref().map(|(g, _)| g.clone());
+                    rec.our_gap = c.gap.as_ref().and(c.our_gap.clone());
+                    rec.sent_changes = c.changes.as_ref().map(|(g, _)| g.clone());
+                    rec.our_changes = c.changes.as_ref().and(c.our_changes.clone());
+                    asks.record(&d.device, &c.convo, rec);
+                }
+                (d, nonce)
+            })
+            .collect()
+    });
+    let base = if due.iter().any(|(d, _)| d.sibling) { sibling_continuation_base(store) } else { Vec::new() };
+    let mut out = Vec::new();
+    for (d, nonce) in due {
+        let msg = if d.sibling {
+            HavenMessage::DmSiblingSyncRequest {
+                per_convo_since: base.clone(),
+                gaps: d.convos.iter().filter_map(|c| c.gap.as_ref().map(|(g, _)| (c.convo.clone(), g.clone()))).collect(),
+                changes: d.convos.iter().filter_map(|c| c.changes.as_ref().map(|(g, _)| (c.convo.clone(), g.clone()))).collect(),
+                changes_after: d.convos.iter().filter_map(|c| c.changes.as_ref().map(|(_, k)| (c.convo.clone(), k.clone()))).collect(),
+                gap_after: d.convos.iter().filter_map(|c| c.gap.as_ref().map(|(_, k)| (c.convo.clone(), k.clone()))).collect(),
+                ask: Some(nonce),
+            }
+        } else {
+            let c = &d.convos[0];
+            HavenMessage::DmSyncRequest {
+                since_timestamp: NOTHING_NEWER,
+                both_directions: d.both,
+                gap: c.gap.as_ref().map(|(g, _)| g.clone()),
+                changes: c.changes.as_ref().map(|(g, _)| Box::new(g.clone())),
+                changes_after: c.changes.as_ref().map(|(_, k)| Box::new(k.clone())),
+                gap_after: c.gap.as_ref().map(|(_, k)| Box::new(k.clone())),
+                ask: Some(nonce),
+            }
+        };
+        hollow_log!("[HOLLOW-SYNC] Asking {} to continue its DM compare of {} conversation(s)", d.device, d.convos.len());
+        out.push((d.device, msg));
+    }
+    out
+}
+
+// ── Responders ──────────────────────────────────────────────────────────────
+
+/// A friend's `DmSyncRequest`, as the responder reads it.
+pub(crate) struct FriendAsk {
+    pub since: i64,
+    pub both: bool,
+    pub gap: Option<GapDigest>,
+    pub changes: Option<GapDigest>,
+    pub changes_after: Option<RowCursor>,
+    pub gap_after: Option<RowCursor>,
+    pub ask: Option<u64>,
+}
+
+/// The pages answering a friend's ask, in send order, and whether to consider asking
+/// it back (#152; never for a continuation).
+#[derive(Default)]
+pub(crate) struct FriendAnswer {
+    pub pages: Vec<MessageEnvelope>,
+    pub ask_back: bool,
+}
+
+/// One compared part's page: its items and echo.
+struct PartPage {
+    items: Vec<DmSyncItem>,
+    echo: ChangeEcho,
+}
+
+/// Pack `rows` into a part page: `more` = the cursor past the last row the page
+/// covered when rows of the compared days remain: the last item served when a budget
+/// ended the page, else `cut_at` (the last row the read covered, served or not).
+fn part_page(store: &MessageStore, rows: &[StoredMessage], cut_at: Option<RowCursor>, days: Vec<GapDay>, local_master: &str) -> PartPage {
+    let super::sync_handler::SyncPage { items, truncated } = super::sync_handler::dm_sync_items(store, rows, local_master);
+    let more = if truncated { items.last().map(|i| cursor_of(i.ts, i.mid.as_deref())) } else { cut_at };
+    PartPage { items, echo: ChangeEcho { days, more } }
+}
+
+/// What a change part comes to.
+enum ChangePart {
+    /// Not compared (budget, span, cap, an equal digest): no page.
+    None,
+    /// Parked until the conversation's keys are fresh.
+    Parked,
+    Page(PartPage),
+}
+
+/// The change part of an ask about `convo` from `asker`: its rows of every differing
+/// day, both directions, past `after`, less those already on this answer (review N4).
+#[allow(clippy::too_many_arguments)]
+fn change_part(
+    store: &MessageStore,
+    asks: &mut impl Book,
+    asker: &str,
+    convo: &str,
+    local_master: &str,
+    changes: &GapDigest,
+    after: Option<&RowCursor>,
+    ask: Option<u64>,
+    sibling: bool,
+    already: &HashSet<String>,
+    now: Instant,
+) -> ChangePart {
+    if !crate::storage::messages::gap_span_ok(changes) || !cursor_ok(after) {
+        return ChangePart::None;
+    }
+    if !store.dm_change_keys_ready(convo) {
+        if ask.is_some() {
+            let parked = ParkedAnswer { changes: changes.clone(), changes_after: after.cloned(), ask, sibling, at: now };
+            asks.with(|asks| asks.park_answer(asker, convo, parked));
+            return ChangePart::Parked;
+        }
+        return ChangePart::None;
+    }
+    if !asks.with(|asks| asks.allow(asker, convo, now)) {
+        hollow_log!("[HOLLOW-SYNC] DM change compare of {convo} for {asker} over its budget");
+        return ChangePart::None;
+    }
+    let Ok(Some(ours)) = store.dm_change_digest(convo, changes.from, changes.until, 2 * CHANGE_SCAN_MAX) else {
+        return ChangePart::None;
+    };
+    let days = crate::storage::messages::differing_change_days(&ours, changes);
+    if days.is_empty() {
+        return ChangePart::None;
+    }
+    let Ok(found) = store.dm_change_rows(convo, &days, (changes.from, changes.until), after, CHANGE_PAGE_ROWS) else {
+        return ChangePart::None;
+    };
+    let cut_at = cut_cursor(found.cut, &found.rows);
+    let rows: Vec<StoredMessage> = found.rows.into_iter().filter(|r| r.message_id.as_ref().is_none_or(|m| !already.contains(m))).collect();
+    let entries: Vec<GapDay> = ours.days.iter().filter(|d| days.contains(&d.d)).copied().collect();
+    ChangePart::Page(part_page(store, &rows, cut_at, entries, local_master))
+}
+
+/// The gap part of an ask: `None` when no day differs (nothing to send) or it was not
+/// compared.
+#[allow(clippy::too_many_arguments)]
+fn gap_part(store: &MessageStore, convo: &str, gap: &GapDigest, mine_only: bool, after: Option<&RowCursor>, local_master: &str) -> Option<PartPage> {
+    if !cursor_ok(after) {
+        return None;
+    }
+    let found = match store.get_dm_gap_rows(convo, gap, mine_only, after, DM_GAP_PAGE_ROWS) {
+        Ok(Some(found)) => found,
+        Ok(None) => return None,
+        Err(e) => {
+            hollow_log!("[HOLLOW-SYNC] DM gap rows of {convo} not read: {e}");
+            return None;
+        }
+    };
+    if found.ours.is_empty() {
+        return None;
+    }
+    Some(part_page(store, &found.rows, cut_cursor(found.cut, &found.rows), found.ours, local_master))
+}
+
+/// The cursor past the last row of a read that was cut, taken before any row is left
+/// out (review F4), so a page emptied by `already` still continues.
+fn cut_cursor(cut: bool, rows: &[StoredMessage]) -> Option<RowCursor> {
+    if !cut {
+        return None;
+    }
+    rows.last().map(|r| cursor_of(r.timestamp, r.message_id.as_deref()))
+}
+
+fn mids_of(items: &[DmSyncItem]) -> impl Iterator<Item = String> + '_ {
+    items.iter().filter_map(|i| i.mid.clone())
+}
+
+/// Answer a FRIEND's catch-up ask from `asker` (a device). A blocked asker and a
+/// removed device of ours get nothing; the conversation is the asker's master's, so a
+/// stranger or a revoked device compares an empty one. A continuation (any cursor)
+/// serves only its cursor parts.
+pub(crate) fn answer_friend(store: &MessageStore, asks: &mut impl Book, asker: &str, local_master: &str, req: &FriendAsk, now: Instant) -> FriendAnswer {
+    if super::blocklist::is_blocked(asker) {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a DmSyncRequest from blocked {asker}");
+        return FriendAnswer::default();
+    }
+    if super::roster_book::own_removal(store).is_some() {
+        hollow_log!("[HOLLOW-SECURITY] Left a DmSyncRequest from {asker} unanswered: this device was removed");
+        return FriendAnswer::default();
+    }
+    let convo = super::resolver::resolve(asker);
+    let continuation = req.changes_after.is_some() || req.gap_after.is_some();
+    let mut pages = Vec::new();
+    let mut already: HashSet<String> = HashSet::new();
+    let page = |items: Vec<DmSyncItem>, has_more: Option<bool>, gap_seen: Option<ChangeEcho>, changes_seen: Option<ChangeEcho>| MessageEnvelope::DmSyncBatch {
+        messages: items, has_more, changes_seen: changes_seen.map(Box::new), gap_seen: gap_seen.map(Box::new), ask: req.ask,
+    };
+    if let Some(gap) = req.gap.as_ref().filter(|_| !continuation || req.gap_after.is_some())
+        && let Some(p) = gap_part(store, &convo, gap, !req.both, req.gap_after.as_ref(), local_master)
+    {
+        hollow_log!("[HOLLOW-SYNC] Re-serving {} DM(s) behind {} to {asker} (convo {convo})", p.items.len(), req.since);
+        already.extend(mids_of(&p.items));
+        pages.push(page(p.items, None, Some(p.echo), None));
+    }
+    if !continuation {
+        let rows = if req.both {
+            store.get_dm_messages_for_sibling(&convo, req.since, 200)
+        } else {
+            store.get_dm_messages_since(&convo, req.since, 200)
+        };
+        if let Ok(rows) = rows {
+            let super::sync_handler::SyncPage { items, truncated } = super::sync_handler::dm_sync_items(store, &rows, local_master);
+            hollow_log!("[HOLLOW-SYNC] Sending {} DM sync messages to {asker} (convo {convo}, both_directions={})", items.len(), req.both);
+            if !items.is_empty() {
+                // `truncated` = a budget ended the page early: more remains however short it is.
+                let has_more = (truncated || rows.len() >= 200).then_some(true);
+                already.extend(mids_of(&items));
+                pages.push(page(items, has_more, None, None));
+            }
+        }
+    }
+    if let Some(changes) = req.changes.as_ref().filter(|_| !continuation || req.changes_after.is_some())
+        && let ChangePart::Page(p) = change_part(store, asks, asker, &convo, local_master, changes, req.changes_after.as_ref(), req.ask, false, &already, now)
+    {
+        hollow_log!("[HOLLOW-SYNC] Serving {} changed DM(s) to {asker} (convo {convo})", p.items.len());
+        pages.push(page(p.items, None, None, Some(p.echo)));
+    }
+    FriendAnswer { pages, ask_back: !continuation }
+}
+
+/// A sibling's `DmSiblingSyncRequest`, as the responder reads it.
+pub(crate) struct SiblingAsk {
+    pub per_convo_since: Vec<(String, i64)>,
+    pub gaps: HashMap<String, GapDigest>,
+    pub changes: HashMap<String, GapDigest>,
+    pub changes_after: HashMap<String, RowCursor>,
+    pub gap_after: HashMap<String, RowCursor>,
+    pub ask: Option<u64>,
+}
+
+/// Answer our own SIBLING's backfill ask: every conversation, both directions. Only our
+/// own unrevoked device is answered, and only while this device is not removed. A
+/// conversation we blocked gets no gap or change compare (review N3); at most
+/// [`DM_SIBLING_COMPARE_MAX`] change compares an ask. An ask with ANY cursor serves only
+/// its cursor parts, for every conversation (review S4b).
+pub(crate) fn answer_sibling(store: &MessageStore, asks: &mut impl Book, asker: &str, local_master: &str, req: &SiblingAsk, now: Instant) -> Vec<MessageEnvelope> {
+    if !super::resolver::is_own_unrevoked_device(asker, local_master) {
+        hollow_log!("[HOLLOW-SYNC] Dropped DmSiblingSyncRequest from non-self peer {asker}");
+        return Vec::new();
+    }
+    if super::roster_book::own_removal(store).is_some() {
+        hollow_log!("[HOLLOW-SECURITY] Left a DmSiblingSyncRequest from {asker} unanswered: this device was removed");
+        return Vec::new();
+    }
+    let since_map: HashMap<&str, i64> = req.per_convo_since.iter().map(|(c, s)| (c.as_str(), *s)).collect();
+    let continuation = !req.changes_after.is_empty() || !req.gap_after.is_empty();
+    let convos = store.get_dm_peer_ids();
+    hollow_log!("[HOLLOW-SYNC] DmSiblingSyncRequest from sibling {asker}: serving {} conversation(s)", convos.len());
+    let mut pages = Vec::new();
+    let mut compared = 0usize;
+    for convo in convos {
+        let page = |items: Vec<DmSyncItem>, has_more: Option<bool>, gap_seen: Option<ChangeEcho>, changes_seen: Option<ChangeEcho>| MessageEnvelope::DmSiblingSyncBatch {
+            convo: convo.clone(), messages: items, has_more, changes_seen: changes_seen.map(Box::new), gap_seen: gap_seen.map(Box::new), ask: req.ask,
+        };
+        let blocked = super::blocklist::is_blocked(&convo);
+        let mut already: HashSet<String> = HashSet::new();
+        let gap_after = req.gap_after.get(&convo);
+        if !blocked
+            && (!continuation || gap_after.is_some())
+            && let Some(gap) = req.gaps.get(&convo)
+            && let Some(p) = gap_part(store, &convo, gap, false, gap_after, local_master)
+        {
+            already.extend(mids_of(&p.items));
+            pages.push(page(p.items, None, Some(p.echo), None));
+        }
+        if !continuation {
+            let since = since_map.get(convo.as_str()).copied().unwrap_or(0);
+            match store.get_dm_messages_for_sibling(&convo, since, 200) {
+                Ok(rows) if !rows.is_empty() => {
+                    let super::sync_handler::SyncPage { items, truncated } = super::sync_handler::dm_sync_items(store, &rows, local_master);
+                    let has_more = (truncated || rows.len() >= 200).then_some(true);
+                    hollow_log!("[HOLLOW-SYNC] Sending {} sibling DM(s) for convo {convo} to {asker} (has_more={has_more:?})", items.len());
+                    already.extend(mids_of(&items));
+                    pages.push(page(items, has_more, None, None));
+                }
+                Ok(_) => {}
+                Err(e) => hollow_log!("[HOLLOW-SYNC] sibling sync read failed for {convo}: {e}"),
+            }
+        }
+        let changes_after = req.changes_after.get(&convo);
+        if !blocked
+            && (!continuation || changes_after.is_some())
+            && compared < DM_SIBLING_COMPARE_MAX
+            && let Some(changes) = req.changes.get(&convo)
+        {
+            compared += 1;
+            if let ChangePart::Page(p) = change_part(store, asks, asker, &convo, local_master, changes, changes_after, req.ask, true, &already, now) {
+                pages.push(page(p.items, None, None, Some(p.echo)));
+            }
+        }
+    }
+    pages
+}
+
+/// [`answer_friend`] on a blocking thread (review F2): its digests and pages are store
+/// scans. Nothing when the store does not open.
+pub(crate) async fn answer_friend_off_loop(db_path: &str, db_passphrase: &str, asker: &str, local_master: &str, req: FriendAsk) -> FriendAnswer {
+    let (path, pass, asker, local) = (db_path.to_string(), db_passphrase.to_string(), asker.to_string(), local_master.to_string());
+    tokio::task::spawn_blocking(move || {
+        let Ok(store) = MessageStore::lease(&path, &pass) else { return FriendAnswer::default() };
+        answer_friend(&store, &mut BookAt(&path), &asker, &local, &req, Instant::now())
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// [`answer_sibling`] on a blocking thread (review F2): up to 128 change compares and
+/// every conversation's pages.
+pub(crate) async fn answer_sibling_off_loop(db_path: &str, db_passphrase: &str, asker: &str, local_master: &str, req: SiblingAsk) -> Vec<MessageEnvelope> {
+    let (path, pass, asker, local) = (db_path.to_string(), db_passphrase.to_string(), asker.to_string(), local_master.to_string());
+    tokio::task::spawn_blocking(move || {
+        let Ok(store) = MessageStore::lease(&path, &pass) else { return Vec::new() };
+        answer_sibling(&store, &mut BookAt(&path), &asker, &local, &req, Instant::now())
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The change pages our parked answers now send (review B1), budget charged now.
+pub(crate) fn ready_answers(store: &MessageStore, asks: &mut impl Book, local_master: &str, now: Instant) -> Vec<(String, MessageEnvelope)> {
+    let (convos, _) = asks.with(|asks| asks.parked_convos(now));
+    let ready: HashSet<String> = convos.into_iter().filter(|c| store.dm_change_keys_ready(c)).collect();
+    if ready.is_empty() {
+        return Vec::new();
+    }
+    let parked = asks.with(|asks| {
+        let mut is_ready = |c: &str| ready.contains(c);
+        asks.take_ready_answers(&mut is_ready, now)
+    });
+    let mut out = Vec::new();
+    for (asker, convo, p) in parked {
+        let ChangePart::Page(page) = change_part(store, asks, &asker, &convo, local_master, &p.changes, p.changes_after.as_ref(), p.ask, p.sibling, &HashSet::new(), now) else {
+            continue;
+        };
+        let (changes_seen, messages) = (Some(Box::new(page.echo)), page.items);
+        let envelope = if p.sibling {
+            MessageEnvelope::DmSiblingSyncBatch { convo, messages, has_more: None, changes_seen, gap_seen: None, ask: p.ask }
+        } else {
+            MessageEnvelope::DmSyncBatch { messages, has_more: None, changes_seen, gap_seen: None, ask: p.ask }
+        };
+        out.push((asker, envelope));
+    }
+    out
+}
+
+// ── Landing ─────────────────────────────────────────────────────────────────
+
+/// Bound what a DM page makes us verify BEFORE any check runs (HOL-SEC-255, the DM twin
+/// of `sync_handler::cap_page_changes`): per item at most three reactions per reactor
+/// spelling and `ITEM_REACTIONS_MAX` in all, at most two parties' removals; per page
+/// `PAGE_VERIFY_BUDGET` checks, the items' own first. Returns whether it dropped any.
+pub(crate) fn cap_dm_page_changes(items: &mut [DmSyncItem]) -> bool {
+    use super::sync_handler::{ITEM_REACTIONS_MAX, PAGE_VERIFY_BUDGET};
+    let per = crate::storage::messages::REACTIONS_PER_REACTOR;
+    let mut cut = false;
+    let mut left = PAGE_VERIFY_BUDGET.saturating_sub(items.len());
+    for item in items.iter_mut() {
+        let before = item.reactions.len() + item.unreacts.len();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        item.reactions.retain(|r| {
+            let n = seen.entry(r.p.clone()).or_default();
+            *n += 1;
+            *n <= per
+        });
+        item.reactions.truncate(ITEM_REACTIONS_MAX.min(left));
+        left -= item.reactions.len();
+        item.unreacts.truncate((2 * crate::storage::messages::DM_UNREACTS_PER_PARTY).min(left));
+        left -= item.unreacts.len();
+        cut |= item.reactions.len() + item.unreacts.len() < before;
+    }
+    if cut {
+        hollow_log!("[HOLLOW-SECURITY] A DM page carried more reactions than we judge: the surplus was dropped unjudged");
+    }
+    cut
+}
+
+/// Every change stamp an item carries is within `limit` (review S5b): one past it
+/// skips the item whole, judged before any write, and a later sync takes it.
+pub(crate) fn item_stamps_ok(msg: &DmSyncItem, limit: StampLimit) -> bool {
+    [msg.edited_at, msg.hidden_at]
+        .into_iter()
+        .flatten()
+        .chain(msg.reactions.iter().chain(&msg.unreacts).map(|r| r.ts))
+        .all(|at| limit.allows(at))
+}
+
+/// What a page's landing did.
+#[derive(Default)]
+pub(crate) struct Landed {
+    pub events: Vec<NetworkEvent>,
+    pub new_count: u32,
+    pub heard: Heard,
+}
+
+/// Land one DM page's items into `convo`. `invert` = the items come from a friend, whose
+/// `mine` is the opposite of ours. Every item passes its gates in order: a well-formed id
+/// (HOL-SEC-253), every stamp within its limit, the backfill signature, the row-scope and
+/// held-row gates; then the row, edit, card, deletion and file card, removals before adds.
+pub(crate) fn land_dm_items(store: &MessageStore, items: &[DmSyncItem], convo: &str, local_peer: &str, invert: bool, peer_str: &str, cut: bool) -> Landed {
+    // A page that left something for a later sync is no "nothing to apply" (review F5).
+    let mut cut = cut;
+    let limit = StampLimit::stored_now();
+    let key_limit = crate::node::frame_auth::stored_stamp_limit(crate::node::frame_auth::now_ms());
+    let held: Vec<&str> = items.iter().filter_map(|m| m.mid.as_deref()).collect();
+    let before = store.dm_change_snapshot(&held, local_peer, key_limit).ok();
+    let mut landed = Landed::default();
+    let mut inserted = false;
+    let _ = store.begin_transaction();
+    let mut pk_cache = PkCache::new();
+    for msg in items {
+        let is_mine = if invert { !msg.mine } else { msg.mine };
+        if !crate::storage::messages::is_row_message_id(msg.mid.as_deref()) {
+            hollow_log!("[HOLLOW-SECURITY] REJECTED a synced DM from {peer_str}: no well-formed message id");
+            continue;
+        }
+        if !item_stamps_ok(msg, limit) {
+            hollow_log!("[HOLLOW-SECURITY] Skipped synced DM {:?} from {peer_str}: a change dated past what we take", msg.mid);
+            cut = true;
+            continue;
+        }
+        // The signer is always a MASTER, in the FRIEND conversation's direction.
+        let (sender_m, recipient_m): (&str, &str) = if is_mine { (local_peer, convo) } else { (convo, local_peer) };
+        // Backfill signature rule (0.8.5): Valid or nothing; the digest is recomputed
+        // from the shipped card when there is one.
+        let lp_digest = crypto_handler::backfill_lp_digest(msg.lp.as_deref(), msg.lp_digest.as_deref());
+        let extras = crypto_handler::SignedExtras {
+            mid: msg.mid.as_deref(),
+            reply_to: msg.reply_to.as_deref(),
+            file_id: msg.file_id.as_deref(),
+            order_us: msg.order_us,
+            lp_digest: lp_digest.as_deref(),
+            album: msg.album.as_deref(), blob_pin: msg.blob_pin.as_deref().map(String::as_str), ext: msg.msg_ext.as_deref(),
+        };
+        let sig_check = check_backfill_signature(
+            sender_m, "dm", recipient_m, msg.ts, msg.edited_at, &extras, &msg.t,
+            msg.sig.as_deref(), msg.pk.as_deref(), &mut pk_cache,
+        );
+        // SECURITY: drop the whole item: the edit, file card, reactions and hidden flag ride it.
+        if !sig_check.is_acceptable() {
+            hollow_log!(
+                "[HOLLOW-SECURITY] REJECTED synced DM from {peer_str} (convo {convo}, is_mine={is_mine}) — {} (mid={:?}, ts={})",
+                sig_check.reject_reason(), msg.mid, msg.ts
+            );
+            continue;
+        }
+        let scope = message_ops::RowScope::Dm { convo, is_mine };
+        if !message_ops::change_may_touch_row(store, &scope, msg.mid.as_deref()) {
+            continue;
+        }
+        if !message_ops::copy_names_held_dm_row(store, &extras) {
+            hollow_log!("[HOLLOW-SECURITY] REJECTED synced DM {:?} from {peer_str}: its signed slots differ from the message we hold", msg.mid);
+            continue;
+        }
+        let Some(mid) = msg.mid.as_deref() else { continue };
+        let already_exists = store.dm_message_exists(mid);
+        // The same message stored without a mid takes this copy instead of a duplicate
+        // row; a row with a mid never does.
+        let reconciled = !already_exists
+            && store
+                .reconcile_dm_by_timestamp(local_peer, convo, is_mine, &msg.t, msg.ts, msg.edited_at, msg.sig.as_deref(), msg.pk.as_deref(), &extras)
+                .unwrap_or(false);
+        let edited = |events: &mut Vec<NetworkEvent>, at: i64| events.push(NetworkEvent::DmMessageEdited {
+            peer_id: convo.to_string(), message_id: mid.to_string(), new_text: msg.t.clone(), edited_at: at,
+            signature: msg.sig.clone(), public_key: msg.pk.clone(),
+        });
+        if reconciled {
+            inserted = true;
+            edited(&mut landed.events, msg.edited_at.unwrap_or(msg.ts));
+        }
+        if !already_exists && !reconciled {
+            if let Ok(id) = store.insert_dm(
+                local_peer, convo, &msg.t, is_mine, msg.ts, msg.sig.as_deref(), msg.pk.as_deref(), Some(mid),
+                msg.reply_to.as_deref(), msg.file_id.as_deref(), msg.order_us, msg.album.as_deref(),
+                crate::storage::messages::RowV4::of(&extras),
+            ) && id > 0
+            {
+                inserted = true;
+                landed.new_count += 1;
+                // edit_dm_message would skip it (same words): stamp the edit date directly.
+                if let Some(edit_ts) = msg.edited_at {
+                    let _ = store.set_dm_message_edited_at(mid, edit_ts, limit);
+                }
+            }
+        } else if let Some(edit_ts) = msg.edited_at {
+            if store.edit_dm_message(mid, &msg.t, edit_ts, msg.sig.as_deref(), msg.pk.as_deref(), limit).unwrap_or(false) {
+                edited(&mut landed.events, edit_ts);
+            } else {
+                // The words already match (a drained edit): mark that row edited only.
+                message_ops::stamp_same_words_dm_edit(store, mid, edit_ts, msg.sig.as_deref(), limit);
+            }
+        }
+        // A row refused above (HOL-SEC-252: a channel post holds its id) or not written
+        // takes no card, deletion, file card or reaction, and nothing is announced (F7).
+        if !store.dm_message_exists(mid) {
+            continue;
+        }
+        // The card the item's signature covers, on every branch above.
+        if sig_check == BackfillSig::Valid
+            && let Some(lp) = msg.lp.as_deref()
+            && message_ops::apply_synced_link_preview(store, false, mid, &msg.t, msg.edited_at.unwrap_or(msg.ts), lp, msg.sig.as_deref(), msg.pk.as_deref())
+        {
+            landed.events.push(NetworkEvent::DmLinkPreviewUpdated { peer_id: convo.to_string(), message_id: mid.to_string(), preview: Some(lp.clone()) });
+        }
+        // A deletion lands ONLY with the author's own deletion proof (REJECT-ABSENT, 0.8.4).
+        if let Some(hidden_ts) = msg.hidden_at
+            && message_ops::apply_verified_dm_deletion(store, local_peer, mid, hidden_ts, msg.hidden_sig.as_deref(), msg.hidden_pk.as_deref(), &mut pk_cache)
+        {
+            landed.events.push(NetworkEvent::DmMessageDeleted { peer_id: convo.to_string(), message_id: mid.to_string(), deleted_at: hidden_ts });
+        }
+        // The file card, filed under the conversation MASTER where its row is.
+        if let Some(fm) = file_handler::synced_file_meta(store, msg.file_meta.as_ref(), msg.file_id.as_deref(), Some(mid), sender_m, recipient_m) {
+            let thumb = file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime);
+            let _ = store.insert_file_metadata(
+                &fm.fid, &fm.name, &fm.ext, &fm.mime, fm.size, 0, fm.img, fm.w, fm.h,
+                Some(mid), "dm", convo, sender_m, false, fm.ts, fm.vthumb.as_ref(), thumb.as_deref(), fm.sha256.as_deref(),
+            );
+            super::node_placeholder::land_synced(store, local_peer, peer_str, fm, mid, sender_m, msg.blob_pin.as_deref().map(String::as_str));
+            landed.events.push(NetworkEvent::FileHeaderReceived {
+                file_id: fm.fid.clone(), file_name: fm.name.clone(), size_bytes: fm.size, is_image: fm.img,
+                width: fm.w, height: fm.h, message_id: mid.to_string(), sender_id: sender_m.to_string(),
+                server_id: String::new(), channel_id: convo.to_string(), video_thumb: fm.vthumb.clone(),
+                thumb_b64: thumb,
+            });
+        }
+        landed.events.extend(message_ops::land_synced_dm_reactions(store, convo, mid, &msg.reactions, &msg.unreacts, local_peer, limit));
+    }
+    let _ = store.commit_transaction();
+    let after = store.dm_change_snapshot(&held, local_peer, key_limit).ok();
+    landed.heard = Heard { applied_nothing: !cut && !inserted && before.is_some() && before == after, inserted };
+    landed
+}
+
+/// Hear the compares a landed page answers and say whether a continuation follows.
+/// A page naming another nonce settles and continues nothing (it still landed).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hear_page(asks: &mut DmChangeAsks, device: &str, convo: &str, ask: Option<u64>, gap_seen: Option<&ChangeEcho>, changes_seen: Option<&ChangeEcho>, heard: Heard, now: Instant) -> bool {
+    asks.hear(device, convo, ask, gap_seen, changes_seen, heard, now)
+}
+
+/// A friend's `DmSyncBatch` (or a sibling answering our friend-shaped ask).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn receive_friend_batch(
+    event_tx: &tokio::sync::mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    channel_sync_sent: &mut HashMap<String, Instant>,
+    db_path: &str,
+    db_passphrase: &str,
+    peer_str: &str,
+    local_peer_str: &str,
+    mut messages: Vec<DmSyncItem>,
+    has_more: Option<bool>,
+    echoes: (Option<Box<ChangeEcho>>, Option<Box<ChangeEcho>>),
+    ask: Option<u64>,
+) {
+    hollow_log!("[HOLLOW-SYNC] Received {} DM sync messages from {peer_str} (has_more: {has_more:?})", messages.len());
+    // The conversation is the sender's MASTER (the transport target stays the device).
+    let convo = super::resolver::resolve(peer_str);
+    let from_sibling = super::resolver::same_identity(peer_str, local_peer_str);
+    // BLOCK GUARD: a blocked friend backfills nothing either. Siblings are exempt.
+    if !from_sibling && super::blocklist::is_blocked(peer_str) {
+        return;
+    }
+    if super::resolver::is_disowned_own_id(peer_str, local_peer_str) {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a DM sync batch from {peer_str}, an id of ours that is no device of ours");
+        return;
+    }
+    if messages.len() > super::sync_handler::PAGE_ITEMS_MAX {
+        hollow_log!("[HOLLOW-SECURITY] Refused a DM page of {} items from {peer_str}", messages.len());
+        return;
+    }
+    // HOL-SEC-259: only an answer to an ask of ours lands, and at most a window's worth,
+    // before any verify.
+    if !super::dm_change_asks::with(db_path, |asks| asks.admit_page(peer_str, Instant::now())) {
+        hollow_log!("[HOLLOW-SECURITY] Refused a DM page from {peer_str}: it answers no ask of ours, or past its budget");
+        return;
+    }
+    let cut = cap_dm_page_changes(&mut messages);
+    let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
+    // `mine` is RESPONDER-relative: a friend's is the opposite of ours, a sibling's the same.
+    let landed = land_dm_items(&store, &messages, &convo, local_peer_str, !from_sibling, peer_str, cut);
+    if has_more != Some(true) {
+        store.answered_mid_reask("dm", &convo, "");
+    }
+    for ev in landed.events {
+        let _ = event_tx.send(ev).await;
+    }
+    let (gap_seen, changes_seen) = echoes;
+    let continues = super::dm_change_asks::with(db_path, |asks| {
+        hear_page(asks, peer_str, &convo, ask, gap_seen.as_deref(), changes_seen.as_deref(), landed.heard, Instant::now())
+    });
+    // Paging carries the multi-device both-direction mode forward.
+    if has_more == Some(true) {
+        let multi_device = !super::resolver::devices_for(local_peer_str).is_empty();
+        match super::sync_handler::dm_next_page_since(&messages, multi_device) {
+            Some(since) if !super::sync_handler::dm_page_asked(channel_sync_sent, peer_str, &convo, since) => {
+                // HOL-SEC-259: paced per friend identity; a held ask goes when the window frees.
+                if super::dm_change_asks::with(db_path, |asks| asks.next_page(peer_str, since, multi_device, Instant::now())) {
+                    hollow_log!("[HOLLOW-SYNC] Requesting next DM page from {peer_str} since {since} (both_directions={multi_device})");
+                    super::olm_lane::carry(ws_cmd_tx, peer_str, None, &dm_next_page_request(since, multi_device), super::olm_lane::NoSession::Queue);
+                } else {
+                    hollow_log!("[HOLLOW-SYNC] Holding the next DM page ask to {peer_str} since {since}: its pages this minute are asked");
+                }
+            }
+            Some(_) => {}
+            None => hollow_log!("[HOLLOW-SYNC] DM page from {peer_str} cannot advance; the next catch-up takes the rest"),
+        }
+    }
+    hollow_log!("[HOLLOW-SYNC] DM sync: {} new messages from {peer_str}", landed.new_count);
+    // Dart reloads the thread from the store on this: after every page that wrote a row
+    // (its chain may stop before it ends, review F3), else once a chain ends (N7).
+    if landed.heard.inserted || (has_more != Some(true) && !continues) {
+        let _ = event_tx.send(NetworkEvent::DmSyncCompleted { peer_id: convo, new_message_count: landed.new_count }).await;
+    }
+}
+
+/// Our own sibling's `DmSiblingSyncBatch` for conversation `convo`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn receive_sibling_batch(
+    event_tx: &tokio::sync::mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    channel_sync_sent: &mut HashMap<String, Instant>,
+    db_path: &str,
+    db_passphrase: &str,
+    peer_str: &str,
+    local_peer_str: &str,
+    convo: String,
+    mut messages: Vec<DmSyncItem>,
+    has_more: Option<bool>,
+    echoes: (Option<Box<ChangeEcho>>, Option<Box<ChangeEcho>>),
+    ask: Option<u64>,
+) {
+    if !super::resolver::is_own_unrevoked_device(peer_str, local_peer_str) {
+        hollow_log!("[HOLLOW-SYNC] Dropped DmSiblingSyncBatch from non-self peer {peer_str}");
+        return;
+    }
+    // A conversation we blocked takes nothing, however our sibling's copy holds it (N3).
+    if super::blocklist::is_blocked(&convo) {
+        hollow_log!("[HOLLOW-SECURITY] Dropped a sibling DM page of blocked {convo}");
+        return;
+    }
+    hollow_log!("[HOLLOW-SYNC] Received {} sibling DM(s) for convo {convo} from {peer_str} (has_more: {has_more:?})", messages.len());
+    if messages.len() > super::sync_handler::PAGE_ITEMS_MAX {
+        hollow_log!("[HOLLOW-SECURITY] Refused a sibling DM page of {} items from {peer_str}", messages.len());
+        return;
+    }
+    // Only an answer to an ask of ours lands (HOL-SEC-259's sibling twin), before any verify.
+    if !super::dm_change_asks::with(db_path, |asks| asks.admit_sibling_page(peer_str, Instant::now())) {
+        hollow_log!("[HOLLOW-SECURITY] Refused a sibling DM page from {peer_str}: it answers no ask of ours");
+        return;
+    }
+    let cut = cap_dm_page_changes(&mut messages);
+    let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
+    let landed = land_dm_items(&store, &messages, &convo, local_peer_str, false, peer_str, cut);
+    for ev in landed.events {
+        let _ = event_tx.send(ev).await;
+    }
+    let (gap_seen, changes_seen) = echoes;
+    let continues = super::dm_change_asks::with(db_path, |asks| {
+        hear_page(asks, peer_str, &convo, ask, gap_seen.as_deref(), changes_seen.as_deref(), landed.heard, Instant::now())
+    });
+    if has_more == Some(true) {
+        match super::sync_handler::dm_next_page_since(&messages, true) {
+            Some(since) if !super::sync_handler::dm_page_asked(channel_sync_sent, peer_str, &convo, since) => {
+                hollow_log!("[HOLLOW-SYNC] Requesting next sibling DM page for {convo} from {peer_str} since {since}");
+                super::dm_change_asks::with(db_path, |asks| asks.grant_sibling(peer_str, Instant::now()));
+                super::olm_lane::carry(ws_cmd_tx, peer_str, None, &super::sync_handler::sibling_next_page_request(&store, &convo, since), super::olm_lane::NoSession::Queue);
+            }
+            Some(_) => {}
+            None => hollow_log!("[HOLLOW-SYNC] Sibling DM page for {convo} cannot advance; the next backfill takes the rest"),
+        }
+    }
+    hollow_log!("[HOLLOW-SYNC] Sibling DM sync: {} new messages for convo {convo}", landed.new_count);
+    if landed.heard.inserted || (has_more != Some(true) && !continues) {
+        let _ = event_tx.send(NetworkEvent::DmSyncCompleted { peer_id: convo, new_message_count: landed.new_count }).await;
+    }
+}
+
+/// The periodic DM compare work (the change-key tick): parked answers whose keys are
+/// now fresh, parked change-only asks, and due continuations, read on a blocking thread
+/// and sent from the loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_parked(
+    olm: &mut crate::crypto::OlmManager,
+    crypto_store: &crate::crypto::CryptoStore,
+    event_tx: &tokio::sync::mpsc::Sender<NetworkEvent>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, HashSet<String>>,
+    pending_messages: &mut HashMap<String, Vec<String>>,
+    key_request_in_flight: &mut HashMap<String, Instant>,
+    device_keypair: &crate::identity::native_identity::NativeKeypair,
+    device_peer_id: &str,
+    local_master: &str,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    let now = Instant::now();
+    let (idle, due_pages) = super::dm_change_asks::with(db_path, |asks| {
+        asks.prune(now);
+        let due = asks.due_next_pages(now);
+        (asks.is_idle(), due)
+    });
+    for (device, held) in due_pages {
+        hollow_log!("[HOLLOW-SYNC] Requesting the held next DM page from {device} since {}", held.since);
+        super::olm_lane::carry(ws_cmd_tx, &device, None, &dm_next_page_request(held.since, held.both), super::olm_lane::NoSession::Queue);
+    }
+    if idle {
+        return;
+    }
+    let (path, pass, local) = (db_path.to_string(), db_passphrase.to_string(), local_master.to_string());
+    let (answers, sends) = tokio::task::spawn_blocking(move || {
+        let Ok(store) = MessageStore::lease(&path, &pass) else { return (Vec::new(), Vec::new()) };
+        let mut book = BookAt(&path);
+        let answers = ready_answers(&store, &mut book, &local, now);
+        let mut sends = ready_asks(&store, &mut book, now);
+        sends.extend(due_continuations(&store, &mut book, now));
+        (answers, sends)
+    })
+    .await
+    .unwrap_or_default();
+    for (device, msg) in sends {
+        super::olm_lane::carry(ws_cmd_tx, &device, None, &msg, super::olm_lane::NoSession::Queue);
+    }
+    for (device, page) in answers {
+        super::swarm::send_dm_sync_reply(
+            olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers, pending_messages, key_request_in_flight,
+            device_keypair, device_peer_id, &device, &page,
+        )
+        .await;
+    }
+}

@@ -1096,9 +1096,9 @@ mod tests {
         let store = MessageStore::open(&path, &"cd".repeat(32)).unwrap();
         assert!(first_signed_copy(&store, Some("m1")), "never seen");
         assert!(!first_signed_copy(&store, None), "a DM with no id says nothing");
-        store.insert("peer", "[file:f1]", false, 1, None, None, Some("m1"), None, Some("f1"), Some(1_000), None).unwrap();
+        store.insert("peer", "[file:f1]", false, 1, None, None, Some("m1"), None, Some("f1"), Some(1_000), None, crate::storage::messages::RowV4::NONE).unwrap();
         assert!(first_signed_copy(&store, Some("m1")), "a header's placeholder carries no signature");
-        store.insert("peer", "hi", false, 2, Some("sig"), Some("pk"), Some("m2"), None, None, Some(2_000), None).unwrap();
+        store.insert("peer", "hi", false, 2, Some("sig"), Some("pk"), Some("m2"), None, None, Some(2_000), None, crate::storage::messages::RowV4::NONE).unwrap();
         assert!(!first_signed_copy(&store, Some("m2")), "read before");
     }
 
@@ -1468,7 +1468,7 @@ mod tests {
         let dm = MessageEnvelope::DirectMessage {
             inner: Box::new(DirectMessagePayload {
                 text: "hi".into(), ts: 1, sig: None, pk: None, mid: Some("m1".into()), reply_to: None,
-                file_id: None, link_preview: None, convo: None, order_us: None, album: None, rd: Some(rd),
+                file_id: None, link_preview: None, convo: None, order_us: None, album: None, rd: Some(rd), blob_pin: None, msg_ext: None
             }),
         };
         let wire = serde_json::to_string(&dm).unwrap();

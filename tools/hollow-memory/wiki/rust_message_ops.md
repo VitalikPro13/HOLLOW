@@ -356,8 +356,8 @@ DM messages do not use MLS. They are decrypted via Olm in `swarm.rs` and handled
 
 1. **Text truncation** — Enforced 4,000 character limit: `if msg_text.len() > 4000 { msg_text[..4000].to_string() }`.
 2. **Signature verification** — If `sig.is_some()`, reconstructs `message_signing_payload("dm", &local_peer, &peer_str, ts, &msg_text)`. NOTE: context for receive is `local_peer` (recipient), but sender built it with `peer_id_str` (also the recipient). Both resolve to the same value — the recipient's peer_id. Logs failure but does not reject.
-3. **Persist** — `store.insert(&peer_str, &msg_text, false, ts, sig, pk, mid, reply_to, file_id)`. `is_mine=false`. Deduplication via row count (`Ok(0)` = duplicate). Link preview stored if new.
-4. **Emit event** — `NetworkEvent::MessageReceived` (only if new, not duplicate).
+3. **Persist** — `store.insert_dm(local_master, &convo, ..)`. `is_mine=false`. `Ok(0)` = duplicate; `Err(MID_REFUSED)` = an m1 id that does not name this direction's author (HOL-SEC-300), never a duplicate. Link preview stored if new.
+4. **Emit event** — `NetworkEvent::MessageReceived` when new; a copy of a held id emits `duplicate` only when `message_ops::held_copy_may_show` finds a HELD row that is this message (conversation + direction); anything refused (`shown = false`) emits nothing.
 
 ### EditMessage receive via Olm (swarm.rs ~line 3254)
 
@@ -441,7 +441,8 @@ DB path: `~/.hollow/messages.db`.
 4. **Text truncation** — DM text capped at 4,000 chars on receive (Olm path in swarm.rs). Channel messages are NOT truncated on receive.
 5. **Soft deletes** — `hide_channel_message()` / `hide_dm_message()` preserve text in `message_deletions` table. Messages are hidden, not erased.
 6. **Edit history** — `edit_channel_message()` / `edit_dm_message()` preserve old text in `message_edits` table.
-7. **Deduplication** — `insert()` and `insert_channel_message()` return row count; 0 = duplicate, event only emitted for new messages.
+7. **Deduplication** — `insert_dm()` returns a row count (0 = duplicate) or `Err(MID_REFUSED)`; `insert_channel_message_judged()` returns `ChannelInsert` (`Inserted`, `Duplicate`, `Cleared`, `Refused`). A refusal is never mapped to `Duplicate` (C1 `persist_incoming_channel_message` maps a store error to `Refused`) and never emits. A duplicate event needs a held row that is this message (`held_copy_may_show`: channel + same identity or key; conversation + direction), never `change_may_touch_row`'s absent-row `true`; a different author's copy of a held id (m1 or legacy) goes to the bounded `mid_commit::note_refused_copy` log (counter + 256-entry window) and nowhere else.
+7b. **New posts mint m1 ids (HOL-SEC-300).** The FFIs `send_message` / `send_channel_message` / `send_file` refuse (`refuse_unminted_id`) a new post whose id is not `Certified` for (our master, context); edits, cards and deletions of held legacy rows keep their id. The node's `NodeCommand` send arms take any id (harness and 0.14-shaped tests use legacy ids); every production send reaches them only through those three FFIs, and `sign_message_versioned` still refuses a FOREIGN m1 id.
 8. **DM edits/deletes have no offline queue** — If peer has no Olm session or is unreachable, the edit/delete is persisted locally but never transmitted. Only `handle_send_message()` queues into `pending_messages`.
 9. **Channel permission check** — Only `handle_send_channel_message()` checks `server.can_post_in_channel()`. Edit/delete/reaction handlers do NOT re-check permissions (they verify ownership instead).
 10. **PeerId-pubkey binding** — `verify_message_signature()` derives PeerId from the public key protobuf and checks it matches the claimed sender, preventing key substitution attacks.

@@ -256,6 +256,26 @@ String heldOutLeftToast(String server) => '$server removed from this device';
 const kHeldOutComposer =
     "You can't chat here because you may no longer be a member";
 
+// Restoring (HOL-SEC-286): a restore keeps our seat while our own app does not
+// count us. An owner on an older version never answers, so the copy claims
+// nothing about the owner: only that we wait to learn.
+
+String restoringTitle(String server) =>
+    'Waiting to learn whether you are still a member of $server';
+
+const kRestoringDescription = 'Its owner replaced a lost device. If you are '
+    'still a member, its channels and posting come back here.';
+
+String restoringBanner(String server) =>
+    'Waiting to learn whether you are still a member of $server.';
+
+const kRestoringComposer =
+    "You can't chat here until Hollow learns whether you are still a member";
+
+/// The leave confirm's body while restoring: the leave waits for the answer.
+const kRestoringLeaveMessage = 'This removes it from this device now. If you '
+    'turn out to still be a member, Hollow tells the server you left.';
+
 // The restore chooser (section 8.4).
 
 const kRestoreTitle = 'Restore your servers';

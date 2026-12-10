@@ -9,9 +9,25 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 import 'showcase.dart';
 part 'network.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `built_once`, `event_forwarding_task`, `flat`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `open_local_store`, `openable_card_url`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `send_node_command`, `store_profile_media`, `to_ffi_event`, `wait_for_report_ack`, `wait_until_stopped`
+// These functions are ignored because they are not marked as `pub`: `a_node_runs`, `built_once`, `event_forwarding_task`, `flat`, `forward_off_loop`, `get_event_rx`, `get_http_runtime`, `get_license_key`, `get_node`, `get_relay_domain`, `get_runtime`, `import_hollowpack_bytes`, `import_verified_pack`, `message_proof_of`, `mint_master`, `open_local_store`, `openable_card_url`, `peek_page_ffi`, `push_channel_meta_in`, `push_profile_in`, `reads_persisted_server_state`, `refuse_oversized_message`, `refuse_unminted_id`, `send_node_command`, `set_mint_master`, `store_profile_media`, `to_ffi_event`, `wait_for_report_ack`, `wait_until_stopped`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventFeed`, `NodeState`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These functions are ignored (category: IgnoreBecauseNotAllowedOwner): `push`
+
+/// A new message id for a DM to `peer_id` (the friend's MASTER, as `send_message` takes it;
+/// ours for Saved messages): only our identity can carry it in that conversation
+/// (HOL-SEC-300).
+String mintDmMessageId({required String peerId}) =>
+    RustLib.instance.api.crateApiNetworkMintDmMessageId(peerId: peerId);
+
+/// A new message id for a post in this channel; only our identity can carry it there.
+String mintChannelMessageId({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiNetworkMintChannelMessageId(
+  serverId: serverId,
+  channelId: channelId,
+);
 
 Future<void> setLicenseKey({String? key}) =>
     RustLib.instance.api.crateApiNetworkSetLicenseKey(key: key);
@@ -686,6 +702,16 @@ Future<void> requestChannelSync({
   channelId: channelId,
 );
 
+/// The channel pane reached the top of the rows this device holds: ask other members
+/// for the page below it now, when the channel's history here begins later.
+Future<void> requestOlderChannelHistory({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiNetworkRequestOlderChannelHistory(
+  serverId: serverId,
+  channelId: channelId,
+);
+
 /// Notify all connected peers that we are shutting down, so they update state at
 /// once. Call before closing the app.
 /// Update our profile: save to the DB and broadcast to connected peers.
@@ -834,7 +860,10 @@ Future<void> stopNode() => RustLib.instance.api.crateApiNetworkStopNode();
 /// receiver's auto-download gate. `poster_bytes` is a video's extracted first frame,
 /// re-encoded here into the FileHeader's small poster. `album` groups back-to-back
 /// sends into one rendered album; empty means none, a non-UUID is refused.
-Future<void> sendFile({
+/// Waits for the node to read the file: `true` = read, the caller may delete it (the
+/// composer deletes a voice recording); `false` = not read yet (the node stopped or 15 s
+/// passed), the caller must keep it.
+Future<bool> sendFile({
   String? peerId,
   String? serverId,
   String? channelId,
@@ -1174,6 +1203,53 @@ Future<void> webrtcBroadcastReceived({
   shardIndex: shardIndex,
 );
 
+/// Show a channel's rows past this device's history window (T5): Older below the
+/// oldest peeked row Dart holds (none = below what this device keeps), Newer after the
+/// newest. Exactly one `ChannelOlderPage` answers, naming `request`.
+Future<void> peekChannelHistory({
+  required String serverId,
+  required String channelId,
+  required int request,
+  required bool newer,
+  PlatformInt64? fromTs,
+  String? fromMid,
+}) => RustLib.instance.api.crateApiNetworkPeekChannelHistory(
+  serverId: serverId,
+  channelId: channelId,
+  request: request,
+  newer: newer,
+  fromTs: fromTs,
+  fromMid: fromMid,
+);
+
+/// Show a channel's pinned posts this device lacks past its history window (T5b): page
+/// `page` (0 = the newest) of its unheld pins, 32 a page, chosen by the node from the pin
+/// set alone. `ChannelPinnedPage` events answer, naming `request`.
+Future<void> peekPinnedMessages({
+  required String serverId,
+  required String channelId,
+  required int request,
+  required int page,
+}) => RustLib.instance.api.crateApiNetworkPeekPinnedMessages(
+  serverId: serverId,
+  channelId: channelId,
+  request: request,
+  page: page,
+);
+
+/// The pane that showed peeked rows of a channel closed: the node forgets its peek.
+Future<void> peekClosed({
+  required String serverId,
+  required String channelId,
+}) => RustLib.instance.api.crateApiNetworkPeekClosed(
+  serverId: serverId,
+  channelId: channelId,
+);
+
+abstract class EventSink {
+  Future<bool> push({required NetworkEvent event});
+}
+
 /// A local human label for a device (Step 8 Devices panel).
 class DeviceLabel {
   final String devicePeerId;
@@ -1481,7 +1557,7 @@ class MessageProofV2 {
   final bool valid;
 
   /// 2 = verified against the v2 payload, 3 = against the v3 (album) payload,
-  /// 0 = did not verify. `1` (legacy v1, text
+  /// 4 = against the v4 (blob pin or extension map) payload, 0 = did not verify. `1` (legacy v1, text
   /// only) is no longer produced; the variant stays out of the contract rather than
   /// out of the range so old Dart builds that switch on `== 2` keep behaving.
   final int sigVersion;
@@ -1502,6 +1578,12 @@ class MessageProofV2 {
   final String? signatureB64;
   final String? publicKeyB64;
 
+  /// The v4 blob commitment, for the exported proof JSON.
+  final String? blobPin;
+
+  /// The v4 extension map as its signed JSON object (names in signed order).
+  final String? extJson;
+
   const MessageProofV2({
     required this.hasSignature,
     required this.valid,
@@ -1517,6 +1599,8 @@ class MessageProofV2 {
     this.albumId,
     this.signatureB64,
     this.publicKeyB64,
+    this.blobPin,
+    this.extJson,
   });
 
   @override
@@ -1534,7 +1618,9 @@ class MessageProofV2 {
       lpDigest.hashCode ^
       albumId.hashCode ^
       signatureB64.hashCode ^
-      publicKeyB64.hashCode;
+      publicKeyB64.hashCode ^
+      blobPin.hashCode ^
+      extJson.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1554,7 +1640,9 @@ class MessageProofV2 {
           lpDigest == other.lpDigest &&
           albumId == other.albumId &&
           signatureB64 == other.signatureB64 &&
-          publicKeyB64 == other.publicKeyB64;
+          publicKeyB64 == other.publicKeyB64 &&
+          blobPin == other.blobPin &&
+          extJson == other.extJson;
 }
 
 @freezed
@@ -1639,6 +1727,16 @@ sealed class NetworkEvent with _$NetworkEvent {
   /// invalidates `personalEmotesProvider`.
   const factory NetworkEvent.personalEmotesUpdated() =
       NetworkEvent_PersonalEmotesUpdated;
+
+  /// A server we own left a join ask unanswered: the day's room for brand-new identities
+  /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+  const factory NetworkEvent.joinsWaiting({required String serverId}) =
+      NetworkEvent_JoinsWaiting;
+
+  /// A server we own could not write its checkpoint: the state no longer fits one
+  /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+  const factory NetworkEvent.checkpointTooLarge({required String serverId}) =
+      NetworkEvent_CheckpointTooLarge;
   const factory NetworkEvent.channelAdded({
     required String serverId,
     required String channelId,
@@ -1708,11 +1806,20 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String serverId,
     required String error,
   }) = NetworkEvent_MessageSyncFailed;
+
+  /// A catch-up's "N of M", or with `older` a newest-first fill's line of a channel:
+  /// `received_count` = rows this device took in so far in that fill (`total_count` 0),
+  /// `reached` = how far down from where it began to its lowest point (0 to 1, never
+  /// lower than before; `None` = no lowest point known), `done` = the fill ended or
+  /// stalled. Older lines outlive `MessageSyncCompleted` (it comes in batches mid-fill).
   const factory NetworkEvent.messageSyncProgress({
     required String serverId,
     required String channelId,
     required int receivedCount,
     required int totalCount,
+    required bool older,
+    double? reached,
+    required bool done,
   }) = NetworkEvent_MessageSyncProgress;
   const factory NetworkEvent.roleChanged({
     required String serverId,
@@ -2152,6 +2259,12 @@ sealed class NetworkEvent with _$NetworkEvent {
   const factory NetworkEvent.deviceKindsChanged() =
       NetworkEvent_DeviceKindsChanged;
 
+  /// A prune (this device's history window or a server's retention) deleted rows of
+  /// these channels from the database: the app drops them from memory too.
+  const factory NetworkEvent.channelHistoryPruned({
+    required List<PrunedChannelFfi> channels,
+  }) = NetworkEvent_ChannelHistoryPruned;
+
   /// `is_self` = our own join/leave, decided by the Rust handler that knows. Dart
   /// branches on this flag, never on comparing peer_id to a local id: peer_id is the
   /// ROUTABLE DEVICE id, and id-form guessing caused the self-ghost dial bug.
@@ -2362,6 +2475,48 @@ sealed class NetworkEvent with _$NetworkEvent {
       NetworkEvent_OverlayPortChanged;
   const factory NetworkEvent.overlayStreamsChanged({required int open}) =
       NetworkEvent_OverlayStreamsChanged;
+
+  /// The one answer to `peek_channel_history`: rows another member keeps past this
+  /// device's history window, read-only and in memory only. `request` = the id the
+  /// call named; `next_*` = where the next peek of this direction continues.
+  const factory NetworkEvent.channelOlderPage({
+    required String serverId,
+    required String channelId,
+    required int request,
+    required bool newer,
+    required List<PeekRowFfi> rows,
+    PlatformInt64? nextTs,
+    String? nextMid,
+    required PeekEndFfi end,
+
+    /// For `Busy`: when to ask again.
+    required int retryMs,
+  }) = NetworkEvent_ChannelOlderPage;
+
+  /// The author deleted (`deleted_at` set) or edited (`new_text` and `edited_at` set) a
+  /// row shown from a peek, verified as a change to a kept row would be. For the peek
+  /// caches only, never the saved list.
+  const factory NetworkEvent.channelPeekedChanged({
+    required String serverId,
+    required String channelId,
+    required String messageId,
+    PlatformInt64? deletedAt,
+    String? newText,
+    PlatformInt64? editedAt,
+  }) = NetworkEvent_ChannelPeekedChanged;
+
+  /// An answer to `peek_pinned_messages`: pinned posts past this device's history
+  /// window, read-only and in memory only, each as its pinner vouches. Events of one
+  /// `request` end `More` but the last, whose `missing` names the ids not found.
+  const factory NetworkEvent.channelPinnedPage({
+    required String serverId,
+    required String channelId,
+    required int request,
+    required List<PeekRowFfi> rows,
+    required List<String> missing,
+    required PeekEndFfi end,
+    required int retryMs,
+  }) = NetworkEvent_ChannelPinnedPage;
 }
 
 /// A piece of imported shop art and who made it.
@@ -2416,6 +2571,156 @@ class OwnedArt {
           artistUrl == other.artistUrl &&
           license == other.license &&
           importedAt == other.importedAt;
+}
+
+/// How a peek ended, for Dart.
+enum PeekEndFfi {
+  more,
+  start,
+  boundCleared,
+  boundRetention,
+  joined,
+  nobody,
+  notKept,
+  unavailable,
+  busy,
+
+  /// Pins: every id asked was answered (`missing` names the rest).
+  done,
+}
+
+/// A peeked row's file card: never its id, content hash or a path, so nothing in the
+/// app can request, fetch or share the file. `named` false = a stub (the rest empty).
+class PeekFileFfi {
+  final bool named;
+  final String name;
+  final String ext;
+  final String mime;
+  final BigInt size;
+  final bool isImage;
+  final int? width;
+  final int? height;
+
+  const PeekFileFfi({
+    required this.named,
+    required this.name,
+    required this.ext,
+    required this.mime,
+    required this.size,
+    required this.isImage,
+    this.width,
+    this.height,
+  });
+
+  @override
+  int get hashCode =>
+      named.hashCode ^
+      name.hashCode ^
+      ext.hashCode ^
+      mime.hashCode ^
+      size.hashCode ^
+      isImage.hashCode ^
+      width.hashCode ^
+      height.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PeekFileFfi &&
+          runtimeType == other.runtimeType &&
+          named == other.named &&
+          name == other.name &&
+          ext == other.ext &&
+          mime == other.mime &&
+          size == other.size &&
+          isImage == other.isImage &&
+          width == other.width &&
+          height == other.height;
+}
+
+/// One reaction on a peeked row (shown read-only).
+class PeekReactionFfi {
+  final String emoji;
+  final String peerId;
+  final PlatformInt64 addedAt;
+
+  const PeekReactionFfi({
+    required this.emoji,
+    required this.peerId,
+    required this.addedAt,
+  });
+
+  @override
+  int get hashCode => emoji.hashCode ^ peerId.hashCode ^ addedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PeekReactionFfi &&
+          runtimeType == other.runtimeType &&
+          emoji == other.emoji &&
+          peerId == other.peerId &&
+          addedAt == other.addedAt;
+}
+
+/// A row shown from another member's copy, read-only. `sender_id` is the master.
+class PeekRowFfi {
+  final String senderId;
+  final String text;
+  final PlatformInt64 timestamp;
+  final String messageId;
+  final PlatformInt64? orderUs;
+  final PlatformInt64? editedAt;
+  final String? replyTo;
+  final String? albumId;
+  final List<PeekReactionFfi> reactions;
+  final PeekFileFfi? file;
+  final LinkPreviewRef? linkPreview;
+
+  const PeekRowFfi({
+    required this.senderId,
+    required this.text,
+    required this.timestamp,
+    required this.messageId,
+    this.orderUs,
+    this.editedAt,
+    this.replyTo,
+    this.albumId,
+    required this.reactions,
+    this.file,
+    this.linkPreview,
+  });
+
+  @override
+  int get hashCode =>
+      senderId.hashCode ^
+      text.hashCode ^
+      timestamp.hashCode ^
+      messageId.hashCode ^
+      orderUs.hashCode ^
+      editedAt.hashCode ^
+      replyTo.hashCode ^
+      albumId.hashCode ^
+      reactions.hashCode ^
+      file.hashCode ^
+      linkPreview.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PeekRowFfi &&
+          runtimeType == other.runtimeType &&
+          senderId == other.senderId &&
+          text == other.text &&
+          timestamp == other.timestamp &&
+          messageId == other.messageId &&
+          orderUs == other.orderUs &&
+          editedAt == other.editedAt &&
+          replyTo == other.replyTo &&
+          albumId == other.albumId &&
+          reactions == other.reactions &&
+          file == other.file &&
+          linkPreview == other.linkPreview;
 }
 
 /// A frame blob that has been processed and cached locally, ready to be
@@ -2480,6 +2785,43 @@ class ProcessedProfileMedia {
           hash == other.hash &&
           bytes == other.bytes &&
           still == other.still;
+}
+
+/// One channel a prune took rows from, all dated in `[from_ms, to_ms]`. `whole` = no row
+/// of the channel in that span is left, so memory may drop the span without a re-read.
+class PrunedChannelFfi {
+  final String serverId;
+  final String channelId;
+  final PlatformInt64 fromMs;
+  final PlatformInt64 toMs;
+  final bool whole;
+
+  const PrunedChannelFfi({
+    required this.serverId,
+    required this.channelId,
+    required this.fromMs,
+    required this.toMs,
+    required this.whole,
+  });
+
+  @override
+  int get hashCode =>
+      serverId.hashCode ^
+      channelId.hashCode ^
+      fromMs.hashCode ^
+      toMs.hashCode ^
+      whole.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PrunedChannelFfi &&
+          runtimeType == other.runtimeType &&
+          serverId == other.serverId &&
+          channelId == other.channelId &&
+          fromMs == other.fromMs &&
+          toMs == other.toMs &&
+          whole == other.whole;
 }
 
 /// Display metadata for a channel push notification (Tier 1-style: resolved

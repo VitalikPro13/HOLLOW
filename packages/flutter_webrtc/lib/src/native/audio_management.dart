@@ -127,6 +127,20 @@ class NativeAudioManagement {
     });
   }
 
+  /// The manual input threshold in the capture post-processor (Hollow fork
+  /// addition, #160): on, the capture leaves as silence until a 2.5 ms block
+  /// of it, as it reaches the processor (after the platform's echo canceller,
+  /// before the AI denoiser and the voice chain), rises to [thresholdDb]
+  /// dBFS, and closes once a short hold runs out; off, the processor leaves
+  /// the audio untouched. Process-global, live. No-op on web.
+  static Future<void> setInputGate(bool enabled, double thresholdDb) async {
+    if (kIsWeb) return;
+    await WebRTC.invokeMethod('setInputGate', <String, dynamic>{
+      'enabled': enabled,
+      'thresholdDb': thresholdDb,
+    });
+  }
+
   /// Record the PROCESSED capture signal (post AI-NS + enhance chain —
   /// exactly what a remote peer receives pre-Opus) to a mono 16-bit WAV at
   /// [path] (Hollow fork addition, issue #40 mic test). The capture pipeline
@@ -164,9 +178,13 @@ class NativeAudioManagement {
     bool dynamicMode = false,
     bool aiNs = false,
     int engine = nsEngineRnnoise,
+    bool inputGate = false,
+    double inputGateDb = -50.0,
   }) async {
     if (kIsWeb) return false;
     final ok = await WebRTC.invokeMethod('hollowRenderVoiceWav', {
+      'inputGate': inputGate,
+      'inputGateDb': inputGateDb,
       'inPath': inPath,
       'outPath': outPath,
       'gain': gain,
@@ -274,6 +292,11 @@ class NativeAudioManagement {
   /// and desktop reports no outgoing level at all. Process-global, so one
   /// call covers DM calls and voice channels, and it works with no peer
   /// connected. Returns an empty map on web/unsupported.
+  ///
+  /// With the input threshold (#160) it also carries `gateOpen` (whether the
+  /// gate passed the last frame; true while the gate is off) and `inputDb`
+  /// (the pre-denoiser level the gate judges, a decaying peak-hold in dBFS;
+  /// -100 while the gate is off).
   static Future<Map<String, dynamic>> getCaptureLevel() async {
     if (kIsWeb) return const {};
     try {

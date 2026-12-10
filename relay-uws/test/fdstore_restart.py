@@ -6,7 +6,11 @@ runs, a `denylist.next<n>` it left is renamed onto the denylist file and a
 `denylist.drop<n>` removes that file, as an operator might between two starts. Prints
 pass or FAIL the way run_live.sh does.
 
-    python3 -I fdstore_restart.py <relay> <client> <live dir> [lo-hi ports]
+    python3 -I fdstore_restart.py <relay> <client> <live dir> [lo-hi ports] [case]
+
+With the case `old_clients` the client runs old_clients_restart instead of hs_restart, the
+first relay admitting apps before 0.14 and every later one refusing them, as a 0.15 deploy
+over a relay that let them in.
 """
 import json
 import os
@@ -40,6 +44,9 @@ def fail(why, work=None):
 def main():
     relay, client, live = sys.argv[1], sys.argv[2], sys.argv[3]
     ports = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else "20000-32000"
+    case = sys.argv[5] if len(sys.argv) > 5 else ""
+    if case not in ("", "old_clients"):
+        fail(f"no restart case {case}")
     lo, hi = (int(x) for x in ports.split("-"))
     work = tempfile.mkdtemp(prefix="restart.", dir=live)
     notify_path = os.path.join(work, "notify")
@@ -49,6 +56,8 @@ def main():
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("LISTEN_") and k not in ("NOTIFY_SOCKET", "HOLLOW_PUSH_TOKEN")}
     env["TURN_SECRET"] = "live-test"
+    # hs_restart's clients join the way apps before 0.14 did (old_clients.h).
+    env["OLD_CLIENTS"] = "admit"
     # Wakes go to a loopback port of this run's own, which the client holds: never 3001,
     # where a real push sidecar may listen.
     with socket.socket() as s:
@@ -70,6 +79,8 @@ def main():
                     "--reports-file", os.path.join(work, "reports.json"),
                     "--denylist-file", denylist]
             child_env = dict(env)
+            if case == "old_clients" and stored is not None:
+                child_env["OLD_CLIENTS"] = "refuse"
             pass_fds = ()
             if stored is not None:
                 child_env["LISTEN_FDS"] = "1"
@@ -99,6 +110,7 @@ def main():
         client_env = dict(os.environ)
         client_env["RELAY_LIVE_RESTART"] = work
         client_env["RELAY_LIVE_PUSH_PORT"] = str(push_port)
+        client_env["RELAY_LIVE_RESTART_CASE"] = case
         with open(os.path.join(work, "client.log"), "w") as log:
             c = subprocess.Popen([client, str(port1), "relay.live.test"], env=client_env,
                                  stdout=log, stderr=subprocess.STDOUT)
@@ -169,6 +181,10 @@ def main():
     for name in relay_logs[1:]:
         if "[snapshot] restored" not in logs[name]:
             fail(f"{name} restored nothing", work)
+    if case == "old_clients":
+        if "apps before 0.14 admitted" not in logs[relay_logs[0]] or any(
+                "apps before 0.14 refused" not in logs[n] for n in relay_logs[1:]):
+            fail("the relays did not start admitting, then refusing, apps before 0.14", work)
     if any(m in "".join(logs[n] for n in relay_logs) for m in SANITIZER_MARKS):
         fail("a sanitizer fired", work)
     if client_rc != 0 or any(rc != 0 for rc in rcs):
@@ -190,6 +206,10 @@ def main():
                 fail(f"{name} names a denylist entry", work)
     # The report key rides the snapshot and never a file, so the repeat after the restart
     # was deduped against the fingerprint the first relay saved.
+    if case == "old_clients":
+        checks = sum(1 for l in logs["client.log"].splitlines() if l.startswith("  ok"))
+        print(f"pass test_relay_restart_old_clients ({checks} checks)")
+        return
     if os.path.exists(os.path.join(work, "reports.json.key")):
         fail("a report key reached the disk", work)
     with open(os.path.join(work, "reports.json"), encoding="utf-8") as f:

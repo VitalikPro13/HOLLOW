@@ -3,7 +3,7 @@
 //! first stored before T; a fresh install judges records as restore points and settles
 //! on the chosen one. One scope rule decides which ops a record may hold, on both sides.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::operations::{CrdtOp, CrdtPayload};
 use super::server_state::ServerState;
@@ -15,20 +15,61 @@ pub(crate) const RECORD_BYTES_MAX: usize = 8 << 20;
 const RECORD_TAG: &str = "hollow-witness-rec1\n";
 
 /// Payloads no record carries: the founding op (the id proves it), checkpoints and their
-/// marks, pins, and the join lock and key, so a restore revives no join secret or door
-/// from before the recovery.
+/// marks, pins and a pin's companion (T5b), and the join lock and key, so a restore
+/// revives no join secret or door from before the recovery. Exhaustive: a new payload
+/// does not build until it is classified here.
 fn out_of_record(p: &CrdtPayload) -> bool {
-    matches!(
-        p,
-        CrdtPayload::ServerCreated { .. }
-            | CrdtPayload::ServerCheckpoint { .. }
-            | CrdtPayload::SettleSign { .. }
-            | CrdtPayload::FloorMark { .. }
-            | CrdtPayload::MessagePinned { .. }
-            | CrdtPayload::MessageUnpinned { .. }
-            | CrdtPayload::JoinLock { .. }
-            | CrdtPayload::JoinKeySet { .. }
-    )
+    use CrdtPayload as P;
+    match p {
+        P::ServerCreated { .. }
+        | P::ServerCheckpoint { .. }
+        | P::SettleSign { .. }
+        | P::FloorMark { .. }
+        | P::MessagePinned { .. }
+        | P::MessageUnpinned { .. }
+        | P::PinnedPostAuthor { .. }
+        | P::JoinLock { .. }
+        | P::JoinKeySet { .. } => true,
+        P::ServerRenamed { .. }
+        | P::ServerSettingChanged { .. }
+        | P::ServerDeleted { .. }
+        | P::ChannelAdded { .. }
+        | P::ChannelRemoved { .. }
+        | P::ChannelRenamed { .. }
+        | P::MemberAdded { .. }
+        | P::MemberRemoved { .. }
+        | P::RoleChanged { .. }
+        | P::NicknameChanged { .. }
+        | P::TwitchUsernameChanged { .. }
+        | P::ChannelLayoutUpdated { .. }
+        | P::StoragePledgeChanged { .. }
+        | P::RolePermissionsChanged { .. }
+        | P::LabelCreated { .. }
+        | P::LabelDeleted { .. }
+        | P::LabelUpdated { .. }
+        | P::LabelAssigned { .. }
+        | P::LabelUnassigned { .. }
+        | P::ChannelVisibilityChanged { .. }
+        | P::ChannelPostingChanged { .. }
+        | P::ChannelPublicChanged { .. }
+        | P::ChannelVisibilityLabelsChanged { .. }
+        | P::ChannelPostingLabelsChanged { .. }
+        | P::ChannelGrantSet { .. }
+        | P::ChannelGrantRevoked { .. }
+        | P::MemberBanned { .. }
+        | P::MemberUnbanned { .. }
+        | P::MemberMuted { .. }
+        | P::MemberUnmuted { .. }
+        | P::ChannelSlowModeChanged { .. }
+        | P::ChannelMediaOnlyChanged { .. }
+        | P::ChannelVoiceChatChanged { .. }
+        | P::EmojiAdded { .. }
+        | P::EmojiRemoved { .. }
+        | P::StickerAdded { .. }
+        | P::StickerRemoved { .. }
+        | P::DeviceRetired { .. }
+        | P::JoinWithdrawn { .. } => false,
+    }
 }
 
 /// A record's id: SHA-256 over the server and its ops' content ids, which must be sorted
@@ -57,11 +98,13 @@ pub(crate) fn ids_shape(ids: &[String]) -> bool {
 
 /// Each record's line (`CpFacts::lineage`): the other records whose every op it holds,
 /// largest first. Equal sets are one record (one id), so only proper subsets count.
-pub(crate) fn record_lineage(sets: &[(String, BTreeSet<[u8; 32]>)]) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn record_lineage<S: std::borrow::Borrow<BTreeSet<[u8; 32]>>>(sets: &[(String, S)]) -> BTreeMap<String, Vec<String>> {
     sets.iter()
         .map(|(x, ids)| {
-            let mut below: Vec<&(String, BTreeSet<[u8; 32]>)> = sets.iter().filter(|(y, sub)| y != x && sub.len() < ids.len() && sub.is_subset(ids)).collect();
-            below.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+            let ids = ids.borrow();
+            let mut below: Vec<(&String, &BTreeSet<[u8; 32]>)> =
+                sets.iter().map(|(y, sub)| (y, sub.borrow())).filter(|(y, sub)| *y != x && sub.len() < ids.len() && sub.is_subset(ids)).collect();
+            below.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
             (x.clone(), below.into_iter().map(|(y, _)| y.clone()).collect())
         })
         .collect()
@@ -105,7 +148,7 @@ impl ServerState {
         })
     }
 
-    pub(super) fn held_ops(&self) -> impl Iterator<Item = &CrdtOp> {
+    pub(crate) fn held_ops(&self) -> impl Iterator<Item = &CrdtOp> {
         self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).chain(self.held.iter().map(|(o, _)| o))
     }
 
@@ -143,25 +186,40 @@ impl ServerState {
         Some((ids.into_keys().collect(), newest))
     }
 
-    /// The asker's receipt check of a record (section 2.4): every op it lists is held here,
-    /// verifies as this server's, and is in scope, within the bounds.
+    /// [`Self::record_ops_in`] against an index of its own.
+    #[cfg(test)]
     pub(crate) fn record_ops(&self, ids: &[String]) -> Result<Vec<CrdtOp>, RecordCheck> {
-        if !ids_shape(ids) || !super::anchor::is_genesis_id(&self.server_id) {
+        self.record_ops_in(ids, &self.held_index())
+    }
+
+    /// Every held op by content id (the first of each), the index [`Self::record_ops_in`]
+    /// looks ids up in: one scan of the replica serves every record checked beside it.
+    pub(crate) fn held_index(&self) -> HashMap<String, &CrdtOp> {
+        let mut index = HashMap::new();
+        for o in self.held_ops() {
+            index.entry(hex::encode(o.content_hash())).or_insert(o);
+        }
+        index
+    }
+
+    /// The asker's receipt check of a record (section 2.4): every op it lists is held here
+    /// (looked up in `held`, our replica's [`Self::held_index`], so a record listing an op
+    /// not held costs only its lookups), verifies as this server's, and is in scope, within
+    /// the bounds.
+    pub(crate) fn record_ops_in(&self, ids: &[String], held: &HashMap<String, &CrdtOp>) -> Result<Vec<CrdtOp>, RecordCheck> {
+        if !ids_shape(ids) || !super::anchor::is_genesis_id(&self.server_id) || self.anchor_owner().is_none() {
             return Err(RecordCheck::Void);
         }
-        let any = |_: &str| true;
-        let scope = self.record_scope(&any).ok_or(RecordCheck::Void)?;
-        let want: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let mut found: BTreeMap<String, CrdtOp> = BTreeMap::new();
-        for o in self.held_ops() {
-            let id = hex::encode(o.content_hash());
-            if want.contains(id.as_str()) && !found.contains_key(&id) {
-                found.insert(id, o.clone());
-            }
+        for id in ids {
+            let Some(o) = held.get(id) else { return Err(RecordCheck::NotHeld) };
+            found.insert(id.clone(), (*o).clone());
         }
         if found.len() != ids.len() {
             return Err(RecordCheck::NotHeld);
         }
+        let any = |_: &str| true;
+        let scope = self.record_scope(&any).ok_or(RecordCheck::Void)?;
         let mut bytes = 0usize;
         for o in found.values() {
             bytes = bytes.saturating_add(serde_json::to_string(o).map_or(usize::MAX, |j| j.len()));
@@ -292,6 +350,36 @@ pub(crate) mod tests {
         assert!(!scope(&by_phone.create_op(P::ServerRenamed { new_name: "y".into() })), "another server's op");
     }
 
+    /// HOL-SEC-260 re-check section 53 (T5b x F5): a pin's companion rides no record. The
+    /// dropped phone's companion, folded before T, stays out of the witness's record with
+    /// its pin, and the one scope refuses a companion outright.
+    #[test]
+    fn records_never_carry_a_pin_companion() {
+        let mut w = recorded_world();
+        let ch = w.owner.channels.keys().next().cloned().expect("a channel");
+        let pin = w.owner.author_checked(P::MessagePinned { channel_id: ch.clone(), message_id: "m".into() }).expect("the phone pins");
+        let companion = w
+            .owner
+            .author_checked(P::PinnedPostAuthor { channel_id: ch.clone(), message_id: "m".into(), pin: pin.hlc.clone(), author: keys(MEMBER).1 })
+            .expect("the phone binds the post's author");
+        w.log.extend([pin.clone(), companion.clone()]);
+        let mut m = baseless_replica(&w.log, MEMBER, MEMBER_PHONE, true);
+        assert_eq!(m.pin_post_author(&ch, "m"), Some(keys(MEMBER).1.as_str()), "precondition: the companion folds");
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        assert!(m.recovery.as_ref().is_some_and(|r| r.keeps_fold()), "precondition: part A holds");
+        let phone = keys(PHONE).1;
+        let was = |d: &str| d == phone;
+        let scope = m.record_scope(&was).expect("an anchored server");
+        assert!(scope(&w.rename), "control: the dropped phone's rename is in scope");
+        assert!(!scope(&companion), "a pin's companion is in a record's scope");
+        let (ids, _) = m.witness_record(T, &seen_of(&m, &w.late)).expect("the record");
+        assert!(ids.contains(&hex::encode(w.rename.content_hash())), "control: the record holds the rename");
+        for (what, op) in [("companion", &companion), ("pin", &pin)] {
+            assert!(!ids.contains(&hex::encode(op.content_hash())), "the record carries the phone's {what}");
+        }
+    }
+
     /// The receipt check at the fresh install: every listed op held, verified and in
     /// scope; one not yet held waits; anything else voids the witness.
     #[test]
@@ -323,6 +411,10 @@ pub(crate) mod tests {
         assert_eq!(f.record_ops(&unsorted).err(), Some(RecordCheck::Void), "ids out of order");
         let held = baseless_replica(&w.log, OWNER, LAPTOP, true);
         assert_eq!(held.record_ops(&ids).err(), Some(RecordCheck::Void), "the phone still counted: nothing to restore");
+        // A replica naming no anchor owner judges no record, held or not: void, never a wait.
+        let bare = ServerState::skeleton(f.server_id.clone());
+        assert!(bare.anchor_owner().is_none(), "precondition: no anchor owner");
+        assert_eq!(bare.record_ops(&unknown).err(), Some(RecordCheck::Void), "a replica with no anchor owner left a record waiting");
     }
 
     /// Lineage: a record's line is the records it strictly contains, never itself, an

@@ -1,22 +1,12 @@
-import 'dart:math';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
-import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
-
-/// Generate a 32-char hex message ID (same format as Rust's 16-byte random).
-String generateMessageId() {
-  final rng = Random.secure();
-  final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
-  return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-}
 
 class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   @override
@@ -29,7 +19,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
   Future<String> sendMessage(String peerId, String text,
       {String? replyToMid, network_api.LinkPreviewRef? linkPreview}) async {
     final networkService = ref.read(networkServiceProvider);
-    final messageId = generateMessageId();
+    final messageId = networkService.mintDmMessageId(peerId);
 
     await networkService.sendMessage(
       peerId: peerId,
@@ -208,22 +198,11 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     state = updated;
   }
 
-  /// Add an emoji reaction to a DM message.
-  /// Enforces 3 distinct emoji limit per user per message.
+  /// Add an emoji reaction to a DM message. A person keeps their three latest
+  /// reactions on a message: a fourth replaces their oldest, which the core
+  /// takes away and reports as removed.
   Future<void> addReaction(
       String peerId, String messageId, String emoji) async {
-    final current = state[peerId];
-    if (current != null) {
-      final localPeerId = ref.read(identityProvider).peerId ?? '';
-      final idx = current.indexWhere((m) => m.messageId == messageId);
-      if (idx != -1) {
-        final msg = current[idx];
-        final myDistinct = msg.reactions.entries
-            .where((e) => e.value.contains(localPeerId) && e.key != emoji)
-            .length;
-        if (myDistinct >= 3) return;
-      }
-    }
     await network_api.addDmReaction(
       peerId: peerId,
       messageId: messageId,
@@ -358,6 +337,7 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
               videoThumb: info.videoThumb,
               expiredAt: info.expiredAt?.toInt(),
               thumbB64: info.thumbB64,
+              nodePinned: info.nodePinned,
             );
           }
         } catch (_) {}

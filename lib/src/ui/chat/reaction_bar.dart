@@ -2,11 +2,13 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/components/emoji_glyph.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/emote_image.dart';
+import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/hollow_chip.dart';
 
 /// A reaction's glyph box at text scale 1, for a custom emote and a Unicode
@@ -91,30 +93,37 @@ class ReactionBar extends ConsumerWidget {
     // The count beside it grows with the text scale, so the glyph does too.
     final glyph = MediaQuery.textScalerOf(context).scale(kReactionGlyphSize);
     final toggle = onToggleReaction;
+    final icon = emote != null
+        ? EmoteImage(
+            name: emote.name,
+            hash: emote.hash,
+            size: glyph,
+            fallbackStyle: HollowTypography.caption,
+          )
+        : SizedBox(
+            height: glyph,
+            child: Center(
+              widthFactor: 1,
+              child: EmojiGlyph(emoji, size: _emojiSize),
+            ),
+          );
+    // Nothing to toggle (a peeked, read-only row): a badge, never a chip that
+    // looks pressable.
+    if (toggle == null) {
+      return Semantics(
+        label: 'Reaction ${emote != null ? ':${emote.name}:' : emoji}, ${reactors.length}',
+        excludeSemantics: true,
+        child: HollowBadge('${reactors.length}', leading: icon),
+      );
+    }
     return HollowChip(
       label: '${reactors.length}',
       selected: reactors.contains(localPeerId),
       touchTarget: true,
-      onTap: toggle == null ? null : () => toggle(emoji),
+      onTap: () => toggle(emoji),
       semanticLabel:
           'Reaction ${emote != null ? ':${emote.name}:' : emoji}, ${reactors.length}',
-      leading: emote != null
-          ? EmoteImage(
-              name: emote.name,
-              hash: emote.hash,
-              size: glyph,
-              fallbackStyle: HollowTypography.caption,
-            )
-          : SizedBox(
-              height: glyph,
-              child: Center(
-                widthFactor: 1,
-                child: Text(
-                  emoji,
-                  style: HollowTypography.body.copyWith(fontSize: _emojiSize), // design-ignore: emoji glyph at its cell size
-                ),
-              ),
-            ),
+      leading: icon,
     );
   }
 }

@@ -14,22 +14,54 @@ import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import '../helpers/test_app.dart';
 
 const _hash = 'abababababababababababababababababababababababababababababababab';
-final _apple = File('/System/Library/Fonts/Apple Color Emoji.ttc');
+/// The emoji face this host's app draws with, as the test runner can load it:
+/// Apple Color Emoji on a Mac, Segoe UI Emoji on Windows (#183: its picture
+/// hangs low, and the old line box clipped its bottom), the bundled Noto on
+/// Linux. [family] is the name the app's fallback list asks for.
+({File file, String family, String name})? _face() {
+  if (Platform.isMacOS) {
+    return (
+      file: File('/System/Library/Fonts/Apple Color Emoji.ttc'),
+      family: 'AppleColorEmoji',
+      name: 'Apple'
+    );
+  }
+  if (Platform.isWindows) {
+    final root = Platform.environment['WINDIR'] ?? r'C:\Windows';
+    return (
+      file: File('$root\\Fonts\\seguiemj.ttf'),
+      family: 'Segoe UI Emoji',
+      name: 'Segoe'
+    );
+  }
+  if (Platform.isLinux) {
+    return (
+      file: File('assets/fonts/NotoColorEmoji.ttf'),
+      family: 'NotoColorEmoji',
+      name: 'Noto'
+    );
+  }
+  return null;
+}
 
-/// #82 review: a reaction emoji's ink sits centred in its chip and level with an
-/// emote's beside it. Measured in Apple Color Emoji (macOS and iOS), the one
-/// bitmap emoji face the test runner can draw, so it runs only on a Mac.
+/// #82 review, #183: a reaction emoji's ink sits centred in its chip, whole,
+/// and level with an emote's beside it, in the emoji face of the host it runs
+/// on (each OS draws its own).
 void main() {
   final png = File('assets/hollow_logo_rounded.png').readAsBytesSync();
-  final skip = _apple.existsSync() ? null : 'needs the Apple Color Emoji face (a Mac)';
+  final face = _face();
+  final skip = face != null && face.file.existsSync()
+      ? null
+      : 'needs this host\'s emoji face';
   setUpAll(() async {
     if (skip != null) return;
-    final bytes = _apple.readAsBytesSync();
-    await (FontLoader('AppleColorEmoji')..addFont(Future.value(ByteData.view(bytes.buffer)))).load();
+    final bytes = face!.file.readAsBytesSync();
+    await (FontLoader(face.family)..addFont(Future.value(ByteData.view(bytes.buffer)))).load();
   });
 
+  for (final emoji in const ['😂', '😕', '❤️', '👍']) {
   for (final scale in const [1.0, 2.0]) {
-    testWidgets('a reaction emoji sits centred in its chip at x$scale (Apple)', skip: skip != null, (tester) async {
+    testWidgets('a reaction $emoji sits centred and whole in its chip at x$scale (${face?.name})', skip: skip != null, (tester) async {
       const key = Key('b');
       tester.view.physicalSize = const Size(400, 200);
       tester.view.devicePixelRatio = 1.0;
@@ -44,7 +76,7 @@ void main() {
           home: Scaffold(
             backgroundColor: const Color(0xFFFFFFFF),
             body: DefaultTextStyle.merge(
-              style: const TextStyle(fontFamilyFallback: ['AppleColorEmoji']),
+              style: TextStyle(fontFamilyFallback: [face!.family]),
               child: Align(
                 alignment: Alignment.topLeft,
                 child: RepaintBoundary(
@@ -52,7 +84,7 @@ void main() {
                   child: ColoredBox(
                     color: const Color(0xFFFFFFFF),
                     child: ReactionBar(
-                      reactions: const {'[e:pog:$_hash]': ['a', 'b'], '😂': ['c']},
+                      reactions: {'[e:pog:$_hash]': const ['a', 'b'], emoji: const ['c']},
                       localPeerId: 'me',
                       onToggleReaction: (_) {},
                     ),
@@ -102,10 +134,15 @@ void main() {
       final (mt, mb) = inkY(emoteChip);
       final emojiOff = (et + eb) / 2 - (emojiChip.height - 1) / 2;
       final emoteOff = (mt + mb) / 2 - (emoteChip.height - 1) / 2;
+      final bottomGap = emojiChip.height - 1 - eb;
       expect(emojiOff.abs(), lessThanOrEqualTo(1.0 * scale),
-          reason: 'emoji ink is ${emojiOff.toStringAsFixed(1)} px from the chip centre (top gap $et, bottom gap ${emojiChip.height - 1 - eb})');
+          reason: 'emoji ink is ${emojiOff.toStringAsFixed(1)} px from the chip centre (top gap $et, bottom gap $bottomGap)');
+      // Whole: the chip's inner padding shows on both sides of the picture.
+      expect(et, greaterThanOrEqualTo(2.0 * scale), reason: 'the top of the emoji is cut or touches the chip edge');
+      expect(bottomGap, greaterThanOrEqualTo(2.0 * scale), reason: 'the bottom of the emoji is cut or touches the chip edge');
       expect((emojiOff - emoteOff).abs(), lessThanOrEqualTo(1.0 * scale),
           reason: 'an emoji chip and an emote chip side by side hold their glyphs at different heights');
     });
+  }
   }
 }

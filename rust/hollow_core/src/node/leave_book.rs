@@ -148,31 +148,64 @@ fn ask_owner(server_id: &str, nonce: u64) -> HavenMessage {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct LeftMark {
+    /// Our identity's newest own leave held, for a join to fold in; empty when only a
+    /// removal by someone else ended our membership.
     #[serde(default)]
     op_json: String,
     /// The device of ours that told us: a full book evicts from the busiest one.
     #[serde(default)]
     from: String,
+    /// The newest of our leaves and removals held: a new ask is stamped past it.
     #[serde(default)]
     at_ms: u64,
-    /// The leave that ended our membership as members fold it: the earliest at or past
-    /// `opened`. A book saved before it names `op_json`'s.
+    /// The leave or removal that ended our membership as members fold it: the earliest at
+    /// or past `opened`. A book saved before it names `op_json`'s.
     #[serde(default)]
     closer: Option<HlcTimestamp>,
     /// The ask of our identity's newest membership this device knows of: a leave
     /// stamped before it ended an earlier one.
     #[serde(default)]
     opened: i64,
+    /// The signed op our fold closed our membership with when we tore the server down (a
+    /// kick, a ban, a sibling's leave), for a join to fold in like `op_json`: a member that
+    /// never heard it answers no join of ours with the membership it ended.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    removal_json: String,
 }
 
 impl LeftMark {
+    /// When the leave of ours it keeps was made, if it keeps one.
+    fn leave_ms(&self) -> Option<u64> {
+        match crate::crdt::operations::read_op(&self.op_json) {
+            crate::crdt::operations::ReadOp::Op(op) => Some(op.hlc.physical_ms),
+            _ => None,
+        }
+    }
+
     fn closer(&self) -> Option<HlcTimestamp> {
         self.closer.clone().or_else(|| match crate::crdt::operations::read_op(&self.op_json) {
             crate::crdt::operations::ReadOp::Op(op) => Some(op.hlc),
             _ => None,
         })
     }
+
+    fn removal(&self) -> Option<CrdtOp> {
+        match crate::crdt::operations::read_op(&self.removal_json) {
+            crate::crdt::operations::ReadOp::Op(op) => Some(op),
+            _ => None,
+        }
+    }
 }
+
+/// The largest closing op a mark keeps for a join to fold in: an honest kick names a few
+/// grants, and the book is saved whole on every change. A bigger one keeps its clock only.
+const REMOVAL_OP_MAX: usize = 64 << 10;
+/// What the kept closing ops of the whole book may weigh together: past it the oldest
+/// ops are dropped (their clocks stay named).
+#[cfg(not(test))]
+const REMOVAL_BOOK_MAX: usize = 1 << 20;
+#[cfg(test)]
+const REMOVAL_BOOK_MAX: usize = 4 << 10;
 
 /// The leave that ends the membership opened by ask `opened`, from the one held and a
 /// new one: the fold closes a span at its first leave, and no ask opens a span unless it
@@ -324,14 +357,17 @@ impl LeaveBook {
         self.probes.remove(server_id);
         // A span from before asks were recorded names no ask: our own leave is all we know.
         let opened = opened.filter(|at| *at > 0).unwrap_or(i64::try_from(op.hlc.physical_ms).unwrap_or(i64::MAX));
-        let (closer, opened) = self.closer_with(server_id, op, Some(opened));
+        let (closer, opened) = self.closer_with(server_id, &op.hlc, Some(opened));
         // A sibling's newer leave already held stays the newest one: a rejoin's ask is
-        // stamped past it.
-        let (op_json, from, at_ms) = match self.stored.left.get(server_id) {
-            Some(mark) if mark.at_ms > op.hlc.physical_ms => (mark.op_json.clone(), mark.from.clone(), mark.at_ms),
-            _ => (op_json, local_device.to_string(), op.hlc.physical_ms),
+        // stamped past it, and past a removal held too.
+        let held = self.stored.left.get(server_id);
+        let at_ms = held.map_or(0, |m| m.at_ms).max(op.hlc.physical_ms);
+        let removal_json = held.map(|m| m.removal_json.clone()).unwrap_or_default();
+        let (op_json, from) = match held {
+            Some(mark) if mark.leave_ms().is_some_and(|ms| ms > op.hlc.physical_ms) => (mark.op_json.clone(), mark.from.clone()),
+            _ => (op_json, local_device.to_string()),
         };
-        self.keep_left(server_id, LeftMark { op_json, from, at_ms, closer, opened });
+        self.keep_left(server_id, LeftMark { op_json, from, at_ms, closer, opened, removal_json });
         self.save();
         dropped
     }
@@ -340,28 +376,96 @@ impl LeaveBook {
     /// `opened`: the ask of the newest membership of ours we know of, when we know one.
     pub(crate) fn note_left(&mut self, server_id: &str, op: &CrdtOp, from: &str, opened: Option<i64>) {
         let Ok(op_json) = serde_json::to_string(op) else { return };
-        let (closer, opened) = self.closer_with(server_id, op, opened);
+        let (closer, opened) = self.closer_with(server_id, &op.hlc, opened);
+        let held_ms = self.stored.left.get(server_id).and_then(LeftMark::leave_ms);
         match self.stored.left.get_mut(server_id) {
-            Some(mark) if mark.at_ms >= op.hlc.physical_ms => {
+            Some(mark) if held_ms.is_some_and(|ms| ms >= op.hlc.physical_ms) => {
                 if mark.closer == closer && mark.opened == opened {
                     return;
                 }
                 mark.closer = closer;
                 mark.opened = opened;
             }
-            _ => {
-                let at_ms = op.hlc.physical_ms;
-                self.keep_left(server_id, LeftMark { op_json, from: from.to_string(), at_ms, closer, opened });
+            held => {
+                let (at_ms, removal_json) = held.map_or((0, String::new()), |m| (m.at_ms, std::mem::take(&mut m.removal_json)));
+                let at_ms = at_ms.max(op.hlc.physical_ms);
+                self.keep_left(server_id, LeftMark { op_json, from: from.to_string(), at_ms, closer, opened, removal_json });
             }
         }
         self.save();
     }
 
-    /// The closer and opening ask `server_id`'s mark holds once it hears of leave `op`.
-    fn closer_with(&self, server_id: &str, op: &CrdtOp, opened: Option<i64>) -> (Option<HlcTimestamp>, i64) {
+    /// Someone else removed our identity from `server_id` (a kick or ban) at `removal`,
+    /// ending the membership ask `opened` began: a new ask names it and is stamped past it
+    /// as for a leave of ours, so the live gate counts its stamp (`follows_leave`). `op`, the
+    /// signed op itself when we hold it, is kept for a join to fold in. `from`: our device
+    /// that heard it.
+    pub(crate) fn note_removed(&mut self, server_id: &str, removal: &HlcTimestamp, op: Option<&CrdtOp>, from: &str, opened: Option<i64>) {
+        let opened = opened.filter(|at| *at > 0).unwrap_or(i64::try_from(removal.physical_ms).unwrap_or(i64::MAX));
+        let (closer, opened) = self.closer_with(server_id, removal, Some(opened));
+        let op_json = op
+            .filter(|op| op.hlc == *removal)
+            .and_then(|op| serde_json::to_string(op).ok())
+            .filter(|json| json.len() <= REMOVAL_OP_MAX);
+        match self.stored.left.get_mut(server_id) {
+            Some(mark) => {
+                let at_ms = mark.at_ms.max(removal.physical_ms);
+                // The newest closing op held is the one a stale membership has not heard.
+                let newer = op_json.filter(|_| mark.removal().is_none_or(|held| held.hlc < *removal));
+                if mark.closer == closer && mark.opened == opened && mark.at_ms == at_ms && newer.is_none() {
+                    return;
+                }
+                mark.closer = closer;
+                mark.opened = opened;
+                mark.at_ms = at_ms;
+                if let Some(json) = newer {
+                    mark.removal_json = json;
+                }
+            }
+            None => {
+                let removal_json = op_json.unwrap_or_default();
+                let mark = LeftMark { from: from.to_string(), at_ms: removal.physical_ms, closer, opened, removal_json, ..Default::default() };
+                self.keep_left(server_id, mark);
+            }
+        }
+        self.trim_removals();
+        self.save();
+    }
+
+    /// Drops the oldest kept closing ops until the book's fit `REMOVAL_BOOK_MAX`.
+    fn trim_removals(&mut self) {
+        let mut total: usize = self.stored.left.values().map(|m| m.removal_json.len()).sum();
+        while total > REMOVAL_BOOK_MAX {
+            let oldest = self
+                .stored
+                .left
+                .iter()
+                .filter_map(|(sid, m)| m.removal().map(|op| (op.hlc, sid.clone())))
+                .min()
+                .map(|(_, sid)| sid);
+            let Some(mark) = oldest.and_then(|sid| self.stored.left.get_mut(&sid)) else { break };
+            total -= std::mem::take(&mut mark.removal_json).len();
+        }
+    }
+
+    /// What ended our identity's membership of `state`, as its fold closed the last span,
+    /// noted before the state is torn down with the op that closed it when the log holds
+    /// it; nothing when the fold names no exact closer. `local_device`: this device.
+    pub(crate) fn note_torn_down(&mut self, state: &crate::crdt::server_state::ServerState, local_master: &str, local_device: &str) {
+        let Some(closer) = state.left_by(local_master).cloned() else { return };
+        let op = state.op_log.iter().rev().find(|op| {
+            op.hlc == closer
+                && matches!(&op.payload, CrdtPayload::MemberRemoved { peer_id, .. } | CrdtPayload::MemberBanned { peer_id, .. }
+                    if crate::crdt::resolve_identity(peer_id) == local_master)
+        });
+        self.note_removed(&state.server_id, &closer, op, local_device, opened_by(Some(state), local_master));
+    }
+
+    /// The closer and opening ask `server_id`'s mark holds once it hears of `leave`.
+    fn closer_with(&self, server_id: &str, leave: &HlcTimestamp, opened: Option<i64>) -> (Option<HlcTimestamp>, i64) {
         let held = self.stored.left.get(server_id);
         let opened = held.map_or(0, |m| m.opened).max(opened.unwrap_or(0));
-        (first_leave_since(held.and_then(LeftMark::closer), &op.hlc, opened), opened)
+        (first_leave_since(held.and_then(LeftMark::closer), leave, opened), opened)
     }
 
     fn keep_left(&mut self, server_id: &str, mark: LeftMark) {
@@ -391,6 +495,15 @@ impl LeaveBook {
             crate::crdt::operations::ReadOp::Op(op) => Some(op),
             _ => None,
         }
+    }
+
+    /// The ops a join of `server_id` folds in: our identity's newest leave and the op that
+    /// closed our last membership, so a membership from before either answers no join.
+    pub(crate) fn closing_ops(&self, server_id: &str) -> Vec<CrdtOp> {
+        let removal = self.stored.left.get(server_id).and_then(LeftMark::removal);
+        let mut ops: Vec<CrdtOp> = self.left_op(server_id).into_iter().chain(removal).collect();
+        ops.dedup_by(|a, b| a.hlc == b.hlc && a.author == b.author);
+        ops
     }
 
     /// What a new ask to join `server_id` names and is stamped past.
@@ -725,6 +838,138 @@ mod tests {
         let (mut b, _) = waiting(&us);
         let deleted = signed(1, 900, CrdtPayload::ServerDeleted { deleted_at: 900 });
         assert!(b.on_answer("S", &json(&[&deleted]), Some(7), &owner, &us), "the owner's deletion closes it");
+    }
+
+    /// a15-kick: a removal by someone else is named and stamped past like a leave of ours
+    /// (members fold it like one), and a leave of ours heard afterwards keeps its op.
+    #[test]
+    fn a_new_ask_names_the_removal_that_ended_our_membership() {
+        let us = crate::crdt::testkeys::keys(2).1;
+        let leave = |ms: u64| signed(2, ms, CrdtPayload::MemberRemoved { peer_id: us.clone(), seen: None });
+        let kick = |ms: u64| HlcTimestamp { physical_ms: ms, counter: 4, actor: crate::crdt::testkeys::keys(1).1 };
+        let floor = |b: &LeaveBook| {
+            let f = b.ask_floor("S");
+            (f.follows.map(|c| c.physical_ms), f.past_ms)
+        };
+        let mut b = book();
+        b.note_removed("S", &kick(2_000), None, "dev-a", Some(1_500));
+        assert_eq!(b.ask_floor("S"), AskFloor { follows: Some(kick(2_000)), past_ms: Some(2_000) }, "the kick is named exactly");
+        assert!(b.left_op("S").is_none(), "a removal is no leave of ours");
+        assert!(b.closing_ops("S").is_empty(), "no op held, none to fold in");
+        b.note_left("S", &leave(1_900), "dev-b", None);
+        assert_eq!(floor(&b), (Some(1_900), Some(2_000)), "a sibling's leave before the kick ended the membership first");
+        assert_eq!(b.left_op("S").map(|op| op.hlc.physical_ms), Some(1_900), "the leave of ours is kept beside the kick");
+        b.note_removed("S", &kick(2_000), None, "dev-c", Some(1_500));
+        assert_eq!(floor(&b), (Some(1_900), Some(2_000)), "the same kick heard again replaced the leave that ended the membership first");
+        b.note_removed("S", &kick(3_000), None, "dev-a", Some(2_500));
+        assert_eq!(b.ask_floor("S"), AskFloor { follows: Some(kick(3_000)), past_ms: Some(3_000) }, "a kick after a rejoin ends that membership");
+        b.begin("S", &leave(2_900), None, Vec::new(), None, "dev-a", Some(2_500));
+        assert_eq!(floor(&b), (Some(2_900), Some(3_000)), "our own leave stays stamped behind a newer kick");
+        assert_eq!(b.left_op("S").map(|op| op.hlc.physical_ms), Some(2_900));
+        b.forget_left("S");
+        assert_eq!(b.ask_floor("S"), AskFloor::default());
+    }
+
+    /// a15-kick fix round: the op that closed our membership is kept for a join to fold
+    /// in beside our own leave, the newest one wins, a rewrite of the mark by a leave of
+    /// ours keeps it, and an oversized one keeps only its clock.
+    #[test]
+    fn a_kick_is_kept_for_a_join_to_fold_in() {
+        let us = crate::crdt::testkeys::keys(2).1;
+        let kick = |ms: u64| signed(1, ms, CrdtPayload::MemberRemoved { peer_id: us.clone(), seen: None });
+        let leave = |ms: u64| signed(2, ms, CrdtPayload::MemberRemoved { peer_id: us.clone(), seen: None });
+        let held = |b: &LeaveBook| b.closing_ops("S").iter().map(|op| (op.author.clone(), op.hlc.physical_ms)).collect::<Vec<_>>();
+        let kicker = crate::crdt::testkeys::keys(1).1;
+        let mut b = book();
+        let first = kick(2_000);
+        let other = kick(2_500);
+        b.note_removed("S", &first.hlc, Some(&other), "dev-a", Some(1_500));
+        assert!(held(&b).is_empty(), "an op that is not the named closer is kept");
+        b.note_removed("S", &first.hlc, Some(&first), "dev-a", Some(1_500));
+        assert_eq!(held(&b), [(kicker.clone(), 2_000)], "the kick is kept to fold into a join");
+        let second = kick(3_000);
+        b.note_removed("S", &second.hlc, Some(&second), "dev-a", Some(2_500));
+        assert_eq!(held(&b), [(kicker.clone(), 3_000)], "the newer kick replaces the older one");
+        b.note_removed("S", &first.hlc, Some(&first), "dev-a", Some(1_500));
+        assert_eq!(held(&b), [(kicker.clone(), 3_000)], "an older kick heard late replaced the newer one");
+        b.begin("S", &leave(3_100), None, Vec::new(), None, "dev-a", Some(2_900));
+        assert_eq!(held(&b), [(us.clone(), 3_100), (kicker.clone(), 3_000)], "our own leave dropped the kick");
+        b.note_left("S", &leave(3_200), "dev-b", Some(2_900));
+        assert_eq!(held(&b), [(us.clone(), 3_200), (kicker.clone(), 3_000)], "a sibling's leave dropped the kick");
+        b.forget_left("S");
+        assert!(b.closing_ops("S").is_empty());
+
+        let seen = Some(Box::new(crate::crdt::operations::SeenGrants {
+            base: None,
+            ops: (0..3_000).map(|i| format!("{i:032x}")).collect(),
+            before: None,
+        }));
+        let big = signed(1, 4_000, CrdtPayload::MemberRemoved { peer_id: us.clone(), seen });
+        assert!(serde_json::to_string(&big).unwrap().len() > REMOVAL_OP_MAX, "precondition: an oversized op");
+        b.note_removed("S", &big.hlc, Some(&big), "dev-a", Some(3_500));
+        assert!(b.closing_ops("S").is_empty(), "an oversized op was kept");
+        assert_eq!(b.ask_floor("S").follows, Some(big.hlc), "its clock is still named");
+    }
+
+    /// a15-kick fix round: a teardown notes the closer its fold holds, keeps that op, and
+    /// names this device as the one that heard it (eviction fairness), never the master.
+    #[test]
+    fn a_teardown_notes_the_kick_and_this_device() {
+        let (kp, owner, pk) = crate::crdt::testkeys::keys(1);
+        let (mut s, founding) = crate::crdt::server_state::ServerState::found("S".into(), owner, kp, pk);
+        let sid = s.server_id.clone();
+        let (us_kp, us, _) = crate::crdt::testkeys::keys(2);
+        let t = founding.hlc.physical_ms;
+        let ask = crate::crdt::operations::JoinAsk::sign(&sid, 1, &us_kp);
+        let admit = signed_in(&sid, 1, t + 2, CrdtPayload::MemberAdded { peer_id: us.clone(), display_name: "j".into(), follow: None, ask: Some(ask) });
+        let kick = signed_in(&sid, 1, t + 10, CrdtPayload::MemberRemoved { peer_id: us.clone(), seen: None });
+        s.ingest_remote(&[admit, kick.clone()]);
+        assert!(!s.is_member(&us) && s.left_by(&us) == Some(&kick.hlc), "precondition: the fold closed our span with the kick");
+        let mut b = book();
+        b.note_torn_down(&s, &us, "dev-x");
+        assert_eq!(b.stored.left[&sid].from, "dev-x", "the kick is noted as heard by our master, not this device");
+        assert_eq!(b.ask_floor(&sid).follows, Some(kick.hlc.clone()));
+        assert_eq!(b.closing_ops(&sid).iter().map(|op| op.hlc.clone()).collect::<Vec<_>>(), [kick.hlc], "the kick op is not kept");
+    }
+
+    /// Re-review (a15-kick option A): a kick from a clock 60 s ahead of ours stamps our
+    /// rejoin past it, so the ask leads our wall clock, yet it names no kick (a 0.14.0
+    /// replica keeps an ask3 unread): it is the 0.14.0 ask, stamped past the kick. The
+    /// sealed request still names the kick for the live gate (`AskFloor::follows`).
+    #[test]
+    fn a_kicked_rejoin_with_a_lead_reads_on_0140() {
+        let (kp, us, _) = crate::crdt::testkeys::keys(2);
+        let now = crate::crdt::hlc::wall_clock_ms();
+        let kick = HlcTimestamp { physical_ms: now + 60_000, counter: 1, actor: crate::crdt::testkeys::keys(1).1 };
+        let mut b = book();
+        b.note_removed("S", &kick, None, "dev-a", Some(1));
+        let floor = b.ask_floor("S");
+        assert_eq!(floor.follows, Some(kick.clone()), "the request names the kick for the live gate");
+        let at = crate::node::sync_handler::ask_stamp(floor.past_ms);
+        let key = crate::node::sealed_box::key_to_text(&[7; 32]);
+        let ask = crate::crdt::operations::JoinAsk::sign_rejoin("S", at, Some(&key), floor.follows.as_ref(), crate::node::types::now_ms(), &kp).unwrap();
+        assert!(ask.at > kick.physical_ms as i64, "the rejoin is not stamped past the kick");
+        assert!(ask.reads_as_0140("S", &us), "a 0.14.0 replica cannot read a rejoin after a kick");
+    }
+
+    /// Re-review: the kept closing ops of the whole book fit a budget; past it the oldest
+    /// lose their op and keep their clock.
+    #[test]
+    fn the_kept_kicks_fit_the_books_budget() {
+        let us = crate::crdt::testkeys::keys(2).1;
+        let mut b = book();
+        let size = serde_json::to_string(&signed_in("S0", 1, 1_000, CrdtPayload::MemberRemoved { peer_id: us.clone(), seen: None })).unwrap().len();
+        let n = REMOVAL_BOOK_MAX / size + 4;
+        for i in 0..n {
+            let sid = format!("S{i}");
+            let kick = signed_in(&sid, 1, 1_000 + i as u64, CrdtPayload::MemberRemoved { peer_id: us.clone(), seen: None });
+            b.note_removed(&sid, &kick.hlc, Some(&kick), "dev-a", Some(1));
+        }
+        let total: usize = b.stored.left.values().map(|m| m.removal_json.len()).sum();
+        assert!(total <= REMOVAL_BOOK_MAX, "the kept kicks weigh {total} bytes");
+        assert_eq!(b.closing_ops(&format!("S{}", n - 1)).len(), 1, "the newest kick lost its op");
+        assert!(b.closing_ops("S0").is_empty(), "the oldest kick kept its op past the budget");
+        assert_eq!(b.ask_floor("S0").follows.map(|c| c.physical_ms), Some(1_000), "the oldest kick's clock was dropped");
     }
 
     /// F2 of the w2-d re-check: a new ask names the leave members' folds end our membership

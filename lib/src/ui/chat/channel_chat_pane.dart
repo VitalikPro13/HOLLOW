@@ -5,8 +5,10 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/ui/chat/relay_denied_notice.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
+import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
@@ -18,6 +20,7 @@ import 'package:hollow/src/core/moderation_format.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/link_preview_settings_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -31,6 +34,7 @@ import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
+import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
@@ -61,6 +65,8 @@ import 'package:hollow/src/ui/components/server_name_text.dart';
 import 'package:hollow/src/core/providers/emote_provider.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/ui/chat/pinned_messages.dart';
+import 'package:hollow/src/ui/chat/channel_paging.dart';
+import 'package:hollow/src/ui/chat/channel_peek_section.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 import 'package:hollow/src/ui/chat/expression_picker.dart';
 import 'package:hollow/src/ui/chat/message_action_bar.dart';
@@ -230,9 +236,40 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         _recomputeSlowMode();
       }
     });
+    if (!_isConference) {
+      final chats = ref.read(channelChatProvider.notifier)
+        ..paneOpened(widget.serverId, widget.channelId, reader: _reader);
+      _chats = chats;
+      _pager = ChannelPager(
+        serverId: widget.serverId,
+        channelId: widget.channelId,
+        notifier: () => ref.read(channelChatProvider.notifier),
+        window: () => _window,
+        raw: () => ref.read(channelChatProvider)[_stateKey] ?? const [],
+        display: _displayMessages,
+        scroll: _itemScrollController,
+        positions: _itemPositionsListener,
+        alive: () => mounted,
+        peek: PeekHooks(
+          rows: () => _peek?.rows ?? const [],
+          detached: () => _peek?.detached ?? false,
+          older: () => ref.read(channelPeekProvider.notifier).loadOlder(widget.serverId, widget.channelId),
+          newer: () => ref.read(channelPeekProvider.notifier).loadNewer(widget.serverId, widget.channelId),
+          trim: (start, end) => ref.read(channelPeekProvider.notifier).trim(widget.serverId, widget.channelId, start, end),
+        ),
+      );
+    }
     _loadHistory();
     _itemPositionsListener.itemPositions.addListener(_onScrollPositionChanged);
   }
+
+  /// Scroll-up paging from this device's rows; none for RAM-only conference chat.
+  ChannelPager? _pager;
+  ChannelChatNotifier? _chats;
+  String? _reader() => _pager?.readerRowId();
+
+  ChannelWindow get _window =>
+      ref.read(channelWindowProvider)[_stateKey] ?? const ChannelWindow();
 
   Timer? _fileRequestDebounce;
 
@@ -257,7 +294,11 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       }
       if (msgs != null && msgs.isNotEmpty) {
         ref.read(unreadProvider.notifier).markChannelSeen(
-              widget.serverId, widget.channelId, msgs.last.messageId);
+            widget.serverId,
+            widget.channelId,
+            ref
+                .read(channelChatProvider.notifier)
+                .latestIdOf(widget.serverId, widget.channelId));
       }
     } else if (!nearBottom && _wasNearBottom) {
       // Left the bottom: freeze the display so arrivals cannot shift the
@@ -267,6 +308,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     }
     _wasNearBottom = nearBottom;
     _requestViewportFiles();
+    _pager?.onPositions();
   }
 
   void _requestViewportFiles() {
@@ -305,7 +347,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     _loadingHistory = true;
     final ok = await ref
         .read(channelChatProvider.notifier)
-        .loadHistory(widget.serverId, widget.channelId);
+        .loadHistory(widget.serverId, widget.channelId, reopen: true);
+    if (!mounted) return;
+    await _pager?.revealPastHidden();
     if (!mounted) return;
     ref.read(pinnedProvider.notifier).loadPins(widget.serverId, widget.channelId);
     _historyLoaded = true;
@@ -317,9 +361,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     _jumpToBottom();
     final msgs = ref.read(channelChatProvider)['${widget.serverId}:${widget.channelId}'];
     _historyHadMessages = msgs != null && msgs.isNotEmpty;
-    final latestId = msgs != null && msgs.isNotEmpty
-        ? msgs.last.messageId
-        : null;
+    final latestId = ref
+        .read(channelChatProvider.notifier)
+        .latestIdOf(widget.serverId, widget.channelId);
     ref.read(unreadProvider.notifier)
         .markChannelSeen(widget.serverId, widget.channelId, latestId);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -335,6 +379,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     _latePreview.disarm();
     _slowModeTimer?.cancel();
     _fileRequestDebounce?.cancel();
+    _pager?.dispose();
+    _chats?.paneClosed(widget.serverId, widget.channelId, reader: _reader);
     _itemPositionsListener.itemPositions.removeListener(_onScrollPositionChanged);
     _controller.dispose();
     _focusNode.dispose();
@@ -350,12 +396,25 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   /// Non-null while the user is scrolled up: display list capped here.
   int? _frozenLen;
 
-  /// The displayed messages: the frozen prefix, then blocked senders removed.
+  /// This channel's peek past what the device keeps (T5), if any.
+  ChannelPeek? get _peek => ref.read(channelPeekProvider)[_stateKey];
+
+  /// The displayed messages: the saved ones (below), with the peeked rows above them.
+  List<ChannelChatMessage> _displayMessages(List<ChannelChatMessage> messages) => withPeekedRows(
+        ref,
+        serverId: widget.serverId,
+        channelId: widget.channelId,
+        savedDisplay: _savedDisplay(messages),
+        savedRaw: messages,
+        savedAtTop: _window.olderDone || messages.isEmpty,
+      );
+
+  /// The displayed saved messages: the frozen prefix, then blocked senders removed.
   ///
   /// The freeze cap applies to the RAW list first, because the freeze length is
   /// captured from raw-list growth. Blocked-sender comparison collapses
   /// device to master through the resolver.
-  List<ChannelChatMessage> _displayMessages(List<ChannelChatMessage> messages) {
+  List<ChannelChatMessage> _savedDisplay(List<ChannelChatMessage> messages) {
     final frozen = _frozenLen;
     var visible = (frozen == null || messages.length <= frozen)
         ? messages
@@ -376,7 +435,10 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   AlbumCollapse<ChannelChatMessage> _albums =
       collapseChannelAlbums(const [], identityOf: (id) => id);
 
+  /// At the newest message: index 0 on screen, and the list reaching the live end (a
+  /// window that let its newest rows go ends short of it).
   bool get _isNearBottom {
+    if (_window.detached) return false;
     final positions = _itemPositionsListener.itemPositions.value;
     if (positions.isEmpty) return true;
     return positions.any((p) => p.index <= 0);
@@ -387,6 +449,15 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   }
 
   void _jumpToBottom() {
+    if (_window.detached) {
+      // The newest rows are not in memory: they load first, and the window's reset
+      // brings this back to jump.
+      ref
+          .read(channelChatProvider.notifier)
+          .resetToNewest(widget.serverId, widget.channelId)
+          .catchError((_) {});
+      return;
+    }
     _releaseFreeze();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_itemScrollController.isAttached) return;
@@ -452,7 +523,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       serverId: widget.serverId,
       channelId: widget.channelId,
       pinnedIds: pinnedIds,
-      messages: ref.read(channelChatProvider)[_stateKey] ?? const [],
       preview: (msg) => _messagePreviewText(msg, singleLine: false),
       onJump: _jumpToMessageId,
     );
@@ -823,11 +893,13 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       muteBannerText(mute);
 
   /// The slow-mode cooldown DERIVED from the loaded list, never widget state,
-  /// so it survives a channel switch and always matches the Rust gate.
-  DateTime? _derivedSlowModeReadyAt() {
-    final msgs = ref.read(channelChatProvider)[_stateKey] ?? const [];
-    return slowModeReadyAtFrom(msgs, _effectiveSlowModeSecs);
-  }
+  /// so it survives a channel switch and always matches the Rust gate. While the
+  /// window is far back, the newest own post it let go still counts.
+  DateTime? _derivedSlowModeReadyAt() => slowModeReadyAfter(
+      ref
+          .read(channelChatProvider.notifier)
+          .newestOwnAt(widget.serverId, widget.channelId),
+      _effectiveSlowModeSecs);
 
   /// True (and toasts) when the slow-mode cooldown blocks a send right now.
   bool _blockedBySlowMode() {
@@ -1069,6 +1141,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
+      mintId: () => ref
+          .read(networkServiceProvider)
+          .mintChannelMessageId(widget.serverId, widget.channelId),
       addOptimistic: (item, messageId, text, albumId) {
         ref.read(channelChatProvider.notifier).addFileMessage(
               widget.serverId,
@@ -1085,7 +1160,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
-        await ref.read(fileTransferProvider.notifier).sendFile(
+        final read = await ref.read(fileTransferProvider.notifier).sendFile(
               serverId: widget.serverId,
               channelId: widget.channelId,
               filePath: item.path,
@@ -1097,7 +1172,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
             );
-        if (item.name.endsWith('.ogg') && item.path.contains('temp')) {
+        // Only once the node has read it: a recording deleted first never
+        // sends (#181).
+        if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
       },
@@ -1370,7 +1447,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     // list or the device-to-master links change.
     ref.watch(blockedUsersProvider);
     ref.watch(deviceLinkProvider);
+    ref.watch(channelPeekProvider.select((m) => m[_stateKey]));
     final messages = _displayMessages(allMessages);
+    _pager?.shown = messages;
 
     _registerBuildListeners();
 
@@ -1465,6 +1544,22 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     // so the view never shifts mid-read.
     ref.listen<Map<String, List<ChannelChatMessage>>>(
         channelChatProvider, _onMessageListGrowth);
+    ref.listen<ChannelWindow?>(
+        channelWindowProvider.select((m) => m[_stateKey]), _onWindowChanged);
+    // Peeked rows put below the screen (scrolling back down, the stretch joined) keep
+    // the row on screen in place; a page that grew the list looks again.
+    ref.listen<ChannelPeek?>(channelPeekProvider.select((m) => m[_stateKey]), (prev, next) {
+      _pager?.holdPlace();
+      if (prev?.rows.length != next?.rows.length || prev?.nudge != next?.nudge) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _pager?.onPositions();
+        });
+      }
+    });
+    // A block can hide every row in memory: read on until one shows.
+    ref.listen(blockedUsersProvider, (_, _) {
+      _pager?.revealPastHidden().catchError((_) {});
+    });
     // A message arriving while the window is unfocused counts as unread, and if
     // this channel was already open at the bottom nothing else clears it: the
     // scroll handler only marks seen on a bottom re-ENTRY.
@@ -1513,17 +1608,40 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
 
   void _onMessageListGrowth(Map<String, List<ChannelChatMessage>>? prev,
       Map<String, List<ChannelChatMessage>> next) {
-    final prevLen = (prev?[_stateKey] ?? const []).length;
-    final nextLen = (next[_stateKey] ?? const []).length;
-    if (nextLen <= prevLen) return;
-    if (_frozenLen != null) return;
+    final before = prev?[_stateKey] ?? const <ChannelChatMessage>[];
+    final after = next[_stateKey] ?? const <ChannelChatMessage>[];
+    if (identical(before, after)) return;
+    if (_frozenLen != null) {
+      // Older rows on top, a trim or a delete: the freeze keeps ending at the same row.
+      _frozenLen = frozenLenAfter(before, after, _frozenLen);
+      _pager?.holdPlace();
+      return;
+    }
+    if (_window.detached) {
+      _pager?.holdPlace();
+      return;
+    }
+    if (after.length <= before.length) {
+      if (!_isNearBottom) _pager?.holdPlace();
+      return;
+    }
     if (!_isNearBottom) {
-      // Scroll-away raced the freeze, so freeze at the pre-growth length and
-      // hold this arrival back too.
-      _frozenLen = prevLen;
+      // Scroll-away raced the freeze, so freeze at the newest row shown before the
+      // growth and hold this arrival back too (rows put on top stay shown).
+      _frozenLen = frozenLenAfter(before, after, before.length);
+      _pager?.holdPlace();
       return;
     }
     _jumpToBottom();
+  }
+
+  /// A window letting its newest rows go holds arrivals itself, so nothing is frozen;
+  /// a jump back to the newest rows lands at the bottom.
+  void _onWindowChanged(ChannelWindow? prev, ChannelWindow? next) {
+    if (next == null) return;
+    if (next.detached && _frozenLen != null) _frozenLen = null;
+    if (prev != null && next.resetSeq != prev.resetSeq) _jumpToBottom();
+    if (prev?.ownPastEndMs != next.ownPastEndMs) _recomputeSlowMode();
   }
 
   void _onWindowFocusChanged(bool? prev, bool focused) {
@@ -1532,7 +1650,11 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     final msgs = ref.read(channelChatProvider)[_stateKey];
     if (msgs == null || msgs.isEmpty) return;
     ref.read(unreadProvider.notifier).markChannelSeen(
-        widget.serverId, widget.channelId, msgs.last.messageId);
+        widget.serverId,
+        widget.channelId,
+        ref
+            .read(channelChatProvider.notifier)
+            .latestIdOf(widget.serverId, widget.channelId));
   }
 
   void _onSearchOpenChanged(bool? prev, bool next) {
@@ -1705,7 +1827,11 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     ref.read(chatSearchOpenProvider.notifier).state = false;
     _searchController.clear();
     setState(_search.clear);
-    if (idx != -1) _scrollToMessage(idx);
+    if (idx != -1) {
+      _scrollToMessage(idx);
+    } else if (msg.messageId != null) {
+      _jumpFar(msg.messageId!);
+    }
   }
 
   /// The message list area: permission gate, empty state, list and unread pill.
@@ -1791,11 +1917,13 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     // carries the line (issue #54).
     final visit = ref.watch(unreadMarkerProvider)[
         channelMarkerKey(widget.serverId, widget.channelId)];
+    final peekIds = _peek?.ids ?? const <String>{};
     final unreadIndex = unreadDividerIndex(
       count: messages.length,
       entrySeenId: _albumRowId(visit?.from),
       messageIdAt: (i) => messages[i].messageId,
-      isMineAt: (i) => messages[i].isMe,
+      // A peeked row is never unread (T5).
+      isMineAt: (i) => messages[i].isMe || peekIds.contains(messages[i].messageId),
       isLiveAt: (i) => visit?.live.contains(messages[i].messageId) ?? false,
     );
     return MediaViewerScope(
@@ -1804,6 +1932,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         contextId: '${widget.serverId}:${widget.channelId}',
       ),
       actions: _mediaActions(),
+      child: NotificationListener<ScrollNotification>(
+      onNotification: (n) => _pager?.onScrollNotification(n) ?? false,
       child: reversedChatList(
       context: context,
       listKey: ValueKey('ch-list-${widget.serverId}-${widget.channelId}'),
@@ -1826,6 +1956,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         localMentionName,
         localMentionNick,
         unreadIndex,
+      ),
       ),
       ),
     );
@@ -1854,12 +1985,28 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     return null;
   }
 
-  void _jumpToMessageId(String messageId) {
+  void _jumpToMessageId(String messageId, {bool far = true}) {
     final messages =
         _displayMessages(ref.read(channelChatProvider)[_stateKey] ?? []);
     final rowId = _albums.anchorIdByItemId[messageId] ?? messageId;
     final index = messages.indexWhere((m) => m.messageId == rowId);
-    if (index != -1) _scrollToMessage(index);
+    if (index != -1) {
+      _scrollToMessage(index);
+    } else if (far) {
+      _jumpFar(messageId);
+    }
+  }
+
+  /// A row this device keeps but the pane does not hold: move the window to it, then
+  /// scroll there once it is drawn.
+  Future<void> _jumpFar(String messageId) async {
+    final moved = await ref
+        .read(channelChatProvider.notifier)
+        .jumpTo(widget.serverId, widget.channelId, messageId);
+    if (!moved || !mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _jumpToMessageId(messageId, far: false);
+    });
   }
 
   /// One chat row. [revIndex] is the reversed builder index.
@@ -1876,6 +2023,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     // below stays in chronological terms.
     final index = messages.length - 1 - revIndex;
     final msg = messages[index];
+    final peek = _peek;
+    final peekIds = peek?.ids ?? const <String>{};
+    final peeked = peekIds.contains(msg.messageId);
     // Grouping collapses each sender to its MASTER, or a person writing from
     // two devices reads as two people; `isMe` folds into the same-master test.
     final links = ref.watch(deviceLinkProvider);
@@ -1889,7 +2039,20 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
           currentSenderId: links.identityOf(msg.senderId),
           previousSenderId: links.identityOf(messages[index - 1].senderId),
         );
-    final wrapper = MessageHoverWrapper(
+    final bubble = _buildBubble(msg, index, showHeader, messages, replyIndexById,
+        localMentionName, localMentionNick,
+        _tilingAt(messages, index, showHeader, links), peeked: peeked);
+    // A peeked row is read-only: copy its text, nothing else.
+    final wrapper = peeked
+        ? MessageHoverWrapper(
+            isMe: false,
+            messageId: msg.messageId,
+            currentText: msg.text,
+            isEditing: false,
+            onCopy: _copyFor(context, msg),
+            child: bubble,
+          )
+        : MessageHoverWrapper(
       isMe: msg.isMe,
       messageId: msg.messageId,
       currentText: msg.text,
@@ -1907,7 +2070,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
           ? (emoji) => _toggleReaction(msg, emoji)
           : null,
       onPin: _pinFor(msg),
-      isPinned: _isPinned(msg),
+      isPinned: _pinAction(msg) == PinAction.unpin,
       // An album row's file actions would act on its first item only; the
       // viewer offers them per item instead.
       onDownload: isAlbum ? null : _downloadFor(context, msg),
@@ -1918,11 +2081,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       onCopyImage: isAlbum ? null : _copyImageFor(context, msg),
       onInfo: _infoFor(context, msg),
       onReport: _reportFor(context, msg, links),
-      child: _buildBubble(msg, index, showHeader, messages, replyIndexById,
-          localMentionName, localMentionNick,
-          _tilingAt(messages, index, showHeader, links)),
+      child: bubble,
     );
-    return dateSeparatedChatRow(
+    final row = dateSeparatedChatRow(
       rowKey: msg.messageId ?? index,
       timestamp: msg.timestamp,
       prevTimestamp: index > 0 ? messages[index - 1].timestamp : null,
@@ -1932,6 +2093,17 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       railGutter: true,
       unreadDivider: index == unreadIndex,
       child: wrapper,
+    );
+    return peekRow(
+      context,
+      serverId: widget.serverId,
+      peek: peek,
+      peekIds: peekIds,
+      messages: messages,
+      index: index,
+      row: row,
+      onOlderAgain: () => ref.read(channelPeekProvider.notifier).loadOlder(widget.serverId, widget.channelId, again: true),
+      onNewerAgain: () => ref.read(channelPeekProvider.notifier).loadNewer(widget.serverId, widget.channelId, again: true),
     );
   }
 
@@ -1976,8 +2148,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     Map<String, int> replyIndexById,
     String localMentionName,
     String? localMentionNick,
-    ({bool prev, bool next}) tiling,
-  ) {
+    ({bool prev, bool next}) tiling, {
+    bool peeked = false,
+  }) {
     String? replySenderId;
     String? replySender;
     String? replyText;
@@ -2026,7 +2199,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       isMentioned: msgMentioned,
       onReplyTap:
           replyIndex != null ? () => _scrollToMessage(replyIndex!) : null,
-      onToggleReaction: msg.messageId != null
+      onToggleReaction: !peeked && msg.messageId != null
           ? (emoji) => _toggleReaction(msg, emoji)
           : null,
       tileWithPrev: tiling.prev,
@@ -2070,6 +2243,17 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   /// Up in the empty composer (#103). Searches the whole channel, so a frozen
   /// view (scrolled up) is released when there is something to edit.
   bool _editNewestOwn() {
+    if (_window.detached) {
+      // The newest own post may be past the bottom of a window far back: back to the
+      // newest rows first, then look.
+      ref
+          .read(channelChatProvider.notifier)
+          .resetToNewest(widget.serverId, widget.channelId)
+          .then((_) {
+        if (mounted && !_window.detached) _editNewestOwn();
+      }).catchError((_) {});
+      return true;
+    }
     final all = ref.read(channelChatProvider)[_stateKey] ??
         const <ChannelChatMessage>[];
     final frozen = _frozenLen;
@@ -2200,13 +2384,12 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     }
   }
 
-  /// Whether [msg] is pinned. Reads the same `pinnedProvider` entry the
-  /// pin-count button watches, so the row is already rebuilding when one flips.
-  bool _isPinned(ChannelChatMessage msg) {
+  /// [msg]'s pin action, from the node's verdict on this row: a row kept under a
+  /// pinned id that is not the pin offers none.
+  PinAction _pinAction(ChannelChatMessage msg) {
     final mid = msg.messageId;
-    if (mid == null) return false;
-    final pinKey = '${widget.serverId}:${widget.channelId}';
-    return (ref.watch(pinnedProvider)[pinKey] ?? const <String>[]).contains(mid);
+    if (mid == null) return PinAction.none;
+    return ref.watch(pinRowActionProvider(('${widget.serverId}:${widget.channelId}', mid)));
   }
 
   VoidCallback? _pinFor(ChannelChatMessage msg) {
@@ -2214,15 +2397,16 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     final canPin = ref.watch(myPermissionsProvider(widget.serverId)).whenOrNull(
             data: (perms) => (perms & Permission.manageChannels) != 0) ??
         false;
-    if (!canPin) return null;
+    if (!canPin || _pinAction(msg) == PinAction.none) return null;
     return () => _togglePin(msg.messageId!);
   }
 
   Future<void> _togglePin(String messageId) async {
-    final pins = ref.read(
-            pinnedProvider)['${widget.serverId}:${widget.channelId}'] ??
-        [];
-    final isPinned = pins.contains(messageId);
+    final action = await ref
+        .read(pinNotShownProvider.notifier)
+        .actionNow(widget.serverId, widget.channelId, messageId);
+    if (!mounted || action == PinAction.none) return;
+    final isPinned = action == PinAction.unpin;
     try {
       if (isPinned) {
         await crdt_api.unpinMessage(
@@ -2251,7 +2435,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
 
   VoidCallback? _downloadFor(BuildContext context, ChannelChatMessage msg) {
     final attachment = msg.fileAttachment;
-    if (attachment == null) return null;
+    if (attachment == null || !attachmentDownloadable(attachment)) {
+      return null;
+    }
     return () {
       final transfer = ref.read(fileTransferProvider)[attachment.fileId];
       if (transfer != null && transfer.isDownloading) {
@@ -2378,12 +2564,14 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
           count: _showScrollPill ? unreadCount : 0,
           onTap: () {
             _scrollToBottom();
-            // The display list may be frozen, so mark seen against the TRUE
-            // newest message.
+            // The display list may be frozen or far back, so mark seen against
+            // the TRUE newest message.
             ref.read(unreadProvider.notifier).markChannelSeen(
                   widget.serverId,
                   widget.channelId,
-                  allMessages.last.messageId,
+                  ref
+                      .read(channelChatProvider.notifier)
+                      .latestIdOf(widget.serverId, widget.channelId),
                 );
           },
         ),
@@ -2651,7 +2839,9 @@ class _ChannelConnectionStatus extends ConsumerWidget {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            _SyncIndicator(serverId: serverId, channelId: channelId),
+            Flexible(
+                child:
+                    _SyncIndicator(serverId: serverId, channelId: channelId)),
             _VaultHealthIndicator(serverId: serverId),
           ],
         );
@@ -2695,16 +2885,30 @@ class _SyncIndicatorState extends ConsumerState<_SyncIndicator> {
     final hollow = HollowTheme.of(context);
     final syncStatus = ref.watch(serverSyncStatusProvider(widget.serverId));
     final progress = ref.watch(syncProgressProvider)[widget.serverId];
+    final older = progress?.older[widget.channelId];
 
     Widget line(Widget mark, String label, Color color) => Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             mark,
             const SizedBox(width: HollowSpacing.xs),
-            Text(label, style: HollowTypography.caption.copyWith(color: color)),
+            Flexible(
+              child: Text(label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: HollowTypography.caption.copyWith(
+                      color: color,
+                      fontFeatures: const [FontFeature.tabularFigures()])),
+            ),
           ],
         );
 
+    if (older != null &&
+        syncStatus != ServerSyncStatus.failed &&
+        syncStatus != ServerSyncStatus.retrying) {
+      return OlderHistoryLine(progress: older);
+    }
     switch (syncStatus) {
       case ServerSyncStatus.syncing:
         return line(
@@ -2721,7 +2925,9 @@ class _SyncIndicatorState extends ConsumerState<_SyncIndicator> {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            line(StatusDot(color: hollow.error), 'Sync failed', hollow.error),
+            Flexible(
+                child: line(
+                    StatusDot(color: hollow.error), 'Sync failed', hollow.error)),
             const SizedBox(width: HollowSpacing.xs),
             HollowButton.ghost(
               compact: true,

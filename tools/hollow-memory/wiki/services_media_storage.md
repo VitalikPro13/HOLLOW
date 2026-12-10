@@ -207,67 +207,9 @@ The looping outgoing-call ring: you pressed Call and are waiting for the other s
 
 ---
 
-## VideoStreamServer
+## Video playback
 
-File: `lib/src/core/services/video_stream_server.dart`
-
-Local HTTP server that enables progressive video playback during file downloads. The video player (fvp) connects to this server via a `http://127.0.0.1:<port>/video` URI, enabling playback before the full file has been downloaded.
-
-Managed by `lib/src/core/providers/video_stream_provider.dart` via the `VideoStreamNotifier` and `videoStreamProvider` Riverpod provider.
-
-### Architecture
-
-The server binds to the IPv4 loopback address on a random available port (`HttpServer.bind(InternetAddress.loopbackIPv4, 0)`). It opens the target file via `RandomAccessFile` and serves byte ranges on demand.
-
-### State
-
-- `_server` (HttpServer?) -- the bound HTTP server instance
-- `_raf` (RandomAccessFile?) -- handle to the video file being served
-- `_availableBytes` (int) -- how many bytes of the file are currently available on disk (updated as chunks arrive)
-- `_totalSize` (int) -- the final expected total size of the file
-- `_mimeType` (String) -- MIME type for response headers, defaults to `'video/mp4'`
-
-### API
-
-**`start(String filePath, int totalSize, String mimeType) -> Future<Uri>`**
-
-1. Calls `stop()` to clean up any existing server.
-2. Sets `_totalSize` and `_mimeType`.
-3. Opens the file as a `RandomAccessFile` for reading.
-4. Reads current file length as initial `_availableBytes`.
-5. Binds `HttpServer` to loopback on port 0 (OS-assigned).
-6. Returns `http://127.0.0.1:<port>/video`.
-
-**`updateAvailableBytes(int bytes)`** -- called by `VideoStreamNotifier.updateProgress()` as download chunks arrive, so the server knows how far it can seek.
-
-**`stop()`** -- force-closes the HTTP server, closes the `RandomAccessFile`, resets all state to zero.
-
-**`uri`** (getter) -- returns the server URI if running, null otherwise.
-
-### Range request handling
-
-`_handleRequest(HttpRequest request)`:
-
-1. If `_raf` is null, returns 503 Service Unavailable.
-2. **No Range header:** If the full file is available (`_availableBytes >= _totalSize`), serves bytes 0 to `_totalSize - 1`. If partially available, serves bytes 0 to `_availableBytes - 1`. If nothing available, returns 503 with `Retry-After: 1`.
-3. **With Range header:** Parses `bytes=(\d+)-(\d*)` regex. If `start >= _availableBytes`, returns 503 with `Retry-After: 1` (data not yet downloaded). Clamps `end` to `_availableBytes - 1` if it exceeds available data.
-
-`_serveRange(request, raf, start, end, totalSize)`:
-
-1. Sets response status to 206 Partial Content.
-2. Sets headers: `Content-Type` (the stored MIME type), `Content-Length`, `Accept-Ranges: bytes`, `Content-Range: bytes start-end/totalSize`.
-3. Seeks `RandomAccessFile` to `start`.
-4. Reads and writes in 64 KB chunks (`chunkSize = 65536`) until the requested range is fully served.
-5. Catches and logs errors during serving, best-effort closes response.
-
-### Provider integration
-
-`VideoStreamNotifier` (in `video_stream_provider.dart`) wraps `VideoStreamServer`:
-
-- `startStream()` -- stops any previous server, starts a new one, creates `VideoStreamState` with the server URI and root hash.
-- `updateProgress(rootHash, chunksHave, chunksTotal, chunkSize)` -- computes available bytes from chunk count and updates both the server and provider state. Only updates if `rootHash` matches current state.
-- `markCompleted(rootHash)` -- sets available bytes to total size and marks `completed = true`.
-- `stopStream()` -- stops the server and clears state.
+There is no progressive-playback server (`video_stream_server.dart` is gone): a video plays only once its file is complete, through the at-rest loopback (`atRestMediaUrl`), except storage-node files (S6, 0.16), which stream through the at-rest loopback's fill route (`~fill/`, `at_rest_server::fill_url`).
 
 ---
 

@@ -347,7 +347,6 @@ pub(crate) async fn handle_turn_commit(
     );
     match judged {
         Ok(Verdict::Accept) => {
-            mls.cache_commit(group_key, epoch + 1, commit_b64.to_string());
             book.granted.insert((group_key.to_string(), from.to_string()), Instant::now());
             hollow_log!("[HOLLOW-MLS] Relayed {from}'s self-update for {group_key} (epoch {epoch} -> {})", epoch + 1);
             super::crypto_handler::after_commit_merged(
@@ -449,7 +448,7 @@ pub(crate) async fn tick(
         let records = mls.leaf_records(&group_key);
         let leaves = records.len();
         // Our own leaf from before the tally refreshes at once, off the cadence: until it
-        // declares, we stand for leadership only while no online leaf does.
+        // carries a tally, the rate cap cannot judge our commits.
         let own_stale = records.iter().any(|r| r.identity.as_ref().is_some_and(|i| i.device == local_device) && !r.declares);
         let own_key = (group_key.clone(), local_device.to_string());
         if own_stale && book.granted.get(&own_key).is_none_or(|t| t.elapsed() >= LEASE) {
@@ -672,7 +671,7 @@ async fn refresh_own_leaf(
         hollow_log!("[HOLLOW-MLS] Could not merge our own self-update in {group_key}: {e}");
         return;
     }
-    mls.cache_commit(group_key, epoch + 1, commit_b64);
+    mls.cache_commit(group_key, commit_b64);
     super::crypto_handler::persist_mls_state(mls, crypto_store);
     hollow_log!("[HOLLOW-MLS] Refreshed our own leaf in {group_key} (epoch {epoch} -> {})", epoch + 1);
     if let Ok(sframe_key) = mls.export_secret(group_key, "sframe", b"", 32) {
@@ -707,7 +706,7 @@ pub(crate) async fn debug_commit_self_update(
     let (server_id, channel_id) = wire_ids(group_key);
     super::crypto_handler::send_commit_frame(ws_cmd_tx, &server_id, channel_id.clone(), commit_b64.clone(), Some(epoch + 1));
     if mls.merge_own_self_update(group_key).is_ok() {
-        mls.cache_commit(group_key, epoch + 1, commit_b64);
+        mls.cache_commit(group_key, commit_b64);
         super::crypto_handler::persist_mls_state(mls, crypto_store);
         if let Ok(sframe_key) = mls.export_secret(group_key, "sframe", b"", 32) {
             let _ = event_tx.send(NetworkEvent::MlsEpochChanged { server_id, epoch: epoch + 1, sframe_key, channel_id }).await;

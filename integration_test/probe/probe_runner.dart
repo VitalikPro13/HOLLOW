@@ -11,6 +11,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc_helper;
 import 'package:hollow/src/core/providers/channel_provider.dart'
     show selectedChannelProvider;
 import 'package:hollow/src/core/providers/server_provider.dart'
@@ -24,6 +25,8 @@ import 'package:hollow/src/core/providers/voice_channel_provider.dart'
     show voiceChannelProvider;
 import 'package:hollow/src/core/providers/settings_provider.dart'
     show
+        inputThresholdDbProvider,
+        inputThresholdEnabledProvider,
         micGainProvider,
         noiseSuppressAiProvider,
         noiseSuppressEngineProvider,
@@ -36,6 +39,7 @@ import 'package:hollow/src/core/providers/overlay_runtime_provider.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/models/overlay_look.dart';
 import 'package:hollow/src/core/services/image_pick.dart';
+import 'package:hollow/src/core/services/mic_level_capture.dart';
 import 'package:hollow/src/core/services/tray_service.dart';
 import 'package:hollow/src/core/services/window_fullscreen.dart'
     show fullscreenProvider;
@@ -487,10 +491,20 @@ class ProbeRunner {
     return 'mem ${jsonEncode(out)}';
   }
 
+  /// Median and 90th percentile of [values], one decimal.
+  static Map<String, double> _spread(List<double> values) {
+    if (values.isEmpty) return const {'median': -100, 'p90': -100};
+    final sorted = [...values]..sort();
+    double at(double q) =>
+        (sorted[((sorted.length - 1) * q).round()] * 10).round() / 10;
+    return {'median': at(0.5), 'p90': at(0.9)};
+  }
+
   /// Drives the voice settings a soak cycles, through the same notifiers the
   /// Settings page writes: `{"op":"voice_pref","key":"noise_ai","value":true}`.
   /// Keys: noise_ai, noise_engine (rnnoise|dfn3), enhance_strength (percent),
-  /// mic_gain, enhance, enhance_dynamic.
+  /// mic_gain, enhance, enhance_dynamic, input_threshold (bool),
+  /// input_threshold_db (dBFS).
   Future<String> _voicePref(Map<String, dynamic> step) async {
     final c = container;
     if (c == null) throw _ProbeFailure('voice_pref needs the provider container');
@@ -513,6 +527,14 @@ class ProbeRunner {
         await c
             .read(voiceEnhanceDynamicProvider.notifier)
             .setEnabled(value == true);
+      case 'input_threshold':
+        await c
+            .read(inputThresholdEnabledProvider.notifier)
+            .setEnabled(value == true);
+      case 'input_threshold_db':
+        await c
+            .read(inputThresholdDbProvider.notifier)
+            .setThreshold((value as num).toDouble());
       default:
         throw _ProbeFailure('voice_pref: unknown key "$key"');
     }
@@ -858,6 +880,38 @@ class ProbeRunner {
         await settle(frames: step['frames'] as int? ?? 20);
         return 'wheeled ${step['target']} by $dx,$dy';
 
+      case 'middle_hold':
+        // Holds the middle mouse button at the target's centre, moves `dy`
+        // and keeps holding for `ms` (#188), then lets go. One mouse at a
+        // time: the hover pointer leaves first and comes back on next hover.
+        final finder = _finder(step);
+        final at = tester.getCenter(finder);
+        await _hoverGesture?.removePointer();
+        _hoverGesture = null;
+        final g = await tester.createGesture(
+            kind: PointerDeviceKind.mouse, buttons: kMiddleMouseButton);
+        await g.addPointer(location: at);
+        await g.down(at);
+        await settle(frames: 2);
+        await g.moveBy(Offset(0, (step['dy'] as num?)?.toDouble() ?? -120));
+        final ms = step['ms'] as int? ?? 1000;
+        final end = DateTime.now().add(Duration(milliseconds: ms));
+        // `shot` names a capture taken half way through the hold (the anchor).
+        final shotName = step['shot'] as String?;
+        final shotAt = DateTime.now().add(Duration(milliseconds: ms ~/ 2));
+        var shotTaken = shotName == null;
+        while (DateTime.now().isBefore(end)) {
+          await settle(frames: 1);
+          if (!shotTaken && DateTime.now().isAfter(shotAt)) {
+            shotTaken = true;
+            extra['shot'] = await shot(shotName!, crops: _crops(step));
+          }
+        }
+        await g.up();
+        await g.removePointer();
+        await settle(frames: step['frames'] as int? ?? 10);
+        return 'middle held over ${step['target']} for $ms ms';
+
       case 'reveal':
         // Scrolls every scroller around the target until it is on screen,
         // for a control at the foot of a long page.
@@ -975,6 +1029,44 @@ class ProbeRunner {
 
       case 'mem':
         return _mem(step);
+
+      case 'capture_level':
+        // The capture processor's live readings (#160): levelDb, vad,
+        // gateOpen, inputDb. With `ms`, polls that long and reports the
+        // median and 90th percentile of inputDb and levelDb instead.
+        final pollMs = step['ms'] as int?;
+        if (pollMs == null) {
+          return 'capture_level '
+              '${jsonEncode(await webrtc_helper.Helper.getCaptureLevel())}';
+        }
+        final inputs = <double>[], levels = <double>[];
+        final until = DateTime.now().add(Duration(milliseconds: pollMs));
+        while (DateTime.now().isBefore(until)) {
+          final r = await webrtc_helper.Helper.getCaptureLevel();
+          inputs.add((r['inputDb'] as num?)?.toDouble() ?? -100);
+          levels.add((r['levelDb'] as num?)?.toDouble() ?? -100);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        return 'capture_level_stats ${jsonEncode({
+              'n': inputs.length,
+              'inputDb': _spread(inputs),
+              'levelDb': _spread(levels),
+            })}';
+
+      case 'mic_level':
+        // The raw device level the Settings bar reads outside a call (#160),
+        // per 10 ms chunk for `ms`: median and 90th percentile. Out of a call
+        // only: it opens the mic itself.
+        final chunks = <double>[];
+        final meter = MicLevelCapture();
+        await meter.start(onChunk: (_, db) => chunks.add(db));
+        await Future<void>.delayed(
+            Duration(milliseconds: step['ms'] as int? ?? 5000));
+        await meter.stop();
+        return 'mic_level ${jsonEncode({
+              'n': chunks.length,
+              'db': _spread(chunks),
+            })}';
 
       case 'voice_pref':
         return _voicePref(step);

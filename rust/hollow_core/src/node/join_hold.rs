@@ -155,6 +155,15 @@ impl JoinHold {
         self.fresh.contains_key(server) && (self.caught.contains(server) || others.is_empty())
     }
 
+    /// [`Self::caught_up`], or the room shown to us for [`HOLD_WAIT`] with no answer yet:
+    /// what an ask a member back from away answers is judged by (HOL-SEC-121, -286). It
+    /// does not wait for `topic_catchup_done`: the rings carry channel traffic, never the
+    /// roster or settling ops an answer about a restore reads, and a stale "dropped" only
+    /// reaches a member whose fold counts it, which ignores it.
+    pub(crate) fn answers_now(&self, server: &str, others: &[String]) -> bool {
+        self.caught_up(server, others) || self.fresh.get(server).is_some_and(|f| f.since.elapsed() >= HOLD_WAIT)
+    }
+
     /// `msg` back when it may be judged now; `None` when it waits or is dropped.
     /// `visible` names the member devices the relay shows us in a server's room. A
     /// withdrawal always comes straight back: noting one writes nothing, so it is read

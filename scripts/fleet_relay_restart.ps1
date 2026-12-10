@@ -353,14 +353,20 @@ ws.addEventListener('message', (ev) => {
   let msg;
   try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : ''); } catch (_) { return; }
   if (msg.type === 'auth_challenge') {
-    // auth_v2_message: no license key, so the digest line is empty.
+    // No license key, so the digest line is empty. The control asks for a new session
+    // (auth v3) as every app does: a full login without one is refused as an app before
+    // 0.12.1 (relay old_clients.h).
     const nonce = String(msg.nonce || '');
-    const signed = `hollow-ws-auth2\n${domain}\n${nonce}\n${peerId}\n${timestamp}\n${mode}\n`;
+    const signed = control
+      ? `hollow-ws-auth3\n${domain}\n${nonce}\n${peerId}\n${timestamp}\n${mode}\n\nnew\n0`
+      : `hollow-ws-auth2\n${domain}\n${nonce}\n${peerId}\n${timestamp}\n${mode}\n`;
     const signature = crypto.sign(null, Buffer.from(signed), privateKey).toString('base64');
-    ws.send(JSON.stringify({
-      type: 'auth', v: 2, peer_id: peerId, public_key: proto.toString('base64'),
+    const auth = {
+      type: 'auth', v: control ? 3 : 2, peer_id: peerId, public_key: proto.toString('base64'),
       timestamp, signature, nonce, domain, guest: !control,
-    }));
+    };
+    if (control) Object.assign(auth, { session: 'new', in_h: 0 });
+    ws.send(JSON.stringify(auth));
     return;
   }
   if (msg.type === 'auth_failed') return finish(`ERROR auth_failed ${msg.error || ''}`);

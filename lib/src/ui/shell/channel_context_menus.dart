@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
@@ -177,15 +178,11 @@ List<HollowMenuEntry> _channelTileEntries(
   ];
 }
 
-/// Marks every message in [channelId] seen.
-///
-/// Unread state compares MILLISECOND timestamps off a ms-sorted list, so the
-/// watermark is the LAST message in the in-memory list, exactly as channel
-/// selection computes it.
+/// Marks every message in [channelId] seen, up to the newest one this device has
+/// shown (`latestIdOf`, the same read channel selection uses).
 void _markChannelRead(WidgetRef ref, String serverId, String channelId) {
-  final msgs = ref.read(channelChatProvider)['$serverId:$channelId'];
   final latestId =
-      (msgs != null && msgs.isNotEmpty) ? msgs.last.messageId : null;
+      ref.read(channelChatProvider.notifier).latestIdOf(serverId, channelId);
   ref
       .read(unreadProvider.notifier)
       .markChannelSeen(serverId, channelId, latestId);
@@ -409,6 +406,9 @@ void renameChannelFlow(BuildContext context, WidgetRef ref, String serverId,
     initial: channel.name,
     confirmLabel: 'Rename',
     maxLength: 32,
+    inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
+    validator: (name) =>
+        FoldText.nameFits(name) ? null : foldTooLong('That name'),
     onSubmit: (name) async {
       if (name == channel.name) return;
       await crdt_api.renameChannel(
@@ -520,6 +520,9 @@ void _renameCategory(BuildContext context, WidgetRef ref, String serverId,
     hintText: 'Category name',
     initial: currentName,
     confirmLabel: 'Rename',
+    inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
+    validator: (name) =>
+        FoldText.nameFits(name) ? null : foldTooLong('That name'),
     onSubmit: (name) async {
       if (name == currentName) return;
       _mutateLayout(ref, serverId, (layout) {
@@ -637,6 +640,9 @@ void _createCategory(BuildContext context, WidgetRef ref, String serverId) {
     hintText: 'Category name',
     initial: '',
     confirmLabel: 'Create',
+    inputFormatters: FoldText.nameFormatters(FoldText.nameChars),
+    validator: (name) =>
+        FoldText.nameFits(name) ? null : foldTooLong('That name'),
     onSubmit: (name) async {
       // Appended AFTER every channel, so a new category starts empty at the
       // bottom instead of appearing to swallow everything below it.

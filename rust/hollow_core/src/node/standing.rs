@@ -139,17 +139,22 @@ impl Rule {
     }
 
     /// Whether `master` may stand for election: under standing, one of its online
-    /// devices holds a bound leaf in our tree, when we hold one, and that leaf declares
-    /// the tally unless no online leaf does. This device counts as online, never our
-    /// other devices: every replica must reach the same verdict from the same presence.
-    /// An owner whose only online device is leafless answers nothing for the group.
+    /// devices holds a bound leaf in our tree, when we hold one. This device counts as
+    /// online, never our other devices: every replica must reach the same verdict from
+    /// the same presence. An owner whose only online device is leafless answers nothing
+    /// for the group.
+    ///
+    /// Never whether the leaf declares the tally: that is what a missed commit leaves
+    /// stale, so two copies of a fork would each keep the other side out and never probe
+    /// across. A leaf from before the tally refreshes when its device commits.
     pub(crate) fn admits(&self, master: &str, _local_master: &str, peers: &Peers) -> bool {
-        let Rule::Standing(Some(Holders { leaves, us, .. })) = self else { return true };
+        let Rule::Standing(Some(Holders { leaves, us, declaring, .. })) = self else { return true };
         let online = |device: &str| device == us || peers.values().any(|room| room.contains(device));
-        // A 0.12.2 device neither follows standing nor hears a carried KeyPackage, but one
-        // fresh leaf alone must neither capture leadership nor, gone, freeze the group.
-        let declaring_online = leaves.iter().any(|(device, (_, declares))| *declares && online(device));
-        leaves.iter().any(|(device, (m, declares))| m == master && (*declares || !declaring_online) && online(device))
+        if knobs::on(knobs::Knob::Rule014, us) {
+            let declaring_online = leaves.keys().any(|d| declaring.contains(d) && online(d));
+            return leaves.iter().any(|(d, m)| m == master && (declaring.contains(d) || !declaring_online) && online(d));
+        }
+        leaves.iter().any(|(device, m)| m == master && online(device))
     }
 
     /// Whether our probes found `master` silent in this group ([`LeadBook::skipped`]).
@@ -160,20 +165,24 @@ impl Rule {
     }
 }
 
-/// The bound leaves of our tree of a group, by device: (master, declares the tally),
-/// and this device's id (`us`), the one device presence lists never show us.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The bound leaves of our tree of a group, device -> master, and this device's id
+/// (`us`), the one device presence lists never show us.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Holders {
-    pub(crate) leaves: HashMap<String, (String, bool)>,
+    pub(crate) leaves: HashMap<String, String>,
     pub(crate) us: String,
+    /// The devices whose leaves declare the tally, read only by a device standing in for 0.14.
+    pub(crate) declaring: HashSet<String>,
     /// Masters our probes found silent here ([`Rule::silent`]); this replica's alone.
     pub(crate) silent: HashSet<String>,
 }
 
+#[cfg(test)]
 impl From<HashMap<String, String>> for Holders {
-    /// Every leaf declaring the tally.
+    /// Every leaf declaring the tally (tests only: production reads declarations from the tree).
     fn from(leaves: HashMap<String, String>) -> Self {
-        Holders { leaves: leaves.into_iter().map(|(device, master)| (device, (master, true))).collect(), ..Default::default() }
+        let declaring = leaves.keys().cloned().collect();
+        Holders { leaves, declaring, ..Default::default() }
     }
 }
 
@@ -183,9 +192,18 @@ pub(crate) fn tree_declares(records: &[LeafRecord]) -> bool {
     !records.is_empty() && records.iter().all(|r| r.identity.is_some() && r.declares)
 }
 
+impl PartialEq for Holders {
+    fn eq(&self, other: &Self) -> bool {
+        self.leaves == other.leaves && self.us == other.us && self.silent == other.silent
+    }
+}
+
+impl Eq for Holders {}
+
 fn holders(records: &[LeafRecord]) -> Holders {
-    let leaves = records.iter().filter_map(|r| r.identity.as_ref().map(|i| (i.device.clone(), (i.master.clone(), r.declares))));
-    Holders { leaves: leaves.collect(), ..Default::default() }
+    let leaves = records.iter().filter_map(|r| r.identity.as_ref().map(|i| (i.device.clone(), i.master.clone())));
+    let declaring = records.iter().filter(|r| r.declares).filter_map(|r| r.identity.as_ref().map(|i| i.device.clone())).collect();
+    Holders { leaves: leaves.collect(), declaring, ..Default::default() }
 }
 
 /// Whether every leaf a commit writes into the group must declare the tally (the
@@ -265,6 +283,9 @@ pub(crate) const PROBE_SPACING: Duration = Duration::from_secs(20);
 /// How long a repair request we answered, and the committer its forward names, count:
 /// our window for the repair's Welcome (`mls_authority::ASKED_WINDOW`).
 const REPAIR_ASK_FOR: Duration = Duration::from_secs(120);
+
+/// The most repair invitations kept at once; only this device's own sends stamp them.
+const MAX_INVITES: usize = 4096;
 
 /// What a KeyPackage's receiver did with it (`HavenMessage::MlsKeyPackageAck`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -492,8 +513,9 @@ struct Inner {
     /// group -> (the master whose repair request we answered, the master it forwarded
     /// our package to, when).
     delegates: HashMap<String, (String, String, Instant)>,
-    /// group -> (the master we last asked to lead the heal of its fork, when).
-    heal_asks: HashMap<String, (String, Instant)>,
+    /// (group, master) -> when this device last sent that master an epoch probe or hint,
+    /// a fork-stay deferral or a repair ask (HOL-SEC-209).
+    invites: HashMap<(String, String), Instant>,
     /// group -> (our epoch, the master that sent another commit into it, when).
     forks: HashMap<String, (u64, String, Instant)>,
     /// (subgroup, member master) -> when we last asked it for a KeyPackage to seat it.
@@ -744,6 +766,41 @@ impl LeadBook {
         })
     }
 
+    /// This device sent `master` an epoch probe or hint, deferred to its copy of a fork,
+    /// or asked it to repair our leaf in `group_key`: for [`ASKED_WINDOW`] after, our
+    /// catch-up responder may ask for the KeyPackage that repairs a leaf we hold.
+    ///
+    /// [`ASKED_WINDOW`]: super::mls_authority::ASKED_WINDOW
+    pub(crate) fn note_repair_invite(&self, group_key: &str, master: &str) {
+        self.note_repair_invite_at(group_key, master, Instant::now());
+    }
+
+    pub(crate) fn note_repair_invite_at(&self, group_key: &str, master: &str, at: Instant) {
+        self.with(|i| {
+            let window = super::mls_authority::ASKED_WINDOW;
+            if i.invites.len() >= MAX_INVITES {
+                i.invites.retain(|_, t| t.elapsed() < window);
+            }
+            if i.invites.len() >= MAX_INVITES
+                && let Some(oldest) = i.invites.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone())
+            {
+                i.invites.remove(&oldest);
+            }
+            let slot = i.invites.entry((group_key.to_string(), master.to_string())).or_insert(at);
+            *slot = (*slot).max(at);
+        })
+    }
+
+    /// Whether this device invited `requester`'s repair of our leaf in `group_key`
+    /// within [`ASKED_WINDOW`](super::mls_authority::ASKED_WINDOW).
+    pub(crate) fn repair_invited(&self, group_key: &str, requester: &str) -> bool {
+        self.with(|i| {
+            i.invites.iter().any(|((g, m), at)| {
+                g == group_key && at.elapsed() < super::mls_authority::ASKED_WINDOW && super::resolver::same_identity(m, requester)
+            })
+        })
+    }
+
     /// Whether a device holding no copy of `group_key` may found it now (ask first): a
     /// pass of our walk asked every master of `order` (the online members who could seat
     /// us, less those whose every device asked us, [`Self::unseatless`]) and none took
@@ -812,19 +869,6 @@ impl LeadBook {
         })
     }
 
-    /// We asked `master` to lead the heal of `group_key`'s fork: probed it past our
-    /// election, or deferred to its copy. Only then may it repair a leaf we hold, so a
-    /// heal leader is never a standing repairer of a healthy group.
-    pub(crate) fn note_heal_ask(&self, group_key: &str, master: &str) {
-        self.note_heal_ask_at(group_key, master, Instant::now());
-    }
-
-    pub(crate) fn note_heal_ask_at(&self, group_key: &str, master: &str, at: Instant) {
-        self.with(|i| {
-            i.heal_asks.insert(group_key.to_string(), (master.to_string(), at));
-        })
-    }
-
     /// `master` sent a commit into `epoch`, ours, other than the one we merged.
     pub(crate) fn note_fork(&self, group_key: &str, epoch: u64, master: &str) {
         self.with(|i| {
@@ -841,15 +885,6 @@ impl LeadBook {
         })
     }
 
-    /// Whether we asked `master` to lead the heal of `group_key` within the window a
-    /// repair's Welcome gets (`mls_authority::ASKED_WINDOW`).
-    pub(crate) fn heal_asked(&self, group_key: &str, master: &str) -> bool {
-        self.with(|i| {
-            i.heal_asks.get(group_key).is_some_and(|(m, at)| {
-                at.elapsed() < super::mls_authority::ASKED_WINDOW && super::resolver::same_identity(m, master)
-            })
-        })
-    }
 
     /// The master `requester` lately named as committing the repair we answered it with.
     pub(crate) fn repair_delegate(&self, group_key: &str, requester: &str) -> Option<String> {
@@ -1277,13 +1312,18 @@ pub(crate) fn ack_key_package(
 /// Test-only switches, by device id. `OldLeaf`: the device mints leaves without the
 /// tally and, like 0.12.2, never acks or forwards a KeyPackage. `NoRatchet`: its
 /// committer skips the ratchet, and a group it founds requires no tally (one founded
-/// before 0.14). `WelcomeOnReceipt`: a hostile committer that queues every KeyPackage
-/// it receives, elected or not.
+/// before 0.14). `Rule014`: the device elects, judges answerers and gates repairs of its
+/// leaf as 0.14.x did and states no copy in its KeyPackage requests. Its repair gate is
+/// `may_repair_our_leaf` alone, stricter than 0.14.1, which also let its `heal_leader`
+/// repair a held leaf after a heal ask: real 0.14.1 peers leave a slightly wider HOL-SEC-209
+/// residual than the mixed tests show. `WelcomeOnReceipt`: a
+/// hostile committer that queues every KeyPackage it receives, elected or not.
 pub(crate) mod knobs {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub(crate) enum Knob {
         OldLeaf,
         NoRatchet,
+        Rule014,
         WelcomeOnReceipt,
     }
 
@@ -1298,6 +1338,20 @@ pub(crate) mod knobs {
             set.insert((knob, device.to_string()));
         } else {
             set.remove(&(knob, device.to_string()));
+        }
+    }
+
+    /// Whether `mls`'s own device runs as 0.14.x (`Rule014`); its id is read only in tests.
+    #[inline]
+    pub(crate) fn old_014(mls: &crate::crypto::MlsManager) -> bool {
+        #[cfg(test)]
+        {
+            on(Knob::Rule014, &mls.credential_identity())
+        }
+        #[cfg(not(test))]
+        {
+            let _ = mls;
+            false
         }
     }
 
@@ -1423,12 +1477,12 @@ mod tests {
         let on = vec![rec("o-d", "o", true), rec("a-d", "a", true)];
         let mixed = vec![rec("o-d", "o", true), rec("a-d", "a", false)];
         let unbound = vec![rec("o-d", "o", true), LeafRecord { identity: None, ..rec("x", "x", true) }];
-        let led_by = |leaves: &[(&str, &str, bool)]| {
-            Rule::Standing(Some(Holders { leaves: leaves.iter().map(|(d, m, decl)| (d.to_string(), (m.to_string(), *decl))).collect(), ..Default::default() }))
+        let led_by = |leaves: &[(&str, &str)]| {
+            Rule::Standing(Some(Holders { leaves: leaves.iter().map(|(d, m)| (d.to_string(), m.to_string())).collect(), ..Default::default() }))
         };
-        assert_eq!(rule_from(&on, false, None), led_by(&[("o-d", "o", true), ("a-d", "a", true)]), "all declare");
-        assert_eq!(rule_from(&mixed, false, None), led_by(&[("o-d", "o", true), ("a-d", "a", false)]), "a stale leaf never turns standing off");
-        assert_eq!(rule_from(&unbound, false, None), led_by(&[("o-d", "o", true)]), "an unbound leaf never leads");
+        assert_eq!(rule_from(&on, false, None), led_by(&[("o-d", "o"), ("a-d", "a")]), "all declare");
+        assert_eq!(rule_from(&mixed, false, None), led_by(&[("o-d", "o"), ("a-d", "a")]), "a stale leaf never turns standing off");
+        assert_eq!(rule_from(&unbound, false, None), led_by(&[("o-d", "o")]), "an unbound leaf never leads");
         assert_eq!(rule_from(&[], false, None), Rule::Standing(None), "no copy here: the CRDT's members by standing");
         // A Legacy server has no provable fold to rank by.
         assert_eq!(rule_from(&mixed, true, None), Rule::Old);
@@ -1437,7 +1491,7 @@ mod tests {
         assert!(!Rule::Abstain.may_lead() && !Rule::Abstain.on());
         assert!(tree_declares(&on), "`declares` decides, never whether the tally decodes (tally: None above)");
         let sub_on = vec![rec("a-d", "a", true)];
-        assert_eq!(rule_from(&on, false, Some(Some(&sub_on))), led_by(&[("a-d", "a", true)]), "a subgroup: its own holders");
+        assert_eq!(rule_from(&on, false, Some(Some(&sub_on))), led_by(&[("a-d", "a")]), "a subgroup: its own holders");
         assert_eq!(rule_from(&mixed, false, Some(None)), Rule::Standing(None), "founding a subgroup: CRDT qualifiers");
         assert_eq!(rule_from(&mixed, true, Some(Some(&sub_on))), Rule::Old);
         assert_eq!(rule_from(&on, true, Some(Some(&sub_on))), Rule::Abstain);
@@ -1455,16 +1509,16 @@ mod tests {
         assert!(!o_master_only.admits("o", "o", &peers), "our other device that nobody sees online does not");
         assert!(!rule.admits("zz", "me", &peers), "no leaf at all");
         assert!(Rule::Old.admits("zz", "me", &peers));
-        // A leaf without the tally stands only while no online leaf declares it, so one
-        // fresh leaf never captures leadership and, gone, never freezes the group.
+        // a15-leader: a leaf without the tally stands like any other, beside an online
+        // declaring leaf too, so trees that differ only in who declares elect alike.
         let both: Peers = [("room".to_string(), ["o-d".to_string(), "a-d".to_string()].into())].into();
         let mixed = rule_from(&mixed, false, None);
-        assert!(!mixed.admits("a", "me", &both), "beside an online declaring leaf");
-        assert!(!mixed.admits("a", "a", &both), "beside an online declaring leaf, as ourselves");
+        assert!(mixed.admits("a", "me", &both), "beside an online declaring leaf");
+        assert!(mixed.admits("a", "a", &both), "beside an online declaring leaf, as ourselves");
         assert!(mixed.admits("o", "me", &both));
         let a_only: Peers = [("room".to_string(), ["a-d".to_string()].into())].into();
-        assert!(mixed.admits("a", "me", &a_only), "no declaring leaf online: every bound leaf stands");
-        assert!(!mixed.admits("o", "me", &a_only), "and the absent one does not");
+        assert!(mixed.admits("a", "me", &a_only));
+        assert!(!mixed.admits("o", "me", &a_only), "the absent one does not");
     }
 
     /// The ratchet holds in every anchored server and in a Legacy one once its tree
@@ -1935,27 +1989,34 @@ mod tests {
         assert!(worst <= 1, "our responder fell to {}", standing[worst]);
     }
 
-    /// Two replicas with the same tree and the same view of who is online admit the same
-    /// candidates. B's phone holds the only declaring leaf and is offline (or hidden);
-    /// B's desktop and A's device hold leaves from before the tally. Only this device
-    /// counts as online by exception, never our other devices.
+    /// a15-leader: two copies of a fork whose trees differ only in which leaves declare
+    /// the tally (each side refreshed its own while the other was away) admit the same
+    /// masters from the same presence, so both elect one leader and probe across. Only
+    /// this device counts as online by exception, never our other devices.
     #[test]
-    fn w2b_replicas_with_one_tree_and_one_presence_admit_the_same_masters() {
-        let leaves: HashMap<String, (String, bool)> = [
-            ("a-d".to_string(), ("a".to_string(), false)),
-            ("b-desk".to_string(), ("b".to_string(), false)),
-            ("b-phone".to_string(), ("b".to_string(), true)),
-        ]
-        .into();
-        let at = |us: &str| Rule::Standing(Some(Holders { leaves: leaves.clone(), us: us.to_string(), ..Default::default() }));
-        // A's node sees B's desktop; B's desktop sees A. B's phone is in no room.
-        let seen_by_a: Peers = [("room".to_string(), ["b-desk".to_string()].into())].into();
-        let seen_by_b: Peers = [("room".to_string(), ["a-d".to_string()].into())].into();
-        let admitted = |rule: Rule, local: &str, peers: &Peers| ["a", "b"].into_iter().filter(|m| rule.admits(m, local, peers)).collect::<Vec<_>>();
-        assert_eq!(admitted(at("a-d"), "a", &seen_by_a), vec!["a", "b"], "no declaring leaf online: every bound leaf stands");
-        assert_eq!(admitted(at("b-desk"), "b", &seen_by_b), vec!["a", "b"], "A's and B's replicas disagree on who may lead");
-        // Our own declaring leaf counts the moment it is this device's.
-        assert_eq!(admitted(at("b-phone"), "b", &seen_by_b), vec!["b"], "this device declares and is online");
+    fn trees_that_differ_only_in_who_declares_admit_the_same_masters() {
+        let rec = |dev: &str, master: &str, declares: bool| LeafRecord {
+            index: 0,
+            identity: Some(crate::crypto::LeafIdentity { device: dev.into(), master: master.into() }),
+            declares,
+            tally: None,
+            commit_written: false,
+            fresh_day: 0,
+        };
+        let tree = |a: bool, c: bool| vec![rec("a-d", "a", a), rec("b-d", "b", a), rec("c-d", "c", c), rec("d-d", "d", c), rec("o-d", "o", false)];
+        let at = |records: &[LeafRecord], us: &str| match rule_from(records, false, None) {
+            Rule::Standing(Some(h)) => Rule::Standing(Some(Holders { us: us.to_string(), ..h })),
+            other => other,
+        };
+        let (a_side, c_side) = (tree(true, false), tree(false, true));
+        let room: Peers = [("room".to_string(), ["a-d", "b-d", "c-d", "d-d"].iter().map(|d| d.to_string()).collect())].into();
+        let admitted = |rule: Rule, local: &str| ["a", "b", "c", "d", "o"].into_iter().filter(|m| rule.admits(m, local, &room)).collect::<Vec<_>>();
+        assert_eq!(admitted(at(&a_side, "a-d"), "a"), vec!["a", "b", "c", "d"], "A's copy admits the far side");
+        assert_eq!(admitted(at(&c_side, "c-d"), "c"), vec!["a", "b", "c", "d"], "C's copy admits the far side");
+        // The owner's device is offline: only this device counts by exception.
+        assert_eq!(admitted(at(&a_side, "o-d"), "o"), vec!["a", "b", "c", "d", "o"]);
+        let away: Peers = [("room".to_string(), ["c-d".to_string()].into())].into();
+        assert!(!at(&a_side, "a-d").admits("b", "a", &away), "our sibling nobody sees online");
     }
 
     /// REVIEW (t14-mlsjoin, finding 1): the stale-leaf repair picks its target from
@@ -1980,7 +2041,7 @@ mod tests {
         assert_eq!(WalkView::of(&s, &peers).order(&s, "rvme", &peers), vec!["rvadm".to_string()], "precondition: the view alone puts the admin in the leafless walk");
         let order = walk_order(&s, "rvme", &peers);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let msg = super::super::types::HavenMessage::MlsKeyPackageRequest { server_id: s.server_id.clone(), channel_id: None };
+        let msg = super::super::types::HavenMessage::MlsKeyPackageRequest { server_id: s.server_id.clone(), channel_id: None, view: None };
         for target in &order {
             let reached = crate::node::crypto_handler::carry_key_package_to_identity(&tx, &peers, target, &msg);
             assert!(

@@ -9,6 +9,7 @@ import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/media_route_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/speaking_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/services/window_fullscreen.dart';
@@ -347,7 +348,6 @@ class VcCallStageSource extends CallStageSource {
     }
     final notifier = ref.read(voiceChannelProvider.notifier);
     final links = ref.watch(deviceLinkProvider);
-    final profiles = ref.watch(profileProvider);
     final me = ref.watch(identityProvider).peerId ?? '';
 
     void focusOn(CallSourceId? source) {
@@ -378,9 +378,11 @@ class VcCallStageSource extends CallStageSource {
       ),
       for (final p in vcRemoteParticipants(ref, vc, serverId, channelId))
           _remote(ref, vc, notifier, p, links.identityOf(p),
-              displayNameFor(profiles, links.identityOf(p)), focusOn),
+              ref.serverName(serverId, links.identityOf(p)), focusOn),
     ];
 
+    final watchers =
+        {for (final w in vc.shareWatchers) links.identityOf(w)}.toList();
     final shares = <CallShare>[
       for (final e in vc.peerScreenSharing.entries)
         if (e.value && e.key != me)
@@ -388,7 +390,7 @@ class VcCallStageSource extends CallStageSource {
             owner: e.key,
             master: links.identityOf(e.key),
             isMine: false,
-            name: displayNameFor(profiles, links.identityOf(e.key)),
+            name: ref.serverName(serverId, links.identityOf(e.key)),
             watched: vc.watchingScreenShares.contains(e.key),
             renderer: vc.watchingScreenShares.contains(e.key)
                 ? notifier.getScreenShareRenderer(e.key)
@@ -407,8 +409,10 @@ class VcCallStageSource extends CallStageSource {
           watched: true,
           renderer: notifier.localScreenShareRenderer,
           quality: vc.screenShareLabel,
-          watchers: {for (final w in vc.shareWatchers) links.identityOf(w)}
-              .toList(),
+          watchers: watchers,
+          firstWatcherName: watchers.isEmpty
+              ? null
+              : ref.serverName(serverId, watchers.first),
         ),
     ];
 

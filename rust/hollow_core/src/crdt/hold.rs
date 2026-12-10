@@ -282,7 +282,18 @@ impl ServerState {
     /// force after the cut) admits again; the ask stays open (`Verdict::Later`).
     pub(crate) fn join_key_waits(&self) -> bool {
         let (Some(reg), Some(cut)) = (self.join_secret.as_ref().filter(|_| self.cut), self.owner_cut_ms()) else { return false };
-        reg.hlc().physical_ms <= cut && !self.key_from_settling_after_cut()
+        let from_base = !self.held_ops().any(|o| o.hlc == *reg.hlc() && matches!(o.payload, CrdtPayload::JoinKeySet { .. }));
+        (reg.hlc().physical_ms <= cut || (from_base && self.base_writer_dropped())) && !self.key_from_settling_after_cut()
+    }
+
+    /// Whether the base's own checkpoint was proven by a device the NEW view drops and no
+    /// retire endorses: that device holds every key the base brings, however stamped.
+    fn base_writer_dropped(&self) -> bool {
+        let Some(b) = self.base.as_ref() else { return false };
+        let held = self.recovery.as_ref().and_then(|r| r.base_op.as_ref()).into_iter().chain(self.op_log.iter()).chain(self.stored.iter().map(|(o, _)| o));
+        held.filter(|o| matches!(o.payload, CrdtPayload::ServerCheckpoint { .. }))
+            .find(|o| self.content_of(o) == b.hash)
+            .is_some_and(|o| self.new_view_verdict(o) != Verdict::Counted && !self.endorsed_by_new_view(o))
     }
 
     /// HOL-SEC-235: whether the join gate turns away every newcomer whatever its link
@@ -326,27 +337,29 @@ impl ServerState {
 
     /// HOL-SEC-235: the invite keys (as an ask names them) set after `after_ms`: by the
     /// owner, proven by a device the view counts; or, set by no held op (a base brought
-    /// them), the key in force or a retired one stamped after it, or the key a settling
-    /// after the cut put in force. No device cut off by then can hold one.
+    /// them, written by a device the view counts), the key in force or a retired one
+    /// stamped after it, or the key a settling after the cut put in force. No device cut
+    /// off by then can hold one.
     pub(super) fn keys_set_after(&self, after_ms: u64) -> HashSet<String> {
         let Some(owner) = self.anchor_owner() else { return Default::default() };
         let key_ops: Vec<&CrdtOp> = self.held_ops().filter(|o| matches!(o.payload, CrdtPayload::JoinKeySet { .. })).collect();
         let mut out: HashSet<String> = key_ops
             .iter()
             .filter(|o| o.author == owner && o.hlc.physical_ms > after_ms)
-            .filter(|o| o.proven_device().is_some_and(|d| self.authority.counts(&owner, d)))
+            .filter(|o| o.proven_device().is_some() && self.new_view_verdict(o) == Verdict::Counted)
             .filter_map(|o| match &o.payload {
                 CrdtPayload::JoinKeySet { secret } => super::server_state::join_key_text(secret),
                 _ => None,
             })
             .collect();
         let from_base = |at: &super::hlc::HlcTimestamp| !key_ops.iter().any(|o| o.hlc == *at);
+        let base_dropped = self.base_writer_dropped();
         if let Some(reg) = self.join_secret.as_ref().filter(|r| from_base(r.hlc()))
-            && (reg.hlc().physical_ms > after_ms || self.key_from_settling_after_cut())
+            && ((reg.hlc().physical_ms > after_ms && !base_dropped) || self.key_from_settling_after_cut())
         {
             out.extend(super::server_state::join_key_text(reg.read()));
         }
-        for (_, secret) in self.join_secrets_retired.iter().filter(|(at, _)| at.physical_ms > after_ms && from_base(at)) {
+        for (_, secret) in self.join_secrets_retired.iter().filter(|(at, _)| at.physical_ms > after_ms && from_base(at) && !base_dropped) {
             out.extend(super::server_state::join_key_text(secret));
         }
         out
@@ -460,11 +473,54 @@ impl ServerState {
             // Seated by the base, which the view judged eligible.
             None => true,
             Some(o) => {
-                (!hold || self.direct_verdict(o) == Verdict::Counted || self.is_endorsed(o))
+                (!hold || self.new_view_verdict(o) == Verdict::Counted || self.endorsed_by_new_view(o))
                     && !cut.is_some_and(|(at, fresh)| stale_admission(o, *at, fresh))
                     && self.admitted_by_view(&o.author, hold, cut, seen)
             }
         }
+    }
+
+    /// [`Self::direct_verdict`] by the NEW view: a floor round counts the owner's dropped
+    /// writers again (8.8 item 1, H4) to judge the fold, never who takes a secret
+    /// (HOL-SEC-234). Read off the live view, not `Round.unpinned`, which a roster saved
+    /// during the round leaves stale.
+    fn new_view_verdict(&self, op: &CrdtOp) -> Verdict {
+        let round = self.recovery.as_ref().and_then(|r| r.round.as_ref()).filter(|r| r.owner == op.author);
+        match (round, op.dev.as_deref()) {
+            (Some(round), Some(dev)) if self.authority.is_set() && round.recount.contains(&dev.device) => Verdict::Uncounted,
+            _ => self.direct_verdict(op),
+        }
+    }
+
+    /// [`Self::is_endorsed`] by the NEW view: during the floor round an endorsement of the
+    /// owner's op counts only from a retire (or a base's carried one) whose prover the
+    /// round does not count again, never the dropped device vouching for itself.
+    fn endorsed_by_new_view(&self, op: &CrdtOp) -> bool {
+        let round = self.recovery.as_ref().and_then(|r| r.round.as_ref()).filter(|r| r.owner == op.author);
+        let (Some(round), Some(dev)) = (round, op.dev.as_deref()) else { return self.is_endorsed(op) };
+        if !self.is_endorsed(op) {
+            return false;
+        }
+        let h = hex::encode(op.content_hash());
+        let names = |device: &str, refs: &[super::operations::OpRef]| device == dev.device && refs.iter().any(|r| r.ms == op.hlc.physical_ms && r.c == op.hlc.counter && r.h == h);
+        let held = self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).chain(self.held.iter().map(|(o, _)| o));
+        let by_retire = held.filter(|r| r.author == op.author).any(|r| match &r.payload {
+            CrdtPayload::DeviceRetired { device, ops: refs, .. } => names(device, refs) && self.new_view_verdict(r) == Verdict::Counted,
+            _ => false,
+        });
+        by_retire
+            || self.base.as_ref().is_some_and(|b| b.state.cp_endorsed.iter().any(|e| e.author == op.author && !round.recount.contains(&e.by) && names(&e.device, &e.refs)))
+    }
+
+    /// HOL-SEC-286: whether the fold counts `us` without this recovery's hold: outside one,
+    /// membership; during one, an admission chain the NEW view counts (a step-back's
+    /// member is in no fold, a part A one only through the hold's kept ops).
+    pub(crate) fn counts_on_own(&self, us: &str) -> bool {
+        let us = super::resolve_identity(us);
+        if !self.in_recovery() {
+            return self.is_member(&us);
+        }
+        self.admitted_by_view(&us, true, None, &mut HashSet::new())
     }
 
     /// D34-1: `master`'s current span opens with an admission the NEW view counts.
@@ -1761,6 +1817,48 @@ pub(crate) mod tests {
         Arc::new(v)
     }
 
+    /// REVIEW286: a member another member's lost device admitted (a part A hold of a
+    /// non-owner identity) can still author its own signed leave, which every replica
+    /// whose hold keeps it accepts; keeping it instead leaves it with no ask and no notice
+    /// that could ever resolve it.
+    #[test]
+    fn review286_a_part_a_member_admitted_by_a_members_lost_device_leaves_at_once() {
+        let (before, _) = owner_rosters();
+        let (master, m_id, pk) = keys(OWNER);
+        let (phone, phone_id, _) = keys(PHONE);
+        let r_pub = before.r_pub.clone();
+        let (mut owner, _) = ServerState::found_on("s9".into(), m_id, Founder { device_peer_id: &phone_id, device: Some(&phone), r_pub: Some(&r_pub) }, master, pk);
+        owner.authority = view(&before);
+        admit(&mut owner, MOD);
+        owner.author_checked(P::RoleChanged { peer_id: keys(MOD).1, role: MemberRole::Moderator, priority: 0 }).unwrap();
+        let mut moderator = replica(&owner.server_id, MOD, MOD_PHONE, true);
+        moderator.authority = view(&before);
+        moderator.ingest_remote(&owner.op_log);
+        admit(&mut moderator, MEMBER);
+        owner.ingest_remote(&moderator.op_log);
+        let log: Vec<CrdtOp> = owner.op_log.iter().chain(owner.stored.iter().map(|(o, _)| o)).cloned().collect();
+        let us = keys(MEMBER).1;
+        let mut k = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        assert!(k.is_member(&us), "precondition: the moderator's phone admitted K");
+        // Only the moderator's phrase drops its phone.
+        let mut v = (*view(&before)).clone();
+        let mut r = Roster::genesis(&keys(MOD).0, &keys(MOD_RECOVERY).0, &keys(MOD_PHONE).0, 1_000);
+        r.add_vouch(sign_vouch(&keys(MOD_PHONE).0, &keys(MOD).1, &r.base(), &keys(MOD_LAPTOP).1));
+        r.add_consent(sign_consent(&keys(MOD_LAPTOP).0, &keys(MOD).1));
+        let rec = sign_recovery(&keys(MOD).0, &keys(MOD_RECOVERY).0, 2_000, std::slice::from_ref(&keys(MOD_LAPTOP).1), false);
+        r.add_phrase_statement(&r_pub_of(&keys(MOD_RECOVERY).0), Some(rec), None).expect("the phrase drops the moderator's phone");
+        v.insert(keys(MOD).1, authority::judge(&keys(MOD).1, &KeyRule::FirstHeld, &[&r]));
+        k.authority = Arc::new(v);
+        let _ = k.rebuild_now();
+        assert!(k.in_recovery() && k.is_member(&us), "precondition: a part A hold keeps K: {:?}", k.recovery.as_ref().map(|r| r.dropped.clone()));
+        let sid = k.server_id.clone();
+        assert!(crate::node::settled_out::ask_for(&k, &sid, &us, &|_| true).is_none(), "fact: no owner-written admission, so K never asks");
+        assert!(!crate::node::settled_out::keeps_leave(Some(&k), &us), "a member its fold seats should send its signed leave, not keep it");
+        // Review R5: an opener that is not the owner's fails closed; no owner settling
+        // speaks for it.
+        assert_eq!(crate::node::settled_out::hold_openers(&k), None, "a hold another identity's device opened names no owner opener");
+    }
+
     #[test]
     fn a_server_without_a_base_holds_its_members_when_the_owner_device_is_dropped() {
         let (mut owner, log) = baseless_world();
@@ -2438,6 +2536,120 @@ pub(crate) mod tests {
         assert!(!m.may_hand(&door, &keys(MOD).1) && m.may_hand(&bare, &keys(MOD).1), "a lock's door is withheld, a lock without one is not");
     }
 
+    /// HOL-SEC-234: the floor round judges the fold under the previous view (H4), the
+    /// dropped owner device counted again, but a secret set meanwhile still goes only to
+    /// members the NEW view admitted: one that device let in takes none while it runs.
+    #[test]
+    fn sec234c_during_the_floor_round_a_secret_goes_only_to_a_member_the_new_view_admitted() {
+        let mut w = world();
+        let by_phone = admit(&mut w.owner, NEWCOMER);
+        let mut m = member_of(&w, MEMBER, MEMBER_PHONE, true);
+        m.ingest_remote(std::slice::from_ref(&by_phone));
+        let newcomer = keys(NEWCOMER).1;
+        assert!(m.is_member(&newcomer) && m.takes_secrets(&newcomer), "precondition: no hold yet, the phone's newcomer takes secrets");
+        hears_of_recovery_in_round(&mut m);
+        assert!(m.in_recovery() && m.floor_round_open() && m.authority.counts(&keys(OWNER).1, &keys(PHONE).1), "precondition: the round runs under the previous view");
+        assert!(m.takes_secrets(&keys(MEMBER).1) && m.takes_secrets(&keys(MOD).1), "control: members the base seats");
+        assert!(!m.takes_secrets(&newcomer), "the dropped phone's newcomer takes a secret while the round runs");
+        // HOL-SEC-235: nor is a key the phone set after the owner's cut a fresh one while
+        // the round runs, so a newcomer the laptop let in on it takes no secret either.
+        pass(m.recovery.as_ref().and_then(|r| r.owner_at).expect("the owner's cut"));
+        let phone_key = w.owner.author_checked(P::JoinKeySet { secret: super::super::operations::JoinSecret(hex::encode([8u8; 32])) }).unwrap();
+        let mut laptop = replica(&w.owner.server_id, OWNER, LAPTOP, true);
+        laptop.authority = view(&owner_rosters().0);
+        laptop.ingest_remote(&w.log.iter().cloned().chain([by_phone, phone_key.clone()]).collect::<Vec<_>>());
+        let ask = super::super::operations::JoinAsk::sign_for_invite(&laptop.server_id, 1, &key_text(8), &keys(MODS_PICK).0).unwrap();
+        let on_phone_key = laptop.author_checked(P::MemberAdded { peer_id: keys(MODS_PICK).1, display_name: "m".into(), follow: None, ask: Some(ask) }).unwrap();
+        m.ingest_remote(&[phone_key, on_phone_key]);
+        let picked = keys(MODS_PICK).1;
+        assert!(m.floor_round_open() && m.is_member(&picked), "precondition: the round runs, the fold seats the laptop's newcomer");
+        assert!(!m.takes_secrets(&picked), "a newcomer let in on a key the dropped phone set after the cut takes a secret");
+        let _ = m.end_floor_round(&[]);
+        assert!(!m.takes_secrets(&newcomer), "nor once it ended");
+    }
+
+    /// HOL-SEC-234 (review): the dropped phone's own retire, counted under the round's
+    /// pinned view, endorses none of its admissions for secrets: whether it reached us
+    /// before the round or during it, its newcomer takes nothing while the round runs.
+    #[test]
+    fn sec234c_the_dropped_phones_own_retire_endorses_nothing_during_the_round() {
+        for during in [true, false] {
+            let mut w = world();
+            let by_phone = admit(&mut w.owner, NEWCOMER);
+            let retire = w.owner.create_op(P::DeviceRetired { device: keys(PHONE).1, ops: vec![super::super::operations::OpRef::of(&by_phone)], posts_until_ms: None, restore: None });
+            let mut m = member_of(&w, MEMBER, MEMBER_PHONE, true);
+            m.ingest_remote(std::slice::from_ref(&by_phone));
+            if !during {
+                m.ingest_remote(std::slice::from_ref(&retire));
+            }
+            hears_of_recovery_in_round(&mut m);
+            assert!(m.floor_round_open(), "precondition: the round runs ({during})");
+            if during {
+                m.ingest_remote(std::slice::from_ref(&retire));
+            } else {
+                // Any refold during the round (here a rebuild) recomputes the endorsements.
+                let _ = m.rebuild_now();
+            }
+            let newcomer = keys(NEWCOMER).1;
+            assert!(m.floor_round_open() && m.is_member(&newcomer), "precondition: still in the round, the newcomer seated ({during})");
+            assert!(!m.takes_secrets(&newcomer), "the phone's own retire hands its newcomer secrets during the round (retire during the round: {during})");
+        }
+    }
+
+    /// HOL-SEC-234: the NEW view during the round is the live one: an owner device a
+    /// roster saved mid-round cuts stops handing out secrets at once, though the round
+    /// opened while it still counted.
+    #[test]
+    fn sec234c_an_owner_device_cut_during_the_round_admits_nobody_to_secrets() {
+        const TABLET: u8 = 22;
+        let w = world();
+        let mut m = member_of(&w, MEMBER, MEMBER_PHONE, true);
+        hears_of_recovery_in_round(&mut m);
+        assert!(m.floor_round_open(), "precondition: the round runs");
+        pass(m.recovery.as_ref().and_then(|r| r.owner_at).expect("the owner's cut"));
+        let mut laptop = replica(&w.owner.server_id, OWNER, LAPTOP, true);
+        laptop.authority = view(&owner_rosters().1);
+        laptop.ingest_remote(&w.log);
+        let key = laptop.author_checked(join_key(9)).unwrap();
+        let ask = super::super::operations::JoinAsk::sign_for_invite(&laptop.server_id, 1, &key_text(9), &keys(NEWCOMER).0).unwrap();
+        let by_laptop = laptop.author_checked(P::MemberAdded { peer_id: keys(NEWCOMER).1, display_name: "m".into(), follow: None, ask: Some(ask) }).unwrap();
+        m.ingest_remote(&[key, by_laptop]);
+        let newcomer = keys(NEWCOMER).1;
+        assert!(m.is_member(&newcomer) && m.takes_secrets(&newcomer), "control: the laptop counts, its newcomer on its fresh key takes secrets");
+        // The phrase now keeps only a tablet: the view the node refreshes mid-round.
+        let (master, m_id, _) = keys(OWNER);
+        let mut later = owner_rosters().1;
+        let recovery = sign_recovery(&master, &keys(RECOVERY).0, 3_000, std::slice::from_ref(&keys(TABLET).1), false);
+        later.add_phrase_statement(&r_pub_of(&keys(RECOVERY).0), Some(recovery), None).expect("the phrase drops the laptop");
+        later.add_consent(sign_consent(&keys(TABLET).0, &m_id));
+        m.authority = view(&later);
+        m.pin_round_view();
+        assert!(m.floor_round_open() && !m.authority.counts(&m_id, &keys(LAPTOP).1), "precondition: the round runs, the view cut the laptop");
+        assert!(!m.takes_secrets(&newcomer), "the laptop cut mid-round still hands its newcomer a secret");
+    }
+
+    /// HOL-SEC-235: a key the dropped phone set, stamped ahead of a member's cut and
+    /// brought only by the phone's own checkpoint (no held op), is no key set since the
+    /// cut, and the phone knows it: it admits nobody, like one a held op of the phone's set.
+    #[test]
+    fn sec234c_a_key_only_the_dropped_phones_checkpoint_brings_is_never_fresh() {
+        let mut w = world();
+        let wall = super::super::hlc::wall_clock_ms();
+        w.owner.set_hlc(super::super::hlc::Hlc::for_device_at(keys(OWNER).1, &keys(PHONE).1, wall + 180_000));
+        let key = w.owner.author_checked(join_key(6)).unwrap();
+        let cp2 = checkpoint(&mut w.owner);
+        let mut m = replica(&w.owner.server_id, MEMBER, MEMBER_PHONE, true);
+        m.authority = view(&owner_rosters().0);
+        m.ingest_remote(&w.log.iter().cloned().chain([cp2.clone()]).collect::<Vec<_>>());
+        assert_eq!(m.base.as_ref().map(|b| b.hash), Some(cp2.content_hash()), "precondition: the phone's cp2 is the base");
+        assert!(!m.held_ops().any(|o| o.hlc == key.hlc) && m.join_public_text() == Some(key_text(6)), "precondition: only cp2 brings the key in force");
+        hears_of_recovery(&mut m);
+        let cut = m.owner_cut_ms().expect("the owner's cut");
+        assert!(m.in_recovery() && key.hlc.physical_ms > cut && m.join_public_text() == Some(key_text(6)), "precondition: the hold keeps cp2's key, stamped past the cut");
+        assert!(!m.keys_set_after(cut).contains(&key_text(6)), "a key only the dropped phone's checkpoint brings reads as set since the cut");
+        assert!(m.join_key_admits_nobody(), "a key the dropped phone set admits newcomers during the hold");
+    }
+
     /// HOL-SEC-234: a join answer during the hold hands the join key only to a newcomer
     /// the view admitted through its admitter; one a member only the hold counts admitted
     /// gets every other op (the legacy whole-log answer comes from a server no recovery holds).
@@ -2706,5 +2918,47 @@ pub(crate) mod tests {
         let set_at = laptop.join_secret.as_ref().unwrap().hlc().physical_ms as i64;
         with_owner_cut(&mut laptop, Some(set_at));
         assert_eq!(read(&laptop, &owner), keyless, "a key that waits is never handed out");
+    }
+
+    /// `part_a_keeps` (HOL-SEC-260): once a base and its parent both decide an op a part A
+    /// hold recorded, the hold still keeps its row, in the plan and at the door alike, so
+    /// the record settling finds it.
+    #[test]
+    fn a_part_a_hold_keeps_its_rows_through_a_floor_advance() {
+        let (mut owner, mut log) = baseless_world();
+        let ban = log.iter().find(|o| matches!(o.payload, P::MemberBanned { .. })).cloned().expect("the moderator's ban");
+        // A pre-ban the owner never hears of: no checkpoint decides it, so the hold stays.
+        let mut moderator = baseless_replica(&log, MOD, MOD_PHONE, true);
+        log.push(moderator.author_checked(P::MemberBanned { peer_id: keys(19).1, seen: None }).expect("the moderator pre-bans"));
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view_mod_only();
+        let _ = m.rebuild_now();
+        let r = m.recovery.clone().expect("a hold for the moderator's dropped phone");
+        assert!(r.keeps_fold() && r.dropped == vec![(keys(MOD).1, keys(MOD_PHONE).1)], "precondition: a part A hold: {:?}", r.dropped);
+        assert!(r.keeps(&ban) && r.kept.len() >= 2, "precondition: the hold recorded both of the phone's bans");
+        // The owner's phone, which this recovery does not drop, folded the first ban: both
+        // its checkpoints carry it.
+        let cp0 = checkpoint(&mut owner);
+        let rename = owner.author_checked(P::ServerRenamed { new_name: "later".into() }).unwrap();
+        let cp1 = checkpoint(&mut owner);
+        let later = [cp0.clone(), rename, cp1.clone()];
+        m.ingest_remote(&later);
+        assert_eq!(base_of(&m), Some(cp1.content_hash()), "precondition: cp1 is the base");
+        assert_eq!(m.parent.as_ref().map(|p| p.hash), Some(cp0.content_hash()), "precondition: cp0 is its parent");
+        assert!(m.in_recovery(), "precondition: still held");
+        let is_ban = |o: &CrdtOp| o.author == ban.author && o.hlc == ban.hlc && o.content_hash() == ban.content_hash();
+        let row = |s: &ServerState| s.stored.iter().find(|(o, _)| is_ban(o)).map(|(_, k)| *k);
+        let mut control = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        control.ingest_remote(&later);
+        assert_eq!(base_of(&control), Some(cp1.content_hash()), "precondition: the control rebases too");
+        assert_eq!(row(&control), None, "control: with no hold, an op base and parent both decide leaves no row");
+        assert_eq!(row(&m), Some(RowKind::Dormant), "the plan keeps the hold's row");
+        let _ = m.rebuild_now();
+        assert_eq!(row(&m), Some(RowKind::Dormant), "a rebuild keeps it");
+        // With its row gone, the op arriving live meets the door alone.
+        m.stored.retain(|(o, _)| !is_ban(o));
+        m.op_log_dedup.remove(&(ban.author.clone(), ban.hlc.clone()));
+        m.ingest_remote(std::slice::from_ref(&ban));
+        assert_eq!(row(&m), Some(RowKind::Dormant), "the door keeps the hold's row");
     }
 }

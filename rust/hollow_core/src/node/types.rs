@@ -282,6 +282,15 @@ pub(crate) struct CallPresence {
     pub started_ms: i64,
 }
 
+/// A copy of an MLS group as its holder states it, the fields of an `MlsEpochProbe`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct EpochView {
+    pub epoch: u64,
+    pub epoch_auth: String,
+    #[serde(default)]
+    pub standing: bool,
+}
+
 /// One row of the personal emote set as shared between SIBLINGS. An empty
 /// `hash` is a tombstone: the name was removed at `added_at`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -301,6 +310,13 @@ pub struct PersonalEmoteEntry {
 /// frames, which already brush the tokio worker stack (a `String` overflowed it).
 #[allow(clippy::box_collection)]
 pub(crate) type BoxedAlbumId = Box<String>;
+
+/// A v4 blob pin behind one pointer, for the same reason as [`BoxedAlbumId`].
+#[allow(clippy::box_collection)]
+pub(crate) type BoxedPin = Box<String>;
+
+/// A v4 extension map behind one pointer.
+pub(crate) type BoxedExt = Box<super::signed_ext::SignedExt>;
 
 /// Events emitted by the network node.
 pub(crate) enum NetworkEvent {
@@ -340,6 +356,12 @@ pub(crate) enum NetworkEvent {
     EmoteAssetsReceived { hashes: Vec<String> },
     /// A sibling changed the personal emote set; Dart re-reads its emote list.
     PersonalEmotesUpdated,
+    /// A server we own left a join ask unanswered: the day's room for brand-new identities
+    /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+    JoinsWaiting { server_id: String },
+    /// A server we own could not write its checkpoint: the state no longer fits one
+    /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+    CheckpointTooLarge { server_id: String },
     ChannelAdded { server_id: String, channel_id: String, name: String, channel_type: String },
     ChannelRemoved { server_id: String, channel_id: String },
     ChannelRenamed { server_id: String, channel_id: String, new_name: String },
@@ -360,7 +382,9 @@ pub(crate) enum NetworkEvent {
     MessageSyncStarted { server_id: String, peer_id: String },
     MessageSyncCompleted { server_id: String, new_message_count: u32 },
     MessageSyncFailed { server_id: String, error: String },
-    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32 },
+    /// `older`: a newest-first fill's line, `received_count` = rows landed so far in it,
+    /// `reached` = how far down its span (0..1, `None` = unknown), `done` = it ended.
+    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
     // -- Profile events --
@@ -595,6 +619,9 @@ pub(crate) enum NetworkEvent {
     SiblingCallState { device: String, active: bool, kind: String, with: String, channel: String, started_ms: i64 },
     /// A sibling told us what kind of device it is ("desktop" or "phone").
     DeviceKindsChanged,
+    /// A prune (this device's history window or a server's retention) deleted rows of
+    /// these channels.
+    ChannelHistoryPruned { channels: Vec<crate::storage::messages::PrunedChannel> },
     // -- Voice channel events --
     /// `is_self` = this is OUR OWN join or leave, set by the emitting handler. Dart
     /// must branch on it and never compare `peer_id` against a local id: the
@@ -685,6 +712,17 @@ pub(crate) enum NetworkEvent {
     OverlayPortChanged { port: u16 },
     /// How many overlay pages hold an event stream open right now.
     OverlayStreamsChanged { open: u32 },
+    // -- History peek (e15-t5) --
+    /// The one answer to a `PeekChannelHistory` command: rows another member holds past
+    /// this device's history window, judged and kept in memory only (never stored).
+    ChannelOlderPage(Box<super::history_peek::PeekPage>),
+    // -- Live changes to peeked rows (e15-t5b) --
+    /// The author deleted or edited a row Dart shows from a peek, verified as a kept
+    /// row's change would be. Only the peek caches hear it.
+    ChannelPeekedChanged(Box<super::history_peek::PeekedChange>),
+    /// The answer to a `PeekPinned` command: the pinned posts found (all events but the
+    /// last end `More`), read-only and in memory only.
+    ChannelPinnedPage(Box<super::history_peek::PeekPage>),
 }
 
 pub(crate) struct SendFilePayload {
@@ -706,6 +744,9 @@ pub(crate) struct SendFilePayload {
     pub poster: Option<Vec<u8>>,
     /// Album grouping id, already shape-checked at the FFI boundary.
     pub album: Option<String>,
+    /// Fired once the node has read `file_path` (or never will); dropped unfired
+    /// with the command when the node stops (`file_handler::send_file_after_read`).
+    pub read: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Internal re-entry payload: an image SendFile whose WebP/GIF conversion ran
@@ -852,6 +893,13 @@ pub(crate) struct PendingJoin {
     /// Our own leave met this join while it could still land (`sync_handler::handle_leave_server`):
     /// the leave runs once it lands. Kept in the row as `leaving`, which no tile shows.
     pub(crate) leaving: Option<LeaveWait>,
+    /// Unix ms before which no live copy of this parked ask goes out; 0 = no wait running.
+    /// Persisted: a restart or reconnect inside the wait asks nothing (HOL-SEC-264).
+    pub(crate) next_ask_at: i64,
+    /// Unanswered waits in a row: each doubles the next ([`crate::crdt::limits::join_wait_ms`]).
+    pub(crate) wait_step: u8,
+    /// A wait ran out: the ask goes once more, live, on the lock read it asked for.
+    pub(crate) live_reask: bool,
 }
 
 /// A leave of ours waiting on the join it met ([`PendingJoin::leaving`]).
@@ -893,6 +941,30 @@ impl PendingJoin {
     /// `LeaveWait::ask_on_lock`). Answers to copies already out still land.
     pub(crate) fn stops_asking(&self) -> bool {
         self.asked || self.leaving.as_ref().is_some_and(|w| !w.ask_on_lock)
+    }
+
+    /// A parked ask is between two live copies: none goes out now, but for the one a
+    /// wait's end sends. Only an ask of our own waits: a join the user left (its owed
+    /// ask still goes), a sibling's announce and a re-entry admit nobody new.
+    pub(crate) fn waits_to_ask(&self, now_ms: i64) -> bool {
+        !self.unasked() && now_ms < self.next_ask_at
+    }
+
+    /// Start the next wait from `from_ms`, each one up to twice the last.
+    pub(crate) fn start_wait(&mut self, from_ms: i64) {
+        if self.unasked() {
+            return;
+        }
+        let wait = crate::crdt::limits::join_wait_ms(self.wait_step, super::roster_check::random_u64());
+        self.next_ask_at = from_ms.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
+        self.wait_step = self.wait_step.saturating_add(1).min(crate::crdt::limits::JOIN_WAIT_MAX_STEP);
+    }
+
+    /// A member answered (a refusal, an answer from an older door): the waits start over.
+    pub(crate) fn clear_wait(&mut self) {
+        self.next_ask_at = 0;
+        self.wait_step = 0;
+        self.live_reask = false;
     }
 
     /// A keyless re-entry, completed only by a sync from `sync_from` (F5).
@@ -1485,6 +1557,14 @@ pub(crate) enum NodeCommand {
         device: String,
         msg: Box<HavenMessage>,
     },
+    /// TEST-ONLY: as `TestCarry`, pinned to `room` as the HOL-SEC-286 sends are (a
+    /// member the relay hides reaches the owner's devices only so).
+    #[cfg(test)]
+    TestCarryIn {
+        device: String,
+        room: String,
+        msg: Box<HavenMessage>,
+    },
     /// TEST-ONLY: any envelope, already serialized, to one device through this node's
     /// own Olm carry lane. Absent in release builds.
     #[cfg(test)]
@@ -1515,6 +1595,9 @@ pub(crate) enum NodeCommand {
     /// TEST-ONLY: whether the MLS store still holds the private half of a KeyPackage.
     #[cfg(test)]
     TestHoldsKeyPackage { kp_b64: String, reply: tokio::sync::oneshot::Sender<bool> },
+    /// TEST-ONLY: whether this node's join stash holds `master`'s ask for `server_id`.
+    #[cfg(test)]
+    TestJoinStashHolds { server_id: String, master: String, reply: tokio::sync::oneshot::Sender<bool> },
     /// TEST-ONLY: any join-lane message sealed to the members of `server_id` (the door and
     /// invite key of our pending join, else of our state), into the ring or live, as a
     /// modified client holding the invite could send it. Absent in release builds.
@@ -1546,6 +1629,20 @@ pub(crate) enum NodeCommand {
         chosen: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Result<crate::crdt::refold_write::Outcomes, String>>,
     },
+    /// The channel pane reached the top of what this device holds: ask the hole's next
+    /// page now (HISTORY_SYNC_PLAN §3.3, priority 2).
+    RequestOlderChannelHistory { server_id: String, channel_id: String },
+    /// This device's history window changed (T4): prune below a narrower one, fill what
+    /// a wider one opened.
+    HistoryWindowChanged,
+    /// Show rows of a channel past this device's history window (T5): `from` = the
+    /// oldest (Older) or newest (Newer) peeked row Dart holds; one event answers.
+    PeekChannelHistory { server_id: String, channel_id: String, request: u32, dir: super::history_peek::PeekDir, from: Option<(i64, String)> },
+    /// The pane showing peeked rows of a channel closed: forget its peek.
+    PeekClosed { server_id: String, channel_id: String },
+    /// Show a channel's pinned posts this device lacks past its window (T5b): page
+    /// `page` of its newest unheld pins, 32 a page; one or more events answer.
+    PeekPinned { server_id: String, channel_id: String, request: u32, page: u8 },
 }
 
 impl NodeCommand {
@@ -1708,6 +1805,8 @@ impl NodeCommand {
             #[cfg(test)]
             Self::TestCarry { .. } => "TestCarry",
             #[cfg(test)]
+            Self::TestCarryIn { .. } => "TestCarryIn",
+            #[cfg(test)]
             Self::TestEnvelopeJson { .. } => "TestEnvelopeJson",
             #[cfg(test)]
             Self::TestConferenceLine { .. } => "TestConferenceLine",
@@ -1718,6 +1817,8 @@ impl NodeCommand {
             #[cfg(test)]
             Self::TestHoldsKeyPackage { .. } => "TestHoldsKeyPackage",
             #[cfg(test)]
+            Self::TestJoinStashHolds { .. } => "TestJoinStashHolds",
+            #[cfg(test)]
             Self::TestSealJoinBox { .. } => "TestSealJoinBox",
             Self::OverlaySetFlags { .. } => "OverlaySetFlags",
             Self::OverlaySetOwnLook { .. } => "OverlaySetOwnLook",
@@ -1726,6 +1827,11 @@ impl NodeCommand {
             Self::InviteLink { .. } => "InviteLink",
             Self::RefoldReviews { .. } => "RefoldReviews",
             Self::AnswerRefold { .. } => "AnswerRefold",
+            Self::RequestOlderChannelHistory { .. } => "RequestOlderChannelHistory",
+            Self::HistoryWindowChanged => "HistoryWindowChanged",
+            Self::PeekChannelHistory { .. } => "PeekChannelHistory",
+            Self::PeekClosed { .. } => "PeekClosed",
+            Self::PeekPinned { .. } => "PeekPinned",
         }
     }
 }
@@ -1746,6 +1852,8 @@ pub(crate) struct DebugSnapshotReply {
     pub mls_leaf_tallies: std::collections::HashMap<String, Vec<(String, bool, Vec<u64>)>>,
     /// group key -> the devices whose leaf does not declare the tally.
     pub mls_undeclared: std::collections::HashMap<String, Vec<String>>,
+    /// group key -> hex of the epoch's SFrame base key (`export_secret("sframe")`).
+    pub mls_sframe: std::collections::HashMap<String, String>,
     /// peer DEVICE id -> Olm session status: "none" | "unconfirmed" | "confirmed".
     pub olm_sessions: std::collections::HashMap<String, String>,
     /// peer DEVICE id -> the id of the Olm session we encrypt with; both sides of a
@@ -1755,6 +1863,8 @@ pub(crate) struct DebugSnapshotReply {
     /// own view leads this one, so "the node has noticed a peer leave" has a signal
     /// to poll instead of a sleep.
     pub room_peers: Vec<String>,
+    /// room -> the DEVICE ids the loop believes are in it.
+    pub rooms: std::collections::HashMap<String, Vec<String>>,
     /// Every envelope this node aimed at a device over the Olm lane, oldest first, as
     /// (device, envelope JSON), whether or not a session let it go out.
     pub carried: Vec<(String, String)>,
@@ -1793,6 +1903,8 @@ pub(crate) struct DebugSnapshotReply {
     /// Every (device, master) link in this node's own store, read over its pooled
     /// connection so a poll never opens a second one.
     pub device_links: Vec<(String, String)>,
+    /// "server/channel" of every channel catch-up not yet ended (`ChannelAsks`).
+    pub channel_catch_ups: Vec<String>,
 }
 
 // -- Wire protocol types (v2: encrypted) --
@@ -2060,6 +2172,24 @@ pub(crate) enum HavenMessage {
         nonce: String,
     },
 
+    /// HOL-SEC-286: an owner device on its settled line tells a member its restore dropped
+    /// it (`settled_out::judge`). Olm only; never folded, served or stored by anyone else.
+    #[serde(rename = "settled_out")]
+    SettledOut {
+        notice: Box<super::settled_out::SettledOutNotice>,
+    },
+
+    /// HOL-SEC-286: a member in a recovery hold its fold does not count asks the owner's
+    /// devices whether the settling dropped it, proving its admission by a device that
+    /// opened the hold. Olm only.
+    #[serde(rename = "settled_ask")]
+    SettledAsk {
+        server: String,
+        #[serde(default)]
+        devices: Vec<String>,
+        admission: Box<crate::crdt::operations::CrdtOp>,
+    },
+
     /// The newest door of a server, sealed to the asking device's own key: what it
     /// proves to the relay with until its state holds that door.
     #[serde(rename = "door_grant")]
@@ -2099,6 +2229,46 @@ pub(crate) enum HavenMessage {
         /// still lacks. An older responder serves past it, which costs only bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<i64>,
+        /// Serve the NEWEST rows of the stretch `[since + 1, until)` first; watermarks and
+        /// the gap digest are ignored. See `sync_handler::PageShape`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        /// Rows per newest-first page, clamped to 20..=200; ascending pages stay 200.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+        /// A row the asker holds: no row below it is wanted from any sender, named or not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_row: Option<i64>,
+        /// The message id of the row at `until` a newest-first page ended on: the next
+        /// page is the rows strictly below (until, until_mid). Without it, below `until`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_mid: Option<String>,
+        /// An ascending NEXT page's keyset cursor: the rows strictly after (since_timestamp,
+        /// after_mid) in (timestamp, message id) order, so a crowded millisecond pages
+        /// through. "" = the whole of `since_timestamp` again. Refused with newest_first or until.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_mid: Option<String>,
+        /// The asker's nonce for this ask, echoed on every page answering it: a page counts
+        /// only against the ask it names (the asked-set), and only once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
+        /// Continue the differing GAP days past this cursor. Set (with or without
+        /// `changes_after`) = a continuation: the responder serves no tail rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_after: Option<Box<RowCursor>>,
+        /// The asker's change digest of held rows (HOL-SEC-245): per UTC day of each
+        /// row's latest change, count and XOR of its change key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes: Option<Box<GapDigest>>,
+        /// Continue the differing CHANGE days past this cursor (a continuation).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_after: Option<Box<RowCursor>>,
+        /// Pinned posts asked by id (T5b): the page carries only those rows of the
+        /// channel, at most 32, and only from a shape asking nothing else. An older
+        /// responder ignores it and serves the rows after `since_timestamp` (i64::MAX:
+        /// none).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mids: Option<Vec<String>>,
     },
 
     #[serde(rename = "dm_sync_req")]
@@ -2115,6 +2285,20 @@ pub(crate) enum HavenMessage {
         /// Absent from older clients.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gap: Option<GapDigest>,
+        /// The asker's change digest of the conversation's held rows (HOL-SEC-247): per
+        /// UTC day of each row's latest change, count and XOR of its change key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes: Option<Box<GapDigest>>,
+        /// Continue the differing CHANGE days past this cursor. Any cursor set = a
+        /// continuation: no since rows, no ask back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_after: Option<Box<RowCursor>>,
+        /// Continue the differing GAP days past this cursor (a continuation).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_after: Option<Box<RowCursor>>,
+        /// The asker's nonce, echoed on the gap and change pages answering it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
 
     /// Multi-device sibling DM backfill: a sibling device asks for the FULL DM
@@ -2131,6 +2315,19 @@ pub(crate) enum HavenMessage {
         /// [`GapDigest`]. Absent from older clients.
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         gaps: HashMap<String, GapDigest>,
+        /// Per conversation, the change digest (HOL-SEC-247); see `DmSyncRequest::changes`.
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        changes: HashMap<String, GapDigest>,
+        /// Per conversation, continue its differing change days past this cursor. Any
+        /// cursor in either map = a continuation: no since or gap rows for any other.
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        changes_after: HashMap<String, RowCursor>,
+        /// Per conversation, continue its differing gap days past this cursor.
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        gap_after: HashMap<String, RowCursor>,
+        /// The asker's nonce, echoed on every gap and change page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
 
     /// Multi-device: the creator of a NEW server tells its OWN siblings that the
@@ -2225,6 +2422,10 @@ pub(crate) enum HavenMessage {
         server_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel_id: Option<String>,
+        /// The requester's own copy of the group, which a holder judges a repair of its
+        /// leaf against (HOL-SEC-209). Absent from 0.14 requesters, which 0.14 ignores.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<EpochView>,
     },
 
     /// Plaintext epoch probe: "my MLS group for this key sits at `epoch`, am I
@@ -3286,6 +3487,13 @@ pub(crate) struct DirectMessagePayload {
     /// them. `None` from a 0.12.1 sender: unknown, never a mismatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rd: Option<RosterDigests>,
+    /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
+    /// message signature. Never a blob id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
 }
 
 /// What a DM's sender holds of the two rosters in its conversation: `own` its own
@@ -3331,6 +3539,13 @@ pub(crate) struct ChannelMessagePayload {
     /// The sending device's proof of the post (`post_proof`, DEVICE_PROOF_DESIGN 13).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<Box<crate::crdt::operations::DevProof>>,
+    /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
+    /// message signature. Never a blob id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
 }
 
 /// What a meeting host's frame proves about its sender: the meeting id hashes from
@@ -3413,6 +3628,17 @@ pub(crate) struct FileHeaderPayload {
     /// The author device's proof of the card's metadata (`post_proof`, channel files).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_dev: Option<Box<crate::crdt::operations::DevProof>>,
+    /// The companion message's v4 fields: a row built from this header (the
+    /// captionless and offline paths) verifies and re-serves with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
+    /// A newer build's storage-node blob ref, kept opaque for a node-pinned card
+    /// (`node_placeholder`); never sent by this build.
+    #[serde(rename = "blob", default, skip_serializing, deserialize_with = "super::node_placeholder::capture")]
+    pub held_ref: Option<Box<super::node_placeholder::HeldBlobRef>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3465,6 +3691,21 @@ pub(crate) enum MessageEnvelope {
         /// every kind of partial holder; see `MessageStore::channel_held_from`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         held_from: Option<i64>,
+        /// Echo of a newest-first ask. Then `has_more` = rows below the page's bottom within
+        /// the stretch, `held_from` rides only the page that reached it, and neither = the
+        /// stretch's start.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        /// Echo of the ask's nonce (`ChannelSyncRequest.ask`). A page without one comes from
+        /// an app older than 0.15 and answers at most an ascending catch-up (0.14 interop).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
+        /// The ROW gap compare: `None` = not compared; see [`GapEcho`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_seen: Option<Box<GapEcho>>,
+        /// The CHANGE compare: `None` = not compared; see [`ChangeEcho`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_seen: Option<Box<ChangeEcho>>,
     },
     /// DM sync batch — carries missed DMs from the sender.
     #[serde(rename = "dm_sync")]
@@ -3473,6 +3714,16 @@ pub(crate) enum MessageEnvelope {
         /// If true, more DMs are available — receiver should send a follow-up request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         has_more: Option<bool>,
+        /// The CHANGE compare (HOL-SEC-247): the responder's entries for every differing
+        /// day, `more` = change rows remain past it. `None` = not compared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_seen: Option<Box<ChangeEcho>>,
+        /// The GAP compare: entries for every differing gap day, `more` = gap rows remain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_seen: Option<Box<ChangeEcho>>,
+        /// Echo of the ask's nonce (`DmSyncRequest::ask`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
     /// Multi-device sibling DM backfill batch: one conversation's missed DMs, BOTH
     /// directions (each item carries `mine`). `convo` is the OTHER party's master
@@ -3485,6 +3736,15 @@ pub(crate) enum MessageEnvelope {
         /// If true, this convo has more messages — re-request it from `convo`'s high-water mark.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         has_more: Option<bool>,
+        /// See `DmSyncBatch::changes_seen`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_seen: Option<Box<ChangeEcho>>,
+        /// See `DmSyncBatch::gap_seen`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap_seen: Option<Box<ChangeEcho>>,
+        /// See `DmSyncBatch::ask`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask: Option<u64>,
     },
     /// Edit an existing message (channel or DM).
     #[serde(rename = "edit")]
@@ -4294,8 +4554,12 @@ impl HavenMessage {
             | Self::SiblingServerAnnounce { .. }
             // Late from our inbox is its point; the stamp orders it and the Olm ratchet
             // refuses a replay.
-            | Self::AgeGateSync { .. } => false,
+            | Self::AgeGateSync { .. }
+            // Meant to arrive late (the relay's buffer to an app that was down); the
+            // signature, its binding to the hold and idempotence are its replay defence.
+            | Self::SettledOut { .. } => false,
             Self::KeyRequest { .. }
+            | Self::SettledAsk { .. }
             | Self::KeyBundle { .. }
             | Self::DoorAsk { .. }
             | Self::SharedServers { .. }
@@ -4436,6 +4700,8 @@ impl HavenMessage {
             | Self::ProfileRelay { .. }
             | Self::ProfileCard { .. }
             | Self::RosterSync { .. }
+            | Self::SettledOut { .. }
+            | Self::SettledAsk { .. }
             | Self::SharedServers { .. }
             | Self::IdentityDestroyed { .. }
             | Self::MlsKeyPackage { .. }
@@ -4560,6 +4826,8 @@ impl HavenMessage {
             | Self::VoiceChannelCameraState { server_id, .. }
             | Self::VoiceChannelRecordingState { server_id, .. }
             | Self::RecoveryHello { server_id, .. } => server(server_id),
+            Self::SettledAsk { server: id, .. } => server(id),
+            Self::SettledOut { notice } => server(&notice.server),
             Self::ConferenceJoinRequest { conf_id, .. }
             | Self::ConferenceJoinDenied { conf_id, .. }
             | Self::ConferenceLobbyInfo { conf_id, .. }
@@ -4988,6 +5256,18 @@ pub(crate) struct SyncMessageItem {
     /// The device proof of `lp`, with the card's date (`post_proof::Change`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lp_dev: Option<Box<CardProof>>,
+    /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
+    /// message signature. Never a blob id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
+    /// Per (emoji, reactor) with no present add, its newest removal: at most
+    /// `UNREACTS_MAX`, reactors in turns, exactly what the change key hashes.
+    /// `ts` = removed_at, signed as `unreaction:{mid}:{e}:{ts}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreacts: Vec<SyncReactionItem>,
 }
 
 /// A device's proof of a link card on a channel post, with the date it signed: cards
@@ -5051,6 +5331,10 @@ pub(crate) struct SyncFileMetaItem {
     /// The author device's proof of what the file id does not commit to (`post_proof`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<Box<crate::crdt::operations::DevProof>>,
+    /// A newer build's storage-node blob ref (DM sync), kept opaque for a node-pinned
+    /// card (`node_placeholder`); never sent by this build.
+    #[serde(rename = "blob", default, skip_serializing, deserialize_with = "super::node_placeholder::capture")]
+    pub held_ref: Option<Box<super::node_placeholder::HeldBlobRef>>,
 }
 
 impl SyncFileMetaItem {
@@ -5072,6 +5356,7 @@ impl SyncFileMetaItem {
             thumb: f.thumb_b64.clone(),
             sha256: f.sha256.clone(),
             dev: None,
+            held_ref: None,
         }
     }
 }
@@ -5223,11 +5508,43 @@ impl RichCard {
 /// conversation or channel, one entry per UTC day. A high-water mark alone never
 /// asks again for a message missed while a newer one arrived (#90); the
 /// responder re-serves every day whose digest differs from its own.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GapDigest {
     pub from: i64,
     pub until: i64,
     pub days: Vec<GapDay>,
+    /// A channel CHANGE digest only: it covers held rows from here, below the ask's
+    /// `from_row` (rows a server's retention keeps since first sight), so a missed change
+    /// to them heals too. Absent = from `from_row`; a gap or DM digest never sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_from: Option<i64>,
+}
+
+/// A position in (timestamp, message id) order: "strictly after" it. `mid` "" sorts
+/// before every id, so `{ts, ""}` = every row at `ts` or later.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct RowCursor {
+    pub ts: i64,
+    #[serde(default)]
+    pub mid: String,
+}
+
+/// A responder compared the asker's ROW gap digest. `more` = rows of differing days
+/// remain after this cursor (the page was cut); `None` = every one rode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GapEcho {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<RowCursor>,
+}
+
+/// A responder compared the asker's CHANGE digest: its own entries for every day that
+/// differed, and `more` = change rows remain after this cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChangeEcho {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<GapDay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<RowCursor>,
 }
 
 /// One UTC day of a [`GapDigest`]: rows carrying a message_id, and the XOR of
@@ -5292,6 +5609,17 @@ pub(crate) struct DmSyncItem {
     /// Reactions on this message (synced alongside the message).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<SyncReactionItem>,
+    /// Storage-node blob commitment (`crypto_handler::blob_pin`), bound by the v4
+    /// message signature. Never a blob id or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_pin: Option<BoxedPin>,
+    /// Signed extension map, bound by the v4 message signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_ext: Option<BoxedExt>,
+    /// Reactions taken back on this message (HOL-SEC-247): per party, its newest removals
+    /// with no present add; `ts` = removed_at, signed `unreaction:{mid}:{e}:{ts}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreacts: Vec<SyncReactionItem>,
 }
 
 // ---------------------------------------------------------------------------
@@ -5325,6 +5653,13 @@ pub(crate) struct SyncCoordinator {
 }
 
 impl SyncCoordinator {
+    /// The relay session ended: every pending catch-up is dropped, dispatched or not, so
+    /// the peers of the next session set off a new one (T0: a session back within the
+    /// 30 s a dispatched entry lives asked no catch-up at all).
+    pub(crate) fn went_away(&mut self) {
+        self.pending.clear();
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             pending: HashMap::new(),
@@ -6110,7 +6445,7 @@ mod standing_wire_tests {
             let carried = MessageEnvelope::Carried { msg: Box::new(msg.clone()), at_ms: 0 };
             assert!(carried.live_only(), "and so is its carried envelope");
         }
-        let request = HavenMessage::MlsKeyPackageRequest { server_id: "s".into(), channel_id: None };
+        let request = HavenMessage::MlsKeyPackageRequest { server_id: "s".into(), channel_id: None, view: None };
         assert_eq!(request.lane(), Lane::Relay, "a request carries no package");
     }
 }

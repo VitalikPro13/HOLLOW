@@ -19,6 +19,7 @@ import 'package:hollow/src/core/providers/verified_peers_provider.dart';
 import 'package:hollow/src/core/services/destroy_flow.dart';
 import 'package:hollow/src/core/providers/device_link_sync_provider.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
+import 'package:hollow/src/core/providers/channel_peek_provider.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 
@@ -27,6 +28,7 @@ import 'package:hollow/src/core/providers/chat_provider.dart';
 import 'package:hollow/src/core/providers/emote_provider.dart';
 import 'package:hollow/src/core/providers/sticker_provider.dart';
 import 'package:hollow/src/core/providers/node_provider.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/peers_provider.dart';
 import 'package:hollow/src/core/providers/pending_join_provider.dart';
 import 'package:hollow/src/core/services/pending_join_ffi.dart'
@@ -156,11 +158,15 @@ void applyServerJoined(ProviderRead read,
   // into the real server IN PLACE, so it must run while that tile exists.
   // Dropping the row first would append the server at the end of the strip.
   read(serverStripLayoutProvider.notifier).onServerCreated(serverId);
-  read(pendingJoinsProvider.notifier).remove(serverId);
-  if (quiet) return;
   // A phone that hides age-restricted servers names one only once Rust lists it:
   // what a server a sibling joined is may not be known yet.
   final gateClosed = !read(ageGateProvider).allowedHere;
+  // Our own join on such a phone keeps its "Joining server..." row until then.
+  final joiningRow = read(pendingJoinsProvider)[serverId]?.isJoining ?? false;
+  if (!(ours && gateClosed && joiningRow)) {
+    read(pendingJoinsProvider.notifier).remove(serverId);
+  }
+  if (quiet) return;
   if (gateClosed && !ours) return;
   showEventToast('Joined $name',
       kind: 'joined', id: serverId, type: HollowToastType.success);
@@ -173,17 +179,29 @@ void applyServerJoined(ProviderRead read,
 }
 
 /// Our own join on a phone that hides age-restricted servers: opened once Rust
-/// lists it (its catch-up says it is not one), never before.
+/// lists it (the owner's answer or a catch-up says it is not one), never before.
+/// Its joining row goes then, or when the wait runs out.
 void _openOnceListed(ProviderRead read, String serverId) {
-  var tries = 0;
-  Timer.periodic(const Duration(milliseconds: 500), (timer) {
-    if (read(serverListProvider).containsKey(serverId)) {
-      timer.cancel();
-      _openJoinedServer(read, serverId);
-    } else if (++tries >= 60) {
-      timer.cancel();
-    }
-  });
+  bool listedNow() {
+    if (!read(serverListProvider).containsKey(serverId)) return false;
+    read(pendingJoinsProvider.notifier).endJoining(serverId);
+    _openJoinedServer(read, serverId);
+    return true;
+  }
+
+  // The list read the join started usually lists it already.
+  read(serverListProvider.notifier).onServerUpdated(serverId).then((_) {
+    if (listedNow()) return;
+    var tries = 0;
+    Timer.periodic(const Duration(milliseconds: 500), (timer) {
+      if (listedNow()) {
+        timer.cancel();
+      } else if (++tries >= 60) {
+        timer.cancel();
+        read(pendingJoinsProvider.notifier).endJoining(serverId);
+      }
+    });
+  }).catchError((_) {});
 }
 
 void _openJoinedServer(ProviderRead read, String serverId) {
@@ -767,6 +785,7 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_ServerUpdated(:final serverId):
         debugPrint('[HOLLOW] Server updated: $serverId');
+        ref.read(channelPeekProvider.notifier).recheckAccess(serverId).catchError((_) {});
         // A server flagged while open, or while we sit in its room, leaves at once;
         // any other move in the hidden set reaches us as AgeGateChanged.
         if (ref.read(ageGateModeProvider) != AgeGateMode.desktop &&
@@ -795,6 +814,12 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_PersonalEmotesUpdated():
         ref.invalidate(personalEmotesProvider);
 
+      case NetworkEvent_JoinsWaiting(:final serverId):
+        ref.read(ownerNoticeProvider.notifier).show(serverId, OwnerNotice.joinsWaiting);
+
+      case NetworkEvent_CheckpointTooLarge(:final serverId):
+        ref.read(ownerNoticeProvider.notifier).show(serverId, OwnerNotice.checkpointTooLarge);
+
       case NetworkEvent_ChannelAdded(
             :final serverId, :final channelId, :final name, :final channelType):
         debugPrint('[HOLLOW] Channel added: $name ($channelId) type=$channelType in $serverId');
@@ -803,8 +828,25 @@ class EventStreamNotifier extends Notifier<bool> {
             .onChannelAdded(serverId, channelId, name, channelType: channelType);
         ref.read(serverListProvider.notifier).onServerUpdated(serverId);
 
+      case NetworkEvent_ChannelOlderPage():
+        // Peeked rows go to the peek cache only: never unread counts, mentions,
+        // notifications, previews, search, read marks or typing.
+        ref.read(channelPeekProvider.notifier).onPage(event);
+
+      case NetworkEvent_ChannelPinnedPage():
+        // Pinned posts past the window: the peek cache only, like every peeked row.
+        ref.read(channelPeekProvider.notifier).onPinnedPage(event);
+
+      case NetworkEvent_ChannelPeekedChanged(
+            :final serverId, :final channelId, :final messageId, :final deletedAt, :final newText, :final editedAt):
+        // A peek-verified change reaches the peek caches only, never a saved row that
+        // shares the id.
+        ref.read(channelPeekProvider.notifier).applyChange(serverId, channelId, messageId,
+            deletedAt: deletedAt?.toInt(), newText: newText, editedAt: editedAt?.toInt());
+
       case NetworkEvent_ChannelRemoved(:final serverId, :final channelId):
         debugPrint('[HOLLOW] Channel removed: $channelId in $serverId');
+        ref.read(channelPeekProvider.notifier).drop(serverId, channelId);
         ref
             .read(channelListProvider.notifier)
             .onChannelRemoved(serverId, channelId);
@@ -821,6 +863,7 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_ServerDeleted(:final serverId):
         debugPrint('[HOLLOW] Server deleted: $serverId');
+        ref.read(channelPeekProvider.notifier).dropServer(serverId);
         ref.read(serverListProvider.notifier).onServerDeleted(serverId);
         ref.read(serverStripLayoutProvider.notifier).onServerDeleted(serverId);
         if (ref.read(selectedServerProvider) == serverId) {
@@ -885,6 +928,7 @@ class EventStreamNotifier extends Notifier<bool> {
       // join). The arm stays for other emitters and older nodes.
       case NetworkEvent_ServerJoinFailed(:final serverId, :final reason):
         debugPrint('[HOLLOW] Server join failed: $serverId — $reason');
+        ref.read(pendingJoinsProvider.notifier).endJoining(serverId);
         showEventToast('Failed to join server: $reason',
             kind: 'join_failed', type: HollowToastType.error);
 
@@ -925,22 +969,26 @@ class EventStreamNotifier extends Notifier<bool> {
         _syncTimeouts[serverId]?.cancel();
         _syncTimeouts.remove(serverId);
         ref.read(syncingPeersProvider.notifier).clearServer(serverId);
-        ref.read(syncProgressProvider.notifier).clearServer(serverId);
+        ref.read(syncProgressProvider.notifier).completed(serverId);
         ref.read(syncStatusProvider.notifier).setStatus(
             serverId, ServerSyncStatus.synced);
         // A page may have started or filled what a late joiner lacks.
-        ref.invalidate(channelHistoryBeginsLaterProvider);
+        ref.invalidate(channelHistoryCoverageProvider);
+        ref.invalidate(channelHistoryCheckProvider);
         final selectedServer = ref.read(selectedServerProvider);
         final selectedChannel = ref.read(selectedChannelProvider);
         if (newMessageCount > 0) {
           // New messages arrived: clear the cache so the next view loads fresh from DB.
-          ref
-              .read(channelChatProvider.notifier)
-              .clearServerCache(serverId);
-          if (selectedServer == serverId && selectedChannel != null) {
-            ref
-                .read(channelChatProvider.notifier)
-                .mergeFromDb(serverId, selectedChannel);
+          // A channel some pane shows is merged instead, so a person reading far back
+          // keeps their place while a history fill lands page after page.
+          final chats = ref.read(channelChatProvider.notifier);
+          chats.clearServerCache(serverId, keepOpen: true);
+          for (final channel in {
+            ...chats.openChannelsOf(serverId),
+            if (selectedServer == serverId && selectedChannel != null)
+              selectedChannel,
+          }) {
+            chats.mergeFromDb(serverId, channel);
           }
         } else if (selectedServer == serverId && selectedChannel != null) {
           // No new messages, but reactions may have synced; refresh those only.
@@ -988,7 +1036,13 @@ class EventStreamNotifier extends Notifier<bool> {
                 : ServerSyncStatus.failed);
 
       case NetworkEvent_MessageSyncProgress(
-            :final serverId, :final channelId, :final receivedCount, :final totalCount):
+            :final serverId,
+            :final channelId,
+            :final receivedCount,
+            :final totalCount,
+            :final older,
+            :final reached,
+            :final done):
         debugPrint(
             '[HOLLOW] Sync progress: $receivedCount/$totalCount for $channelId in $serverId');
         // Reset sync timeout — progress is happening.
@@ -1004,7 +1058,10 @@ class EventStreamNotifier extends Notifier<bool> {
           _syncTimeouts.remove(serverId);
         });
         ref.read(syncProgressProvider.notifier).updateProgress(
-            serverId, receivedCount, totalCount);
+            serverId, receivedCount, totalCount,
+            olderChannel: older ? channelId : null,
+            reached: reached,
+            done: done);
 
       case NetworkEvent_RoleChanged(:final serverId, :final peerId, :final newRole):
         debugPrint('[HOLLOW] Role changed: $peerId is now $newRole in $serverId');
@@ -1555,6 +1612,17 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_DeviceKindsChanged():
         ref.read(deviceKindProvider.notifier).refresh();
 
+      case NetworkEvent_ChannelHistoryPruned(:final channels):
+        // Rows the history window or a server's retention deleted leave memory too, else
+        // an open channel shows them on and never reaches its peek.
+        final chats = ref.read(channelChatProvider.notifier);
+        for (final c in channels) {
+          chats.dropPruned(c.serverId, c.channelId, c.fromMs.toInt(), c.toMs.toInt(),
+              whole: c.whole);
+        }
+        ref.invalidate(channelHistoryCoverageProvider);
+        ref.invalidate(channelHistoryCheckProvider);
+
       case NetworkEvent_CallSignal(
             :final peerId, :final signalType, :final payload):
         // Multi-device: the relay reports the caller's DEVICE id, but the call UI
@@ -1812,6 +1880,7 @@ class EventStreamNotifier extends Notifier<bool> {
 
       case NetworkEvent_TwitchJoinRejected(:final serverId, :final reason):
         debugPrint('[HOLLOW] Twitch join rejected for $serverId: $reason');
+        ref.read(pendingJoinsProvider.notifier).endJoining(serverId);
         final ctx = hollowNavigatorKey.currentContext;
         if (ctx == null) break;
 
@@ -1891,7 +1960,10 @@ class EventStreamNotifier extends Notifier<bool> {
                   'reached its member limit${max.isEmpty ? '' : ' ($max)'}.',
             );
           }
-        } else if (reason == 'invite_outdated' || reason == 'invite_reset' || reason == 'join_withdrawn') {
+        } else if (reason == 'invite_outdated' ||
+            reason == 'invite_reset' ||
+            reason == 'join_withdrawn' ||
+            reason == 'rejoin_limit') {
           final msg = pendingJoinReasonText(reason);
           final handled = handleTwitchJoinResult(success: false, error: msg);
           if (!handled) {

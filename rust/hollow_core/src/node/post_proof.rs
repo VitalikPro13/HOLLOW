@@ -45,20 +45,33 @@ fn payload(v: &Version) -> Option<String> {
     if !v.x.well_formed() {
         return None;
     }
-    let (domain, edited_at) = match v.edited_at {
-        None => ("hollow-msg-dev1", String::new()),
-        Some(e) => ("hollow-edit-dev1", e.to_string()),
+    // A v4 version (blob pin or extension map) signs under its own domains over the
+    // v4 digest, so a proof never moves between a v2/v3 row and a v4 one, either way.
+    let v4 = crate::node::crypto_handler::signature_version(v.x) == 4;
+    let (domain, edited_at) = match (v.edited_at, v4) {
+        (None, false) => ("hollow-msg-dev1", String::new()),
+        (Some(e), false) => ("hollow-edit-dev1", e.to_string()),
+        (None, true) => ("hollow-msg-dev2", String::new()),
+        (Some(e), true) => ("hollow-edit-dev2", e.to_string()),
     };
-    let order_us = v.x.order_us.map(|n| n.to_string()).unwrap_or_default();
     let ts = v.ts.to_string();
     let mut h = Sha256::new();
-    for field in [
-        v.sid, v.cid, v.sender, ts.as_str(), edited_at.as_str(), mid,
-        v.x.reply_to.unwrap_or(""), v.x.file_id.unwrap_or(""), order_us.as_str(), v.x.album.unwrap_or(""), v.text,
-    ] {
+    let mut put = |field: &str| {
         h.update((field.len() as u64).to_le_bytes());
         h.update(field.as_bytes());
+    };
+    for field in [v.sid, v.cid, v.sender, ts.as_str(), edited_at.as_str(), mid] {
+        put(field);
     }
+    if v4 {
+        put(&crate::node::crypto_handler::dev_extras_digest(v.x));
+    } else {
+        let order_us = v.x.order_us.map(|n| n.to_string()).unwrap_or_default();
+        for field in [v.x.reply_to.unwrap_or(""), v.x.file_id.unwrap_or(""), order_us.as_str(), v.x.album.unwrap_or("")] {
+            put(field);
+        }
+    }
+    put(v.text);
     Some(format!("{domain}:{}", hex::encode(h.finalize())))
 }
 
@@ -103,6 +116,8 @@ fn item_extras(item: &super::types::SyncMessageItem) -> SignedExtras<'_> {
         order_us: item.order_us,
         lp_digest: None,
         album: item.album.as_deref(),
+        blob_pin: item.blob_pin.as_deref().map(String::as_str),
+        ext: item.msg_ext.as_deref(),
     }
 }
 
@@ -275,8 +290,17 @@ pub(crate) fn item_card_proof<'a>(sid: &str, cid: &str, item: &'a super::types::
 
 /// [`item_deletion_proof`] for one of the item's reactions.
 pub(crate) fn item_reaction_proof<'a>(sid: &str, cid: &str, mid: &str, r: &'a super::types::SyncReactionItem) -> Option<&'a DevProof> {
+    item_react_proof(sid, cid, mid, r, true)
+}
+
+/// [`item_deletion_proof`] for one of the item's reaction removals (`unreacts`).
+pub(crate) fn item_unreact_proof<'a>(sid: &str, cid: &str, mid: &str, r: &'a super::types::SyncReactionItem) -> Option<&'a DevProof> {
+    item_react_proof(sid, cid, mid, r, false)
+}
+
+fn item_react_proof<'a>(sid: &str, cid: &str, mid: &str, r: &'a super::types::SyncReactionItem, add: bool) -> Option<&'a DevProof> {
     let dev = r.dev.as_deref()?;
-    change_proven(Some(dev), &Change { sid, cid, signer: &r.p, mid, at: r.ts, kind: ChangeKind::React { emoji: &r.e, add: true } })?;
+    change_proven(Some(dev), &Change { sid, cid, signer: &r.p, mid, at: r.ts, kind: ChangeKind::React { emoji: &r.e, add } })?;
     Some(dev)
 }
 
@@ -294,17 +318,24 @@ pub(crate) fn item_file_proof<'a>(sid: &str, cid: &str, item: &'a super::types::
 /// takes that change too; a refused change is stripped, never the post with it.
 /// Item dates stand for the post's: an item naming a post we hold with another date
 /// never lands (`sync_handler::ingest_synced_channel_item_judged`).
-pub(crate) fn filter_page(state: Option<&ServerState>, sid: &str, cid: &str, items: &mut Vec<super::types::SyncMessageItem>, via: &str) {
-    let Some(state) = state else { return };
+/// Returns whether it dropped an item or stripped a change (the landing is then not
+/// quiet, so no check record stamps on it).
+pub(crate) fn filter_page(state: Option<&ServerState>, sid: &str, cid: &str, items: &mut Vec<super::types::SyncMessageItem>, via: &str) -> bool {
+    let Some(state) = state else { return false };
     let gate = state.post_gate();
+    let before = items.len();
     items.retain(|i| !item_refused(&gate, sid, cid, i, via));
+    let mut touched = items.len() != before;
     for item in items.iter_mut() {
-        strip_refused_changes(&gate, sid, cid, item, via);
+        touched |= strip_refused_changes(&gate, sid, cid, item, via);
     }
+    touched
 }
 
-fn strip_refused_changes(gate: &PostGate, sid: &str, cid: &str, item: &mut super::types::SyncMessageItem, via: &str) {
-    let Some(mid) = item.mid.clone() else { return };
+/// Returns whether it stripped anything.
+fn strip_refused_changes(gate: &PostGate, sid: &str, cid: &str, item: &mut super::types::SyncMessageItem, via: &str) -> bool {
+    let Some(mid) = item.mid.clone() else { return false };
+    let shape = (item.hidden_at, item.lp.is_some(), item.reactions.len(), item.unreacts.len(), item.file_meta.is_some());
     let post_ts = item.ts;
     if let Some(at) = item.hidden_at {
         let c = Change { sid, cid, signer: &item.s, mid: &mid, at, kind: ChangeKind::Delete };
@@ -327,6 +358,11 @@ fn strip_refused_changes(gate: &PostGate, sid: &str, cid: &str, item: &mut super
         let c = Change { sid, cid, signer: &r.p, mid: &mid, at: r.ts, kind: ChangeKind::React { emoji: &r.e, add: true } };
         !change_refused_in(gate, &c, post_ts, r.dev.as_deref(), via)
     });
+    // A removal is the reactor's change too: past a cut only a counted device's counts.
+    item.unreacts.retain(|r| {
+        let c = Change { sid, cid, signer: &r.p, mid: &mid, at: r.ts, kind: ChangeKind::React { emoji: &r.e, add: false } };
+        !change_refused_in(gate, &c, post_ts, r.dev.as_deref(), via)
+    });
     if let Some(fm) = item.file_meta.as_ref() {
         let digest = sync_meta_digest(fm);
         let c = Change { sid, cid, signer: &item.s, mid: &mid, at: post_ts, kind: ChangeKind::FileMeta { digest: &digest } };
@@ -334,6 +370,7 @@ fn strip_refused_changes(gate: &PostGate, sid: &str, cid: &str, item: &mut super
             item.file_meta = None;
         }
     }
+    shape != (item.hidden_at, item.lp.is_some(), item.reactions.len(), item.unreacts.len(), item.file_meta.is_some())
 }
 
 #[cfg(test)]
@@ -342,7 +379,7 @@ mod tests {
     use crate::crdt::testkeys::keys;
 
     fn extras<'a>(mid: &'a str, file_id: Option<&'a str>) -> SignedExtras<'a> {
-        SignedExtras { mid: Some(mid), reply_to: None, file_id, order_us: Some(5_000), lp_digest: None, album: None }
+        SignedExtras { mid: Some(mid), reply_to: None, file_id, order_us: Some(5_000), lp_digest: None, album: None, blob_pin: None, ext: None }
     }
 
     fn post<'a>(c: &'a str, sender: &'a str, ts: i64, text: &'a str, x: &'a SignedExtras<'a>) -> Version<'a> {
@@ -384,7 +421,7 @@ mod tests {
         let dev = |t: u8| DevProof { device: keys(t).1, sig: "s".into() };
         let window = |t: u8| store.newest_post_of_device("srv", &master, &keys(t).1);
         let row = |sid: &str, sender: &str, mid: &str, ts: i64| {
-            store.insert_channel_message(sid, "ch", sender, "w", false, ts, Some("sig"), Some("pk"), Some(mid), None, None, Some(ts * 1000), None).unwrap();
+            store.insert_channel_message(sid, "ch", sender, "w", false, ts, Some("sig"), Some("pk"), Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE).unwrap();
         };
         row("srv", &master, "p1", 1_000);
         store.set_channel_post_proof("p1", &dev(21)).unwrap();
@@ -393,7 +430,7 @@ mod tests {
             assert_eq!(window(t), None, "precondition: device {t} proved nothing");
         }
 
-        store.hide_channel_message("p1", 5_000, Some("sig"), Some("pk")).unwrap();
+        store.hide_channel_message("p1", 5_000, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_deletion_dev("p1", &dev(22)).unwrap();
         assert_eq!(window(22), Some(5_000), "a deletion counts at its own date");
 
@@ -402,7 +439,7 @@ mod tests {
         assert_eq!(window(23), Some(6_000), "a card counts at its own date");
 
         row("srv", &other, "p3", 3_000);
-        assert_eq!(store.add_reaction("p3", "+1", &master, 7_000, Some("sig"), Some("pk")), Ok(true));
+        assert_eq!(store.add_reaction("p3", "+1", &master, 7_000, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).map(|o| o.landed()), Ok(true));
         store.set_reaction_dev("p3", "+1", &master, 7_000, &dev(24)).unwrap();
         assert_eq!(window(24), Some(7_000), "a reaction on another member's post counts for the reactor");
 
@@ -415,14 +452,14 @@ mod tests {
 
         // Another server, another identity's change, a lookalike id: none counts.
         row("other-srv", &master, "q1", 9_000);
-        store.hide_channel_message("q1", 9_500, Some("sig"), Some("pk")).unwrap();
+        store.hide_channel_message("q1", 9_500, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_deletion_dev("q1", &dev(22)).unwrap();
         row("srv", &other, "q2", 9_000);
-        store.hide_channel_message("q2", 9_600, Some("sig"), Some("pk")).unwrap();
+        store.hide_channel_message("q2", 9_600, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_deletion_dev("q2", &dev(22)).unwrap();
         row("srv", &master, "q3", 9_000);
         store.set_channel_card_proof("q3", Some(&CardProof { device: format!("{}x", keys(23).1), sig: "s".into(), at: 9_700 })).unwrap();
-        assert_eq!(store.add_reaction("p2", "+1", &other, 9_800, Some("sig"), Some("pk")), Ok(true));
+        assert_eq!(store.add_reaction("p2", "+1", &other, 9_800, Some("sig"), Some("pk"), crate::storage::messages::StampLimit::stored_now()).map(|o| o.landed()), Ok(true));
         store.set_reaction_dev("p2", "+1", &other, 9_800, &dev(24)).unwrap();
         assert_eq!((window(22), window(23), window(24)), (Some(5_000), Some(6_000), Some(7_000)), "only this server's, this identity's, this exact device's changes count");
         [21, 22, 23, 24, 26].iter().map(|t| window(*t)).collect()
@@ -532,24 +569,24 @@ mod tests {
         for (mid, by, ts) in [("ok", 21u8, 1_000i64), ("gone", 22, 2_000), ("later", 21, 900)] {
             use base64::Engine as _;
             let pk = base64::engine::general_purpose::STANDARD.encode(master_kp.public_key_protobuf());
-            let x = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
+            let x = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
             let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, ts, &x, "hello");
             let dev = sign(&keys(by).0, &Version { sid: "srv", cid: "ch", sender: &master, ts, edited_at: None, text: "hello", x: &x });
             handle_envelope_channel_message(
                 &tx, &master_kp, Some(&state), &mut SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
-                "hello".into(), ts, sig, pk, Some(mid.into()), None, None, None, Some(ts * 1000), None, dev, &path, &pass,
+                "hello".into(), ts, sig, pk, Some(mid.into()), None, None, None, Some(ts * 1000), None, dev, Default::default(), &path, &pass,
             )
             .await;
         }
         {
             use base64::Engine as _;
             let pk = base64::engine::general_purpose::STANDARD.encode(master_kp.public_key_protobuf());
-            let x = SignedExtras { mid: Some("junk"), reply_to: None, file_id: None, order_us: Some(800_000), lp_digest: None, album: None };
+            let x = SignedExtras { mid: Some("junk"), reply_to: None, file_id: None, order_us: Some(800_000), lp_digest: None, album: None, blob_pin: None, ext: None };
             let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 800, &x, "hello");
             let forged = sign(&keys(22).0, &Version { sid: "srv", cid: "ch", sender: &master, ts: 800, edited_at: None, text: "hello", x: &x }).map(|d| Box::new(DevProof { device: keys(21).1, sig: d.sig }));
             handle_envelope_channel_message(
                 &tx, &master_kp, Some(&cut_state(false)), &mut SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
-                "hello".into(), 800, sig, pk, Some("junk".into()), None, None, None, Some(800_000), None, forged, &path, &pass,
+                "hello".into(), 800, sig, pk, Some("junk".into()), None, None, None, Some(800_000), None, forged, Default::default(), &path, &pass,
             )
             .await;
         }
@@ -586,14 +623,14 @@ mod tests {
         let pass = "ab".repeat(32);
         let (master_kp, master, _) = keys(20);
         let pk = base64::engine::general_purpose::STANDARD.encode(master_kp.public_key_protobuf());
-        let x = SignedExtras { mid: Some("p"), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None };
+        let x = SignedExtras { mid: Some("p"), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let open = || crate::storage::MessageStore::open(&path, &pass).unwrap();
         let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 1_000, &x, "hello");
         let dev = sign(&keys(21).0, &Version { sid: "srv", cid: "ch", sender: &master, ts: 1_000, edited_at: None, text: "hello", x: &x });
         handle_envelope_channel_message(
             &tx, &master_kp, Some(&cut_state(false)), &mut SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
-            "hello".into(), 1_000, sig, spk, Some("p".into()), None, None, None, Some(1_000_000), None, dev, &path, &pass,
+            "hello".into(), 1_000, sig, spk, Some("p".into()), None, None, None, Some(1_000_000), None, dev, Default::default(), &path, &pass,
         )
         .await;
         let proof = || open().channel_post_proofs(&["p"]).get("p").map(|d| d.device.clone());
@@ -603,7 +640,7 @@ mod tests {
             let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, at, &x, words);
             let v = Version { sid: "srv", cid: "ch", sender: &master, ts: 1_000, edited_at: Some(at), text: words, x: &x };
             let dev = by.and_then(|t| sign(&keys(t).0, &v)).map(|d| Box::new(DevProof { device: claim.map_or(d.device.clone(), |c| keys(c).1), sig: d.sig }));
-            handle_envelope_edit_message(&tx, &master_kp, Some(state), &master, "p".into(), words.into(), at, sig, spk, Some("srv".into()), Some("ch".into()), dev, &path, &pass).await;
+            handle_envelope_edit_message(&tx, &master_kp, Some(state), &master, "p".into(), words.into(), at, sig, spk, Some("srv".into()), Some("ch".into()), dev, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
         };
         edit(&cut_state(false), 2_000, "forged", Some(22), Some(21)).await;
         assert_eq!(text().as_deref(), Some("forged"), "before the cut nothing is judged");
@@ -626,7 +663,7 @@ mod tests {
         let mut b = ServerState::new("srv".into(), "s".into(), keys(20).1);
         b.cp_stamped = true;
         b.cp_cut = Some(at.clone());
-        s.base = Some(Box::new(crate::crdt::fold::Base { hash: [7; 32], hlc: at.clone(), covers: at, generation: 1, parent: None, state: std::sync::Arc::new(b) }));
+        s.base = Some(Box::new(crate::crdt::fold::Base { hash: [7; 32], hlc: at.clone(), covers: at, generation: 1, parent: None, state: std::sync::Arc::new(b), floors: Default::default() }));
         s
     }
 
@@ -646,13 +683,13 @@ mod tests {
         let state = cut_state_with_clock(10_000);
         assert!(state.post_allowed(&master, None, 9_999) && !state.post_allowed(&master, None, 50_000), "precondition: rule 3 at 10_000");
         // An honest post dated after the cut, proven by the counted device 21.
-        let x = SignedExtras { mid: Some("p"), reply_to: None, file_id: None, order_us: Some(50_000_000), lp_digest: None, album: None };
+        let x = SignedExtras { mid: Some("p"), reply_to: None, file_id: None, order_us: Some(50_000_000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 50_000, &x, "hello");
         let dev = sign(&keys(21).0, &Version { sid: "srv", cid: "ch", sender: &master, ts: 50_000, edited_at: None, text: "hello", x: &x });
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         super::super::message_ops::handle_envelope_channel_message(
             &tx, &master_kp, Some(&state), &mut super::super::message_ops::SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
-            "hello".into(), 50_000, sig, spk, Some("p".into()), None, None, None, Some(50_000_000), None, dev, &path, &pass,
+            "hello".into(), 50_000, sig, spk, Some("p".into()), None, None, None, Some(50_000_000), None, dev, Default::default(), &path, &pass,
         )
         .await;
         let text = || crate::storage::MessageStore::open(&path, &pass).unwrap().get_channel_message_sig_row("p").map(|r| r.text);
@@ -660,7 +697,7 @@ mod tests {
 
         // Live: an edit with no device proof dated before the cut is judged at the post's date.
         let (esig, epk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 6_000, &x, "live words");
-        super::super::message_ops::handle_envelope_edit_message(&tx, &master_kp, Some(&state), &master, "p".into(), "live words".into(), 6_000, esig, epk, Some("srv".into()), Some("ch".into()), None, &path, &pass).await;
+        super::super::message_ops::handle_envelope_edit_message(&tx, &master_kp, Some(&state), &master, "p".into(), "live words".into(), 6_000, esig, epk, Some("srv".into()), Some("ch".into()), None, crate::storage::messages::StampLimit::stored_now(), None, &path, &pass).await;
         assert_eq!(text().as_deref(), Some("hello"), "precondition: the live arm refuses it");
 
         // Backfill: the same kind of edit, its item claiming a post date before the cut.
@@ -693,12 +730,12 @@ mod tests {
         let (master_kp, master, _) = keys(20);
         let pk = base64::engine::general_purpose::STANDARD.encode(master_kp.public_key_protobuf());
         let state = cut_state_with_clock(10_000);
-        let x = SignedExtras { mid: Some("old"), reply_to: None, file_id: None, order_us: Some(50_000_000), lp_digest: None, album: None };
+        let x = SignedExtras { mid: Some("old"), reply_to: None, file_id: None, order_us: Some(50_000_000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 50_000, &x, "from 0.13");
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         super::super::message_ops::handle_envelope_channel_message(
             &tx, &master_kp, Some(&state), &mut super::super::message_ops::SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
-            "from 0.13".into(), 50_000, sig, spk, Some("old".into()), None, None, None, Some(50_000_000), None, None, &path, &pass,
+            "from 0.13".into(), 50_000, sig, spk, Some("old".into()), None, None, None, Some(50_000_000), None, None, Default::default(), &path, &pass,
         )
         .await;
         assert!(!crate::storage::MessageStore::open(&path, &pass).unwrap().channel_message_exists("old"), "a proof-less live post after the cut landed");
@@ -749,6 +786,26 @@ mod tests {
         assert_eq!(judged(&cut_state(true), 21), (true, true, vec!["r1".to_string()], true, None), "a counted device's changes; a proof of another kind proves nothing");
         assert_eq!(judged(&cut_state(false), 22).2.len(), 3, "before the cut nothing is judged");
         assert!(payload_domains_differ(), "each kind signs under its own domain");
+    }
+
+    /// A synced removal is the reactor's change: past the cut only a counted device's
+    /// proof keeps it on the page, under the removal's own domain (M22).
+    #[test]
+    fn a_synced_removal_past_the_cut_needs_a_counted_device() {
+        let master = keys(20).1;
+        let unreact = |tag: u8, e: &str, add: bool| super::super::types::SyncReactionItem {
+            e: e.into(), p: master.clone(), ts: 9, sig: None, pk: None,
+            dev: sign_change(&keys(tag).0, &Change { sid: "srv", cid: "ch", signer: &master, mid: "a", at: 9, kind: ChangeKind::React { emoji: e, add } }),
+        };
+        let judged = |state: &ServerState| {
+            let mut it = item("a", Some(21));
+            it.unreacts = vec![unreact(22, "u1", false), unreact(21, "u2", false), unreact(21, "u3", true)];
+            let mut p = vec![it];
+            let touched = filter_page(Some(state), "srv", "ch", &mut p, "test");
+            (touched, p.pop().expect("the post stays").unreacts.iter().map(|r| r.e.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(judged(&cut_state(true)), (true, vec!["u2".to_string()]), "a removed device's removal, or an add's proof, kept a removal");
+        assert_eq!(judged(&cut_state(false)), (false, vec!["u1".to_string(), "u2".to_string(), "u3".to_string()]), "before the cut nothing is judged");
     }
 
     fn payload_domains_differ() -> bool {
@@ -831,25 +888,25 @@ mod tests {
         let proof = |mid: &str| open().channel_post_proofs(&[mid]).get(mid).map(|d| d.device.clone());
         let state = super::super::message_ops::test_member_state("srv", "ch", &master);
         for mid in ["live", "synced"] {
-            let x = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None };
+            let x = SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None, blob_pin: None, ext: None };
             let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 1_000, &x, "hi");
             super::super::message_ops::handle_envelope_channel_message(
                 &tx, &master_kp, Some(&state), &mut super::super::message_ops::SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
-                "hi".into(), 1_000, sig, spk, Some(mid.into()), None, None, None, Some(1_000_000), None, None, &path, &pass,
+                "hi".into(), 1_000, sig, spk, Some(mid.into()), None, None, None, Some(1_000_000), None, None, Default::default(), &path, &pass,
             )
             .await;
         }
         assert_eq!((proof("live"), proof("synced")), (None, None), "precondition: rows without proofs");
-        let x = SignedExtras { mid: Some("live"), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None };
+        let x = SignedExtras { mid: Some("live"), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 1_000, &x, "hi");
         let dev = sign(&keys(21).0, &Version { sid: "srv", cid: "ch", sender: &master, ts: 1_000, edited_at: None, text: "hi", x: &x });
         super::super::message_ops::handle_envelope_channel_message(
             &tx, &master_kp, Some(&state), &mut super::super::message_ops::SlowModeClock::default(), &keys(30).1, master.clone(), "srv".into(), "ch".into(),
-            "hi".into(), 1_000, sig, spk, Some("live".into()), None, None, None, Some(1_000_000), None, dev, &path, &pass,
+            "hi".into(), 1_000, sig, spk, Some("live".into()), None, None, None, Some(1_000_000), None, dev, Default::default(), &path, &pass,
         )
         .await;
         assert_eq!(proof("live"), Some(keys(21).1), "a live duplicate gives the row its proof");
-        let x = SignedExtras { mid: Some("synced"), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None };
+        let x = SignedExtras { mid: Some("synced"), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 1_000, &x, "hi");
         let mut it: super::super::types::SyncMessageItem =
             serde_json::from_value(serde_json::json!({ "s": master, "t": "hi", "ts": 1_000, "mid": "synced", "order_us": 1_000_000, "sig": sig, "pk": spk })).unwrap();
@@ -863,10 +920,10 @@ mod tests {
         ingest(&it);
         assert_eq!(proof("synced"), Some(keys(21).1), "a backfilled duplicate gives the row its proof");
         // The row now holds an edit: the post's own proof no longer speaks for it.
-        let x = SignedExtras { mid: Some("edited"), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None };
+        let x = SignedExtras { mid: Some("edited"), reply_to: None, file_id: None, order_us: Some(1_000_000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, spk) = super::super::crypto_handler::sign_message_versioned(&master_kp, &pk, "ch", "srv:ch", &master, 1_000, &x, "hi");
-        open().insert_channel_message("srv", "ch", &master, "hi", false, 1_000, sig.as_deref(), spk.as_deref(), Some("edited"), None, None, Some(1_000_000), None).unwrap();
-        open().edit_channel_message("edited", "changed", 2_000, None, None, None).unwrap();
+        open().insert_channel_message("srv", "ch", &master, "hi", false, 1_000, sig.as_deref(), spk.as_deref(), Some("edited"), None, None, Some(1_000_000), None, crate::storage::messages::RowV4::NONE).unwrap();
+        open().edit_channel_message("edited", "changed", 2_000, None, None, None, crate::storage::messages::StampLimit::stored_now()).unwrap();
         let mut it: super::super::types::SyncMessageItem =
             serde_json::from_value(serde_json::json!({ "s": master, "t": "hi", "ts": 1_000, "mid": "edited", "order_us": 1_000_000, "sig": sig, "pk": spk })).unwrap();
         it.dev = sign(&keys(21).0, &Version { sid: "srv", cid: "ch", sender: &master, ts: 1_000, edited_at: None, text: "hi", x: &x });
@@ -899,8 +956,125 @@ mod tests {
         }
         let fetch = std::fs::read_to_string(node.join("fetch.rs")).expect("read node source").replace("\r\n", "\n");
         let fetch = &fetch[..fetch.find("\n#[cfg(test)]\nmod tests").unwrap_or(fetch.len())];
-        assert_eq!(fetch.matches(") == Some(ChannelInsert::Cleared)").count(), 1, "fetch.rs: a channel insert site the guard does not know");
+        assert_eq!(fetch.matches("), Some(ChannelInsert::Cleared | ChannelInsert::Refused))").count(), 1, "fetch.rs: a channel insert site the guard does not know");
         assert_eq!(fetch.matches("link_preview.as_ref(), dev.as_deref(),\n").count(), 1, "fetch.rs: a fetched post drops its proof");
+    }
+
+    /// W1: past the cut a v4 post keeps the dev2 proof a counted device made over its
+    /// pin and map, in the backfill filter and the public answer alike; a copy with
+    /// either stripped proves nothing there and the page drops it.
+    #[test]
+    fn w1_a_backfilled_v4_post_past_the_cut_keeps_its_proof() {
+        use crate::node::signed_ext::SignedExt;
+        let master = keys(20).1;
+        let (pin, fid, map) = ("ab".repeat(32), "f1".repeat(32), SignedExt::from_pairs([("k", "v")]));
+        let text = format!("[file:{fid}]");
+        let x = SignedExtras { mid: Some("w1-cut"), file_id: Some(&fid), order_us: Some(5_000), blob_pin: Some(&pin), ext: Some(&map), ..Default::default() };
+        let dev = sign(&keys(21).0, &Version { sid: "srv", cid: "ch", sender: &master, ts: 7, edited_at: None, text: &text, x: &x });
+        let v4_item = |keep_pin: bool, keep_map: bool| {
+            let mut it: super::super::types::SyncMessageItem = serde_json::from_value(serde_json::json!({
+                "s": master, "t": text, "ts": 7, "mid": "w1-cut", "order_us": 5_000, "file_id": fid,
+            }))
+            .unwrap();
+            it.dev = dev.clone();
+            it.blob_pin = keep_pin.then(|| Box::new(pin.clone()));
+            it.msg_ext = keep_map.then(|| Box::new(map.clone()));
+            it
+        };
+        let public_answer = |it| {
+            let mut p = vec![it];
+            filter_page(Some(&cut_state(true)), "srv", "ch", &mut p, "served public");
+            p.len()
+        };
+        let backfill = |it| {
+            let mut p = vec![it];
+            super::super::crypto_handler::backfill_filter(Some(&cut_state(true)), "ch", &mut p);
+            p.len()
+        };
+        let whole = v4_item(true, true);
+        assert_eq!(item_proof("srv", "ch", &whole).map(|d| d.device.clone()), Some(keys(21).1), "the counted device's dev2 proof");
+        assert_eq!(public_answer(whole.clone()), 1, "the public answer serves the proven v4 post");
+        assert_eq!(backfill(whole), 1, "backfill keeps the proven v4 post past the cut");
+        for (keep_pin, keep_map) in [(false, true), (true, false)] {
+            let stripped = v4_item(keep_pin, keep_map);
+            assert!(item_proof("srv", "ch", &stripped).is_none(), "pin kept {keep_pin}, map kept {keep_map}: the proof binds both");
+            assert_eq!(public_answer(stripped.clone()), 0);
+            assert_eq!(backfill(stripped), 0);
+        }
     }
 }
 
+
+// w1: v4 posts (blob pin or extension map) prove under hollow-msg-dev2 / hollow-edit-dev2.
+#[cfg(test)]
+mod w1_dev2_tests {
+    use super::*;
+    use crate::crdt::testkeys::keys;
+    use crate::node::signed_ext::SignedExt;
+
+    /// The W1 track's independent Python vectors (`.team/kat2.py`).
+    const PIN: &str = "5fbbb498795d48b052d4bb2d36cf9bdf979d52bd527e92b2f7a1707100d95740";
+
+    fn version<'a>(x: &'a SignedExtras<'a>, edited_at: Option<i64>) -> Version<'a> {
+        Version { sid: "s", cid: "c", sender: "snd", ts: 5, edited_at, text: "hi", x }
+    }
+
+    /// v2/v3 posts keep their exact dev1 bytes; a v4 post and edit sign the dev2 vectors.
+    #[test]
+    fn w1_dev1_bytes_unchanged_and_dev2_kat() {
+        let f = "f1".repeat(32);
+        let v2 = SignedExtras { mid: Some("m1"), file_id: Some(&f), order_us: Some(7), ..Default::default() };
+        assert_eq!(
+            payload(&version(&v2, None)).unwrap(),
+            "hollow-msg-dev1:587df4b36bedadca708d63c875eca6433332a7bbf4e94bf96ae57f47d02123c9",
+        );
+        let v4 = SignedExtras { blob_pin: Some(PIN), ..v2 };
+        assert_eq!(
+            crate::node::crypto_handler::dev_extras_digest(&v4),
+            "04c281fc7d4776d5bb4b07380e54f31a89d2ca038663a207b75ccbf216acc4b9",
+        );
+        assert_eq!(
+            payload(&version(&v4, None)).unwrap(),
+            "hollow-msg-dev2:31a5693675632e2a8a76c4f898356be3f95ef9815f03b30aff3b72e9909a73b8",
+        );
+        assert_eq!(
+            payload(&version(&v4, Some(9))).unwrap(),
+            "hollow-edit-dev2:3409d9a9054f8ea077ca05a3f52275be54a2b254f5bab2b1c7c9bce10f1bd999",
+        );
+    }
+
+    /// No downgrade either way: a dev1 proof never proves a v4 row, a dev2 proof never
+    /// a v2/v3 row, and a dev2 proof binds the pin and every map entry (a holder with
+    /// the master key cannot re-pin a counted device's post and keep its proof).
+    #[test]
+    fn w1_a_proof_never_crosses_between_v2_and_v4() {
+        let (device, device_id, _) = keys(2);
+        let f = "f1".repeat(32);
+        let other_pin = "0".repeat(64);
+        let ext = SignedExt::from_pairs([("k", "v")]);
+        let v2 = SignedExtras { mid: Some("m1"), file_id: Some(&f), order_us: Some(7), ..Default::default() };
+        let v3 = SignedExtras { album: Some("3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f"), ..v2 };
+        let v4 = SignedExtras { blob_pin: Some(PIN), ..v2 };
+        for edited_at in [None, Some(9)] {
+            for old in [&v2, &v3] {
+                let dev1 = sign(&device, &version(old, edited_at)).unwrap();
+                assert_eq!(proven(Some(&dev1), &version(old, edited_at)), Some(device_id.as_str()));
+                let upgraded = SignedExtras { blob_pin: Some(PIN), ..*old };
+                assert!(proven(Some(&dev1), &version(&upgraded, edited_at)).is_none(), "a dev1 proof on a v4 row");
+                let mapped = SignedExtras { ext: Some(&ext), ..*old };
+                assert!(proven(Some(&dev1), &version(&mapped, edited_at)).is_none(), "a dev1 proof on a v4 (map) row");
+            }
+            let dev2 = sign(&device, &version(&v4, edited_at)).unwrap();
+            assert_eq!(proven(Some(&dev2), &version(&v4, edited_at)), Some(device_id.as_str()));
+            assert!(proven(Some(&dev2), &version(&v2, edited_at)).is_none(), "a dev2 proof on a v2 row");
+            let v3_pinned_away = SignedExtras { blob_pin: None, ..SignedExtras { album: v3.album, ..v4 } };
+            assert!(proven(Some(&dev2), &version(&v3_pinned_away, edited_at)).is_none(), "a dev2 proof on a v3 row");
+            let repinned = SignedExtras { blob_pin: Some(&other_pin), ..v4 };
+            assert!(proven(Some(&dev2), &version(&repinned, edited_at)).is_none(), "the pin is bound");
+            let mapped = SignedExtras { ext: Some(&ext), ..v4 };
+            assert!(proven(Some(&dev2), &version(&mapped, edited_at)).is_none(), "the map is bound");
+            let carded = SignedExtras { lp_digest: Some(&f), ..v4 };
+            assert!(proven(Some(&dev2), &version(&carded, edited_at)).is_some(), "a later link card keeps the post proof");
+        }
+    }
+}

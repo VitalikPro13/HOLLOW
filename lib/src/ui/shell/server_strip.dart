@@ -32,6 +32,7 @@ import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
 import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/components/hollow_tooltip.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/pending_join_ui.dart';
 import 'package:hollow/src/ui/components/ui_scale.dart';
 import 'package:hollow/src/ui/dialogs/create_server_dialog.dart';
@@ -447,8 +448,9 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
     );
   }
 
-  /// A parked join: we asked, everybody was offline, and Rust holds the request
-  /// until somebody answers.
+  /// A join on its way (a spinner, from the tap until Rust answers) or parked:
+  /// we asked, everybody was offline, and Rust holds the request until somebody
+  /// answers.
   ///
   /// Deliberately unlike every other tile here. It is NOT selectable, since
   /// there is no server behind it, and it carries a glyph rather than a letter,
@@ -457,9 +459,11 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
   Widget _buildPendingIcon({required String serverId}) {
     final info = ref.watch(pendingJoinsProvider)[serverId];
     final rejected = info?.isRejected ?? false;
+    final joining = info?.isJoining ?? false;
     final title = pendingJoinTitle(
         rejected: rejected,
-        denied: ref.watch(serverRelayDeniedProvider(serverId)));
+        denied: ref.watch(serverRelayDeniedProvider(serverId)),
+        joining: joining);
 
     return Builder(builder: (iconContext) {
       void open(Offset anchor) => showPendingJoinMenu(
@@ -490,11 +494,16 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
                 open(overlayAnchorOf(iconContext,
                     localOffset: Offset(width, 0)));
               },
-              child: Icon(
-                rejected ? LucideIcons.ban : LucideIcons.clock,
-                size: 20,
-                color: Colors.white, // design-ignore: glyph on an identity colour, as HollowAvatar
-              ),
+              child: joining
+                  ? const HollowSpinner(
+                      size: HollowSpinnerSize.medium,
+                      color: Colors.white, // design-ignore: glyph on an identity colour, as HollowAvatar
+                    )
+                  : Icon(
+                      rejected ? LucideIcons.ban : LucideIcons.clock,
+                      size: 20,
+                      color: Colors.white, // design-ignore: glyph on an identity colour, as HollowAvatar
+                    ),
             ),
           ),
         ),

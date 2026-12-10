@@ -3,9 +3,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/models/server_info.dart';
+import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
+import 'package:hollow/src/ui/components/hollow_count_badge.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/components/hollow_sheet.dart';
@@ -32,7 +34,7 @@ void showMobileServerActions(
   final serverName = serverNameShown(ref.read(serverListProvider)[serverId]?.name);
   // An invite from a server that no longer counts us hands out a key it may
   // have retired.
-  final heldOut = ref.read(serverHeldOutProvider(serverId));
+  final withheld = ref.read(serverChannelsWithheldProvider(serverId));
   final muted = ref.read(notificationSettingsProvider).isServerMuted(serverId);
   // The sheet's opener can be gone when an action ends (a leave closes the
   // server page), so its toasts go to the app's own overlay.
@@ -53,10 +55,11 @@ void showMobileServerActions(
   }
 
   Widget row(BuildContext sheetContext, IconData icon, String label,
-          VoidCallback onTap) =>
+          VoidCallback onTap, {Widget? trailing}) =>
       HollowListRow(
         touch: true,
         title: label,
+        trailing: trailing,
         leading: Icon(icon,
             size: 20, color: HollowTheme.of(sheetContext).textSecondary),
         onTap: () {
@@ -75,6 +78,7 @@ void showMobileServerActions(
       final perms =
           sheetRef.watch(myPermissionsProvider(serverId)).valueOrNull ?? 0;
       final isOwner = role == 'owner';
+      final noticeDot = sheetRef.watch(ownerNoticeDotProvider(serverId));
       final canManageChannels = (perms & Permission.manageChannels) != 0;
       return SafeArea(
       child: Column(
@@ -100,7 +104,7 @@ void showMobileServerActions(
                   done: muted
                       ? 'Notifications unmuted'
                       : 'Notifications muted')),
-          if (!heldOut)
+          if (!withheld)
             row(sheetContext, LucideIcons.userPlus, 'Invite people',
                 () => showMobileServerInvite(context, ref, serverId)),
           if (canManageChannels)
@@ -112,7 +116,11 @@ void showMobileServerActions(
                       builder: (_) =>
                           MobileServerSettingsRoute(serverId: serverId),
                     ),
-                  )),
+                  ),
+              trailing: noticeDot
+                  ? const HollowCountBadge.dot(
+                      semanticLabel: kOwnerNoticeDotLabel)
+                  : null),
           row(sheetContext, LucideIcons.copy, 'Copy server ID',
               () => report(Clipboard.setData(ClipboardData(text: serverId)),
                   'Could not copy the server ID',

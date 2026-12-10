@@ -29,7 +29,13 @@ class PendingJoinInfo {
   static const String statePending = 'pending';
   static const String stateRejected = 'rejected';
 
+  /// Dart's own state from the Join tap until Rust answers (joined, parked or
+  /// refused); never persisted and never from Rust.
+  static const String stateJoining = 'joining';
+
   bool get isRejected => state == stateRejected;
+
+  bool get isJoining => state == stateJoining;
 
   PendingJoinInfo copyWith({String? state, String? reason, int? requestedAt}) {
     return PendingJoinInfo(
@@ -80,6 +86,11 @@ String pendingJoinReasonText(String reason) {
   // another of ours.
   if (reason == 'join_withdrawn') {
     return 'This request was withdrawn. Request again to join.';
+  }
+
+  // The server keeps a bounded history per person; past it only staff admit.
+  if (reason == 'rejoin_limit') {
+    return 'You have left and rejoined this server too many times. A moderator or the owner can still let you in.';
   }
 
   return reason.trim().isEmpty ? 'The request was declined' : reason;

@@ -108,7 +108,7 @@ Unconfirmed (verify during phase 2): the rate limiting binding on the Free plan,
 - **No Hollow-operated storage**, on the official relay or anywhere else. The `project_r2_decision` principle stands.
 - **No pooled R2 credentials.** Nobody ever holds a credential to anyone else's bucket.
 - **No erasure coding across nodes** in this plan. Whole blobs keep range reads and repair simple; erasure coding stays the vault's.
-- ~~No message storage on nodes.~~ Reversed 2026-11-18: server nodes also hold sealed message history (section 17). Personal nodes stay file-only until a later decision.
+- ~~No message storage on nodes.~~ Reversed 2026-11-18: server nodes also hold sealed message history (section 17). Personal nodes stay file-only until a later decision. Reversed 2026-11-19: personal nodes also hold the owner's personal backup (section 18, phase 1b).
 - **No relay proxying of node traffic.** Clients talk to nodes directly.
 - **No streaming protocol of our own.** HTTP range requests are the streaming protocol.
 - **No federation.** A node is a holder for a server or a person, not an independent server.
@@ -137,6 +137,7 @@ BlobRef {
   id:     String,        // 64 hex, the blob id
   key:    String,        // 64 hex, the blob key (only ever inside MLS/Olm)
   nonce:  String,        // 16 hex, the nonce prefix
+  salt:   String,        // 32 hex, the pin salt (the message signs blob_pin(salt, id, size))
   size:   u64,           // plaintext bytes
   scope:  "server" | "personal",
   nodes:  Vec<String>,   // node ids the sender placed it on (a hint, not authority)
@@ -145,16 +146,23 @@ BlobRef {
 
 The existing fields stay. A receiver that knows `blob` can fetch from nodes; one that does not falls back to today's paths. The `blob` field is inside the MLS or Olm payload, so the relay never sees it.
 
-**Signing (decided: extend).** The blob id and its size are bound into the message signature, so no holder can later point a message at different bytes. Rather than a new prefix per new field (v3 exists only for `album`), v4 ends the per-field versions:
+**Signing (decided: extend; frozen in 0.15 by W1, receive side).** No holder can later point a message at different bytes, and later fields need no new version:
 
 ```
 hollow-msg4:{type}:{context}:{sender}:{ts}:{mid}:{extras_digest}:{text}
-extras_digest = hex SHA-256 over length-prefixed (name, value) pairs, sorted by name,
-                for every present optional field: reply_to, file_id, order_us, lp,
-                album, blob_id, blob_size, and any field added later
+extras_digest = lowercase hex SHA-256 over every PRESENT (name, value) pair, sorted by
+                name bytes, each written u64_le(len) || bytes: album, blob, file_id, lp,
+                order_us, reply_to, plus every entry of the extension map `ext`
+blob          = blob_pin(salt, id, size) = SHA-256("hollow-blob-pin1" || salt(16) ||
+                u64_le(len id) || id || u64_le(8) || u64_le(size)), 64 lowercase hex
 ```
 
-`sign_message_versioned` signs v4 whenever the message carries any field v2 and v3 cannot express (today: a blob), v3 when only an album is present, v2 otherwise, so every existing message stays byte-identical. The verifier picks the version from which fields the payload carries, as v3 does. A future field joins the digest without a new version. Length prefixes make field boundaries unambiguous, so no shape restriction is needed on values inside the digest.
+- **The message signs a salted commitment, never the blob id.** Messages, sync items, rows and archives carry only `blob_pin` (wire name; `blob` stays free for the BlobRef). The 16-byte salt rides ONLY inside the key-carrying `BlobRef` (add `salt: String`, 32 hex, next to `key`/`nonce`), never on a public frame, so someone who learns a blob id elsewhere cannot test a public post or an archive for it. Phase 1 recomputes `blob_pin(salt, id, size)` from the BlobRef and uses the blob only on an exact match with the signed row.
+- **Extension map `ext`** (wire `msg_ext`): at most 16 entries, names `[a-z0-9_]{1,32}` strictly increasing (sorted, no duplicates) as they arrived, values 1 to 1,024 bytes, none of `album, blob, file_id, lp, mid, order_us, reply_to`; text plus map within 64 KiB. Signer and verifier refuse a non-canonical map and never re-sort it. A future field joins as an `ext` entry with no version bump; 0.15 verifies and keeps it.
+- **Selection:** v4 iff a pin or a non-empty map is present, else v3 iff album, else v2; v2/v3 bytes unchanged. A pin requires a non-empty mid and a committed file id.
+- **Device proofs:** a v4 post or edit proves under `hollow-msg-dev2` / `hollow-edit-dev2` over the extras digest without `lp`; v2/v3 keep dev1, and no proof crosses between them.
+- **Header-built rows:** `FileHeaderPayload` carries `blob_pin` and `msg_ext` too, since the captionless and offline image paths build and verify the message row from the header.
+- **Phase 1 rules (from the W1 review, not built in 0.15):** the row that binds a BlobRef is the one whose mid is the file's committed mid and whose author is the id's author, never any row naming the file id; a malformed, unknown or unbound BlobRef is STRIPPED, never refusing the header or item that carries it; no `BlobRef` on any Relay-lane type (`PublicChannelMessage`, `PublicChannelSyncResponse`; make it unwritable by type, with a `c24_*` wiretap test) and none on `PublicFileHeader` (guests stay on member-served bytes); `header_size_refused` must let a node-only large file's card land; reads recompute the pin at every serve, `set_file_blob` is one conditional statement, `blob_json` dies with a hidden, expired or cleared file.
 
 ### 4.3 Local storage
 
@@ -410,10 +418,10 @@ The same image on Synology, TrueNAS or Unraid, pointed at a dataset. The guide r
 
 The same protocol with `scope = personal`. One node per identity (a Cloudflare node or blobd), passes issued by the master key to the identity's own devices.
 
-- **Outgoing media:** when a personal node is configured, every file you send is also placed there. For DMs this is the difference: the header reaches an offline friend through the relay, and they fetch the file from your node when they come online, with no need for you to be online. The inline-image and metadata-only offline paths (`file_handler.rs:1381`) become the fallback.
+- **Outgoing media:** when a personal node is configured, every file you send is also placed there (on the Hollow-operated paid backend, DM files only, decision 34). For DMs this is the difference: the header reaches an offline friend through the relay, and they fetch the file from your node when they come online, with no need for you to be online. The inline-image and metadata-only offline paths (`file_handler.rs:1381`) become the fallback.
 - **Multi-device history:** a newly linked device fetches old attachments from your node instead of waiting for a sibling to be online.
 - **Large files:** a blob-backed send goes past the 34 MB direct limit up to the personal node's size limit (500 MB by default, set by its owner, never below 34 MB, no upper bound; section 6.5). Above it the large-file dialog offers a Hollow Share, as today.
-- **Channels:** personal nodes also serve your channel posts, as an extra holder alongside the server pool; readers learn it from the `nodes` hint.
+- **Channels:** personal nodes also serve your channel posts, as an extra holder alongside the server pool; readers learn it from the `nodes` hint. Never on the paid backend (decision 34).
 - **Privacy:** friends who fetch from your node reveal their IP to your node's provider, the same trade as a server node, under the same per-conversation choice.
 
 ---
@@ -458,6 +466,8 @@ Consequences and rules:
 | Phase | Scope | Ships alone |
 |---|---|---|
 | 1 | Blob format, `BlobRef`, v4 signing, client chunked uploader and range fetcher with verification, the video loopback reading blobs by range, `hollow-blobd` with fs backend, passes for personal scope, the personal node end to end on desktop and mobile (DM offline delivery, sibling history, large files) | Yes. Smallest trust surface: one person, their own node. |
+| 1b | Personal backup on the personal node (section 18): write-only phrase-wrapped blobs, pseudonymous writer set, allowlist-built paid database, snapshot plus journals with tombstones, signed head slot with history, restore with phrase admission through the existing import path, erase orders and the duress token | Yes, on top of 1. |
+| 1c | DM history on the personal node (section 19): conversation stores per friend with device-proofed items, per-friend grants under a store admin key, node mode per target device with a persisted outbox and per-item nudges, relay fallback, own siblings catching up from the node | Yes, on top of 1. |
 | 2 | Server pool: registry with sync and join bootstrap, server passes and reissue, placement with rendezvous hashing, the ladder change, card states, readers repair, the public storage dashboard (nodes, operators, capacity at the copy setting, health, priority, cost, add, remove), pool health checks on the 30-minute timer with shared reports, capacity-weighted priority, extra copies, file size and type policy, retreat with hand-off, the per-conversation dialog and global default, compose profile and NAS guide | Yes. Self-hosted pools work. |
 | 2b | Server history on nodes (section 17): the history key and its rotation, send-time uploads of every item with batch reads, the node as a catch-up source in the sync ladder, deletion handling, one node serving several servers with per-server allocations and the operator's rules, the opt-in operator name and member leaderboard, the live bandwidth panel | Yes, on top of 2. |
 | 3 | Cloudflare backend: the Worker and Durable Object, billing guards, one-click setup and update, paid-plan detection, endpoint moves | Yes. |
@@ -518,7 +528,7 @@ Decided in the follow-up the same day:
 - `lib/src/ui/chat/file_card_status.dart`: the two node captions.
 - `lib/src/core/providers/file_transfer_provider.dart`: background placement instead of the vault upload when the pool is healthy.
 - Settings > Privacy: the global node default; per-conversation settings: the node choice; the first-connection dialog.
-- `node/crypto_handler.rs`: `hollow-msg4` with the extras digest; `SignedExtras` gains `blob_id` and `blob_size`.
+- `node/crypto_handler.rs`: `hollow-msg4` with the extras digest; `SignedExtras` gains `blob_pin` and `ext` (built in 0.15 by W1, receive side; see 4.2).
 - Server settings: extra copies (0 to 5), blocked file types. Node settings (operator): file size limit (34 MB minimum, 500 MB default, no maximum).
 - Wiki `security_write_gates.md`: rows for registry ingest, pass grants, blob ingest.
 - `WHITEPAPER.md`: a storage nodes section (format, passes, what nodes learn).
@@ -580,3 +590,158 @@ Issue #136 asked for a self-hosted box that holds and serves a whole server's da
 
 1. **DM check.** Confirm 17.2 for DMs and pin both behaviours with a harness test before 2b starts.
 2. **Operator anonymity beyond display** (a registry record members cannot link to a member), only if display hiding proves not to be enough.
+
+---
+
+## 18. Personal backup on the personal node (phase 1b; Vitalik, 2026-11-19)
+
+The personal node also holds the owner's **personal backup**: everything needed to bring an identity back on a new device after every device is lost, kept current in the background. It is the free, self-hosted form of the planned paid backup (`reports/planned/business/SUBSCRIPTION_ECONOMICS_2026_11.md`, "The backup design"): the same client code later talks to the Hollow-operated backend, which speaks HBP too.
+
+Status: design, revised after a hostile review (2026-11-19, review kept in the session B notes: the first draft let the paid backend link an account to an identity, let server content in through a denylisted database copy, let a stolen device author the restored state, and erased on the wrong orders). Not built. Its only peer-wire addition is one Carried message between own devices (18.4), added with phase 1b; nothing here rides the 0.15 clean break.
+
+### 18.1 Decisions
+
+33. **The personal node holds a personal backup**, not only outgoing files (this reverses the file-only line in section 3).
+34. **What goes in depends on whose storage it is.** On the owner's own node (self-hosted `hollow-blobd`, or later the owner's own Cloudflare node) the backup may hold everything the device holds, server history and server media included: it is the owner's storage, not Hollow's. On the **Hollow-operated paid backend**, the backup holds personal data only: identity state, profile, friends, blocks, settings, the LIST of servers the identity is in, DM history and DM media, and the owner's own outgoing DM media. **Never server history, server media or any other server content**, so Hollow never hosts community content (the legal reason in the economics report). DMs are private and one-to-one, so they are personal data. The same rule holds for phase 1 placement: on the paid backend only DM files are placed, never channel posts (section 10).
+35. **The recovery phrase is never stored or exported**, by the backup or anything else (CLAUDE.md, HOL-SEC-076). The backup is opened only with the phrase.
+
+### 18.2 Content classes
+
+Every record in a backup carries one class. The class decides what a backend may hold; the backend cannot check, since it sees only ciphertext, so the client enforces it (a modified client could upload anything as ciphertext, as with every posting rule).
+
+| Class | What | Own node | Paid backend |
+|---|---|---|---|
+| `roster` | the held roster statements (each verifies alone) | yes | yes |
+| `profile` | own profile fields and asset blobs (avatar, banner, frames) | yes | yes |
+| `social` | friends and their profiles, pending requests, blocks, verified flags, nicknames | yes | yes |
+| `settings` | the listed non-security settings (18.6 item 5) | yes | yes |
+| `server_list` | the servers the identity is in: server id, name, owner pin, and the invite `key=` only if a rejoin cannot work without it. No icon, no CRDT, no door or MLS material | yes | yes |
+| `dm` | DM rows, edits, reactions, deletions, file cards, and DM files' bytes | yes | yes |
+| `server_content` | channel rows, server CRDT state, server file cards and bytes, server emotes, stickers and co-member profiles | yes | **never** |
+
+There is no `identity` class: the master key comes from the phrase at restore (18.6), never from a backup.
+
+### 18.3 Format
+
+- **The paid-backend database is BUILT, never filtered.** A new empty database with the current schema is filled by `INSERT ... SELECT` from an allowlist of (table, row predicate) pairs: DM context only for every mixed table (`files`, `message_edits`, `message_reactions`, `message_deletions`, `reaction_removals`, `call_records`), own and friends' profiles only, `app_settings` by key-prefix allowlist. No FTS table rides (rebuilt at restore); no `file_keys` row rides (restored bytes are re-written through `at_rest` under fresh keys); vault shards never ride. A ratchet test enumerates `sqlite_master` and fails on any table without a class, so a table a later migration adds stays out until someone classifies it. The own-node backup uses the existing scrubbed snapshot (`.hollow` pipeline: no phrase, Olm or MLS state, HOL-SEC-076) with the master key file removed.
+- **Base:** one full database as above, streamed into 1 MiB section-4 chunks (never built whole in memory), written when the backup is turned on and again when the journals outgrow half the base or every 30 days. **One device per identity writes bases**: by default the computer holding the oldest history, changeable in Settings. Other devices write journals of their own records only, so a phone with three months of history never replaces a desktop's five years.
+- **Journals:** changed records as small sealed blobs (batched, at most one upload a minute while the app is open, a cap per manifest after which the base is rewritten). Journals carry tombstones for every removal kind: row deleted, conversation cleared with its floor, friend removed with its `at`, block and unblock, profile asset dropped. Cleared history never returns by restore (wiki §55, §65).
+- **Media:** DM file bytes and own outgoing DM media already placed by phase 1 are referenced by blob id, never uploaded twice; on the paid backend only DM-context blobs are referenced.
+- **Manifest:** binds format version, slot, scope mode (`own` | `paid`), seq, the previous manifest's id (a hash chain), the writer device's signed date, the base blob id and size, the ordered journal ids, sizes and seqs, the media references, and the writer's device signature with the roster subset that counted that device (all inside the sealed part). Its index (blob ids, sizes, seqs) is readable by devices so they can append.
+- **Head slot:** the only mutable object on a node, `GET`/`PUT /h/<slot>`. The head is `{slot, seq, manifest_id, writer_sig}` (at most 256 bytes). A `PUT` signs (slot, old seq, new seq, old manifest id, new manifest id, time, nonce) with a writer key (18.5), inside section 5.2's 5-minute window and nonce cache, and is a compare and swap on (seq, manifest id). The node keeps every head of the last 30 days and at least the last 64 (head history) and never deletes a blob a kept head references. Every device keeps the highest seq it has seen and refuses a lower head (a node rollback shows as an error while any device survives). On the paid backend, OVH's pre-signed PUTs give no compare and swap, so the access service serializes head writes.
+- **Eviction:** blobs referenced by any kept head are pinned; section 7.1 eviction never takes them. The backup has its own reserved share of the quota, shown on the Storage page; a write that does not fit fails loudly on the writing device.
+- **Slot:** `<slot>` = HKDF-SHA256 over the 64-byte seed, info `hollow-backup-slot1`: a secret locator, handed to own siblings only inside Carried (Olm), never in a roster, notice, push or log.
+
+### 18.4 Keys: write-only for devices
+
+- **Phrase wrap key:** an X25519 pair from the BIP-39 seed, HKDF-SHA256 over all 64 bytes (salt `hollow-backup`, info `hollow-backup-wrap1`), the way the recovery key is derived (`identity/recovery.rs`). The master key is `seed[0..32]`, so holding it (every device does) yields neither the wrap key nor the slot.
+- **Every blob is sealed to the wrap PUBLIC key alone**, with a fresh ephemeral X25519 key per blob: HPKE (RFC 9180) base mode, or the `node/sealed_box.rs` construction (X25519, HKDF-SHA256 with salt = ephemeral pub || wrap pub, domain `hollow-backup-blob1`, AES-256-GCM, AAD = slot || epoch || blob role || manifest seq). The build picks one and pins it with a KAT.
+- **Devices hold no key that opens the backup.** A device learns the wrap public key and the slot when the phrase is typed on it (creation check, recovery, phrase admission) or from a sibling that has them (the one new peer message: a Carried, `live_only` sibling hand-over, with its lane class and the clean-break check of its release). A stolen phone can add to the backup but cannot read it.
+- **A device refuses to start a backup while it still holds a stored 0.11 phrase** (`recovery_mnemonic`, HOL-SEC-076): it asks for the phrase check first.
+- **Residual, stated in the help text:** whoever holds the phrase reads the backup. The node counts head reads made with the account key, and devices show "Your backup was opened with the recovery phrase on <date>".
+
+### 18.5 Who may write: a pseudonymous writer set
+
+A node never sees a roster, a master id, a device id or a `DestroyIdentity`.
+- **Account key:** an Ed25519 key from the seed (HKDF-SHA256 over all 64 bytes, salt `hollow-backup`, info `hollow-backup-account1`), used for nothing else. It roots the scope on the node: on blobd, the personal scope's authority; on the paid backend, the storage account a blind-signed credential creates.
+- **Writer keys:** each device makes a random backup writer key (not its device key). The account key signs it into the node's writer set when the phrase is typed on that device or on a sibling during the same phrase entry. The account key also removes writer keys; a Recovery (always typed with the phrase) replaces the writer set with the devices it keeps. A device removed without the phrase keeps its writer key until the next phrase entry; whatever it writes is refused at restore (18.6 item 2).
+- **WHO wrote is judged by the restoring client**, not the node.
+- Test: the plaintext of every request the client sends to a paid-mode node contains no master id, device id, recovery public key or wrap public key.
+
+### 18.6 Restore
+
+1. The user chooses "Restore from my storage node", types the phrase, and enters the node's address (own node; the paid backend's address is built in and its account found from the account key). The fresh install's first-run identity is marked as a throwaway like a link's (`mark_link_throwaway`), so an abandoned restore leaves nothing.
+2. The device derives the slot, the wrap key and the recovery key, derives the recovery public key, fetches the identity's roster from the relay and merges the backup's. It lists the backup points in the head history with their signed date and the writing device's name, and offers only manifests whose writer that merged roster counts, newest first, so a person who knows when a device was stolen can pick an earlier point. Every blob is checked against its id and the manifest chain before anything lands; a declared size bounds every download.
+3. **The identity comes from the phrase, never from the backup:** the restore writes `identity.key` from `seed[0..32]`.
+4. **Admission is signed before the restart, never the seven-day path.** While the phrase is typed, the restore mints the new device key and signs a `PhraseAdmit` (`admit_by_phrase`) or a `Recovery`, passes the key as `land_snapshot`'s `device` argument and the statements through `write_bootstrap`, exactly as a link does. "Remove my old devices" (a Recovery keeping only this device) is offered ON by default, listing the devices the relay's roster counts. A Recovery carries the current base's `no_wait` setting. Test: the restored device is counted at its first start. The seven-day restored-backup path (`ensure_own`'s master-signed `Pending`) stays only for a `.hollow` restored without the phrase.
+5. The snapshot lands through the EXISTING import path: stashed, landed at the next start before the node starts, through `land_snapshot` and `refuse_while_not_ready`, journals and tombstones applied to the STAGED database before landing, never in place. The stash is zeroed when dropped, as `drop_pending_link` does. Settings that decide security (relay domain, Always-relay calls, auto-download, lock and keychain choices, verification baselines, the age gate) are never taken from a backup; they start at defaults. Most settings live in Dart preferences, which the `.hollow` pipeline does not carry; the build lists which ride.
+6. The restored device merges the relay's roster before any sibling fan-out, friend share or profile send. It lands unprotected and gets the protection offer (`PROTECTION_OFFER_DUE`); keychain protection is eligible because the full phrase was typed (OS data root on Windows and macOS only; a password elsewhere).
+7. Servers come back as rejoin asks from `server_list`. A join still waits for a member online (join lock, MLS Welcome), as in section 17.1 decision 15. On an own node with `server_content`, history lands from the backup first and member sync fills the rest; on the paid backend, history comes from members and the server's node pool.
+
+### 18.7 Destroy, duress and deletion
+
+- **The node erases a scope only on** (a) an erase order signed by the account key, which the client issues for a phrase-signed or delegated `DestroyIdentity` with EMPTY targets after `judge_own_order` accepts it on the device, or (b) the duress erase token below. A targeted order (a remote wipe of one lost phone) never touches the backup. The node keeps the newest erase's stamp and refuses any order not newer than it.
+- **Identity-scope duress and a phrase destroy erase the backup** (destroy everywhere means everywhere). Device-scope duress erases it only with the setting "Erase my storage node backup on a duress wipe" on.
+- **The erase token:** with the setting on, a random 32-byte erase token and the node endpoint live INSIDE the duress slot (`identity.duress`); the node holds only SHA-256(token). The slot stays fixed size and the dummy slot carries random bytes in the same place, so a configured slot and a dummy still look identical (`PLAINTEXT_LEN` grows for both). `run_duress` reads it before `destroy_local` and sends `DELETE /h/<slot>` with the token after the wipe returns, bounded like the wipe's other signals and never awaited by it. Nothing logs it. Residual in the duress help text: if the node cannot be reached then, the sealed copy stays until an erase order.
+- **Turning the backup off** deletes the head history, the manifests and the bases, and keeps media blobs phase 1 still references.
+- Friend grants (economics report) never cover backup blobs.
+
+### 18.8 Rows and tests
+
+- `security_write_gates.md` rows: backup journal apply (a new write into the message store at restore), head-slot ingest. `audit/requirements.md`: "the paid backend holds no server content" (the allowlist builder, the test below), "a backup opens only with the phrase", and R-ID-01 and R-ID-05 updated with the restore and duress clauses, in the same change.
+- Harness with an in-process `hollow-blobd`: back up, lose every device, restore from the phrase: identity, friends, DMs and the server list are back, the device is counted at first start, no Olm or MLS secret carried; a paid backup built from a database seeded with one row in every table for a server context carries no server id, channel id, server file id or server blob id anywhere in the uploaded plaintext, free pages included; the `sqlite_master` ratchet; a stolen (not yet removed) device's manifest is refused at restore once the relay's roster removes it, and an earlier point restores; a lower head is refused; two devices racing the head keep the newer manifest; tombstones keep cleared history out; a targeted destroy leaves the backup, an untargeted one erases it, a replayed older order is refused; device-scope duress with the setting on deletes the head, without it nothing leaves the device, and the configured and dummy duress slots are the same size; a tampered blob stops the restore with an honest error.
+
+### 18.9 Open
+
+- Whether the per-blob seal is HPKE or the `sealed_box.rs` construction (pinned by a KAT either way).
+- The exact `settings` allowlist (18.6 item 5).
+
+---
+
+## 19. DM history on the personal node (phase 1c; Vitalik, 2026-11-19)
+
+The personal node holds the owner's DM conversations, messages and files both, for the friends the owner picks, so two friends can talk while one of them is offline without Hollow's relay holding the messages. It is the self-hosted form of the paid backup's friend grants (economics report, "The backup design": owner-signed access, per-friend grant keys, nothing public); the same client code later talks to the paid backend. Section 17 does the same for servers; this section does it for DMs.
+
+Status: design, revised after a hostile review (2026-11-19; the first draft had no device proof on node items, needed the phrase for every grant, let a removed device keep reading, decided node mode per conversation instead of per device, and could lose the end of a burst). Not built. Peer wire: new Carried messages between friends and between own devices, added with phase 1c (additive; an older client keeps using the relay). Its builder's design gets its own hostile review.
+
+### 19.1 Decisions
+
+36. **The personal node holds DM conversations for chosen friends**: every message, edit, deletion, reaction and file of a granted conversation, readable only by the two identities in it.
+37. **Access is picked per friend, never automatic.** Turning the node on grants nobody; the owner picks friends, with "All friends" one tap away. A person with a thousand friends must not hand every one of them access to their storage by default.
+38. **A working node replaces the relay's offline delivery, per conversation, for both sides.** While the node is connected, healthy and accepting, messages for a friend's (or our own) offline device that is ready for it (19.4) go to the node, and the relay carries only a content-free nudge. Never global: other DMs keep the relay. When the node fails, the message falls back to the relay as today.
+
+### 19.2 The conversation store
+
+- **Conversation key** `K_c`: a random 32-byte key per (node, conversation, epoch), made by the node's owner and handed to the friend inside Olm. Items are sealed under it (AES-256-GCM, AAD = conversation tag || epoch || author device || device seq). Key material is wiped like other keys, never in CRDT state, push payloads or logs, and scrubbed from `.hollow` snapshots (or carried only in the section 18 backup, below).
+- **Conversation tag:** a random 32-byte id per epoch; the node indexes items by it and learns nothing about who talks.
+- **Items:** an allowlist of DM kinds only: messages, edits, deletions, reactions, file headers (with the 0.16 `BlobRef`, so file bytes come from the same node), and missed-call records. Never `FriendAccept`, `FriendRemove`, roster messages, key requests, call signals, typing or presence: those ride the relay as today.
+- **Device proof on every item.** A DM payload is signed by the master key, which every device holds, and today's receive paths take the author device from the transport (a sealed frame, the device that answered a sync). A node item has no transport, so each item also carries the author DEVICE's signature over (tag, epoch, author device, device seq, the payload's signed bytes). A removed device or a bare master key cannot write an item a reader accepts (R-ID-03, R-ID-04).
+- **Sequence per author device**, inside the sealed part, so a reader sees a missing item at once and two devices of one author never collide.
+- **One node per author:** an author writes to its own node when it has one serving the conversation, otherwise to the friend's node with an upload grant. Readers read every node serving the conversation and de-duplicate by message id.
+- **Pinned from eviction:** section 7.1 never evicts DM items or blobs a live item references; DM stores have their own reserved share of the quota, shown per friend on the Storage page.
+- **Reads need a signature:** item and blob reads for DM stores carry a grant or writer signature (unlike section 5.1's open blob reads), and `/status` does not report grant counts.
+- **Own devices** read the same stores, so an offline or new sibling catches up on DMs from the node (section 10, "multi-device history").
+
+### 19.3 Keys and grants
+
+- **Store admin key:** an Ed25519 key scoped to DM stores, registered on the node by the account key (section 18.5) during a phrase entry. Owner devices hold it and pass it to siblings in Carried; it signs grants, revocations and new epochs, so none of them needs the phrase. When the owner's roster removes a device, the remaining devices rotate the admin key on the node (the old one signs its successor, the removed device left out); the account key overrides at the next phrase entry, which is also how a lost admin key is recovered.
+- **A grant per friend and epoch:** a random grant key pair that is neither person's Hollow identity. The admin key registers its public half with its scope (one conversation tag), caps (stored bytes, requests a day, download and upload bytes a month), and two switches: messages from the friend allowed, and file uploads from the friend (off by default). The private half and `K_c` go to the friend in a Carried `DmStoreGrant`; the friend's own devices share it through their sibling sync. The node learns that a scope has grants, never who holds them.
+- **Uploads by a friend** count against the owner's quota within the grant's caps and stay scoped to the grant: revoking it freezes or removes only its items (economics report, "Backup-side enforcement").
+- **Epochs record their devices.** Each epoch lists the devices of both sides it was handed to. A new epoch (new `K_c`, new tag, new grant key) starts on unfriending, blocking, removing the friend from the node's list, and any device removal on either side (`DeviceRemoved`, a Recovery). A writer whose roster no longer counts a device of the current epoch stops writing in that epoch at once and uses the relay for that conversation until the owner's devices start the next one; the friend keeps what it already fetched, as with any copy it received.
+
+### 19.4 Node mode, per target device (decision 38)
+
+- **A device is in node mode** for a sender when: its identity accepted the grant and allows storage nodes for this conversation (section 11's per-conversation choice, asked of the friend before its first fetch); THAT device acknowledged the current epoch (`DmStoreAck`); and the node's signed `/status` is fresh (at most 10 minutes) and accepting. Every other device of the conversation (an older client, a device that missed the grant or the epoch, a sibling that missed the hand-over) gets today's relay deposit.
+- **The outbox:** the sender keeps every item for a node-mode device in a PERSISTED outbox (not the in-memory pending list) until that device acknowledges it. A phone suspended mid-upload resumes from the outbox.
+- **One nudge per item:** a small Carried frame with the author device's seq and the message id, sent to `dm_room_code` (a carry with no room parks in memory and never reaches an offline device), in a durable `live_only()` class (stale live-only frames are dropped). The relay buffers it and pushes for it exactly as for a DM deposit today (`try_push_notify` after `buffer_offline_msg`), under the same debounce, hourly cap and per-sender mute. The push fetch handles the nudge (today it drops every Carried kind but `RosterSync`) and reads the node. Since a nudge names the seq, the reader sees a missing item, including the last of a burst.
+- **Padding:** DM Carried frames are padded to size buckets, and a nudge lands in the smallest, the same bucket as a short DM, so the relay cannot tell node mode from a stream of short messages.
+- **Fallback and repair:** if the upload does not succeed within 10 seconds, or the node turns unhealthy, the item goes to the relay as today and the device leaves node mode until the next good write. When a node-mode device comes online with items still unacknowledged, the sender delivers them directly; when a reader reports an item the node does not have, the sender redeposits it on the relay. The relay keeps holding a nudge, never content.
+
+### 19.5 Receiving
+
+- **One new ingest, `ingest_node_item`**, used by the app and the push fetch: open under `K_c`, check the device proof (the author device is counted by the held roster, not revoked, not a bare master, G1), check the conversation context (the item belongs to this pair), check the kind is on the allowlist, then the DM gates in their usual order: the message signature under the live rule (v2, v3 or v4), the block list before any store, roster reach (`hold_for_stale_roster`), de-duplication by message id with the `duplicate` flag, `file_header_refused` for headers, at-rest writes for bytes. Nothing a node serves is trusted for being on the node.
+- **Withholding and reordering:** readers keep the highest seq seen per author device; a gap (from the stream or a nudge) asks the author's devices directly through `DmSyncRequest` and the gap digest when they are online, and through the outbox repair above. Deletions and edits are judged by their own stamps, so a node holding back a deletion or reordering changes delays them but cannot undo them (tests below).
+- On reconnect a device reads its node-mode conversations from their nodes before the relay buffer replays, so the newest state lands first.
+
+### 19.6 Privacy
+
+- The node's operator and its host see the friend's network address and fetch times, and can link the friend's and the owner's addresses to one conversation tag. Section 11's per-conversation dialog says so before the friend's first fetch; "Don't use storage nodes here" keeps that conversation on the relay.
+- On the paid backend, the time between a relay wake and the fetch that follows could tie a grant to an identity for someone who sees both; fetches after a wake wait a random 0 to 30 seconds, and the residual is stated in the privacy policy.
+- Hollow's relay holds no DM content for node-mode devices, only nudges padded like short DMs (it still buffers live frames when presence is stale, as today). The node never learns names, master ids, device ids or which grant belongs to whom.
+- When the owner's node is full or a cap is hit, the friend's side falls back quietly to the relay or to sync; the owner sees usage per friend.
+
+### 19.7 Wire and rows
+
+- New Carried messages (lane `Carried`, each with its `live_only()` class): `DmStoreGrant` (endpoint, node public key, tag, epoch, `K_c`, grant private key, caps, switches, the epoch's device list), `DmStoreRevoke`, `DmStoreChoice` (the friend's accept or decline), `DmStoreAck` (epoch and item acknowledgements), `DmNudge`, and the own-sibling hand-over of the admin key, writer keys and grants.
+- HBP additions: the batched item read after a cursor, item writes signed by a writer or grant key, signed reads, grant registration, revocation and admin-key rotation.
+- `security_write_gates.md` rows: node item ingest, grant ingest, choice ingest, admin-key hand-over, acknowledgement ingest. `audit/requirements.md` in the same change: R-ID-03, R-ID-04, R-ID-09, R-PU-01, R-PU-02, R-RS-01, plus "a DM conversation on a node opens only for its two identities", "a revoked friend or removed device cannot read the next epoch", "node mode never drops a message: unacknowledged items stay in the outbox and fall back to the relay".
+- The section 18 backup keeps its own DM copy (stores are revocable and purgeable per grant) and carries the `K_c` history so a restored identity can still read its stores.
+
+### 19.8 Tests
+
+Harness with an in-process `hollow-blobd`: A grants B; A sends while B is offline, A goes offline, B comes online and reads the messages and the file from A's node with only nudges in the relay buffer; B replies into A's node with a grant allowing messages and A reads it on return; a friend A did not pick gets nothing; an item signed by the bare master or a removed device is refused; an item from another conversation or of a refused kind is refused; unfriend, block and a device removal on either side start a new epoch the old keys cannot open, and B's side stops writing at once; an older-client device of B gets relay deposits while B's other device is in node mode; a node that evicts or withholds an item, including the last of a burst, is caught by the nudge seq and repaired; a phone suspended mid-upload resumes from the persisted outbox; a held-back deletion still applies; a failed upload falls back to the relay; B choosing "no storage nodes" keeps the conversation on the relay; a blocked sender's items never reach the store; an own sibling fills its DM history from the node; a nudge and a short DM are the same size on the wire.
+
+### 19.9 Open
+
+- The padding buckets for DM Carried frames (19.4), measured against relay cost.
+- Default caps per grant.

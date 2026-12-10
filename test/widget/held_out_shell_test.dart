@@ -88,6 +88,7 @@ class _QuietTray extends FlutterLocalNotificationsPlatform {}
 const _ghost = 'Ghost town';
 
 var _heldOut = true;
+var _restoring = false;
 
 class _Servers extends ServerListNotifier {
   @override
@@ -97,7 +98,8 @@ class _Servers extends ServerListNotifier {
             name: _ghost,
             memberCount: 4,
             channelCount: 3,
-            heldOut: _heldOut),
+            heldOut: _heldOut,
+            restoring: _restoring),
         kServerId2: const ServerInfo(
             serverId: kServerId2, name: 'Book club', memberCount: 6),
       };
@@ -182,22 +184,24 @@ void main() {
   }
 
   for (final mode in [LayoutMode.classic, LayoutMode.dock]) {
-    for (final heldOut in [true, false]) {
+    for (final (heldOut, restoring) in [(true, false), (false, true), (false, false)]) {
       testWidgets(
-          '${mode.name}: ${heldOut ? 'a held-out server shows only its Leave' : 'a member server shows its channels and members'}',
+          '${mode.name}: ${heldOut ? 'a held-out server shows only its Leave' : restoring ? 'a restoring server shows only its wait and Leave (HOL-SEC-286)' : 'a member server shows its channels and members'}',
           (tester) async {
         _heldOut = heldOut;
+        _restoring = restoring;
+        final withheld = heldOut || restoring;
         await pumpShell(tester, mode);
         expect(find.byType(HeldOutServerPane),
-            heldOut ? findsOneWidget : findsNothing);
-        expect(find.byType(MemberPanel), heldOut ? findsNothing : findsOneWidget,
+            withheld ? findsOneWidget : findsNothing);
+        expect(find.byType(MemberPanel), withheld ? findsNothing : findsOneWidget,
             reason: 'the member panel');
-        expect(find.text('random'), heldOut ? findsNothing : findsOneWidget,
+        expect(find.text('random'), withheld ? findsNothing : findsOneWidget,
             reason: 'the channel list');
-        expect(find.text('Voice'), heldOut ? findsNothing : findsOneWidget,
+        expect(find.text('Voice'), withheld ? findsNothing : findsOneWidget,
             reason: 'a voice room to join');
         expect(find.bySemanticsLabel('Invite people'),
-            heldOut ? findsNothing : findsOneWidget);
+            withheld ? findsNothing : findsOneWidget);
         expect(find.text(_ghost), findsWidgets, reason: 'its name stays');
         if (mode == LayoutMode.dock) await leaveDock(tester);
       });

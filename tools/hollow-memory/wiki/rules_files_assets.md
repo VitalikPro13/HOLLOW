@@ -19,6 +19,13 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   before `ZipArchive::new` (HOL-SEC-205). A shards bundle names no sender: manifests only
   fill where none is held, shards land only through the vault's shard-write checks
   (HOL-SEC-206). Wiki `security_write_gates` §73.
+- A history window or retention prune (T4, 0.15) takes a pruned channel row's files the way a
+  clear does and nothing else: `CLEAR_BATCH_DELETE` drops the `files`/`file_chunks` rows of
+  `context_type = 'channel'`, names them in `channel_cleared_files`, and
+  `api::storage::unlink_cleared_files` removes only our own download directly inside
+  `files/` (through `at_rest::remove`) before the names are forgotten. vault_cache/, shards
+  and anything held for other members are never touched; a DM sharing the id keeps its
+  evidence. Wiki `security_write_gates` §91.
 
 ## Packs, support credentials, shop codes (moved from CLAUDE.md, 0.14)
 
@@ -69,6 +76,24 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   header of its own never declares past it, and a holder answers a pull of a bigger held file as unavailable (HOL-SEC-270); an old client's
   `share_ref` is ignored at parse. Device linking is not a file send. Wiki
   `security_write_gates` §84.
+- Node-pinned DM files (0.16 sends them over 34 MB with a v4 `blob_pin` and maybe a `blob` ref):
+  0.15 lands the card only for the author's own stored pinned post naming the file
+  (`node_placeholder::lands`) and marks it `files.node_pinned` (W2's column, NEVER 0.16's
+  `node_only`). Only an unasked header lands card-only past the send limit; an explicit pull is
+  held to the send limit like any file (HOL-SEC-270), so the card ends at the update wording. The
+  ref is kept unread in `files.held_blob_ref` for 0.16 and dies with its post. Dart shows "Update
+  Hollow to download this file" only when the ask walk found no holder (`FileAttachment.nodePinned`).
+  Wiki `security_write_gates` §94.
+- FFI `send_file` answers whether the node has READ the file (`send_file_after_read`, the
+  waiter rides `SendFilePayload.read`; a dropped command or 15 s = `false`). A caller
+  deletes a temp it sent ONLY on `true` (the three composers' voice recording, the vault
+  video's poster): a queued send that lost that race failed silently (#181).
+- Vault-only is decided ONCE (`finish_send_file`, passed to `send_channel_file`); the
+  sender keeps whole every file the vault will not hold (`store_full_file =
+  !use_vault_only || voice note`). A restricted channel's file and a genuine voice note
+  (`is_voice_note_exempt` = Dart `isGenuineVoiceNote`, never vaulted by Dart either: nothing
+  plays one from the vault) are pulled from the sender. Two decisions in two places once
+  left a restricted file on a 6+ server held by nobody.
 - Sender stream temps (`.stream_send_*.tmp`) are deleted after WS-relay sends unless
   `pending_webrtc_sends` owns them; a boot-time sweep mops orphans.
   `feedback_stream_send_temp_cleanup`.
@@ -80,8 +105,36 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   menu and sheet via `fileBarAction` (stop = `cancel_file_request`).
   `project_file_card_honest_states`.
 - A photo or video leaves WITHOUT its location (C-FILES-03): every read of a file being
-  sent goes through `media_strip::read_for_send` (`handle_send_file` for videos and HEIF,
-  `vault_upload_file`); the image conversion's fallback arms strip the container too. A video
+  sent goes through `media_strip::read_for_send` (`handle_send_file` for EVERY file the image
+  path does not convert, `converts_as_image`; `vault_upload_file`); the image conversion's
+  fallback arms strip the container too. The strip is chosen by the file's BYTES
+  (`content_of`), never its name (HOL-SEC-283): `.heics`, `.jfif`, `.mpo`, `.qt`, no
+  extension or a wrong one all clean. A signature alone claims NOTHING: each format also
+  checks its header (a text starting "MMORPG", "GIF89a" or "8BPS" stays a text, swept with
+  every signature in front of the repo's text files); a failed check falls back to the
+  by-name answer. An ISO movie is SOUND when every track is `soun`/`text` (damaged: the
+  handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its tags and loses
+  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A sound walk that FAILS
+  REFUSES (a key list or `meta` that parses to no handler too): the byte scan
+  `names_a_place` (`©xyz`/`loci` headers, any location key) is a second guard, never what
+  lets a file through; a `moov` past the end makes a CUT movie (`known_box`, as `mdat` did;
+  the walk refuses it) and a sound name over unclaimed bytes refuses (not `.aac`); the only cut
+  read as whole is a last `mdat` past the end AFTER a walked `moov`, sent untouched only when
+  the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
+  (a broken block or junk past `;` refuses), a JPEG keeps an ALLOWLIST of blocks
+  (`keeps_jpeg_segment`: SOFn, DHT, DAC, DQT, DRI, SOS, DNL, JFIF/AVI1 APP0, ICC APP2,
+  Adobe APP14): tables and headers exactly as long as their fields say (`jpeg_segment_fits`,
+  libjpeg's own checks), JFIF/AVI1/Adobe CUT to their fields (`jpeg_fields_len`; a damaged
+  length otherwise carries the next block out; Apple's `AMPF` stays), ICC chunks add up
+  (`IccChunks`), no `METADATA_MARKS` in a kept APPn; drops other APPn (JFXX too)/COM, and
+  REFUSES any other marker, `FF D8` inside a picture included (`jpeg_segment_judged`,
+  picture walk AND `embedded_jpeg`, which zeroes instead of cutting). `jpeg_header` tells a
+  JPEG by its first payload whatever its marker bytes; a picture without EOI whose last scan
+  run holds a trailer mark refuses (HOL-SEC-289). A Motion JPEG keeps every frame (a later frame
+  whose walk FAILS ends the stream where the walk stopped if a kept kind was cut, goes on at
+  the next picture if one starts there (HOL-SEC-289); any other failure refuses; unwalked
+  bytes never leave, HOL-SEC-287), a PSB
+  cleans like a PSD, a file ending in Insta360's trailer magic refuses. A video
   keeps every byte position (metadata becomes `free`/Void/JUNK padding), so the file id
   and `vthumb.size` still match. A timed GPS track goes with its
   samples; in a fragmented file it keeps its `trak` and loses the samples its own tables
@@ -89,7 +142,13 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   holding a movie has the movie walked too (HOL-SEC-307), and so is a HEIC motion photo's clip
   (top-level `mpvd`, offsets from the clip's start, one budget, unparseable = refused); a JPEG
   motion photo's clip after EOI never leaves (WebP decode, or `strip_jpeg` ends the file at the
-  first EOI) (HOL-SEC-308); Samsung's `sefd` box (capture time, country code, path hash, embedded media) becomes `free` at a video's, a clip's or a HEIF's top level and inside `moov`, unread (HOL-SEC-309); `camm` tracks, `gps ` boxes and
+  first EOI) (HOL-SEC-308); a `udta`/`meta`/`meco` the movie walk frees first loses the Exif/XMP
+  ITEMS it names (their bytes sit in `mdat`, outside the box: freeing the list alone leaves them),
+  an `mpvd` inside a movie becomes padding, and a HEIF still holding an Exif/XMP start (or XMP's
+  namespaces, any prefix) outside its primary `iinf` is REFUSED; a freed box naming an `iinf` the
+  walk did not read, a second `iinf`/`iloc`, a second HEIF `meta` and an unplaced Exif/XMP item
+  REFUSE; a new walk site that frees an item-bearing box calls `free_meta`, never `to_free`
+  (HOL-SEC-310); Samsung's `sefd` box (capture time, country code, path hash, embedded media) becomes `free` at a video's, a clip's or a HEIF's top level and inside `moov`, unread (HOL-SEC-309); `camm` tracks, `gps ` boxes and
   Matroska attached files that are not fonts go too, fonts and Chapters STAY (Vitalik,
   HOL-SEC-306). TIFF/DNG are cleaned in place by an ALLOWLIST (`TIFF_KEEP`; a new tag stays
   out unless it only lays out or colours a picture; a JPEG it keeps, thumbnail, JPEG strips/tiles or
@@ -110,13 +169,18 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   (RAF, RW2/RWL, 3FR, DCR/KDC, MOS, IIQ, X3F, MRW, CRW...) is refused; a `.raw` refuses only when
   its bytes start like a camera file. A GPR is a DNG (`IMAGE_EXTS`). A new raw format joins
   `raw_maker` only with ExifTool's tag tables checked for maker-note place tags. A
-  file type is covered only when its extension is in `IMAGE_EXTS`/`VIDEO_EXTS`/`RAW_EXTS`
-  (`mime_from_ext` maps none of these, so the image path never sees them). Residuals: subtitle tracks, dashcam GPS blocks inside `mdat`, chapter
-  titles. Media that does not parse is REFUSED
+  file is covered when `content_of` claims its bytes; `IMAGE_EXTS`/`VIDEO_EXTS` only refuse
+  bytes no format claims under a media name, `RAW_EXTS` picks a raw's maker clean (a new format
+  joins `content_of` by signature AND a header check, never by name only; run the
+  text sweep). Residuals: subtitle tracks, dashcam GPS blocks inside `mdat`, chapter
+  titles, MPEG-TS/AVCHD, WMV, FLV, JPEG 2000, WAV/AIFF chunks, a photo inside an SVG. Media that does not parse is REFUSED
   (`media_strip::REFUSED`), never sent raw; other files keep their bytes. Harness
   `dm_video_send_strips_location_before_it_leaves`. The strip parses a stranger's
   bytes (a received file sent on): it never panics, never recurses or walks a table
-  without a bound, holds nothing per sample (HOL-SEC-267..269, 301, 302), and an honest file's output stays byte for byte
+  without a bound, holds nothing per sample (HOL-SEC-267..269, 301, 302), never adds
+  an offset or size the file chose without a check (a 64-bit box size wrapped `known_box`
+  in release; a `moov`/`mdat` size is never summed; reads go through `bytes_at`, sums through `checked_add`, and a sum past the
+  end of memory is damage, on 32-bit arm too: `offset_sums` tests), and an honest file's output stays byte for byte
   what it was (`strip_answers_as_0_14_did` digests every answer; change it only with
   a reason).
 - A received file reaches NO decoder before a tap (C-FILES-02): `VideoMessageBubble` cuts

@@ -20,6 +20,7 @@ import 'package:hollow/src/ui/archive/archive_message_viewer.dart'
     show archiveLoadError, jumpToArchiveDate, toggleArchiveSearch;
 import 'package:hollow/src/ui/archive/my_data_view.dart' show ArchiveSplit;
 import 'package:hollow/src/ui/archive/shared/archive_file_actions.dart';
+import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/archive/shared/archive_message_list.dart';
 import 'package:hollow/src/ui/archive/shared/archive_toolbar.dart';
 import 'package:hollow/src/ui/archive/shared/archive_verification_banner.dart';
@@ -427,6 +428,8 @@ class _ArchivePovViewerState extends ConsumerState<_ArchivePovViewer> {
               _resetForChannelSwitch();
             },
           ),
+        if (prep.historyText != null)
+          ArchiveHistoryBanner(text: prep.historyText!),
         Expanded(
           child: MediaViewerScope(
             // Read-only: an archived file can be saved and nothing else.

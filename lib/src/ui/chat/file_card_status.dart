@@ -43,6 +43,10 @@ class FileCardStatus {
   String toString() => 'FileCardStatus($control, $caption)';
 }
 
+/// No peer holds the file, but a newer Hollow also put it on a storage node,
+/// which this build cannot read.
+const String kFileCardNeedsUpdateCaption = 'Update Hollow to download this file';
+
 /// The retention policy removed the file, so nobody can serve it again.
 const String kFileCardExpiredCaption =
     "Removed by this server's retention policy";
@@ -94,18 +98,22 @@ FileCardStatus fileCardStatus({
         // means a channel, where any member might have it.
         return FileCardStatus(
           control: FileCardControl.none,
-          caption: peer.isEmpty
-              ? kFileCardWaitingCaption
-              : fileCardOfflineCaption(nameOf(peer)),
+          caption: attachment.nodePinned
+              ? kFileCardNeedsUpdateCaption
+              : peer.isEmpty
+                  ? kFileCardWaitingCaption
+                  : fileCardOfflineCaption(nameOf(peer)),
         );
       case FileAvailabilityState.gone:
         // Without a named peer there is nobody to blame, and "waiting" is the
         // honest half of what we know.
         return FileCardStatus(
           control: FileCardControl.none,
-          caption: peer.isEmpty
-              ? kFileCardWaitingCaption
-              : fileCardGoneCaption(nameOf(peer)),
+          caption: attachment.nodePinned
+              ? kFileCardNeedsUpdateCaption
+              : peer.isEmpty
+                  ? kFileCardWaitingCaption
+                  : fileCardGoneCaption(nameOf(peer)),
         );
       case FileAvailabilityState.expired:
         // The row's own flag is authoritative and lands a beat later; this
@@ -171,6 +179,11 @@ FileBarAction fileBarAction({
 }
 
 String _asIs(String master) => master;
+
+/// Whether a message menu offers Download for [attachment] at all: never for a
+/// file retention removed, which no request can bring back.
+bool attachmentDownloadable(FileAttachment attachment) =>
+    !attachment.isExpired;
 
 /// The wording for [action], shared by the hover bar, the message menu and the
 /// mobile action sheet so the three can never drift.

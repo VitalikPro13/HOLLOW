@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/services/input_gate.dart';
 import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/core/voice_note_name.dart';
@@ -299,6 +300,72 @@ class MicGainNotifier extends AsyncNotifier<double> {
       value: clamped.toStringAsFixed(2),
     );
     state = AsyncData(clamped);
+  }
+}
+
+/// The manual input threshold (#160): off by default, so a mic that never
+/// met the setting sends everything it hears, as before.
+final inputThresholdEnabledProvider =
+    AsyncNotifierProvider<InputThresholdEnabledNotifier, bool>(
+        InputThresholdEnabledNotifier.new);
+
+/// The input threshold's line, in dBFS of the raw mic level.
+final inputThresholdDbProvider =
+    AsyncNotifierProvider<InputThresholdDbNotifier, double>(
+        InputThresholdDbNotifier.new);
+
+/// Threshold bounds and default (dBFS). The default sits where the speaking
+/// indicator's own floor has always been: above room tone, below speech.
+const double kInputThresholdMinDb = -70.0;
+const double kInputThresholdMaxDb = -10.0;
+const double kInputThresholdDefaultDb = -45.0;
+
+class InputThresholdEnabledNotifier extends AsyncNotifier<bool> {
+  @override
+  Future<bool> build() async {
+    final val = await storage_api.loadSetting(key: 'input_threshold');
+    final on = val == 'true';
+    InputGate.update(enabled: on);
+    return on;
+  }
+
+  Future<void> setEnabled(bool enabled) async {
+    // A load still in flight would land after this and put the stored value
+    // back, in the switch and in the gate.
+    await future.then((_) {}, onError: (_) {});
+    InputGate.update(enabled: enabled);
+    state = AsyncData(enabled);
+    await storage_api.saveSetting(
+      key: 'input_threshold',
+      value: enabled ? 'true' : 'false',
+    );
+  }
+}
+
+class InputThresholdDbNotifier extends AsyncNotifier<double> {
+  @override
+  Future<double> build() async {
+    final val = await storage_api.loadSetting(key: 'input_threshold_db');
+    final db = (double.tryParse(val ?? '') ?? kInputThresholdDefaultDb)
+        .clamp(kInputThresholdMinDb, kInputThresholdMaxDb)
+        .toDouble();
+    InputGate.update(thresholdDb: db);
+    return db;
+  }
+
+  /// Applies [db] at once; [persist] false while a slider is still moving.
+  Future<void> setThreshold(double db, {bool persist = true}) async {
+    final clamped =
+        db.clamp(kInputThresholdMinDb, kInputThresholdMaxDb).toDouble();
+    // As setEnabled: never under a load still in flight.
+    await future.then((_) {}, onError: (_) {});
+    InputGate.update(thresholdDb: clamped);
+    state = AsyncData(clamped);
+    if (!persist) return;
+    await storage_api.saveSetting(
+      key: 'input_threshold_db',
+      value: clamped.toStringAsFixed(0),
+    );
   }
 }
 

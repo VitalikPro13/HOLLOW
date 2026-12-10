@@ -22,13 +22,20 @@ use super::ws_client::{WsCommand, WsEvent};
 /// are process-global, so harness tests run serially from a clean resolver. The
 /// guard IS `resolver::test_lock()`, shared with the unit tests, so neither can
 /// wipe the other's links mid-assert.
-pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+/// The fold's test switches (pace, waits, 0.14 folds) end with the guard too.
+pub(crate) fn test_guard() -> TestGuard {
     let g = super::resolver::test_lock();
     super::resolver::clear_for_test();
     super::member_cap::set_cap_for_test(None);
     super::roster_reach::clear_for_test();
     super::roster_book::clear_hand_offs_for_test();
-    g
+    TestGuard { _switches: crate::crdt::limits::test_switches(), _lock: g }
+}
+
+/// Field order is drop order: the switches end while the lock is still held.
+pub(crate) struct TestGuard {
+    _switches: crate::crdt::limits::TestSwitches,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 // ---------------------------------------------------------------------------
@@ -285,6 +292,7 @@ fn cmd_kind(cmd: &WsCommand) -> &'static str {
         WsCommand::JoinInbox { .. } => "join_inbox",
         WsCommand::SetDoor { .. } => "set_door",
         WsCommand::RoomBound { .. } => "room_bound",
+        WsCommand::RoomUnbound { .. } => "room_unbound",
         WsCommand::LeaveRoom { .. } => "leave",
         WsCommand::SendToRoom { .. } => "send_room",
         WsCommand::SendDirect { .. } => "send_direct",
@@ -350,6 +358,8 @@ struct RelayInner {
     scope_log: Option<Vec<(String, String)>>,
     /// The latest device bound each node told its ws_client per room (`WsCommand::RoomBound`).
     room_bounds: HashMap<(String, String), u32>,
+    /// Where in `cmd_log` each node's first bound for a room arrived, and its value.
+    room_bound_first: HashMap<(String, String), (usize, u32)>,
     /// device -> joins a slow relay has not answered yet ([`MockRelay::hold_joins`]).
     held_joins: HashMap<String, Vec<WsCommand>>,
     /// room_code -> set of device_peer_ids currently in the room.
@@ -392,6 +402,8 @@ struct RelayInner {
     roster_check_silent: bool,
     /// Every `roster_check` asked: (asker, master).
     roster_checks: Vec<(String, String)>,
+    /// (asker, master) pairs whose `roster_check`s this relay never answers.
+    roster_check_silenced: HashSet<(String, String)>,
     /// `roster_checked` answers held back until the test releases them: (asker, answer).
     roster_answers_held: Option<Vec<(String, WsEvent)>>,
     /// nickname -> (claimer device_peer_id, claimer's self-reported master).
@@ -560,6 +572,7 @@ static CARRIED_LABELS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, supe
 /// tests keep naming, reading and re-sending those frames after they moved inside Olm.
 pub(crate) fn label_carried_frame(frame: &[u8], plaintext: &str) {
     note_sealed_channel_batch(frame, plaintext);
+    t1_history::note_sealed_page(frame, plaintext);
     t14_deny::note_olm(frame, plaintext);
     let Ok(super::types::MessageEnvelope::Carried { msg, .. }) = serde_json::from_str(plaintext) else { return };
     if let super::types::HavenMessage::CrdtOpBroadcast { op_json, .. } = msg.as_ref()
@@ -1097,6 +1110,22 @@ impl MockRelay {
         inner.offline.get(peer).map(|v| v.len()).unwrap_or(0)
     }
 
+    /// Room, sender and the head of the body of each frame buffered for `peer` from
+    /// index `skip` on: what a failed absence check names.
+    pub(crate) fn buffered_origins(&self, peer: &str, skip: usize) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        inner.offline.get(peer).map_or_else(Vec::new, |v| {
+            v.iter()
+                .skip(skip)
+                .map(|m| {
+                    let body = super::frame_auth::unchecked_body(&m.data);
+                    let head = String::from_utf8_lossy(&body[..body.len().min(96)]).into_owned();
+                    format!("{} from {} (direct {}): {head}", m.room, m.from, m.direct)
+                })
+                .collect()
+        })
+    }
+
     /// The buffered payloads held for `peer`, CLONED (nothing is consumed).
     /// `buffered_count` answers "was anything left for them"; this answers
     /// "WHAT was left", which is the only way to assert that the frame waiting
@@ -1134,6 +1163,19 @@ impl MockRelay {
             from: from.to_string(),
             data,
         });
+    }
+
+    /// `from` sends `data` to `target` in `room` through the relay's own direct path:
+    /// delivered now, or kept in the offline buffer for `target`'s next join of `room`.
+    pub(crate) fn send_direct_as(&self, room: &str, from: &str, target: &str, data: Vec<u8>) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let data = inner.sealed_as(from, room, target, data);
+        inner.deliver_direct(room, from, target, data, true)
+    }
+
+    /// How many frames the offline buffer holds for `target` in `room`.
+    pub(crate) fn buffered_in(&self, target: &str, room: &str) -> usize {
+        self.inner.lock().unwrap().offline.get(target).map_or(0, |v| v.iter().filter(|m| m.room == room).count())
     }
 
     /// Deliver `data` to `target` as a direct frame stamped `from`, byte for byte: what a
@@ -1356,6 +1398,11 @@ impl MockRelay {
     /// A relay that says it answers `roster_check` and never does.
     pub(crate) fn silent_roster_check(&self) {
         self.inner.lock().unwrap().roster_check_silent = true;
+    }
+
+    /// Never answer `asker`'s `roster_check`s about `master`.
+    pub(crate) fn silence_roster_check(&self, asker: &str, master: &str) {
+        self.inner.lock().unwrap().roster_check_silenced.insert((asker.to_string(), master.to_string()));
     }
 
     /// Hold every `roster_checked` answer until [`Self::release_roster_answers`].
@@ -1917,7 +1964,10 @@ impl RelayInner {
             WsCommand::RosterCheck { room_code, master, device, n } => {
                 // The relay's rule (roster_check_vectors.json) over this relay's rooms and book.
                 inner.roster_checks.push((from.to_string(), master.clone()));
-                if inner.roster_check_off || inner.roster_check_silent {
+                if inner.roster_check_off
+                    || inner.roster_check_silent
+                    || inner.roster_check_silenced.contains(&(from.to_string(), master.clone()))
+                {
                     return;
                 }
                 let in_room = |p: &str| inner.rooms.get(&room_code).is_some_and(|s| s.contains(p));
@@ -2901,6 +2951,17 @@ impl MockRelay {
     }
 
     /// A point in the relay's command log.
+    /// Where in the command log `dev`'s first bound for `room` arrived, and its value.
+    pub(crate) fn room_bound_mark(&self, dev: &str, room: &str) -> Option<(usize, u32)> {
+        self.inner.lock().unwrap().room_bound_first.get(&(dev.to_string(), room.to_string())).copied()
+    }
+
+    /// Where in the command log `dev` first sent a `kind` command naming `room`.
+    pub(crate) fn first_command_mark(&self, dev: &str, kind: &str, room: &str) -> Option<usize> {
+        let inner = self.inner.lock().unwrap();
+        inner.cmd_log.iter().position(|(from, k, r, _)| from == dev && *k == kind && r.as_deref() == Some(room))
+    }
+
     pub(crate) fn log_mark(&self) -> usize {
         self.inner.lock().unwrap().cmd_log.len()
     }
@@ -3214,6 +3275,12 @@ impl RelayInner {
         // ws_client keeps it for its pacer; it never reaches the relay.
         if let WsCommand::RoomBound { room_code, devices } = &cmd {
             self.room_bounds.insert((from.to_string(), room_code.clone()), *devices);
+            let at = self.cmd_log.len();
+            self.room_bound_first.entry((from.to_string(), room_code.clone())).or_insert((at, *devices));
+            return;
+        }
+        if let WsCommand::RoomUnbound { room_code } = &cmd {
+            self.room_bounds.remove(&(from.to_string(), room_code.clone()));
             return;
         }
         let client = &mut conn.client;
@@ -3982,6 +4049,11 @@ impl TestNode {
             .unwrap_or(true)
     }
 
+    /// Whether the loop counts `device` in `room`; `false` when it did not answer.
+    pub(crate) async fn sees_in_room(&self, room: &str, device: &str) -> bool {
+        self.debug_snapshot().await.is_some_and(|s| s.rooms.get(room).is_some_and(|peers| peers.iter().any(|p| p == device)))
+    }
+
     /// The live pending join for `server_id` as (`opened_at`, parked); `None` when there
     /// is none or the loop did not reply, so it never reads as "not parked".
     pub(crate) async fn pending_ask(&self, server_id: &str) -> Option<(i64, bool)> {
@@ -4031,6 +4103,11 @@ impl TestNode {
     pub(crate) async fn mls_epoch_state(&self, group_key: &str) -> Option<(u64, String)> {
         let snap = self.debug_snapshot().await?;
         Some((*snap.mls_epoch.get(group_key)?, snap.mls_epoch_auth.get(group_key)?.clone()))
+    }
+
+    /// The epoch's SFrame base key for `group_key`, hex: what voice in its channels keys from.
+    pub(crate) async fn mls_sframe_key(&self, group_key: &str) -> Option<String> {
+        self.debug_snapshot().await?.mls_sframe.get(group_key).cloned()
     }
 
     /// Olm session status with a peer DEVICE id: "none" | "unconfirmed" |
@@ -4820,6 +4897,14 @@ fn crdt_broadcast_frame(server_id: &str, op: &crate::crdt::operations::CrdtOp) -
 
 /// Have `from` carry `msg` to `to` inside its own Olm session: what a member with a
 /// modified client can send, and the only way an Olm-lane message reaches anyone.
+/// As [`carry_as`], pinned to `room` with the HOL-SEC-286 reach (a hidden sender).
+async fn carry_as_in(from: &TestNode, to: &TestNode, room: &str, msg: super::types::HavenMessage) {
+    from.cmd_tx
+        .send(NodeCommand::TestCarryIn { device: to.device_id.clone(), room: room.to_string(), msg: Box::new(msg) })
+        .await
+        .unwrap();
+}
+
 async fn carry_as(from: &TestNode, to: &TestNode, msg: super::types::HavenMessage) {
     from.cmd_tx
         .send(NodeCommand::TestCarry { device: to.device_id.clone(), msg: Box::new(msg) })
@@ -6181,7 +6266,7 @@ async fn authz_olm_prekey_relay_cannot_open_a_session_as_another_device() {
     // the relay: a sync request carried in that device's name pulls the old history,
     // and a new DM rides the same session.
     let sync_request = MessageEnvelope::Carried {
-        msg: Box::new(HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None }),
+        msg: Box::new(HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }),
         at_ms: super::frame_auth::now_ms(),
     };
     let (message_type, ciphertext) = relay_olm
@@ -6426,6 +6511,7 @@ async fn dm_file_transfer_completes_and_decrypts() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6521,6 +6607,7 @@ async fn dm_auto_download_off_declines_push_then_manual_request_completes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6633,6 +6720,7 @@ async fn dm_receiver_pref_prenegotiation_skips_push_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6753,6 +6841,7 @@ async fn dm_voice_message_bypasses_auto_download_gate() {
             voice: true,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6845,6 +6934,7 @@ async fn dm_file_request_gets_honest_gone_answer_when_holder_lost_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -6920,6 +7010,7 @@ async fn dm_file_request_gets_honest_gone_answer_when_holder_lost_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7019,6 +7110,7 @@ async fn dm_file_request_waits_for_offline_holder_then_fetches_on_return() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7155,6 +7247,7 @@ async fn file_unavailable_from_unasked_device_changes_nothing() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7294,6 +7387,7 @@ async fn file_unavailable_never_answers_a_non_entitled_requester() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7436,6 +7530,7 @@ async fn channel_file_request_rotates_to_next_holder_after_gone() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7626,6 +7721,7 @@ async fn expired_answer_is_verified_locally_before_marking_our_row() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7782,6 +7878,7 @@ async fn cancel_file_request_drops_the_queued_ask_and_its_receipt() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -7871,6 +7968,7 @@ async fn cancel_file_request_drops_the_queued_ask_and_its_receipt() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -8013,6 +8111,7 @@ async fn forged_voice_flag_does_not_bypass_auto_download_gate() {
                 voice,
                 poster: None,
                 album: None,
+                read: None,
             })))
             .await
             .unwrap();
@@ -8119,6 +8218,7 @@ async fn dm_video_send_carries_poster_thumb_and_dims() {
             voice: false,
             poster: Some(poster_png),
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -8187,6 +8287,7 @@ async fn dm_video_send_strips_location_before_it_leaves() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         }))
     };
 
@@ -10112,6 +10213,7 @@ async fn post_fanout_file(node: &mut TestNode, server_id: &str, path: &std::path
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -10399,6 +10501,7 @@ async fn a_dm_file_between_fresh_installs_streams_under_the_sending_device() {
                 voice: false,
                 poster: None,
                 album: None,
+                read: None,
             })))
             .await
             .unwrap();
@@ -16453,6 +16556,7 @@ async fn channel_relay_catchup_survives_subscribe_before_room_join() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -16582,6 +16686,7 @@ async fn channel_relay_catchup_delivers_file_message_and_header() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -16703,6 +16808,7 @@ async fn channel_file_request_reroutes_to_online_holder_when_sender_offline() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -16801,6 +16907,7 @@ async fn post_channel_file(node: &mut TestNode, server_id: &str, channel_id: &st
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -18982,7 +19089,7 @@ async fn synced_channel_deletion_rejects_unproven_hidden_flags() {
             &evil, &evil_pk, "ch-delete", &format!("{server_id}:{general}"),
             &a_master, now_ms + 100, &row.as_signed("forg-1"), &text,
         );
-        store.hide_channel_message("forg-1", now_ms + 100, esig.as_deref(), epk.as_deref()).unwrap();
+        store.hide_channel_message("forg-1", now_ms + 100, esig.as_deref(), epk.as_deref(), crate::storage::messages::StampLimit::stored_now()).unwrap();
     }
 
     // B joins fresh and syncs the channel — both hidden flags must be DROPPED
@@ -19071,7 +19178,7 @@ async fn synced_dm_deletion_requires_proof() {
             &a_kp, &a_pk, "dm-delete", &b_master, &a_master, del_ts,
             &row.as_signed("dmdel-1"), &text,
         );
-        store.hide_dm_message("dmdel-1", del_ts, sig.as_deref(), pk.as_deref()).unwrap();
+        store.hide_dm_message("dmdel-1", del_ts, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).unwrap();
         store.set_dm_message_hidden("dmabs-1", del_ts + 10).unwrap();
     }
 
@@ -19765,7 +19872,7 @@ async fn late_link_preview_lands_on_recipient_and_sibling_without_marking_edited
             file_id: row.file_id.as_deref(),
             order_us: row.order_us,
             lp_digest: Some(&digest),
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         // A DM signature binds the RECIPIENT's master as context, and every
         // side reconstructs that same value — the sender from who it sent to,
@@ -19901,7 +20008,7 @@ async fn clearing_a_link_preview_re_signs_and_propagates() {
             file_id: row.file_id.as_deref(),
             order_us: row.order_us,
             lp_digest: None,
-            album: None,
+            album: None, blob_pin: None, ext: None
         };
         let ctx = a_master.clone(); // the recipient's master, on both sides
         assert!(
@@ -20066,7 +20173,7 @@ async fn backfilled_member_gets_link_preview_through_channel_sync() {
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: Some(&digest),
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     assert!(
         crate::node::crypto_handler::verify_message_signature_v2(
@@ -20141,6 +20248,7 @@ async fn send_album_files(
                 voice: false,
                 poster: None,
                 album: Some(HARNESS_ALBUM.to_string()),
+                read: None,
             })))
             .await
             .unwrap();
@@ -20197,7 +20305,7 @@ fn assert_album_row_verifies(
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: row.album_id.as_deref(),
+        album: row.album_id.as_deref(), blob_pin: None, ext: None
     };
     assert!(
         crate::node::crypto_handler::verify_message_signature_v2(
@@ -20483,7 +20591,7 @@ async fn freshly_linked_device_backfills_dm_link_previews_from_its_sibling() {
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: Some(&digest),
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     assert!(
         crate::node::crypto_handler::verify_message_signature_v2(
@@ -20530,7 +20638,7 @@ fn plant_signed_dm(
         file_id: None,
         order_us: Some(order_us),
         lp_digest: None,
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     let (sig, pk) = super::crypto_handler::sign_message_versioned(
         &kp, &pk_b64, "dm", recipient_master, &kp.peer_id(), ts, &extras, text,
@@ -20538,7 +20646,7 @@ fn plant_signed_dm(
     node.store()
         .insert(
             convo, text, is_mine, ts, sig.as_deref(), pk.as_deref(), Some(mid),
-            None, None, Some(order_us), None,
+            None, None, Some(order_us), None, crate::storage::messages::RowV4::NONE
         )
         .expect("plant dm row");
 }
@@ -20764,7 +20872,7 @@ fn plant_signed_channel_row(
         file_id: None,
         order_us: Some(order_us),
         lp_digest: None,
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     let (sig, pk) = super::crypto_handler::sign_message_versioned(
         &kp, &pk_b64, "ch", &format!("{server_id}:{channel_id}"), &kp.peer_id(), ts, &extras, text,
@@ -20772,7 +20880,7 @@ fn plant_signed_channel_row(
     store
         .insert_channel_message(
             server_id, channel_id, &kp.peer_id(), text, is_mine, ts, sig.as_deref(),
-            pk.as_deref(), Some(mid), None, None, Some(order_us), None,
+            pk.as_deref(), Some(mid), None, None, Some(order_us), None, crate::storage::messages::RowV4::NONE
         )
         .expect("plant channel row");
 }
@@ -24917,7 +25025,7 @@ async fn three_member_live_join_lands_at_minimal_epoch() {
     // same device, so both ride one commit. That commit can still reach J before the
     // Welcome, and asking for a leaf on seeing it is what turned one repair into a
     // treadmill, so J holds the eviction for a short grace instead.
-    let request = serde_json::to_vec(&super::types::HavenMessage::MlsKeyPackageRequest {
+    let request = serde_json::to_vec(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     })
@@ -27015,6 +27123,7 @@ async fn channel_file_header_reaches_a_member_without_a_leaf() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -27213,6 +27322,7 @@ async fn restricted_channel_history_and_files_never_reach_a_non_qualifier() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -27357,8 +27467,7 @@ async fn restricted_channel_history_and_files_never_reach_a_non_qualifier() {
         since_timestamp: 0,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None,
-    })
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, mids: None, })
     .unwrap();
     for frame in [retired_probe_resp, req] {
         x.cmd_tx
@@ -27610,10 +27719,33 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // from a refused answer) and one settle on a running holder's DB, whose own catch-up
     // can rewrite the proof a test sets (5.5 s; scan 1247.9 s).
     // 2026-11-19: t18-archive's unopened-channel test added one spawn stagger (1.2 s; scan 1249.2 s).
+    // 2026-11-20: session B's 0.15 blocks, after their pollable settles became waits and
+    // barriers: e15-dmcheck 8.3 s (one absence, no bytes streamed; four spawn staggers;
+    // three advert windows), e15-t0 7.05 s (an #[ignore]d benchmark: two start-up settles
+    // kept out of its meter, its coordinator window, two in-flight-page absences, one
+    // 50 ms poll step), t1-history 1.0 s (one absence, no restricted page leaks), w1 10.2 s
+    // (six spawn staggers, three advert windows) (26.55 s; scan 1275.7 s).
+    // 2026-11-20: e15-sec242's three harness tests share one trio helper: one spawn
+    // stagger and one advert window (2.2 s); e15-sec241 adds none (scan 1277.9 s).
+    // 2026-11-20: a15-ar41's setup added two spawn staggers (3.0 s; scan 1252.2 s).
+    // 2026-11-20: a15-kick's sibling-announced join test added one spawn stagger (1.5 s;
+    // merged with a15-ar41, scan about 1253.7 s).
     // 2026-11-20: fix152's ask-back tests added three absences, the end of a round of
-    // asks, no ask after it, and no ask back to a stranger (4.5 s; scan 1253.7 s).
-    // 2026-11-20: i151 added two absence proofs, an owner's kick that never reaches another
-    // relay and a home an owner's second start never names again (4.5 s; scan 1258.2 s).
+    // asks, no ask after it, and no ask back to a stranger (4.5 s; scan 1282.4 s).
+    // 2026-11-21: int5's ask back beside a paged catch-up: one spawn stagger and the
+    // two absences that end a round of asks (4.2 s; scan 1286.6 s).
+    // 2026-11-20 (main): i151 added two absence proofs, an owner's kick that never reaches
+    // another relay and a home an owner's second start never names again (4.5 s; scan 1291.1 s).
+    // 2026-11-22: e15-t9t4 adds one absence, no check stamped after an old app's page
+    // landed (0.3 s; scan 1291.4 s).
+    // 2026-11-22: main 0.14.2 merged into epic/0.15: base 1_249_200 + epic 4_600 + main 9_000.
+    // 2026-11-23: epic/0.15 (c121c1ab) merged into epic/0.15-history: base 1_258_200 + A's
+    // epic 4_600 + B's 33_200 (e15 blocks 26.5 s, e15-sec242 2.2 s, int5 4.2 s, e15-t9t4 0.3 s).
+    // 2026-11-23: e15-sec247's quiet step: the start-up catch-up's answers back carry no
+    // signal of their own once both round trips settled (0.5 s): 1_296_000 + 500.
+    // 2026-11-23: e15-t5 waits out the node's own peek limiter when it answers Busy
+    // (one call site, its 1 s gap): 1_296_500 + 1_000.
+    // 2026-11-23: e15-w2's friend pair helper has one spawn stagger: 1_297_500 + 1_200.
     // 2026-11-21: pr-phrase-restore added spawn staggers and the T gaps of five lost-device
     // tests (the T an op lands before and after has no signal) and two absences, an answer
     // B's view never gives and a replay's answer with no event (12.6 s; scan 1270.85 s).
@@ -27639,7 +27771,28 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-12-03: the voice-seat resume tests added six spawn staggers and one absence
     // proof, no frame for a peer that left during our grace; every other settle there
     // polls (10.2 s; scan 1330.0 s).
-    const BUDGET_MS: u64 = 1_331_200;
+    // 2026-12-04 (practice merge of integ/release-a into the history epic): merge base
+    // 1_258_200 + the epic's 40_500 + release-a's 73_000.
+    // 2026-12-05: HOL-SEC-264's tests keep two absence proofs with nothing to poll, an
+    // admission that must never come to a joiner who gave up while waiting (3 s) and no
+    // live ask from a restarted joiner inside its wait (4 s, two batch ticks); the third,
+    // a withdrawal nobody records, became a barrier (4.522 s over the cap).
+    // 2026-12-06 (merge of e15/sec260 into the history epic): sec260's 1_376_222 + the
+    // epic's A2 wait past RECENTLY_SYNCED, which fit the epic's own headroom (1.0 s).
+    // 2026-12-06 (merge of e15/a260-budget): a260_grants_past_the_key_cap_never_churn
+    // proves no grant round re-offers an evicted key, an absence with nothing to poll (10 s).
+    // 2026-12-06: HOL-SEC-300's 0.14-interop test keeps one absence proof, no ask loop
+    // after a refused item, which nothing marks (6.0 s).
+    // Both together (merge of e15/sec300): 1_387_222 + 6_000.
+    // 2026-12-07 (merge of #181 into the 0.15 line): the channel voice-note test settles a
+    // fresh three-member server before draining its events, which fit main's headroom (1.0 s).
+    // 2026-12-07 (b15-joinfix): four spawn staggers, one idle-tick wait before a timed
+    // join (nothing marks the owner's batch tick as idle), one absence proof, a friend row
+    // that must not fall back to "Sent", and a 20 ms poll step timing a Welcome (11.52 s).
+    // 2026-12-07 (b15-joinfix, HOL-SEC-286): three absence proofs that a kept or dropped
+    // member sends no leave op (nothing marks "no op"), and the 2 s pacing of a resent
+    // owner roster whose point is that nothing follows it (6.5 s).
+    const BUDGET_MS: u64 = 1_412_242;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -29535,8 +29688,8 @@ async fn read_markers_reach_siblings_on_verify_and_live() {
     // B has read a DM up to ts 4000 before C ever exists.
     {
         let store = b.store();
-        store.insert("friend_master", "one", false, 3000, None, None, Some("f1"), None, None, None, None).unwrap();
-        store.insert("friend_master", "two", false, 4000, None, None, Some("f2"), None, None, None, None).unwrap();
+        store.insert("friend_master", "one", false, 3000, None, None, Some("f1"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        store.insert("friend_master", "two", false, 4000, None, None, Some("f2"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.save_setting("seen:dm:friend_master", "f2").unwrap();
     }
 
@@ -29655,6 +29808,7 @@ async fn at_rest_dm_file_lands_encrypted_on_receiver_disk() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -29872,6 +30026,7 @@ async fn at_rest_delete_for_me_erases_key_row_and_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -30710,7 +30865,7 @@ async fn authz_a_member_cannot_evict_a_member_with_its_old_key_package() {
 
     // An honest repair: the owner asks V for a KeyPackage and re-seats V with it.
     relay.set_recording(&v.device_id, true);
-    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     }));
@@ -30891,7 +31046,7 @@ async fn authz_a_welcome_never_replaces_a_group_unasked() {
     let epoch = v.mls_epoch(&server_id).await.unwrap();
     let members = v.mls_members_checked(&server_id).await.unwrap();
     relay.set_recording(&v.device_id, true);
-    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     });
@@ -31117,7 +31272,7 @@ async fn authz_key_package_requests_need_a_member_who_may_repair() {
     let (o, v, _c, server_id) = setup_epoch_race_trio(&relay, 159, 161, 162).await;
     let stranger = spawn_node_on(&relay, 163, 164).await;
     relay.set_recording(&v.device_id, true);
-    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    let request = frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     });
@@ -31305,7 +31460,7 @@ async fn authz_a_welcome_asks_only_a_member_to_sync() {
     // The owner repairs V's leaf; the relay keeps the owner's Welcome and re-seals it.
     relay.set_recording(&o.device_id, true);
     relay.hold_direct(&o.device_id, &v.device_id);
-    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&server_id, &o.device_id, &v.device_id, frame(&HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     }));
@@ -33000,7 +33155,7 @@ async fn authz_backfill_drops_a_reaction_by_a_never_member() {
         let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
         let (sig, pk) = super::crypto_handler::sign_message(&kp, &pk, &format!("reaction:rx-post:{emoji}:{ts}"));
         node.store()
-            .add_reaction("rx-post", emoji, &kp.peer_id(), ts, sig.as_deref(), pk.as_deref())
+            .add_reaction("rx-post", emoji, &kp.peer_id(), ts, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).map(|o| o.landed())
             .expect("plant reaction");
     };
     // The reactions go in first, so any answer that carries the post carries them.
@@ -35857,6 +36012,7 @@ async fn authz_a_holder_cannot_substitute_a_files_bytes() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -37475,7 +37631,7 @@ async fn c24_the_sibling_lane_rides_olm() {
     let mut b = spawn_node_with_friends(&relay, M_MASTER, B_DEV, &[&f_master]).await;
     {
         let store = b.store();
-        store.insert(&f_master, "hi", false, 4000, None, None, Some("canary-read-mid"), None, None, None, None).unwrap();
+        store.insert(&f_master, "hi", false, 4000, None, None, Some("canary-read-mid"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         store.save_setting(&format!("seen:dm:{f_master}"), "canary-read-mid").unwrap();
         store.merge_personal_emote_entry("canaryemote", "", false, "", 10).unwrap();
     }
@@ -38108,6 +38264,7 @@ async fn c24_file_and_asset_traffic_rides_olm() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -40770,7 +40927,7 @@ fn signed_channel_batch(
     let path = dir.path().join("batch.db");
     let store = crate::storage::MessageStore::open(path.to_str().unwrap(), "scratch").expect("scratch store");
     plant_signed_channel_row(&store, signer_tag, server_id, channel_id, false, ts, mid, text);
-    super::sync_handler::build_channel_sync_batch(&store, server_id, channel_id, 0, &HashMap::new(), None, false, None)
+    super::sync_handler::build_channel_sync_batch(&store, server_id, channel_id, 0, &HashMap::new(), None, false, None, Default::default())
         .expect("a batch")
         .0
 }
@@ -40817,7 +40974,11 @@ async fn authz_both_batch_arms_take_backfill_only_from_a_reader() {
     );
     send_envelope_as(&v, &o, &signed_channel_batch(V, &server_id, &staff, ts, "ch02-olm-staff", "into staff")).await;
     send_envelope_as(&v, &o, &signed_channel_batch(V, &server_id, &general, ts, "ch02-olm-general", "into general")).await;
-    assert!(wait_until(10, async || holds(&o, &general, "into general")).await, "control: a reader's Olm batch lands");
+    // T2: a page lands only as the answer to an ask of ours (the asked-set, before any
+    // write), so neither unasked page lands, a reader's included; the sender gate's
+    // control is `hs_a_device_removed_mid_fill_lands_nothing_and_claims_nothing`.
+    flush_frames(&relay, &mut o).await;
+    assert!(!holds(&o, &general, "into general"), "an unasked Olm batch landed");
     assert!(!holds(&o, &staff, "into staff"), "an Olm batch from a member who cannot read the channel landed");
 
     // MLS: C's own leaf, used the way a modified client would.
@@ -40828,7 +40989,8 @@ async fn authz_both_batch_arms_take_backfill_only_from_a_reader() {
         frame(&HavenMessage::MlsChannelMessage { server_id: server_id.clone(), body: b64(&ct), channel_id: None })
     };
     relay.inject_direct(&server_id, &c.device_id, &o.device_id, from_c("ch02-mls-member", "while a member", ts));
-    assert!(wait_until(10, async || holds(&o, &general, "while a member")).await, "control: a member's MLS batch lands");
+    flush_frames(&relay, &mut o).await;
+    assert!(!holds(&o, &general, "while a member"), "a sync page over MLS landed (pages ride Olm only)");
 
     // The owner's state drops C, and C never hears of it. The owner's next tick takes
     // C's leaf out, but the past epochs it keeps still read a frame from that leaf.
@@ -40953,7 +41115,7 @@ async fn authz_a_dm_sync_item_cannot_move_text_into_another_slot() {
     };
 
     let batch = vec![item(tail, None, Some(":Do not click this")), control("control", ts, None)];
-    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None }).await;
+    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     assert!(shows("control", CONTROL).await, "A takes the first batch");
     assert!(
         a.store().get_dm_message_sig_row(MID).is_none_or(|r| r.text == text),
@@ -40961,14 +41123,14 @@ async fn authz_a_dm_sync_item_cannot_move_text_into_another_slot() {
     );
 
     let batch = vec![item(text, None, None)];
-    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None }).await;
+    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     assert!(shows(text, MID).await, "control: the genuine copy lands");
 
     let batch = vec![
         item(tail, Some(row.timestamp), Some(":Do not click this")),
         control("control, edited", ts + 5, Some(ts + 5)),
     ];
-    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None }).await;
+    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     assert!(shows("control, edited", CONTROL).await, "control: a genuine edit in a synced batch applies");
     assert_eq!(a.store().get_dm_message_sig_row(MID).unwrap().text, text, "the held row keeps its text");
 }
@@ -41535,6 +41697,7 @@ async fn suspended_keeps_a_file_stream_and_the_resume_finishes_it() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         }))
     };
     let header_id = async |node: &mut TestNode| {
@@ -42120,7 +42283,7 @@ async fn a_flood_past_the_bucket_costs_one_repair_after_it_stops() {
     let junk = serde_json::to_vec(&super::types::HavenMessage::DmSyncRequest {
         since_timestamp: 0,
         both_directions: false,
-        gap: None,
+        gap: None, changes: None, changes_after: None, gap_after: None, ask: None,
     })
     .unwrap();
     let flood = |n: usize| {
@@ -42186,7 +42349,7 @@ fn plant_signed_dm_rows(
             &kp, &pk_b64, "dm", recipient_master, &kp.peer_id(), *ts, &extras, &text,
         );
         store
-            .insert(convo, &text, is_mine, *ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None, Some(ts * 1000), None)
+            .insert(convo, &text, is_mine, *ts, sig.as_deref(), pk.as_deref(), Some(mid), None, None, Some(ts * 1000), None, crate::storage::messages::RowV4::NONE)
             .expect("plant dm row");
     }
     store.commit_transaction().expect("commit");
@@ -42248,7 +42411,7 @@ async fn a_dm_sync_page_continues_past_a_dm_that_arrived_while_paging() {
         .await
         .unwrap();
     expect_held(&relay, &a.device_id, &b.device_id, 1, "the live DM").await;
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None };
     send_envelope_as(&b, &a, &carried(ask)).await;
     expect_held(&relay, &a.device_id, &b.device_id, 2, "the first page").await;
     relay.release_held(&a.device_id, &b.device_id);
@@ -42376,7 +42539,7 @@ async fn a_sibling_backfill_pages_each_conversation_once_past_a_live_dm() {
     // D1's first pages wait at the relay while the friend's live DM, newer than every
     // planted row, reaches D2.
     relay.hold_direct(&n1.device_id, &n2.device_id);
-    let ask = super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new() };
+    let ask = super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None };
     send_envelope_as(&n2, &n1, &carried(ask)).await;
     expect_held(&relay, &n1.device_id, &n2.device_id, 2, "both first pages").await;
     f.cmd_tx
@@ -42482,19 +42645,13 @@ async fn a_return_to_a_server_of_many_channels_stays_inside_the_bucket() {
         .filter(|(_, c)| c.channel_type == crate::crdt::server_state::ChannelType::Text)
         .map(|(cid, _)| cid.clone())
         .collect();
-    // The join's own channel sync is over before the return: one finished sync per channel.
-    let mut synced = 0;
-    assert!(
-        wait_event(&mut j, std::time::Duration::from_secs(40), |ev| {
-            if matches!(ev, NetworkEvent::MessageSyncCompleted { server_id: sid, .. } if *sid == server_id) {
-                synced += 1;
-            }
-            synced >= text_channels.len()
-        })
-        .await,
-        "J's join synced {synced} of {} channels",
-        text_channels.len(),
-    );
+    // The join's own history is in before the return: every channel's tail answered (T2
+    // batches completions per server, so they are no count of channels).
+    let taken = |j: &TestNode| {
+        let store = j.store();
+        text_channels.iter().all(|c| store.channel_hole(&server_id, c).is_none_or(|h| !h.eager() || h.claimed_by.is_some()))
+    };
+    assert!(wait_until(60, async || { drain_events(&mut j); taken(&j) }).await, "J's join never took every channel's tail");
 
     // A post in every channel that J never had.
     let now = super::types::now_ms();
@@ -43577,7 +43734,7 @@ async fn an_owner_device_evicted_by_a_repair_asks_its_sibling_again() {
     // The owner's lower device asks the other for a KeyPackage and repairs its leaf; the
     // Welcome half of the repair never arrives.
     let pump = HeldKindPump::start(&relay, &low_dev, &high_dev, "mls_welcome");
-    relay.inject_direct(&server_id, &low_dev, &high_dev, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&server_id, &low_dev, &high_dev, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: server_id.clone(),
         channel_id: None,
     }));
@@ -44976,7 +45133,7 @@ async fn a_dm_stored_without_a_mid_takes_its_synced_copy_once() {
             plant_signed_dm(&n1, signer, recipient, &f_master, ours, ts, mid, text);
         }
         n2.store()
-            .insert(&f_master, text, ours, ts, Some("old-sig"), Some("old-pk"), None, None, None, None, None)
+            .insert(&f_master, text, ours, ts, Some("old-sig"), Some("old-pk"), None, None, None, None, None, crate::storage::messages::RowV4::NONE)
             .expect("plant a mid-less row");
     }
     let thread = |n: &TestNode| -> Vec<(String, Option<String>)> {
@@ -46751,7 +46908,7 @@ async fn authz_a_repaired_sibling_still_refuses_a_tampered_row_or_a_misnamed_ros
         item("0123456789abcdef0123456789abcd01", "pay me", "pay mallory", ts),
         item("0123456789abcdef0123456789abcd02", "genuine", "genuine", ts + 1),
     ];
-    olm_envelope_as(&x, &d2, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None }).await;
+    olm_envelope_as(&x, &d2, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     assert!(
         wait_until(15, async || d2.dm_thread(&x_master).iter().any(|b| b.text == "genuine")).await,
         "control: the genuine row lands",
@@ -48292,7 +48449,7 @@ fn signed_live_post(signer_tag: u8, server_id: &str, channel_id: &str, mid: &str
         file_id: None,
         order_us: Some(order_us),
         lp_digest: None,
-        album: None,
+        album: None, blob_pin: None, ext: None
     };
     let (sig, pk) = super::crypto_handler::sign_message_versioned(
         &kp, &pk_b64, "ch", &format!("{server_id}:{channel_id}"), &kp.peer_id(), ts, &extras, text,
@@ -48311,7 +48468,7 @@ fn signed_live_post(signer_tag: u8, server_id: &str, channel_id: &str, mid: &str
             link_preview: None,
             order_us: Some(order_us),
             album: None,
-            dev: None,
+            dev: None, blob_pin: None, msg_ext: None
         }),
     }
 }
@@ -49939,7 +50096,7 @@ fn ar29_signed_dm(from: &TestNode, to_master: &str, mid: &str, text: &str, rd: O
             convo: None,
             order_us: Some(order_us),
             album: None,
-            rd,
+            rd, blob_pin: None, msg_ext: None
         }),
     }
 }
@@ -50455,6 +50612,7 @@ async fn b3_fix_a_photo_dm_to_a_stale_roster_waits_too() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -50602,7 +50760,7 @@ async fn d_small_sibling_asks(relay: &MockRelay, room: &str, c: &TestNode, b: &T
     let roster = super::roster_book::load(&c.store(), &c.master_id).expect("C holds our roster");
     let asks = [
         HavenMessage::RosterSync { roster, reply: false, waiting: false },
-        HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new() },
+        HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None },
         HavenMessage::SiblingServerAnnounce { server_id: sid.to_string(), owner: None, join_key: Some("ab".repeat(32)), fresh: false },
         HavenMessage::PersonalEmoteSync {
             emotes: vec![PersonalEmoteEntry { name: format!("ds_{tag}"), hash: String::new(), animated: false, source: String::new(), added_at: now }],
@@ -50614,7 +50772,7 @@ async fn d_small_sibling_asks(relay: &MockRelay, room: &str, c: &TestNode, b: &T
     for ask in asks {
         send_as(relay, room, c, b, ask).await;
     }
-    olm_envelope_as(c, b, MessageEnvelope::DmSiblingSyncBatch { convo: convo.to_string(), messages: Vec::new(), has_more: None }).await;
+    olm_envelope_as(c, b, MessageEnvelope::DmSiblingSyncBatch { convo: convo.to_string(), messages: Vec::new(), has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
 }
 
 /// Rows only our own devices file without a fresh signature, sent by `c` to `b`: a
@@ -50638,14 +50796,14 @@ async fn d_small_own_rows(c: &TestNode, b: &TestNode, master: &NativeKeypair, ta
     let me = master.peer_id();
     let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
     let extras = super::crypto_handler::SignedExtras {
-        mid: Some(&sync_mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None,
+        mid: Some(&sync_mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None
     };
     let (sig, pk) = super::crypto_handler::sign_message_versioned(master, &pk, "dm", &me, &me, ts, &extras, "planted");
     let item: DmSyncItem = serde_json::from_value(serde_json::json!({
         "t": "planted", "ts": ts, "mine": true, "sig": sig, "pk": pk, "mid": sync_mid, "order_us": ts * 1000,
     }))
     .expect("item");
-    olm_envelope_as(c, b, MessageEnvelope::DmSyncBatch { messages: vec![item], has_more: None }).await;
+    olm_envelope_as(c, b, MessageEnvelope::DmSyncBatch { messages: vec![item], has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
     (image_mid, sync_mid)
 }
 
@@ -50668,7 +50826,7 @@ async fn authz_a_removed_but_still_linked_device_is_refused_every_sibling_answer
     expect_siblings_ready(&relay, &b, &c, 15).await;
     let room = format!("inbox:{}", b.master_id);
     b.store()
-        .insert(&friend, "kept", true, super::types::now_ms(), None, None, Some("d-small-kept"), None, None, None, None)
+        .insert(&friend, "kept", true, super::types::now_ms(), None, None, Some("d-small-kept"), None, None, None, None, crate::storage::messages::RowV4::NONE)
         .unwrap();
     // The arrival convergence trades lists both ways for a while; it must end first.
     let mut seen = (0usize, std::time::Instant::now());
@@ -51212,7 +51370,7 @@ async fn b3_a_removed_device_serves_no_dm_sync() {
     let (d1, s, mut f) = ar29_cast(&relay, [O, 246, 247, 248]).await;
     let o_master = d1.master_id.clone();
     let f_master = f.master_id.clone();
-    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None });
+    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None });
     let profiles = async |s: &TestNode, to: &str| {
         s.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileUpdate { .. })).count()
     };
@@ -51274,7 +51432,7 @@ async fn b3_a_device_marked_removed_answers_no_sync_or_profile_ask() {
     let (d1, s, mut f) = ar29_cast(&relay, [O, 250, 251, 252]).await;
     let o_master = d1.master_id.clone();
     let f_master = f.master_id.clone();
-    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None });
+    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None });
     let profiles = async |s: &TestNode, to: &str| {
         s.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileUpdate { .. })).count()
     };
@@ -51567,7 +51725,7 @@ async fn a_channel_backfill_event_reports_a_committed_row() {
     // The joiner loses the rows, and the owner's leaf serves the page again over MLS.
     assert!(reader.prune_channel_messages_in_range(&server_id, 0, i64::MAX).unwrap() > TRAILING as u32, "the joiner drops its rows");
     drain_events(&mut j);
-    let batch = super::sync_handler::build_channel_sync_batch(&o.store(), &server_id, &general, 0, &HashMap::new(), None, false, None)
+    let batch = super::sync_handler::build_channel_sync_batch(&o.store(), &server_id, &general, 0, &HashMap::new(), None, false, None, Default::default())
         .expect("a batch")
         .0;
     let mut hostile = hostile_mls_copy(&o, o_tag, &server_id).await;
@@ -54860,8 +55018,8 @@ async fn g13w3_our_newest_card_lands_on_our_row_over_a_card_stamped_ahead() {
     let ahead_json = serde_json::to_string(&card("card-ahead")).unwrap();
     let ahead_at = Some(super::frame_auth::now_ms() + 60_000);
     let store = o.store();
-    assert_eq!(store.update_channel_link_preview_and_sig(CH_MID, Some(&ahead_json), None, None, ahead_at), Ok(true));
-    assert_eq!(store.update_link_preview_and_sig(DM_MID, Some(&ahead_json), None, None, ahead_at), Ok(true));
+    assert_eq!(store.update_channel_link_preview_and_sig(CH_MID, Some(&ahead_json), None, None, ahead_at, crate::storage::messages::StampLimit::stored_now()), Ok(true));
+    assert_eq!(store.update_link_preview_and_sig(DM_MID, Some(&ahead_json), None, None, ahead_at, crate::storage::messages::StampLimit::stored_now()), Ok(true));
     drop(store);
 
     drain_events(&mut o);
@@ -55300,9 +55458,11 @@ async fn g13w3_opening_a_channel_while_joining_takes_one_copy_of_its_history() {
     sleep_ms(5_000).await; // ABSENCE: no second copy still on its way
     let second = relay.meter().unwrap().bytes_out;
     let asks = g13w3_channel_asks_to(&l, &o.device_id).await + g13w3_channel_asks_to(&l, &k.device_id).await;
+    // The newest page and the fill below it, plus one catch-up from a second person after
+    // the tail (its holder's newest rows may be stale); the creator's word ends the fill.
     let pages = (ROWS / 200 + 1) as usize;
     crate::hollow_log!("[g13w3] joining with one holder: {one_copy} relay bytes; with two and an open: {second}");
-    assert!(asks <= pages + 2, "L asked {asks} pages of a {pages}-page history");
+    assert!(asks <= pages + 1, "L asked {asks} pages of a {pages}-page history");
     // The owner that added L does not ask a member that joined this minute for the
     // channel either: L would only send back what it just took.
     assert_eq!(g13w3_channel_asks_to(&o, &l.device_id).await, 0, "the owner asked its new member for the history");
@@ -55334,6 +55494,12 @@ async fn g13w3_a_silent_channel_holder_hands_the_ask_to_the_next() {
     expect_mls_leaf(&o, &server_id, &l.device_id, 15).await;
     expect_mls_leaf(&o, &server_id, &k.device_id, 15).await;
 
+    // L's join took the empty channel from its creator: its start is known.
+    assert!(
+        wait_until(20, async || l.store().channel_start_confirmed(&server_id, &general)).await,
+        "precondition: L's join-time tail ended: {:?}",
+        l.store().channel_hole(&server_id, &general),
+    );
     // O and K hold the history; L, already a member, holds none of it.
     let start = super::types::now_ms() - 60_000;
     for node in [&o, &k] {
@@ -55464,7 +55630,7 @@ async fn g13w3_pages_nobody_asked_for_never_keep_a_channel_ask() {
         has_more: None,
         target: None,
         held_from: None,
-    };
+        newest_first: false, ask: None, gap_seen: None, changes_seen: None, };
     let before = (g13w3_channel_asks_to(&l, &o.device_id).await, g13w3_channel_asks_to(&l, &k.device_id).await);
     let (mut asked_both, mut lost_first_ask, mut got) = (None, false, false);
     // A page from K every second, well inside the 3 s it may stay silent.
@@ -55542,7 +55708,7 @@ async fn g13w3_a_page_nobody_asked_for_is_never_followed() {
         has_more: Some(true),
         target: Some(l_device.clone()),
         held_from: None,
-    };
+        newest_first: false, ask: None, gap_seen: None, changes_seen: None, };
     for (lane, end) in [("Olm", 7_000_002i64), ("MLS", 8_000_002)] {
         if lane == "Olm" {
             olm_envelope_as(&k, &l, more(end)).await;
@@ -56034,7 +56200,7 @@ async fn g13w2f_a_ground_id_is_neither_catch_up_responder_nor_repairer() {
     assert_eq!(g13w3_sent(&relay, &m.device_id, &xn.device_id, "mls_epoch_probe"), 0, "the member probed the ground id");
     assert_eq!(g13w3_sent(&relay, &xn.device_id, &m.device_id, "mls_commit_catchup"), 0, "the ground id served the catch-up");
 
-    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -56360,7 +56526,7 @@ async fn g13w2f_review_a_ground_id_that_welcomes_on_receipt_never_seats_a_joiner
     relay.hold_direct(&ids[3], &ids[1]);
     relay.start_wiretap();
     join_and_wait(&mut nodes[3], &sid).await;
-    relay.inject_direct(&sid, &ids[2], &ids[3], frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &ids[2], &ids[3], frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -56568,7 +56734,7 @@ async fn g13w2f_review_fake_epoch_hints_never_move_our_responder() {
     }
     assert!(g13w3_required_probes(&relay, &m.device_id, &a.device_id) >= 3, "the member kept probing the admin");
     assert_eq!(g13w3_required_probes(&relay, &m.device_id, &xn.device_id), 0, "the member's responder moved to the ground id");
-    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &xn.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -56618,40 +56784,43 @@ async fn g13w2f_review_a_parked_joiners_key_package_reaches_only_its_walk() {
     drop(nodes);
 }
 
-/// Mixed server, owner away: two 0.12.2 admins neither ack nor commit a joiner's
-/// KeyPackage, and the walk still seats it within two walk steps (plus the batch ticks
-/// that judge them) through the old rule's committer, never after a bootstrap re-ask.
+/// Mixed server, owner away: two admins whose leaves predate the tally rank first by
+/// standing beside a member whose leaf declares the tally. Every online bound leaf stands, so
+/// the first admin the walk asks seats the joiner itself, and the walk never reaches the
+/// member that seated it in 0.14. A harness node with an old leaf hears a carried
+/// KeyPackage; a real 0.12.2 client hears none, and the 0.15 relay refuses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn g13w2f_review_a_mixed_server_seats_a_joiner_past_two_old_admins_within_two_walk_steps() {
+async fn g13w2f_review_a_mixed_server_seats_a_joiner_at_the_first_admin_whose_leaf_predates_the_tally() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
     let mut knobs = G13w3Knobs::default();
-    // The 0.13 member holds the lowest id: the old rule's committer, last in the walk.
+    // The declaring member holds the lowest id: the old rule's committer, last in the walk.
     let b = g13w3_ground(110..=170, &[179, 180, 181, 182]);
     let (mut nodes, sid) =
         g13w3_server(&relay, &mut knobs, &[179, 180, 181, b, 182], "Mixed Walk", 4, &[1, 2], &[(1, "admin"), (2, "admin")]).await;
     let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
     g13w3_owner_away(&relay, &nodes[0], &[&nodes[1], &nodes[2], &nodes[3]]).await;
+    let mut old = vec![ids[1].clone(), ids[2].clone()];
+    old.sort();
+    assert_eq!(t16_sorted_undeclared(&nodes[3], &sid).await, old, "precondition: only the admins' leaves predate the tally");
     relay.start_wiretap();
     nodes[4].cmd_tx.send(join_cmd(&sid)).await.unwrap();
     assert!(expect_joined(&mut nodes[4], &sid, 20).await, "the joiner joins");
-    // Two silent targets cost a WALK_STEP each, judged on 2 s batch ticks, then one
-    // commit tick: about 18 s at worst, which a fixed 20 s missed by 46 ms under a full
-    // suite. Any bound below MLS_BOOTSTRAP_TIMEOUT (60 s) still catches a walk that waits
-    // out a re-ask.
-    let bound = super::standing::WALK_STEP * 2 + std::time::Duration::from_secs(13);
     let start = std::time::Instant::now();
     let seated = wait_until(30, async || nodes[3].mls_members(&sid).await.contains(&ids[4])).await;
     let took = start.elapsed();
+    let bound = super::standing::WALK_STEP * 2;
     assert!(seated && took < bound, "seated in {took:?}, bound {bound:?}");
-    // The bound alone cannot tell two steps from three under load: one KeyPackage per
-    // target is what proves the walk took two silent steps and no retry.
-    for target in [&ids[1], &ids[2], &ids[3]] {
-        assert_eq!(g13w3_sent(&relay, &ids[4], target, "mls_kp"), 1, "one KeyPackage to {target}");
-    }
+    let welcomed_by = |from: &str| {
+        relay.wiretap().frames.iter().filter(|f| f.kind() == "mls_welcome" && f.to.as_deref() == Some(ids[4].as_str()) && f.from == from).count()
+    };
+    assert!(welcomed_by(&ids[1]) >= 1, "the first admin seated the joiner");
+    assert_eq!(welcomed_by(&ids[3]), 0, "the member Welcomed the joiner past the admins");
+    assert_eq!(g13w3_sent(&relay, &ids[4], &ids[1], "mls_kp"), 1, "one KeyPackage to the first admin");
+    assert_eq!(g13w3_sent(&relay, &ids[4], &ids[3], "mls_kp"), 0, "the walk went on past the admin that seats it");
     drop(nodes);
 }
 
@@ -56814,7 +56983,7 @@ async fn g13w3m_a_forwarded_repair_seats_the_prober_through_the_named_committer(
     let kps = g13w3_sent(&relay, &m.device_id, &b.device_id, "mls_kp");
     let acks = g13w3_sent(&relay, &a.device_id, &m.device_id, "mls_kp_ack");
     let commits = (mls_commits_from(&relay, &a.device_id), mls_commits_from(&relay, &b.device_id));
-    relay.inject_direct(&sid, &b.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest {
+    relay.inject_direct(&sid, &b.device_id, &m.device_id, frame(&super::types::HavenMessage::MlsKeyPackageRequest { view: None,
         server_id: sid.clone(),
         channel_id: None,
     }));
@@ -57482,6 +57651,7 @@ async fn repeated_file_requests_stream_a_big_file_once() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -57579,6 +57749,7 @@ async fn review_b14_a_reasked_file_after_session_loss_is_served() {
             file_path: src.to_str().unwrap().to_string(), message_id: format!("{name}-file"),
             message_text: String::new(), vthumb: None, override_width: None, override_height: None,
             voice: false, poster: None, album: None,
+            read: None,
         }))).await.unwrap();
         let mut got_fid = None;
         let got = wait_event(&mut b, std::time::Duration::from_secs(30), |ev| {
@@ -58828,7 +58999,7 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
     const O: u8 = 236;
-    let (mut o, mut j, server_id) = session_server_pair(&relay, O, 238).await;
+    let (o, mut j, server_id) = session_server_pair(&relay, O, 238).await;
     let general = general_channel_of(&server_id);
 
     let founded = o
@@ -58839,30 +59010,22 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
     const ROWS: i64 = 40;
     let rows: Vec<(i64, String)> = (0..ROWS).map(|i| (founded + 1 + i, format!("w2c-old-{i}"))).collect();
     assert!(wait_until(5, async || founded + ROWS < super::types::now_ms()).await, "the server is older than its rows");
+    assert!(t2_start_known(&j, &server_id, &general).await, "precondition: J's join took the empty channel from its creator");
     plant_signed_channel_rows(&o.store(), O, &server_id, &general, &rows);
     let planted = |n: &TestNode| n.channel_messages(&server_id, &general).iter().filter(|m| m.text.starts_with("paged w2c-old-")).count();
-    // An ask that names no sender: a responder serves the whole history. `nth` keeps two
-    // such asks apart for the responder's repeat check.
-    let ask_all = |nth: i64| super::types::HavenMessage::ChannelSyncRequest {
+    // An ask that names no sender: a responder serves the whole history.
+    let ask_all = super::types::HavenMessage::ChannelSyncRequest {
         server_id: server_id.clone(),
         channel_id: general.clone(),
-        since_timestamp: nth,
+        since_timestamp: -1,
         sender_timestamps: HashMap::new(),
         gap: None,
-        partial_ok: false, until: None,
-    };
-    let answered = async |relay: &MockRelay, j: &mut TestNode, o: &mut TestNode, ask: super::types::HavenMessage, tag: &str| {
-        relay.hold_direct(&o.device_id, &j.device_id);
-        send_envelope_as(j, o, &carried(ask)).await;
-        assert!(wait_until(10, async || !relay.held_kinds(&o.device_id, &j.device_id).is_empty()).await, "{tag}: O never answered J");
-        relay.release_held(&o.device_id, &j.device_id);
-        settle_round_trip(relay, j, o, tag).await;
-    };
-
-    answered(&relay, &mut j, &mut o, ask_all(1), "w2c-first").await;
+        partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, mids: None, };
+    let open = || NodeCommand::RequestChannelSync { server_id: server_id.clone(), channel_id: general.clone() };
     assert!(
         wait_until(30, async || {
             drain_events(&mut j);
+            let _ = j.cmd_tx.send(open()).await;
             planted(&j) == ROWS as usize
         })
         .await,
@@ -58879,12 +59042,40 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
     // ask it sent before the clear, so it names nothing of the clear.
     let ask = super::sync_handler::channel_sync_request(&j.store(), &server_id, &general, true);
     assert_eq!(serde_json::to_value(&ask).unwrap(), before, "J asks unlike it did before its clear");
-    answered(&relay, &mut j, &mut o, ask, "w2c-catch-up").await;
-    assert_eq!(planted(&j), 0, "J's catch-up brought cleared history back");
 
-    // O serving everything anyway lands nothing older than the clear.
-    answered(&relay, &mut j, &mut o, ask_all(2), "w2c-served-all").await;
-    assert_eq!(planted(&j), 0, "history served anyway was stored again");
+    // O answers J's next two asks: as its node would, then with the whole history anyway.
+    // The first vouches from a later row, so J asks again rather than resting.
+    super::legacy_014::keep_silent(&o.device_id, true);
+    let mut used: Vec<u64> = Vec::new();
+    for (round, tag) in ["w2c-catch-up", "w2c-served-all"].into_iter().enumerate() {
+        let mut next = None;
+        let asked = wait_until(30, async || {
+            drain_events(&mut j);
+            let fresh = t2_history::asks(&j, &o, &general).await.into_iter().find(|a| t2_history::nonce(a).is_some_and(|n| !used.contains(&n)));
+            next = fresh;
+            if next.is_none() {
+                let _ = j.cmd_tx.send(open()).await;
+            }
+            next.is_some()
+        })
+        .await;
+        assert!(asked, "{tag}: J never asked O");
+        let ask = next.unwrap();
+        let n = t2_history::nonce(&ask).unwrap();
+        used.push(n);
+        let page = if round == 0 { t2_history::answer(&o, &ask) } else { t2_history::answer(&o, &ask_all) };
+        let page = match t2_history::with_page_ask(page, Some(n)) {
+            super::types::MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, target, newest_first, ask, .. } => {
+                let held_from = (round == 0).then_some(super::types::now_ms());
+                super::types::MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more: None, target, held_from, newest_first, ask, gap_seen: None, changes_seen: None, }
+            }
+            other => other,
+        };
+        send_envelope_as(&o, &j, &page).await;
+        flush_frames(&relay, &mut j).await;
+        assert_eq!(planted(&j), 0, "{tag}: history J cleared was stored again");
+    }
+    super::legacy_014::keep_silent(&o.device_id, false);
     assert_eq!(planted(&o), ROWS as usize, "the clear reached O's history");
 
     o.cmd_tx
@@ -58900,6 +59091,19 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
         "a post after the clear never reached J",
     );
     assert_eq!(planted(&j), 0, "a later post brought cleared history back");
+}
+
+/// Wait (20 s) until `node` knows where `cid` starts: its join's tail ended at the
+/// channel's creator (or two identities), so it holds the channel whole from then on.
+/// `node`'s join took `cid` whole (its start is confirmed) and every catch-up that owed
+/// or opened has ended (S1 after the tail, a welcoming sibling's): rows planted after
+/// this reach it only by a later ask.
+async fn t2_start_known(node: &TestNode, sid: &str, cid: &str) -> bool {
+    let key = format!("{sid}/{cid}");
+    wait_until(20, async || {
+        node.store().channel_start_confirmed(sid, cid) && node.debug_snapshot().await.is_some_and(|s| !s.channel_catch_ups.contains(&key))
+    })
+    .await
 }
 
 // w2-c round 2
@@ -58990,6 +59194,18 @@ async fn w2c_a_cleared_holder_never_ends_a_returning_members_catch_up() {
     join_and_wait(&mut j, &server_id).await;
     expect_mls_leaf(&o, &server_id, &k.device_id, 15).await;
     expect_mls_leaf(&o, &server_id, &j.device_id, 15).await;
+    for n in [&k, &j] {
+        assert!(t2_start_known(n, &server_id, &general).await, "precondition: a member's join took the empty channel whole");
+    }
+    // J's join ends with one catch-up from a member other than the one whose word ended
+    // its tail (T2): it ends before any history exists or K is hidden, so K is never
+    // counted as tried for the catch-up the scenario is about.
+    assert!(wait_until(10, async || g13w3_channel_asks_to(&j, &k.device_id).await >= 1).await, "precondition: J checked its tail with K");
+    let key = format!("{server_id}/{general}");
+    assert!(
+        wait_until(10, async || j.debug_snapshot().await.is_some_and(|s| !s.channel_catch_ups.contains(&key))).await,
+        "precondition: J's check of its tail ended",
+    );
 
     // J held the first half before it went away; O and K hold all of it, then O clears.
     let start = super::types::now_ms() - 60_000;
@@ -59077,6 +59293,7 @@ async fn a_stream_asked_again_after_a_cut_delivers_the_file_whole() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -59188,6 +59405,7 @@ async fn a_cut_push_completes(cut: PushCut) {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -59345,6 +59563,7 @@ async fn blip_send(a: &TestNode, b: &mut TestNode, dir: &std::path::Path, name: 
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -60787,8 +61006,7 @@ async fn a_non_member_channel_sync_ask_gets_no_deleted_text() {
             since_timestamp,
             sender_timestamps: HashMap::new(),
             gap: None,
-            partial_ok: false, until: None,
-        };
+            partial_ok: false, until: None, newest_first: false, limit: None, from_row: None, until_mid: None, after_mid: None, ask: None, gap_after: None, changes: None, changes_after: None, mids: None, };
         carry_as(&g, &o, ask).await;
     }
     expect_olm_confirmed(&o, &g, 30).await;
@@ -61062,9 +61280,11 @@ async fn w3ar39_everyone_cleared(relay: &MockRelay, tags: (u8, u8, u8), returnin
     let general = general_channel_of(&server_id);
     join_and_wait(&mut k, &server_id).await;
     expect_mls_leaf(&o, &server_id, &k.device_id, 15).await;
+    assert!(t2_start_known(&k, &server_id, &general).await, "precondition: K's join took the empty channel whole");
     if returning {
         join_and_wait(&mut j, &server_id).await;
         expect_mls_leaf(&o, &server_id, &j.device_id, 15).await;
+        assert!(t2_start_known(&j, &server_id, &general).await, "precondition: J's join took the empty channel whole");
     }
     let start = super::types::now_ms() - 30_000;
     w3ar39_plant(&[&o, &k], o_tag, &o.device_id, &server_id, &general, start, "h", 0..100);
@@ -61111,7 +61331,8 @@ async fn w3ar39_a_joiner_takes_every_post_the_cleared_holders_still_hold() {
     let all = w3ar39_sync_until(&mut [&mut j, &mut o, &mut k], 0, &server_id, &general, "p", 250, 40).await;
     assert!(all, "J took {} of the 250 posts the cleared holders hold", w3ar39_rows(&j, &server_id, &general, "p"));
     let hole = j.store().channel_hole(&server_id, &general);
-    assert!(hole.as_ref().is_some_and(|h| h.from == 0), "J forgot it lacks the history below them: {hole:?}");
+    // Top-down: the hole stands below the oldest post J took and reaches the channel's start.
+    assert!(hole.as_ref().is_some_and(|h| !h.eager() && h.from == i64::MIN), "J forgot it lacks the history below them: {hole:?}");
 }
 
 /// The uniformity probe: a member that cleared and a member that joined after every
@@ -61132,7 +61353,7 @@ async fn w3ar39_a_cleared_holder_and_a_late_joiner_answer_alike() {
     for (since, marks) in [(-1, HashMap::new()), (0, returner), (0, up_to_date)] {
         for partial_ok in [true, false] {
             let page = |n: &TestNode| {
-                let (env, _) = super::sync_handler::build_channel_sync_batch(&n.store(), &server_id, &general, since, &marks, None, partial_ok, None).unwrap();
+                let (env, _) = super::sync_handler::build_channel_sync_batch(&n.store(), &server_id, &general, since, &marks, None, partial_ok, None, Default::default()).unwrap();
                 serde_json::to_string(&env).unwrap()
             };
             assert_eq!(page(&k), page(&j), "a cleared member and a late joiner answer {marks:?} ({partial_ok}) apart");
@@ -61164,6 +61385,9 @@ async fn w3ar39_a_full_holder_back_later_fills_what_a_cleared_holder_lacked() {
     join_and_wait(&mut j, &server_id).await;
     expect_mls_leaf(&o, &server_id, &k.device_id, 15).await;
     expect_mls_leaf(&o, &server_id, &j.device_id, 15).await;
+    for n in [&k, &j] {
+        assert!(t2_start_known(n, &server_id, &general).await, "precondition: a member's join took the empty channel whole");
+    }
     let start = super::types::now_ms() - 30_000;
     w3ar39_plant(&[&o, &k], o_tag, &o.device_id, &server_id, &general, start, "h", 0..300);
     w3ar39_plant(&[&j], o_tag, &o.device_id, &server_id, &general, start, "h", 0..150);
@@ -61622,13 +61846,29 @@ async fn w3c1_a_retire_held_when_the_app_quits_finishes_after_the_restart() {
     let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = w3c1_cut_server([m_tag, d1_tag, d2_tag, r_tag, j_tag]).await;
     let (m_id, d1_id) = (master.peer_id(), tag_kp(d1_tag).peer_id());
     let verdict_at_j = async |j: &TestNode| j.live_server_state(&server_id).await.map(|s| s.authority.device_verdict(&m_id, &d1_id));
+    // The round asks only members d2 holds and sees in the server's room: with nobody
+    // to ask, the removal runs at once and nothing is held.
+    let d2_master = d2.master_id.clone();
+    assert!(
+        wait_until(30, async || {
+            d2.live_server_state(&server_id).await.is_some_and(|s| s.cut && s.is_member(&d2_master) && s.is_member(&j.device_id))
+                && d2.sees_in_room(&server_id, &j.device_id).await
+        })
+        .await,
+        "precondition: d2 holds the server past the cut and sees member J in its room",
+    );
     relay.swallow_direct(&d2.device_id, &j.device_id);
     d2.cmd_tx
         .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
         .await
         .unwrap();
-    sleep_ms(1500).await;
+    assert!(
+        wait_until(10, async || super::retire_round::held_removed_ms(&d2.store(), &d1_id).is_some()).await,
+        "the held retire keeps its removal time",
+    );
+    sleep_ms(1500).await; // absence: the removal J never hears while the round holds it
     assert_eq!(verdict_at_j(&j).await, Some(crate::crdt::authority::DeviceVerdict::Counted), "precondition: the round holds the removal");
+    let stamped = super::retire_round::held_removed_ms(&d2.store(), &d1_id).expect("the held retire keeps its removal time");
 
     let d2 = restart_node(&relay, d2, m_tag, d2_tag).await;
     relay.release_direct(&d2.device_id, &j.device_id);
@@ -61642,6 +61882,10 @@ async fn w3c1_a_retire_held_when_the_app_quits_finishes_after_the_restart() {
         }))
         .await,
         "as a retire, after its round",
+    );
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_some_and(|s| ar41_window(&s, &m_id, &d1_id) == Some(stamped))).await,
+        "AR-41: with the removal time stamped before the restart",
     );
     assert!(
         wait_until(10, async || d2.store().load_settings_with_prefix(super::retire_round::HELD_PREFIX).is_ok_and(|v| v.is_empty())).await,
@@ -61803,18 +62047,22 @@ async fn w3c2_a_co_member_learns_a_removal_through_the_sync_roster_trade() {
     let k_counts_o2 = |k: &TestNode| super::server_rosters::counts(&k.store(), &k.db_path, &o_master, &o2_dev);
     assert!(k_counts_o2(&k), "precondition: K counts O's second device");
 
-    // O1 removes O2 while K is away; P hears it. K hears nothing from O's devices after.
+    // O1 removes O2 while K is away; P hears it. K hears nothing from O's devices after,
+    // nor the relay's copy of O's roster (a channel K's book trusts, `ingest_relay`): only
+    // the trade with P can tell K. Closed before the removal, so nothing O sends K is
+    // buffered for K's return.
+    relay.silence_roster_check(&k.device_id, &o_master);
     relay.set_online(&k.device_id, false);
     assert!(wait_until(10, async || !relay.online_devices().contains(&k.device_id)).await);
+    for from in [&o1.device_id, &o2.device_id] {
+        relay.swallow_direct(from, &k.device_id);
+    }
+    relay.set_broadcast_deaf(&k.device_id, true);
     o1.cmd_tx.send(NodeCommand::RevokeDevice { device_peer_id: o2_dev.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false }).await.unwrap();
     assert!(
         wait_until(20, async || p.revoked_devices(&o_master).contains(&o2_dev)).await,
         "precondition: P holds the removal",
     );
-    for from in [&o1.device_id, &o2.device_id] {
-        relay.swallow_direct(from, &k.device_id);
-    }
-    relay.set_broadcast_deaf(&k.device_id, true);
     relay.set_online(&k.device_id, true);
     let k_dev = k.device_id.clone();
     assert!(wait_until(15, async || relay.room_devices(&sid).contains(&k_dev)).await, "K is back in the room");
@@ -62849,6 +63097,28 @@ async fn t14d_an_owner_node_refolds_a_members_lost_lane_on_its_own() {
     drop(d1);
 }
 
+/// Serve `messages` as `holder`'s answer to the next catch-up of `cid` that `asker`
+/// sends it: a page nobody asked for lands nothing, so the test keeps `holder` silent,
+/// opens the channel on `asker` until it asks, and answers that ask with these items.
+async fn w3c1_backfill(asker: &TestNode, holder: &TestNode, sid: &str, cid: &str, messages: Vec<super::types::SyncMessageItem>) {
+    let seen: Vec<u64> = t2_history::asks(asker, holder, cid).await.iter().filter_map(t2_history::nonce).collect();
+    super::legacy_014::keep_silent(&holder.device_id, true);
+    let mut nonce = None;
+    let asked = wait_until(30, async || {
+        nonce = t2_history::asks(asker, holder, cid).await.iter().filter_map(t2_history::nonce).find(|n| !seen.contains(n));
+        if nonce.is_none() {
+            let _ = asker.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.into(), channel_id: cid.into() }).await;
+        }
+        nonce.is_some()
+    })
+    .await;
+    super::legacy_014::keep_silent(&holder.device_id, false);
+    assert!(asked, "{} never asked {} for {cid}", asker.device_id, holder.device_id);
+    let total = messages.len() as u32;
+    let page = super::types::MessageEnvelope::ChannelSyncBatch { sid: sid.into(), cid: cid.into(), messages, total, has_more: None, target: None, held_from: None, newest_first: false, ask: nonce, gap_seen: None, changes_seen: None, };
+    olm_envelope_as(holder, asker, page).await;
+}
+
 // w3-c1g
 /// Section 13 (DEVICE_PROOF_DESIGN): a post names its device. Past the cut a backfilled
 /// page keeps a retired device's posts only up to the window its sibling's retire wrote
@@ -62879,24 +63149,11 @@ async fn w3c1g_a_retired_devices_later_posts_stay_out_of_backfill() {
         wait_until(15, async || proof_at(&j) == Some(d1_id.clone()) && proof_at(&d2) == Some(d1_id.clone())).await,
         "the post reaches the member and the sibling with the laptop's proof",
     );
-    let window = d2.store().newest_post_of_device(&server_id, &m_id, &d1_id).expect("the sibling holds the laptop's post");
-
-    d2.cmd_tx
-        .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
-        .await
-        .unwrap();
-    let retired = |s: &ServerState| {
-        s.op_log.iter().any(|o| o.author == m_id && matches!(&o.payload, crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if *device == d1_id && *posts_until_ms == Some(window)))
-            && !s.authority.counts(&m_id, &d1_id)
-    };
-    assert!(
-        wait_until(30, async || j.live_server_state(&server_id).await.is_some_and(|s| retired(&s))).await,
-        "the member holds the removal and the retire carrying the laptop's newest post",
-    );
+    let window = w3c1h_retire(&d2, &j, &server_id, &m_id, &d1_id).await;
 
     let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
     let item = |mid: &str, ts: i64, by: Option<u8>| {
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &format!("{server_id}:{general}"), &m_id, ts, &x, mid);
         let mut it: super::types::SyncMessageItem = serde_json::from_value(serde_json::json!({ "s": m_id, "t": mid, "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk })).unwrap();
         it.dev = by.and_then(|t| super::post_proof::sign(&tag_kp(t), &super::post_proof::Version { sid: &server_id, cid: &general, sender: &m_id, ts, edited_at: None, text: mid, x: &x }));
@@ -62908,20 +63165,7 @@ async fn w3c1g_a_retired_devices_later_posts_stay_out_of_backfill() {
         item("w3c1g-sib", window + 1_000, Some(d2_tag)),
         item("w3c1g-bare", window - 1_000, None),
     ];
-    olm_envelope_as(
-        &d2,
-        &j,
-        super::types::MessageEnvelope::ChannelSyncBatch {
-            sid: server_id.clone(),
-            cid: general.clone(),
-            messages: page,
-            total: 4,
-            has_more: None,
-            target: None,
-            held_from: None,
-        },
-    )
-    .await;
+    w3c1_backfill(&j, &d2, &server_id, &general, page).await;
     let has = |mid: &str| j.store().channel_message_exists(mid);
     assert!(wait_until(15, async || has("w3c1g-old") && has("w3c1g-sib")).await, "a post inside the window and a counted device's post land");
     sleep_ms(500).await;
@@ -62937,7 +63181,7 @@ async fn w3c1g_a_retired_devices_later_posts_stay_out_of_backfill() {
 fn w3c1h_edit(node: &TestNode, master: &NativeKeypair, tag: Option<u8>, sid: &str, cid: &str, mid: &str, at: i64, text: &str) -> (Option<String>, Option<String>, Option<Box<crate::crdt::operations::DevProof>>, i64) {
     use base64::Engine as _;
     let row = node.store().get_channel_message_sig_row(mid).expect("the node holds the post");
-    let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None };
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
     let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
     let (sig, pk) = super::crypto_handler::sign_message_versioned(master, &pk, "ch", &format!("{sid}:{cid}"), &master.peer_id(), at, &x, text);
     let version = super::post_proof::Version { sid, cid, sender: &master.peer_id(), ts: row.timestamp, edited_at: Some(at), text, x: &x };
@@ -62956,18 +63200,19 @@ async fn w3c1h_post(node: &TestNode, at: &[&TestNode], sid: &str, cid: &str, mid
     }
 }
 
-/// Retire `d1` from `d2` and wait until `j` folds it with the window of d1's newest post.
+/// Retire `d1` from `d2` and wait until `j` folds it; the window it returns is the later
+/// of d1's newest post and the removal time (AR-41).
 async fn w3c1h_retire(d2: &TestNode, j: &TestNode, sid: &str, m_id: &str, d1_id: &str) -> i64 {
-    let window = d2.store().newest_post_of_device(sid, m_id, d1_id).expect("the sibling holds the laptop's post");
+    let newest = d2.store().newest_post_of_device(sid, m_id, d1_id).expect("the sibling holds the laptop's post");
+    let before = super::types::now_ms();
     d2.cmd_tx
         .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.into(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
         .await
         .unwrap();
-    let retired = |s: &ServerState| {
-        s.op_log.iter().any(|o| o.author == m_id && matches!(&o.payload, crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if device == d1_id && *posts_until_ms == Some(window)))
-            && !s.authority.counts(m_id, d1_id)
-    };
-    assert!(wait_until(30, async || j.live_server_state(sid).await.is_some_and(|s| retired(&s))).await, "the member folds the retire with the laptop's window");
+    let retired = |s: &ServerState| ar41_window(s, m_id, d1_id).is_some_and(|w| w >= newest.max(before)) && !s.authority.counts(m_id, d1_id);
+    assert!(wait_until(30, async || j.live_server_state(sid).await.is_some_and(|s| retired(&s))).await, "the member folds the retire with the removal time");
+    let window = j.live_server_state(sid).await.and_then(|s| ar41_window(&s, m_id, d1_id)).expect("the retire's window");
+    assert!(window <= super::types::now_ms(), "the window is never dated after the removal");
     window
 }
 
@@ -63006,13 +63251,13 @@ async fn w3c1h_an_edit_from_a_removed_device_is_refused_after_the_cut() {
     {
         use base64::Engine as _;
         let ts = super::types::now_ms();
-        let x = super::crypto_handler::SignedExtras { mid: Some("w3c1h-olm"), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some("w3c1h-olm"), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
         let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
         let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &format!("{server_id}:{general}"), &m_id, ts, &x, "by olm");
         let dev = super::post_proof::sign(&tag_kp(d2_tag), &super::post_proof::Version { sid: &server_id, cid: &general, sender: &m_id, ts, edited_at: None, text: "by olm", x: &x });
         let inner = super::types::ChannelMessagePayload {
             sid: server_id.clone(), cid: general.clone(), text: "by olm".into(), ts, sig, pk, mid: Some("w3c1h-olm".into()),
-            reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev,
+            reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev, blob_pin: None, msg_ext: None
         };
         olm_envelope_as(&d2, &j, super::types::MessageEnvelope::ChannelMessage { inner: Box::new(inner) }).await;
         assert!(wait_until(15, async || text("w3c1h-olm").is_some()).await, "a counted device's post lands through the Olm arm with its proof");
@@ -63046,6 +63291,7 @@ async fn w3c1h_an_edit_from_a_removed_device_is_refused_after_the_cut() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -63065,12 +63311,7 @@ async fn w3c1h_an_edit_from_a_removed_device_is_refused_after_the_cut() {
         it
     };
     let page = vec![item("w3c1h-post", d1_tag, window + 7_000, "rewritten by backfill"), item("w3c1h-sib", d2_tag, window + 8_000, "sibling backfill")];
-    olm_envelope_as(
-        &d2,
-        &j,
-        super::types::MessageEnvelope::ChannelSyncBatch { sid: server_id.clone(), cid: general.clone(), messages: page, total: 2, has_more: None, target: None, held_from: None },
-    )
-    .await;
+    w3c1_backfill(&j, &d2, &server_id, &general, page).await;
     assert!(wait_until(15, async || text("w3c1h-sib").as_deref() == Some("sibling backfill")).await, "a counted device's edit lands by backfill");
     assert_eq!(text("w3c1h-post").as_deref(), Some("w3c1h-post"), "a replica carried the retired device's edit past its window");
     assert_eq!(j.store().channel_post_proofs(&["w3c1h-sib"]).get("w3c1h-sib").map(|d| d.device.clone()), Some(d2_id.clone()), "the backfilled edit keeps its proof");
@@ -63259,7 +63500,7 @@ async fn t14c_a_removed_devices_changes_are_refused_after_the_cut() {
     };
     let delete = |mid: &'static str, tag: u8, at: i64| {
         let (order_us, _, text, _, _) = extras(mid, None);
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us, lp_digest: None, album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch-delete", &ctx, &m_id, at, &x, &text);
         (sig, pk, change(tag, mid, at, ChangeKind::Delete))
     };
@@ -63274,7 +63515,7 @@ async fn t14c_a_removed_devices_changes_are_refused_after_the_cut() {
     let carded = |mid: &'static str, lp: &super::types::LinkPreviewRef, tag: u8, at: i64| {
         let digest = super::crypto_handler::link_preview_digest(lp);
         let (order_us, ts, text, _, _) = extras(mid, None);
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us, lp_digest: Some(&digest), album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us, lp_digest: Some(&digest), album: None, blob_pin: None, ext: None };
         let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &ctx, &m_id, ts, &x, &text);
         let dev = super::post_proof::sign_card(&tag_kp(tag), &Change { sid: &server_id, cid: &general, signer: &m_id, mid, at, kind: ChangeKind::Card { lp_digest: &digest } });
         (ts, sig, pk, dev)
@@ -63312,7 +63553,7 @@ async fn t14c_a_removed_devices_changes_are_refused_after_the_cut() {
     // sibling's in the same page.
     let item = |mid: &'static str| {
         let r = row(mid);
-        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: r.order_us, lp_digest: None, album: None };
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: r.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
         let (sig, spk) = super::crypto_handler::sign_message_versioned(&master, &pk, "ch", &ctx, &m_id, r.timestamp, &x, &r.text);
         let mut it: super::types::SyncMessageItem = serde_json::from_value(serde_json::json!({
             "s": m_id, "t": r.text, "ts": r.timestamp, "mid": mid, "order_us": r.order_us, "sig": sig, "pk": spk,
@@ -63333,12 +63574,7 @@ async fn t14c_a_removed_devices_changes_are_refused_after_the_cut() {
     let lp = card("served by a stale replica");
     let (_, csig, cpk, cdev) = carded("t14c-bf-card", &lp, d1_tag, window + 12_000);
     (cardbf.sig, cardbf.pk, cardbf.lp_digest, cardbf.lp, cardbf.lp_dev) = (csig, cpk, Some(super::crypto_handler::link_preview_digest(&lp)), Some(Box::new(lp)), cdev);
-    olm_envelope_as(
-        &d2,
-        &j,
-        super::types::MessageEnvelope::ChannelSyncBatch { sid: server_id.clone(), cid: general.clone(), messages: vec![del, reacted, cardbf], total: 3, has_more: None, target: None, held_from: None },
-    )
-    .await;
+    w3c1_backfill(&j, &d2, &server_id, &general, vec![del, reacted, cardbf]).await;
     assert!(wait_until(15, async || reactors("t14c-react").contains(&"x4".to_string())).await, "a counted device's reaction lands by backfill");
     assert!(reactors("t14c-react").contains(&"x2".to_string()), "the retired device removed a reaction live past its window");
     assert!(!reactors("t14c-react").contains(&"x3".to_string()), "a replica carried the retired device's reaction past its window");
@@ -65096,6 +65332,7 @@ async fn t14_deny_a_refused_server_s_file_is_served_to_nobody() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -67677,10 +67914,10 @@ async fn t16_member_upgrade_fork(
 
 /// #135 with the owner gone: owner O and member X go offline for good, then members A
 /// and B, on 0.12.2 leaves, each upgrade while the other is away, so each tree shows only
-/// its own leaf declaring and each election admits only itself. Both name A, first by
-/// fold position (B's id sorts lower), as the heal leader: B probes A and is repaired
-/// onto A's fork, and nobody repairs A. Then the owner comes back upgraded, and all three
-/// settle on one group that stays put.
+/// its own leaf declaring. Both elect A, first by fold position (B's id sorts lower),
+/// whatever their trees declare: B probes A and is repaired onto A's fork, and nobody
+/// repairs A. Then the owner comes back upgraded, and all three settle on one group that
+/// stays put.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn t16_a_silent_fork_between_members_heals_without_the_owner_and_holds_when_it_returns() {
@@ -67720,7 +67957,7 @@ async fn t16_a_silent_fork_between_members_heals_without_the_owner_and_holds_whe
         g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp_req"),
     );
     assert!(g13w3_required_probes(&relay, &b.device_id, &a.device_id) >= 1, "B probed A");
-    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's fork stays: nobody repairs the heal leader");
+    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's fork stays: nobody repairs the leader");
     assert!(t16_welcomes_to(&relay, &b.device_id) >= 1, "B was repaired onto A's fork");
     t16_stays_put(&relay, &[a, b], &sid, healed.as_ref().unwrap()).await;
 
@@ -67941,13 +68178,15 @@ async fn t16_a_staggered_split_with_the_owner_away_settles_when_everyone_returns
     drop(nodes);
 }
 
-/// The half of #135's member fork that only the heal leader notices: A, first by fold
+/// The half of #135's member fork that only the leader notices: A, first by fold
 /// position, alone joins the voice channel and fails to read B's posts, so only A
 /// probes, and it probes B. B, seeing A is the leader, asks A to repair it instead of
-/// asking for A's KeyPackage, and the group heals onto A's fork.
+/// asking for A's KeyPackage, and the group heals onto A's fork. B is A's catch-up
+/// responder in both trees (every online bound leaf stands), so B may repair A, as in
+/// any group; an honest B defers instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
-async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_side() {
+async fn t16_a_member_fork_only_the_leader_notices_still_heals_onto_its_side() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
@@ -67960,9 +68199,7 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
     relay.set_online(&a.device_id, true);
     assert!(wait_until(30, async || a.sees_peer(&b.device_id).await && b.sees_peer(&a.device_id).await).await, "A and B together");
     a.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
-    // The leader's probe went to B, yet B's own KeyPackage request never moves the leader.
     assert!(wait_until(15, async || g13w3_required_probes(&relay, &a.device_id, &b.device_id) >= 1).await, "the leader probed");
-    send_as(&relay, &sid, b, a, super::types::HavenMessage::MlsKeyPackageRequest { server_id: sid.clone(), channel_id: None }).await;
     let mut healed = None;
     for k in 0..8 {
         g13s3_post(b, &sid, &format!("t16b2-b-{k}")).await;
@@ -67985,8 +68222,8 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
     assert_eq!(g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp_req"), 0, "B never asked the leader for its KeyPackage");
     assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's fork stays");
 
-    // Once healed, B is A's elected responder and may repair it as before, so only a
-    // package A handed B before its Welcome to B would be the leader taking B's repair.
+    // B may repair A, so only a package A handed B before its Welcome to B would be the
+    // leader taking B's repair.
     let tap = relay.wiretap();
     let welcomed = tap.frames.iter().position(|f| f.kind() == "mls_welcome" && f.to.as_deref() == Some(b.device_id.as_str()));
     assert!(welcomed.is_some(), "A repaired B");
@@ -67994,7 +68231,7 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
         !tap.frames[..welcomed.unwrap()]
             .iter()
             .any(|f| f.from == a.device_id && f.to.as_deref() == Some(b.device_id.as_str()) && f.label() == "mls_kp"),
-        "the heal leader took the repair of the member it leads",
+        "the leader took the repair of the member it leads",
     );
     drop(nodes);
 }
@@ -68002,15 +68239,15 @@ async fn t16_a_member_fork_only_the_heal_leader_notices_still_heals_onto_its_sid
 /// Vitalik's staggered case on 0.12.2 leaves, so the two sides' trees disagree about who
 /// declares the tally: with the owner, C and D away, A and B upgrade (A refreshes its
 /// leaf, B is repaired), A posts and they leave; C and D come back and do the same. Each
-/// side's tree shows only its own two leaves declaring, so each election names its own
-/// side. A and B come back and the four settle on A's side, then the owner, upgraded, and
-/// all five do, every post of the split on every node.
+/// side's tree shows only its own two leaves declaring. A and B come back and the four
+/// settle on A's side, then the owner, upgraded, and all five do, every post of the split
+/// on every node.
 ///
-/// A DEAD END today: each side's election names the other member of its own side (its leaf
-/// declares there, the far side's leaves do not), so every probe stays on its own side and
-/// the heal order, which stands in only for an empty election, is never read.
+/// A dead end in 0.14 (accepted Nov 18): each side's election admitted only the leaves its
+/// own tree shows declaring, and counted the far side unfit to answer, so every probe
+/// stayed on its own side. Since 0.15 neither reads which leaves declare under standing,
+/// so both sides name A and probe across.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "dead end: each side's election names its own side, no probe crosses (t16 review round)"]
 #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
 async fn t16_a_staggered_split_of_upgrades_with_the_owner_away_settles_when_everyone_returns() {
     let _g = test_guard();
@@ -68489,6 +68726,7 @@ async fn post_t18_file(
             voice,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -68834,6 +69072,5308 @@ async fn t15_a_rejoin_without_a_clock_lead_signs_the_0140_ask() {
     assert!(wait_until(15, async || m.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await, "M counts J again");
     assert!(wait_until(20, async || o.mls_members(&server_id).await.contains(&jd)).await, "J's leaf is committed again");
     assert!(wait_until(15, async || m.mls_members(&server_id).await.contains(&jd)).await, "M holds J's leaf");
+}
+
+// a15-ar41
+/// `w3c1_cut_server_by` with J as the owner, also seeded as a friend of `k_tag`, so a
+/// third identity can join later.
+async fn ar41_server(tags: [u8; 7], k_tag: u8) -> W3c1Cut {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag] = tags;
+    let master = tag_kp(m_tag);
+    let m_id = master.peer_id();
+    let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    let (j_master, k_master) = (tag_kp(j_tag).peer_id(), tag_kp(k_tag).peer_id());
+    // Part C off: the owner's first checkpoint, whenever a witness lands, would fold the
+    // retires these tests read from the log into its base, and its cut clock (section 13
+    // rule 3) would admit the laptop's posts whatever the window says.
+    early_off(&j_master, true);
+    super::resolver::seed_self(&m_id, &[d1_id.clone(), d2_id.clone()]);
+    let mut roster = crate::identity::roster::Roster::genesis(&master, &tag_kp(r_tag), &tag_kp(d1_tag), super::roster_book::now_ms());
+    roster.add_vouch(crate::identity::roster::sign_vouch(&tag_kp(d1_tag), &m_id, &roster.base(), &d2_id));
+    roster.add_consent(crate::identity::roster::sign_consent(&tag_kp(d2_tag), &m_id));
+    let d1 = spawn_node_seeded(&relay, m_tag, d1_tag, &[&j_master], Some(roster.clone())).await;
+    sleep_ms(1500).await;
+    let d2 = spawn_node_seeded(&relay, m_tag, d2_tag, &[&j_master], Some(roster)).await;
+    sleep_ms(1500).await;
+    super::resolver::seed_self(&j_master, &[tag_kp(jd_tag).peer_id()]);
+    let j_roster = crate::identity::roster::Roster::genesis(&tag_kp(j_tag), &tag_kp(jr_tag), &tag_kp(jd_tag), super::roster_book::now_ms());
+    let mut j = spawn_node_seeded(&relay, j_tag, jd_tag, &[&m_id, &k_master], Some(j_roster)).await;
+    expect_siblings_ready(&relay, &d1, &d2, 15).await;
+    expect_dm_pair_ready(&relay, &d1, &j, 15).await;
+    expect_dm_pair_ready(&relay, &d2, &j, 15).await;
+    let server_id = ar41_new_server(&mut j, &[&d1, &d2], "Cut").await;
+    W3c1Cut { relay, master, d1, d2, j, server_id, _tmp: global_tmp }
+}
+
+/// A server `owner` founds with the cut in force, `members` joined.
+async fn ar41_new_server(owner: &mut TestNode, members: &[&TestNode], name: &str) -> String {
+    let server_id = create_server_and_wait(owner, name).await;
+    assert!(owner.live_server_state(&server_id).await.is_some_and(|s| s.cut), "the cut is in force");
+    for n in members {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+            .await
+            .unwrap();
+        let joiner = n.master_id.clone();
+        assert!(
+            wait_until(30, async || n.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&joiner) && s.cut)).await,
+            "{} holds {name}, cut in force",
+            n.device_id,
+        );
+    }
+    server_id
+}
+
+/// A post of `master` in `cid` dated `ts`, proven by device `dev_tag`, as a sync item.
+fn ar41_item(master: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, dev_tag: u8) -> super::types::SyncMessageItem {
+    use base64::Engine as _;
+    let m_id = master.peer_id();
+    let pk = base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf());
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
+    let (sig, pk) = super::crypto_handler::sign_message_versioned(master, &pk, "ch", &format!("{sid}:{cid}"), &m_id, ts, &x, mid);
+    let mut it: super::types::SyncMessageItem =
+        serde_json::from_value(serde_json::json!({ "s": m_id, "t": mid, "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk })).unwrap();
+    it.dev = super::post_proof::sign(&tag_kp(dev_tag), &super::post_proof::Version { sid, cid, sender: &m_id, ts, edited_at: None, text: mid, x: &x });
+    it
+}
+
+/// The retired laptop's post `mid`, made while it counted, held by the owner `j` alone
+/// (signed and proven as it would arrive), so the remover never holds it. Planted: an
+/// unasked sync page is dropped by the asked set.
+fn ar41_post_only_to(j: &TestNode, master: &NativeKeypair, sid: &str, cid: &str, mid: &str, dev_tag: u8) -> i64 {
+    let ts = super::types::now_ms();
+    let it = ar41_item(master, sid, cid, mid, ts, dev_tag);
+    let store = j.store();
+    let n = store
+        .insert_channel_message(sid, cid, &it.s, &it.t, false, ts, it.sig.as_deref(), it.pk.as_deref(), Some(mid), None, None, it.order_us, None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    assert_eq!(n, 1, "the owner holds {mid}");
+    store.set_channel_post_proof(mid, it.dev.as_deref().expect("proof")).unwrap();
+    ts
+}
+
+/// Retire `d1` from `d2` and wait until `j` holds the removal in each of `sids`.
+async fn ar41_retire(d2: &TestNode, j: &TestNode, sids: &[&str], m_id: &str, d1_id: &str) {
+    d2.cmd_tx
+        .send(NodeCommand::RevokeDevice { device_peer_id: d1_id.into(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false })
+        .await
+        .unwrap();
+    for sid in sids {
+        assert!(
+            wait_until(30, async || j.live_server_state(sid).await.is_some_and(|s| !s.authority.counts(m_id, d1_id))).await,
+            "the owner holds the removal in {sid}",
+        );
+    }
+}
+
+/// The newest post window `m_id`'s retires of `d1_id` carry in `s`.
+fn ar41_window(s: &ServerState, m_id: &str, d1_id: &str) -> Option<i64> {
+    s.op_log
+        .iter()
+        .filter_map(|o| match &o.payload {
+            crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if o.author == m_id && device == d1_id => *posts_until_ms,
+            _ => None,
+        })
+        .max()
+}
+
+/// AR-41 (0.15): a retire's post window is the later of the newest post the remover holds
+/// and the removal time. A sibling holding rows and no history mark, yet missing a post of
+/// the retired laptop (back from away, a catch-up not finished), keeps that post counting,
+/// so a member joining afterwards still backfills it; nothing dated after the removal counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_returning_sibling_missing_rows_retires_with_the_removal_time() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag, k_tag] = [52u8, 53, 54, 55, 56, 57, 58, 59];
+    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = ar41_server([m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag], k_tag).await;
+    let (m_id, d1_id, d2_id) = (master.peer_id(), tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    let general = general_channel_of(&server_id);
+    w3c1h_post(&d2, &[&j], &server_id, &general, "ar41a-own", &d2_id).await;
+    let early = ar41_post_only_to(&j, &master, &server_id, &general, "ar41a-early", d1_tag);
+    // The 0.15 join leaves d2 a hole until a second identity confirms its start; a sibling
+    // back from away whose hole has closed holds rows and no mark, the case modelled here.
+    d2.store().close_channel_hole(&server_id, &general).unwrap();
+    assert!(!d2.store().channel_message_exists("ar41a-early"), "precondition: the remover lacks the laptop's post");
+    assert_eq!(
+        d2.store().channel_held_from(&server_id, &general),
+        None,
+        "precondition: no mark says it lacks a row (arm {:?})",
+        d2.store().held_arm(&server_id, &general).ok().flatten().map(|(at, _)| at),
+    );
+
+    let before = super::types::now_ms();
+    ar41_retire(&d2, &j, &[&server_id], &m_id, &d1_id).await;
+    let after = super::types::now_ms();
+    let allowed = async |ts: i64| j.live_server_state(&server_id).await.is_some_and(|s| s.post_allowed(&m_id, Some(&d1_id), ts));
+    assert!(wait_until(15, async || allowed(early).await).await, "the retire's window reaches the laptop's post the remover lacks");
+    let window = j.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)).expect("the retire's window");
+    assert!((before..=after).contains(&window), "the window is the removal time: {before} <= {window} <= {after}");
+    assert!(!allowed(after + 1).await, "nothing the laptop dates after the removal counts");
+    drop(d1);
+
+    let k_master = tag_kp(k_tag).peer_id();
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&j.master_id]).await;
+    expect_dm_pair_ready(&relay, &k, &j, 15).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master))).await, "K joins");
+    assert!(wait_until(60, async || k.store().channel_message_exists("ar41a-own")).await, "K backfills the channel");
+    assert!(
+        wait_until(60, async || k.store().channel_message_exists("ar41a-early")).await,
+        "K backfills the retired laptop's earlier post the remover never held",
+    );
+    drop(d2);
+}
+
+/// AR-41: a sibling holding the laptop's post still writes the removal time (the later
+/// date), and nothing dated after it counts. A round that heard one identity mints again
+/// when a second identity's round ends, with the same removal time: it writes a window only
+/// past what the first mint wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_retire_and_its_late_mint_write_the_removal_time() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag, k_tag] = [108u8, 116, 119, 98, 115, 117, 118, 99];
+    let W3c1Cut { relay, master, d1, d2, j, server_id, _tmp } = ar41_server([m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag], k_tag).await;
+    let (m_id, d1_id) = (master.peer_id(), tag_kp(d1_tag).peer_id());
+    let general = general_channel_of(&server_id);
+    let k_master = tag_kp(k_tag).peer_id();
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&j.master_id]).await;
+    expect_dm_pair_ready(&relay, &k, &j, 15).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master))).await, "K joins");
+    w3c1h_post(&d1, &[&j, &d2], &server_id, &general, "ar41b-post", &d1_id).await;
+    let newest = d2.store().newest_post_of_device(&server_id, &m_id, &d1_id).expect("the remover holds the laptop's post");
+
+    // K is away for the retire, so its round hears J alone.
+    k.crdt_committed().await;
+    relay.set_online(&k.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&k.device_id)).await, "K is away");
+    let before = super::types::now_ms();
+    ar41_retire(&d2, &j, &[&server_id], &m_id, &d1_id).await;
+    let after = super::types::now_ms();
+    let allowed = async |ts: i64| j.live_server_state(&server_id).await.is_some_and(|s| s.post_allowed(&m_id, Some(&d1_id), ts));
+    assert!(wait_until(15, async || j.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)).is_some_and(|w| w >= before)).await, "the removal time");
+    let window = j.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)).expect("the retire's window");
+    assert!(newest < before && (before..=after).contains(&window), "the later of the post {newest} and the removal: {before} <= {window} <= {after}");
+    assert!(allowed(newest).await && allowed(window).await, "the laptop's posts until the removal count");
+    assert!(!allowed(after + 1).await, "nothing it dates after the removal counts");
+
+    // A later date the remover now holds for the laptop (planted: the gate would refuse
+    // such a post live), so the late mint has a window to write past the first one.
+    let later = after + 1;
+    let x = super::crypto_handler::SignedExtras { mid: Some("ar41b-later"), reply_to: None, file_id: None, order_us: Some(later * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
+    let dev = super::post_proof::sign(&tag_kp(d1_tag), &super::post_proof::Version { sid: &server_id, cid: &general, sender: &m_id, ts: later, edited_at: None, text: "ar41b-later", x: &x }).expect("proof");
+    d2.store()
+        .insert_channel_message(&server_id, &general, &m_id, "ar41b-later", false, later, None, None, Some("ar41b-later"), None, None, Some(later * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    d2.store().set_channel_post_proof("ar41b-later", &dev).unwrap();
+
+    // K comes back: the remover's round with it is a second identity's, so it mints again.
+    let k = restart_node(&relay, k, k_tag, k_tag).await;
+    assert!(
+        wait_until(40, async || d2.live_server_state(&server_id).await.and_then(|s| ar41_window(&s, &m_id, &d1_id)) == Some(later)).await,
+        "the late mint writes the later date",
+    );
+    let state = d2.live_server_state(&server_id).await.expect("the remover holds the server");
+    let mut windows: Vec<i64> = state
+        .op_log
+        .iter()
+        .filter_map(|o| match &o.payload {
+            crate::crdt::operations::CrdtPayload::DeviceRetired { device, posts_until_ms, .. } if o.author == m_id && *device == d1_id => *posts_until_ms,
+            _ => None,
+        })
+        .collect();
+    windows.sort_unstable();
+    windows.dedup();
+    assert_eq!(windows, vec![window, later], "the first mint at the removal time, the late one at the later date");
+    drop((d1, k));
+}
+
+// a15-kick
+
+/// The kicked member's last closer, as the owner's fold holds it.
+async fn a15_kick_closer(o: &TestNode, server_id: &str, master: &str) -> Option<crate::crdt::hlc::HlcTimestamp> {
+    o.live_server_state(server_id).await.and_then(|s| s.left_by(master).cloned())
+}
+
+/// The ask of the newest admission of `master` in `node`'s log.
+async fn a15_kick_admitting_ask(node: &TestNode, server_id: &str, master: &str) -> Option<crate::crdt::operations::JoinAsk> {
+    node.live_server_state(server_id).await.and_then(|s| {
+        s.op_log.iter().rev().find_map(|op| match &op.payload {
+            crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, ask: Some(ask), .. } if peer_id == master => Some(ask.clone()),
+            _ => None,
+        })
+    })
+}
+
+/// a15-kick (the HOL-SEC-207 residual): members fold a kick like a leave, so a kicked
+/// member's rejoin must be newer than the kick. Here the kicker's clock runs 120 s ahead
+/// of J's: J's device notes the removal as it tears the server down, stamps its ask past
+/// it and names it, and the owner admits it at once (live gate and fold). Before, J asked
+/// at its own wall clock, behind the kick, and was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_kicked_member_rejoins_behind_the_kickers_clock() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 142, 143, 144).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let ahead = 120_000u64;
+    let renamed = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "From ahead".into() },
+        ahead, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[renamed])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.name() == "From ahead")).await,
+        "precondition: the owner's clock witnessed the op from ahead",
+    );
+    let jm = j.master_id.clone();
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick and drops the server",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.expect("the owner holds J's removal");
+    assert!(kick.physical_ms > crate::crdt::hlc::wall_clock_ms() + ahead / 2, "precondition: the kick is stamped ahead of J's wall clock");
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "a kicked member's honest rejoin was refused because the kicker's clock ran ahead",
+    );
+    let ask = a15_kick_admitting_ask(&o, &server_id, &jm).await.expect("the rejoin's admission carries J's ask");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the rejoin after a kick is no 0.14.0 ask");
+    assert!(ask.at > kick.physical_ms as i64, "the rejoin is stamped past the kick");
+    assert!(expect_joined(&mut j, &server_id, 20).await, "J completes its rejoin");
+}
+
+/// a15-kick (reviewer test `review207_a_first_join_spare_after_a_kick`): a member holding
+/// a spare of J's FIRST join's ask (a re-ask made before the kick, naming no leave) authors
+/// J's admission on it after the owner kicked J. The owner's fold refuses it; the same
+/// member's admission on an ask J made after the kick, naming it, lands on the same path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_member_readmits_no_kicked_member_on_a_spare_ask() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 145, 146, 150).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let jm = j.master_id.clone();
+    let key = invite_key(&server_id);
+    let spare_at = super::types::now_ms();
+    let spare = crate::crdt::operations::JoinAsk::sign_rejoin(&server_id, spare_at, key.as_deref(), None, spare_at, &j.master_kp).unwrap();
+    assert!(spare.follows.is_none(), "precondition: a first join's ask names nothing");
+
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || a15_kick_closer(&o, &server_id, &jm).await.is_some()).await,
+        "precondition: the owner kicked J",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.unwrap();
+    assert!(spare_at <= kick.physical_ms as i64, "precondition: the spare was made before the kick");
+
+    let admit = |ask| crate::crdt::operations::CrdtPayload::MemberAdded {
+        peer_id: jm.clone(), display_name: "j".into(), follow: None, ask: Some(ask),
+    };
+    let past = (kick.physical_ms + 1_000).saturating_sub(crate::crdt::hlc::wall_clock_ms());
+    let readmit = forge_crdt_op(&server_id, &m.master_id, admit(spare), past, Some(&m.master_kp));
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[readmit])).await;
+    // The control follows on the same path, so once it lands the spare was judged first:
+    // had the spare re-admitted J, the control would only repeat that span.
+    let after_at = (kick.physical_ms as i64 + 1).max(super::types::now_ms());
+    let after = crate::crdt::operations::JoinAsk::sign_rejoin(&server_id, after_at, key.as_deref(), Some(&kick), after_at, &j.master_kp).unwrap();
+    let control = forge_crdt_op(&server_id, &m.master_id, admit(after), past + 1_000, Some(&m.master_kp));
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[control])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "control: an ask made after the kick is admitted on the same path",
+    );
+    let opened_by = o.live_server_state(&server_id).await
+        .and_then(|s| s.member_record.get(&jm).and_then(|spans| spans.last()).map(|span| span.asked_at));
+    assert_eq!(opened_by, Some(after_at), "a member re-admitted a kicked member on a spare ask made before the kick");
+}
+
+/// a15-kick (the HOL-SEC-207 restart residual): a rejoin after a kick from a clock 120 s
+/// ahead, cut short by a restart, is restored with a copy that names the kick for the live
+/// gate and an ask still stamped past it (a 0.14.0 ask while 0.14.x interop lasts).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_rejoin_restored_after_a_restart_names_its_kick() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const J: u8 = 151;
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 147, 148, J).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let ahead = 120_000u64;
+    let renamed = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "From ahead".into() },
+        ahead, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[renamed])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.name() == "From ahead")).await,
+        "precondition: the owner's clock witnessed the op from ahead",
+    );
+    let jm = j.master_id.clone();
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick and drops the server",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.expect("the owner holds J's removal");
+    assert!(kick.physical_ms > crate::crdt::hlc::wall_clock_ms() + ahead / 2, "precondition: the kick is stamped ahead of J's wall clock");
+    assert!(
+        wait_until(15, async || relay.topic_registered(&server_id, super::types::JOIN_TOPIC)).await,
+        "the owner registers the join ring before it goes dark",
+    );
+    go_offline(&relay, &o, &server_id).await;
+    go_offline(&relay, &m, &server_id).await;
+
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(wait_until(10, async || !j.pending_joins().is_empty()).await, "the rejoin is persisted at once");
+    assert_eq!(ring_requests_from(&relay, &server_id, &j.device_id), 0, "it parks only once its live window ends");
+    let j = restart_node(&relay, j, J, J).await;
+    expect_ring_request(&relay, &server_id, &j.device_id, 1).await;
+    let copy = join_ring(&relay, &server_id).into_iter().find_map(|(from, msg)| match msg {
+        super::types::HavenMessage::ServerJoinRequest { ask, follows_leave, .. } if from == j.device_id => Some((ask, follows_leave)),
+        _ => None,
+    });
+    let (ask, follows_leave) = copy.expect("J's parked copy");
+    assert_eq!(follows_leave, Some(kick.clone()), "the restored copy names the kick for the live gate");
+    let ask = ask.expect("the restored copy carries J's ask");
+    assert!(ask.verifies(&server_id, &jm));
+    assert!(ask.at > kick.physical_ms as i64, "the ask restored after a restart is not stamped past the kick");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the restored ask after a kick is no 0.14.0 ask");
+}
+
+/// a15-kick: a member kicked while away learns the kick from catch-up sync on its return
+/// (HOL-SEC-114), notes it as it drops the server, and its rejoin names the kick and is
+/// stamped past it though the kicker's clock ran 120 s ahead of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_member_kicked_while_away_rejoins_behind_the_kickers_clock() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 152, 153, 154).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let ahead = 120_000u64;
+    let renamed = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "From ahead".into() },
+        ahead, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, &[renamed])).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.name() == "From ahead")).await,
+        "precondition: the owner's clock witnessed the op from ahead",
+    );
+    let jm = j.master_id.clone();
+    go_offline(&relay, &j, &server_id).await;
+    o.cmd_tx.send(NodeCommand::KickMember { server_id: server_id.clone(), peer_id: jm.clone() }).await.unwrap();
+    assert!(
+        wait_until(15, async || a15_kick_closer(&o, &server_id, &jm).await.is_some()).await,
+        "precondition: the owner kicked J",
+    );
+    let kick = a15_kick_closer(&o, &server_id, &jm).await.unwrap();
+    // Only catch-up sync may deliver: nothing the relay kept for the absent device.
+    relay.expire_mailbox(&j.device_id);
+    relay.set_online(&j.device_id, true);
+    assert!(
+        wait_until(30, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J learns the kick on its return and drops the server",
+    );
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "a member kicked while away was refused its rejoin behind the kicker's clock",
+    );
+    let ask = a15_kick_admitting_ask(&o, &server_id, &jm).await.expect("the rejoin's admission carries J's ask");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the rejoin after a kick is no 0.14.0 ask");
+    assert!(ask.at > kick.physical_ms as i64, "the rejoin is stamped past the kick");
+}
+
+/// a15-kick: a removal that reaches the kicked device only inside the server's MLS group
+/// (a member relaying the kicker's signed op) takes the MLS teardown, which notes the kick
+/// too, so the rejoin names it and is stamped past it though the kick ran 120 s ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_kick_heard_over_mls_is_noted_for_the_rejoin() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 155, 156, 157).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    assert!(
+        wait_until(30, async || {
+            let (me, je) = (m.mls_epoch(&server_id).await, j.mls_epoch(&server_id).await);
+            me.is_some() && me == je && m.mls_members(&server_id).await.contains(&j.device_id)
+        })
+        .await,
+        "precondition: M and J share the server group",
+    );
+    let jm = j.master_id.clone();
+    let removal = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: jm.clone(), seen: None },
+        120_000, Some(&o.master_kp),
+    );
+    mls_envelope_as(&m, &server_id, super::types::MessageEnvelope::CrdtOp {
+        sid: server_id.clone(), op_json: serde_json::to_string(&removal).unwrap(),
+    })
+    .await;
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick over MLS and drops the server",
+    );
+    assert!(
+        wait_until(15, async || a15_kick_closer(&o, &server_id, &jm).await == Some(removal.hlc.clone())).await,
+        "precondition: the owner folds the same removal",
+    );
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm))).await,
+        "a member kicked over MLS was refused its rejoin behind the kicker's clock",
+    );
+    let ask = a15_kick_admitting_ask(&o, &server_id, &jm).await.expect("the rejoin's admission carries J's ask");
+    // Interop: a kick is not named in the signed ask (0.14.0 reads only ask2/ask1); it comes
+    // back with the first release that drops 0.14.x interop (a15-kick option A).
+    assert!(ask.follows.is_none() && ask.reads_as_0140(&server_id, &jm), "the rejoin after a kick is no 0.14.0 ask");
+    assert!(ask.at > removal.hlc.physical_ms as i64, "the rejoin is stamped past the kick");
+}
+
+/// a15-kick fix round: a kick only J heard (the owner and M never did) leaves J's leave
+/// book holding the kick op. J's rejoin is answered by the owner's stale membership; the
+/// join folds the kick in, so it does not complete on the membership the kick ended and
+/// the book keeps the kick. Once the owner holds the kick, J's next ask is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_membership_from_before_the_kick_answers_no_rejoin() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut j, server_id) = owner_member_and_joiner(&relay, 158, 159, 160).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(expect_joined(&mut j, &server_id, 20).await, "precondition: J joins");
+    let jm = j.master_id.clone();
+    let kick = forge_crdt_op(
+        &server_id, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: jm.clone(), seen: None },
+        0, Some(&o.master_kp),
+    );
+    send_as(&relay, &server_id, &o, &j, sync_response(&server_id, std::slice::from_ref(&kick))).await;
+    assert!(
+        wait_until(15, async || j.live_server_state(&server_id).await.is_none()).await,
+        "precondition: J hears the kick and drops the server",
+    );
+    assert!(wait_until(10, async || t14_book_holds(&j, "left", &server_id)).await, "precondition: J notes the kick");
+    assert!(
+        o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm)),
+        "precondition: the owner never heard the kick",
+    );
+
+    drain_events(&mut j);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    let joined = wait_event(&mut j, std::time::Duration::from_secs(12), |ev| {
+        matches!(ev, NetworkEvent::ServerJoined { server_id: s, .. } if *s == server_id)
+    })
+    .await;
+    assert!(!joined, "J's rejoin completed on a membership from before its kick");
+    assert!(t14_book_holds(&j, "left", &server_id), "a membership from before the kick dropped J's note of it");
+
+    send_as(&relay, &server_id, &m, &o, sync_response(&server_id, std::slice::from_ref(&kick))).await;
+    assert!(
+        wait_until(10, async || {
+            o.live_server_state(&server_id).await
+                .is_some_and(|s| s.member_record.get(&jm).and_then(|r| r.first()).is_some_and(|span| span.until_ms != u64::MAX))
+        })
+        .await,
+        "precondition: the owner folds the kick",
+    );
+    // The person asks again ("Request again" on the pending tile).
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_until(40, async || {
+            o.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&jm) && s.member_record.get(&jm).is_some_and(|r| r.len() >= 2))
+        })
+        .await,
+        "control: once the owner holds the kick, J's next ask is admitted",
+    );
+    assert!(expect_joined(&mut j, &server_id, 20).await, "control: J completes its rejoin");
+}
+
+/// a15-kick re-review: a kick only sibling C heard (the owner and sibling B never did)
+/// leaves C's book holding it. B announces the server to C; the owner's stale membership
+/// answers C's sibling join, and folding the kick shows us out. A removal says nothing of a
+/// rejoin B may have made after it, so C's join waits on instead of ending as for a leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_kick_a_kick_ends_no_join_a_sibling_announced() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 161;
+    const M: u8 = 162;
+    const B: u8 = 163;
+    const C: u8 = 164;
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M)).peer_id();
+    let b_dev = NativeKeypair::from_secret_bytes(&seed_bytes(B)).peer_id();
+    let c_dev = NativeKeypair::from_secret_bytes(&seed_bytes(C)).peer_id();
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    let mut o = spawn_node_with_friends(&relay, O, O, &[]).await;
+    let mut b = spawn_node_with_friends(&relay, M, B, &[]).await;
+    // Spawn stagger (see `session_server_pair`; counted in BUDGET_MS).
+    sleep_ms(1500).await;
+    let mut c = spawn_node_with_friends(&relay, M, C, &[]).await;
+    expect_siblings_counted(&[&b, &c], &m_master, &[&b_dev, &c_dev], 20).await;
+    expect_olm_confirmed(&b, &c, 20).await;
+    let sid = create_server_and_wait(&mut o, "Kicked sibling").await;
+    b.cmd_tx.send(g1_join_cmd(&sid)).await.unwrap();
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(10), |ev| {
+            matches!(ev, NetworkEvent::ServerJoined { server_id: s, .. } if *s == sid)
+        })
+        .await,
+        "B never joined",
+    );
+    assert!(
+        wait_until(10, async || c.live_server_state(&sid).await.is_some_and(|s| s.is_member(&m_master))).await,
+        "precondition: C holds the server",
+    );
+
+    let kick = forge_crdt_op(
+        &sid, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: m_master.clone(), seen: None },
+        0, Some(&o.master_kp),
+    );
+    send_as(&relay, &sid, &o, &c, sync_response(&sid, std::slice::from_ref(&kick))).await;
+    assert!(wait_until(15, async || g13_dropped(&c, &sid).await).await, "precondition: C hears the kick and drops the server");
+    assert!(wait_until(10, async || t14_book_holds(&c, "left", &sid)).await, "precondition: C notes the kick");
+    assert!(
+        o.live_server_state(&sid).await.is_some_and(|s| s.is_member(&m_master)),
+        "precondition: the owner never heard the kick",
+    );
+
+    drain_events(&mut c);
+    let announce = super::types::HavenMessage::SiblingServerAnnounce {
+        server_id: sid.clone(),
+        owner: Some(o.master_id.clone()),
+        join_key: invite_key(&sid),
+        fresh: true,
+    };
+    carry_as(&b, &c, announce).await;
+    let joined = wait_event(&mut c, std::time::Duration::from_secs(12), |ev| {
+        matches!(ev, NetworkEvent::ServerJoined { server_id: s, .. } if *s == sid)
+    })
+    .await;
+    assert!(!joined, "C joined on a membership from before its kick");
+    assert!(relay.room_devices(&sid).contains(&c.device_id), "a kick ended the join a sibling announced");
+    assert!(t14_book_holds(&c, "left", &sid), "C dropped its note of the kick");
+}
+
+
+// a15-leader
+
+/// The admin of a server, first by standing with the owner away, comes back updated
+/// with its leaf still from before the tally beside a member whose leaf declares it.
+/// Every online bound leaf stands whatever it declares, so the admin leads: it
+/// refreshes its own leaf as committer (nobody repairs it) and seats the next joiner
+/// itself. Under 0.14 the declaring member kept it out and repaired it instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_an_admin_back_with_a_leaf_from_before_the_tally_leads() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (mut nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243, 244], "Stale admin", 3, &[1], &[(1, "admin")]).await;
+    let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
+    let (t, x) = (&ids[1], &ids[2]);
+    relay.set_online(t, false);
+    assert!(wait_until(15, async || !nodes[2].sees_peer(t).await).await, "the admin away");
+    g13w3_owner_away(&relay, &nodes[0], &[&nodes[2]]).await;
+    assert_eq!(nodes[2].mls_undeclared(&sid).await, Some(vec![t.clone()]), "precondition: only the admin's leaf is old");
+
+    knobs.clear(G13w3Knob::OldLeaf, t);
+    relay.start_wiretap();
+    relay.set_online(t, true);
+    assert!(wait_until(30, async || nodes[1].sees_peer(x).await && nodes[2].sees_peer(t).await).await, "the admin back");
+    assert!(
+        wait_until(40, async || nodes[2].mls_undeclared(&sid).await.is_some_and(|v| v.is_empty())).await,
+        "the admin's leaf never declared: {:?}",
+        nodes[2].mls_undeclared(&sid).await,
+    );
+    assert_eq!(t16_welcomes_to(&relay, t), 0, "the admin was repaired instead of leading");
+    assert!(mls_commits_from(&relay, t) >= 1, "the admin refreshed its own leaf");
+
+    join_and_wait(&mut nodes[3], &sid).await;
+    let j = ids[3].clone();
+    expect_mls_leaf(&nodes[2], &sid, &j, 60).await;
+    assert!(quiet_agreed_group(&[&nodes[1], &nodes[2], &nodes[3]], &sid, 30).await.is_some(), "one group");
+    let welcomed_by = |from: &str| relay.wiretap().frames.iter().filter(|f| f.kind() == "mls_welcome" && f.to.as_deref() == Some(j.as_str()) && f.from == from).count();
+    assert!(welcomed_by(t) >= 1 && welcomed_by(x) == 0, "the joiner's Welcome: admin {} member {}", welcomed_by(t), welcomed_by(x));
+    drop(nodes);
+}
+/// The heal of a same-epoch fork after it: one group again, its SFrame key the same on
+/// every node, and a fresh post from each node read by every other one.
+async fn a15_after_the_heal(nodes: &[&TestNode], sid: &str, tag: &str) {
+    let general = general_channel_of(sid);
+    let keys = {
+        let mut v = Vec::new();
+        for n in nodes {
+            v.push(n.mls_sframe_key(sid).await);
+        }
+        v
+    };
+    assert!(keys[0].is_some() && keys.iter().all(|k| *k == keys[0]), "one voice key on every node: {keys:?}");
+    for (i, n) in nodes.iter().enumerate() {
+        g13s3_post(n, sid, &format!("{tag}-after-{i}")).await;
+    }
+    for (i, _) in nodes.iter().enumerate() {
+        let text = format!("{tag}-after-{i}");
+        for (j, reader) in nodes.iter().enumerate().filter(|(j, _)| *j != i) {
+            assert!(
+                wait_until(20, async || reader.channel_messages(sid, &general).iter().any(|m| m.text == text)).await,
+                "node {j} never read node {i}'s post after the heal",
+            );
+        }
+    }
+}
+
+/// Vitalik's field case (server 6ae8032a, Nov 18): the owner's desktop and one member's
+/// phone online, two members gone for good, every leaf from 0.12.2. Each of the two
+/// upgraded and refreshed its own leaf while the other was away, so they sat on two
+/// copies of one epoch, each tree showing only its own leaf declaring the tally: posts
+/// failed to decrypt both ways and voice was dead. The member's election names the owner
+/// (every online bound leaf stands), the owner's copy stays and the member is repaired
+/// onto a later epoch that carries posts and the voice key both ways. A harness node has
+/// no device kind: a phone in the foreground commits and answers like a desktop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_the_6ae8032a_fork_heals() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[245, 246, 247, 248], "6ae8032a", 4, &[0, 1, 2, 3], &[]).await;
+    let (o, p, x, y) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
+    let voice = new_voice_channel(o, &[p, x, y], &sid).await;
+    let (start, _) = quiet_agreed_group(&[o, p, x, y], &sid, 30).await.expect("one group of 0.12.2 leaves");
+
+    // Two members leave for good.
+    for n in [x, y] {
+        relay.set_online(&n.device_id, false);
+    }
+    // The owner upgrades with the phone away and refreshes its own leaf.
+    relay.set_online(&p.device_id, false);
+    for gone in [x, y, p] {
+        assert!(wait_until(15, async || !o.sees_peer(&gone.device_id).await).await, "the owner alone");
+    }
+    knobs.clear(G13w3Knob::OldLeaf, &o.device_id);
+    assert!(wait_until(30, async || o.mls_epoch(&sid).await == Some(start + 1)).await, "the owner refreshed its leaf alone");
+    // The phone upgrades with the owner away and refreshes its own.
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&p.device_id, true);
+    assert!(wait_until(15, async || !p.sees_peer(&o.device_id).await).await, "the phone alone");
+    knobs.clear(G13w3Knob::OldLeaf, &p.device_id);
+    assert!(wait_until(30, async || p.mls_epoch(&sid).await == Some(start + 1)).await, "the phone refreshed its leaf alone");
+
+    // Read while the owner is still away: back together they may find the fork at once.
+    let owners_copy = o.mls_epoch_state(&sid).await;
+    assert!(owners_copy.as_ref().is_some_and(|(e, _)| *e == start + 1), "precondition: the owner at {start}+1");
+    assert_ne!(owners_copy, p.mls_epoch_state(&sid).await, "precondition: two copies of one epoch");
+    assert_ne!(o.mls_sframe_key(&sid).await, p.mls_sframe_key(&sid).await, "precondition: voice keys differ");
+    let old = |us: &TestNode| {
+        let mut v: Vec<String> = [o, p, x, y].iter().filter(|n| n.device_id != us.device_id).map(|n| n.device_id.clone()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(t16_sorted_undeclared(o, &sid).await, old(o), "precondition: the owner's tree shows only its own leaf declaring");
+    assert_eq!(t16_sorted_undeclared(p, &sid).await, old(p), "precondition: the phone's tree shows only its own leaf declaring");
+
+    relay.start_wiretap();
+    relay.set_online(&o.device_id, true);
+    assert!(wait_until(30, async || o.sees_peer(&p.device_id).await && p.sees_peer(&o.device_id).await).await, "both online");
+    for n in [o, p] {
+        n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+    }
+    let mut healed = None;
+    for k in 0..10 {
+        g13s3_post(o, &sid, &format!("a15f-o-{k}")).await;
+        g13s3_post(p, &sid, &format!("a15f-p-{k}")).await;
+        healed = quiet_agreed_group(&[o, p], &sid, 6).await;
+        if healed.is_some() {
+            break;
+        }
+    }
+    assert!(
+        healed.is_some(),
+        "one group again: o={:?} p={:?}, probes p->o {} o->p {}, kp_req o->p {} p->o {}",
+        o.mls_epoch_state(&sid).await,
+        p.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_kp_req"),
+    );
+    let healed = healed.unwrap();
+    assert!(healed.0 > start + 1, "a later epoch than the fork: {healed:?}");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "the owner's copy stays: nobody repairs the owner");
+    assert!(t16_welcomes_to(&relay, &p.device_id) >= 1, "the phone was repaired onto the owner's copy");
+    t16_stays_put(&relay, &[o, p], &sid, &healed).await;
+    a15_after_the_heal(&[o, p], &sid, "a15f").await;
+    drop(nodes);
+}
+
+/// A three-way fork with the owner away for good: owner O and member X leave, then
+/// members A, B and C, all on 0.12.2 leaves, each upgrade alone and refresh their own leaf
+/// at one epoch, so three copies sit at one epoch, each tree showing only its own leaf
+/// declaring. Back together, every copy names A (first by fold position) as authority and
+/// responder: B and C are repaired onto A's copy, nobody repairs A, and the three read
+/// each other's posts and share the voice key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_fork_heals_with_the_owner_away_for_good() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) =
+        g13w3_server(&relay, &mut knobs, &[249, 250, 251, 252, 253], "Owner away for good", 5, &[0, 1, 2, 3, 4], &[]).await;
+    let (o, a, b, c, x) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+    let voice = new_voice_channel(o, &[a, b, c, x], &sid).await;
+    let (start, _) = quiet_agreed_group(&[o, a, b, c, x], &sid, 30).await.expect("one group of 0.12.2 leaves");
+
+    for n in [o, x, b, c] {
+        relay.set_online(&n.device_id, false);
+    }
+    // Each member alone, in turn, upgrades and refreshes its own leaf.
+    let mut copies = Vec::new();
+    for (i, (n, others)) in [(a, [b, c]), (b, [a, c]), (c, [a, b])].into_iter().enumerate() {
+        if i > 0 {
+            relay.set_online(&n.device_id, true);
+        }
+        for gone in [o, x].into_iter().chain(others) {
+            assert!(wait_until(15, async || !n.sees_peer(&gone.device_id).await).await, "{} alone", n.device_id);
+        }
+        knobs.clear(G13w3Knob::OldLeaf, &n.device_id);
+        assert!(wait_until(30, async || n.mls_epoch(&sid).await == Some(start + 1)).await, "{} refreshed its leaf alone", n.device_id);
+        copies.push(n.mls_epoch_state(&sid).await);
+        relay.set_online(&n.device_id, false);
+    }
+    assert!(copies[0] != copies[1] && copies[1] != copies[2] && copies[0] != copies[2], "precondition: three copies of one epoch");
+
+    relay.start_wiretap();
+    for n in [a, b, c] {
+        relay.set_online(&n.device_id, true);
+    }
+    assert!(
+        wait_until(30, async || a.sees_peer(&b.device_id).await && a.sees_peer(&c.device_id).await && b.sees_peer(&c.device_id).await).await,
+        "A, B and C together",
+    );
+    for n in [a, b, c] {
+        n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+    }
+    let mut healed = None;
+    for k in 0..12 {
+        for n in [a, b, c] {
+            g13s3_post(n, &sid, &format!("a15g-{}-{k}", &n.device_id[n.device_id.len() - 4..])).await;
+        }
+        healed = quiet_agreed_group(&[a, b, c], &sid, 8).await;
+        if healed.is_some() {
+            break;
+        }
+    }
+    assert!(
+        healed.is_some(),
+        "one group without the owner: a={:?} b={:?} c={:?}, probes b->a {} c->a {} a->b {} a->c {}, (welcomes, commits) {:?}",
+        a.mls_epoch_state(&sid).await,
+        b.mls_epoch_state(&sid).await,
+        c.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &c.device_id, &a.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &b.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &c.device_id, "mls_epoch_probe"),
+        t16_mls_traffic(&relay),
+    );
+    let healed = healed.unwrap();
+    assert!(healed.0 > start + 1, "a later epoch than the fork: {healed:?}");
+    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's copy stays: nobody repairs the leader");
+    assert!(
+        t16_welcomes_to(&relay, &b.device_id) >= 1 && t16_welcomes_to(&relay, &c.device_id) >= 1,
+        "B and C were repaired onto A's copy",
+    );
+    t16_stays_put(&relay, &[a, b, c], &sid, &healed).await;
+    a15_after_the_heal(&[a, b, c], &sid, "a15g").await;
+    drop(nodes);
+}
+
+/// HOL-SEC-209: in a healthy group the owner leads and its catch-up responder is the
+/// next member by standing. That responder asking for the owner's KeyPackage with no
+/// probe or hint of the owner's before it is no repair the owner asked for: the owner
+/// hands it nothing, so no member can Welcome the leader into a copy of its own making.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_the_responder_never_repairs_the_leader_unasked() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Unasked repair", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let group = quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    relay.start_wiretap();
+    send_as(&relay, &sid, r, o, super::types::HavenMessage::MlsKeyPackageRequest { view: None, server_id: sid.clone(), channel_id: None }).await;
+    let answered = wait_until(10, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await;
+    assert!(!answered, "the owner handed its responder a KeyPackage it never asked to be repaired with");
+    assert_eq!(o.mls_epoch_state(&sid).await, Some(group), "the owner's group never moved");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "nobody Welcomed the owner");
+    drop(nodes);
+}
+
+/// HOL-SEC-209, the other side, for a 0.14 responder (its request states no copy of the
+/// group): the owner probes its catch-up responder (here at a voice join), and within the
+/// window that responder's request for the owner's KeyPackage is answered, so a leader
+/// that is behind is still repaired by a 0.14 member it asked. The window is all a 0.14
+/// request is judged by (the residual of HOL-SEC-209).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_0_14_responder_repairs_the_leader_right_after_its_probe() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Asked repair", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[r, m], &sid).await;
+    quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    relay.start_wiretap();
+    o.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice }).await.unwrap();
+    assert!(
+        wait_until(15, async || g13w3_required_probes(&relay, &o.device_id, &r.device_id) >= 1).await,
+        "the owner probed its responder",
+    );
+    send_as(&relay, &sid, r, o, super::types::HavenMessage::MlsKeyPackageRequest { view: None, server_id: sid.clone(), channel_id: None }).await;
+    assert!(
+        wait_until(15, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await,
+        "the owner refused the responder it had just probed",
+    );
+    drop(nodes);
+}
+
+// a15-leader fix round (HOL-SEC-209 stated copy, mixed 0.14/0.15 groups)
+
+/// The request a member sends for `to`'s KeyPackage, stating `from`'s copy of the group.
+async fn a15_stated_request(from: &TestNode, sid: &str, epoch_bump: u64) -> super::types::HavenMessage {
+    let (epoch, epoch_auth) = from.mls_epoch_state(sid).await.expect("the requester holds the group");
+    super::types::HavenMessage::MlsKeyPackageRequest {
+        server_id: sid.to_string(),
+        channel_id: None,
+        view: Some(super::types::EpochView { epoch: epoch + epoch_bump, epoch_auth, standing: true }),
+    }
+}
+
+/// HOL-SEC-209: the owner probes its catch-up responder at a routine voice join, which
+/// opens the responder's window, yet the responder's request stating the very copy the
+/// owner holds gets no KeyPackage: nothing in it says the owner needs a repair. A request
+/// claiming a later epoch is still answered inside the window (the claim cannot be checked;
+/// a leader that really is behind must be repaired).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_routine_probe_lets_no_responder_take_the_leaders_key_package() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Routine probe", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[r, m], &sid).await;
+    let group = quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    relay.start_wiretap();
+    o.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice }).await.unwrap();
+    assert!(
+        wait_until(15, async || g13w3_required_probes(&relay, &o.device_id, &r.device_id) >= 1).await,
+        "the owner probed its responder",
+    );
+    send_as(&relay, &sid, r, o, a15_stated_request(r, &sid, 0).await).await;
+    let answered = wait_until(10, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await;
+    assert!(!answered, "the owner handed its responder a KeyPackage on a request stating the owner's own copy");
+    assert_eq!(o.mls_epoch_state(&sid).await, Some(group), "the owner's group never moved");
+    send_as(&relay, &sid, r, o, a15_stated_request(r, &sid, 1).await).await;
+    assert!(
+        wait_until(15, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await,
+        "a request stating a later epoch inside the window went unanswered",
+    );
+    drop(nodes);
+}
+
+/// HOL-SEC-209 (review): the responder reconnects, and the owner's paced sync ask to it
+/// carries an epoch hint, which opens the responder's window; its request stating the
+/// owner's own copy still gets no KeyPackage, while a 0.14 request stating nothing is
+/// answered (the window, the residual).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_reconnect_lets_no_responder_take_the_leaders_key_package() {
+    a15_reconnect_then_request(true).await;
+}
+
+/// The same with a 0.14 responder, whose request states no copy: the owner's connect-time
+/// sync hint invited it, so it is answered within the window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_0_14_responder_repairs_the_leader_after_its_connect_hint() {
+    a15_reconnect_then_request(false).await;
+}
+
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_reconnect_then_request(stated: bool) {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243], "Reconnect", 3, &[], &[]).await;
+    let (o, r, m) = (&nodes[0], &nodes[1], &nodes[2]);
+    let group = quiet_agreed_group(&[o, r, m], &sid, 30).await.expect("one group");
+    let hints = |carried: Vec<super::types::HavenMessage>| {
+        carried
+            .iter()
+            .filter(|msg| matches!(msg, super::types::HavenMessage::SyncRequest { server_id, mls_epoch: Some(_), .. } if *server_id == sid))
+            .count()
+    };
+    let before = hints(o.carried_to(&r.device_id).await);
+    relay.set_online(&r.device_id, false);
+    assert!(wait_until(15, async || !o.sees_peer(&r.device_id).await).await, "R away");
+    relay.start_wiretap();
+    relay.set_online(&r.device_id, true);
+    assert!(wait_until(30, async || o.sees_peer(&r.device_id).await).await, "R back");
+    assert!(
+        wait_until(15, async || hints(o.carried_to(&r.device_id).await) > before).await,
+        "the owner's sync ask to R carried its epoch hint",
+    );
+    assert_eq!(g13w3_required_probes(&relay, &o.device_id, &r.device_id), 0, "precondition: the owner never probed R");
+    if !stated {
+        send_as(&relay, &sid, r, o, super::types::HavenMessage::MlsKeyPackageRequest { view: None, server_id: sid.clone(), channel_id: None }).await;
+        assert!(
+            wait_until(15, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await,
+            "the owner's connect-time sync hint opened no window for its responder",
+        );
+        drop(nodes);
+        return;
+    }
+    send_as(&relay, &sid, r, o, a15_stated_request(r, &sid, 0).await).await;
+    let answered = wait_until(10, async || g13w3_sent(&relay, &o.device_id, &r.device_id, "mls_kp") > 0).await;
+    assert!(!answered, "the owner handed its responder a KeyPackage after a mere reconnect");
+    assert_eq!(o.mls_epoch_state(&sid).await, Some(group), "the owner's group never moved");
+    drop(nodes);
+}
+
+/// Vitalik's 6ae8032a fork with the phone still on 0.14 (the declares guard, no stated
+/// copy) and the owner's desktop on 0.15: the two copies still become one group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_the_6ae8032a_fork_heals_with_the_phone_on_0_14() {
+    a15_mixed_6ae8032a(false).await;
+}
+
+/// The same with the owner's desktop on 0.14 and the phone on 0.15.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_the_6ae8032a_fork_heals_with_the_owner_on_0_14() {
+    a15_mixed_6ae8032a(true).await;
+}
+
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_mixed_6ae8032a(owner_old: bool) {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[245, 246, 247, 248], "6ae8032a mixed", 4, &[0, 1, 2, 3], &[]).await;
+    let (o, p, x, y) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3]);
+    let old = if owner_old { o.device_id.clone() } else { p.device_id.clone() };
+    knobs.set(G13w3Knob::Rule014, &old);
+    let voice = new_voice_channel(o, &[p, x, y], &sid).await;
+    let (start, _) = quiet_agreed_group(&[o, p, x, y], &sid, 30).await.expect("one group of 0.12.2 leaves");
+    for n in [x, y, p] {
+        relay.set_online(&n.device_id, false);
+    }
+    for gone in [x, y, p] {
+        assert!(wait_until(15, async || !o.sees_peer(&gone.device_id).await).await, "the owner alone");
+    }
+    knobs.clear(G13w3Knob::OldLeaf, &o.device_id);
+    assert!(wait_until(30, async || o.mls_epoch(&sid).await == Some(start + 1)).await, "the owner refreshed its leaf alone");
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&p.device_id, true);
+    assert!(wait_until(15, async || !p.sees_peer(&o.device_id).await).await, "the phone alone");
+    knobs.clear(G13w3Knob::OldLeaf, &p.device_id);
+    assert!(wait_until(30, async || p.mls_epoch(&sid).await == Some(start + 1)).await, "the phone refreshed its leaf alone");
+    assert_ne!(o.mls_epoch_state(&sid).await, p.mls_epoch_state(&sid).await, "precondition: two copies of one epoch");
+
+    relay.start_wiretap();
+    relay.set_online(&o.device_id, true);
+    assert!(wait_until(30, async || o.sees_peer(&p.device_id).await && p.sees_peer(&o.device_id).await).await, "both online");
+    for n in [o, p] {
+        n.cmd_tx.send(NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice.clone() }).await.unwrap();
+    }
+    let healed = a15_heal_rounds(&[o, p], &sid, 10, 6, "a15m6").await;
+    assert!(
+        healed.is_some(),
+        "mixed (owner on 0.14: {owner_old}): one group again: o={:?} p={:?}, probes p->o {} o->p {}, kp_req o->p {} p->o {}, mls {:?}",
+        o.mls_epoch_state(&sid).await,
+        p.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &p.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &p.device_id, &o.device_id, "mls_kp_req"),
+        t16_mls_traffic(&relay),
+    );
+    a15_after_the_heal(&[o, p], &sid, "a15m6").await;
+    drop(nodes);
+}
+
+/// Up to `rounds` rounds of a post from every node, each followed by up to `quiet` seconds
+/// for the nodes to agree on one group; the group they agree on.
+async fn a15_heal_rounds(nodes: &[&TestNode], sid: &str, rounds: usize, quiet: u64, tag: &str) -> Option<(u64, String)> {
+    for k in 0..rounds {
+        for n in nodes {
+            g13s3_post(n, sid, &format!("{tag}-{}-{k}", &n.device_id[n.device_id.len() - 4..])).await;
+        }
+        if let Some(group) = quiet_agreed_group(nodes, sid, quiet).await {
+            return Some(group);
+        }
+    }
+    None
+}
+
+/// An admin on 0.14, first by standing with the owner away, comes back with its leaf
+/// still from before the tally beside a 0.15 member whose leaf declares it. The 0.15
+/// member elects the admin, the 0.14 admin elects the member. The admin's leaf still comes
+/// to declare and a joiner is still seated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_a_0_14_admin_back_with_an_old_leaf_beside_a_0_15_member() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (mut nodes, sid) = g13w3_server(&relay, &mut knobs, &[241, 242, 243, 244], "Stale 0.14 admin", 3, &[1], &[(1, "admin")]).await;
+    let ids: Vec<String> = nodes.iter().map(|n| n.device_id.clone()).collect();
+    let (t, x) = (&ids[1], &ids[2]);
+    knobs.set(G13w3Knob::Rule014, t);
+    relay.set_online(t, false);
+    assert!(wait_until(15, async || !nodes[2].sees_peer(t).await).await, "the admin away");
+    g13w3_owner_away(&relay, &nodes[0], &[&nodes[2]]).await;
+    assert_eq!(nodes[2].mls_undeclared(&sid).await, Some(vec![t.clone()]), "precondition: only the admin's leaf is old");
+    knobs.clear(G13w3Knob::OldLeaf, t);
+    relay.start_wiretap();
+    relay.set_online(t, true);
+    assert!(wait_until(30, async || nodes[1].sees_peer(x).await && nodes[2].sees_peer(t).await).await, "the admin back");
+    let refreshed = wait_until(60, async || nodes[2].mls_undeclared(&sid).await.is_some_and(|v| v.is_empty())).await;
+    assert!(refreshed, "the 0.14 admin's leaf never declared: {:?}, mls {:?}", nodes[2].mls_undeclared(&sid).await, t16_mls_traffic(&relay));
+    join_and_wait(&mut nodes[3], &sid).await;
+    let j = ids[3].clone();
+    expect_mls_leaf(&nodes[2], &sid, &j, 60).await;
+    assert!(quiet_agreed_group(&[&nodes[1], &nodes[2], &nodes[3]], &sid, 30).await.is_some(), "one group");
+    drop(nodes);
+}
+
+/// The staggered split of `t16_a_staggered_split_*` with one side on 0.14: A and B (the
+/// side whose copy stays) upgrade first, then C and D while A and B are away, then A and
+/// B come back. Ends with the four online on two copies of one epoch.
+async fn a15_mixed_staggered_split(relay: &MockRelay, knobs: &mut G13w3Knobs, leaders_old: bool) -> (Vec<TestNode>, String) {
+    let (nodes, sid) = g13w3_server(relay, knobs, &[219, 220, 221, 222, 223], "Staggered upgrades", 5, &[0, 1, 2, 3, 4], &[]).await;
+    {
+        let (o, a, b, c, d) = (&nodes[0], &nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+        for n in if leaders_old { [a, b] } else { [c, d] } {
+            knobs.set(G13w3Knob::Rule014, &n.device_id);
+        }
+        let general = general_channel_of(&sid);
+        quiet_agreed_group(&[o, a, b, c, d], &sid, 30).await.expect("one group of 0.12.2 leaves");
+        let sorted = |ns: &[&TestNode]| {
+            let mut v: Vec<String> = ns.iter().map(|n| n.device_id.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // A and B alone upgrade: A refreshes its own leaf, B's is repaired.
+        for n in [o, c, d] {
+            relay.set_online(&n.device_id, false);
+        }
+        assert!(
+            wait_until(15, async || !a.sees_peer(&o.device_id).await && !a.sees_peer(&c.device_id).await && !a.sees_peer(&d.device_id).await).await,
+            "A and B alone",
+        );
+        knobs.clear(G13w3Knob::OldLeaf, &a.device_id);
+        knobs.clear(G13w3Knob::OldLeaf, &b.device_id);
+        let ab_old = sorted(&[o, c, d]);
+        assert!(
+            wait_until(60, async || t16_sorted_undeclared(a, &sid).await == ab_old && t16_sorted_undeclared(b, &sid).await == ab_old).await,
+            "A and B declare: a={:?} b={:?}",
+            t16_sorted_undeclared(a, &sid).await,
+            t16_sorted_undeclared(b, &sid).await,
+        );
+        assert!(quiet_agreed_group(&[a, b], &sid, 20).await.is_some(), "A and B agree");
+        g13s3_post(a, &sid, "a15s-a").await;
+        assert!(wait_until(15, async || b.channel_messages(&sid, &general).iter().any(|m| m.text == "a15s-a")).await, "B read A's post");
+
+        // C and D come back as A and B leave, and upgrade the same way.
+        for n in [a, b] {
+            relay.set_online(&n.device_id, false);
+        }
+        for n in [c, d] {
+            relay.set_online(&n.device_id, true);
+        }
+        assert!(
+            wait_until(30, async || c.sees_peer(&d.device_id).await && !c.sees_peer(&a.device_id).await && !c.sees_peer(&b.device_id).await).await,
+            "C and D alone",
+        );
+        g13s3_post(c, &sid, "a15s-c").await;
+        knobs.clear(G13w3Knob::OldLeaf, &c.device_id);
+        knobs.clear(G13w3Knob::OldLeaf, &d.device_id);
+        let cd_old = sorted(&[o, a, b]);
+        assert!(
+            wait_until(60, async || t16_sorted_undeclared(c, &sid).await == cd_old && t16_sorted_undeclared(d, &sid).await == cd_old).await,
+            "C and D declare: c={:?} d={:?}",
+            t16_sorted_undeclared(c, &sid).await,
+            t16_sorted_undeclared(d, &sid).await,
+        );
+        let cd_side = quiet_agreed_group(&[c, d], &sid, 20).await.expect("C and D agree");
+        g13s3_post(d, &sid, "a15s-d").await;
+        assert_ne!(Some(cd_side), a.mls_epoch_state(&sid).await, "precondition: two forks");
+
+        relay.start_wiretap();
+        for n in [a, b] {
+            relay.set_online(&n.device_id, true);
+        }
+        assert!(
+            wait_until(30, async || a.sees_peer(&c.device_id).await && c.sees_peer(&a.device_id).await && b.sees_peer(&d.device_id).await).await,
+            "A and B back",
+        );
+    }
+    (nodes, sid)
+}
+
+/// Where the staggered split stands: each node's copy and the probes and requests across.
+async fn a15_staggered_state(relay: &MockRelay, nodes: &[&TestNode], sid: &str) -> String {
+    let mut out = Vec::new();
+    for n in nodes {
+        out.push(format!("{}={:?}", &n.device_id[n.device_id.len() - 4..], n.mls_epoch_state(sid).await));
+    }
+    for x in nodes {
+        for y in nodes.iter().filter(|y| y.device_id != x.device_id) {
+            out.push(format!(
+                "{}->{}: probes {} kp_req {}",
+                &x.device_id[x.device_id.len() - 4..],
+                &y.device_id[y.device_id.len() - 4..],
+                g13w3_sent(relay, &x.device_id, &y.device_id, "mls_epoch_probe"),
+                g13w3_sent(relay, &x.device_id, &y.device_id, "mls_kp_req"),
+            ));
+        }
+    }
+    format!("{}; (welcomes, commits) {:?}", out.join("; "), t16_mls_traffic(relay))
+}
+
+/// The staggered split with the side whose copy stays (A, B) on 0.14: the far side on
+/// 0.15 names A, probes across and is repaired onto A's copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_staggered_split_heals_with_the_leaders_side_on_0_14() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = a15_mixed_staggered_split(&relay, &mut knobs, true).await;
+    let four = [&nodes[1], &nodes[2], &nodes[3], &nodes[4]];
+    let healed = a15_heal_rounds(&four, &sid, 15, 8, "a15sl").await;
+    assert!(healed.is_some(), "one group of four: {}", a15_staggered_state(&relay, &four, &sid).await);
+    drop(nodes);
+}
+
+/// The staggered split with the far side (C, D) on 0.14 is the 0.14 dead end: each 0.14
+/// node keeps the other side's leaves out of its election, so C and D name only each other
+/// and no probe crosses. It stays split while they run 0.14 and heals once they update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_mixed_staggered_split_waits_for_the_far_side_to_update() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = a15_mixed_staggered_split(&relay, &mut knobs, false).await;
+    let (a, b, c, d) = (&nodes[1], &nodes[2], &nodes[3], &nodes[4]);
+    let four = [a, b, c, d];
+    let split = a15_heal_rounds(&four, &sid, 5, 6, "a15sf0").await;
+    assert!(split.is_none(), "healed while the far side ran 0.14: {}", a15_staggered_state(&relay, &four, &sid).await);
+    assert!(
+        quiet_agreed_group(&[a, b], &sid, 5).await.is_some() && quiet_agreed_group(&[c, d], &sid, 5).await.is_some(),
+        "two copies, one per side: {}",
+        a15_staggered_state(&relay, &four, &sid).await,
+    );
+    for n in [c, d] {
+        knobs.clear(G13w3Knob::Rule014, &n.device_id);
+    }
+    let healed = a15_heal_rounds(&four, &sid, 15, 8, "a15sf1").await;
+    assert!(healed.is_some(), "one group of four once C and D run 0.15: {}", a15_staggered_state(&relay, &four, &sid).await);
+    drop(nodes);
+}
+
+// a15-leader final round (HOL-SEC-209: the copy that stays is behind)
+
+/// The silent fork between members (`t16_member_upgrade_fork`) with B two self-updates
+/// further on its own copy while A is away, so the copy that stays (A's, by fold position)
+/// sits at an earlier epoch than the one that yields. B must still answer A's KeyPackage
+/// request: A's stated epoch is behind B's, but B's copy differed there. One group again,
+/// a Welcome to B, none to A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a15_leader_a_fork_whose_copy_that_stays_is_behind_still_heals() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let [low, high] = g13w3_by_id([205, 206]);
+    let (nodes, sid, _voice) =
+        t16_member_upgrade_fork(&relay, &mut knobs, &[203, 204, high, low], "Fork that stays behind").await;
+    let (a, b) = (&nodes[2], &nodes[3]);
+    g13s3_force_self_update(b, &sid).await;
+    g13s3_force_self_update(b, &sid).await;
+    let (a_epoch, b_epoch) = (a.mls_epoch(&sid).await.unwrap_or(0), b.mls_epoch(&sid).await.unwrap_or(0));
+    assert_eq!(b_epoch, a_epoch + 2, "precondition: the copy that yields is two epochs ahead");
+
+    relay.start_wiretap();
+    relay.set_online(&a.device_id, true);
+    assert!(wait_until(30, async || a.sees_peer(&b.device_id).await && b.sees_peer(&a.device_id).await).await, "A and B together");
+    let mut healed = None;
+    for k in 0..10 {
+        g13s3_post(a, &sid, &format!("a15b-a-{k}")).await;
+        g13s3_post(b, &sid, &format!("a15b-b-{k}")).await;
+        healed = quiet_agreed_group(&[a, b], &sid, 6).await;
+        if healed.is_some() {
+            break;
+        }
+    }
+    assert!(
+        healed.is_some(),
+        "one group: a={:?} b={:?}, probes b->a {} a->b {}, kp_req a->b {} b->a {}, kp b->a {}",
+        a.mls_epoch_state(&sid).await,
+        b.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &b.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &a.device_id, &b.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp_req"),
+        g13w3_sent(&relay, &b.device_id, &a.device_id, "mls_kp"),
+    );
+    assert_eq!(t16_welcomes_to(&relay, &a.device_id), 0, "A's copy stays: nobody repairs the leader");
+    assert!(t16_welcomes_to(&relay, &b.device_id) >= 1, "B was repaired onto A's copy");
+    t16_stays_put(&relay, &[a, b], &sid, healed.as_ref().unwrap()).await;
+    drop(nodes);
+}
+
+// fix-flakes-own-carry
+
+/// The computer fans the OFF out while the phone is seen, but delivers it only after
+/// the phone went away (a busy loop), then quits: the route fixed at the fan-out has
+/// the relay hold it, so the phone learns the OFF on return with no computer online.
+/// Delivered by a route picked at delivery, it waited in the computer's memory and
+/// went nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn agegate_an_off_delivered_after_the_phone_left_still_reaches_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (b, c) = sibling_pair(&relay, 222, 223, 224).await;
+    ag_author(&b, true).await;
+    assert!(wait_until(15, async || ag_held(&c).is_some_and(|e| e.allow)).await, "precondition: the online phone hears ON");
+
+    super::olm_lane::hold_carry_lane(&b.device_id, true);
+    ag_author(&b, false).await;
+    // Commands run in order: once this answers, the OFF's fan-out has been made.
+    assert!(b.sees_peer(&c.device_id).await, "precondition: the fan-out saw the phone present");
+    relay.set_online(&c.device_id, false);
+    let gone = wait_until(10, async || !b.sees_peer(&c.device_id).await).await;
+    super::olm_lane::hold_carry_lane(&b.device_id, false);
+    assert!(gone, "precondition: the computer saw the phone leave before it delivered");
+    let off_carried = async || b.carried_to(&c.device_id).await.iter().any(|m| {
+        matches!(m, super::types::HavenMessage::AgeGateSync { entry } if !entry.allow)
+    });
+    assert!(wait_until(10, off_carried).await, "the computer never delivered the OFF");
+    expect_relay_drained(&relay, &b, "agegate-late-off").await;
+    relay.set_online(&b.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&b.device_id)).await);
+
+    relay.set_online(&c.device_id, true);
+    assert!(
+        wait_until(20, async || ag_held(&c).is_some_and(|e| !e.allow)).await,
+        "a phone gone before the computer delivered its OFF must learn it on return, held {:?}",
+        ag_held(&c),
+    );
+}
+
+/// The mock relay drops the directs the relay drops (`handle_binary_direct_msg`): one
+/// into a held room from a sender not in it, and one into a room nobody holds for a
+/// target that is connected. A product path sending either loses its frame for real.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn mock_relay_drops_the_directs_the_relay_drops() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a = spawn_node_with_friends(&relay, 225, 225, &[]).await;
+    let b = spawn_node_with_friends(&relay, 249, 249, &[]).await;
+    expect_relay_drained(&relay, &b, "mock-direct").await;
+    let room = format!("barrier:{}:mock-direct", b.device_id);
+    let away = tag_kp(192).peer_id();
+    let send = |room: &str, target: &str| relay.inner.lock().unwrap().deliver_direct(room, &a.device_id, target, b"x".to_vec(), true);
+    let held = |peer: &str| relay.buffered_count(peer);
+
+    let before = held(&b.device_id);
+    assert_eq!(send(&room, &b.device_id), 0, "a sender outside the room reached its member");
+    assert_eq!(held(&b.device_id), before, "a sender outside the room had a frame kept for its member");
+    assert_eq!(send("nobody-holds-this", &b.device_id), 0, "a room nobody holds delivered");
+    assert_eq!(held(&b.device_id), before, "a room nobody holds kept a frame for a connected target");
+
+    assert_eq!(send("nobody-holds-this", &away), 0);
+    assert_eq!(held(&away), 1, "control: a room nobody holds keeps a frame for a target with no socket");
+    expect_relay_drained(&relay, &a, "mock-direct-a").await;
+    let shared = format!("barrier:{}:mock-direct-a", a.device_id);
+    b.cmd_tx.send(NodeCommand::JoinRoom { room_code: shared.clone() }).await.unwrap();
+    assert!(wait_until(10, async || relay.room_devices(&shared).contains(&b.device_id)).await, "precondition: b joins a's room");
+    assert_eq!(send(&shared, &b.device_id), 1, "control: a sender in the room reaches its member");
+    assert_eq!(send(&shared, &away), 0);
+    assert_eq!(held(&away), 2, "control: a sender in the room has a frame kept for a target not in it");
+}
+
+// e15-dmcheck
+// What members keep of deleted and edited messages, in channels and DMs, as the code
+// behaves today (STORAGE_NODES_PLAN 17.2, 17.6 item 1). These pin behaviour only.
+
+const DMC_A: u8 = 11;
+const DMC_A1: u8 = 12;
+const DMC_A2: u8 = 13;
+const DMC_B: u8 = 14;
+const DMC_B1: u8 = 15;
+const DMC_B2: u8 = 16;
+const DMC_C: u8 = 17;
+const DMC_O: u8 = 18;
+const DMC_M: u8 = 19;
+const DMC_N: u8 = 20;
+
+/// One stored message as the evidence questions read it.
+#[derive(Debug, Clone, PartialEq)]
+struct DmcRow {
+    text: String,
+    hidden_at: Option<i64>,
+    edited_at: Option<i64>,
+    file_id: Option<String>,
+}
+
+/// The row of `mid` in `table` (`messages` for DMs, or `channel_messages`) on `node`.
+fn dmc_row(node: &TestNode, table: &str, mid: &str) -> Option<DmcRow> {
+    let store = node.store();
+    store
+        .conn_for_test()
+        .query_row(
+            &format!("SELECT text, hidden_at, edited_at, file_id FROM {table} WHERE message_id = ?1"),
+            [mid],
+            |r| Ok(DmcRow { text: r.get(0)?, hidden_at: r.get(1)?, edited_at: r.get(2)?, file_id: r.get(3)? }),
+        )
+        .ok()
+}
+
+/// The text `node`'s newest signed deletion evidence for `mid` keeps.
+fn dmc_deleted_text(node: &TestNode, mid: &str) -> Option<String> {
+    let store = node.store();
+    store
+        .conn_for_test()
+        .query_row(
+            "SELECT deleted_text FROM message_deletions WHERE message_id = ?1 AND signature IS NOT NULL ORDER BY id DESC LIMIT 1",
+            [mid],
+            |r| r.get(0),
+        )
+        .ok()
+}
+
+/// The earlier versions `node` keeps of `mid`, oldest first, as (before, after).
+fn dmc_edits(node: &TestNode, mid: &str) -> Vec<(String, String)> {
+    let store = node.store();
+    let mut stmt = store
+        .conn_for_test()
+        .prepare("SELECT old_text, new_text FROM message_edits WHERE message_id = ?1 ORDER BY id")
+        .expect("edits query");
+    stmt.query_map([mid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("edits rows")
+        .filter_map(Result::ok)
+        .collect()
+}
+
+/// The bytes of file `fid` on `node`'s disk, read the way the app reads them.
+fn dmc_bytes(node: &TestNode, fid: &str) -> Option<Vec<u8>> {
+    let path = node.file_meta(fid)?.disk_path?;
+    super::at_rest::read_all(std::path::Path::new(&path)).ok()
+}
+
+/// `node` keeps the deleted `mid` as evidence: the row with its `text`, marked deleted,
+/// and a signed deletion holding the same text.
+fn dmc_expect_kept(node: &TestNode, table: &str, mid: &str, text: &str, who: &str) {
+    let row = dmc_row(node, table, mid).unwrap_or_else(|| panic!("{who} holds no row for {mid}"));
+    assert_eq!(row.text, text, "{who} changed the deleted {mid}'s text");
+    assert!(row.hidden_at.is_some(), "{who} does not mark {mid} deleted");
+    assert_eq!(dmc_deleted_text(node, mid).as_deref(), Some(text), "{who} keeps no signed deletion of {mid} holding its text");
+}
+
+/// Whether `node` holds every one of `mids` in `table` marked deleted.
+fn dmc_all_deleted(node: &TestNode, table: &str, mids: &[&str]) -> bool {
+    mids.iter().all(|m| dmc_row(node, table, m).is_some_and(|r| r.hidden_at.is_some()))
+}
+
+/// Put both device ids of identity `master` in the shared resolver.
+fn dmc_seed_identity(master: u8, devices: &[u8]) {
+    let ids: Vec<String> = devices.iter().map(|t| tag_kp(*t).peer_id()).collect();
+    let master_id = tag_kp(master).peer_id();
+    super::resolver::seed_self(&master_id, &ids);
+    super::resolver::update_many(&master_id, ids.iter().map(String::as_str));
+}
+
+async fn dmc_send_dm(from: &TestNode, to_master: &str, mid: &str, text: &str) {
+    from.cmd_tx
+        .send(NodeCommand::SendMessage {
+            peer_id: to_master.to_string(),
+            text: text.to_string(),
+            message_id: mid.to_string(),
+            reply_to_mid: None,
+            link_preview: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// Send the file at `path` to `to_master` as DM `mid`; its file id once the sender's own
+/// copy is on disk.
+async fn dmc_send_dm_file(from: &TestNode, to_master: &str, path: &std::path::Path, mid: &str) -> String {
+    from.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: Some(to_master.to_string()),
+            server_id: None,
+            channel_id: None,
+            file_path: path.to_str().unwrap().to_string(),
+            message_id: mid.to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        })))
+        .await
+        .unwrap();
+    let mut fid = None;
+    let held = wait_until(15, async || {
+        fid = dmc_row(from, "messages", mid).and_then(|r| r.file_id);
+        fid.as_deref().is_some_and(|f| dmc_bytes(from, f).is_some())
+    })
+    .await;
+    assert!(held, "the sender never held its own copy of DM file {mid}");
+    fid.unwrap()
+}
+
+async fn dmc_request_file(node: &TestNode, fid: &str, peer: &str) {
+    node.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.to_string(), peer_id: peer.to_string(), chunks: Vec::new() })
+        .await
+        .unwrap();
+}
+
+/// The DM sibling backfill ask `node` sends a sibling it meets, built from its own rows.
+fn dmc_sibling_ask(node: &TestNode) -> super::types::HavenMessage {
+    let store = node.store();
+    let mut per_convo_since = Vec::new();
+    let mut gaps = HashMap::new();
+    for convo in store.get_dm_peer_ids() {
+        let (since, gap) = store.dm_sync_anchor(&convo, true);
+        if let Some(gap) = gap {
+            gaps.insert(convo.clone(), gap);
+        }
+        per_convo_since.push((convo, since));
+    }
+    super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None }
+}
+
+/// Delete DM `mid` on `node` as the delete path signs it (`signer_tag`'s master, toward
+/// `peer_master`, at `at`), sending nothing, so only sync can carry the deletion on.
+fn dmc_sign_dm_deletion(node: &TestNode, signer_tag: u8, peer_master: &str, mid: &str, at: i64) {
+    use base64::Engine as _;
+    let store = node.store();
+    let kp = tag_kp(signer_tag);
+    let pk_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+    let row = super::message_ops::RowExtras::load_dm(&store, mid);
+    let text = row.text.clone().unwrap_or_default();
+    let (sig, pk) = super::crypto_handler::sign_message_versioned(
+        &kp, &pk_b64, "dm-delete", peer_master, &kp.peer_id(), at, &row.as_signed(mid), &text,
+    );
+    store.hide_dm_message(mid, at, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).expect("hide planted DM");
+}
+
+/// `holder` answers `asker`'s ask for `fid` with nothing: no byte stream and no
+/// "unavailable" (that answer would tell a stranger the row exists).
+async fn dmc_expect_silence(relay: &MockRelay, holder: &mut TestNode, asker: &mut TestNode, fid: &str, who: &str) {
+    let holder_dev = holder.device_id.clone();
+    let asked = wait_until(10, async || {
+        asker
+            .carried_to(&holder_dev)
+            .await
+            .iter()
+            .any(|m| matches!(m, super::types::HavenMessage::FileRequest { file_id, .. } if file_id == fid))
+    })
+    .await;
+    assert!(asked, "precondition: {who}'s ask for {fid} never left");
+    settle_round_trip(relay, asker, holder, &format!("dmc-{who}")).await;
+    sleep_ms(500).await; // ABSENCE: no bytes stream to the asker
+    assert!(relay.stream_opens(&holder.device_id, &asker.device_id).is_empty(), "{who} was streamed the bytes of {fid}");
+    let told = holder
+        .carried_to(&asker.device_id)
+        .await
+        .into_iter()
+        .any(|m| matches!(m, super::types::HavenMessage::FileUnavailable { file_id, .. } if file_id == fid));
+    assert!(!told, "{who} was told whether {fid} is held");
+    assert!(dmc_bytes(asker, fid).is_none(), "{who} holds bytes of {fid}");
+}
+
+/// DM, both parties and the other party's new device: each party keeps a deleted DM's
+/// text and file after the delete; a device of the other party linked later takes the
+/// deleted rows WITH their text from DM catch-up (`DmSyncRequest`, its own sibling
+/// offline), and `FileRequest` still serves it the deleted DM's file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmc_a_deleted_dm_stays_with_both_parties_and_reaches_the_other_partys_new_device() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_master, b_master) = (tag_kp(DMC_A).peer_id(), tag_kp(DMC_B).peer_id());
+    dmc_seed_identity(DMC_B, &[DMC_B1, DMC_B2]);
+    let a = spawn_node_with_friends(&relay, DMC_A, DMC_A1, &[&b_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let b1 = spawn_node_full(&relay, DMC_B, DMC_B1, &[&a_master], Some(&[DMC_B1, DMC_B2])).await;
+    expect_dm_pair_ready(&relay, &a, &b1, 20).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe; see dm_file_transfer_completes_and_decrypts
+
+    let contents: &[u8] = b"bytes of a DM its author took back";
+    let src = global_tmp.path().join("dmc_dm.txt");
+    std::fs::write(&src, contents).expect("write src");
+    let text = "words its author took back";
+    dmc_send_dm(&a, &b_master, "dmc-dm-text", text).await;
+    let fid = dmc_send_dm_file(&a, &b_master, &src, "dmc-dm-file").await;
+    let file_text = dmc_row(&a, "messages", "dmc-dm-file").expect("file row").text;
+    assert!(
+        wait_until(20, async || {
+            b1.store().dm_message_exists("dmc-dm-text") && dmc_bytes(&b1, &fid).as_deref() == Some(contents)
+        })
+        .await,
+        "precondition: B holds both DMs and the file's bytes",
+    );
+    let mids = ["dmc-dm-text", "dmc-dm-file"];
+    for mid in mids {
+        a.cmd_tx.send(NodeCommand::DeleteDmMessage { peer_id: b_master.clone(), message_id: mid.to_string() }).await.unwrap();
+    }
+    assert!(wait_until(15, async || dmc_all_deleted(&b1, "messages", &mids)).await, "B takes both deletions live");
+    for (node, who) in [(&a, "the author"), (&b1, "the recipient")] {
+        dmc_expect_kept(node, "messages", "dmc-dm-text", text, who);
+        dmc_expect_kept(node, "messages", "dmc-dm-file", &file_text, who);
+        assert_eq!(dmc_bytes(node, &fid).as_deref(), Some(contents), "{who} lost the deleted DM's file");
+    }
+
+    // B2 is linked now and B1 is gone, so only A can tell B2 about the conversation.
+    relay.set_online(&b1.device_id, false);
+    relay.expire_mailbox(&tag_kp(DMC_B2).peer_id());
+    let b2 = spawn_node_full(&relay, DMC_B, DMC_B2, &[&a_master], Some(&[DMC_B1, DMC_B2])).await;
+    expect_dm_pair_ready(&relay, &a, &b2, 20).await;
+    let (since, gap) = b2.store().dm_sync_anchor(&a_master, true);
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap, changes: None, changes_after: None, gap_after: None, ask: None };
+    send_envelope_as(&b2, &a, &carried(ask)).await;
+    assert!(
+        wait_until(20, async || dmc_all_deleted(&b2, "messages", &mids)).await,
+        "B's new device never took the deleted DMs by catch-up: {:?} {:?}",
+        dmc_row(&b2, "messages", mids[0]),
+        dmc_row(&b2, "messages", mids[1]),
+    );
+    dmc_expect_kept(&b2, "messages", "dmc-dm-text", text, "B's new device");
+    dmc_expect_kept(&b2, "messages", "dmc-dm-file", &file_text, "B's new device");
+    assert!(b2.file_meta(&fid).is_some(), "B's new device holds no card for the deleted DM's file");
+    dmc_request_file(&b2, &fid, &a.device_id).await;
+    assert!(
+        wait_until(20, async || dmc_bytes(&b2, &fid).as_deref() == Some(contents)).await,
+        "A never served the deleted DM's file to B's new device",
+    );
+}
+
+/// DM catch-up by gap digest: a returning party lacks a DM the author deleted, older
+/// than its newest row and changed before its ask's `since`, so only the gap digest can
+/// reach it. The re-served row lands deleted, with its text and the signed deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmc_a_dm_gap_digest_carries_a_deleted_dm_with_its_text() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, b) = session_friend_pair(&relay, DMC_A, DMC_B).await;
+    const HOUR: i64 = 60 * 60 * 1000;
+    let now = super::types::now_ms();
+    let (old_ts, deleted_at, new_ts) = (now - 3 * HOUR, now - 2 * HOUR, now - HOUR);
+    let rows = [(old_ts, "dmc-gap-old".to_string()), (new_ts, "dmc-gap-new".to_string())];
+    plant_signed_dm_rows(&a.store(), DMC_A, &b.master_id, &b.master_id, true, &rows);
+    plant_signed_dm_rows(&b.store(), DMC_A, &b.master_id, &a.master_id, false, &rows[1..]);
+    dmc_sign_dm_deletion(&a, DMC_A, &b.master_id, "dmc-gap-old", deleted_at);
+
+    let (since, gap) = b.store().dm_sync_anchor(&a.master_id, false);
+    assert!(since > deleted_at, "precondition: only the gap digest reaches the deleted row (since {since}, deleted {deleted_at})");
+    assert!(gap.is_some(), "precondition: the catch-up carries a gap digest");
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: false, gap, changes: None, changes_after: None, gap_after: None, ask: None };
+    send_envelope_as(&b, &a, &carried(ask)).await;
+    assert!(
+        wait_until(20, async || dmc_all_deleted(&b, "messages", &["dmc-gap-old"])).await,
+        "the gap digest never brought the deleted DM: {:?}",
+        dmc_row(&b, "messages", "dmc-gap-old"),
+    );
+    dmc_expect_kept(&b, "messages", "dmc-gap-old", "paged dmc-gap-old", "the returning party");
+}
+
+/// DM sibling backfill to a newly linked device: our new device takes a DM we deleted
+/// from our other device (`DmSiblingSyncRequest`, the other party offline) with its
+/// text and the signed deletion, and `FileRequest` serves it the deleted DM's file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmc_sibling_backfill_carries_a_deleted_dm_with_its_text_and_file() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_master, b_master) = (tag_kp(DMC_A).peer_id(), tag_kp(DMC_B).peer_id());
+    dmc_seed_identity(DMC_A, &[DMC_A1, DMC_A2]);
+    let a1 = spawn_node_full(&relay, DMC_A, DMC_A1, &[&b_master], Some(&[DMC_A1, DMC_A2])).await;
+    sleep_ms(1200).await; // spawn stagger
+    let b = spawn_node_with_friends(&relay, DMC_B, DMC_B1, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a1, &b, 20).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+
+    let contents: &[u8] = b"bytes our other device deleted";
+    let src = global_tmp.path().join("dmc_sib.txt");
+    std::fs::write(&src, contents).expect("write src");
+    let text = "words we took back";
+    dmc_send_dm(&a1, &b_master, "dmc-sib-text", text).await;
+    let fid = dmc_send_dm_file(&a1, &b_master, &src, "dmc-sib-file").await;
+    let file_text = dmc_row(&a1, "messages", "dmc-sib-file").expect("file row").text;
+    let mids = ["dmc-sib-text", "dmc-sib-file"];
+    assert!(
+        wait_until(20, async || mids.iter().all(|m| b.store().dm_message_exists(m))).await,
+        "precondition: B holds both DMs",
+    );
+    for mid in mids {
+        a1.cmd_tx.send(NodeCommand::DeleteDmMessage { peer_id: b_master.clone(), message_id: mid.to_string() }).await.unwrap();
+    }
+    assert!(wait_until(15, async || dmc_all_deleted(&b, "messages", &mids)).await, "B takes both deletions live");
+
+    // Our new device appears with B gone, so only our other device can fill it.
+    relay.set_online(&b.device_id, false);
+    relay.expire_mailbox(&tag_kp(DMC_A2).peer_id());
+    let a2 = spawn_node_full(&relay, DMC_A, DMC_A2, &[&b_master], Some(&[DMC_A1, DMC_A2])).await;
+    expect_siblings_ready(&relay, &a1, &a2, 20).await;
+    send_envelope_as(&a2, &a1, &carried(dmc_sibling_ask(&a2))).await;
+    assert!(
+        wait_until(20, async || dmc_all_deleted(&a2, "messages", &mids)).await,
+        "our new device never took the deleted DMs from its sibling: {:?} {:?}",
+        dmc_row(&a2, "messages", mids[0]),
+        dmc_row(&a2, "messages", mids[1]),
+    );
+    dmc_expect_kept(&a2, "messages", "dmc-sib-text", text, "our new device");
+    dmc_expect_kept(&a2, "messages", "dmc-sib-file", &file_text, "our new device");
+    assert!(a2.file_meta(&fid).is_some(), "our new device holds no card for the deleted DM's file");
+    dmc_request_file(&a2, &fid, &a1.device_id).await;
+    assert!(
+        wait_until(20, async || dmc_bytes(&a2, &fid).as_deref() == Some(contents)).await,
+        "our other device never served the deleted DM's file to our new device",
+    );
+}
+
+/// DM edits and a deletion an absent sibling missed. Devices present for two edits
+/// keep both earlier versions; our own sibling that missed them (frames lost on the way,
+/// so it hears only sync) gets the current text and ONE history row, from the text it
+/// held to the current one, and the deletion with the text kept; the other party's
+/// device linked later gets only the current text and `edited_at`, no history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmc_dm_edit_history_stays_where_the_edits_were_seen() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_master, b_master) = (tag_kp(DMC_A).peer_id(), tag_kp(DMC_B).peer_id());
+    dmc_seed_identity(DMC_A, &[DMC_A1, DMC_A2]);
+    dmc_seed_identity(DMC_B, &[DMC_B1, DMC_B2]);
+    let mut a1 = spawn_node_full(&relay, DMC_A, DMC_A1, &[&b_master], Some(&[DMC_A1, DMC_A2])).await;
+    let mut a2 = spawn_node_full(&relay, DMC_A, DMC_A2, &[&b_master], Some(&[DMC_A1, DMC_A2])).await;
+    sleep_ms(1200).await; // spawn stagger
+    let b1 = spawn_node_full(&relay, DMC_B, DMC_B1, &[&a_master], Some(&[DMC_B1, DMC_B2])).await;
+    expect_dm_pair_ready(&relay, &a1, &b1, 20).await;
+    expect_dm_pair_ready(&relay, &a2, &b1, 20).await;
+    expect_siblings_ready(&relay, &a1, &a2, 20).await;
+
+    let (first, second, last) = ("first words", "second words", "final words");
+    let gone = "words taken back";
+    dmc_send_dm(&a1, &b_master, "dmc-ed", first).await;
+    dmc_send_dm(&a1, &b_master, "dmc-ed-del", gone).await;
+    assert!(
+        wait_until(20, async || {
+            ["dmc-ed", "dmc-ed-del"].iter().all(|m| a2.store().dm_message_exists(m) && b1.store().dm_message_exists(m))
+        })
+        .await,
+        "precondition: our sibling and B hold both DMs",
+    );
+
+    // Everything our device sends our sibling is lost from here: it misses both edits
+    // and the deletion live.
+    relay.swallow_direct(&a1.device_id, &a2.device_id);
+    for text in [second, last] {
+        a1.cmd_tx
+            .send(NodeCommand::EditDmMessage { peer_id: b_master.clone(), message_id: "dmc-ed".into(), new_text: text.into() })
+            .await
+            .unwrap();
+        assert!(
+            wait_until(15, async || dmc_row(&b1, "messages", "dmc-ed").is_some_and(|r| r.text == text)).await,
+            "B takes the edit to {text:?} live",
+        );
+    }
+    a1.cmd_tx.send(NodeCommand::DeleteDmMessage { peer_id: b_master.clone(), message_id: "dmc-ed-del".into() }).await.unwrap();
+    assert!(wait_until(15, async || dmc_all_deleted(&b1, "messages", &["dmc-ed-del"])).await, "B takes the deletion live");
+    // Whatever else our device sent has reached the relay, and our sibling has handled
+    // everything it was handed.
+    drain_and_settle(&relay, &mut a1, "dmc-ed").await;
+    flush_frames(&relay, &mut a2).await;
+    assert_eq!(dmc_row(&a2, "messages", "dmc-ed").map(|r| r.text).as_deref(), Some(first), "precondition: our sibling missed the edits");
+    assert!(!dmc_all_deleted(&a2, "messages", &["dmc-ed-del"]), "precondition: our sibling missed the deletion");
+    relay.release_direct(&a1.device_id, &a2.device_id);
+
+    for (node, who) in [(&a1, "the author"), (&b1, "the recipient")] {
+        assert_eq!(
+            dmc_edits(node, "dmc-ed"),
+            vec![(first.to_string(), second.to_string()), (second.to_string(), last.to_string())],
+            "{who}, present for both edits, keeps each earlier version",
+        );
+    }
+
+    send_envelope_as(&a2, &a1, &carried(dmc_sibling_ask(&a2))).await;
+    assert!(
+        wait_until(20, async || {
+            dmc_row(&a2, "messages", "dmc-ed").is_some_and(|r| r.text == last) && dmc_all_deleted(&a2, "messages", &["dmc-ed-del"])
+        })
+        .await,
+        "our sibling never caught up by sync: {:?} {:?}",
+        dmc_row(&a2, "messages", "dmc-ed"),
+        dmc_row(&a2, "messages", "dmc-ed-del"),
+    );
+    let author_row = dmc_row(&a1, "messages", "dmc-ed").expect("author row");
+    assert_eq!(dmc_row(&a2, "messages", "dmc-ed").and_then(|r| r.edited_at), author_row.edited_at, "our sibling's edit date");
+    assert_eq!(
+        dmc_edits(&a2, "dmc-ed"),
+        vec![(first.to_string(), last.to_string())],
+        "our sibling back by sync keeps one step, from what it held to the current text",
+    );
+    dmc_expect_kept(&a2, "messages", "dmc-ed-del", gone, "our sibling back by sync");
+
+    // The other party links a device while our devices are away: it hears only its sibling.
+    relay.set_online(&a1.device_id, false);
+    relay.set_online(&a2.device_id, false);
+    relay.expire_mailbox(&tag_kp(DMC_B2).peer_id());
+    let b2 = spawn_node_full(&relay, DMC_B, DMC_B2, &[&a_master], Some(&[DMC_B1, DMC_B2])).await;
+    expect_siblings_ready(&relay, &b1, &b2, 20).await;
+    send_envelope_as(&b2, &b1, &carried(dmc_sibling_ask(&b2))).await;
+    assert!(
+        wait_until(20, async || {
+            dmc_row(&b2, "messages", "dmc-ed").is_some() && dmc_all_deleted(&b2, "messages", &["dmc-ed-del"])
+        })
+        .await,
+        "B's new device never took the DMs from its sibling",
+    );
+    let fresh = dmc_row(&b2, "messages", "dmc-ed").unwrap();
+    assert_eq!(fresh.text, last, "B's new device holds the current text");
+    assert_eq!(fresh.edited_at, author_row.edited_at, "B's new device holds the edit date");
+    assert!(dmc_edits(&b2, "dmc-ed").is_empty(), "B's new device holds earlier versions: {:?}", dmc_edits(&b2, "dmc-ed"));
+    dmc_expect_kept(&b2, "messages", "dmc-ed-del", gone, "B's new device");
+}
+
+/// `FileRequest` for a deleted DM's file: the other party is served, and a third
+/// identity (our friend, not a party, who knows the id) gets silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmc_a_deleted_dms_file_reaches_the_other_party_and_never_a_third() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_master, b_master, c_master) = (tag_kp(DMC_A).peer_id(), tag_kp(DMC_B).peer_id(), tag_kp(DMC_C).peer_id());
+    let mut a = spawn_node_with_friends(&relay, DMC_A, DMC_A1, &[&b_master, &c_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let b = spawn_node_with_friends(&relay, DMC_B, DMC_B1, &[&a_master]).await;
+    let mut c = spawn_node_with_friends(&relay, DMC_C, DMC_C, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 20).await;
+    expect_dm_pair_ready(&relay, &a, &c, 20).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+    // B keeps the card only, so its bytes can come only from a FileRequest.
+    super::file_handler::set_auto_download_conf(169, HashMap::from([(format!("dm:{a_master}"), false)]));
+
+    let contents: &[u8] = b"bytes of a deleted DM file";
+    let src = global_tmp.path().join("dmc_gate.txt");
+    std::fs::write(&src, contents).expect("write src");
+    let fid = dmc_send_dm_file(&a, &b_master, &src, "dmc-gate-file").await;
+    assert!(wait_until(20, async || b.file_meta(&fid).is_some()).await, "precondition: B holds the card");
+    a.cmd_tx.send(NodeCommand::DeleteDmMessage { peer_id: b_master.clone(), message_id: "dmc-gate-file".into() }).await.unwrap();
+    assert!(wait_until(15, async || dmc_all_deleted(&b, "messages", &["dmc-gate-file"])).await, "B takes the deletion");
+    assert!(dmc_bytes(&b, &fid).is_none(), "precondition: B holds no bytes yet");
+
+    dmc_request_file(&c, &fid, &a.device_id).await;
+    dmc_expect_silence(&relay, &mut a, &mut c, &fid, "a third identity").await;
+
+    dmc_request_file(&b, &fid, &a_master).await;
+    let served = wait_until(20, async || dmc_bytes(&b, &fid).as_deref() == Some(contents)).await;
+    super::file_handler::set_auto_download_conf(169, HashMap::new());
+    assert!(served, "the other party was never served the deleted DM's file");
+}
+
+/// Channel, 17.2 (a): the author and a member present keep a deleted post's text and
+/// file next to the signed deletion; a non-member asking for the file gets silence; a
+/// newcomer's join sync carries the deleted rows with their text, and `FileRequest`
+/// serves the newcomer the deleted post's file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmc_a_deleted_channel_post_stays_with_members_and_reaches_a_newcomer() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, m, mut n, server_id) = owner_member_and_joiner(&relay, DMC_O, DMC_M, DMC_N).await;
+    let general = general_channel_of(&server_id);
+    expect_mls_leaf(&o, &server_id, &m.device_id, 20).await;
+
+    let contents: &[u8] = b"bytes of a post its author took back";
+    let src = global_tmp.path().join("dmc_ch.txt");
+    std::fs::write(&src, contents).expect("write src");
+    let text = "words its author took back";
+    o.cmd_tx
+        .send(NodeCommand::SendChannelMessage {
+            server_id: server_id.clone(),
+            channel_id: general.clone(),
+            text: text.into(),
+            message_id: "dmc-ch-text".into(),
+            reply_to_mid: None,
+            link_preview: None,
+        })
+        .await
+        .unwrap();
+    let fid = post_channel_file(&mut o, &server_id, &general, &src, "dmc-ch-file").await;
+    let file_text = dmc_row(&o, "channel_messages", "dmc-ch-file").expect("file post row").text;
+    let mids = ["dmc-ch-text", "dmc-ch-file"];
+    assert!(
+        wait_until(20, async || mids.iter().all(|mid| m.store().channel_message_exists(mid)) && m.file_meta(&fid).is_some()).await,
+        "precondition: the member holds both posts and the file card",
+    );
+    dmc_request_file(&m, &fid, &o.master_id).await;
+    assert!(wait_until(20, async || dmc_bytes(&m, &fid).as_deref() == Some(contents)).await, "precondition: the member downloads the file");
+    for mid in mids {
+        o.cmd_tx
+            .send(NodeCommand::DeleteChannelMessage { server_id: server_id.clone(), channel_id: general.clone(), message_id: mid.into() })
+            .await
+            .unwrap();
+    }
+    assert!(wait_until(15, async || dmc_all_deleted(&m, "channel_messages", &mids)).await, "the member takes both deletions live");
+    for (node, who) in [(&o, "the author"), (&m, "a member present")] {
+        dmc_expect_kept(node, "channel_messages", "dmc-ch-text", text, who);
+        dmc_expect_kept(node, "channel_messages", "dmc-ch-file", &file_text, who);
+        assert_eq!(dmc_bytes(node, &fid).as_deref(), Some(contents), "{who} lost the deleted post's file");
+    }
+
+    // N, not a member yet, knows the file id and asks the author.
+    dmc_request_file(&n, &fid, &o.device_id).await;
+    dmc_expect_silence(&relay, &mut o, &mut n, &fid, "a non-member").await;
+
+    n.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_event(&mut n, std::time::Duration::from_secs(20), |e| matches!(e, NetworkEvent::ServerJoined { server_id: s, .. } if *s == server_id)).await,
+        "precondition: N joins",
+    );
+    assert!(
+        wait_until(30, async || dmc_all_deleted(&n, "channel_messages", &mids)).await,
+        "the join sync never carried the deleted posts: {:?} {:?}",
+        dmc_row(&n, "channel_messages", mids[0]),
+        dmc_row(&n, "channel_messages", mids[1]),
+    );
+    dmc_expect_kept(&n, "channel_messages", "dmc-ch-text", text, "the newcomer");
+    dmc_expect_kept(&n, "channel_messages", "dmc-ch-file", &file_text, "the newcomer");
+    assert!(n.file_meta(&fid).is_some(), "the newcomer holds no card for the deleted post's file");
+    dmc_request_file(&n, &fid, &o.device_id).await;
+    assert!(
+        wait_until(20, async || dmc_bytes(&n, &fid).as_deref() == Some(contents)).await,
+        "no member served the deleted post's file to the newcomer",
+    );
+}
+
+/// Channel, 17.2 (b): the author and a member present for two edits keep both earlier
+/// versions; a newcomer's join sync gives only the current text and `edited_at`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmc_channel_edit_history_stays_with_members_present_and_a_newcomer_gets_only_the_current_text() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, mut n, server_id) = owner_member_and_joiner(&relay, DMC_O, DMC_M, DMC_N).await;
+    let general = general_channel_of(&server_id);
+    expect_mls_leaf(&o, &server_id, &m.device_id, 20).await;
+
+    let (first, second, last) = ("first words", "second words", "final words");
+    o.cmd_tx
+        .send(NodeCommand::SendChannelMessage {
+            server_id: server_id.clone(),
+            channel_id: general.clone(),
+            text: first.into(),
+            message_id: "dmc-ch-ed".into(),
+            reply_to_mid: None,
+            link_preview: None,
+        })
+        .await
+        .unwrap();
+    assert!(wait_until(20, async || m.store().channel_message_exists("dmc-ch-ed")).await, "precondition: the member holds the post");
+    for text in [second, last] {
+        o.cmd_tx
+            .send(NodeCommand::EditChannelMessage {
+                server_id: server_id.clone(),
+                channel_id: general.clone(),
+                message_id: "dmc-ch-ed".into(),
+                new_text: text.into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            wait_until(15, async || dmc_row(&m, "channel_messages", "dmc-ch-ed").is_some_and(|r| r.text == text)).await,
+            "the member takes the edit to {text:?} live",
+        );
+    }
+    for (node, who) in [(&o, "the author"), (&m, "a member present")] {
+        assert_eq!(
+            dmc_edits(node, "dmc-ch-ed"),
+            vec![(first.to_string(), second.to_string()), (second.to_string(), last.to_string())],
+            "{who}, present for both edits, keeps each earlier version",
+        );
+    }
+    let author_row = dmc_row(&o, "channel_messages", "dmc-ch-ed").expect("author row");
+    assert!(author_row.edited_at.is_some(), "precondition: the author's row is marked edited");
+
+    n.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    assert!(
+        wait_event(&mut n, std::time::Duration::from_secs(20), |e| matches!(e, NetworkEvent::ServerJoined { server_id: s, .. } if *s == server_id)).await,
+        "precondition: N joins",
+    );
+    assert!(
+        wait_until(30, async || dmc_row(&n, "channel_messages", "dmc-ch-ed").is_some()).await,
+        "the join sync never carried the edited post",
+    );
+    let fresh = dmc_row(&n, "channel_messages", "dmc-ch-ed").unwrap();
+    assert_eq!(fresh.text, last, "the newcomer holds the current text");
+    assert_eq!(fresh.edited_at, author_row.edited_at, "the newcomer holds the edit date");
+    assert!(dmc_edits(&n, "dmc-ch-ed").is_empty(), "the newcomer holds earlier versions: {:?}", dmc_edits(&n, "dmc-ch-ed"));
+}
+
+// e15-t0
+// HISTORY_SYNC_PLAN 9 "Measure first": what a join and a return cost today, written so
+// the same run measures the newest-first join (T2) without edits.
+
+const T0_O: u8 = 230;
+const T0_J: u8 = 231;
+const T0_R: u8 = 232;
+/// Author identities 100..=199: members admitted through the join ring that never come
+/// online, so only the owner holds and serves the history.
+const T0_AUTHORS: std::ops::RangeInclusive<u8> = 100..=199;
+
+/// One planted row of the measured history.
+struct T0Row {
+    cid: String,
+    ts: i64,
+    mid: String,
+}
+
+/// Admit every identity in `tags` to `server_id` through its join ring, as parked asks
+/// from devices that are never online.
+async fn t0_admit_authors(relay: &MockRelay, owner: &mut TestNode, server_id: &str, tags: &[u8]) {
+    // The ring is read on a catch-up, so the owner is away while the asks park and reads
+    // them when it comes back, as a member does after a night offline.
+    go_offline(relay, owner, server_id).await;
+    let now = super::types::now_ms();
+    for &t in tags {
+        let kp = tag_kp(t);
+        let dev = kp.peer_id();
+        let ask = super::types::HavenMessage::ServerJoinRequest {
+            server_id: server_id.to_string(),
+            twitch_proof_json: None,
+            nsfw_confirmed: false,
+            requested_at: now,
+            device_list: None,
+            parked: true,
+            key_package: None,
+            reply_key: fresh_reply_key(),
+            card: None,
+            avatar_b64: String::new(),
+            ask: join_ask(server_id, now, &kp),
+            follows_leave: None,
+        };
+        let frame = sealed_to_members(relay, server_id, &dev, &ask);
+        relay.inject_topic(server_id, super::types::JOIN_TOPIC, &dev, frame);
+    }
+    relay.set_online(&owner.device_id, true);
+    let want: Vec<String> = tags.iter().map(|t| tag_kp(*t).peer_id()).collect();
+    let admitted = wait_until(300, async || {
+        drain_events(owner);
+        owner.live_server_state(server_id).await.is_some_and(|s| want.iter().all(|w| s.is_member(w)))
+    })
+    .await;
+    let held = owner.live_server_state(server_id).await.map(|s| want.iter().filter(|w| s.is_member(w)).count());
+    assert!(admitted, "the owner never admitted every author through the join ring: {held:?} of {}", want.len());
+}
+
+/// A link card about the size of a real one: title, description and a small thumbnail.
+fn t0_card(i: usize) -> crate::node::LinkPreviewRef {
+    crate::node::LinkPreviewRef {
+        url: format!("https://example.com/article/{i}"),
+        title: format!("An article people shared, number {i}, with a fairly ordinary title"),
+        description: "A description of the page as its og:description gives it, cut where the sender cuts it, long enough to be typical of a news site or a blog post.".to_string(),
+        domain: "example.com".to_string(),
+        site_name: "Example".to_string(),
+        thumb_webp_b64: Some("UklGR".repeat(240)),
+        thumb_w: Some(400),
+        thumb_h: Some(210),
+        rich: None,
+    }
+}
+
+/// Plant `n` signed rows into `store`: row `i` (counted from `first`) by author
+/// `authors[i % len]`, in channel `cids[i % len]`, at `start + i * step` ms; 17 rows in
+/// 100 carry a link card and 1 in 100 is deleted by its author. Rows are returned in
+/// time order.
+#[allow(clippy::too_many_arguments)]
+fn t0_plant(
+    store: &crate::storage::MessageStore,
+    server_id: &str,
+    cids: &[String],
+    authors: &[(NativeKeypair, String)],
+    first: usize,
+    n: usize,
+    start: i64,
+    step: i64,
+    tag: &str,
+) -> Vec<T0Row> {
+    const FILLER: &str = "the quick brown fox jumps over the lazy dog while the channel keeps talking about everything and nothing at all, again and again and again";
+    let mut out = Vec::with_capacity(n);
+    for chunk in (first..first + n).collect::<Vec<_>>().chunks(2_000) {
+        store.begin_transaction().expect("begin");
+        for &i in chunk {
+            let (kp, pk_b64) = &authors[i % authors.len()];
+            let cid = &cids[i % cids.len()];
+            let ts = start + (i - first) as i64 * step;
+            let mid = format!("t0-{tag}-{i}");
+            let len = 20 + (i * 37) % 120;
+            let text = format!("{i} {}", &FILLER[..len.min(FILLER.len())]);
+            let order_us = ts * 1000;
+            let card = (i % 100 < 17).then(|| t0_card(i));
+            let digest = card.as_ref().map(super::crypto_handler::link_preview_digest);
+            let extras = super::crypto_handler::SignedExtras {
+                mid: Some(&mid),
+                reply_to: None,
+                file_id: None,
+                order_us: Some(order_us),
+                lp_digest: digest.as_deref(),
+                album: None,
+                blob_pin: None,
+                ext: None,
+            };
+            let ctx = format!("{server_id}:{cid}");
+            let (sig, pk) = super::crypto_handler::sign_message_versioned(kp, pk_b64, "ch", &ctx, &kp.peer_id(), ts, &extras, &text);
+            store
+                .insert_channel_message(
+                    server_id, cid, &kp.peer_id(), &text, false, ts, sig.as_deref(), pk.as_deref(), Some(&mid), None, None,
+                    Some(order_us), None, crate::storage::messages::RowV4::NONE,
+                )
+                .expect("plant row");
+            if let Some(card) = &card {
+                let json = serde_json::to_string(card).unwrap();
+                store.update_channel_link_preview_and_sig(&mid, Some(&json), sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::stored_now()).expect("plant card");
+            }
+            if i % 100 == 50 {
+                let row = super::message_ops::RowExtras::load_channel(store, &mid);
+                let at = ts + 1;
+                let (dsig, dpk) =
+                    super::crypto_handler::sign_message_versioned(kp, pk_b64, "ch-delete", &ctx, &kp.peer_id(), at, &row.as_signed(&mid), &text);
+                store.hide_channel_message(&mid, at, dsig.as_deref(), dpk.as_deref(), crate::storage::messages::StampLimit::stored_now()).expect("plant deletion");
+            }
+            out.push(T0Row { cid: cid.clone(), ts, mid });
+        }
+        store.commit_transaction().expect("commit");
+    }
+    // A device's time index carries the message id from its first start (the startup
+    // window); a test store has the form `open()` makes until upgraded (F1).
+    store.upgrade_time_index_for_test();
+    out
+}
+
+/// The responder's page for one ask, timed: median ms of 5 builds, rows served, `total`.
+fn t0_serve(store: &crate::storage::MessageStore, sid: &str, cid: &str, ask: &super::types::HavenMessage) -> (f64, usize, u32) {
+    let super::types::HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, partial_ok, until, .. } = ask else {
+        panic!("not a channel ask");
+    };
+    let mut times = Vec::new();
+    let mut last = (0, 0);
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let (page, count) = super::sync_handler::build_channel_sync_batch(
+            store, sid, cid, *since_timestamp, sender_timestamps, gap.as_ref(), *partial_ok, *until,
+            Default::default(),
+        )
+        .expect("serve a page");
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        let total = match page {
+            super::types::MessageEnvelope::ChannelSyncBatch { total, .. } => total,
+            _ => 0,
+        };
+        last = (count, total);
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (times[2], last.0, last.1)
+}
+
+/// The ask a device holding nothing of `cid` sends (bottom of today's ascending history),
+/// and one whose every sender stands just below the newest 200 rows (its top).
+fn t0_bottom_and_top_asks(sid: &str, cid: &str, rows: &[T0Row], authors: &[(NativeKeypair, String)]) -> (super::types::HavenMessage, super::types::HavenMessage) {
+    let empty = crate::test_tmp::tempdir().expect("scratch");
+    let scratch = crate::storage::MessageStore::open(empty.path().join("t0.db").to_str().unwrap(), "t0").expect("scratch store");
+    let bottom = super::sync_handler::channel_sync_request(&scratch, sid, cid, true);
+    let in_channel: Vec<&T0Row> = rows.iter().filter(|r| r.cid == cid).collect();
+    let cut = in_channel[in_channel.len().saturating_sub(201)].ts;
+    let marks: HashMap<String, i64> = authors.iter().map(|(kp, _)| (kp.peer_id(), cut)).collect();
+    let top = super::types::HavenMessage::ChannelSyncRequest {
+        server_id: sid.to_string(),
+        channel_id: cid.to_string(),
+        since_timestamp: cut,
+        sender_timestamps: marks,
+        gap: None,
+        partial_ok: true,
+        until: None,
+        newest_first: false,
+        limit: None,
+        from_row: None,
+        until_mid: None,
+        after_mid: None,
+        ask: None, gap_after: None, changes: None, changes_after: None, mids: None, };
+    (bottom, top)
+}
+
+/// Bytes of `db_path` and its WAL as they stand, then of the file alone after a checkpoint.
+fn t0_db_bytes(db_path: &str, passphrase: &str) -> (u64, u64, u64) {
+    let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let (main, wal) = (size(db_path), size(&format!("{db_path}-wal")));
+    if let Ok(store) = crate::storage::MessageStore::open(db_path, passphrase) {
+        let _ = store.conn_for_test().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    (main, wal, size(db_path))
+}
+
+/// `SELECT COUNT(*)` of the ids in `mids` that `probe` holds.
+fn t0_held(probe: &crate::storage::MessageStore, mids: &[String]) -> usize {
+    let list = mids.iter().map(|m| format!("'{m}'")).collect::<Vec<_>>().join(",");
+    probe
+        .conn_for_test()
+        .query_row(&format!("SELECT COUNT(*) FROM channel_messages WHERE message_id IN ({list})"), [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) as usize
+}
+
+fn t0_count(probe: &crate::storage::MessageStore, sid: &str) -> usize {
+    probe
+        .conn_for_test()
+        .query_row("SELECT COUNT(*) FROM channel_messages WHERE server_id = ?1", [sid], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) as usize
+}
+
+/// The ids of the newest 50 rows planted in `cid`.
+fn t0_newest_50(rows: &[T0Row], cid: &str) -> Vec<String> {
+    rows.iter().rev().filter(|r| r.cid == cid).take(50).map(|r| r.mid.clone()).collect()
+}
+
+/// What one wait for history saw, in ms from its start.
+#[derive(Default)]
+struct T0Wait {
+    welcome_ms: Option<u64>,
+    joined_ms: Option<u64>,
+    first50_ms: Option<u64>,
+    all_ms: Option<u64>,
+    progress: [Option<u64>; 3],
+    landed: usize,
+}
+
+/// Poll `node` until it holds `want` rows of `sid` (and, with `welcome_too`, took the
+/// Welcome) or `max_secs` pass, noting when the Welcome came, when the newest 50 of the
+/// opened channel landed and when 10/50/90% did. Today's history rides Olm and can land
+/// before the Welcome, so the wait does not end at the last row alone.
+#[allow(clippy::too_many_arguments)]
+async fn t0_wait(
+    node: &mut TestNode,
+    others: &mut [&mut TestNode],
+    sid: &str,
+    newest: &[String],
+    base: usize,
+    want: usize,
+    welcome_too: bool,
+    max_secs: u64,
+) -> T0Wait {
+    let probe = crate::storage::MessageStore::open(&node.db_path, &node.passphrase).expect("probe store");
+    let started = std::time::Instant::now();
+    let mut w = T0Wait::default();
+    let mut last_count = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    loop {
+        let at = started.elapsed().as_millis() as u64;
+        while let Ok(ev) = node.event_rx.try_recv() {
+            match ev {
+                NetworkEvent::MlsEpochChanged { server_id, channel_id: None, .. } if server_id == sid && w.welcome_ms.is_none() => {
+                    w.welcome_ms = Some(at)
+                }
+                NetworkEvent::ServerJoined { server_id, .. } if server_id == sid && w.joined_ms.is_none() => w.joined_ms = Some(at),
+                _ => {}
+            }
+        }
+        for o in others.iter_mut() {
+            drain_events(o);
+        }
+        if w.first50_ms.is_none() && t0_held(&probe, newest) == newest.len() {
+            w.first50_ms = Some(at);
+        }
+        if last_count.elapsed() >= std::time::Duration::from_millis(500) {
+            last_count = std::time::Instant::now();
+            w.landed = t0_count(&probe, sid).saturating_sub(base);
+            for (k, pct) in [10usize, 50, 90].iter().enumerate() {
+                if w.progress[k].is_none() && w.landed * 100 >= want * pct {
+                    w.progress[k] = Some(at);
+                }
+            }
+            if w.landed >= want && w.all_ms.is_none() {
+                w.all_ms = Some(at);
+            }
+            if w.all_ms.is_some() && (!welcome_too || w.welcome_ms.is_some()) {
+                break;
+            }
+        }
+        if started.elapsed().as_secs() >= max_secs {
+            break;
+        }
+        sleep_ms(50).await;
+    }
+    w
+}
+
+/// `to - from` in ms, negative when `to` came first.
+fn t0_since(from: Option<u64>, to: Option<u64>) -> serde_json::Value {
+    match (from, to) {
+        (Some(a), Some(b)) => serde_json::json!(b as i64 - a as i64),
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn t0_emit(line: &serde_json::Value) {
+    crate::hollow_log!("[t0] {line}");
+    if let Ok(out) = std::env::var("HOLLOW_MEASURE_OUT") {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(out).expect("measure out");
+        writeln!(f, "{line}").expect("write measure line");
+    }
+}
+
+/// The 100 author keys and their public keys as signatures carry them.
+fn t0_authors() -> Vec<(NativeKeypair, String)> {
+    use base64::Engine as _;
+    T0_AUTHORS
+        .map(|t| {
+            let kp = tag_kp(t);
+            let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+            (kp, pk)
+        })
+        .collect()
+}
+
+/// An owner with a server of `channels` text channels (`#general` first) and the 100
+/// authors admitted.
+async fn t0_server(relay: &MockRelay, channels: usize) -> (TestNode, String, Vec<String>) {
+    let mut o = spawn_node_with_friends(relay, T0_O, T0_O, &[]).await;
+    let server_id = create_server_and_wait(&mut o, "T0 history").await;
+    let general = general_channel_of(&server_id);
+    let mut cids = vec![general];
+    for i in 1..channels {
+        let cid = crate::node::new_channel_id(&server_id);
+        o.cmd_tx
+            .send(NodeCommand::CreateChannel { server_id: server_id.clone(), channel_id: cid.clone(), name: format!("t0-{i}"), category: None, channel_type: "text".into() })
+            .await
+            .unwrap();
+        cids.push(cid);
+    }
+    let made = wait_until(30, async || {
+        drain_events(&mut o);
+        o.live_server_state(&server_id).await.is_some_and(|s| cids.iter().all(|c| s.channels.contains_key(c)))
+    })
+    .await;
+    assert!(made, "the owner never made its channels");
+    let tags: Vec<u8> = T0_AUTHORS.collect();
+    t0_admit_authors(relay, &mut o, &server_id, &tags).await;
+    (o, server_id, cids)
+}
+
+/// Plant `n` rows over the last nine minutes (inside every author's membership, give or
+/// take its slack), 5 ms apart at most so no author has two rows in one millisecond.
+fn t0_seed(o: &TestNode, server_id: &str, cids: &[String], authors: &[(NativeKeypair, String)], n: usize) -> (Vec<T0Row>, f64) {
+    let window: i64 = 9 * 60 * 1000 - 5_000;
+    let step = (window / n.max(1) as i64).clamp(1, 5);
+    let start = super::types::now_ms() - 9 * 60 * 1000;
+    let started = std::time::Instant::now();
+    let rows = t0_plant(&o.store(), server_id, cids, authors, 0, n, start, step, "h");
+    (rows, started.elapsed().as_secs_f64())
+}
+
+/// One fresh member joining a server whose owner holds `n` rows in `channels` channels.
+async fn t0_join_run(n: usize, channels: usize, max_secs: u64) -> serde_json::Value {
+    let relay = MockRelay::new();
+    let authors = t0_authors();
+    let (mut o, server_id, cids) = t0_server(&relay, channels).await;
+    let (rows, seed_s) = t0_seed(&o, &server_id, &cids, &authors, n);
+    let opened = cids[0].clone();
+    let newest = t0_newest_50(&rows, &opened);
+    let (bottom, top) = t0_bottom_and_top_asks(&server_id, &opened, &rows, &authors);
+    let (bottom_ms, bottom_rows, _) = t0_serve(&o.store(), &server_id, &opened, &bottom);
+    let (top_ms, top_rows, _) = t0_serve(&o.store(), &server_id, &opened, &top);
+
+    let mut j = spawn_node_with_friends(&relay, T0_J, T0_J, &[]).await;
+    sleep_ms(1_000).await; // settle: the new device's start-up traffic stays out of the meter
+    drain_events(&mut j);
+    relay.reset_meter();
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    let w = t0_wait(&mut j, &mut [&mut o], &server_id, &newest, 0, n, true, max_secs).await;
+    sleep_ms(2_000).await; // ABSENCE: pages still on their way count too
+    drain_events(&mut j);
+    drain_events(&mut o);
+    let meter = relay.meter().unwrap_or_default();
+    let asks = j.carried_of_type("ch_sync_req").await;
+    let pages = asks.len();
+    let desc_pages = asks.iter().filter(|v| v.get("newest_first").and_then(|b| b.as_bool()) == Some(true)).count();
+    let (db_main, db_wal, db_checkpointed) = t0_db_bytes(&j.db_path, &j.passphrase);
+    let line = serde_json::json!({
+        "kind": "join",
+        "rows": n,
+        "channels": channels,
+        "authors": authors.len(),
+        "cards_per_100": 17,
+        "deleted_per_100": 1,
+        "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "seed_s": (seed_s * 10.0).round() / 10.0,
+        "join_to_welcome_ms": w.welcome_ms,
+        "join_to_server_joined_ms": w.joined_ms,
+        "ttfm_ms": t0_since(w.welcome_ms, w.first50_ms),
+        "join_to_newest_50_ms": w.first50_ms,
+        "welcome_to_all_ms": t0_since(w.welcome_ms, w.all_ms),
+        "join_to_all_ms": w.all_ms,
+        "progress_ms_10_50_90": w.progress,
+        "landed": w.landed,
+        "complete": w.landed >= n,
+        "relay_bytes": meter.bytes_out,
+        "relay_frames": meter.deliveries,
+        "relay_direct_frames": meter.direct_deliveries,
+        "relay_broadcast_frames": meter.broadcast_deliveries,
+        "channel_asks": pages,
+        "desc_asks": desc_pages,
+        // The harness fill waits 20 ms between pages; a desktop 100 ms, a phone 500 ms.
+        "join_to_all_ms_desktop_est": w.all_ms.map(|a| a + desc_pages as u64 * 80),
+        "join_to_all_ms_mobile_est": w.all_ms.map(|a| a + desc_pages as u64 * 480),
+        "joiner_db_bytes": db_main,
+        "joiner_wal_bytes": db_wal,
+        "joiner_db_bytes_checkpointed": db_checkpointed,
+        "responder_ms_bottom": (bottom_ms * 100.0).round() / 100.0,
+        "responder_rows_bottom": bottom_rows,
+        "responder_ms_top": (top_ms * 100.0).round() / 100.0,
+        "responder_rows_top": top_rows,
+    });
+    t0_emit(&line);
+    line
+}
+
+/// A member holding `base` rows is away while `n` more arrive, then returns.
+async fn t0_return_run(base: usize, n: usize, max_secs: u64, fresh: bool) -> serde_json::Value {
+    let relay = MockRelay::new();
+    let authors = t0_authors();
+    let (mut o, server_id, cids) = t0_server(&relay, 1).await;
+    let general = cids[0].clone();
+    // The history and what arrives later share one row numbering, so the later rows
+    // continue the earlier ones' spacing without any author's two rows meeting.
+    let window: i64 = 4 * 60 * 1000;
+    let step = (window / (base + n).max(1) as i64).clamp(1, 5);
+    let start = super::types::now_ms() - 9 * 60 * 1000;
+    let rows = t0_plant(&o.store(), &server_id, &cids, &authors, 0, base, start, step, "b");
+
+    let mut r = spawn_node_with_friends(&relay, T0_R, T0_R, &[]).await;
+    sleep_ms(1_000).await; // settle: the new device's start-up traffic stays out of the meter
+    r.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    let w0 = t0_wait(&mut r, &mut [&mut o], &server_id, &t0_newest_50(&rows, &general), 0, base, true, max_secs).await;
+    assert!(w0.landed >= base, "the returning member never took the history before leaving: {}", w0.landed);
+    // ABSENCE: the join's last pages, and past the 30 s a dispatched catch-up stays
+    // pending (`SyncCoordinator::cleanup_stale`): a return inside it asks nothing.
+    for _ in 0..32 {
+        drain_events(&mut r);
+        drain_events(&mut o);
+        sleep_ms(1_000).await; // the coordinator window has no probe: a return inside it asks nothing
+    }
+    // Away past the relay's grace: R comes back on a fresh session and catches up.
+    relay.suspend(&r.device_id);
+    assert!(wait_until(10, async || !o.sees_peer(&r.device_id).await).await, "R goes away");
+
+    let later = t0_plant(&o.store(), &server_id, &cids, &authors, base, n, start + base as i64 * step, step, "b");
+    if fresh {
+        // R-A2-1's shape: one row of R's own whose lookback lies above the whole missed
+        // stretch (the server is minutes old, so it is dated ahead, not weeks later).
+        plant_signed_channel_rows(&r.store(), T0_R, &server_id, &general, &[(super::types::now_ms() + 30 * 60_000, "t0-fresh".to_string())]);
+    }
+    let ask = super::sync_handler::channel_sync_request(&r.store(), &server_id, &general, true);
+    let (first_ms, first_rows, first_total) = t0_serve(&o.store(), &server_id, &general, &ask);
+
+    drain_events(&mut r);
+    let asks_before = r.carried_of_type("ch_sync_req").await.len();
+    relay.expire_session(&r.device_id);
+    relay.reset_meter();
+    relay.resume(&r.device_id);
+    let w = t0_wait(&mut r, &mut [&mut o], &server_id, &t0_newest_50(&later, &general), base, n, false, max_secs).await;
+    sleep_ms(2_000).await; // ABSENCE: pages still on their way count too
+    let meter = relay.meter().unwrap_or_default();
+    let return_asks = r.carried_of_type("ch_sync_req").await;
+    let return_pages = return_asks.len().saturating_sub(asks_before);
+    let return_desc = return_asks[asks_before.min(return_asks.len())..]
+        .iter()
+        .filter(|v| v.get("newest_first").and_then(|b| b.as_bool()) == Some(true))
+        .count();
+    let line = serde_json::json!({
+        "kind": "return",
+        "base_rows": base,
+        "new_rows": n,
+        "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "first_page_total": first_total,
+        "first_page_rows": first_rows,
+        "first_page_ms": (first_ms * 100.0).round() / 100.0,
+        "return_to_newest_50_ms": w.first50_ms,
+        "return_to_all_ms": w.all_ms,
+        "progress_ms_10_50_90": w.progress,
+        "landed": w.landed,
+        "complete": w.landed >= n,
+        "relay_bytes": meter.bytes_out,
+        "relay_frames": meter.deliveries,
+        "return_asks": return_pages,
+        "return_desc_asks": return_desc,
+        "fresh_row": fresh,
+    });
+    t0_emit(&line);
+    line
+}
+
+/// T0 baseline (HISTORY_SYNC_PLAN 9). `HOLLOW_MEASURE=1` runs it; one JSON line per run
+/// goes to `HOLLOW_MEASURE_OUT`. `HOLLOW_T0_ROWS` (1000,10000,100000),
+/// `HOLLOW_T0_CHANNELS` (1,10), `HOLLOW_T0_RETURNS` (500,2000,10000; an empty value skips
+/// that part), `HOLLOW_T0_MAX_SECS` (1800 per wait).
+///   HOLLOW_MEASURE=1 HOLLOW_MEASURE_OUT=/path/t0.jsonl \
+///   cargo test --lib t0_baseline_history_sync -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "T0 benchmark: seeds up to 100k rows. HOLLOW_MEASURE=1, run with --ignored."]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t0_baseline_history_sync() {
+    if std::env::var("HOLLOW_MEASURE").ok().as_deref() != Some("1") {
+        return;
+    }
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let list = |name: &str, default: &[usize]| -> Vec<usize> {
+        match std::env::var(name) {
+            Ok(v) if v.trim().is_empty() => Vec::new(),
+            Ok(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+            Err(_) => default.to_vec(),
+        }
+    };
+    let max_secs = g1_env_u64("HOLLOW_T0_MAX_SECS", 1_800);
+    for n in list("HOLLOW_T0_ROWS", &[1_000, 10_000, 100_000]) {
+        for channels in list("HOLLOW_T0_CHANNELS", &[1, 10]) {
+            t0_join_run(n, channels, max_secs).await;
+        }
+    }
+    for n in list("HOLLOW_T0_RETURNS", &[500, 2_000, 10_000]) {
+        t0_return_run(1_000, n, max_secs, false).await;
+    }
+}
+
+// t1-history-sync: the responder half of the newest-first join
+mod t1_history {
+    use super::*;
+    use super::super::types::{HavenMessage, MessageEnvelope};
+
+    /// Whole channel sync pages the nodes sealed into Olm, by ciphertext (test only).
+    static SEALED_PAGES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, MessageEnvelope>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    pub(super) fn note_sealed_page(frame: &[u8], plaintext: &str) {
+        let Ok(env @ MessageEnvelope::ChannelSyncBatch { .. }) = serde_json::from_str::<MessageEnvelope>(plaintext) else { return };
+        if let Ok(HavenMessage::Encrypted { body, .. }) = serde_json::from_slice(super::super::frame_auth::unchecked_body(frame)) {
+            SEALED_PAGES.lock().unwrap_or_else(|p| p.into_inner()).insert(body, env);
+        }
+    }
+
+    /// One newest-first page as the wiretap saw it go from one device to another.
+    #[derive(Debug, Clone)]
+    struct Sent {
+        cid: String,
+        ts: Vec<i64>,
+        mids: Vec<String>,
+        has_more: Option<bool>,
+        held_from: Option<i64>,
+    }
+
+    /// The newest-first pages `from` sealed to `to`, oldest first.
+    fn newest_first_pages(relay: &MockRelay, from: &TestNode, to: &TestNode) -> Vec<Sent> {
+        let pages = SEALED_PAGES.lock().unwrap_or_else(|p| p.into_inner());
+        relay
+            .wiretap()
+            .frames
+            .iter()
+            .filter(|f| f.from == from.device_id && f.to.as_deref() == Some(to.device_id.as_str()))
+            .filter_map(|f| match serde_json::from_slice::<HavenMessage>(&f.body) {
+                Ok(HavenMessage::Encrypted { body, .. }) => pages.get(&body).cloned(),
+                _ => None,
+            })
+            .filter_map(|env| match env {
+                MessageEnvelope::ChannelSyncBatch { cid, messages, has_more, held_from, newest_first: true, .. } => Some(Sent {
+                    cid,
+                    ts: messages.iter().map(|m| m.ts).collect(),
+                    mids: messages.iter().filter_map(|m| m.mid.clone()).collect(),
+                    has_more,
+                    held_from,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn desc_ask(server_id: &str, channel_id: &str, until: Option<i64>, limit: u16) -> HavenMessage {
+        cursor_ask(server_id, channel_id, until, None, limit)
+    }
+
+    /// A newest-first ask below the cursor (`until`, `until_mid`).
+    fn cursor_ask(server_id: &str, channel_id: &str, until: Option<i64>, until_mid: Option<String>, limit: u16) -> HavenMessage {
+        HavenMessage::ChannelSyncRequest {
+            server_id: server_id.to_string(),
+            channel_id: channel_id.to_string(),
+            since_timestamp: -1,
+            sender_timestamps: HashMap::new(),
+            gap: None,
+            partial_ok: true,
+            until,
+            newest_first: true,
+            limit: Some(limit),
+            from_row: None,
+            until_mid,
+            after_mid: None,
+            ask: None, gap_after: None, changes: None, changes_after: None, mids: None, }
+    }
+
+    /// `asker` asks `holder` once and waits for the newest-first page it answers with.
+    async fn ask_page(relay: &MockRelay, asker: &TestNode, holder: &TestNode, ask: HavenMessage, cid: &str) -> Sent {
+        let before = newest_first_pages(relay, holder, asker).len();
+        carry_as(asker, holder, ask).await;
+        assert!(
+            wait_until(20, async || newest_first_pages(relay, holder, asker).len() > before).await,
+            "the holder never answered the newest-first ask",
+        );
+        let page = newest_first_pages(relay, holder, asker).remove(before);
+        assert_eq!(page.cid, cid);
+        page
+    }
+
+    async fn join(node: &mut TestNode, server_id: &str, who: &str) {
+        node.cmd_tx
+            .send(NodeCommand::JoinServer {
+                server_id: server_id.to_string(),
+                twitch_proof_json: None,
+                nsfw_confirmed: false,
+                owner_pin: None,
+                join_key: invite_key(server_id),
+            })
+            .await
+            .unwrap();
+        let joined = wait_event(node, std::time::Duration::from_secs(15), |ev| {
+            matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if sid == server_id)
+        })
+        .await;
+        assert!(joined, "{who} joins the server");
+    }
+
+    fn setup() -> crate::test_tmp::TestDir {
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        global_tmp
+    }
+
+    /// A member's newest-first ask, carried over Olm through the responder's gates, gets
+    /// the channel's newest page first, then the page below it down to the start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn t1h_a_members_descending_ask_gets_the_newest_page() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        relay.start_wiretap();
+        const O_MASTER: u8 = 140;
+        const C_MASTER: u8 = 141;
+        let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+        let c_master = NativeKeypair::from_secret_bytes(&seed_bytes(C_MASTER)).peer_id();
+        let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&c_master]).await;
+        let mut c = spawn_node_with_friends(&relay, C_MASTER, C_MASTER, &[&o_master]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let server_id = create_server_and_wait(&mut o, "Long History").await;
+        let general = general_channel_of(&server_id);
+        join(&mut c, &server_id, "C").await;
+        expect_olm_confirmed(&o, &c, 30).await;
+
+        let t = super::super::types::now_ms() - 10 * 86_400_000;
+        let rows: Vec<(i64, String)> = (0..250).map(|i| (t + i * 10, format!("t1-row-{i:03}"))).collect();
+        plant_signed_channel_rows(&o.store(), O_MASTER, &server_id, &general, &rows);
+
+        let top = ask_page(&relay, &c, &o, desc_ask(&server_id, &general, None, 100), &general).await;
+        assert_eq!(top.ts, (150..250).map(|i| t + i * 10).collect::<Vec<_>>(), "not the newest 100 rows, oldest first");
+        assert_eq!((top.has_more, top.held_from), (Some(true), None));
+        let mut until = (top.ts[0], top.mids.first().cloned());
+        let mut pages = vec![top];
+        loop {
+            let page = ask_page(&relay, &c, &o, cursor_ask(&server_id, &general, Some(until.0), until.1.clone(), 100), &general).await;
+            let last = page.has_more != Some(true);
+            assert_eq!(page.held_from, None, "a full holder vouches for all of it");
+            if let (Some(ts), Some(mid)) = (page.ts.first(), page.mids.first()) {
+                until = (*ts, Some(mid.clone()));
+            }
+            pages.push(page);
+            if last {
+                break;
+            }
+            assert!(pages.len() < 10, "the pages never reached the start");
+        }
+        let planted: std::collections::BTreeSet<String> = rows.iter().map(|(_, m)| m.clone()).collect();
+        let served: std::collections::BTreeSet<String> = pages.iter().flat_map(|p| p.mids.clone()).filter(|m| m.starts_with("t1-row-")).collect();
+        assert_eq!(served, planted, "the pages left a planted row out");
+        assert_eq!(pages.len(), 3, "100 + 100 + the last 50 and the founding rows");
+    }
+
+    /// Newest-first asks for a restricted channel from a member who may not see it, and
+    /// from a stranger with an Olm session, get nothing; the Admin's same ask is answered
+    /// and the member's ask for a channel it sees is too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn t1h_descending_asks_from_a_non_qualifier_or_a_stranger_get_nothing() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        relay.start_wiretap();
+        const O_MASTER: u8 = 142; // owner
+        const B_MASTER: u8 = 143; // plain Member
+        const C_MASTER: u8 = 144; // Admin
+        const X_MASTER: u8 = 145; // the owner's friend, never a member
+        let id = |tag: u8| NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id();
+        let (o_master, b_master, c_master, x_master) = (id(O_MASTER), id(B_MASTER), id(C_MASTER), id(X_MASTER));
+        let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&b_master, &c_master, &x_master]).await;
+        let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&o_master]).await;
+        let mut c = spawn_node_with_friends(&relay, C_MASTER, C_MASTER, &[&o_master]).await;
+        let x = spawn_node_with_friends(&relay, X_MASTER, X_MASTER, &[&o_master]).await;
+        for n in [&b, &c, &x] {
+            expect_dm_pair_ready(&relay, &o, n, 25).await;
+        }
+        let server_id = create_server_and_wait(&mut o, "Vault Server").await;
+        let general = general_channel_of(&server_id);
+        join(&mut b, &server_id, "B").await;
+        join(&mut c, &server_id, "C").await;
+        expect_olm_confirmed(&o, &b, 30).await;
+        expect_olm_confirmed(&o, &c, 30).await;
+        expect_olm_confirmed(&o, &x, 30).await;
+        o.cmd_tx
+            .send(NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: c_master.clone(), new_role: "admin".to_string() })
+            .await
+            .unwrap();
+        assert!(
+            wait_until(20, async || o.live_role(&server_id, &c_master).await == crate::crdt::operations::MemberRole::Admin).await,
+            "C must be Admin",
+        );
+        let vault = crate::node::new_channel_id(&server_id);
+        o.cmd_tx
+            .send(NodeCommand::CreateChannel {
+                server_id: server_id.clone(),
+                channel_id: vault.clone(),
+                name: "vault".to_string(),
+                category: None,
+                channel_type: "text".to_string(),
+            })
+            .await
+            .unwrap();
+        o.cmd_tx
+            .send(NodeCommand::SetChannelVisibility { server_id: server_id.clone(), channel_id: vault.clone(), visibility: "admin".to_string() })
+            .await
+            .unwrap();
+        assert!(
+            wait_until(20, async || o.live_server_state(&server_id).await.is_some_and(|s| {
+                s.channels.contains_key(&vault) && !s.can_see_channel(&b_master, &vault) && s.can_see_channel(&c_master, &vault)
+            }))
+            .await,
+            "the owner must hold the vault as Admin-only",
+        );
+        let t = super::super::types::now_ms() - 86_400_000;
+        let rows: Vec<(i64, String)> = (0..30).map(|i| (t + i, format!("t1-vault-{i:02}"))).collect();
+        plant_signed_channel_rows(&o.store(), O_MASTER, &server_id, &vault, &rows);
+        plant_signed_channel_rows(&o.store(), O_MASTER, &server_id, &general, &[(t, "t1-general".to_string())]);
+
+        // The Admin's ask proves the owner willing and able, through the same path.
+        let shown = ask_page(&relay, &c, &o, desc_ask(&server_id, &vault, None, 20), &vault).await;
+        assert_eq!(shown.mids.len(), 20);
+        // The plain member is not over-blocked from a channel it sees.
+        let general_page = ask_page(&relay, &b, &o, desc_ask(&server_id, &general, None, 20), &general).await;
+        assert!(general_page.mids.contains(&"t1-general".to_string()));
+
+        for (round, (asker, who)) in [(&b, "a member who may not see the channel"), (&x, "a stranger")].into_iter().enumerate() {
+            carry_as(asker, &o, desc_ask(&server_id, &vault, None, 20)).await;
+            carry_as(asker, &o, desc_ask(&server_id, &vault, Some(t + 25), 200)).await;
+            // The Admin's ask in the same window: the owner was answering all along.
+            // (A different `until` each round, or the responder's de-dup answers it once.)
+            let _ = ask_page(&relay, &c, &o, desc_ask(&server_id, &vault, Some(t + 10 + round as i64), 20), &vault).await;
+            sleep_ms(1_000).await; // ABSENCE: no page of the restricted channel reaches the asker
+            let leaked: Vec<Sent> = newest_first_pages(&relay, &o, asker).into_iter().filter(|p| p.cid == vault).collect();
+            assert!(leaked.is_empty(), "{who} was served the restricted channel: {leaked:?}");
+            assert!(
+                channel_batch_rows_sent(&relay, &o, asker).iter().all(|m| !m.mid.as_deref().unwrap_or("").starts_with("t1-vault-")),
+                "{who} got a vault row on any page",
+            );
+        }
+    }
+
+    /// A holder whose history of a channel begins later (a hole below X) answers a
+    /// newest-first ask down to X, and only the page that reached it says `held_from: X`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn t1h_a_partial_holder_answers_a_descending_ask_with_held_from() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        relay.start_wiretap();
+        const O_MASTER: u8 = 146;
+        const C_MASTER: u8 = 147;
+        let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+        let c_master = NativeKeypair::from_secret_bytes(&seed_bytes(C_MASTER)).peer_id();
+        let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&c_master]).await;
+        let mut c = spawn_node_with_friends(&relay, C_MASTER, C_MASTER, &[&o_master]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let server_id = create_server_and_wait(&mut o, "Partial Holder").await;
+        let general = general_channel_of(&server_id);
+        join(&mut c, &server_id, "C").await;
+        expect_olm_confirmed(&o, &c, 30).await;
+
+        let t = super::super::types::now_ms() - 10 * 86_400_000;
+        let rows: Vec<(i64, String)> = (0..250).map(|i| (t + i * 10, format!("t1-held-{i:03}"))).collect();
+        let x = t + 500;
+        {
+            let store = o.store();
+            plant_signed_channel_rows(&store, O_MASTER, &server_id, &general, &rows);
+            store
+                .conn_for_test()
+                .execute(
+                    "INSERT INTO channel_sync_holes (server_id, channel_id, below, all_from) VALUES (?1, ?2, ?3, 0)",
+                    rusqlite::params![server_id, general, x],
+                )
+                .unwrap();
+            assert_eq!(store.channel_held_from(&server_id, &general), Some(x), "precondition: the holder vouches from X");
+        }
+        let top = ask_page(&relay, &c, &o, desc_ask(&server_id, &general, None, 100), &general).await;
+        assert_eq!((top.ts.len(), top.has_more, top.held_from), (100, Some(true), None), "held_from on a page with more below");
+        let bottom = ask_page(&relay, &c, &o, desc_ask(&server_id, &general, Some(top.ts[0]), 100), &general).await;
+        assert_eq!(bottom.has_more, None);
+        assert_eq!(bottom.held_from, Some(x), "the page reaching X must say where the holder vouches from");
+        assert!(bottom.ts.iter().all(|ts| *ts >= x), "a row below X was served");
+        assert_eq!(top.ts.len() + bottom.ts.len(), 200, "every row from X on, once");
+        let below = ask_page(&relay, &c, &o, desc_ask(&server_id, &general, Some(x), 100), &general).await;
+        assert_eq!((below.ts.len(), below.has_more, below.held_from), (0, None, Some(x)), "a stretch wholly below X");
+    }
+
+    /// A crowded millisecond (more rows than a page) walks down through Olm, the swarm
+    /// arm and the responder by each page's (timestamp, message id) cursor: every row
+    /// once, and the history below it is reached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn t1h_a_crowded_millisecond_walks_down_by_its_cursor() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        relay.start_wiretap();
+        const O_MASTER: u8 = 148;
+        const C_MASTER: u8 = 149;
+        let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+        let c_master = NativeKeypair::from_secret_bytes(&seed_bytes(C_MASTER)).peer_id();
+        let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&c_master]).await;
+        let mut c = spawn_node_with_friends(&relay, C_MASTER, C_MASTER, &[&o_master]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let server_id = create_server_and_wait(&mut o, "Crowded").await;
+        let general = general_channel_of(&server_id);
+        join(&mut c, &server_id, "C").await;
+        expect_olm_confirmed(&o, &c, 30).await;
+
+        let t = super::super::types::now_ms() - 10 * 86_400_000;
+        let mut rows: Vec<(i64, String)> = (0..5).map(|i| (t + i, format!("t1h-old-{i}"))).collect();
+        rows.extend((0..230).map(|i| (t + 100, format!("t1h-crowd-{i:03}"))));
+        rows.extend((0..5).map(|i| (t + 200 + i, format!("t1h-new-{i}"))));
+        plant_signed_channel_rows(&o.store(), O_MASTER, &server_id, &general, &rows);
+
+        let mut cursor: (Option<i64>, Option<String>) = (None, None);
+        let mut served: Vec<String> = Vec::new();
+        for _ in 0..10 {
+            let page = ask_page(&relay, &c, &o, cursor_ask(&server_id, &general, cursor.0, cursor.1.clone(), 100), &general).await;
+            served.extend(page.mids.iter().rev().cloned());
+            if page.has_more != Some(true) {
+                break;
+            }
+            cursor = (page.ts.first().copied(), page.mids.first().cloned());
+        }
+        let planted: Vec<String> = served.iter().filter(|m| m.starts_with("t1h-")).cloned().collect();
+        let unique: std::collections::BTreeSet<&String> = planted.iter().collect();
+        assert_eq!(unique.len(), planted.len(), "a row came twice");
+        assert_eq!(planted.len(), rows.len(), "the walk left a planted row out");
+        assert_eq!(planted.last().map(String::as_str), Some("t1h-old-0"), "the history below the crowd was never reached");
+    }
+}
+
+// w1-storage-node-wire: real hollow-msg4 messages (blob pin + extension map) through every live and catch-up path.
+
+const W1_SALT: [u8; 16] = [9; 16];
+
+fn w1_pin(tag: u8) -> String {
+    super::crypto_handler::blob_pin(&W1_SALT, &format!("{tag:02x}").repeat(32), 4_096 + u64::from(tag))
+}
+
+fn w1_ext() -> super::signed_ext::SignedExt {
+    super::signed_ext::SignedExt::from_pairs([("w1_future", "kept: as signed")])
+}
+
+/// The row keeps the v4 fields it was sent with and verifies under its v4 signature,
+/// so this device can re-serve it and be believed.
+fn w1_assert_v4_row(row: &crate::storage::messages::MessageSigRow, mid: &str, signer: &str, ty: &str, ctx: &str, pin: Option<&str>) {
+    assert_eq!(row.blob_pin.as_deref(), pin, "{mid}: the blob pin persisted");
+    assert_eq!(row.ext.as_ref(), Some(&w1_ext()), "{mid}: the extension map persisted");
+    let lp = row.link_preview.as_ref().map(super::crypto_handler::link_preview_digest);
+    let x = super::crypto_handler::SignedExtras {
+        mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(), order_us: row.order_us,
+        lp_digest: lp.as_deref(), album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
+    };
+    assert_eq!(super::crypto_handler::signature_version(&x), 4, "{mid}: a v4 row");
+    assert!(
+        super::crypto_handler::verify_message_signature_v2(
+            signer, row.signature.as_deref(), row.public_key.as_deref(), ty, ctx,
+            row.edited_at.unwrap_or(row.timestamp), &x, &row.text, &mut super::crypto_handler::PkCache::new(),
+        ),
+        "{mid}: the row verifies under its v4 signature"
+    );
+}
+
+/// Sends one file whose message carries a pin (when `tag` is set) and the map.
+#[allow(clippy::too_many_arguments)]
+async fn w1_send_file(node: &TestNode, dir: &std::path::Path, peer_id: Option<String>, server_id: Option<String>, channel_id: Option<String>, mid: &str, tag: Option<u8>) {
+    super::signed_ext::test_sign::attach(mid, tag.map(w1_pin), Some(w1_ext()));
+    let src = dir.join(format!("{mid}.txt"));
+    tokio::fs::write(&src, format!("w1 file {mid}")).await.expect("write file");
+    node.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id, server_id, channel_id, file_path: src.to_str().unwrap().to_string(), message_id: mid.to_string(),
+            message_text: String::new(), vthumb: None, override_width: None, override_height: None,
+            voice: false, poster: None, album: None,
+            read: None,
+        })))
+        .await
+        .unwrap();
+}
+
+/// A DM over Olm: a v4 file and a v4 text arrive live, a v4 file reaches a friend who
+/// was offline, and the author's edit and delete of v4 rows apply on the friend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_v4_dms_verify_live_after_an_absence_and_through_edit_and_delete() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 146;
+    const B_MASTER: u8 = 147;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+    drain_events(&mut a);
+    drain_events(&mut b);
+    let arrived = |mid: &'static str| move |ev: &NetworkEvent| matches!(ev, NetworkEvent::MessageReceived { message_id, .. } if message_id == mid);
+
+    w1_send_file(&a, global_tmp.path(), Some(b_master.clone()), None, None, "w1-dm-f0", Some(1)).await;
+    assert!(wait_event(&mut b, std::time::Duration::from_secs(10), arrived("w1-dm-f0")).await, "the v4 file message arrives live");
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-dm-f0").expect("receiver row"), "w1-dm-f0", &a_master, "dm", &b_master, Some(&w1_pin(1)));
+    w1_assert_v4_row(&a.store().get_dm_message_sig_row("w1-dm-f0").expect("sender row"), "w1-dm-f0", &a_master, "dm", &b_master, Some(&w1_pin(1)));
+
+    super::signed_ext::test_sign::attach("w1-dm-t0", None, Some(w1_ext()));
+    a.cmd_tx
+        .send(NodeCommand::SendMessage { peer_id: b_master.clone(), text: "a text with a map".into(), message_id: "w1-dm-t0".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(wait_event(&mut b, std::time::Duration::from_secs(10), arrived("w1-dm-t0")).await, "the v4 text arrives live");
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-dm-t0").unwrap(), "w1-dm-t0", &a_master, "dm", &b_master, None);
+
+    relay.set_online(&b.device_id, false);
+    assert!(wait_until(10, async || !a.sees_peer(&b.device_id).await).await, "A sees B leave");
+    w1_send_file(&a, global_tmp.path(), Some(b_master.clone()), None, None, "w1-dm-f1", Some(2)).await;
+    // The file goes out while the friend is away: A stores it and hands the relay all it queued.
+    assert!(wait_until(10, async || a.store().dm_message_exists("w1-dm-f1")).await, "A sends the file while B is away");
+    drain_and_settle(&relay, &mut a, "w1-away").await;
+    relay.set_online(&b.device_id, true);
+    assert!(wait_event(&mut b, std::time::Duration::from_secs(25), arrived("w1-dm-f1")).await, "the v4 file reaches the friend back from away");
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-dm-f1").unwrap(), "w1-dm-f1", &a_master, "dm", &b_master, Some(&w1_pin(2)));
+
+    a.cmd_tx
+        .send(NodeCommand::EditDmMessage { peer_id: b_master.clone(), message_id: "w1-dm-t0".into(), new_text: "edited, still v4".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || b.store().get_dm_message_sig_row("w1-dm-t0").is_some_and(|r| r.text == "edited, still v4")).await,
+        "the edit of a v4 row applies on the friend"
+    );
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-dm-t0").unwrap(), "w1-dm-t0", &a_master, "dm", &b_master, None);
+
+    a.cmd_tx
+        .send(NodeCommand::DeleteDmMessage { peer_id: b_master.clone(), message_id: "w1-dm-f0".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || b.store().deleted_message_ids(&["w1-dm-f0".to_string()]).is_ok_and(|d| d.len() == 1)).await,
+        "the delete of a v4 row applies on the friend"
+    );
+    drop((a, b));
+}
+
+/// A device linked after the send backfills a v4 DM from its sibling
+/// (`DmSiblingSyncBatch`), and the row it lands still verifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_a_linked_device_backfills_a_v4_dm_from_its_sibling() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 146;
+    const M_MASTER: u8 = 147;
+    const B_DEV: u8 = 148;
+    const C_DEV: u8 = 149;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M_MASTER)).peer_id();
+    let b_dev = NativeKeypair::from_secret_bytes(&seed_bytes(B_DEV)).peer_id();
+    let c_dev = NativeKeypair::from_secret_bytes(&seed_bytes(C_DEV)).peer_id();
+    super::resolver::seed_self(&m_master, std::slice::from_ref(&b_dev));
+    super::resolver::update_many(&m_master, [b_dev.as_str()]);
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&m_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(&relay, M_MASTER, B_DEV, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    w1_send_file(&b, global_tmp.path(), Some(a_master.clone()), None, None, "w1-sib-f0", Some(3)).await;
+    assert!(
+        wait_event(&mut a, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::MessageReceived { message_id, .. } if message_id == "w1-sib-f0")).await,
+        "the friend hears the v4 file"
+    );
+    w1_assert_v4_row(&a.store().get_dm_message_sig_row("w1-sib-f0").unwrap(), "w1-sib-f0", &m_master, "dm", &a_master, Some(&w1_pin(3)));
+
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    super::resolver::update_many(&m_master, [b_dev.as_str(), c_dev.as_str()]);
+    let c = spawn_node_full(&relay, M_MASTER, C_DEV, &[&a_master], Some(&[B_DEV])).await;
+    assert!(
+        wait_until(20, async || c.store().get_dm_message_sig_row("w1-sib-f0").is_some()).await,
+        "the linked device backfills the v4 DM from its sibling"
+    );
+    w1_assert_v4_row(&c.store().get_dm_message_sig_row("w1-sib-f0").unwrap(), "w1-sib-f0", &m_master, "dm", &a_master, Some(&w1_pin(3)));
+    drop((a, b, c));
+}
+
+/// A v4 post (a map, no file) signed and device-proven by `tag` (device = master),
+/// as the Olm channel arm receives it; `strip` drops the map on the way.
+fn w1_olm_post(tag: u8, sid: &str, cid: &str, mid: &str, strip: bool) -> super::types::MessageEnvelope {
+    use base64::Engine as _;
+    let kp = NativeKeypair::from_secret_bytes(&seed_bytes(tag));
+    let (me, map, ts) = (kp.peer_id(), w1_ext(), super::types::now_ms());
+    let text = "by the olm arm";
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ext: Some(&map), ..Default::default() };
+    let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+    let (sig, pk) = super::crypto_handler::sign_message_versioned(&kp, &pk, "ch", &format!("{sid}:{cid}"), &me, ts, &x, text);
+    let dev = super::post_proof::sign(&kp, &super::post_proof::Version { sid, cid, sender: &me, ts, edited_at: None, text, x: &x });
+    super::types::MessageEnvelope::ChannelMessage {
+        inner: Box::new(super::types::ChannelMessagePayload {
+            sid: sid.into(), cid: cid.into(), text: text.into(), ts, sig, pk, mid: Some(mid.into()), reply_to: None, file_id: None,
+            link_preview: None, order_us: Some(ts * 1000), album: None, dev, blob_pin: None, msg_ext: (!strip).then(|| Box::new(map)),
+        }),
+    }
+}
+
+/// A server channel over MLS: a live member stores v4 posts (a file with a pin, a
+/// text with a map), a member joining later backfills them through channel sync,
+/// and the author's edit of a v4 post applies on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_v4_channel_posts_reach_live_and_backfilled_members() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 148;
+    const J_MASTER: u8 = 149;
+    const K_MASTER: u8 = 150;
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O_MASTER)).peer_id();
+    let j_master = NativeKeypair::from_secret_bytes(&seed_bytes(J_MASTER)).peer_id();
+    let k_master = NativeKeypair::from_secret_bytes(&seed_bytes(K_MASTER)).peer_id();
+    let mut o = spawn_node_with_friends(&relay, O_MASTER, O_MASTER, &[&j_master, &k_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut j = spawn_node_with_friends(&relay, J_MASTER, J_MASTER, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+    let server_id = create_server_and_wait(&mut o, "W1 Server").await;
+    let general = general_channel_of(&server_id);
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(8), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)).await,
+        "J joins"
+    );
+    expect_mls_group(&[&o, &j], &server_id, 15).await;
+    drain_events(&mut o);
+    drain_events(&mut j);
+    let ctx = format!("{server_id}:{general}");
+
+    w1_send_file(&o, global_tmp.path(), None, Some(server_id.clone()), Some(general.clone()), "w1-ch-f0", Some(4)).await;
+    super::signed_ext::test_sign::attach("w1-ch-t0", None, Some(w1_ext()));
+    o.cmd_tx
+        .send(NodeCommand::SendChannelMessage { server_id: server_id.clone(), channel_id: general.clone(), text: "a post with a map".into(), message_id: "w1-ch-t0".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || ["w1-ch-f0", "w1-ch-t0"].iter().all(|m| j.store().get_channel_message_sig_row(m).is_some())).await,
+        "both v4 posts reach the live member"
+    );
+    for (mid, pin) in [("w1-ch-f0", Some(w1_pin(4))), ("w1-ch-t0", None)] {
+        w1_assert_v4_row(&j.store().get_channel_message_sig_row(mid).unwrap(), mid, &o_master, "ch", &ctx, pin.as_deref());
+        w1_assert_v4_row(&o.store().get_channel_message_sig_row(mid).unwrap(), mid, &o_master, "ch", &ctx, pin.as_deref());
+    }
+
+    // The Olm arm alone: the author's own store never holds these, so no sync brings them.
+    olm_envelope_as(&o, &j, w1_olm_post(O_MASTER, &server_id, &general, "w1-ch-olm-stripped", true)).await;
+    olm_envelope_as(&o, &j, w1_olm_post(O_MASTER, &server_id, &general, "w1-ch-olm", false)).await;
+    assert!(
+        wait_until(15, async || j.store().get_channel_message_sig_row("w1-ch-olm").is_some()).await,
+        "a v4 post lands through the Olm channel arm"
+    );
+    w1_assert_v4_row(&j.store().get_channel_message_sig_row("w1-ch-olm").unwrap(), "w1-ch-olm", &o_master, "ch", &ctx, None);
+    assert!(j.store().get_channel_message_sig_row("w1-ch-olm-stripped").is_none(), "a post with its map stripped is refused");
+
+    let mut k = spawn_node_with_friends(&relay, K_MASTER, K_MASTER, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &k, 15).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(&mut k, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)).await,
+        "K joins late"
+    );
+    assert!(
+        wait_until(25, async || ["w1-ch-f0", "w1-ch-t0"].iter().all(|m| k.store().get_channel_message_sig_row(m).is_some())).await,
+        "the late member backfills both v4 posts"
+    );
+    for (mid, pin) in [("w1-ch-f0", Some(w1_pin(4))), ("w1-ch-t0", None)] {
+        w1_assert_v4_row(&k.store().get_channel_message_sig_row(mid).unwrap(), mid, &o_master, "ch", &ctx, pin.as_deref());
+    }
+
+    // The edit rides MLS, so the late member must hold its leaf first.
+    expect_mls_group(&[&o, &j, &k], &server_id, 20).await;
+    o.cmd_tx
+        .send(NodeCommand::EditChannelMessage { server_id: server_id.clone(), channel_id: general.clone(), message_id: "w1-ch-t0".into(), new_text: "edited post".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || [&j, &k].iter().all(|n| n.store().get_channel_message_sig_row("w1-ch-t0").is_some_and(|r| r.text == "edited post"))).await,
+        "the edit of a v4 post applies on every member"
+    );
+    for n in [&j, &k] {
+        w1_assert_v4_row(&n.store().get_channel_message_sig_row("w1-ch-t0").unwrap(), "w1-ch-t0", &o_master, "ch", &ctx, None);
+    }
+    drop((o, j, k));
+}
+
+/// The Olm lane: a device that holds no leaf yet posts a v4 message through the
+/// carried fallback, and its sibling and a friend keep it whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_a_leafless_devices_v4_post_rides_the_olm_lane_whole() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 193;
+    const O_DEV1: u8 = 194;
+    const O_DEV2: u8 = 195;
+    const C_MASTER: u8 = 196;
+    const C_DEV: u8 = 197;
+    let (o_master, c_master) = (tag_kp(O_MASTER).peer_id(), tag_kp(C_MASTER).peer_id());
+    let (o_dev1, c_dev) = (tag_kp(O_DEV1).peer_id(), tag_kp(C_DEV).peer_id());
+    let o_dev2 = tag_kp(O_DEV2).peer_id();
+    let now = super::roster_book::now_ms();
+    let o_roster = protected_roster(O_MASTER, &[O_DEV1, O_DEV2], now - 60_000);
+    let o1 = spawn_node_seeded(&relay, O_MASTER, O_DEV1, &[&c_master], Some(o_roster.clone())).await;
+    let mut c = spawn_node_seeded(&relay, C_MASTER, C_DEV, &[&o_master], Some(protected_roster(C_MASTER, &[C_DEV], now - 60_000))).await;
+    let mut o1 = o1;
+    let server_id = create_server_and_wait(&mut o1, "W1 Leafless").await;
+    let general = general_channel_of(&server_id);
+    c.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(&mut c, std::time::Duration::from_secs(20), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)).await,
+        "the friend joins"
+    );
+    expect_mls_group(&[&o1, &c], &server_id, 20).await;
+    for target in [&o_dev1, &c_dev] {
+        relay.hold_direct(&o_dev2, target);
+    }
+    let o2 = spawn_node_seeded(&relay, O_MASTER, O_DEV2, &[&c_master], Some(o_roster)).await;
+    let pump = || {
+        for target in [&o_dev1, &c_dev] {
+            relay.discard_held_kind(&o_dev2, target, "mls_kp");
+            for kind in relay.held_kinds(&o_dev2, target) {
+                relay.release_held_kind(&o_dev2, target, &kind);
+            }
+        }
+    };
+    assert!(
+        wait_until(30, async || {
+            pump();
+            o2.raw_crdt_member_keys(&server_id).contains(&c_master)
+        })
+        .await,
+        "the new device learns the server from its sibling"
+    );
+    super::signed_ext::test_sign::attach("w1-leafless", None, Some(w1_ext()));
+    o2.cmd_tx
+        .send(NodeCommand::SendChannelMessage { server_id: server_id.clone(), channel_id: general.clone(), text: "before my leaf".into(), message_id: "w1-leafless".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(30, async || {
+            pump();
+            [&o1, &c].iter().all(|n| n.store().get_channel_message_sig_row("w1-leafless").is_some())
+        })
+        .await,
+        "the sibling and the friend both store the leafless device's v4 post"
+    );
+    let ctx = format!("{server_id}:{general}");
+    for n in [&o1, &c] {
+        w1_assert_v4_row(&n.store().get_channel_message_sig_row("w1-leafless").unwrap(), "w1-leafless", &o_master, "ch", &ctx, None);
+    }
+    assert!(!o1.mls_members(&server_id).await.contains(&o2.device_id), "it posted without a leaf");
+    drop((o1, o2, c));
+}
+
+/// The live header sentinel: a captionless offline image's header builds the DM row,
+/// so it keeps the header's v4 fields and is refused when one is stripped on the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_an_offline_images_header_row_keeps_its_v4_fields_and_refuses_a_stripped_pin() {
+    use base64::Engine as _;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 146;
+    const B_MASTER: u8 = 147;
+    let a_kp = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER));
+    let a_master = a_kp.peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    let a_pk = base64::engine::general_purpose::STANDARD.encode(a_kp.public_key_protobuf());
+    // `empty`: a v2 header whose wire pin is "" and that carries no map.
+    let header = |mid: &str, tag: u8, strip: bool, empty: bool| {
+        let plain = format!("w1 image {mid}").into_bytes();
+        let sha = super::file_commit::sha256_hex(&plain);
+        let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+            author: &a_master, mid, size: plain.len() as u64, sha256: &sha, name: "p.png", ext: "png", vthumb: None,
+        });
+        let (pin, map, ts) = (if empty { String::new() } else { w1_pin(tag) }, w1_ext(), super::types::now_ms());
+        let x = super::crypto_handler::SignedExtras {
+            mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), blob_pin: Some(&pin), ext: (!empty).then_some(&map), ..Default::default()
+        };
+        let (sig, pk) = super::crypto_handler::sign_message_versioned(&a_kp, &a_pk, "dm", &b_master, &a_master, ts, &x, &format!("[file:{fid}]"));
+        assert!(sig.is_some(), "the test signs the sentinel");
+        let sealed = crate::vault::pipeline::aes_encrypt(&plain).expect("seal");
+        let header: super::types::FileHeaderPayload = serde_json::from_value(serde_json::json!({
+            "fid": fid, "name": "p.png", "ext": "png", "mime": "image/png", "size": plain.len(), "chunks": 1, "img": true,
+            "mid": mid, "ts": ts, "sig": sig, "pk": pk, "order_us": ts * 1000, "author": a_master, "sha256": sha,
+            "aes_key": hex::encode(sealed.key), "aes_nonce": hex::encode(sealed.nonce),
+            "inline_bytes": base64::engine::general_purpose::STANDARD.encode(&sealed.ciphertext),
+            "blob_pin": (if strip { None } else { Some(pin.clone()) }), "msg_ext": (!empty).then_some(&map),
+        }))
+        .expect("header");
+        (super::types::MessageEnvelope::FileHeader { inner: Box::new(header) }, pin)
+    };
+
+    let (stripped, _) = header("w1-img-stripped", 5, true, false);
+    olm_envelope_as(&a, &b, stripped).await;
+    let (whole, pin) = header("w1-img-whole", 6, false, false);
+    olm_envelope_as(&a, &b, whole).await;
+    let (empty, _) = header("w1-img-empty", 8, false, true);
+    olm_envelope_as(&a, &b, empty).await;
+    assert!(
+        wait_until(15, async || b.store().get_dm_message_sig_row("w1-img-whole").is_some()).await,
+        "the whole header builds the sentinel row"
+    );
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-img-whole").unwrap(), "w1-img-whole", &a_master, "dm", &b_master, Some(&pin));
+    assert!(b.store().get_dm_message_sig_row("w1-img-stripped").is_none(), "a header with its pin stripped builds no row");
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("w1-img-empty").is_some()).await, "the v2 header with an empty pin builds its row");
+    assert_eq!(b.store().get_dm_message_sig_row("w1-img-empty").unwrap().blob_pin, None, "no empty pin is stored");
+    drop((a, b));
+}
+
+// w1-fix: the review round's v4 cases (held DM rows, the public live arm, the guest).
+
+/// `text` signed by `kp` as a DM to `to` with these extras; `(sig, pk)`.
+fn w1_dm_sig(kp: &NativeKeypair, to: &str, ts: i64, x: &super::crypto_handler::SignedExtras, text: &str) -> (Option<String>, Option<String>) {
+    use base64::Engine as _;
+    let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+    super::crypto_handler::sign_message_versioned(kp, &pk, "dm", to, &kp.peer_id(), ts, x, text)
+}
+
+/// One DM sync item by the friend, as its own store would serve it (`mine` = the
+/// responder's view).
+#[allow(clippy::too_many_arguments)]
+fn w1_dm_item(kp: &NativeKeypair, to: &str, mine: bool, mid: &str, ts: i64, order_us: i64, edited_at: Option<i64>, text: &str, pin: Option<&str>, map: Option<&super::signed_ext::SignedExt>) -> super::types::DmSyncItem {
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(order_us), blob_pin: pin, ext: map, ..Default::default() };
+    let (sig, pk) = w1_dm_sig(kp, to, edited_at.unwrap_or(ts), &x, text);
+    let mut it: super::types::DmSyncItem =
+        serde_json::from_value(serde_json::json!({ "t": text, "ts": ts, "mine": mine, "mid": mid, "order_us": order_us })).expect("item");
+    (it.sig, it.pk, it.edited_at) = (sig, pk, edited_at);
+    it.blob_pin = pin.map(|p| Box::new(p.to_owned()));
+    it.msg_ext = map.map(|m| Box::new(m.clone()));
+    it
+}
+
+/// The friend's DM sync arm and a sibling's backfill arm leave a held v4 DM alone when
+/// a copy binds another map (its edit never moves onto the row), take an honest edit,
+/// and every DM insert (live, friend sync, sibling sync) stores a wire pin of "" as none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w1_a_synced_dm_with_another_map_leaves_the_held_row() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 151;
+    const M_MASTER: u8 = 152;
+    const B_DEV: u8 = 153;
+    const C_DEV: u8 = 154;
+    let a_kp = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER));
+    let a_master = a_kp.peer_id();
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M_MASTER)).peer_id();
+    let b_dev = NativeKeypair::from_secret_bytes(&seed_bytes(B_DEV)).peer_id();
+    let c_dev = NativeKeypair::from_secret_bytes(&seed_bytes(C_DEV)).peer_id();
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    super::resolver::update_many(&m_master, [b_dev.as_str(), c_dev.as_str()]);
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&m_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(&relay, M_MASTER, B_DEV, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    super::signed_ext::test_sign::attach("w1-held", None, Some(w1_ext()));
+    a.cmd_tx
+        .send(NodeCommand::SendMessage { peer_id: m_master.clone(), text: "held words".into(), message_id: "w1-held".into(), reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("w1-held").is_some()).await, "the v4 DM arrives");
+    let held = b.store().get_dm_message_sig_row("w1-held").unwrap();
+    let (ts, order_us) = (held.timestamp, held.order_us.expect("a sender stamp"));
+    w1_assert_v4_row(&held, "w1-held", &a_master, "dm", &m_master, None);
+    let other = super::signed_ext::SignedExt::from_pairs([("w1_future", "another version")]);
+
+    // A live DM whose wire pin is "".
+    let now = super::types::now_ms();
+    let x = super::crypto_handler::SignedExtras { mid: Some("w1-empty-live"), order_us: Some(now * 1000), blob_pin: Some(""), ..Default::default() };
+    let (sig, pk) = w1_dm_sig(&a_kp, &m_master, now, &x, "live, empty pin");
+    let live: super::types::DirectMessagePayload = serde_json::from_value(serde_json::json!({
+        "text": "live, empty pin", "ts": now, "sig": sig, "pk": pk, "mid": "w1-empty-live", "order_us": now * 1000, "blob_pin": "",
+    }))
+    .expect("payload");
+    olm_envelope_as(&a, &b, super::types::MessageEnvelope::DirectMessage { inner: Box::new(live) }).await;
+
+    // The friend's sync arm.
+    let edit_at = now + 1;
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    olm_envelope_as(&a, &b, batch(vec![
+        w1_dm_item(&a_kp, &m_master, true, "w1-held", ts, order_us, Some(edit_at), "rewritten by sync", None, Some(&other)),
+        w1_dm_item(&a_kp, &m_master, true, "w1-empty-sync", now, now * 1000, None, "sync, empty pin", Some(""), None),
+    ]))
+    .await;
+    assert!(
+        wait_until(15, async || ["w1-empty-live", "w1-empty-sync"].iter().all(|m| b.store().get_dm_message_sig_row(m).is_some())).await,
+        "the v2 DMs with an empty wire pin land"
+    );
+    for mid in ["w1-empty-live", "w1-empty-sync"] {
+        assert_eq!(b.store().get_dm_message_sig_row(mid).unwrap().blob_pin, None, "{mid}: no empty pin is stored");
+    }
+    let row = b.store().get_dm_message_sig_row("w1-held").unwrap();
+    assert_eq!(row.text, "held words", "a friend's copy binding another map never edits the held row");
+    w1_assert_v4_row(&row, "w1-held", &a_master, "dm", &m_master, None);
+
+    // A sibling's backfill arm.
+    let c = spawn_node_full(&relay, M_MASTER, C_DEV, &[&a_master], Some(&[B_DEV])).await;
+    expect_olm_confirmed(&c, &b, 30).await;
+    olm_envelope_as(&c, &b, super::types::MessageEnvelope::DmSiblingSyncBatch {
+        convo: a_master.clone(),
+        messages: vec![
+            w1_dm_item(&a_kp, &m_master, false, "w1-held", ts, order_us, Some(edit_at), "rewritten by a sibling", None, Some(&other)),
+            w1_dm_item(&a_kp, &m_master, false, "w1-empty-sib", now, now * 1000, None, "sibling, empty pin", Some(""), None),
+        ],
+        has_more: None, changes_seen: None, gap_seen: None, ask: None,
+    })
+    .await;
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("w1-empty-sib").is_some()).await, "the sibling's v2 DM lands");
+    assert_eq!(b.store().get_dm_message_sig_row("w1-empty-sib").unwrap().blob_pin, None, "sibling: no empty pin is stored");
+    let row = b.store().get_dm_message_sig_row("w1-held").unwrap();
+    assert_eq!(row.text, "held words", "a sibling's copy binding another map never edits the held row");
+    w1_assert_v4_row(&row, "w1-held", &a_master, "dm", &m_master, None);
+
+    // The guard is not a wall: the author's edit under the row's own map applies.
+    olm_envelope_as(&a, &b, batch(vec![w1_dm_item(&a_kp, &m_master, true, "w1-held", ts, order_us, Some(edit_at), "an honest edit", None, Some(&w1_ext()))])).await;
+    assert!(
+        wait_until(15, async || b.store().get_dm_message_sig_row("w1-held").is_some_and(|r| r.text == "an honest edit")).await,
+        "an edit binding the held map applies through sync"
+    );
+    w1_assert_v4_row(&b.store().get_dm_message_sig_row("w1-held").unwrap(), "w1-held", &a_master, "dm", &m_master, None);
+    drop((a, b, c));
+}
+
+// e15-sec241
+/// HOL-SEC-241 end to end: a member's modified client serves the holder a sync page
+/// whose post carries no message id, twice. The holder stores nothing from it, so its
+/// table grows only by the honest post riding the same page each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec241_an_id_less_post_served_twice_by_sync_never_grows_the_holder() {
+    use base64::Engine as _;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, x, server_id) = three_member_server(&relay, 241, 242, 243).await;
+    let general = general_channel_of(&server_id);
+    let master = NativeKeypair::from_secret_bytes(&seed_bytes(242));
+    let (m_id, m_pk) = (master.peer_id(), base64::engine::general_purpose::STANDARD.encode(master.public_key_protobuf()));
+    let item = |mid: Option<&str>, ts: i64, text: &str| -> super::types::SyncMessageItem {
+        let x = super::crypto_handler::SignedExtras { mid, reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
+        let (sig, pk) = super::crypto_handler::sign_message_versioned(&master, &m_pk, "ch", &format!("{server_id}:{general}"), &m_id, ts, &x, text);
+        serde_json::from_value(serde_json::json!({ "s": m_id, "t": text, "ts": ts, "mid": mid, "order_us": ts * 1000, "sig": sig, "pk": pk }))
+            .unwrap()
+    };
+    // O holds the channel (no tail to take), so its open asks a catch-up; M and X stay
+    // silent and the test answers each ask O sends them, as the device it went to.
+    let now = super::types::now_ms();
+    plant_signed_channel_row(&o.store(), 241, &server_id, &general, true, now - 6_000, "sec241-held", "held");
+    super::legacy_014::keep_silent(&m.device_id, true);
+    super::legacy_014::keep_silent(&x.device_id, true);
+    let rows = || o.store().count_channel_messages(&server_id, &general);
+    let before = rows();
+    let id_less = item(None, now - 5_000, "no id");
+    let mut answered: Vec<u64> = Vec::new();
+    for round in 0..2u32 {
+        let mut next: Option<(&TestNode, u64)> = None;
+        let found = wait_until(20, async || {
+            for holder in [&m, &x] {
+                // Only a catch-up: O's own tail of the channel, sent while it held nothing,
+                // may still be open to a silent holder.
+                for ask in t2_history::asks(&o, holder, &general).await.into_iter().filter(|a| matches!(a, super::types::HavenMessage::ChannelSyncRequest { newest_first: false, .. })) {
+                    if let Some(n) = t2_history::nonce(&ask).filter(|n| !answered.contains(n)) {
+                        next = Some((holder, n));
+                        return true;
+                    }
+                }
+            }
+            if round == 0 {
+                let _ = o.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: server_id.clone(), channel_id: general.clone() }).await;
+            }
+            false
+        })
+        .await;
+        assert!(found, "round {round}: O never asked M or X");
+        let (holder, n) = next.unwrap();
+        answered.push(n);
+        let honest = format!("sec241-honest-{round}");
+        let page = vec![id_less.clone(), item(Some(&honest), now - 4_000 + i64::from(round), "honest")];
+        // The first answer vouches only from a later row, so O hands the ask on to the other.
+        let held_from = (round == 0).then_some(now - 1_000);
+        olm_envelope_as(
+            holder,
+            &o,
+            super::types::MessageEnvelope::ChannelSyncBatch {
+                sid: server_id.clone(),
+                cid: general.clone(),
+                messages: page,
+                total: 2,
+                has_more: None,
+                target: None,
+                held_from,
+                newest_first: false, ask: Some(n), gap_seen: None, changes_seen: None, },
+        )
+        .await;
+        assert!(wait_until(15, async || o.store().channel_message_exists(&honest)).await, "round {round}: the honest post riding the page never landed");
+        assert_eq!(rows(), before + round + 1, "round {round}: the id-less post grew the holder's table");
+    }
+    super::legacy_014::keep_silent(&m.device_id, false);
+    super::legacy_014::keep_silent(&x.device_id, false);
+}
+
+// e15-sec242: a held DM row takes a synced copy's edit, card or signature only when the copy names every field it holds.
+
+/// A DM sync item by `kp` to `to` over `x` (`mine` = the responder's view), optionally
+/// edited, carrying the card its signature binds.
+#[allow(clippy::too_many_arguments)]
+fn s242_dm_item(kp: &NativeKeypair, to: &str, mine: bool, ts: i64, x: &super::crypto_handler::SignedExtras, edited_at: Option<i64>, text: &str, lp: Option<&super::LinkPreviewRef>) -> super::types::DmSyncItem {
+    let digest = lp.map(super::crypto_handler::link_preview_digest);
+    let (sig, pk) = w1_dm_sig(kp, to, edited_at.unwrap_or(ts), &super::crypto_handler::SignedExtras { lp_digest: digest.as_deref(), ..*x }, text);
+    let mut it: super::types::DmSyncItem = serde_json::from_value(serde_json::json!({ "t": text, "ts": ts, "mine": mine })).expect("item");
+    (it.sig, it.pk, it.edited_at, it.mid, it.order_us) = (sig, pk, edited_at, x.mid.map(Into::into), x.order_us);
+    (it.reply_to, it.file_id, it.album) = (x.reply_to.map(Into::into), x.file_id.map(Into::into), x.album.map(Into::into));
+    it.lp = lp.map(|c| Box::new(c.clone()));
+    it
+}
+
+/// Whether a DM row verifies under its own fields, as a re-serve or a proof check reads it.
+fn s242_dm_row_verifies(row: &crate::storage::messages::MessageSigRow, mid: &str, signer: &str, ctx: &str) -> bool {
+    let lp = row.link_preview.as_ref().map(super::crypto_handler::link_preview_digest);
+    let x = super::crypto_handler::SignedExtras {
+        mid: Some(mid), reply_to: row.reply_to_mid.as_deref(), file_id: row.file_id.as_deref(), order_us: row.order_us,
+        lp_digest: lp.as_deref(), album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
+    };
+    super::crypto_handler::verify_message_signature_v2(signer, row.signature.as_deref(), row.public_key.as_deref(), "dm", ctx,
+        row.edited_at.unwrap_or(row.timestamp), &x, &row.text, &mut super::crypto_handler::PkCache::new())
+}
+
+/// HOL-SEC-242: the friend's DM sync arm and a sibling's backfill arm leave a held DM
+/// alone when a copy names another reply, file, stamp or album, or carries a card
+/// signed over another date: neither its edit nor its card moves onto the row, which
+/// keeps verifying under its own fields. The author's honest copies still apply their
+/// edit and card through both arms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a_synced_dm_with_another_file_or_stamp_leaves_the_held_row() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_kp, a_master, m_master, a, b, c) = s242_trio(&relay, 191, 192, 193, 194).await;
+
+    // The held rows, one per arm: A's DMs with every optional slot filled, landed by the
+    // friend's sync. Each arm's copies name only its own row, so a test failure names
+    // every arm a copy got through.
+    let t0 = super::types::now_ms() - 60_000;
+    let (f, other_f) = ("f1".repeat(32), "f2".repeat(32));
+    let (album, other_album) = ("1e4f0c2a-0000-4000-8000-00000000a242", "1e4f0c2a-0000-4000-8000-00000000b242");
+    let held_x = |mid: &'static str| super::crypto_handler::SignedExtras {
+        mid: Some(mid), reply_to: Some("s242-parent"), file_id: Some(f.as_str()), order_us: Some(t0 * 1000), album: Some(album), ..Default::default()
+    };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let (held_f, held_s) = ("s242-held-f", "s242-held-s");
+    olm_envelope_as(&a, &b, batch([held_f, held_s].map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &held_x(m), None, "held words", None)).into())).await;
+    assert!(
+        wait_until(15, async || [held_f, held_s].iter().all(|m| b.store().get_dm_message_sig_row(m).is_some())).await,
+        "the held DMs land"
+    );
+    let held: HashMap<&str, Option<String>> = [held_f, held_s].map(|m| (m, b.store().get_dm_message_sig_row(m).unwrap().signature)).into();
+    for m in [held_f, held_s] {
+        assert!(s242_dm_row_verifies(&b.store().get_dm_message_sig_row(m).unwrap(), m, &a_master, &m_master), "precondition: {m} verifies");
+    }
+
+    // One copy per field the row holds, each naming another value or none: an edit, and
+    // a card over the held words.
+    let card = |title: &str| -> super::LinkPreviewRef {
+        serde_json::from_value(serde_json::json!({ "url": "https://example.com/s242", "title": title, "domain": "example.com" })).expect("card")
+    };
+    let copies = |mid: &'static str, mine: bool| -> Vec<super::types::DmSyncItem> {
+        let h = held_x(mid);
+        let cases: [(&str, i64, super::crypto_handler::SignedExtras); 9] = [
+            ("date", t0 + 1, h),
+            ("reply", t0, super::crypto_handler::SignedExtras { reply_to: Some("s242-other"), ..h }),
+            ("reply dropped", t0, super::crypto_handler::SignedExtras { reply_to: None, ..h }),
+            ("file", t0, super::crypto_handler::SignedExtras { file_id: Some(&other_f), ..h }),
+            ("file dropped", t0, super::crypto_handler::SignedExtras { file_id: None, ..h }),
+            ("stamp", t0, super::crypto_handler::SignedExtras { order_us: Some(t0 * 1000 + 1), ..h }),
+            ("stamp dropped", t0, super::crypto_handler::SignedExtras { order_us: None, ..h }),
+            ("album", t0, super::crypto_handler::SignedExtras { album: Some(other_album), ..h }),
+            ("album dropped", t0, super::crypto_handler::SignedExtras { album: None, ..h }),
+        ];
+        let mut items = Vec::new();
+        for (i, (what, ts, x)) in cases.iter().enumerate() {
+            // An edit signs its own date, never the post's, so another post date is
+            // only another version for the card (signed over it).
+            if *what != "date" {
+                items.push(s242_dm_item(&a_kp, &m_master, mine, *ts, x, Some(t0 + 100 + i as i64), &format!("an edit naming another {what}"), None));
+            }
+            items.push(s242_dm_item(&a_kp, &m_master, mine, *ts, x, None, "held words", Some(&card(what))));
+        }
+        items
+    };
+    // What a copy changed on an arm's held row, if anything.
+    let moved = |b: &TestNode, arm: &str, mid: &str| -> Option<String> {
+        let row = b.store().get_dm_message_sig_row(mid).unwrap();
+        let kept = row.text == "held words"
+            && row.link_preview.is_none()
+            && (&row.signature, row.edited_at) == (&held[mid], None)
+            && s242_dm_row_verifies(&row, mid, &a_master, &m_master);
+        (!kept).then(|| format!("{arm}: text {:?}, card {:?}", row.text, row.link_preview.map(|c| c.title)))
+    };
+    let mark_x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000 + 7), ..Default::default() };
+
+    // The friend's sync arm; the marker lands once the batch is through.
+    let mut items = copies(held_f, true);
+    items.push(s242_dm_item(&a_kp, &m_master, true, t0 + 7, &mark_x("s242-mark-f"), None, "marker", None));
+    olm_envelope_as(&a, &b, batch(items)).await;
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("s242-mark-f").is_some()).await, "the friend's batch is through");
+
+    // A sibling's backfill arm.
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let mut items = copies(held_s, false);
+    items.push(s242_dm_item(&a_kp, &m_master, false, t0 + 7, &mark_x("s242-mark-s"), None, "marker", None));
+    olm_envelope_as(&c, &b, sibling(items)).await;
+    assert!(wait_until(15, async || b.store().get_dm_message_sig_row("s242-mark-s").is_some()).await, "the sibling's batch is through");
+    let slipped: Vec<String> = [moved(&b, "friend", held_f), moved(&b, "sibling", held_s)].into_iter().flatten().collect();
+    assert!(slipped.is_empty(), "a copy naming another field moved onto the held row: {slipped:?}");
+
+    // The guard is not a wall: the author's honest edit and card, each naming its row as
+    // held, apply through both arms.
+    let (edit_at, honest_card) = (t0 + 500, card("honest"));
+    let honest = |mid: &'static str, mine: bool| s242_dm_item(&a_kp, &m_master, mine, t0, &held_x(mid), Some(edit_at), "an honest edit", Some(&honest_card));
+    olm_envelope_as(&a, &b, batch(vec![honest(held_f, true)])).await;
+    olm_envelope_as(&c, &b, sibling(vec![honest(held_s, false)])).await;
+    for (arm, mid) in [("friend", held_f), ("sibling", held_s)] {
+        assert!(
+            wait_until(15, async || b.store().get_dm_message_sig_row(mid).is_some_and(|r| r.text == "an honest edit" && r.link_preview.as_ref() == Some(&honest_card))).await,
+            "{arm}: an honest edit and card apply"
+        );
+        let row = b.store().get_dm_message_sig_row(mid).unwrap();
+        assert_eq!((row.timestamp, row.reply_to_mid.as_deref(), row.file_id.as_deref(), row.order_us, row.album_id.as_deref()),
+            (t0, Some("s242-parent"), Some(f.as_str()), Some(t0 * 1000), Some(album)), "{arm}: the row keeps its own fields");
+        assert!(s242_dm_row_verifies(&row, mid, &a_master, &m_master), "{arm}: the edited, carded row verifies");
+    }
+    drop((a, b, c));
+}
+
+/// Spawn A (friend) and B, C (two devices of master M), the DM pair ready and C's
+/// Olm with B confirmed, for the sync and sibling arms of HOL-SEC-242.
+async fn s242_trio(relay: &MockRelay, a_seed: u8, m_seed: u8, b_seed: u8, c_seed: u8) -> (NativeKeypair, String, String, TestNode, TestNode, TestNode) {
+    let a_kp = NativeKeypair::from_secret_bytes(&seed_bytes(a_seed));
+    let a_master = a_kp.peer_id();
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(m_seed)).peer_id();
+    let b_dev = NativeKeypair::from_secret_bytes(&seed_bytes(b_seed)).peer_id();
+    let c_dev = NativeKeypair::from_secret_bytes(&seed_bytes(c_seed)).peer_id();
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    super::resolver::update_many(&m_master, [b_dev.as_str(), c_dev.as_str()]);
+    let mut a = spawn_node_with_friends(relay, a_seed, a_seed, &[&m_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(relay, m_seed, b_seed, &[&a_master]).await;
+    expect_dm_pair_ready(relay, &a, &b, 15).await;
+    sleep_ms(1000).await; // the auto-download advert has no probe
+    let c = spawn_node_full(relay, m_seed, c_seed, &[&a_master], Some(&[b_seed])).await;
+    expect_olm_confirmed(&c, &b, 30).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+    (a_kp, a_master, m_master, a, b, c)
+}
+
+/// HOL-SEC-242: a synced copy naming every slot of a held DM but signed over another
+/// date than the row verifies under moves neither its signature nor an edit stamp onto
+/// it, through the friend's sync and a sibling's backfill: a same-words copy dated as an
+/// edit stamps no unedited row, and a copy dated at the post carries no card onto an
+/// edited one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sec242_a_synced_copy_with_another_edit_date_leaves_the_held_row_verifying() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_kp, a_master, m_master, a, b, c) = s242_trio(&relay, 195, 196, 197, 198).await;
+
+    let t0 = super::types::now_ms() - 60_000;
+    let x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000), ..Default::default() };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    // Per arm: an unedited row, and one edited once, honestly, to "edited words".
+    let (stamps, cards) = (["rv-stamp-f", "rv-stamp-s"], ["rv-card-f", "rv-card-s"]);
+    let mut held: Vec<_> = stamps.iter().chain(&cards).map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &x(m), None, "held words", None)).collect();
+    held.extend(cards.iter().map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &x(m), Some(t0 + 10), "edited words", None)));
+    olm_envelope_as(&a, &b, batch(held)).await;
+    assert!(
+        wait_until(15, async || cards.iter().all(|m| b.store().get_dm_message_sig_row(m).is_some_and(|r| r.text == "edited words"))).await,
+        "the held rows land, the honest edits apply"
+    );
+    for m in stamps.iter().chain(&cards) {
+        assert!(s242_dm_row_verifies(&b.store().get_dm_message_sig_row(m).unwrap(), m, &a_master, &m_master), "precondition: {m} verifies");
+    }
+
+    // Every slot and the post date match the row; only the date the signature covers differs.
+    let card: super::LinkPreviewRef = serde_json::from_value(serde_json::json!({ "url": "https://example.com/rv", "title": "rv", "domain": "example.com" })).unwrap();
+    let copies = |stamp: &'static str, carded: &'static str, mark: &'static str, mine: bool| vec![
+        s242_dm_item(&a_kp, &m_master, mine, t0, &x(stamp), Some(t0 + 50), "held words", None),
+        s242_dm_item(&a_kp, &m_master, mine, t0, &x(carded), None, "edited words", Some(&card)),
+        s242_dm_item(&a_kp, &m_master, mine, t0 + 7, &x(mark), None, "marker", None),
+    ];
+    olm_envelope_as(&a, &b, batch(copies(stamps[0], cards[0], "rv-mark-f", true))).await;
+    olm_envelope_as(&c, &b, sibling(copies(stamps[1], cards[1], "rv-mark-s", false))).await;
+    assert!(
+        wait_until(15, async || ["rv-mark-f", "rv-mark-s"].iter().all(|m| b.store().get_dm_message_sig_row(m).is_some())).await,
+        "both batches are through"
+    );
+    let broken: Vec<String> = stamps.iter().chain(&cards).filter_map(|m| {
+        let row = b.store().get_dm_message_sig_row(m).unwrap();
+        (!s242_dm_row_verifies(&row, m, &a_master, &m_master)).then(|| format!("{m}: edited_at {:?}, card {:?}", row.edited_at, row.link_preview.map(|c| c.title)))
+    }).collect();
+    assert!(broken.is_empty(), "a copy naming every slot moved a signature or edit date onto the held row: {broken:?}");
+    drop((a, b, c));
+}
+
+/// HOL-SEC-242 (F2): a DM edited while it waited in a pending queue reaches its
+/// receiver as the edit itself (the edit's date and signature, no edit mark), while the
+/// author's row keeps the post date with the edit's as `edited_at`. The author's copies
+/// still name that row through the friend's sync and a sibling's backfill: the same
+/// edit marks it edited, and a later edit, card, reaction and deletion all land, the
+/// row verifying throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn sec242_a_drained_dm_takes_later_synced_changes() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    use base64::Engine as _;
+    let (a_kp, a_master, m_master, a, b, c) = s242_trio(&relay, 199, 200, 201, 202).await;
+    let a_pk = base64::engine::general_purpose::STANDARD.encode(a_kp.public_key_protobuf());
+
+    let t0 = super::types::now_ms() - 60_000;
+    let (e1, e2) = (t0 + 5_000, t0 + 9_000);
+    let x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000), ..Default::default() };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let arms = [("friend", "dr-f", true), ("sibling", "dr-s", false)];
+    let send = async |arm: &str, items: Vec<super::types::DmSyncItem>| {
+        if arm == "friend" { olm_envelope_as(&a, &b, batch(items)).await } else { olm_envelope_as(&c, &b, sibling(items)).await }
+    };
+    let verifies = |mid: &str| s242_dm_row_verifies(&b.store().get_dm_message_sig_row(mid).unwrap(), mid, &a_master, &m_master);
+
+    // What B stores from the drained copy: the edit's date and signature, the post's stamp.
+    olm_envelope_as(&a, &b, batch(arms.iter().map(|(_, m, _)| s242_dm_item(&a_kp, &m_master, true, e1, &x(m), None, "fixed words", None)).collect())).await;
+    assert!(wait_until(15, async || arms.iter().all(|(_, m, _)| b.store().get_dm_message_sig_row(m).is_some())).await, "the drained DMs land");
+    for (_, m, _) in arms {
+        assert!(verifies(m), "precondition: {m} verifies");
+    }
+
+    // The author's own copy: the post date, the edit as edited_at, the same signature.
+    for (arm, m, mine) in arms {
+        send(arm, vec![s242_dm_item(&a_kp, &m_master, mine, t0, &x(m), Some(e1), "fixed words", None)]).await;
+    }
+    for (arm, m, _) in arms {
+        assert!(wait_until(15, async || b.store().get_dm_message_sig_row(m).is_some_and(|r| r.edited_at == Some(e1))).await, "{arm}: the author's copy of a drained edit marks it edited");
+        assert!(verifies(m), "{arm}: the marked row verifies");
+    }
+
+    // A later edit with a card, and a reaction, riding the author's copy.
+    let card: super::LinkPreviewRef = serde_json::from_value(serde_json::json!({ "url": "https://example.com/dr", "title": "dr", "domain": "example.com" })).unwrap();
+    let reacted = |m: &str| {
+        let ts = e2 + 1;
+        let (sig, pk) = super::crypto_handler::sign_message(&a_kp, &a_pk, &format!("reaction:{m}:+1:{ts}"));
+        super::types::SyncReactionItem { e: "+1".into(), p: a_master.clone(), ts, sig, pk, dev: None }
+    };
+    for (arm, m, mine) in arms {
+        let mut it = s242_dm_item(&a_kp, &m_master, mine, t0, &x(m), Some(e2), "newer words", Some(&card));
+        it.reactions = vec![reacted(m)];
+        send(arm, vec![it]).await;
+    }
+    let reactions = |m: &str| b.store().conn_for_test().query_row("SELECT COUNT(*) FROM message_reactions WHERE message_id = ?1", [m], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    for (arm, m, _) in arms {
+        assert!(
+            wait_until(15, async || b.store().get_dm_message_sig_row(m).is_some_and(|r| r.text == "newer words" && r.link_preview.as_ref() == Some(&card)) && reactions(m) == 1).await,
+            "{arm}: a later edit, its card and a reaction land on the drained row"
+        );
+        assert!(verifies(m), "{arm}: the edited, carded row verifies");
+    }
+
+    // The author's deletion, signed over the row as it now stands.
+    let digest = super::crypto_handler::link_preview_digest(&card);
+    for (arm, m, mine) in arms {
+        let hidden_at = e2 + 2;
+        let signed = super::crypto_handler::SignedExtras { lp_digest: Some(&digest), ..x(m) };
+        let (hidden_sig, hidden_pk) = super::crypto_handler::sign_message_versioned(&a_kp, &a_pk, "dm-delete", &m_master, &a_master, hidden_at, &signed, "newer words");
+        let mut it = s242_dm_item(&a_kp, &m_master, mine, t0, &x(m), Some(e2), "newer words", Some(&card));
+        (it.hidden_at, it.hidden_sig, it.hidden_pk) = (Some(hidden_at), hidden_sig, hidden_pk);
+        send(arm, vec![it]).await;
+    }
+    for (arm, m, _) in arms {
+        assert!(wait_until(15, async || b.store().get_dm_message_hidden_at(m).is_some()).await, "{arm}: the author's deletion lands on the drained row");
+    }
+    drop((a, b, c));
+}
+
+// int5-dm-ask-back-beside-paging: main's #152 ask back meets the epic's size-cut DM
+// pages and a channel catch-up answered from the same `channel_sync_sent` map.
+
+/// J joins O's server with nothing held while O holds three pages of DMs and two of
+/// channel posts, and J holds one DM O lacks. Both catch-ups land whole, O's ask back
+/// brings J's DM, and O asks back at most once per ask of J's, then stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn int5_a_paged_dm_catch_up_is_asked_back_once_per_ask_beside_a_channel_catch_up() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 241;
+    const J: u8 = 243;
+    let (o_master, j_master) = (tag_kp(O).peer_id(), tag_kp(J).peer_id());
+    let mut o = spawn_node_with_friends(&relay, O, O + 1, &[&j_master]).await;
+    // Spawn stagger against the symmetric KeyBundle glare (counted in BUDGET_MS).
+    sleep_ms(1200).await;
+    let mut j = spawn_node_with_friends(&relay, J, J + 1, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 20).await;
+    let server_id = create_server_and_wait(&mut o, "Int5").await;
+    let general = general_channel_of(&server_id);
+
+    let founded = o
+        .live_server_state(&server_id)
+        .await
+        .and_then(|s| s.op_log.iter().map(|op| op.hlc.physical_ms as i64).min())
+        .expect("the owner holds its server");
+    const POSTS: i64 = 250;
+    let posts: Vec<(i64, String)> = (0..POSTS).map(|i| (founded + 1 + i, format!("int5-ch-{i}"))).collect();
+    assert!(wait_until(5, async || founded + POSTS < super::types::now_ms()).await, "the server is older than its posts");
+    plant_signed_channel_rows(&o.store(), O, &server_id, &general, &posts);
+
+    const DMS: i64 = 450;
+    let start = super::types::now_ms() - 2 * 60 * 60 * 1000;
+    let dms: Vec<(i64, String)> = (0..DMS).map(|i| (start + i * 1000, format!("int5-dm-{i}"))).collect();
+    plant_signed_dm_rows(&o.store(), O, &j_master, &j_master, true, &dms);
+    // Newer than every row O holds: O's ask back reaches it past its own watermark.
+    let away = vec![(super::types::now_ms() - 1000, "int5-away".to_string())];
+    plant_signed_dm_rows(&j.store(), J, &o_master, &o_master, true, &away);
+
+    let (o_dev, j_dev) = (o.device_id.clone(), j.device_id.clone());
+    let base = (sync_asks_to(&o, &j_dev).await.0, sync_asks_to(&j, &o_dev).await.0);
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    // A fresh install's DM ask, in the same window as its join-time channel catch-up.
+    carry_as(&j, &o, super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }).await;
+    assert!(expect_joined(&mut j, &server_id, 20).await, "J joins");
+
+    let dm_ids: Vec<String> = dms.iter().map(|(_, mid)| mid.clone()).collect();
+    let missing = expect_dms(&mut j, &o_master, &dm_ids, 40).await;
+    assert_eq!(missing, 0, "{missing} of {DMS} DMs never reached J");
+    let away_ids = vec!["int5-away".to_string()];
+    assert_eq!(expect_dms(&mut o, &j_master, &away_ids, 20).await, 0, "O's ask back never brought J's DM");
+    let posts_left = |j: &TestNode| {
+        let held: HashSet<String> = j.channel_messages(&server_id, &general).into_iter().map(|m| m.text).collect();
+        posts.iter().filter(|(_, mid)| !held.contains(&format!("paged {mid}"))).count()
+    };
+    let mut left = posts.len();
+    wait_until(30, async || {
+        drain_events(&mut j);
+        left = posts_left(&j);
+        left == 0
+    })
+    .await;
+    assert_eq!(left, 0, "{left} of {POSTS} channel posts never reached J beside the DM catch-up");
+
+    let asks = async || {
+        let o_asks: Vec<super::types::HavenMessage> = o
+            .carried_to(&j_dev)
+            .await
+            .into_iter()
+            .filter(|m| matches!(m, super::types::HavenMessage::DmSyncRequest { .. }))
+            .skip(base.0)
+            .collect();
+        (o_asks, sync_asks_to(&j, &o_dev).await.0 - base.1)
+    };
+    // ABSENCE (twice): the round has no end event, and asks that keep flowing have none.
+    sleep_ms(1_500).await;
+    let (o_asks, j_asks) = asks().await;
+    sleep_ms(1_500).await;
+    let (o_later, j_later) = asks().await;
+    assert_eq!((o_later.len(), j_later), (o_asks.len(), j_asks), "O and J kept asking each other");
+    assert!(!o_asks.is_empty(), "O never asked J back");
+    assert!(
+        o_asks.len() <= j_asks,
+        "O asked J back more often ({}) than J asked O ({j_asks}): {o_asks:?}",
+        o_asks.len(),
+    );
+}
+
+// e15-t2: the asker half of the newest-first join (HISTORY_SYNC_PLAN 3.1)
+mod t2_history {
+    use super::*;
+    use super::super::types::{HavenMessage, MessageEnvelope};
+    use crate::storage::messages::ChannelHole;
+
+    fn setup() -> crate::test_tmp::TestDir {
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        global_tmp
+    }
+
+    fn master(tag: u8) -> String {
+        NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id()
+    }
+
+    async fn join(node: &mut TestNode, server_id: &str) {
+        node.cmd_tx.send(join_cmd(server_id)).await.unwrap();
+        assert!(expect_joined(node, server_id, 20).await, "the member joins");
+    }
+
+    /// `n` rows of `cid` signed by `tag`, two minutes old (inside its member span), in
+    /// every store given.
+    fn plant(nodes: &[&TestNode], tag: u8, sid: &str, cid: &str, n: usize, prefix: &str) -> Vec<String> {
+        plant_at(nodes, tag, sid, cid, n, prefix, super::super::types::now_ms() - 120_000)
+    }
+
+    /// Rows eight minutes old: older than a join's mark (its span start less the drift,
+    /// so a device holding them opens no hole), inside the founder's span.
+    fn plant_old(nodes: &[&TestNode], tag: u8, sid: &str, cid: &str, n: usize, prefix: &str) -> Vec<String> {
+        plant_at(nodes, tag, sid, cid, n, prefix, super::super::types::now_ms() - 8 * 60_000)
+    }
+
+    fn plant_at(nodes: &[&TestNode], tag: u8, sid: &str, cid: &str, n: usize, prefix: &str, t: i64) -> Vec<String> {
+        let rows: Vec<(i64, String)> = (0..n).map(|i| (t + i as i64 * 10, format!("{prefix}-{i:04}"))).collect();
+        for node in nodes {
+            plant_signed_channel_rows(&node.store(), tag, sid, cid, &rows);
+        }
+        rows.into_iter().map(|(_, mid)| mid).collect()
+    }
+
+    fn held(node: &TestNode, mids: &[String]) -> usize {
+        let store = node.store();
+        mids.iter().filter(|m| store.channel_message_exists(m)).count()
+    }
+
+    fn hole(node: &TestNode, sid: &str, cid: &str) -> Option<ChannelHole> {
+        node.store().channel_hole(sid, cid)
+    }
+
+    /// The channel sync asks `from` carried to `to` for `cid`, oldest first.
+    pub(super) async fn asks(from: &TestNode, to: &TestNode, cid: &str) -> Vec<HavenMessage> {
+        from.debug_snapshot()
+            .await
+            .map(|s| s.carried)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(device, _)| *device == to.device_id)
+            .filter_map(|(_, json)| match serde_json::from_str::<MessageEnvelope>(&json) {
+                Ok(MessageEnvelope::Carried { msg, .. }) => Some(*msg),
+                _ => None,
+            })
+            .filter(|m| matches!(m, HavenMessage::ChannelSyncRequest { channel_id, .. } if channel_id == cid))
+            .collect()
+    }
+
+    fn is_tail(m: &HavenMessage) -> bool {
+        matches!(m, HavenMessage::ChannelSyncRequest { newest_first: true, until: None, .. })
+    }
+
+    /// An ascending ask from the channel's start: the deleted ascending join.
+    fn walks_from_the_start(m: &HavenMessage) -> bool {
+        matches!(m, HavenMessage::ChannelSyncRequest { newest_first: false, after_mid: None, since_timestamp, sender_timestamps, .. }
+            if *since_timestamp <= 0 && sender_timestamps.is_empty())
+    }
+
+    pub(super) fn nonce(m: &HavenMessage) -> Option<u64> {
+        match m {
+            HavenMessage::ChannelSyncRequest { ask, .. } => *ask,
+            _ => None,
+        }
+    }
+
+    /// `holder`'s own answer to `ask`, as its responder builds it.
+    pub(super) fn answer(holder: &TestNode, ask: &HavenMessage) -> MessageEnvelope {
+        super::super::sync_handler::answer_request(&holder.store(), ask)
+    }
+
+    pub(super) fn with_page_ask(mut env: MessageEnvelope, nonce: Option<u64>) -> MessageEnvelope {
+        if let MessageEnvelope::ChannelSyncBatch { ask, .. } = &mut env {
+            *ask = nonce;
+        }
+        env
+    }
+
+    /// O founds a server and J becomes its friend; neither has joined anything yet.
+    async fn pair(relay: &MockRelay, o_tag: u8, j_tag: u8) -> (TestNode, TestNode, String, String) {
+        pair_with(relay, o_tag, j_tag, &[]).await
+    }
+
+    /// As [`pair`], O also befriending the identities of `more`.
+    async fn pair_with(relay: &MockRelay, o_tag: u8, j_tag: u8, more: &[u8]) -> (TestNode, TestNode, String, String) {
+        let friends: Vec<String> = std::iter::once(j_tag).chain(more.iter().copied()).map(master).collect();
+        let friends: Vec<&str> = friends.iter().map(String::as_str).collect();
+        let mut o = spawn_node_with_friends(relay, o_tag, o_tag, &friends).await;
+        let j = spawn_node_with_friends(relay, j_tag, j_tag, &[&master(o_tag)]).await;
+        expect_dm_pair_ready(relay, &o, &j, 25).await;
+        let server_id = create_server_and_wait(&mut o, "Newest First").await;
+        let general = general_channel_of(&server_id);
+        (o, j, server_id, general)
+    }
+
+    /// The joiner's first ask of a channel is its newest page; no ask walks it from its
+    /// start; the background fill then takes the whole history. The founder made #general,
+    /// so its word on where the channel starts counts alone: no hole, a known row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_joiner_lands_the_newest_page_first_and_the_creators_word_ends_it() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 240, 241).await;
+        let mids = plant(&[&o], 240, &sid, &general, 600, "t2a");
+        join(&mut j, &sid).await;
+        assert!(wait_until(40, async || held(&j, &mids) == mids.len()).await, "the fill took {} of {} rows", held(&j, &mids), mids.len());
+        let sent = asks(&j, &o, &general).await;
+        assert!(sent.first().is_some_and(is_tail), "the first ask was not the newest page: {:?}", sent.first());
+        assert!(!sent.iter().any(walks_from_the_start), "the joiner walked the channel from its start");
+        assert!(sent.iter().all(|m| nonce(m).is_some()), "an ask went out without its nonce");
+        assert!(
+            wait_until(20, async || j.store().channel_start_known_by(&sid, &general).as_deref() == Some(crate::storage::messages::KNOWN_CREATOR)).await,
+            "the creator's word did not end the fill: {:?}",
+            hole(&j, &sid, &general),
+        );
+        assert!(hole(&j, &sid, &general).is_none() && !j.store().channel_history_begins_later(&sid, &general));
+        assert_eq!(j.store().channel_held_from(&sid, &general), None, "a confirmed member does not answer as a full holder");
+    }
+
+    /// A start told by someone other than the channel's creator still needs a second
+    /// identity: with the creator silent and one other holder online, it stays a claim.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_claim_from_anyone_but_the_creator_needs_a_second_identity() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair_with(&relay, 230, 231, &[232]).await;
+        let mut c = spawn_node_with_friends(&relay, 232, 232, &[&o.master_id]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let mids = plant_old(&[&o, &c], 230, &sid, &general, 120, "t2n");
+        join(&mut c, &sid).await;
+        assert!(hole(&c, &sid, &general).is_none(), "precondition: C holds the history whole");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(40, async || held(&j, &mids) == mids.len()).await, "the fill took {} of {} rows", held(&j, &mids), mids.len());
+        let claimed = wait_until(30, async || hole(&j, &sid, &general).is_some_and(|h| h.claimed_by.as_deref() == Some(c.master_id.as_str()))).await;
+        let known = j.store().channel_start_confirmed(&sid, &general);
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+        assert!(claimed, "C's word was not kept as its claim: {:?}", hole(&j, &sid, &general));
+        assert!(!known, "a member who did not make the channel confirmed its start alone");
+    }
+
+    /// The founder plus three joiners in turn: each joiner's start is confirmed by the
+    /// founder's word, and each then answers as a full holder (it can confirm others).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_on_a_founded_server_every_joiner_is_confirmed_by_the_founder() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut a, sid, general) = pair_with(&relay, 233, 234, &[235, 236]).await;
+        let mut b = spawn_node_with_friends(&relay, 235, 235, &[&o.master_id]).await;
+        let mut c = spawn_node_with_friends(&relay, 236, 236, &[&o.master_id]).await;
+        expect_dm_pair_ready(&relay, &o, &b, 25).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        let mids = plant(&[&o], 233, &sid, &general, 60, "t2f");
+        for n in [&mut a, &mut b, &mut c] {
+            join(n, &sid).await;
+            assert!(wait_until(30, async || held(n, &mids) == mids.len()).await, "{} took {} of {} rows", n.device_id, held(n, &mids), mids.len());
+            assert!(
+                wait_until(20, async || n.store().channel_start_confirmed(&sid, &general)).await,
+                "{}'s start was never confirmed: {:?}",
+                n.device_id,
+                hole(n, &sid, &general),
+            );
+            assert!(hole(n, &sid, &general).is_none(), "a confirmed joiner kept a hole");
+            assert_eq!(n.store().channel_held_from(&sid, &general), None, "a confirmed joiner answers as a partial holder");
+        }
+    }
+
+    /// With the creator silent, a start one member who holds the channel whole claims
+    /// waits for a second such identity; its word confirms it, the hole closes and the
+    /// device knows it holds the channel (source "start2").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_start_claim_waits_for_a_second_identity_and_closes_the_hole() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (mut o, mut j, sid, general) = pair_with(&relay, 242, 243, &[244, 237]).await;
+        let mut c = spawn_node_with_friends(&relay, 244, 244, &[&o.master_id, &j.master_id]).await;
+        let mut d = spawn_node_with_friends(&relay, 237, 237, &[&o.master_id, &j.master_id]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        expect_dm_pair_ready(&relay, &o, &d, 25).await;
+        // C and D hold the history before they join: they open no hole and stand whole.
+        let mids = plant_old(&[&o, &c, &d], 242, &sid, &general, 300, "t2b");
+        for n in [&mut c, &mut d] {
+            join(n, &sid).await;
+            assert!(hole(n, &sid, &general).is_none(), "a member holding the history got a hole");
+        }
+        drain_events(&mut o);
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        let took = wait_until(40, async || held(&j, &mids) == mids.len()).await;
+        let known = wait_until(30, async || j.store().channel_start_known_by(&sid, &general).is_some()).await;
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+        assert!(took, "the fill took {} of {} rows", held(&j, &mids), mids.len());
+        assert!(known, "two identities never confirmed the start: {:?}", hole(&j, &sid, &general));
+        assert_eq!(j.store().channel_start_known_by(&sid, &general).as_deref(), Some(crate::storage::messages::KNOWN_START2));
+        assert!(hole(&j, &sid, &general).is_none() && !j.store().channel_history_begins_later(&sid, &general));
+    }
+
+    /// Pages O sends J that J never asked for, that answer an ask already answered, that
+    /// reach outside the ask, or that carry a forged row at the bottom: none lands
+    /// anything beyond the real rows of the one asked page, and the forged row never
+    /// places the hole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_unasked_second_and_forged_pages_land_nowhere() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 245, 246).await;
+        let mids = plant(&[&o], 245, &sid, &general, 150, "t2c");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(20, async || asks(&j, &o, &general).await.iter().any(is_tail)).await, "J never asked for the tail");
+        let tail = asks(&j, &o, &general).await.into_iter().find(is_tail).unwrap();
+        assert!(hole(&j, &sid, &general).is_some_and(|h| h.eager()), "precondition: an eager hole");
+        let real = answer(&o, &tail);
+
+        // A nonce J never sent, and an empty channel's worth of nothing asked.
+        send_envelope_as(&o, &j, &with_page_ask(real.clone(), Some(nonce(&tail).unwrap() ^ 1))).await;
+        // ABSENCE: the barrier behind the page shows J handled it.
+        flush_frames(&relay, &mut j).await;
+        assert_eq!(held(&j, &mids), 0, "an unasked page landed");
+        assert!(hole(&j, &sid, &general).is_some_and(|h| h.eager()), "an unasked page moved the hole");
+
+        // The asked page, its bottom row forged: the real rows land, the forged one does
+        // not, and the hole stands at the oldest row that landed.
+        let MessageEnvelope::ChannelSyncBatch { mut messages, .. } = real.clone() else { panic!() };
+        messages.sort_by_key(|m| m.ts);
+        let forged_mid = messages[0].mid.clone().unwrap();
+        messages[0].t = "not what was signed".into();
+        let MessageEnvelope::ChannelSyncBatch { sid: s, cid, total, has_more, target, held_from, newest_first, ask, .. } = real.clone() else { panic!() };
+        let forged = MessageEnvelope::ChannelSyncBatch { sid: s, cid, messages: messages.clone(), total, has_more, target, held_from, newest_first, ask, gap_seen: None, changes_seen: None, };
+        send_envelope_as(&o, &j, &forged).await;
+        assert!(wait_until(10, async || held(&j, &mids) > 0).await, "the asked page never landed");
+        assert!(!j.store().channel_message_exists(&forged_mid), "the forged row landed");
+        let second = messages.iter().filter(|m| m.mid.as_deref() != Some(forged_mid.as_str())).min_by_key(|m| m.ts).unwrap();
+        assert!(
+            wait_until(5, async || hole(&j, &sid, &general).is_some_and(|h| h.below == second.ts)).await,
+            "the hole stands at {:?}, not the oldest landed row {}",
+            hole(&j, &sid, &general),
+            second.ts,
+        );
+
+        // The same ask answered again, now with the forged row repaired: it is closed.
+        send_envelope_as(&o, &j, &real).await;
+        flush_frames(&relay, &mut j).await; // ABSENCE: J handled the page
+        assert!(!j.store().channel_message_exists(&forged_mid), "a second page to one ask landed");
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+    }
+
+    /// HOL-SEC-243: a key one roster removed while another roster still counts it
+    /// resolves to a member again; its page to an ask we sent it lands nothing, moves no
+    /// hole and claims nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_device_removed_mid_fill_lands_nothing_and_claims_nothing() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 247, 248).await;
+        let mids = plant(&[&o], 247, &sid, &general, 50, "t2d");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(20, async || asks(&j, &o, &general).await.iter().any(is_tail)).await, "J never asked for the tail");
+        let tail = asks(&j, &o, &general).await.into_iter().find(is_tail).unwrap();
+        let page = answer(&o, &tail);
+        let device = o.device_id.clone();
+        super::super::resolver::mark_revoked_by("t2-remover", std::slice::from_ref(&device));
+        super::super::resolver::update_many(&o.master_id, [device.as_str()]);
+        assert!(super::super::resolver::is_revoked(&device) && super::super::resolver::resolve(&device) == o.master_id, "precondition");
+        send_envelope_as(&o, &j, &page).await;
+        flush_frames(&relay, &mut j).await; // ABSENCE: J handled the page
+        let (landed, after) = (held(&j, &mids), hole(&j, &sid, &general));
+        super::super::resolver::unmark_revoked(std::slice::from_ref(&device));
+        assert_eq!(landed, 0, "a removed key's page landed");
+        assert!(after.is_some_and(|h| h.eager() && h.claimed_by.is_none()), "a removed key's page moved or claimed the hole");
+        // Control: the refused page closed no ask; from the device as it stands now it lands.
+        send_envelope_as(&o, &j, &page).await;
+        assert!(wait_until(10, async || held(&j, &mids) > 0).await, "control: the same page from a counted device lands");
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+    }
+
+    /// Q1: a 0.15 peer that strips its nonce gets exactly a 0.14 app's treatment: its
+    /// page answers no descending ask (dropped, the hole unmoved), it is asked no
+    /// descending page again this session, and the channel is walked the old way from
+    /// it into a CLAIMED hole, never a confirmed one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_stripped_nonce_gets_nothing_an_old_app_would_not() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 249, 250).await;
+        let mids = plant(&[&o], 249, &sid, &general, 120, "t2e");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(20, async || asks(&j, &o, &general).await.iter().any(is_tail)).await, "J never asked for the tail");
+        let tail = asks(&j, &o, &general).await.into_iter().find(is_tail).unwrap();
+        send_envelope_as(&o, &j, &with_page_ask(answer(&o, &tail), None)).await;
+        assert!(
+            wait_until(15, async || asks(&j, &o, &general).await.iter().any(walks_from_the_start)).await,
+            "the stripped page did not mark the peer as an old app (no old walk asked)",
+        );
+        assert_eq!(held(&j, &mids), 0, "a page without a nonce landed on a descending ask");
+        assert!(hole(&j, &sid, &general).is_some_and(|h| h.eager() && h.claimed_by.is_none()), "a stripped page moved the hole");
+        let sent = asks(&j, &o, &general).await;
+        let walk_at = sent.iter().position(walks_from_the_start).unwrap();
+        assert!(!sent[walk_at..].iter().any(|m| matches!(m, HavenMessage::ChannelSyncRequest { newest_first: true, .. })), "an old app was asked a descending page");
+        // Now it answers as an old app: ascending, no nonce. The walk lands into a claim.
+        super::super::legacy_014::act_as_old_app(&o.device_id, true);
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+        let walk = sent[walk_at].clone();
+        send_envelope_as(&o, &j, &with_page_ask(super::super::sync_handler::answer_request(&o.store(), &walk), None)).await;
+        assert!(wait_until(20, async || held(&j, &mids) == mids.len()).await, "the old walk took {} of {}", held(&j, &mids), mids.len());
+        assert!(
+            wait_until(10, async || hole(&j, &sid, &general).is_some_and(|h| h.claimed_by.as_deref() == Some(o.master_id.as_str()))).await,
+            "the old walk's start was not kept as a claim: {:?}",
+            hole(&j, &sid, &general),
+        );
+        assert!(!j.store().channel_start_confirmed(&sid, &general));
+        super::super::legacy_014::act_as_old_app(&o.device_id, false);
+    }
+
+    /// Q1 (a): a member's catch-up from a 0.14 app still lands (its pages carry no nonce
+    /// and ignore the cursor) and opens no hole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_014_holders_catch_up_still_lands() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 251, 252).await;
+        // J holds the start before it joins: a returning member, not a joiner.
+        let old = plant_old(&[&o, &j], 251, &sid, &general, 20, "t2f-old");
+        join(&mut j, &sid).await;
+        assert!(hole(&j, &sid, &general).is_none(), "precondition: a member holding the history");
+        super::super::legacy_014::act_as_old_app(&o.device_id, true);
+        let new = plant(&[&o], 251, &sid, &general, 450, "t2f-new");
+        j.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.clone(), channel_id: general.clone() }).await.unwrap();
+        assert!(wait_until(30, async || held(&j, &new) == new.len()).await, "an old app's catch-up landed {} of {}", held(&j, &new), new.len());
+        assert_eq!(held(&j, &old), old.len());
+        assert!(hole(&j, &sid, &general).is_none(), "an old app's catch-up opened a hole");
+        super::super::legacy_014::act_as_old_app(&o.device_id, false);
+    }
+
+    /// Q1 (b): a server whose only holder online is a 0.14 app is joined by the old walk
+    /// into a claimed hole; (c) with a 0.15 holder online too the join is newest first
+    /// and walks nothing from the start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_014_only_server_joins_by_the_old_walk_and_a_mixed_one_newest_first() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair_with(&relay, 253, 254, &[255, 0xE0]).await;
+        let t0 = super::super::types::now_ms() - 8 * 60_000;
+        let mids = plant_at(&[&o], 253, &sid, &general, 250, "t2g", t0);
+        super::super::legacy_014::act_as_old_app(&o.device_id, true);
+        join(&mut j, &sid).await;
+        assert!(wait_until(40, async || held(&j, &mids) == mids.len()).await, "the old walk took {} of {}", held(&j, &mids), mids.len());
+        assert!(asks(&j, &o, &general).await.iter().any(walks_from_the_start), "no old walk was asked");
+        assert!(
+            wait_until(10, async || hole(&j, &sid, &general).is_some_and(|h| h.claimed_by.as_deref() == Some(o.master_id.as_str()))).await,
+            "the old walk's start was not kept as a claim: {:?}",
+            hole(&j, &sid, &general),
+        );
+        assert!(!j.store().channel_start_confirmed(&sid, &general));
+
+        // (c) A third member joins while O is old and C (0.15, holding all) is online.
+        let mut c = spawn_node_with_friends(&relay, 255, 255, &[&o.master_id, &j.master_id]).await;
+        let mut k = spawn_node_with_friends(&relay, 0xE0, 0xE0, &[&o.master_id, &c.master_id]).await;
+        expect_dm_pair_ready(&relay, &o, &c, 25).await;
+        expect_dm_pair_ready(&relay, &o, &k, 25).await;
+        plant_at(&[&c], 253, &sid, &general, 250, "t2g", t0);
+        join(&mut c, &sid).await;
+        join(&mut k, &sid).await;
+        assert!(
+            wait_until(40, async || held(&k, &mids) == mids.len()).await,
+            "the mixed join took {} of {}: missing {:?}, hole {:?}",
+            held(&k, &mids),
+            mids.len(),
+            { let s = k.store(); mids.iter().filter(|m| !s.channel_message_exists(m)).cloned().collect::<Vec<_>>() },
+            hole(&k, &sid, &general),
+        );
+        let walked = asks(&k, &c, &general).await.iter().any(walks_from_the_start) || asks(&k, &o, &general).await.iter().any(walks_from_the_start);
+        assert!(!walked, "a mixed join walked the channel from its start");
+        super::super::legacy_014::act_as_old_app(&o.device_id, false);
+    }
+
+    /// Session A's case: a live post lands before the joiner's history; the hole still
+    /// opens and the joiner vouches from that live row (its X), never more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a_joiner_with_a_live_row_first_still_opens_a_hole() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (mut o, mut j, sid, general) = pair(&relay, 0xE1, 0xE2).await;
+        plant(&[&o], 0xE1, &sid, &general, 40, "t2h");
+        super::super::legacy_014::keep_silent(&o.device_id, true);
+        join(&mut j, &sid).await;
+        expect_mls_group(&[&o, &j], &sid, 30).await;
+        o.cmd_tx
+            .send(NodeCommand::SendChannelMessage { server_id: sid.clone(), channel_id: general.clone(), text: "live first".into(), message_id: "t2h-live".into(), reply_to_mid: None, link_preview: None })
+            .await
+            .unwrap();
+        assert!(wait_until(20, async || j.channel_messages(&sid, &general).iter().any(|m| m.text == "live first")).await, "the live post never came");
+        let live = j.channel_messages(&sid, &general).into_iter().find(|m| m.text == "live first").unwrap();
+        let h = hole(&j, &sid, &general).expect("the joiner's hole stays open");
+        assert!(h.eager(), "a live row moved the hole: {h:?}");
+        assert_eq!(j.store().channel_held_from(&sid, &general), Some(live.timestamp), "the joiner vouches from somewhere other than its live row");
+        super::super::legacy_014::keep_silent(&o.device_id, false);
+        drain_events(&mut o);
+    }
+
+    /// A member who cannot see a restricted channel never asks for it, and nobody
+    /// answers it a page of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_channel_we_cannot_see_is_never_tailed() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let relay = MockRelay::new();
+        let (o, mut j, sid, general) = pair(&relay, 0xE3, 0xE4).await;
+        let staff = crate::node::new_channel_id(&sid);
+        o.cmd_tx
+            .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: staff.clone(), name: "staff".into(), category: None, channel_type: "text".into() })
+            .await
+            .unwrap();
+        o.cmd_tx.send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: staff.clone(), visibility: "admin".into() }).await.unwrap();
+        assert!(wait_until(10, async || o.live_server_state(&sid).await.is_some_and(|s| s.channels.contains_key(&staff))).await);
+        let secret = plant(&[&o], 0xE3, &sid, &staff, 30, "t2i");
+        let open = plant(&[&o], 0xE3, &sid, &general, 30, "t2j");
+        join(&mut j, &sid).await;
+        assert!(wait_until(30, async || held(&j, &open) == open.len()).await, "the visible channel never filled");
+        assert!(asks(&j, &o, &staff).await.is_empty(), "a channel J cannot see was asked for");
+        assert_eq!(held(&j, &secret), 0);
+        assert!(hole(&j, &sid, &staff).is_none(), "a channel J cannot see got a hole");
+    }
+
+    // e15-t2 fix round
+    /// t14c: a founder's sibling whose Welcome came from the founder device asks that
+    /// device for a catch-up once its tail is answered. The founder holds what it sent
+    /// before the sibling's leaf, yet no tail or S1 ask ever reaches our own identity, so
+    /// without it a post sent in that window reached the sibling only if another member
+    /// happened to hold it when asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn hs_a_sibling_welcomed_by_its_own_device_catches_up_from_it() {
+        let _g = test_guard();
+        let W3c1Cut { relay: _relay, master: _m, d1, d2, j, server_id, _tmp } = w3c1_cut_server([0xE5, 0xE6, 0xE7, 0xE8, 0xE9]).await;
+        let general = general_channel_of(&server_id);
+        let caught_up = async || asks(&d2, &d1, &general).await.iter().any(|m| matches!(m, HavenMessage::ChannelSyncRequest { newest_first: false, .. }));
+        assert!(wait_until(30, caught_up).await, "the sibling never asked the device that welcomed it");
+        assert!(!asks(&d2, &d1, &general).await.iter().any(is_tail), "a tail went to our own identity");
+        drop(j);
+    }
+}
+
+// e15-t9t4: catch-up heals changes on held rows (HOL-SEC-245), the check record, A1.
+mod e15_t9t4 {
+    use super::*;
+
+    /// Plant on each node the author's post from just before the server began (inside the
+    /// member-span slack backfill allows), and on the asker alone a post of the same author
+    /// dated an hour ahead: the asker's mark for that author then lies past the post plus the
+    /// 30 minute lookback, so no tail re-serves it and only the change compare can heal it.
+    fn t9_plant(nodes: &[&TestNode], asker: &TestNode, author: u8, sid: &str, cid: &str, now: i64, old: &str) {
+        for n in nodes {
+            plant_signed_channel_row(&n.store(), author, sid, cid, false, now - 3 * 60_000, old, "posted a while ago");
+        }
+        plant_signed_channel_row(&asker.store(), author, sid, cid, false, now + 3_600_000, &format!("{old}-mark"), "a mark past the lookback");
+    }
+
+    /// The author's signed deletion of `mid` at `at`, applied to `store` as a live one is.
+    fn t9_delete(store: &crate::storage::MessageStore, author: u8, sid: &str, cid: &str, mid: &str, at: i64) {
+        use base64::Engine as _;
+        let kp = NativeKeypair::from_secret_bytes(&seed_bytes(author));
+        let pk = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+        let row = super::super::message_ops::RowExtras::load_channel(store, mid);
+        let text = row.text.clone().unwrap_or_default();
+        let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&kp, &pk, "ch-delete", &format!("{sid}:{cid}"), &kp.peer_id(), at, &row.as_signed(mid), &text);
+        assert!(store.hide_channel_message(mid, at, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::stored_now()).unwrap());
+    }
+
+    /// Every node holds the channel whole (a joiner's start confirmed): only then does a
+    /// member compare changes with it below its join.
+    async fn t9_whole(nodes: &[&TestNode], sid: &str, cid: &str) {
+        for n in nodes {
+            assert!(wait_until(30, async || n.store().channel_held_from(sid, cid).is_none()).await, "{} never held the channel whole", n.device_id);
+        }
+    }
+
+    async fn t9_ready(nodes: &[&TestNode], sid: &str, cid: &str) {
+        for n in nodes {
+            assert!(wait_until(15, async || n.store().change_keys_ready(sid, cid)).await, "{}'s change keys never got ready", n.device_id);
+        }
+    }
+
+    /// Ask M to catch the channel up until `done` holds.
+    async fn t9_catch_up(m: &TestNode, sid: &str, cid: &str, done: impl Fn() -> bool) -> bool {
+        wait_until(30, async || {
+            if done() {
+                return true;
+            }
+            let _ = m.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.to_string(), channel_id: cid.to_string() }).await;
+            done()
+        })
+        .await
+    }
+
+    /// HOL-SEC-245 end to end (RED before the fix: the old post is never served again):
+    /// M missed the author's deletion of a post older than its lookback; its next
+    /// catch-up heals it, and a further quiet one stamps the channel's check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t9_a_deletion_missed_live_heals_on_the_next_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 151, 152, 153).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        t9_plant(&[&o, &m, &x], &m, 151, &sid, &cid, now, "t9-del");
+        for n in [&o, &x] {
+            t9_delete(&n.store(), 151, &sid, &cid, "t9-del", now - 2 * 60_000);
+        }
+        t9_ready(&[&o, &m, &x], &sid, &cid).await;
+        assert!(m.store().get_channel_message_hidden_at("t9-del").is_none(), "precondition: M missed the deletion");
+        let healed = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_hidden_at("t9-del").is_some()).await;
+        assert!(healed, "M's catch-up never healed the deletion it missed live");
+        t9_ready(&[&m], &sid, &cid).await;
+        let checked = t9_catch_up(&m, &sid, &cid, || m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()).is_some()).await;
+        assert!(checked, "a quiet catch-up of equal copies never stamped the check");
+        let (from, at) = m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()).unwrap();
+        assert!(from <= now - 3 * 60_000 && at <= super::super::types::now_ms(), "the check dates oddly: from {from} at {at}");
+    }
+
+    /// A reaction removal missed live heals the same way, and so does an edit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t9_a_reaction_removal_and_an_edit_missed_live_heal() {
+        use base64::Engine as _;
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 154, 155, 156).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        t9_plant(&[&o, &m, &x], &m, 154, &sid, &cid, now, "t9-re");
+        let reactor = NativeKeypair::from_secret_bytes(&seed_bytes(156));
+        let rpk = base64::engine::general_purpose::STANDARD.encode(reactor.public_key_protobuf());
+        let (add_at, rm_at) = (now - 150_000, now - 100_000);
+        let (asig, apk) = super::super::crypto_handler::sign_message(&reactor, &rpk, &format!("reaction:t9-re:+1:{add_at}"));
+        let (rsig, rpk2) = super::super::crypto_handler::sign_message(&reactor, &rpk, &format!("unreaction:t9-re:+1:{rm_at}"));
+        let limit = crate::storage::messages::StampLimit::stored_now;
+        for n in [&o, &m, &x] {
+            n.store().add_reaction("t9-re", "+1", &reactor.peer_id(), add_at, asig.as_deref(), apk.as_deref(), limit()).unwrap();
+        }
+        for n in [&o, &x] {
+            n.store().remove_reaction("t9-re", "+1", &reactor.peer_id(), rm_at, rsig.as_deref(), rpk2.as_deref(), None, limit()).unwrap();
+        }
+        // The author's edit of the later post, missed by M.
+        let author = NativeKeypair::from_secret_bytes(&seed_bytes(154));
+        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let later = "t9-re";
+        let row = o.store().get_channel_message_sig_row(later).unwrap();
+        let ex = super::super::crypto_handler::SignedExtras { mid: Some(later), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
+        let edit_at = now - 60_000;
+        let (esig, epk) = super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), edit_at, &ex, "edited words");
+        for n in [&o, &x] {
+            n.store().edit_channel_message(later, "edited words", edit_at, esig.as_deref(), epk.as_deref(), None, limit()).unwrap();
+        }
+        t9_ready(&[&o, &m, &x], &sid, &cid).await;
+        let reacted = |n: &TestNode| n.store().load_reactions_for_messages(&["t9-re".to_string()]).unwrap().get("t9-re").is_some_and(|r| !r.is_empty());
+        assert!(reacted(&m), "precondition: M holds the reaction");
+        let healed = t9_catch_up(&m, &sid, &cid, || {
+            !reacted(&m) && m.store().get_channel_message_sig_row(later).is_some_and(|r| r.text == "edited words")
+        })
+        .await;
+        assert!(healed, "M never took the removal and the edit it missed");
+    }
+
+    /// 0.14 interop: an old responder echoes nothing, so nothing is stamped, and the
+    /// catch-up still lands the rows it serves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t9_an_014_shaped_responder_never_stamps_and_still_catches_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 157, 158, 159).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        t9_plant(&[&o, &m, &x], &m, 157, &sid, &cid, now, "t9-old");
+        for n in [&o, &x] {
+            plant_signed_channel_row(&n.store(), 157, &sid, &cid, false, now - 60_000, "t9-old-new", "a post M lacks");
+        }
+        super::super::legacy_014::act_as_old_app(&o.device_id, true);
+        super::super::legacy_014::act_as_old_app(&x.device_id, true);
+        t9_ready(&[&o, &m, &x], &sid, &cid).await;
+        let landed = t9_catch_up(&m, &sid, &cid, || m.store().channel_message_exists("t9-old-new")).await;
+        // ABSENCE: the stamp would be written right after the page's commit (counted in BUDGET_MS).
+        sleep_ms(300).await;
+        super::super::legacy_014::act_as_old_app(&o.device_id, false);
+        super::super::legacy_014::act_as_old_app(&x.device_id, false);
+        assert!(landed, "an old responder's page did not land");
+        assert_eq!(m.store().channel_history_check(&sid, &cid, &m.device_id, super::super::types::now_ms()), None, "a page with no echo stamped the check");
+    }
+
+    /// A1: a sender whose clock runs minutes ahead (inside the #107 allowance) has its
+    /// live edit taken; one dated past the allowance is refused live.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a1_a_skewed_senders_live_edit_lands() {
+        use base64::Engine as _;
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, _x, sid) = three_member_server(&relay, 160, 161, 162).await;
+        let cid = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        for n in [&o, &m] {
+            plant_signed_channel_row(&n.store(), 161, &sid, &cid, false, now - 60_000, "a1-post", "first words");
+        }
+        let author = NativeKeypair::from_secret_bytes(&seed_bytes(161));
+        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let row = o.store().get_channel_message_sig_row("a1-post").unwrap();
+        let ex = super::super::crypto_handler::SignedExtras { mid: Some("a1-post"), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
+        let edit = |at: i64, words: &str| {
+            let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), at, &ex, words);
+            super::super::types::MessageEnvelope::EditMessage { mid: "a1-post".into(), text: words.into(), ts: at, sig, pk, sid: Some(sid.clone()), cid: Some(cid.clone()), dev: None }
+        };
+        let text = || o.store().get_channel_message_sig_row("a1-post").map(|r| r.text);
+        olm_envelope_as(&m, &o, edit(super::super::types::now_ms() + 20 * 60_000, "from the far future")).await;
+        olm_envelope_as(&m, &o, edit(super::super::types::now_ms() + 5 * 60_000, "five minutes ahead")).await;
+        assert!(wait_until(15, async || text().as_deref() == Some("five minutes ahead")).await, "a skewed sender's live edit was refused: {:?}", text());
+    }
+
+    /// A1 + A2: a correctly signed edit dated past its frame's seal time plus the #107
+    /// allowance (a sender whose clock ran behind while it sealed) is refused LIVE; the
+    /// same edit lands by sync once our clock no longer finds it ahead; one dated in
+    /// 2100 is refused by sync too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a1_a_change_past_its_seals_ceiling_is_refused_live_and_lands_by_sync() {
+        use base64::Engine as _;
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 163, 164, 165).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        for n in [&o, &m] {
+            for mid in ["a2-late", "a2-far", "a2-after"] {
+                plant_signed_channel_row(&n.store(), 164, &sid, &cid, false, now - 60_000, mid, "first words");
+            }
+        }
+        let author = NativeKeypair::from_secret_bytes(&seed_bytes(164));
+        let apub = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let signed = |mid: &str, at: i64, words: &str| {
+            let row = o.store().get_channel_message_sig_row(mid).unwrap();
+            let ex = super::super::crypto_handler::SignedExtras { mid: Some(mid), reply_to: None, file_id: None, order_us: row.order_us, lp_digest: None, album: None, blob_pin: None, ext: None };
+            super::super::crypto_handler::sign_message_versioned(&author, &apub, "ch", &format!("{sid}:{cid}"), &author.peer_id(), at, &ex, words)
+        };
+        let envelope = |mid: &str, at: i64, words: &str| {
+            let (sig, pk) = signed(mid, at, words);
+            super::super::types::MessageEnvelope::EditMessage { mid: mid.into(), text: words.into(), ts: at, sig, pk, sid: Some(sid.clone()), cid: Some(cid.clone()), dev: None }
+        };
+        let text = |mid: &str| o.store().get_channel_message_sig_row(mid).map(|r| r.text);
+        let late_at = super::super::types::now_ms() - 4 * 60_000;
+        {
+            // Every seal of this runtime runs 15 minutes behind the wall clock, so the edit
+            // (4 minutes ago by the wall, inside message_ts_fits) is 11 minutes past its seal.
+            let _behind = super::super::frame_auth::clock_ahead_for_test(-15 * 60_000);
+            olm_envelope_as(&m, &o, envelope("a2-late", late_at, "late words")).await;
+            // The next frame of the same Olm stream lands after it: its landing ends the wait.
+            olm_envelope_as(&m, &o, envelope("a2-after", super::super::frame_auth::now_ms(), "after words")).await;
+            assert!(wait_until(15, async || text("a2-after").as_deref() == Some("after words")).await, "the control edit never landed");
+            assert_eq!(text("a2-late").as_deref(), Some("first words"), "an edit dated past its seal's ceiling landed live");
+        }
+        // M holds both edits as the author made them; O's catch-up compares changes with it.
+        let (sig, pk) = signed("a2-late", late_at, "late words");
+        assert!(m.store().edit_channel_message("a2-late", "late words", late_at, sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::stored_now()).unwrap());
+        let far = 4_102_444_800_000; // Jan 1, 2100
+        let (fsig, fpk) = signed("a2-far", far, "words from 2100");
+        m.store()
+            .conn_for_test()
+            .execute(
+                "UPDATE channel_messages SET text = 'words from 2100', edited_at = ?2, signature = ?3, public_key = ?4 WHERE message_id = ?1",
+                rusqlite::params!["a2-far", far, fsig, fpk],
+            )
+            .unwrap();
+        t9_ready(&[&o, &m], &sid, &cid).await;
+        let healed = t9_catch_up(&o, &sid, &cid, || text("a2-late").as_deref() == Some("late words")).await;
+        assert!(healed, "the edit refused live never landed by sync once its date had passed");
+        assert_eq!(text("a2-far").as_deref(), Some("first words"), "an edit dated 2100 landed by sync");
+        drop(x);
+    }
+
+    /// T4: a member keeping a 30-day window prunes what it held below it, vouches only from
+    /// the rows it keeps, and no catch-up brings the pruned row back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t4_a_windowed_member_never_stores_rows_below_its_window() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 166, 167, 168).await;
+        let cid = general_channel_of(&sid);
+        t9_whole(&[&o, &m, &x], &sid, &cid).await;
+        let now = super::super::types::now_ms();
+        let old_ts = now - 40 * 24 * 3_600_000;
+        for n in [&o, &m] {
+            plant_signed_channel_row(&n.store(), 166, &sid, &cid, false, old_ts, "t4-old", "from last season");
+        }
+        plant_signed_channel_row(&o.store(), 166, &sid, &cid, false, now - 60_000, "t4-new", "from today");
+        // A row from another identity reaches M by sync: its clock is then trusted to prune.
+        let held = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_sig_row("t4-new").is_some()).await;
+        assert!(held, "the member never caught up");
+        m.store().set_history_window(Some(30), super::super::types::now_ms()).unwrap();
+        let pruned = wait_until(15, async || {
+            let _ = m.cmd_tx.send(NodeCommand::HistoryWindowChanged).await;
+            m.store().get_channel_message_sig_row("t4-old").is_none()
+        })
+        .await;
+        assert!(pruned, "the window never pruned the row below it");
+        assert!(m.store().channel_held_from(&sid, &cid).is_some_and(|x| x > old_ts), "the windowed member vouched for a row it pruned");
+        plant_signed_channel_row(&o.store(), 166, &sid, &cid, false, now - 30_000, "t4-newer", "from today, later");
+        let again = t9_catch_up(&m, &sid, &cid, || m.store().get_channel_message_sig_row("t4-newer").is_some()).await;
+        assert!(again, "the windowed member stopped catching up");
+        assert!(m.store().get_channel_message_sig_row("t4-old").is_none(), "a catch-up brought a pruned row back");
+        assert!(o.store().get_channel_message_sig_row("t4-old").is_some(), "the window reached another member");
+        drop(x);
+    }
+
+    /// T4: a server's message retention set by its Owner prunes what a member took after
+    /// it first saw the server, refuses band rows, and the member vouches from the arm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t4_server_retention_prunes_and_vouches_from_the_arm() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 169, 170, 171).await;
+        let cid = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        let day = 24 * 3_600_000;
+        plant_signed_channel_row(&m.store(), 169, &sid, &cid, false, now - 40 * day, "t4-band", "from last season");
+        plant_signed_channel_row(&m.store(), 169, &sid, &cid, false, now - 60_000, "t4-today", "from today");
+        for (key, value) in [("retention_messages", "30d".to_string()), ("retention_messages_since", "0".to_string())] {
+            o.cmd_tx.send(NodeCommand::UpdateServerSetting { server_id: sid.clone(), key: key.into(), value }).await.unwrap();
+        }
+        let known = wait_until(15, async || {
+            m.server_state(&sid).and_then(|s| s.settings.get("retention_messages").map(|r| r.read().clone())).as_deref() == Some("30d")
+        })
+        .await;
+        assert!(known, "the member never learned the retention");
+        let pruned = wait_until(15, async || {
+            let _ = m.cmd_tx.send(NodeCommand::HistoryWindowChanged).await;
+            m.store().get_channel_message_sig_row("t4-band").is_none()
+        })
+        .await;
+        assert!(pruned, "the retention never pruned a row the member took after first sight");
+        assert!(m.store().get_channel_message_sig_row("t4-today").is_some());
+        assert_eq!(m.store().channel_held_from(&sid, &cid), Some(now - 60_000), "the member vouched below the retention arm");
+        let again = crate::storage::messages::RowV4::NONE;
+        let refused = m.store().insert_channel_message_judged(&sid, &cid, "someone", "x", false, now - 35 * day, None, None, Some("0123456789abcdef0123456789abcdef"), None, None, None, None, again).unwrap();
+        assert_eq!(refused, crate::storage::messages::ChannelInsert::Cleared, "a band row arriving now was stored");
+        drop(x);
+    }
+}
+
+// e15-sec247: DM catch-up heals changes on held rows (HOL-SEC-247), HOL-SEC-250, 253.
+mod e15_sec247 {
+    use super::*;
+
+    const S247_HOUR: i64 = 60 * 60 * 1000;
+    const S247_MIN: i64 = 60 * 1000;
+
+    /// `payload` signed by `tag`'s master, as the reaction paths sign it.
+    fn s247_sign(tag: u8, payload: &str) -> (Option<String>, Option<String>) {
+        use base64::Engine as _;
+        let kp = tag_kp(tag);
+        let pk_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+        super::super::crypto_handler::sign_message(&kp, &pk_b64, payload)
+    }
+
+    /// `reactor_tag`'s master-signed reaction on `mid`, put on `node` as a live add leaves it.
+    fn s247_plant_reaction(node: &TestNode, reactor_tag: u8, mid: &str, emoji: &str, at: i64) {
+        let (sig, pk) = s247_sign(reactor_tag, &format!("reaction:{mid}:{emoji}:{at}"));
+        node.store()
+            .conn_for_test()
+            .execute(
+                "INSERT INTO message_reactions (message_id, emoji, peer_id, added_at, signature, public_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![mid, emoji, tag_kp(reactor_tag).peer_id(), at, sig, pk],
+            )
+            .expect("plant reaction");
+    }
+
+    /// `reactor_tag`'s master-signed removal of its reaction on `mid`, as a live removal
+    /// leaves it: the add gone, the removal kept.
+    fn s247_plant_removal(node: &TestNode, reactor_tag: u8, mid: &str, emoji: &str, at: i64) {
+        let (sig, pk) = s247_sign(reactor_tag, &format!("unreaction:{mid}:{emoji}:{at}"));
+        let reactor = tag_kp(reactor_tag).peer_id();
+        let store = node.store();
+        let conn = store.conn_for_test();
+        conn.execute(
+            "DELETE FROM message_reactions WHERE message_id = ?1 AND emoji = ?2 AND peer_id = ?3 AND added_at <= ?4",
+            rusqlite::params![mid, emoji, reactor, at],
+        )
+        .expect("drop the add");
+        conn.execute(
+            "INSERT INTO reaction_removals (message_id, emoji, peer_id, removed_at, signature, public_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![mid, emoji, reactor, at, sig, pk],
+        )
+        .expect("plant removal");
+    }
+
+    fn s247_reacted(node: &TestNode, mid: &str, emoji: &str) -> bool {
+        node.store()
+            .load_reactions_for_messages(&[mid.to_string()])
+            .ok()
+            .and_then(|m| m.get(mid).cloned())
+            .is_some_and(|r| r.iter().any(|(e, _, _)| e == emoji))
+    }
+
+    /// Let both ends finish the catch-up their start sends, so only the planted state and
+    /// the test's own ask count.
+    async fn s247_quiet(relay: &MockRelay, x: &mut TestNode, y: &mut TestNode) {
+        for round in 0..2 {
+            settle_round_trip(relay, x, y, &format!("s247-q{round}x")).await;
+            settle_round_trip(relay, y, x, &format!("s247-q{round}y")).await;
+        }
+        // ABSENCE: the start-up asks' answers back carry no signal of their own (BUDGET_MS).
+        sleep_ms(500).await;
+    }
+
+    /// `node`'s change keys of `convo` are fresh (review B1: a parked answer never stands
+    /// in for a missing heal).
+    async fn s247_ready(node: &TestNode, convo: &str) {
+        assert!(
+            wait_until(15, async || node.store().dm_change_keys_ready(convo)).await,
+            "precondition: {}'s change keys of {convo} never got fresh",
+            node.device_id
+        );
+    }
+
+    /// `asker`'s own routine DM catch-up ask to `responder`, built as its node builds it
+    /// (one direction and both), once both ends are ready. The control row only
+    /// `responder` holds must land.
+    async fn s247_ask_friend(asker: &TestNode, responder: &TestNode, control: &str) {
+        s247_ready(asker, &responder.master_id).await;
+        s247_ready(responder, &asker.master_id).await;
+        for both in [false, true] {
+            let store = asker.store();
+            let mut book = super::super::dm_change_asks::BookAt(&asker.db_path);
+            let ask = super::super::dm_sync::dm_sync_request(&store, &mut book, &responder.device_id, &responder.master_id, both, std::time::Instant::now());
+            assert!(matches!(&ask, super::super::types::HavenMessage::DmSyncRequest { changes: Some(_), .. }), "precondition: the ask carries a change digest");
+            send_envelope_as(asker, responder, &carried(ask)).await;
+        }
+        assert!(
+            wait_until(20, async || asker.store().dm_message_exists(control)).await,
+            "precondition: the catch-up was never answered (the control row {control} did not land)",
+        );
+    }
+
+    /// Sub-case 1: B's phone missed A's reaction on B's OWN message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_a_friends_reaction_on_our_message_heals_by_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        let ours = [(now - 3 * S247_HOUR, "s247-ours".to_string())];
+        plant_signed_dm_rows(&b.store(), b_tag, &a.master_id, &a.master_id, true, &ours);
+        plant_signed_dm_rows(&a.store(), b_tag, &a.master_id, &b.master_id, false, &ours);
+        s247_plant_reaction(&a, a_tag, "s247-ours", "👍", now - 5 * S247_MIN);
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &[(now - 50 * S247_MIN, "s247-ctl".to_string())]);
+
+        s247_ask_friend(&b, &a, "s247-ctl").await;
+        assert!(
+            wait_until(10, async || s247_reacted(&b, "s247-ours", "👍")).await,
+            "HOL-SEC-247: catch-up answered, yet the friend's reaction on our own message never came back",
+        );
+    }
+
+    /// Sub-case 2: our sibling C missed B's (our own) reaction on A's message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_our_reaction_missed_by_our_sibling_heals_by_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_seed, m_seed) = (245, 246);
+        let (_a_kp, a_master, m_master, mut a, mut b, mut c) = s242_trio(&relay, a_seed, m_seed, 247, 248).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        s247_quiet(&relay, &mut c, &mut b).await;
+        let now = super::super::types::now_ms();
+        let rows = [(now - 3 * S247_HOUR, "s247-sib".to_string()), (now - S247_HOUR, "s247-sib-new".to_string())];
+        plant_signed_dm_rows(&a.store(), a_seed, &m_master, &m_master, true, &rows);
+        for node in [&b, &c] {
+            plant_signed_dm_rows(&node.store(), a_seed, &m_master, &a_master, false, &rows);
+        }
+        for node in [&a, &b] {
+            s247_plant_reaction(node, m_seed, "s247-sib", "👍", now - 10 * S247_MIN);
+        }
+        plant_signed_dm_rows(&b.store(), a_seed, &m_master, &a_master, false, &[(now - 50 * S247_MIN, "s247-sib-ctl".to_string())]);
+
+        s247_ready(&c, &a_master).await;
+        s247_ready(&b, &a_master).await;
+        let store = c.store();
+        let ask = super::super::dm_sync::dm_sibling_sync_request(&store, &mut super::super::dm_change_asks::BookAt(&c.db_path), &b.device_id, std::time::Instant::now());
+        send_envelope_as(&c, &b, &carried(ask)).await;
+        assert!(
+            wait_until(20, async || c.store().dm_message_exists("s247-sib-ctl")).await,
+            "precondition: the sibling backfill was never answered (the control row did not land)",
+        );
+        assert!(
+            wait_until(10, async || s247_reacted(&c, "s247-sib", "👍")).await,
+            "HOL-SEC-247: the sibling backfill answered, yet our own reaction our sibling missed never came back",
+        );
+    }
+
+    /// Sub-case 3: A deleted its message two hours ago while B was away; B's ask starts
+    /// past the deletion's date.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_an_old_deletion_missed_live_heals_by_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        let rows = [(now - 3 * S247_HOUR, "s247-old".to_string()), (now - S247_HOUR, "s247-new".to_string())];
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &rows);
+        plant_signed_dm_rows(&b.store(), a_tag, &b.master_id, &a.master_id, false, &rows);
+        dmc_sign_dm_deletion(&a, a_tag, &b.master_id, "s247-old", now - 2 * S247_HOUR);
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &[(now - 50 * S247_MIN, "s247-ctl".to_string())]);
+
+        s247_ask_friend(&b, &a, "s247-ctl").await;
+        assert!(
+            wait_until(10, async || dmc_all_deleted(&b, "messages", &["s247-old"])).await,
+            "HOL-SEC-247: catch-up answered, yet the author's deletion dated before our newest row minus the lookback never came back",
+        );
+    }
+
+    /// The removal twin of sub-case 1: A took back its reaction while B was away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_a_reaction_removal_missed_live_heals_by_catch_up() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        let row = [(now - 10 * S247_MIN, "s247-rm".to_string())];
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &row);
+        plant_signed_dm_rows(&b.store(), a_tag, &b.master_id, &a.master_id, false, &row);
+        for node in [&a, &b] {
+            s247_plant_reaction(node, a_tag, "s247-rm", "👍", now - 9 * S247_MIN);
+        }
+        s247_plant_removal(&a, a_tag, "s247-rm", "👍", now - 5 * S247_MIN);
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &[(now - 8 * S247_MIN, "s247-ctl".to_string())]);
+
+        s247_ask_friend(&b, &a, "s247-ctl").await;
+        assert!(
+            wait_until(10, async || !s247_reacted(&b, "s247-rm", "👍")).await,
+            "HOL-SEC-247: catch-up re-served the row, yet the reaction its reactor took back is still on it",
+        );
+    }
+
+    /// B1: A missed B's reaction and B missed A's deletion; one routine ask from B heals
+    /// both (A's answer, then A's ask back).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_both_directions_heal_in_one_exchange() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        let theirs = [(now - 4 * S247_HOUR, "s247-bx-b".to_string())];
+        plant_signed_dm_rows(&b.store(), b_tag, &a.master_id, &a.master_id, true, &theirs);
+        plant_signed_dm_rows(&a.store(), b_tag, &a.master_id, &b.master_id, false, &theirs);
+        s247_plant_reaction(&b, b_tag, "s247-bx-b", "👍", now - 20 * S247_MIN);
+        let ours = [(now - 3 * S247_HOUR, "s247-bx-a".to_string())];
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &ours);
+        plant_signed_dm_rows(&b.store(), a_tag, &b.master_id, &a.master_id, false, &ours);
+        dmc_sign_dm_deletion(&a, a_tag, &b.master_id, "s247-bx-a", now - 2 * S247_HOUR);
+        plant_signed_dm_rows(&a.store(), a_tag, &b.master_id, &b.master_id, true, &[(now - 50 * S247_MIN, "s247-bx-ctl".to_string())]);
+
+        s247_ask_friend(&b, &a, "s247-bx-ctl").await;
+        assert!(wait_until(10, async || dmc_all_deleted(&b, "messages", &["s247-bx-a"])).await, "B never got A's deletion");
+        assert!(wait_until(15, async || s247_reacted(&a, "s247-bx-b", "👍")).await, "A's ask back never healed B's reaction");
+    }
+
+    /// HOL-SEC-253: a live DM with an empty id is refused before any write; a later
+    /// honest DM still lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_an_empty_id_dm_is_refused_and_a_later_honest_dm_still_lands() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (mut a, mut b) = session_friend_pair(&relay, 241, 243).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        olm_envelope_as(&a, &b, ar29_signed_dm(&a, &b.master_id, "", "empty id", None)).await;
+        // No id at all: the store keeps such a row (local legacy rows), so only the arm refuses it.
+        let mut none = ar29_signed_dm(&a, &b.master_id, "x", "empty id", None);
+        if let super::super::types::MessageEnvelope::DirectMessage { inner } = &mut none {
+            use base64::Engine as _;
+            let pk_b64 = base64::engine::general_purpose::STANDARD.encode(a.master_kp.public_key_protobuf());
+            let extras = super::super::crypto_handler::SignedExtras { mid: None, order_us: inner.order_us, ..Default::default() };
+            let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&a.master_kp, &pk_b64, "dm", &b.master_id, &a.master_id, inner.ts, &extras, &inner.text);
+            (inner.mid, inner.sig, inner.pk) = (None, sig, pk);
+        }
+        olm_envelope_as(&a, &b, none).await;
+        olm_envelope_as(&a, &b, ar29_signed_dm(&a, &b.master_id, "s247-honest", "honest", None)).await;
+        assert!(wait_until(15, async || b.store().dm_message_exists("s247-honest")).await, "the honest DM never landed");
+        let empty: i64 = b.store().conn_for_test().query_row("SELECT COUNT(*) FROM messages WHERE message_id = '' OR text = 'empty id'", [], |r| r.get(0)).unwrap();
+        assert_eq!(empty, 0, "HOL-SEC-253: a DM with an empty id was stored");
+    }
+
+    /// HOL-SEC-250: a live DM reaction removal naming a row outside the reactor's
+    /// conversation (here a channel post B reacted on) takes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn s247_a_dm_reaction_removal_names_only_a_row_of_that_conversation() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (a_tag, b_tag) = (241, 243);
+        let (mut a, mut b) = session_friend_pair(&relay, a_tag, b_tag).await;
+        s247_quiet(&relay, &mut a, &mut b).await;
+        let now = super::super::types::now_ms();
+        a.store()
+            .insert_channel_message("s247srv", "s247ch", "carol", "post", false, now - S247_HOUR, None, None, Some("s247-post"), None, None, None, None, crate::storage::messages::RowV4::NONE)
+            .unwrap();
+        s247_plant_reaction(&a, b_tag, "s247-post", "👍", now - 30 * S247_MIN);
+        // A row of another conversation, with B's (stray) reaction on it.
+        plant_signed_dm_rows(&a.store(), a_tag, "someone-else", "someone-else", true, &[(now - S247_HOUR, "s247-other".to_string())]);
+        s247_plant_reaction(&a, b_tag, "s247-other", "👍", now - 30 * S247_MIN);
+        for mid in ["s247-post", "s247-other"] {
+            let ts = now - S247_MIN;
+            let (sig, pk) = s247_sign(b_tag, &format!("unreaction:{mid}:👍:{ts}"));
+            let env = super::super::types::MessageEnvelope::RemoveReaction { mid: mid.into(), emoji: "👍".into(), ts, sig, pk, sid: None, cid: None, dev: None };
+            olm_envelope_as(&b, &a, env).await;
+        }
+        dm_read(&b, &mut a, "s247-rr-after").await;
+        for mid in ["s247-post", "s247-other"] {
+            assert!(s247_reacted(&a, mid, "👍"), "HOL-SEC-250: a DM removal took a reaction off {mid}");
+        }
+        let removals: i64 = a.store().conn_for_test().query_row("SELECT COUNT(*) FROM reaction_removals", [], |r| r.get(0)).unwrap();
+        assert_eq!(removals, 0, "HOL-SEC-250: a DM removal left evidence on a row outside its conversation");
+    }
+}
+
+// e15-t5: a windowed device peeks past its window from memory (HISTORY_SYNC_PLAN §4).
+mod e15_t5 {
+    use super::*;
+    use super::super::history_peek::{PeekDir, PeekEnd, PeekPage};
+    use super::super::types::{HavenMessage, MessageEnvelope};
+
+    /// The message tables a peek must never touch, row by row (a running node's other
+    /// tables move on their own).
+    pub(super) fn t5_fingerprint(node: &TestNode) -> Vec<(String, Vec<String>)> {
+        let store = node.store();
+        let conn = store.conn_for_test();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|t: &String| {
+                (t.starts_with("channel_") || ["message_reactions", "reaction_removals", "file_metadata", "message_deletions"].contains(&t.as_str()))
+                    && !t.contains("known")
+                    && !t.contains("change")
+            })
+            .collect();
+        tables
+            .into_iter()
+            .map(|t| {
+                let mut stmt = conn.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+                let cols = stmt.column_count();
+                let mut rows: Vec<String> = stmt
+                    .query_map([], |r| Ok((0..cols).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>().join("|")))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                rows.sort();
+                (t, rows)
+            })
+            .collect()
+    }
+
+    pub(super) struct T5 {
+        pub(super) o: TestNode,
+        pub(super) m: TestNode,
+        pub(super) x: TestNode,
+        pub(super) sid: String,
+        pub(super) cid: String,
+        /// Rows below M's window, oldest first: (ts, mid).
+        pub(super) old: Vec<(i64, String)>,
+        /// The oldest row M keeps.
+        pub(super) kept: (i64, String),
+    }
+
+    /// O, M and X share a server; O and X hold `n_old` older rows and 20 newer ones, M
+    /// keeps a 30-day window whose mark sits at the first newer row, so it holds only
+    /// those. Rows stay inside their author's member span.
+    pub(super) async fn t5_setup(relay: &MockRelay, tags: (u8, u8, u8), n_old: usize) -> T5 {
+        let (o, m, x, sid) = three_member_server(relay, tags.0, tags.1, tags.2).await;
+        let cid = general_channel_of(&sid);
+        for n in [&o, &m, &x] {
+            assert!(wait_until(30, async || n.store().channel_held_from(&sid, &cid).is_none()).await, "{} never held the channel whole", n.device_id);
+        }
+        let now = super::super::types::now_ms();
+        let old: Vec<(i64, String)> = (0..n_old).map(|i| (now - 6 * 60_000 + i as i64 * 10, format!("t5o-{i:04}"))).collect();
+        let newer: Vec<(i64, String)> = (0..20).map(|i| (now - 60_000 + i as i64 * 10, format!("t5h-{i:04}"))).collect();
+        for n in [&o, &x] {
+            plant_signed_channel_rows(&n.store(), tags.0, &sid, &cid, &old);
+        }
+        for n in [&o, &m, &x] {
+            plant_signed_channel_rows(&n.store(), tags.0, &sid, &cid, &newer);
+        }
+        let kept = newer[0].clone();
+        m.store().set_history_window(Some(30), now).unwrap();
+        m.store()
+            .conn_for_test()
+            .execute("INSERT OR REPLACE INTO channel_window_marks (server_id, channel_id, kept_from) VALUES (?1, ?2, ?3)", rusqlite::params![sid, cid, kept.0])
+            .unwrap();
+        assert!(m.store().peek_floor(&sid, &cid, now).is_some(), "precondition: M may peek");
+        T5 { o, m, x, sid, cid, old, kept }
+    }
+
+    /// Send one peek command and take its one event (waiting out a Busy the node names).
+    pub(super) async fn t5_peek(t: &mut T5, request: u32, dir: PeekDir, from: Option<(i64, String)>) -> PeekPage {
+        for _ in 0..10 {
+            t.m.cmd_tx
+                .send(NodeCommand::PeekChannelHistory { server_id: t.sid.clone(), channel_id: t.cid.clone(), request, dir, from: from.clone() })
+                .await
+                .unwrap();
+            let mut got = None;
+            let heard = wait_event(&mut t.m, std::time::Duration::from_secs(30), |ev| match ev {
+                NetworkEvent::ChannelOlderPage(p) if p.request == request => {
+                    got = Some((**p).clone());
+                    true
+                }
+                _ => false,
+            })
+            .await;
+            assert!(heard, "peek {request} ended with no event");
+            let page = got.unwrap();
+            match page.end {
+                // The node's own limiter: wait as long as it says (BUDGET: the gap, 1 s).
+                PeekEnd::Busy { retry_ms } => sleep_ms(u64::from(retry_ms)).await, // BUDGET: 1000
+                _ => return page,
+            }
+        }
+        panic!("peek {request} stayed Busy");
+    }
+
+    pub(super) fn ids(p: &PeekPage) -> Vec<String> {
+        p.rows.iter().map(|r| r.message_id.clone()).collect()
+    }
+
+    /// RED before T5 (no peek): a windowed member scrolling past its window sees the 100
+    /// rows below what it keeps, from another member's copy, and stores none of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_peeked_rows_reach_dart_and_never_the_db() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (176, 177, 178), 150).await;
+        drain_events(&mut t.m);
+        let before = t5_fingerprint(&t.m);
+        let page = t5_peek(&mut t, 1, PeekDir::Older, None).await;
+        let want: Vec<String> = t.old[50..].iter().map(|(_, m)| m.clone()).collect();
+        assert_eq!(ids(&page), want, "the peek did not show the 100 rows below what M keeps");
+        assert!(page.rows.iter().all(|r| (r.timestamp, r.message_id.clone()) < t.kept));
+        assert_eq!(page.end, PeekEnd::More);
+        assert_eq!(page.next, Some(t.old[50].clone()));
+        assert_eq!(t5_fingerprint(&t.m), before, "a peek wrote to the windowed member's store");
+        assert!(want.iter().all(|m| !t.m.store().channel_message_exists(m)), "a peeked row was stored");
+        drop((t.o, t.x));
+    }
+
+    /// Pages that name no live peek of ours, or another device's, never reach Dart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_an_unasked_peek_page_is_dropped() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (179, 180, 181), 120).await;
+        drain_events(&mut t.m);
+        let forged_rows: Vec<(i64, String)> = (0..5).map(|i| (t.old[0].0 - 1_000 + i, format!("t5f-{i:04}"))).collect();
+        let forged = |nonce: Option<u64>, cid: &str| {
+            let holder = crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+            plant_signed_channel_rows(&holder, 181, &t.sid, &t.cid, &forged_rows);
+            let ask = super::super::history_peek::older_request(&t.sid, &t.cid, &t.kept, -1, nonce.unwrap_or(1));
+            let mut env = super::super::sync_handler::answer_request(&holder, &ask);
+            if let MessageEnvelope::ChannelSyncBatch { ask, cid: c, .. } = &mut env {
+                *ask = nonce;
+                *c = cid.to_string();
+            }
+            env
+        };
+        // (a) a random nonce, before any peek.
+        olm_envelope_as(&t.x, &t.m, forged(Some(0x5eed), &t.cid)).await;
+        let leaked = |ev: &NetworkEvent| matches!(ev, NetworkEvent::ChannelOlderPage(p) if p.rows.iter().any(|r| r.message_id.starts_with("t5f-")));
+        assert!(!wait_event(&mut t.m, std::time::Duration::from_secs(3), leaked).await, "a page naming no peek reached Dart");
+        // (b) the live peek's nonce from the device not asked, (d) another channel's page.
+        t.m.cmd_tx
+            .send(NodeCommand::PeekChannelHistory { server_id: t.sid.clone(), channel_id: t.cid.clone(), request: 7, dir: PeekDir::Older, from: None })
+            .await
+            .unwrap();
+        let mut nonce = None;
+        let mut asked = String::new();
+        assert!(
+            wait_until(15, async || {
+                let sent = t.m.debug_snapshot().await.map(|s| s.carried).unwrap_or_default();
+                for (device, json) in sent {
+                    if let Ok(MessageEnvelope::Carried { msg, .. }) = serde_json::from_str::<MessageEnvelope>(&json)
+                        && let HavenMessage::ChannelSyncRequest { newest_first: true, until: Some(u), ask, .. } = *msg
+                        && u == t.kept.0
+                    {
+                        nonce = ask;
+                        asked = device;
+                    }
+                }
+                nonce.is_some()
+            })
+            .await,
+            "the peek never went out"
+        );
+        let other = if asked == t.o.device_id { &t.x } else { &t.o };
+        olm_envelope_as(other, &t.m, forged(nonce, &t.cid)).await;
+        olm_envelope_as(other, &t.m, forged(nonce, "another-channel")).await;
+        let mut genuine = None;
+        let mut leak = false;
+        let ended = wait_event(&mut t.m, std::time::Duration::from_secs(30), |ev| {
+            leak |= leaked(ev);
+            match ev {
+                NetworkEvent::ChannelOlderPage(p) if p.request == 7 => {
+                    genuine = Some((**p).clone());
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+        assert!(ended && !leak, "a page from a device not asked reached Dart");
+        assert_eq!(genuine.unwrap().rows.len(), 100);
+        // (c) a page for a peek already answered.
+        olm_envelope_as(other, &t.m, forged(nonce, &t.cid)).await;
+        assert!(!wait_event(&mut t.m, std::time::Duration::from_secs(3), leaked).await, "a second page for one ask reached Dart");
+        drop((t.o, t.x));
+    }
+
+    /// The slide: walking down page by page to the channel's start (no row twice), then,
+    /// as if Dart let the newest peeked rows go, back up from the 50th until the rows
+    /// join what M keeps. Nothing is stored at any point.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_a_slid_peek_refills_its_gap_and_joins_the_saved_rows() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (182, 183, 184), 250).await;
+        drain_events(&mut t.m);
+        let before = t5_fingerprint(&t.m);
+        let mut seen: Vec<String> = Vec::new();
+        let mut from = None;
+        let mut ends = Vec::new();
+        for request in 1..=5u32 {
+            let page = t5_peek(&mut t, request, PeekDir::Older, from.clone()).await;
+            let mut got = ids(&page);
+            got.extend(seen);
+            seen = got;
+            ends.push(page.end);
+            if page.end != PeekEnd::More {
+                break;
+            }
+            from = page.next;
+        }
+        assert_eq!(ends, vec![PeekEnd::More, PeekEnd::More, PeekEnd::Start], "the walk down did not end at the start");
+        let want: Vec<String> = t.old.iter().map(|(_, m)| m.clone()).collect();
+        assert_eq!(seen, want, "the walk down missed or repeated rows");
+        let n = t.old[49].clone();
+        let up = t5_peek(&mut t, 10, PeekDir::Newer, Some(n)).await;
+        assert_eq!(ids(&up), want[50..].to_vec(), "scrolling back down did not refill the stretch let go");
+        assert_eq!(up.end, PeekEnd::More);
+        let joined = t5_peek(&mut t, 11, PeekDir::Newer, up.next.clone()).await;
+        assert_eq!(joined.end, PeekEnd::Joined, "the refill never met what M keeps");
+        assert!(joined.rows.is_empty(), "rows M keeps were shown from memory");
+        assert_eq!(t5_fingerprint(&t.m), before, "the slide wrote to the windowed member's store");
+        drop((t.o, t.x));
+    }
+
+    /// A clear beats the window: once M clears the channel, it may not peek it at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_a_cleared_floor_beats_the_window_and_the_peek() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (185, 186, 187), 30).await;
+        t.m.store().clear_history_in(Some(&t.sid), &[], super::super::types::now_ms()).unwrap();
+        drain_events(&mut t.m);
+        let page = t5_peek(&mut t, 1, PeekDir::Older, None).await;
+        assert_eq!(page.end, PeekEnd::Unavailable, "a cleared channel peeked");
+        assert!(page.rows.is_empty());
+        drop((t.o, t.x));
+    }
 }
 
 // fix152-dm-catchup-new-relay
@@ -69251,7 +74791,7 @@ async fn fix152r_a_stranger_is_never_asked_back() {
     let before = sync_asks_to(&y, &x.device_id).await.0;
     let x_before = sync_asks_to(&x, &y.device_id).await.0;
     for since in [5, 6] {
-        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None }).await;
+        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }).await;
     }
     assert!(
         wait_until(15, async || sync_asks_to(&x, &y.device_id).await.0 >= x_before + 2).await,
@@ -69278,7 +74818,7 @@ async fn fix152r_each_device_is_asked_back_for_the_same_ask() {
     expect_dm_pair_ready(&relay, &a, &b, 25).await;
     expect_dm_pair_ready(&relay, &c, &b, 25).await;
     let (to_a, to_c) = (sync_asks_to(&b, &a.device_id).await.0, sync_asks_to(&b, &c.device_id).await.0);
-    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None };
+    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None };
     carry_as(&a, &b, same.clone()).await;
     carry_as(&c, &b, same).await;
     assert!(
@@ -69386,13 +74926,11 @@ async fn fetch_keeps_a_durable_carried_frame_for_the_app() {
 }
 
 // What DM catch-up brings back on its own when a deletion and a reaction never reach the
-// phone (before HOL-SEC-244, anything a push fetch took). A friend serves only rows it
-// sent, newer than our newest minus the lookback or changed since (`updated_at`): its
-// deletion of its own recent message comes back, its reaction on OUR message never does
-// (nor a reaction on an older message: a reaction does not touch the row's `updated_at`).
+// phone (before HOL-SEC-244, anything a push fetch took): the friend's deletion of its own
+// recent message, and (HOL-SEC-247's change compare) its reaction on OUR message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)]
-async fn sec244_dm_catch_up_alone_restores_a_lost_deletion_but_not_a_lost_reaction() {
+async fn sec244_dm_catch_up_alone_restores_a_lost_deletion_and_a_lost_reaction() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
@@ -69405,9 +74943,8 @@ async fn sec244_dm_catch_up_alone_restores_a_lost_deletion_but_not_a_lost_reacti
     dm_read(&a, &mut b, "s244-after").await;
     let deleted = wait_until(15, async || b.store().get_dm_message_hidden_at("s244-0").is_some()).await;
     assert!(deleted, "catch-up no longer brings back a deletion of the friend's own recent message");
-    // The page that brought the deletion is the whole answer; one more round trip settles it.
-    dm_read(&a, &mut b, "s244-after2").await;
-    assert!(!sec244_reacted(&b, "s244b-0"), "catch-up now brings back a reaction on our message");
+    // HOL-SEC-247: the change compare brings back the friend's reaction on OUR message.
+    assert!(wait_until(20, async || sec244_reacted(&b, "s244b-0")).await, "catch-up never brings back a reaction on our message");
 }
 
 // The iOS shape: the app sits suspended on a resumable session while its extension
@@ -70057,82 +75594,245 @@ async fn i151_the_owner_names_a_missing_home_once() {
     assert_eq!(stamps(&o), 1, "and never again");
 }
 
-// fix-flakes-own-carry
+// e15-w2 node-pinned cards
 
-/// The computer fans the OFF out while the phone is seen, but delivers it only after
-/// the phone went away (a busy loop), then quits: the route fixed at the fan-out has
-/// the relay hold it, so the phone learns the OFF on return with no computer online.
-/// Delivered by a route picked at delivery, it waited in the computer's memory and
-/// went nowhere.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
-async fn agegate_an_off_delivered_after_the_phone_left_still_reaches_it() {
-    let _g = test_guard();
-    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
-    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
-    let relay = MockRelay::new();
-    let (b, c) = sibling_pair(&relay, 222, 223, 224).await;
-    ag_author(&b, true).await;
-    assert!(wait_until(15, async || ag_held(&c).is_some_and(|e| e.allow)).await, "precondition: the online phone hears ON");
+/// A DM file over the send limit (a newer build sends it node-only).
+const W2_BIG: u64 = super::file_transfer::DEFAULT_MAX_FILE_SIZE + 6 * 1024 * 1024;
 
-    super::olm_lane::hold_carry_lane(&b.device_id, true);
-    ag_author(&b, false).await;
-    // Commands run in order: once this answers, the OFF's fan-out has been made.
-    assert!(b.sees_peer(&c.device_id).await, "precondition: the fan-out saw the phone present");
-    relay.set_online(&c.device_id, false);
-    let gone = wait_until(10, async || !b.sees_peer(&c.device_id).await).await;
-    super::olm_lane::hold_carry_lane(&b.device_id, false);
-    assert!(gone, "precondition: the computer saw the phone leave before it delivered");
-    let off_carried = async || b.carried_to(&c.device_id).await.iter().any(|m| {
-        matches!(m, super::types::HavenMessage::AgeGateSync { entry } if !entry.allow)
+/// The key-carrying ref a 0.16 header names (its shape only; this build never reads it).
+fn w2_ref(tag: u8) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("{tag:02x}").repeat(32), "key": "cd".repeat(32), "nonce": "ef".repeat(8), "salt": "01".repeat(16),
+        "size": W2_BIG, "scope": "personal", "nodes": [],
+    })
+}
+
+/// A node-only post by `kp` to `to` as a 0.16 sender builds it: the companion DM (`caption`
+/// signed v4 over `signed_pin`, carrying `wire_pin`) and the metadata-only header naming
+/// `header_pin` and `blob`. Returns (fid, DM JSON, header JSON).
+#[allow(clippy::too_many_arguments)]
+fn w2_post(
+    kp: &NativeKeypair,
+    to: &str,
+    mid: &str,
+    caption: &str,
+    signed_pin: Option<&str>,
+    wire_pin: Option<&str>,
+    header_pin: Option<&str>,
+    blob: Option<serde_json::Value>,
+) -> (String, String, serde_json::Value) {
+    let (author, sha) = (kp.peer_id(), "5a".repeat(32));
+    let fid = w2_fid(&author, mid);
+    let ts = super::types::now_ms();
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), blob_pin: signed_pin, ..Default::default() };
+    let (sig, pk) = w1_dm_sig(kp, to, ts, &x, caption);
+    let dm: super::types::DirectMessagePayload = serde_json::from_value(serde_json::json!({
+        "text": caption, "ts": ts, "sig": sig, "pk": pk, "mid": mid, "file_id": fid, "order_us": ts * 1000, "blob_pin": wire_pin,
+    }))
+    .expect("payload");
+    let dm = serde_json::to_string(&super::types::MessageEnvelope::DirectMessage { inner: Box::new(dm) }).unwrap();
+    let mut header = serde_json::json!({
+        "t": "file_hdr", "fid": fid, "name": "film.mkv", "ext": "mkv", "mime": "video/x-matroska", "size": W2_BIG,
+        "chunks": 0, "mid": mid, "ts": ts, "sig": sig, "pk": pk, "order_us": ts * 1000, "author": author, "sha256": sha,
+        "blob_pin": header_pin,
     });
-    assert!(wait_until(10, off_carried).await, "the computer never delivered the OFF");
-    expect_relay_drained(&relay, &b, "agegate-late-off").await;
-    relay.set_online(&b.device_id, false);
-    assert!(wait_until(10, async || !relay.online_devices().contains(&b.device_id)).await);
-
-    relay.set_online(&c.device_id, true);
-    assert!(
-        wait_until(20, async || ag_held(&c).is_some_and(|e| !e.allow)).await,
-        "a phone gone before the computer delivered its OFF must learn it on return, held {:?}",
-        ag_held(&c),
-    );
+    if let Some(b) = blob {
+        header["blob"] = b;
+    }
+    (fid, dm, header)
 }
 
-/// The mock relay drops the directs the relay drops (`handle_binary_direct_msg`): one
-/// into a held room from a sender not in it, and one into a room nobody holds for a
-/// target that is connected. A product path sending either loses its frame for real.
+/// The committed id of `author`'s node-only film posted as `mid`.
+fn w2_fid(author: &str, mid: &str) -> String {
+    super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author, mid, size: W2_BIG, sha256: &"5a".repeat(32), name: "film.mkv", ext: "mkv", vthumb: None,
+    })
+}
+
+/// `json`, an envelope built by hand, from `from` to `to` through `from`'s own Olm lane.
+async fn w2_send_json(from: &TestNode, to: &TestNode, json: String) {
+    from.cmd_tx.send(NodeCommand::TestEnvelopeJson { device: to.device_id.clone(), json }).await.unwrap();
+}
+
+/// Two friends, `a` the newer sender and `b` this build.
+async fn w2_pair(relay: &MockRelay, a_tag: u8, b_tag: u8) -> (TestNode, TestNode, NativeKeypair, String) {
+    let a_kp = NativeKeypair::from_secret_bytes(&seed_bytes(a_tag));
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(b_tag)).peer_id();
+    let a = spawn_node_with_friends(relay, a_tag, a_tag, &[&b_master]).await;
+    sleep_ms(1200).await; // spawn stagger
+    let mut b = spawn_node_with_friends(relay, b_tag, b_tag, &[&a_kp.peer_id()]).await;
+    expect_dm_pair_ready(relay, &a, &b, 15).await;
+    drain_events(&mut b);
+    (a, b, a_kp, b_master)
+}
+
+async fn w2_header_seen(b: &mut TestNode, fid: &str) -> bool {
+    wait_event(b, std::time::Duration::from_secs(15), |ev| matches!(ev, NetworkEvent::FileHeaderReceived { file_id, .. } if file_id == fid)).await
+}
+
+/// A friend on a newer build sends a DM file it also put on a storage node: the card lands
+/// as an ordinary card, keeps the ref as it came for a later build, captioned or not, ref or
+/// not, and an unasked header brings no bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
-async fn mock_relay_drops_the_directs_the_relay_drops() {
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2_a_node_card_from_a_newer_app_lands_as_an_ordinary_card() {
     let _g = test_guard();
     let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
     unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
     let relay = MockRelay::new();
-    let a = spawn_node_with_friends(&relay, 225, 225, &[]).await;
-    let b = spawn_node_with_friends(&relay, 249, 249, &[]).await;
-    expect_relay_drained(&relay, &b, "mock-direct").await;
-    let room = format!("barrier:{}:mock-direct", b.device_id);
-    let away = tag_kp(192).peer_id();
-    let send = |room: &str, target: &str| relay.inner.lock().unwrap().deliver_direct(room, &a.device_id, target, b"x".to_vec(), true);
-    let held = |peer: &str| relay.buffered_count(peer);
+    let (a, mut b, a_kp, b_master) = w2_pair(&relay, 201, 202).await;
+    let pin = w1_pin(21);
+    let (fid, dm, header) = w2_post(&a_kp, &b_master, "w2-film", "the film", Some(&pin), Some(&pin), Some(&pin), Some(w2_ref(1)));
+    w2_send_json(&a, &b, dm).await;
+    w2_send_json(&a, &b, header.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid).await, "the node card lands");
+    let card = b.store().get_file_metadata(&fid).unwrap().expect("a card");
+    assert!(card.node_pinned && card.completed_at.is_none() && card.disk_path.is_none(), "pinned, not downloaded");
+    assert_eq!((card.size_bytes, card.context_type.as_str()), (W2_BIG, "dm"));
+    let (held, from) = b.store().held_blob_ref(&fid).expect("the ref is kept for a later build");
+    assert_eq!((serde_json::from_str::<serde_json::Value>(&held).unwrap(), from), (w2_ref(1), a.device_id.clone()));
+    assert!(b.store().get_dm_message_sig_row("w2-film").is_some_and(|r| r.blob_pin.as_deref() == Some(pin.as_str())), "the caption row");
 
-    let before = held(&b.device_id);
-    assert_eq!(send(&room, &b.device_id), 0, "a sender outside the room reached its member");
-    assert_eq!(held(&b.device_id), before, "a sender outside the room had a frame kept for its member");
-    assert_eq!(send("nobody-holds-this", &b.device_id), 0, "a room nobody holds delivered");
-    assert_eq!(held(&b.device_id), before, "a room nobody holds kept a frame for a connected target");
+    // An unasked keyed header for it brings no bytes past the send limit.
+    let mut keyed = header.clone();
+    keyed["aes_key"] = serde_json::json!("11".repeat(32));
+    keyed["aes_nonce"] = serde_json::json!("22".repeat(12));
+    w2_send_json(&a, &b, keyed.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid).await, "the keyed header is heard");
+    assert!(b.store().get_file_metadata(&fid).unwrap().is_some_and(|c| c.completed_at.is_none()));
 
-    assert_eq!(send("nobody-holds-this", &away), 0);
-    assert_eq!(held(&away), 1, "control: a room nobody holds keeps a frame for a target with no socket");
-    expect_relay_drained(&relay, &a, "mock-direct-a").await;
-    let shared = format!("barrier:{}:mock-direct-a", a.device_id);
-    b.cmd_tx.send(NodeCommand::JoinRoom { room_code: shared.clone() }).await.unwrap();
-    assert!(wait_until(10, async || relay.room_devices(&shared).contains(&b.device_id)).await, "precondition: b joins a's room");
-    assert_eq!(send(&shared, &b.device_id), 1, "control: a sender in the room reaches its member");
-    assert_eq!(send(&shared, &away), 0);
-    assert_eq!(held(&away), 2, "control: a sender in the room has a frame kept for a target not in it");
+    // Captionless (the post signs its sentinel), and to a device the sender handed no ref.
+    let pin2 = w1_pin(22);
+    let sentinel = format!("[file:{}]", w2_fid(&a_kp.peer_id(), "w2-bare"));
+    let (fid2b, dm2b, header2b) = w2_post(&a_kp, &b_master, "w2-bare", &sentinel, Some(&pin2), Some(&pin2), Some(&pin2), None);
+    w2_send_json(&a, &b, dm2b).await;
+    w2_send_json(&a, &b, header2b.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid2b).await, "the captionless node card lands");
+    assert!(b.store().get_file_metadata(&fid2b).unwrap().is_some_and(|c| c.node_pinned), "pinned without a ref");
+    assert!(b.store().held_blob_ref(&fid2b).is_none(), "and holds nothing");
+    drop((a, b));
 }
+
+/// Review F1 under HOL-SEC-270: a node card is asked from its author like any file, but
+/// the author's answer is an explicit pull held to the send limit, so a card over it takes
+/// no header and no bytes (it ends at the update wording) until storage nodes arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2_a_node_card_pull_is_held_to_the_send_limit() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b, a_kp, b_master) = w2_pair(&relay, 203, 204).await;
+    let pin = w1_pin(23);
+    let (fid, dm, header) = w2_post(&a_kp, &b_master, "w2-keep", "kept", Some(&pin), Some(&pin), Some(&pin), None);
+    w2_send_json(&a, &b, dm).await;
+    w2_send_json(&a, &b, header.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid).await, "the card lands");
+    drain_events(&mut b);
+    b.cmd_tx.send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: a_kp.peer_id(), chunks: Vec::new() }).await.unwrap();
+    let asked = wait_event(&mut b, std::time::Duration::from_secs(10), |ev| {
+        matches!(ev, NetworkEvent::FileAvailability { file_id, state, peer_id } if *file_id == fid && state == "requesting" && *peer_id == a_kp.peer_id())
+    })
+    .await;
+    assert!(asked, "the Download tap asks the author");
+    // The author's answer to that pull: a keyed header over the send limit, now asked for.
+    let mut answer = header.clone();
+    answer["aes_key"] = serde_json::json!("11".repeat(32));
+    answer["aes_nonce"] = serde_json::json!("22".repeat(12));
+    answer.as_object_mut().unwrap().remove("blob_pin");
+    w2_send_json(&a, &b, answer.to_string()).await;
+    let streaming = wait_event(&mut b, std::time::Duration::from_secs(10), |ev| {
+        matches!(ev, NetworkEvent::FileHeaderReceived { file_id, .. } if *file_id == fid)
+    })
+    .await;
+    assert!(!streaming, "a pulled header over the send limit passed the size gate (HOL-SEC-270)");
+    drop((a, b));
+}
+
+/// The card lands only for the author's own verified v4 post naming it under that pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2_a_node_card_without_a_verified_pin_is_refused() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b, a_kp, b_master) = w2_pair(&relay, 205, 206).await;
+    let (p1, p2) = (w1_pin(24), w1_pin(25));
+    let cases = [
+        ("w2-no-post", None::<(Option<&str>, Option<&str>)>, Some(p1.as_str())),
+        ("w2-v2-post", Some((None, None)), Some(p1.as_str())),
+        ("w2-other-pin", Some((Some(p1.as_str()), Some(p1.as_str()))), Some(p2.as_str())),
+        ("w2-forged", Some((None, Some(p1.as_str()))), Some(p1.as_str())),
+        ("w2-pinless-header", Some((Some(p1.as_str()), Some(p1.as_str()))), None),
+    ];
+    let mut refused = Vec::new();
+    for (mid, post, header_pin) in cases {
+        let (signed, wire) = post.unwrap_or((None, None));
+        let (fid, dm, header) = w2_post(&a_kp, &b_master, mid, "words", signed, wire, header_pin, Some(w2_ref(4)));
+        if post.is_some() {
+            w2_send_json(&a, &b, dm).await;
+        }
+        w2_send_json(&a, &b, header.to_string()).await;
+        refused.push((mid, fid));
+    }
+    let (fid, dm, header) = w2_post(&a_kp, &b_master, "w2-control", "words", Some(&p1), Some(&p1), Some(&p1), Some(w2_ref(4)));
+    w2_send_json(&a, &b, dm).await;
+    w2_send_json(&a, &b, header.to_string()).await;
+    assert!(w2_header_seen(&mut b, &fid).await, "the control lands, after every refused one was handled");
+    for (mid, fid) in refused {
+        assert!(b.store().get_file_metadata(&fid).unwrap().is_none(), "{mid}: a card landed without a verified pin");
+    }
+    assert!(b.store().get_dm_message_sig_row("w2-forged").is_none(), "the forged post itself is refused (W1)");
+    drop((a, b));
+}
+
+/// DM catch-up pins a node card the same way, with the ref it carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2_a_synced_node_card_lands_pinned() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a, mut b, a_kp, b_master) = w2_pair(&relay, 207, 208).await;
+    let a_master = a_kp.peer_id();
+    let item = |mid: &str, pin: Option<&str>, blob: Option<serde_json::Value>| {
+        let (sha, fid) = ("5a".repeat(32), w2_fid(&a_master, mid));
+        let ts = super::types::now_ms();
+        let x = super::crypto_handler::SignedExtras { mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), blob_pin: pin, ..Default::default() };
+        let (sig, pk) = w1_dm_sig(&a_kp, &b_master, ts, &x, "synced film");
+        let mut card = serde_json::json!({
+            "fid": fid, "name": "film.mkv", "ext": "mkv", "mime": "video/x-matroska", "size": W2_BIG, "img": false,
+            "mid": mid, "ts": ts, "sender": a_master, "sha256": sha,
+        });
+        if let Some(b) = blob {
+            card["blob"] = b;
+        }
+        let item = serde_json::json!({
+            "t": "synced film", "ts": ts, "mine": true, "sig": sig, "pk": pk, "mid": mid, "file_id": fid,
+            "file_meta": card, "order_us": ts * 1000, "blob_pin": pin,
+        });
+        (fid, item)
+    };
+    let pin = w1_pin(26);
+    let (node_fid, node_item) = item("w2-synced", Some(&pin), Some(w2_ref(6)));
+    let (plain_fid, plain_item) = item("w2-synced-v2", None, Some(w2_ref(7)));
+    let batch = super::types::MessageEnvelope::DmSyncBatch { messages: Vec::new(), has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let mut json = serde_json::to_value(&batch).unwrap();
+    json["messages"] = serde_json::json!([node_item, plain_item]);
+    w2_send_json(&a, &b, json.to_string()).await;
+    assert!(w2_header_seen(&mut b, &node_fid).await, "the synced card lands");
+    let card = b.store().get_file_metadata(&node_fid).unwrap().expect("a card");
+    assert!(card.node_pinned && card.completed_at.is_none(), "a synced node card is pinned, not downloaded");
+    let (held, from) = b.store().held_blob_ref(&node_fid).expect("its ref is kept");
+    assert_eq!((serde_json::from_str::<serde_json::Value>(&held).unwrap(), from), (w2_ref(6), a.device_id.clone()));
+    let plain = b.store().get_file_metadata(&plain_fid).unwrap().expect("the unpinned card lands as before");
+    assert!(!plain.node_pinned && b.store().held_blob_ref(&plain_fid).is_none(), "an unpinned post is no node card");
+    drop((a, b));
+}
+
 
 // pr-phrase-restore
 
@@ -70376,7 +76076,9 @@ async fn pr216_a_device_that_held_nothing_before_t_keeps_what_the_lost_device_di
     let settled = |s: &ServerState| s.base.as_ref().is_some_and(|b| b.state.cp_settles.is_some());
     assert!(!j.live_server_state(&server_id).await.is_some_and(|s| settled(&s)), "F settled the server from records that start after T");
 
-    let f = restart_node(&relay, f, m_tag, f_tag).await;
+    // The owner's cut rebuilds the view at once, so the stopped F may already have
+    // published its pick: that goes with it, and only the restarted F's own stage counts.
+    let f = restart_node_with(&relay, f, m_tag, f_tag, |_, _| super::restore_flow::forget_for_test(&f_dev)).await;
     let restore = || super::restore_flow::snapshot_of(&f.device_id).into_iter().find(|s| s.server_id == server_id);
     assert!(
         wait_until(90, async || restore().is_some_and(|r| r.stage == super::witness::Stage::Pick)).await,
@@ -70394,6 +76096,10 @@ async fn pr216_a_device_that_held_nothing_before_t_keeps_what_the_lost_device_di
     );
     assert_eq!(name_at(&j).await.as_deref(), Some("honest"), "what the lost device did before T was undone");
     assert!(wait_until(15, async || f.store().load_setting(&lost_restore).unwrap().is_none()).await, "the restore row outlived the restore");
+    let kept = format!("{}{server_id}", super::restore_flow::KEPT_WITNESSES);
+    assert!(f.store().load_setting(&kept).unwrap().is_none(), "the kept witnesses outlived the restore");
+    let kept_contents = format!("{}{server_id}:", super::restore_flow::KEPT_CONTENT);
+    assert!(f.store().setting_sizes_with_prefix(&kept_contents).unwrap().is_empty(), "the kept contents outlived the restore");
     drop((d1, k));
 }
 
@@ -73593,13 +79299,21 @@ async fn f5lr_a_member_a_settling_dropped_leaves_the_server_without_an_op() {
         f5lr_view(k, &sid).await,
     );
     assert!(j.live_server_state(&sid).await.is_some_and(|s| s.keeps_peer(&k_master)), "precondition: J still keeps K's seat");
+    // HOL-SEC-286: during the hold the leave is KEPT: hidden at once, nothing sent, the
+    // state kept and muted until the outcome reaches K.
     k.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
-    assert!(wait_until(20, async || k.live_server_state(&sid).await.is_none()).await, "K keeps a server it cannot write a leave in");
-    assert!(wait_until(10, async || !stored(k)).await, "K's stored server outlived its leave");
-    assert!(k.mls_epoch(&sid).await.is_none(), "K kept the server's MLS group");
+    assert!(
+        wait_until(10, async || a16g_listing(k, &sid).await == Some(super::sync_handler::OwnListing::Hidden)).await,
+        "K's leave during the hold did not hide the server",
+    );
+    assert!(k.live_server_state(&sid).await.is_some(), "a kept leave keeps the state for the outcome");
     // J still seats K until the settling: nothing J posts reaches K's device.
     w3c1h_post(j, &[], &sid, &general, "f5lr-in-hold", &j.device_id).await;
     f5sl_choose(&w, &f).await;
+    // The owner's word that the settling dropped K resolves the kept leave: dropped, no op.
+    assert!(wait_until(60, async || k.live_server_state(&sid).await.is_none()).await, "K keeps a server it cannot write a leave in");
+    assert!(wait_until(10, async || !stored(k)).await, "K's stored server outlived its leave");
+    assert!(k.mls_epoch(&sid).await.is_none(), "K kept the server's MLS group");
     w3c1h_post(j, &[&f], &sid, &general, "f5lr-settled", &j.device_id).await;
     let reached = wait_until(5, async || !k.store().channel_post_proofs(&["f5lr-in-hold", "f5lr-settled"]).is_empty()).await;
     assert!(!reached && k.live_server_state(&sid).await.is_none(), "K, gone from the server, still reads it");
@@ -73752,6 +79466,7 @@ async fn fms_a_crafted_file_sent_on_is_refused_or_cleaned_in_time() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         }))
     };
     let [gif, _] = gifs_with_a_kept_block_past_the_end();
@@ -73838,6 +79553,7 @@ async fn fms308_a_motion_photo_sent_on_leaves_without_its_clips_location() {
                 voice: false,
                 poster: None,
                 album: None,
+                read: None,
             })))
             .await
             .unwrap();
@@ -73916,6 +79632,7 @@ async fn fms309_a_samsung_video_sent_on_leaves_without_its_sef_box() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -74895,7 +80612,7 @@ async fn a16g_expect_started(relay: &MockRelay, n: &TestNode, friend: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::await_holding_lock)]
 async fn a16g_a_member_a_settling_dropped_lists_its_server_held_out() {
-    use super::sync_handler::OwnListing::{HeldOut, Member};
+    use super::sync_handler::OwnListing::{HeldOut, Member, Restoring};
     let _g = test_guard();
     let w = f5sl_world([181, 182, 183, 184, 185, 186], false).await;
     let f = f5sl_offered(&w, (184, 187)).await;
@@ -74906,7 +80623,7 @@ async fn a16g_a_member_a_settling_dropped_lists_its_server_held_out() {
         "precondition: K's fold drops K and the recovery hold keeps it: {:?}",
         f5lr_view(k, &sid).await,
     );
-    assert_eq!(a16g_listing(k, &sid).await, Some(HeldOut), "K, during its hold");
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring), "K, during its hold (HOL-SEC-286)");
     assert_eq!(a16g_listing(j, &sid).await, Some(Member), "J, a member, during the hold");
     f5sl_choose(&w, &f).await;
     assert!(
@@ -74914,7 +80631,7 @@ async fn a16g_a_member_a_settling_dropped_lists_its_server_held_out() {
         "the owner lists its own server",
     );
     assert_eq!(a16g_listing(j, &sid).await, Some(Member), "J, after the settling");
-    assert_eq!(a16g_listing(k, &sid).await, Some(HeldOut), "K, after the settling");
+    assert!(wait_until(60, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "K, after the settling, once the owner told it");
     drop((f, w));
 }
 /// R-CR-19 (review of a-ghostui, finding 1): on a server with no checkpoint, an owner's in-app
@@ -75017,10 +80734,18 @@ async fn a16g_a_member_past_the_floor_the_in_app_settling_keeps_is_never_listed_
     let m_id = master.peer_id();
     let (j_master, k_master) = (j.master_id.clone(), tag_kp(k_tag).peer_id());
     let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    // D2 away until the checkpoint lands, so D1 (the device the recovery drops) writes it:
+    // with D2's checkpoint the base never steps back and the scenario never runs.
+    relay.set_online(&d2.device_id, false);
     assert!(
         wait_until(60, async || j.live_server_state(&server_id).await.is_some_and(|s| s.base.as_ref().is_some_and(|b| b.state.is_member(&j_master)))).await,
         "precondition: D1's first checkpoint lists J",
     );
+    relay.set_online(&d2.device_id, true);
+    let cp_by = j.live_server_state(&server_id).await.and_then(|s| {
+        s.op_log.iter().find(|o| matches!(o.payload, P::ServerCheckpoint { .. })).and_then(|o| o.proven_device().map(str::to_string))
+    });
+    assert_eq!(cp_by.as_deref(), Some(d1_id.as_str()), "precondition: D1 wrote the checkpoint");
     // K joins with only D1 there to answer.
     relay.set_online(&j.device_id, false);
     relay.set_online(&d2.device_id, false);
@@ -75070,21 +80795,24 @@ async fn a16g_a_member_past_the_floor_the_in_app_settling_keeps_is_never_listed_
     let facts = (fact(&j, &j_master).await, fact(&k, &k_master).await, stepped, k_past_base);
     let (jl, kl) = (a16g_listing(&j, &server_id).await, a16g_listing(&k, &server_id).await);
 
+    // HOL-SEC-286: K's Leave during the hold is kept (hidden, nothing sent) until the
+    // settling decides; D2's settling keeps K, so the one signed leave goes then.
     k.cmd_tx.send(NodeCommand::LeaveServer { server_id: server_id.clone() }).await.unwrap();
-    let k_gone = wait_until(20, async || k.live_server_state(&server_id).await.is_none()).await;
+    let k_hidden = wait_until(10, async || a16g_listing(&k, &server_id).await == Some(OwnListing::Hidden)).await;
+    let k_kept_state = k.live_server_state(&server_id).await.is_some();
     relay.set_online(&d2.device_id, true);
     super::roster_book::merge_for_test(&d2.store(), &recovered, &m_id, &d2_id);
     super::roster_book::note_recovery_lost_since(&d2.store(), &recovered.base(), t_ms).unwrap();
     d2.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: vec![d1_id.clone()] }).await.unwrap();
     let settled = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| !s.in_recovery() && s.is_member(&j_master));
     let settled_ok = wait_until(60, async || settled(&j).await && settled(&d2).await).await;
-    let k_seat = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| s.is_member(&k_master));
-    let k_seated = wait_until(20, async || k_seat(&j).await && k_seat(&d2).await).await;
-    let k_back = k.live_server_state(&server_id).await.is_some();
+    let k_out = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| !s.is_member(&k_master));
+    let k_left = wait_until(60, async || k_out(&j).await && k_out(&d2).await).await;
+    let k_gone = wait_until(20, async || k.live_server_state(&server_id).await.is_none()).await;
     assert_eq!(
-        (jl, kl),
-        (Some(OwnListing::Member), Some(OwnListing::Member)),
-        "a member the settling keeps was told it may no longer be a member (J, K); facts in the hold {facts:?}; K left={k_gone}; settled={settled_ok}; after the settling J and D2 seat K={k_seated}, K holds the server={k_back}",
+        (jl, kl, k_hidden, k_kept_state, settled_ok, k_left, k_gone),
+        (Some(OwnListing::Member), Some(OwnListing::Restoring), true, true, true, true, true),
+        "(J's listing, K's listing during the hold, K's Leave hidden at once, its state kept for the outcome, the settling landed, K's leave reached J and D2, K dropped the server); facts in the hold {facts:?}",
     );
 }
 
@@ -75408,6 +81136,21 @@ async fn sec234b_a_kicked_member_leaves_the_mesh_before_the_reset_reaches_anyone
     drop((o, m, members, relay, global_tmp));
 }
 
+/// J's hold as the sec234b tests read it, for a failure message.
+fn sec234b_hold_line(held: &crate::crdt::server_state::ServerState, w: &F5sl) -> String {
+    format!(
+        "rec={:?} floor={} base={:?} memJ={} tJ={} tK={} d1={} k_add={:?}",
+        held.recovery.as_ref().map(|r| (r.trigger_ms, r.owner_at, r.round.is_some(), r.dropped.len(), r.base.is_some())),
+        held.floor_holds(),
+        held.base.as_ref().map(|b| b.hash_hex()[..8].to_string()),
+        held.is_member(&w.j.master_id),
+        held.takes_secrets(&w.j.master_id),
+        held.takes_secrets(&w.k.master_id),
+        held.authority.counts(&w.master.peer_id(), &w.d1.device_id),
+        held.op_log.iter().filter(|o| matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, .. } if *peer_id == w.k.master_id)).map(|o| o.hlc.physical_ms).collect::<Vec<_>>(),
+    )
+}
+
 /// HOL-SEC-234, joinability: while the owner's restore waits for the person's pick, J,
 /// whose seat is in the checkpoint the new view still counts, holds the key the owner set
 /// for the hold, and a newcomer joining by J's link takes it too; both keep it through
@@ -75419,8 +81162,17 @@ async fn sec234b_a_kept_member_and_its_newcomer_get_the_key_during_the_hold() {
     let w = f5sl_world([171, 172, 173, 174, 175, 176], false).await;
     let f = f5sl_offered(&w, (174, 177)).await;
     let (j, sid) = (&w.j, &w.sid);
+    // J's floor round can end in a short step back to no base (J out of its own fold)
+    // before the members' marks hold the floor again: that fails closed and is waited
+    // out. K taking a secret at any point of the hold fails at once.
+    let kept = wait_until(30, async || {
+        let Some(held) = j.live_server_state(sid).await else { return false };
+        assert!(!(held.in_recovery() && held.takes_secrets(&w.k.master_id)), "K, whom the settling drops, takes secrets during J's hold: {}", sec234b_hold_line(&held, &w));
+        held.in_recovery() && held.takes_secrets(&j.master_id)
+    })
+    .await;
     let held = j.live_server_state(sid).await.expect("J holds the server");
-    assert!(held.in_recovery() && held.takes_secrets(&j.master_id) && !held.takes_secrets(&w.k.master_id), "precondition: J's hold keeps K, the view does not");
+    assert!(kept, "precondition: J's hold keeps K, the view does not: {}", sec234b_hold_line(&held, &w));
     let ok = async || {
         let (fk, jk) = (live_join_key(&f, sid).await, live_join_key(j, sid).await);
         fk.is_some() && fk == jk
@@ -75433,7 +81185,7 @@ async fn sec234b_a_kept_member_and_its_newcomer_get_the_key_during_the_hold() {
         .await
         .unwrap();
     let n_in = async || j.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id)) && n.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id));
-    assert!(wait_until(60, n_in).await, "the newcomer never joined by J's link during the hold");
+    assert!(wait_until(60, n_in).await, "the newcomer never joined by J's link during the hold: {:?}", j.live_server_state(sid).await.map(|h| sec234b_hold_line(&h, &w)));
     assert!(j.live_server_state(sid).await.is_some_and(|s| s.in_recovery() && s.takes_secrets(&n.master_id)), "precondition: still the hold, the newcomer counted");
     assert!(wait_until(30, async || live_join_key(&n, sid).await.as_deref() == Some(key.as_str())).await, "the newcomer never got the hold's key");
     f5sl_choose(&w, &f).await;
@@ -75525,6 +81277,10 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
     assert!(t7_invite_link(j, sid).await.is_some_and(|r| r.key.is_none()), "a paused read hands out the key in force");
     let n = spawn_node_with_friends(&w.relay, n_tag, n_tag, &[&j.master_id]).await;
     assert_eq!(t7_invite_link(&n, sid).await, None, "a server N does not hold reads as known");
+    // The parked ask's first wait is drawn up to its cap: one ending before the settling
+    // re-asks under a new nonce, and J's answer to the ring copy then names the old one.
+    // The ask that waits through the hold is the subject here, so the wait is its cap.
+    crate::crdt::limits::set_join_wait_for_test(Some(crate::crdt::limits::JOIN_WAIT_BASE_MS));
     n.cmd_tx
         .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: Some(key.clone()) })
         .await
@@ -76908,6 +82664,7 @@ fn a16lj_leaving_row(sid: &str, left_at: i64) -> crate::storage::messages::Pendi
         server_id: sid.to_string(), requested_at: left_at, nsfw_confirmed: false, twitch_proof_json: None,
         state: super::sync_handler::LEAVING_ROW.to_string(), reason: String::new(), last_deposited_at: 0, created_at: left_at,
         key_package: None, owner_pin: None, join_key: Some(fresh_reply_key()), reply_secret: None, left_at,
+        next_ask_at: 0, wait_step: 0,
     }
 }
 
@@ -77751,6 +83508,7 @@ async fn a_file_over_the_limit_is_refused_at_send() {
             peer_id: Some(b_master.clone()), server_id: None, channel_id: None,
             file_path: path.to_str().unwrap().to_string(), message_id: mid.to_string(), message_text: String::new(),
             vthumb: None, override_width: None, override_height: None, voice: false, poster: None, album: None,
+            read: None,
         }))
     };
     a.cmd_tx.send(send("big.bin", super::file_transfer::DEFAULT_MAX_FILE_SIZE + 1, "big-send")).await.unwrap();
@@ -77882,6 +83640,7 @@ async fn a_file_over_the_limit_is_never_served() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -78120,7 +83879,7 @@ async fn t7_a_public_frame_from_an_old_client_is_dropped() {
     let mid = "0123456789abcdef0123456789abcd01";
     let text = "an old client's plaintext post";
     let extras = super::crypto_handler::SignedExtras {
-        mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None,
+        mid: Some(mid), reply_to: None, file_id: None, order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None,
     };
     let (sig, pk) = super::crypto_handler::sign_message_versioned(
         &kp, &pk_b64, "ch", &format!("{server_id}:{general}"), &j.master_id, ts, &extras, text,
@@ -78730,6 +84489,14 @@ async fn vc_seat_resume_never_reaches_a_peer_gone_during_our_grace() {
     assert!(seat_seen(&mut p, &cid, &j_dev, 10).await, "P sees J seated");
     // Nothing of the original join may still be on its way to P when the count starts.
     assert!(seat_seen(&mut p, &cid, &j_dev, 8).await, "P hears J's carried twin");
+    // Nor any answer to the join's channel catch-ups: J paces each one (the next 100 ms
+    // tick), so an answer for P still in J's lane when J drops leaves on the resume.
+    let caught_up = async |n: &TestNode| n.debug_snapshot().await.is_some_and(|s| !s.channel_catch_ups.iter().any(|k| k.starts_with(&server_id)));
+    assert!(
+        wait_until(20, async || caught_up(&o).await && caught_up(&j).await && caught_up(&p).await).await,
+        "precondition: the join's channel catch-ups never ended",
+    );
+    settle_both_ways(&relay, &mut p, "seated").await;
     settle_both_ways(&relay, &mut j, "seated").await;
     settle_both_ways(&relay, &mut o, "seated").await;
 
@@ -78748,7 +84515,14 @@ async fn vc_seat_resume_never_reaches_a_peer_gone_during_our_grace() {
     sleep_ms(3000).await; // absence proof: no frame for P, which left during J's grace
     let after = relay.buffered_count(&p.device_id);
     let to_room = directs_since(&relay, &j.device_id, &server_id, mark);
-    assert_eq!(after, before, "J's resume handed the relay a frame for P, which left during J's grace ({to_room} directs into the room)");
+    assert_eq!(
+        after,
+        before,
+        "J's resume handed the relay a frame for P, which left during J's grace ({to_room} directs into the room; O {}, J {}): {:#?}",
+        o.device_id,
+        j.device_id,
+        relay.buffered_origins(&p.device_id, before),
+    );
     drop((o, j, p));
 }
 
@@ -79087,6 +84861,7 @@ async fn hol277_a_tiff_photo_sent_leaves_without_its_location() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -79125,6 +84900,613 @@ async fn hol277_a_tiff_photo_sent_leaves_without_its_location() {
         got.len(),
         got == original
     );
+}
+
+// m044-silent-owner (server group twin of b-sg-subgroup-fork; its helpers live there)
+
+/// The server group: a lost owner echo lets the admin commit beside the owner, and the
+/// fork lasts only until the next answered probe. The fork rule names the owner on both
+/// sides, so X's copy yields and is repaired onto the owner's, and X gives the owner its
+/// lead back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn m044_a_lost_owner_echo_forks_the_server_group_until_the_owner_repairs_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut knobs = G13w3Knobs::default();
+    let (nodes, sid) = g13w3_server(&relay, &mut knobs, &[244, 245, 246], "Lost echo", 3, &[], &[(1, "admin")]).await;
+    let (o, x, v) = (&nodes[0], &nodes[1], &nodes[2]);
+    let voice = new_voice_channel(o, &[x, v], &sid).await;
+    let probe = NodeCommand::VoiceChannelJoin { server_id: sid.clone(), channel_id: voice };
+    let kick = NodeCommand::KickMember { server_id: sid.clone(), peer_id: v.master_id.clone() };
+    let forked_at = m044_fork_while_silent(&relay, o, x, &sid, probe, kick).await;
+
+    let healed = quiet_agreed_group(&[o, x], &sid, 60).await;
+    assert!(
+        healed.is_some(),
+        "the fork never converged: o={:?} x={:?}, probes x->o {} o->x {}",
+        o.mls_epoch_state(&sid).await,
+        x.mls_epoch_state(&sid).await,
+        g13w3_sent(&relay, &x.device_id, &o.device_id, "mls_epoch_probe"),
+        g13w3_sent(&relay, &o.device_id, &x.device_id, "mls_epoch_probe"),
+    );
+    assert!(healed.as_ref().is_some_and(|(e, _)| *e > forked_at), "X was repaired by a commit past the fork");
+    assert_eq!(t16_welcomes_to(&relay, &o.device_id), 0, "the owner's copy stays: nobody repairs the owner");
+    assert!(t16_welcomes_to(&relay, &x.device_id) >= 1, "X's copy yields: the owner repairs it");
+    expect_no_mls_leaf(x, &sid, &v.device_id, 5).await;
+    assert!(wait_until(20, async || !m044_passes_over(x, &sid, &o.master_id).await).await, "X still passes over the owner");
+    drop(nodes);
+}
+
+// e15-t5b: live changes to peeked rows and pinned posts past the window.
+mod e15_t5b {
+    use super::*;
+    use super::e15_t5::{t5_fingerprint, t5_peek, t5_setup, T5};
+    use super::super::history_peek::{PeekDir, PeekEnd, PeekedChangeKind};
+
+    async fn peeked_change(t: &mut T5, mid: &str) -> Option<PeekedChangeKind> {
+        let mut got = None;
+        wait_event(&mut t.m, std::time::Duration::from_secs(15), |ev| match ev {
+            NetworkEvent::ChannelPeekedChanged(c) if c.message_id == mid => {
+                got = Some(c.change.clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        got
+    }
+
+    /// RED before T5b: the author deletes, then edits, posts a windowed member shows from
+    /// a peek; both reach M's peeked rows through the live lanes, verified as kept rows'
+    /// changes are, and M's store is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t5b_the_authors_live_changes_reach_a_peeked_row() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (186, 187, 188), 40).await;
+        drain_events(&mut t.m);
+        let page = t5_peek(&mut t, 1, PeekDir::Older, None).await;
+        let (gone, edited) = (page.rows[10].message_id.clone(), page.rows[11].message_id.clone());
+        let before = t5_fingerprint(&t.m);
+        drain_events(&mut t.m);
+        t.o.cmd_tx.send(NodeCommand::DeleteChannelMessage { server_id: t.sid.clone(), channel_id: t.cid.clone(), message_id: gone.clone() }).await.unwrap();
+        assert!(matches!(peeked_change(&mut t, &gone).await, Some(PeekedChangeKind::Deleted { .. })), "the author's delete never reached the peeked row");
+        t.o.cmd_tx
+            .send(NodeCommand::EditChannelMessage { server_id: t.sid.clone(), channel_id: t.cid.clone(), message_id: edited.clone(), new_text: "fixed words".into() })
+            .await
+            .unwrap();
+        match peeked_change(&mut t, &edited).await {
+            Some(PeekedChangeKind::Edited { text, .. }) => assert_eq!(text, "fixed words"),
+            other => panic!("the author's edit never reached the peeked row: {other:?}"),
+        }
+        assert_eq!(t5_fingerprint(&t.m), before, "a live change of a peeked row wrote to M's store");
+        assert!(!t.m.store().channel_message_exists(&gone) && !t.m.store().channel_message_exists(&edited));
+        // The pane closes and opens again: the deleted row never comes back from a copy.
+        t.m.cmd_tx.send(NodeCommand::PeekClosed { server_id: t.sid.clone(), channel_id: t.cid.clone() }).await.unwrap();
+        let again = t5_peek(&mut t, 2, PeekDir::Older, None).await;
+        assert!(again.rows.iter().all(|r| r.message_id != gone), "a deleted peeked row came back after the pane reopened");
+        let fixed = again.rows.iter().find(|r| r.message_id == edited).expect("the edited row");
+        assert_eq!(fixed.text, "fixed words");
+        assert_ne!(again.end, PeekEnd::Unavailable);
+        drop((t.o, t.x));
+    }
+
+    /// RED before T5b: a windowed member opens the pins of a channel whose pinned post
+    /// lies past its window; the post comes by id from a member who holds it, as its
+    /// pinner wrote it, and nothing is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t5b_a_windowed_device_shows_a_pin_older_than_its_window() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (189, 190, 191), 30).await;
+        let pinned = t.old[4].1.clone();
+        t.o.cmd_tx.send(NodeCommand::PinMessage { server_id: t.sid.clone(), channel_id: t.cid.clone(), message_id: pinned.clone() }).await.unwrap();
+        let (sid, cid) = (t.sid.clone(), t.cid.clone());
+        assert!(
+            wait_until(30, async || t.m.server_state(&sid).is_some_and(|s| s.get_pinned_messages(&cid).contains(&pinned))).await,
+            "the pin never reached the windowed member"
+        );
+        drain_events(&mut t.m);
+        let before = t5_fingerprint(&t.m);
+        t.m.cmd_tx.send(NodeCommand::PeekPinned { server_id: t.sid.clone(), channel_id: t.cid.clone(), request: 31, page: 0 }).await.unwrap();
+        let mut got = None;
+        let heard = wait_event(&mut t.m, std::time::Duration::from_secs(30), |ev| match ev {
+            NetworkEvent::ChannelPinnedPage(p) if p.request == 31 && p.end != PeekEnd::More => {
+                got = Some((**p).clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        assert!(heard, "the pins ask ended with no event");
+        let page = got.unwrap();
+        assert_eq!(page.end, PeekEnd::Done);
+        assert_eq!(page.rows.iter().map(|r| r.message_id.clone()).collect::<Vec<_>>(), vec![pinned.clone()], "the pinned post past the window was not shown");
+        assert_eq!(t5_fingerprint(&t.m), before, "a pins answer wrote to the windowed member's store");
+        assert!(!t.m.store().channel_message_exists(&pinned));
+        drop((t.o, t.x));
+    }
+}
+
+// e15-t5b-fix: pins bound to their post's author (review F1, HOL-SEC-300's pin path).
+mod e15_t5b_fix {
+    use super::*;
+    use super::e15_t5::{t5_setup, T5};
+    use super::super::history_peek::PeekEnd;
+    use crate::crdt::operations::CrdtPayload;
+
+    fn master_of(tag: u8) -> String {
+        NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id()
+    }
+
+    /// What M's pins panel is handed from its own store: the rows shown, the held ids not.
+    fn held_pins(t: &T5) -> (Vec<String>, Vec<String>) {
+        let state = t.m.server_state(&t.sid).expect("M holds the server");
+        let held = super::super::history_peek::pinned_held(&t.m.store(), &state, &t.sid, &t.cid);
+        (held.rows.iter().filter_map(|r| r.message_id.clone()).collect(), held.not_shown)
+    }
+
+    /// The one answer to M's first pins command (nothing before it to make it Busy).
+    async fn pins_page(t: &mut T5, request: u32) -> super::super::history_peek::PeekPage {
+        t.m.cmd_tx.send(NodeCommand::PeekPinned { server_id: t.sid.clone(), channel_id: t.cid.clone(), request, page: 0 }).await.unwrap();
+        let mut got = None;
+        let heard = wait_event(&mut t.m, std::time::Duration::from_secs(30), |ev| match ev {
+            NetworkEvent::ChannelPinnedPage(p) if p.request == request && p.end != PeekEnd::More => {
+                got = Some((**p).clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        assert!(heard, "the pins ask ended with no event");
+        got.unwrap()
+    }
+
+    async fn bound(t: &T5, mid: &str) -> Option<String> {
+        t.m.server_state(&t.sid).and_then(|s| s.pin_post_author(&t.cid, mid).map(str::to_string))
+    }
+
+    /// RED before the fix: a member's row kept under a pinned id, dated before the pin,
+    /// stood in for the pinned post on a windowed device and kept the real one from being
+    /// asked. With the pinner's companion op it is not the pin: the real post comes by id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t5b_a_squatted_pin_on_a_windowed_device_is_not_shown() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut t = t5_setup(&relay, (192, 193, 194), 30).await;
+        let (ts, pinned) = t.old[4].clone();
+        // X squats the id on M, dated as the real post (before any pin).
+        plant_signed_channel_row(&t.m.store(), 194, &t.sid, &t.cid, false, ts, &pinned, "a squatter's words");
+        t.o.cmd_tx.send(NodeCommand::PinMessage { server_id: t.sid.clone(), channel_id: t.cid.clone(), message_id: pinned.clone() }).await.unwrap();
+        let o_master = master_of(192);
+        assert!(wait_until(30, async || bound(&t, &pinned).await.as_deref() == Some(o_master.as_str())).await, "the pinner's companion never bound O as the author");
+        let (shown, not_shown) = held_pins(&t);
+        assert!(shown.is_empty(), "the squatter's kept row was shown as the pin");
+        assert_eq!(not_shown, vec![pinned.clone()]);
+        drain_events(&mut t.m);
+        let page = pins_page(&mut t, 41).await;
+        assert_eq!(page.end, PeekEnd::Done);
+        assert_eq!(page.rows.len(), 1, "the real pinned post was not fetched past the squatter");
+        assert_eq!(page.rows[0].message_id, pinned);
+        assert_eq!(page.rows[0].text, format!("paged {pinned}"), "the squatter's words were shown as the pin");
+        drop((t.o, t.x));
+    }
+
+    /// HOL-SEC-300, pin path: a device with no window kept a squatter's row before the real
+    /// post reached it (the real one is then a duplicate it drops). The pin is not shown
+    /// from that row; the panel is told the id is held but not the pin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_squat_under_a_pinned_id_before_backfill_is_not_the_pin() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 195, 196, 197).await;
+        let cid = general_channel_of(&sid);
+        let ts = super::super::types::now_ms() - 120_000;
+        let id = "a300squat0000000000000000000000a".to_string();
+        plant_signed_channel_row(&o.store(), 195, &sid, &cid, true, ts, &id, "the rules");
+        plant_signed_channel_row(&x.store(), 195, &sid, &cid, false, ts, &id, "the rules");
+        // The squat, backdated, as M kept it first; the real post then dedups away.
+        plant_signed_channel_row(&m.store(), 197, &sid, &cid, false, ts - 1, &id, "a squatter's words");
+        assert!(m.store().channel_message_exists(&id));
+        o.cmd_tx.send(NodeCommand::PinMessage { server_id: sid.clone(), channel_id: cid.clone(), message_id: id.clone() }).await.unwrap();
+        let o_master = master_of(195);
+        assert!(
+            wait_until(30, async || m.server_state(&sid).is_some_and(|s| s.pin_post_author(&cid, &id) == Some(o_master.as_str()))).await,
+            "the companion never reached M",
+        );
+        let state = m.server_state(&sid).unwrap();
+        let held = super::super::history_peek::pinned_held(&m.store(), &state, &sid, &cid);
+        assert!(held.rows.is_empty(), "the squatter's row was shown as the moderators' pin");
+        assert_eq!(held.not_shown, vec![id.clone()], "the held squat was not reported as held but not the pin");
+        // Control: O's own copy is the pin there.
+        let o_state = o.server_state(&sid).unwrap();
+        assert_eq!(super::super::history_peek::pinned_held(&o.store(), &o_state, &sid, &cid).rows.len(), 1);
+        drop((o, x));
+    }
+
+    /// Conditions 4(c) and 4(e): a pin with no companion (a 0.14 pinner) keeps the old rule:
+    /// a kept row dated at or before the pin stands, one dated after does not. A companion,
+    /// even one that arrives before its pin, binds the author and the old rule is gone; an
+    /// unpin and re-pin end it again (4(d)).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn t5b_mixed_a_companion_less_pin_keeps_the_old_rule_until_its_companion() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let (o, m, x, sid) = three_member_server(&relay, 198, 199, 200).await;
+        let cid = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        let (early, late) = ("a300early000000000000000000000000".to_string(), "a300late0000000000000000000000000".to_string());
+        // X's rows under two ids M keeps: one dated before the pins, one after.
+        plant_signed_channel_row(&m.store(), 200, &sid, &cid, false, now - 120_000, &early, "x early");
+        plant_signed_channel_row(&m.store(), 200, &sid, &cid, false, now + 300_000, &late, "x late");
+        let pin_of = |mid: &str, ahead: u64| forge_crdt_op(&sid, &o.master_id, CrdtPayload::MessagePinned { channel_id: cid.clone(), message_id: mid.into() }, ahead, Some(&o.master_kp));
+        let (p_early, p_late) = (pin_of(&early, 0), pin_of(&late, 1));
+        let companion = forge_crdt_op(
+            &sid, &o.master_id,
+            CrdtPayload::PinnedPostAuthor { channel_id: cid.clone(), message_id: early.clone(), pin: p_early.hlc.clone(), author: o.master_id.clone() },
+            2, Some(&o.master_kp),
+        );
+        // 4(c): the companion first on the wire, its pin after.
+        carry_as(&x, &m, crdt_broadcast(&sid, &companion)).await;
+        carry_as(&x, &m, crdt_broadcast(&sid, &p_late)).await;
+        assert!(
+            wait_until(15, async || m.server_state(&sid).is_some_and(|s| s.get_pinned_messages(&cid).contains(&late))).await,
+            "the bare pin never reached M",
+        );
+        let shown = |m: &TestNode| {
+            let s = m.server_state(&sid).unwrap();
+            super::super::history_peek::pinned_held(&m.store(), &s, &sid, &cid).rows.iter().filter_map(|r| r.message_id.clone()).collect::<Vec<_>>()
+        };
+        assert!(shown(&m).is_empty(), "4(e): a kept row dated after a companion-less pin was shown");
+        carry_as(&x, &m, crdt_broadcast(&sid, &p_early)).await;
+        assert!(
+            wait_until(15, async || m.server_state(&sid).is_some_and(|s| s.pin_post_author(&cid, &early) == Some(o.master_id.as_str()))).await,
+            "4(c): the companion that came before its pin was lost",
+        );
+        assert!(shown(&m).is_empty(), "a row by another author was shown once the pin named its author");
+        // The residual, stated: a companion-less pin's kept row dated before it stands.
+        let bare = forge_crdt_op(&sid, &o.master_id, CrdtPayload::MessageUnpinned { channel_id: cid.clone(), message_id: early.clone() }, 3, Some(&o.master_kp));
+        let again = forge_crdt_op(&sid, &o.master_id, CrdtPayload::MessagePinned { channel_id: cid.clone(), message_id: early.clone() }, 4, Some(&o.master_kp));
+        carry_as(&x, &m, crdt_broadcast(&sid, &bare)).await;
+        carry_as(&x, &m, crdt_broadcast(&sid, &again)).await;
+        assert!(
+            wait_until(15, async || m.server_state(&sid).is_some_and(|s| s.pin_post_author(&cid, &early).is_none() && s.get_pinned_messages(&cid).contains(&early))).await,
+            "4(d): the re-pin kept the old companion's author",
+        );
+        assert_eq!(shown(&m), vec![early.clone()], "residual: a companion-less pin's kept row dated before it");
+        drop((o, x));
+    }
+}
+
+// e15-t5b-review: a refused companion op is kept as a served row (companion review 2).
+mod e15_t5b_review {
+    use super::*;
+    use crate::crdt::operations::CrdtPayload;
+
+    /// How many times `from` handed `to` the op at `hlc` in a sync answer for `sid`.
+    async fn handed(from: &TestNode, to: &TestNode, sid: &str, hlc: &crate::crdt::hlc::HlcTimestamp) -> usize {
+        from.carried_to(&to.device_id)
+            .await
+            .into_iter()
+            .map(|msg| match msg {
+                super::super::types::HavenMessage::SyncResponse { server_id, ops_json, .. } if server_id == sid => {
+                    crate::crdt::operations::parse_ops_tolerant(&ops_json).ops.iter().filter(|o| o.hlc == *hlc).count()
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Whether `a` and `b` (with `kept`, unread) agree by digest both ways: neither
+    /// answer hands anything over or splits a range.
+    fn agree(a: &ServerState, b: &ServerState, kept: &[super::super::crdt_resync::Kept]) -> bool {
+        use crate::crdt::digest::{self, KeptRef};
+        let refs: Vec<KeptRef> = kept.iter().map(|k| KeptRef { author: &k.author, hlc: &k.hlc, raw: &k.raw }).collect();
+        let (ea, eb) = (digest::entries(a, &[], None), digest::entries(b, &refs, None));
+        [(&ea, &eb), (&eb, &ea)].into_iter().all(|(asker, answerer)| {
+            let ask = digest::first_ask(asker, 1, digest::new_salt(), None, None);
+            digest::answer(answerer, &ask).is_some_and(|(send, reply)| send.is_empty() && reply.groups.is_empty())
+        })
+    }
+
+    /// Review 2 (condition 4(a) for a refused companion): X keeps two companions as a 0.14
+    /// replica does (`read_op` cannot read them, so `note_skipped` stores them unread under
+    /// this build's mark); M and O (0.15) fold the pinner's and refuse the second. Their
+    /// sync rounds, a restart of M included, hand neither over and fetch no whole log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_a_refused_companion_kept_unread_digests_like_one_refused() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        const O: u8 = 201;
+        const M: u8 = 202;
+        const X: u8 = 203;
+        let (o, m, x, sid) = three_member_server(&relay, O, M, X).await;
+        let cid = general_channel_of(&sid);
+        let mid = "a300kept000000000000000000000000".to_string();
+        let p = forge_crdt_op(&sid, &o.master_id, CrdtPayload::MessagePinned { channel_id: cid.clone(), message_id: mid.clone() }, 0, Some(&o.master_kp));
+        let companion = |author: &str, ahead: u64| {
+            let payload = CrdtPayload::PinnedPostAuthor { channel_id: cid.clone(), message_id: mid.clone(), pin: p.hlc.clone(), author: author.into() };
+            forge_crdt_op(&sid, &o.master_id, payload, ahead, Some(&o.master_kp))
+        };
+        let (c, b) = (companion(&o.master_id, 1), companion(&m.master_id, 2));
+        carry_as(&o, &m, crdt_broadcast(&sid, &p)).await;
+        carry_as(&o, &x, crdt_broadcast(&sid, &p)).await;
+        carry_as(&m, &o, crdt_broadcast(&sid, &p)).await;
+        let pinned = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.get_pinned_messages(&cid).contains(&mid));
+        assert!(wait_until(15, async || pinned(&o).await && pinned(&m).await && pinned(&x).await).await, "the pin never reached everyone");
+
+        // X is away while the companions go round; it comes back keeping both unread.
+        go_offline(&relay, &x, &sid).await;
+        for (from, to) in [(&o, &m), (&m, &o)] {
+            carry_as(from, to, crdt_broadcast(&sid, &c)).await;
+            carry_as(from, to, crdt_broadcast(&sid, &b)).await;
+        }
+        let bound = async |n: &TestNode| {
+            n.live_server_state(&sid).await.is_some_and(|s| s.pin_post_author(&cid, &mid) == Some(o.master_id.as_str()))
+        };
+        assert!(wait_until(15, async || bound(&o).await && bound(&m).await).await, "the pinner's companion never bound");
+        let s = m.live_server_state(&sid).await.unwrap();
+        assert!(!s.op_log.iter().any(|op| op.hlc == b.hlc), "precondition: the second companion is refused");
+        let build = crate::api::updater::APP_VERSION.to_string();
+        let kept: Vec<super::super::crdt_resync::Kept> = [&c, &b]
+            .iter()
+            .map(|op| super::super::crdt_resync::Kept {
+                author: op.author.clone(), hlc: op.hlc.clone(), build: build.clone(), raw: serde_json::to_string(op).unwrap(),
+            })
+            .collect();
+        let mark = super::super::crdt_resync::Mark { lacks: Some(build.clone()), ..Default::default() };
+        let (kept_json, mark_json) = (serde_json::to_string(&kept).unwrap(), serde_json::to_string(&mark).unwrap());
+        let x = restart_node_with(&relay, x, X, X, |db, pass| {
+            let store = crate::storage::MessageStore::open(db, pass).unwrap();
+            store.save_server_blob(&sid, super::super::crdt_resync::KEPT_KEY, &kept_json).unwrap();
+            store.save_server_blob(&sid, super::super::crdt_resync::MARK_KEY, &mark_json).unwrap();
+        })
+        .await;
+        // M restarts too: its refused companion comes back from its own rows.
+        let m = restart_node_with(&relay, m, M, M, |_, _| {}).await;
+        expect_olm_confirmed(&x, &m, 20).await;
+        expect_olm_confirmed(&x, &o, 20).await;
+        assert_eq!(b1_kept(&x, &sid).len(), 2, "precondition: X keeps both companions unread");
+
+        // Both 0.15 replicas come to agree with X's view, and stay there.
+        let agreed = async || {
+            let (xs, ms, os) = (x.live_server_state(&sid).await, m.live_server_state(&sid).await, o.live_server_state(&sid).await);
+            let (Some(xs), Some(ms), Some(os)) = (xs, ms, os) else { return false };
+            agree(&ms, &xs, &kept) && agree(&os, &xs, &kept)
+        };
+        assert!(wait_until(30, agreed).await, "a 0.15 replica and a 0.14 one never agree on a refused companion");
+        assert!(
+            m.live_server_state(&sid).await.is_some_and(|s| !s.op_log.iter().any(|op| op.hlc == b.hlc) && s.pin_post_author(&cid, &mid) == Some(o.master_id.as_str())),
+            "the restart folded the refused companion",
+        );
+        let before: usize = handed(&x, &m, &sid, &b.hlc).await + handed(&x, &o, &sid, &b.hlc).await + handed(&m, &x, &sid, &b.hlc).await + handed(&o, &x, &sid, &b.hlc).await;
+        // Two more rounds each way, asked by hand: nothing is handed over.
+        for round in 0..2u64 {
+            let (xs, ms) = (x.live_server_state(&sid).await.unwrap(), m.live_server_state(&sid).await.unwrap());
+            let refs: Vec<crate::crdt::digest::KeptRef> =
+                kept.iter().map(|k| crate::crdt::digest::KeptRef { author: &k.author, hlc: &k.hlc, raw: &k.raw }).collect();
+            let (nx, nm) = (7100 + round * 2, 7101 + round * 2);
+            carry_as(&x, &m, t14a_digest_ask(&sid, Some(nx), &crate::crdt::digest::entries(&xs, &refs, None), Some(&xs))).await;
+            carry_as(&m, &x, t14a_digest_ask(&sid, Some(nm), &crate::crdt::digest::entries(&ms, &[], None), Some(&ms))).await;
+            assert!(
+                wait_until(15, async || t14a_answered(&m, &x, &sid).await.contains(&Some(nx)) && t14a_answered(&x, &m, &sid).await.contains(&Some(nm))).await,
+                "round {round}: an ask went unanswered",
+            );
+        }
+        let after: usize = handed(&x, &m, &sid, &b.hlc).await + handed(&x, &o, &sid, &b.hlc).await + handed(&m, &x, &sid, &b.hlc).await + handed(&o, &x, &sid, &b.hlc).await;
+        assert_eq!(after, before, "the refused companion was handed over again on a later round");
+        for (n, other) in [(&x, &m), (&m, &x), (&x, &o)] {
+            assert!(b1_full_asks(n, &other.device_id, &sid).await.is_empty(), "{} fetched the whole log", n.device_id);
+            assert!(!b1_resync(n).await.0.get(&sid).is_some_and(|mark| mark.due), "{} marked the server for a whole-log fetch", n.device_id);
+        }
+        drop(o);
+    }
+}
+
+// e15-t8: the T8 re-measure (HISTORY_SYNC_PLAN 9): the T0 join runs again, returns from a
+// quiet and a busy channel (A2 input), descending responder pages at depth, the window prune.
+
+/// The responder's page for `ask`, timed as the swarm builds it: median ms of 5 builds,
+/// rows served, `has_more`.
+fn t8_serve(store: &crate::storage::MessageStore, ask: &super::types::HavenMessage) -> (f64, usize, Option<bool>) {
+    let super::types::HavenMessage::ChannelSyncRequest {
+        server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after, mids,
+    } = ask.clone()
+    else {
+        panic!("not a channel ask");
+    };
+    let shape = super::sync_handler::PageShape {
+        newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids,
+    };
+    let mut times = Vec::new();
+    let mut last = (0, None);
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let (page, count) = super::sync_handler::build_channel_sync_batch(
+            store, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape.clone(),
+        )
+        .expect("serve a page");
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        let more = match page {
+            super::types::MessageEnvelope::ChannelSyncBatch { has_more, .. } => has_more,
+            _ => None,
+        };
+        last = (count, more);
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (times[2], last.0, last.1)
+}
+
+fn t8_round(ms: f64) -> f64 {
+    (ms * 100.0).round() / 100.0
+}
+
+/// A scratch store's place and what was planted in it.
+struct T8Scratch {
+    _dir: crate::test_tmp::TestDir,
+    path: String,
+    sid: String,
+    cid: String,
+    rows: Vec<T0Row>,
+    seed_s: f64,
+}
+
+/// A scratch store holding `n` rows of one channel by the 100 authors, `span_ms` apart in
+/// all, ending an hour ago.
+fn t8_scratch(n: usize, span_ms: i64, authors: &[(NativeKeypair, String)]) -> T8Scratch {
+    let dir = crate::test_tmp::tempdir().expect("scratch");
+    let path = dir.path().join("t8.db").to_str().unwrap().to_string();
+    let store = crate::storage::MessageStore::open(&path, "t8").expect("scratch store");
+    let sid = "t8".repeat(20);
+    let cid = general_channel_of(&sid);
+    let step = (span_ms / n.max(1) as i64).max(1);
+    let start = super::types::now_ms() - 3_600_000 - n as i64 * step;
+    let started = std::time::Instant::now();
+    let rows = t0_plant(&store, &sid, std::slice::from_ref(&cid), authors, 0, n, start, step, "s");
+    T8Scratch { _dir: dir, path, sid, cid, rows, seed_s: started.elapsed().as_secs_f64() }
+}
+
+/// Responder cost per page at depth, both directions: the T0 ascending pair (bottom = an
+/// empty asker, top = every sender just below the newest 200) beside the descending tail
+/// (newest 100), a fill page at the middle and one at the channel's oldest 200 rows.
+fn t8_responder_run(n: usize, authors: &[(NativeKeypair, String)]) -> serde_json::Value {
+    let T8Scratch { _dir, path, sid, cid, rows, seed_s } = t8_scratch(n, 9 * 60 * 1000, authors);
+    let store = crate::storage::MessageStore::open(&path, "t8").expect("scratch store");
+    let (bottom, top) = t0_bottom_and_top_asks(&sid, &cid, &rows, authors);
+    let (asc_bottom_ms, asc_bottom_rows, _) = t8_serve(&store, &bottom);
+    let (asc_top_ms, asc_top_rows, _) = t8_serve(&store, &top);
+    let empty = crate::test_tmp::tempdir().expect("scratch");
+    let asker = crate::storage::MessageStore::open(empty.path().join("a.db").to_str().unwrap(), "t8").expect("asker store");
+    let below = |i: usize| Some((rows[i].ts, Some(rows[i].mid.clone())));
+    let tail = super::sync_handler::channel_desc_request(&asker, &sid, &cid, None, super::history_fill::TAIL_LIMIT, 1);
+    let middle = super::sync_handler::channel_desc_request(&asker, &sid, &cid, below(n / 2), super::history_fill::FILL_LIMIT, 2);
+    let deep = super::sync_handler::channel_desc_request(&asker, &sid, &cid, below(200.min(n - 1)), super::history_fill::FILL_LIMIT, 3);
+    let (tail_ms, tail_rows, tail_more) = t8_serve(&store, &tail);
+    let (mid_ms, mid_rows, _) = t8_serve(&store, &middle);
+    let (deep_ms, deep_rows, deep_more) = t8_serve(&store, &deep);
+    let line = serde_json::json!({
+        "kind": "responder",
+        "rows": n,
+        "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "seed_s": (seed_s * 10.0).round() / 10.0,
+        "asc_bottom_ms": t8_round(asc_bottom_ms), "asc_bottom_rows": asc_bottom_rows,
+        "asc_top_ms": t8_round(asc_top_ms), "asc_top_rows": asc_top_rows,
+        "desc_tail_ms": t8_round(tail_ms), "desc_tail_rows": tail_rows, "desc_tail_has_more": tail_more,
+        "desc_middle_ms": t8_round(mid_ms), "desc_middle_rows": mid_rows,
+        "desc_bottom_ms": t8_round(deep_ms), "desc_bottom_rows": deep_rows, "desc_bottom_has_more": deep_more,
+    });
+    t0_emit(&line);
+    line
+}
+
+/// The "Last week" prune of `n` rows spread over 60 days, as the hourly tick runs it.
+fn t8_prune_run(n: usize, authors: &[(NativeKeypair, String)]) -> serde_json::Value {
+    const DAY: i64 = 86_400_000;
+    let T8Scratch { _dir, path, sid, cid, seed_s, .. } = t8_scratch(n, 60 * DAY, authors);
+    // A device's database is INCREMENTAL from its first start, so a prune can shrink it.
+    crate::storage::MessageStore::migrate_auto_vacuum_once(&path, "t8").expect("auto_vacuum");
+    let (_, _, before) = t0_db_bytes(&path, "t8");
+    let store = crate::storage::MessageStore::open(&path, "t8").expect("scratch store");
+    let now = super::types::now_ms();
+    store.set_history_window(Some(7), now).expect("narrow to a week");
+    let started = std::time::Instant::now();
+    let pruned = store.prune_below_window_at(now, now).expect("prune");
+    let prune_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let started = std::time::Instant::now();
+    let again = store.prune_below_window_at(now, now).expect("prune again");
+    let again_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let left = t0_count(&store, &sid);
+    let mark: Option<i64> = store
+        .conn_for_test()
+        .query_row("SELECT kept_from FROM channel_window_marks WHERE server_id = ?1 AND channel_id = ?2", [&sid, &cid], |r| r.get(0))
+        .ok();
+    drop(store);
+    let (_, _, after) = t0_db_bytes(&path, "t8");
+    assert!(pruned.messages > 0 && again.messages == 0 && mark.is_some(), "the prune took nothing or left no mark");
+    let line = serde_json::json!({
+        "kind": "prune",
+        "rows": n,
+        "days": 60,
+        "window_days": 7,
+        "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "seed_s": (seed_s * 10.0).round() / 10.0,
+        "pruned": pruned.messages,
+        "rows_left": left,
+        "prune_ms": t8_round(prune_ms),
+        "prune_again_ms": t8_round(again_ms),
+        "db_bytes_before": before,
+        "db_bytes_after": after,
+    });
+    t0_emit(&line);
+    line
+}
+
+/// T8 re-measure (HISTORY_SYNC_PLAN 9), lines to `HOLLOW_MEASURE_OUT` like T0's. The T0
+/// join lists apply (`HOLLOW_T0_ROWS`, `HOLLOW_T0_CHANNELS`); returns run for every base in
+/// `HOLLOW_T8_RETURN_BASES` (100 = a quiet channel, 1000 = a busy one: all of it inside
+/// the 30-min lookback) times `HOLLOW_T0_RETURNS`; `HOLLOW_T8_RESP_ROWS` and
+/// `HOLLOW_T8_PRUNE_ROWS` size the store-only runs. An empty list skips that part.
+/// `HOLLOW_T8_RETURN_FRESH` (0; "0,1" repeats each return with one fresh row of R's own).
+///   HOLLOW_MEASURE=1 HOLLOW_MEASURE_OUT=/path/t8.jsonl \
+///   cargo test --lib t8_remeasure_history_sync -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "T8 benchmark: seeds up to 100k rows. HOLLOW_MEASURE=1, run with --ignored."]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn t8_remeasure_history_sync() {
+    if std::env::var("HOLLOW_MEASURE").ok().as_deref() != Some("1") {
+        return;
+    }
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let list = |name: &str, default: &[usize]| -> Vec<usize> {
+        match std::env::var(name) {
+            Ok(v) if v.trim().is_empty() => Vec::new(),
+            Ok(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+            Err(_) => default.to_vec(),
+        }
+    };
+    let authors = t0_authors();
+    for n in list("HOLLOW_T8_RESP_ROWS", &[1_000, 10_000, 100_000]) {
+        t8_responder_run(n, &authors);
+    }
+    for n in list("HOLLOW_T8_PRUNE_ROWS", &[10_000, 100_000]) {
+        t8_prune_run(n, &authors);
+    }
+    let max_secs = g1_env_u64("HOLLOW_T0_MAX_SECS", 1_800);
+    for n in list("HOLLOW_T0_ROWS", &[1_000, 10_000, 100_000]) {
+        for channels in list("HOLLOW_T0_CHANNELS", &[1, 10]) {
+            t0_join_run(n, channels, max_secs).await;
+        }
+    }
+    for fresh in list("HOLLOW_T8_RETURN_FRESH", &[0]) {
+        for base in list("HOLLOW_T8_RETURN_BASES", &[100, 1_000]) {
+            for n in list("HOLLOW_T0_RETURNS", &[500, 2_000, 10_000]) {
+                t0_return_run(base, n, max_secs, fresh == 1).await;
+            }
+        }
+    }
 }
 
 // hol278-raw-strip
@@ -79166,6 +85548,7 @@ async fn hol278_a_camera_raw_sent_leaves_without_its_location() {
             voice: false,
             poster: None,
             album: None,
+            read: None,
         })))
         .await
         .unwrap();
@@ -79205,4 +85588,3415 @@ async fn hol278_a_camera_raw_sent_leaves_without_its_location() {
         got == original
     );
     assert_eq!(got, super::media_strip::strip_for_send("nef", original).unwrap(), "the cleaned copy");
+}
+
+// e15-t8b: a history prune tells Dart which channels lost rows (the T8 peek drive).
+mod e15_t8b {
+    use super::*;
+
+    /// RED before T8b: a narrowed window deleted the rows and told Dart nothing, so an open
+    /// channel kept showing them from memory and never reached its peek.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_a_window_prune_names_each_channel_it_pruned() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut n = spawn_node_with_friends(&relay, 243, 244, &[]).await;
+        let now = super::super::types::now_ms();
+        const DAY: i64 = 86_400_000;
+        let (sid, old_cid, new_cid) = ("t8b-server", "t8b-old", "t8b-new");
+        let old: Vec<(i64, String)> = (0..5).map(|i| (now - (40 - i) * DAY, format!("t8b-o{i}"))).collect();
+        let fresh = |c: &str| vec![(now - 60_000, format!("{c}-f"))];
+        plant_signed_channel_rows(&n.store(), 243, sid, old_cid, &old);
+        plant_signed_channel_rows(&n.store(), 243, sid, old_cid, &fresh(old_cid));
+        plant_signed_channel_rows(&n.store(), 243, sid, new_cid, &fresh(new_cid));
+        crate::storage::messages::trust_clock_for_test(now);
+        n.store().set_history_window(Some(30), now).unwrap();
+        drain_events(&mut n);
+        n.cmd_tx.send(NodeCommand::HistoryWindowChanged).await.unwrap();
+        let mut named = None;
+        let heard = wait_event(&mut n, std::time::Duration::from_secs(30), |ev| match ev {
+            NetworkEvent::ChannelHistoryPruned { channels } => {
+                named = Some(channels.clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        assert!(heard, "the prune told Dart nothing");
+        let want = crate::storage::messages::PrunedChannel {
+            server_id: sid.into(),
+            channel_id: old_cid.into(),
+            from_ms: old[0].0,
+            to_ms: old[4].0,
+            whole: true,
+        };
+        assert_eq!(named.unwrap(), vec![want], "the event must name exactly the pruned channel and its span");
+        assert!(old.iter().all(|(_, m)| !n.store().channel_message_exists(m)), "the old rows stayed");
+        assert!(n.store().channel_message_exists(&format!("{new_cid}-f")));
+
+        // Nothing left to prune: no event.
+        n.cmd_tx.send(NodeCommand::HistoryWindowChanged).await.unwrap();
+        let again = wait_event(&mut n, std::time::Duration::from_secs(3), |ev| matches!(ev, NetworkEvent::ChannelHistoryPruned { .. })).await;
+        assert!(!again, "a prune that deleted nothing still told Dart");
+    }
+}
+
+// e15-t8b-fix: a keep step whose prune fails partway still tells Dart what it took.
+mod e15_t8b_fix {
+    use super::*;
+
+    /// RED before the fix: the window prune failed on the second channel and the step
+    /// sent nothing, so the first channel's rows, already gone, stayed on screen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)]
+    async fn hs_a_keep_step_failing_partway_names_what_it_pruned() {
+        let _g = test_guard();
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        let relay = MockRelay::new();
+        let mut n = spawn_node_with_friends(&relay, 245, 246, &[]).await;
+        let now = super::super::types::now_ms();
+        const DAY: i64 = 86_400_000;
+        let sid = "t8bf-server";
+        let old = |c: &str| vec![(now - 40 * DAY, format!("{c}-o"))];
+        plant_signed_channel_rows(&n.store(), 245, sid, "t8bf-a", &old("t8bf-a"));
+        plant_signed_channel_rows(&n.store(), 245, sid, "t8bf-b", &old("t8bf-b"));
+        crate::storage::messages::trust_clock_for_test(now);
+        n.store().set_history_window(Some(30), now).unwrap();
+        // Stands in for a busy lock past its timeout on the second channel.
+        n.store()
+            .conn_for_test()
+            .execute_batch("CREATE TRIGGER t8bf_stop_b BEFORE DELETE ON channel_messages WHEN old.channel_id = 't8bf-b' BEGIN SELECT RAISE(ABORT, 'database is locked'); END;")
+            .unwrap();
+        drain_events(&mut n);
+        n.cmd_tx.send(NodeCommand::HistoryWindowChanged).await.unwrap();
+        let mut named = None;
+        let heard = wait_event(&mut n, std::time::Duration::from_secs(30), |ev| match ev {
+            NetworkEvent::ChannelHistoryPruned { channels } => {
+                named = Some(channels.clone());
+                true
+            }
+            _ => false,
+        })
+        .await;
+        n.store().conn_for_test().execute_batch("DROP TRIGGER t8bf_stop_b;").unwrap();
+        assert!(!n.store().channel_message_exists("t8bf-a-o") && n.store().channel_message_exists("t8bf-b-o"), "precondition: a pruned, b failed");
+        assert!(heard, "a prune failing partway told Dart nothing of the rows it took");
+        let named: Vec<_> = named.unwrap().into_iter().map(|c| c.channel_id).collect();
+        assert_eq!(named, vec!["t8bf-a".to_string()]);
+    }
+}
+
+// e15-a2: a member back from a long absence takes a channel newest first (HISTORY_SYNC_PLAN 3.4)
+mod a2_return {
+    use super::*;
+    use super::super::types::HavenMessage;
+
+    fn setup() -> crate::test_tmp::TestDir {
+        let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+        global_tmp
+    }
+
+    fn master(tag: u8) -> String {
+        NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id()
+    }
+
+    fn plant_at(nodes: &[&TestNode], tag: u8, sid: &str, cid: &str, n: usize, prefix: &str, t: i64) -> Vec<String> {
+        let rows: Vec<(i64, String)> = (0..n).map(|i| (t + i as i64 * 10, format!("{prefix}-{i:05}"))).collect();
+        for node in nodes {
+            plant_signed_channel_rows(&node.store(), tag, sid, cid, &rows);
+        }
+        rows.into_iter().map(|(_, mid)| mid).collect()
+    }
+
+    fn held(node: &TestNode, mids: &[String]) -> usize {
+        let store = node.store();
+        mids.iter().filter(|m| store.channel_message_exists(m)).count()
+    }
+
+    /// R held `base` rows of #general (inside the 30-minute lookback, as T8's returns) and
+    /// was away while `missed` more arrived; then it opens the channel. Every ask R sent
+    /// O for #general from then on, oldest first, and the missed rows. `fresh` = R also
+    /// holds one row of its own whose lookback lies above every missed row (R-A2-1).
+    async fn back_from_away_with(o_tag: u8, r_tag: u8, base: usize, missed: usize, fresh: bool) -> (TestNode, TestNode, String, String, Vec<String>, Vec<HavenMessage>) {
+        let relay = MockRelay::new();
+        let mut o = spawn_node_with_friends(&relay, o_tag, o_tag, &[&master(r_tag)]).await;
+        let mut r = spawn_node_with_friends(&relay, r_tag, r_tag, &[&master(o_tag)]).await;
+        expect_dm_pair_ready(&relay, &o, &r, 25).await;
+        let sid = create_server_and_wait(&mut o, "Back From Away").await;
+        let general = general_channel_of(&sid);
+        let now = super::super::types::now_ms();
+        plant_at(&[&o, &r], o_tag, &sid, &general, base, "a2b", now - 8 * 60_000);
+        r.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+        assert!(expect_joined(&mut r, &sid, 20).await, "R joins");
+        assert!(r.store().channel_hole(&sid, &general).is_none(), "precondition: R holds #general whole");
+        // Past the join's own catch-up (RECENTLY_SYNCED is 8 s in tests).
+        for _ in 0..10 {
+            drain_events(&mut o);
+            drain_events(&mut r);
+            sleep_ms(1_000).await;
+        }
+        let missed = plant_at(&[&o], o_tag, &sid, &general, missed, "a2m", now - 7 * 60_000);
+        if fresh {
+            // The server is minutes old, so "weeks away" cannot be dated; a row of R's 30
+            // minutes ahead puts R's newest mark above the whole missed stretch instead.
+            plant_at(&[&r], r_tag, &sid, &general, 1, "a2f", now + 30 * 60_000);
+        }
+        let before = super::t2_history::asks(&r, &o, &general).await.len();
+        // An open right after a catch-up asks nothing (RECENTLY_SYNCED): opened again
+        // until the return's first ask goes out.
+        let mut opened_at = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        let landed = wait_until(90, async || {
+            drain_events(&mut o);
+            drain_events(&mut r);
+            if opened_at.elapsed() >= std::time::Duration::from_secs(6) && super::t2_history::asks(&r, &o, &general).await.len() == before {
+                r.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.clone(), channel_id: general.clone() }).await.unwrap();
+                opened_at = std::time::Instant::now();
+            }
+            held(&r, &missed) == missed.len() && r.store().channel_hole(&sid, &general).is_none()
+        })
+        .await;
+        assert!(landed, "R took {} of {} missed rows; hole {:?}", held(&r, &missed), missed.len(), r.store().channel_hole(&sid, &general));
+        let sent = super::t2_history::asks(&r, &o, &general).await.split_off(before);
+        (o, r, sid, general, missed, sent)
+    }
+
+    async fn back_from_away(o_tag: u8, r_tag: u8, base: usize, missed: usize) -> (TestNode, TestNode, String, String, Vec<String>, Vec<HavenMessage>) {
+        back_from_away_with(o_tag, r_tag, base, missed, false).await
+    }
+
+    fn is_newest_first(m: &HavenMessage) -> bool {
+        matches!(m, HavenMessage::ChannelSyncRequest { newest_first: true, .. })
+    }
+
+    fn is_next_ascending_page(m: &HavenMessage) -> bool {
+        matches!(m, HavenMessage::ChannelSyncRequest { newest_first: false, after_mid: Some(_), .. })
+    }
+
+    /// 2,500 missed rows: the catch-up's first page turns the channel, the newest page is
+    /// R's very next ask, no ascending page follows, the fill takes the rest top-down, and
+    /// R ends a whole holder again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a2_a_long_absence_takes_the_newest_page_next_and_fills_the_rest() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let (_o, r, sid, general, _missed, sent) = back_from_away(225, 226, 100, 2_500).await;
+        assert!(sent.len() >= 3, "asks: {sent:?}");
+        assert!(!is_newest_first(&sent[0]), "the return did not catch up first: {:?}", sent[0]);
+        assert!(
+            matches!(&sent[1], HavenMessage::ChannelSyncRequest { newest_first: true, until: None, .. }),
+            "the ask after the first page was not the newest page: {:?}",
+            sent[1]
+        );
+        assert!(!sent.iter().any(is_next_ascending_page), "an ascending next page went out after the turn");
+        assert!(sent[2..].iter().all(is_newest_first), "the fill was not top-down");
+        assert_eq!(r.store().channel_held_from(&sid, &general), None, "the filled member does not answer as a whole holder");
+    }
+
+    /// 1,500 missed rows: under the threshold the ascending catch-up stays, and R never
+    /// stops vouching for its history.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a2_a_short_absence_keeps_the_ascending_catch_up() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let (_o, _r, _sid, _general, _missed, sent) = back_from_away(227, 228, 100, 1_500).await;
+        assert!(!sent.iter().any(is_newest_first), "a short absence turned newest first: {sent:?}");
+        assert!(sent.iter().any(is_next_ascending_page), "precondition: the catch-up took more than one page");
+    }
+
+    /// A busy channel: 1,000 held rows inside the lookback plus 1,500 missed make a first
+    /// page of 2,500, yet R misses only 1,500: no turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a2_rows_the_lookback_serves_again_never_turn_a_busy_channel() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let (_o, _r, _sid, _general, _missed, sent) = back_from_away(238, 239, 1_000, 1_500).await;
+        assert!(!sent.iter().any(is_newest_first), "the lookback's own rows turned the channel: {sent:?}");
+    }
+
+    // e15-a2-fix: one fresh held row never hides the missed stretch (R-A2-1)
+    /// R holds one fresh row of its own when it comes back: the return still turns, and R
+    /// takes every missed row, not only the first page's, and ends a whole holder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+    async fn a2_one_fresh_row_still_takes_every_missed_row() {
+        let _g = test_guard();
+        let _tmp = setup();
+        let (_o, r, sid, general, _missed, sent) = back_from_away_with(240, 241, 100, 2_500, true).await;
+        assert!(sent.iter().any(is_newest_first), "the return never turned: {sent:?}");
+        assert_eq!(r.store().channel_held_from(&sid, &general), None, "the filled member does not answer as a whole holder");
+    }
+}
+
+// e15-sec260
+
+/// HOL-SEC-264, the build gate (DESIGN section 43): a 0.14.x owner admits a 0.14.x
+/// brand-new identity over the pace, which 0.15 members refuse in their fold, and commits
+/// its leaf.
+/// The group must not fork: the owner and the members stay on one epoch and read each
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_014_admission_over_the_pace_forks_no_group() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m1_t, m2_t, j_t) = (200u8, 201u8, 202u8, 203u8);
+    let o_master = tag_kp(o_t).peer_id();
+    crate::crdt::limits::fold_as_014(&o_master, true);
+    crate::crdt::limits::fold_as_014(&tag_kp(j_t).peer_id(), true);
+    crate::crdt::limits::set_pace_for_test(Some(3));
+    let others = [tag_kp(m1_t).peer_id(), tag_kp(m2_t).peer_id(), tag_kp(j_t).peer_id()];
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &others.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let mut m1 = spawn_node_with_friends(&relay, m1_t, m1_t, &[&o_master]).await;
+    let mut m2 = spawn_node_with_friends(&relay, m2_t, m2_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m1, 15).await;
+    expect_dm_pair_ready(&relay, &o, &m2, 15).await;
+    let server_id = create_server_and_wait(&mut o, "sec264 gate").await;
+    join_and_wait(&mut m1, &server_id).await;
+    join_and_wait(&mut m2, &server_id).await;
+    expect_mls_leaf(&o, &server_id, &m1.device_id, 20).await;
+    expect_mls_leaf(&o, &server_id, &m2.device_id, 20).await;
+
+    // The founder and two members are today's brand-new identities: the room is taken.
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+    join_and_wait(&mut j, &server_id).await;
+    expect_mls_leaf(&o, &server_id, &j.device_id, 30).await;
+    let j_master = tag_kp(j_t).peer_id();
+    assert!(o.raw_crdt_member_keys(&server_id).contains(&j_master), "the 0.14 owner admitted the joiner");
+    // RED with the pace in the fold (Dec 5: the add lapsed on both members, the owner one
+    // epoch ahead for good), so the fold leaves it to the answerer (`limits::FOLD_PACE`).
+    assert!(
+        wait_until(15, async || m1.raw_crdt_member_keys(&server_id).contains(&j_master)).await,
+        "a 0.15 member's fold refused the 0.14 owner's admission",
+    );
+
+    for n in [&m1, &m2] {
+        n.cmd_tx.send(NodeCommand::TestAgeHeldCommits { by: std::time::Duration::from_secs(3600) }).await.unwrap();
+    }
+    let one_epoch = wait_until(60, async || {
+        let ours = o.mls_epoch_state(&server_id).await;
+        ours.is_some() && ours == m1.mls_epoch_state(&server_id).await && ours == m2.mls_epoch_state(&server_id).await
+    })
+    .await;
+    hollow_log!(
+        "[SEC264-GATE] one_epoch={one_epoch} o={:?} m1={:?} m2={:?} held_m1={:?}",
+        o.mls_epoch_state(&server_id).await, m1.mls_epoch_state(&server_id).await,
+        m2.mls_epoch_state(&server_id).await, md_mls_held(&m1).await,
+    );
+    assert!(one_epoch, "the owner and the 0.15 members split over the paced admission");
+    drain_events(&mut o);
+    drain_events(&mut m1);
+    m1.cmd_tx.send(md_mls_post(&server_id, "from a 0.15 member", "sec264-gate-1")).await.unwrap();
+    assert!(md_mls_hears(&mut o, "from a 0.15 member").await, "the owner never read the member");
+    o.cmd_tx.send(md_mls_post(&server_id, "from the 0.14 owner", "sec264-gate-2")).await.unwrap();
+    assert!(md_mls_hears(&mut m1, "from the 0.14 owner").await, "the member never read the owner");
+    drop((o, m1, m2, j));
+}
+
+/// HOL-SEC-264, the owner's notice (DESIGN sections 44, 59): an ask over the pace makes the
+/// owner's device say so once a day; a member's Wait says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_only_the_owner_hears_that_joins_wait_once_a_day() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j_t) = (204u8, 205u8, 206u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let others = [tag_kp(m_t).peer_id(), tag_kp(j_t).peer_id()];
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &others.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let server_id = create_server_and_wait(&mut o, "sec264 notice").await;
+    join_and_wait(&mut m, &server_id).await;
+    // The founder and the member are today's brand-new identities: the room is taken.
+    crate::crdt::limits::set_pace_for_test(Some(2));
+    drain_events(&mut o);
+    drain_events(&mut m);
+    let j = spawn_node_with_friends(&relay, j_t, j_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+    j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
+    let waits = |e: &NetworkEvent| matches!(e, NetworkEvent::JoinsWaiting { server_id: s } if *s == server_id);
+    assert!(wait_event(&mut o, std::time::Duration::from_secs(20), waits).await, "the owner hears that a join waits");
+    assert!(!wait_event(&mut m, std::time::Duration::from_secs(3), waits).await, "a member's Wait says nothing");
+    assert!(!sec264_stash_holds(&m, &server_id, &tag_kp(j_t).peer_id()).await, "a member stepping aside keeps nothing of an ask over the pace");
+    j.cmd_tx.send(NodeCommand::RequestPendingJoinAgain { server_id: server_id.clone() }).await.unwrap();
+    assert!(!wait_event(&mut o, std::time::Duration::from_secs(8), waits).await, "once a day, not once an ask");
+    assert!(!j.raw_crdt_member_keys(&server_id).contains(&tag_kp(j_t).peer_id()), "the waiting joiner is not admitted");
+    drop((o, m, j));
+}
+
+/// HOL-SEC-264, the joiner's wait (DESIGN section 49): a joiner over the pace waits in
+/// silence, asks once more live when its wait runs out, then gives up. With the day's
+/// room free again, a member coming back (one folding as 0.14 does) reads the ring copy
+/// and admits nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_joiner_that_gives_up_while_waiting_is_never_admitted() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, x_t, j_t) = (207u8, 208u8, 209u8, 210u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let x_master = tag_kp(x_t).peer_id();
+    crate::crdt::limits::fold_as_014(&x_master, true);
+    let others = [tag_kp(m_t).peer_id(), x_master.clone()];
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &others.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    let mut x = spawn_node_with_friends(&relay, x_t, x_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    expect_dm_pair_ready(&relay, &o, &x, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 gives up").await;
+    join_and_wait(&mut m, &sid).await;
+    join_and_wait(&mut x, &sid).await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    // Three brand-new identities today: the room is taken. A 0.14 answerer never waits,
+    // so the old member is away while the joiner asks.
+    crate::crdt::limits::set_pace_for_test(Some(3));
+    crate::crdt::limits::set_join_wait_for_test(Some(4_000));
+    go_offline(&relay, &x, &sid).await;
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    let j_master = j.master_id.clone();
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: nobody answers a waiting ask, so it parks");
+    let first = pending_nonce_of(&j, &sid);
+    assert!(
+        wait_until(25, async || pending_nonce_of(&j, &sid) > first).await,
+        "the joiner never asked again when its wait ran out",
+    );
+    for n in [&o, &m] {
+        assert!(!n.raw_crdt_member_keys(&sid).contains(&j_master), "precondition: {} admitted a joiner over the pace", n.device_id);
+    }
+    let parked = ring_copies_of(&relay, &sid, &j.device_id).len();
+    j.cmd_tx.send(NodeCommand::DiscardPendingJoin { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || ring_copies_of(&relay, &sid, &j.device_id).len() > parked).await, "the give-up left no withdrawal in the ring");
+    drop(j);
+
+    // The day's room frees; the old member comes back and reads the ring.
+    crate::crdt::limits::set_pace_for_test(Some(10));
+    relay.set_online(&x.device_id, true);
+    assert!(
+        wait_until(30, async || t7w_ring_refusals(&relay, &sid, &x.device_id).iter().any(|r| r == super::sync_handler::JOIN_WITHDRAWN)).await,
+        "precondition: the returning member read the ring copy and refused the withdrawn ask",
+    );
+    sleep_ms(3000).await; // absence: an admission on its way
+    for n in [&o, &m, &x] {
+        assert!(!n.raw_crdt_member_keys(&sid).contains(&j_master), "{} admitted a joiner that gave up while waiting", n.device_id);
+    }
+    drop((o, m, x, relay));
+}
+
+async fn sec264_stash_holds(node: &TestNode, server_id: &str, master: &str) -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    node.cmd_tx
+        .send(NodeCommand::TestJoinStashHolds { server_id: server_id.to_string(), master: master.to_string(), reply: tx })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), rx).await.expect("the stash answers").unwrap()
+}
+
+/// HOL-SEC-264, the owner's notice (DESIGN 44): with the owner away, the member that
+/// answers a join over the pace waits in silence and tells its own user nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_member_answering_with_a_wait_raises_no_notice() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j1_t, j2_t) = (211u8, 212u8, 213u8, 214u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 member wait").await;
+    join_and_wait(&mut m, &sid).await;
+    go_offline(&relay, &o, &sid).await;
+
+    let mut j1 = spawn_node_with_friends(&relay, j1_t, j1_t, &[]).await;
+    join_and_wait(&mut j1, &sid).await;
+    assert!(m.raw_crdt_member_keys(&sid).contains(&j1.master_id), "precondition: the member answers while the owner is away");
+    // The founder, the member and the first joiner are today's brand-new identities.
+    crate::crdt::limits::set_pace_for_test(Some(3));
+    drain_events(&mut m);
+    let j2 = spawn_node_with_friends(&relay, j2_t, j2_t, &[]).await;
+    j2.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    let waits = |e: &NetworkEvent| matches!(e, NetworkEvent::JoinsWaiting { server_id: s } if *s == sid);
+    assert!(!wait_event(&mut m, std::time::Duration::from_secs(10), waits).await, "a member's Wait says nothing");
+    assert!(!m.raw_crdt_member_keys(&sid).contains(&j2.master_id), "precondition: the ask over the pace waits");
+    drop((o, m, j1, j2, relay));
+}
+
+/// HOL-SEC-264, a withdrawal meets the wait (DESIGN 49): a joiner over the pace gives up
+/// while a moderator is away; back with the day's room still taken, the moderator refuses
+/// the withdrawn ask in the ring, and nobody records the withdrawal, which costs nothing
+/// over the pace. A moderator could record it (it may kick the joiner), so its silence
+/// is the Wait arm's, not the kick rule's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_waiting_ask_with_a_noted_withdrawal_is_refused_and_resolved_but_not_recorded() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, x_t, j_t) = (215u8, 216u8, 217u8, 218u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let others = [tag_kp(m_t).peer_id(), tag_kp(x_t).peer_id()];
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &others.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    let mut x = spawn_node_with_friends(&relay, x_t, x_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    expect_dm_pair_ready(&relay, &o, &x, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 noted withdrawal").await;
+    join_and_wait(&mut m, &sid).await;
+    join_and_wait(&mut x, &sid).await;
+    let x_master = x.master_id.clone();
+    o.cmd_tx
+        .send(NodeCommand::ChangeRole { server_id: sid.clone(), peer_id: x_master.clone(), new_role: "moderator".to_string() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || x.server_state(&sid).is_some_and(|s| s.get_role(&x_master) == crate::crdt::operations::MemberRole::Moderator)).await,
+        "precondition: the returning member is a moderator",
+    );
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    crate::crdt::limits::set_pace_for_test(Some(3));
+    crate::crdt::limits::set_join_wait_for_test(Some(60_000));
+    go_offline(&relay, &x, &sid).await;
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    let j_master = j.master_id.clone();
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: nobody answers a waiting ask, so it parks");
+    let parked = ring_copies_of(&relay, &sid, &j.device_id).len();
+    j.cmd_tx.send(NodeCommand::DiscardPendingJoin { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || ring_copies_of(&relay, &sid, &j.device_id).len() > parked).await, "precondition: the withdrawal reached the ring");
+    drop(j);
+
+    relay.set_online(&x.device_id, true);
+    assert!(
+        wait_until(30, async || t7w_ring_refusals(&relay, &sid, &x.device_id).iter().any(|r| r == super::sync_handler::JOIN_WITHDRAWN)).await,
+        "the returning member never refused the withdrawn ask that waits",
+    );
+    // A barrier, not a sleep: the moderator's next op reaches everyone after any
+    // JoinWithdrawn it authored with the refusal.
+    x.cmd_tx
+        .send(NodeCommand::SetNickname { server_id: sid.clone(), peer_id: x_master.clone(), nickname: "barrier".to_string() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(15, async || [&o, &m, &x].iter().all(|n| n.server_nickname(&sid, &x_master) == "barrier")).await,
+        "precondition: the moderator's later op reached everyone",
+    );
+    for n in [&o, &m, &x] {
+        let state = n.server_state(&sid).expect("the server");
+        assert!(!state.stamps.withdrawn.contains_key(&j_master), "{} recorded a withdrawal over the pace", n.device_id);
+        assert!(!state.members.contains_key(&j_master), "{} admitted a joiner that gave up", n.device_id);
+    }
+    drop((o, m, x, relay));
+}
+
+/// The live join asks `device` sent while recorded: request boxes that are not ring copies.
+fn sec264_live_asks(relay: &MockRelay, server_id: &str, device: &str) -> usize {
+    let ring = ring_copies_of(relay, server_id, device);
+    relay
+        .recorded_frames(device)
+        .iter()
+        .filter_map(|f| serde_json::from_slice::<super::types::HavenMessage>(super::frame_auth::unchecked_body(f)).ok())
+        .filter(|m| match m {
+            super::types::HavenMessage::JoinSealed { eph, ct, n, door } => {
+                door.is_empty() && !ring.iter().any(|(rn, re, rc)| rn == n && re == eph && rc == ct)
+            }
+            _ => false,
+        })
+        .count()
+}
+
+/// HOL-SEC-264, the joiner's wait (DESIGN 49): a joiner waiting over the pace restarts and
+/// asks nothing live before its wait runs out, on reconnect or when the relay says it
+/// cannot see the members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_restarted_joiner_keeps_its_wait() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j_t) = (219u8, 220u8, 221u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 restart wait").await;
+    join_and_wait(&mut m, &sid).await;
+    crate::crdt::limits::set_pace_for_test(Some(2));
+    crate::crdt::limits::set_join_wait_for_test(Some(120_000));
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: nobody answers a waiting ask, so it parks");
+    let waiting = |j: &TestNode| {
+        j.store().load_pending_joins().unwrap().into_iter().find(|r| r.server_id == sid).is_some_and(|r| r.next_ask_at > super::types::now_ms())
+    };
+    assert!(wait_until(10, async || waiting(&j)).await, "precondition: the parked join waits");
+    relay.set_recording(&j.device_id, true);
+    let j = restart_node(&relay, j, j_t, j_t).await;
+    assert!(wait_until(15, async || relay.room_devices(&sid).contains(&j.device_id)).await, "precondition: the joiner is back in the room");
+    sleep_ms(4000).await; // absence: a live ask on reconnect, two batch ticks past the rejoin
+    assert_eq!(sec264_live_asks(&relay, &sid, &j.device_id), 0, "a restarted joiner asked live inside its wait");
+    assert!(waiting(&j), "the wait survives the restart");
+    drop((o, m, j, relay));
+}
+
+/// HOL-SEC-264, the queue's liveness (review L1): a joiner over the pace waits in silence,
+/// asks again when its wait runs out, and is admitted once the day's room frees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn rev260_a_waiting_joiner_is_admitted_when_the_window_frees() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j_t) = (222u8, 223u8, 224u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "rev260 queue").await;
+    join_and_wait(&mut m, &sid).await;
+    crate::crdt::limits::set_pace_for_test(Some(2));
+    crate::crdt::limits::set_join_wait_for_test(Some(4_000));
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    let j_master = j.master_id.clone();
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "precondition: nobody answers a waiting ask, so it parks");
+    let first = pending_nonce_of(&j, &sid);
+    assert!(wait_until(25, async || pending_nonce_of(&j, &sid) > first).await, "precondition: the joiner asked again when its wait ran out");
+    assert!(!o.raw_crdt_member_keys(&sid).contains(&j_master), "precondition: nobody admitted over the pace");
+    // The day's room frees.
+    crate::crdt::limits::set_pace_for_test(Some(10));
+    assert!(
+        wait_until(45, async || o.raw_crdt_member_keys(&sid).contains(&j_master) && m.raw_crdt_member_keys(&sid).contains(&j_master)).await,
+        "a waiting joiner was never admitted once the day's room freed",
+    );
+    assert!(wait_until(30, async || j.raw_crdt_member_keys(&sid).contains(&j_master)).await, "the joiner never completed its join");
+    drop((o, m, j, relay));
+}
+
+// e15-ar41b
+/// `ar41_server` with d1's post "ar41b-pre" (made while it counted), d1 retired by d2,
+/// and only then the owner's first checkpoint, which J and d2 both hold as their base.
+struct Ar41b {
+    w: W3c1Cut,
+    m_id: String,
+    d1_id: String,
+    general: String,
+    window: i64,
+    after: i64,
+    cp_ms: i64,
+}
+
+async fn ar41b_checkpointed(tags: [u8; 8]) -> Ar41b {
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag, k_tag] = tags;
+    let w = ar41_server([m_tag, d1_tag, d2_tag, r_tag, j_tag, jd_tag, jr_tag], k_tag).await;
+    let (m_id, d1_id) = (w.master.peer_id(), tag_kp(d1_tag).peer_id());
+    let (sid, general) = (w.server_id.clone(), general_channel_of(&w.server_id));
+    w3c1h_post(&w.d1, &[&w.j, &w.d2], &sid, &general, "ar41b-pre", &d1_id).await;
+    let before = super::types::now_ms();
+    ar41_retire(&w.d2, &w.j, &[&sid], &m_id, &d1_id).await;
+    let after = super::types::now_ms();
+    let held = async |n: &TestNode| n.live_server_state(&sid).await.and_then(|s| ar41_window(&s, &m_id, &d1_id));
+    assert!(wait_until(15, async || held(&w.j).await.is_some_and(|x| x >= before)).await, "the owner folds the retire's window");
+    let window = held(&w.j).await.expect("the retire's window");
+    let refuses = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.base.is_none() && !s.post_allowed(&m_id, Some(&d1_id), after + 1));
+    assert!(refuses(&w.j).await, "precondition: with no base the owner refuses the laptop's post dated past its window");
+
+    early_off(&tag_kp(j_tag).peer_id(), false);
+    let base_at = async |n: &TestNode| n.live_server_state(&sid).await.and_then(|s| s.base.as_ref().map(|b| (b.hash, b.hlc.physical_ms)));
+    assert!(
+        wait_until(90, async || base_at(&w.j).await.is_some() && base_at(&w.j).await == base_at(&w.d2).await).await,
+        "the owner's first checkpoint never reached the remover: J={:?} d2={:?}",
+        base_at(&w.j).await,
+        base_at(&w.d2).await,
+    );
+    let cp_ms = base_at(&w.j).await.map(|(_, ms)| ms as i64).expect("J's base");
+    assert!(cp_ms > after + 2, "precondition: the checkpoint is dated past the removal ({cp_ms} <= {after})");
+    Ar41b { w, m_id, d1_id, general, window, after, cp_ms }
+}
+
+/// `master`'s post `mid` dated `ts`, proven by device `dev_tag`, as a live envelope.
+fn ar41b_live_post(master: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, dev_tag: u8) -> super::types::MessageEnvelope {
+    let it = ar41_item(master, sid, cid, mid, ts, dev_tag);
+    let inner = super::types::ChannelMessagePayload {
+        sid: sid.into(), cid: cid.into(), text: it.t, ts, sig: it.sig, pk: it.pk, mid: Some(mid.into()),
+        reply_to: None, file_id: None, link_preview: None, order_us: it.order_us, album: None, dev: it.dev, blob_pin: None, msg_ext: None,
+    };
+    super::types::MessageEnvelope::ChannelMessage { inner: Box::new(inner) }
+}
+
+/// HOL-SEC-279: on a server founded under the cut, the owner's first checkpoint, taken
+/// after a retire, admits nothing the retired laptop dates past its window and before
+/// that checkpoint: not by the gate, not live, not by backfill, at the owner and at the
+/// remover. RED before the fix: rule 3 read the checkpoint's own clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_first_checkpoint_never_admits_a_retired_devices_posts_past_its_window() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag] = [131u8, 132, 133];
+    let Ar41b { w, m_id, d1_id, general, window, after, cp_ms } = ar41b_checkpointed([m_tag, d1_tag, d2_tag, 134, 135, 136, 137, 138]).await;
+    let W3c1Cut { relay: _relay, master, d1, d2, j, server_id: sid, _tmp } = w;
+    drop(d1);
+    let forged = after + 1;
+    let mut widened: Vec<String> = Vec::new();
+    for n in [&j, &d2] {
+        let s = n.live_server_state(&sid).await.expect("the server");
+        assert!(s.post_allowed(&m_id, Some(&d1_id), window), "{}: the retire's window still admits", n.device_id);
+        if s.post_allowed(&m_id, Some(&d1_id), forged) {
+            widened.push(format!("gate at {}", n.device_id));
+        }
+    }
+
+    // Live, carried by the counted sibling so the frame passes; the sibling's own post
+    // after it shows the laptop's was judged.
+    let text = |mid: &str| j.store().channel_message_exists(mid);
+    olm_envelope_as(&d2, &j, ar41b_live_post(&master, &sid, &general, "ar41b-live-old", forged, d1_tag)).await;
+    olm_envelope_as(&d2, &j, ar41b_live_post(&master, &sid, &general, "ar41b-live-sib", super::types::now_ms(), d2_tag)).await;
+    assert!(wait_until(15, async || text("ar41b-live-sib")).await, "a counted device's live post lands");
+    if text("ar41b-live-old") {
+        widened.push("live".into());
+    }
+
+    // Backfill: a replica serving the laptop's post dated before the checkpoint.
+    let page = vec![ar41_item(&master, &sid, &general, "ar41b-bf-old", forged + 1, d1_tag), ar41_item(&master, &sid, &general, "ar41b-bf-sib", super::types::now_ms(), d2_tag)];
+    w3c1_backfill(&j, &d2, &sid, &general, page).await;
+    assert!(wait_until(15, async || text("ar41b-bf-sib")).await, "a counted device's post lands by backfill");
+    if text("ar41b-bf-old") {
+        widened.push("backfill".into());
+    }
+    assert!(widened.is_empty(), "the first checkpoint (clock {cp_ms}) admitted the retired laptop's posts dated {forged}, past its window {window}: {widened:?}");
+    drop((d2, j));
+}
+
+/// The retired laptop's post `mid` dated `ts`, planted on `n` as a 0.14 replica that
+/// took the first checkpoint's clock for the cut would have admitted it.
+fn ar41b_plant(n: &TestNode, master: &NativeKeypair, sid: &str, cid: &str, mid: &str, ts: i64, dev_tag: u8) {
+    let it = ar41_item(master, sid, cid, mid, ts, dev_tag);
+    let store = n.store();
+    let added = store
+        .insert_channel_message(sid, cid, &it.s, &it.t, false, ts, it.sig.as_deref(), it.pk.as_deref(), Some(mid), None, None, it.order_us, None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    assert_eq!(added, 1, "{} holds {mid}", n.device_id);
+    store.set_channel_post_proof(mid, it.dev.as_deref().expect("proof")).unwrap();
+}
+
+/// HOL-SEC-279 across versions: a 0.14 replica (d2 here) still admits and serves the
+/// retired laptop's post dated between its window and the first checkpoint; a 0.15
+/// replica (J) refuses it, so their channel copies differ by that post. J's catch-up
+/// from d2 is served the post, refuses it like any forged row, and stops asking: the
+/// difference settles instead of looping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41_a_catch_up_settles_on_a_post_only_an_old_replica_admits() {
+    let _g = test_guard();
+    let [m_tag, d1_tag, d2_tag] = [141u8, 142, 143];
+    let Ar41b { w, m_id: _, d1_id: _, general, window: _, after, cp_ms } = ar41b_checkpointed([m_tag, d1_tag, d2_tag, 144, 145, 146, 147, 148]).await;
+    let W3c1Cut { relay: _relay, master, d1, d2, j, server_id: sid, _tmp } = w;
+    drop(d1);
+    let (old, ctl) = ("ar41b-old-only", "ar41b-ctl");
+    ar41b_plant(&d2, &master, &sid, &general, old, after + 1, d1_tag);
+    ar41b_plant(&d2, &master, &sid, &general, ctl, super::types::now_ms(), d2_tag);
+    assert!(after + 1 < cp_ms && !j.store().channel_message_exists(old), "precondition: the copies differ by a post dated before the checkpoint");
+
+    let asks = async || t2_history::asks(&j, &d2, &general).await.len();
+    let catch_up = async || j.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.clone(), channel_id: general.clone() }).await.unwrap();
+    // One catch-up: the page carries both posts; the counted sibling's lands, the old one not.
+    let mut landed = false;
+    for _ in 0..3 {
+        catch_up().await;
+        landed = wait_until(10, async || j.store().channel_message_exists(ctl)).await;
+        if landed {
+            break;
+        }
+    }
+    assert!(landed, "J's catch-up from d2 never landed d2's page");
+    assert!(!j.store().channel_message_exists(old), "J took the post only a 0.14 replica admits");
+    // A refused row that looped would send the next ask within seconds of the page.
+    let settled_at = asks().await;
+    let kept_asking = wait_until(12, async || asks().await > settled_at + 1).await;
+    assert!(!kept_asking, "J kept asking d2 after the refused page: {settled_at} -> {}", asks().await);
+
+    // Again, the copies now differing by that post alone (the gap compare serves it).
+    let before = asks().await;
+    catch_up().await;
+    assert!(wait_until(10, async || asks().await > before).await, "precondition: J asked again");
+    let asked = asks().await;
+    let kept_asking = wait_until(12, async || asks().await > asked + 1).await;
+    assert!(!kept_asking, "J kept asking d2 after a second refused page: {asked} -> {}", asks().await);
+    assert!(!j.store().channel_message_exists(old), "J took the post on the second catch-up");
+    drop((d2, j));
+}
+
+/// HOL-SEC-279, the fail-closed branch (Session A's merge check): rule 3 admits nothing
+/// while a self-certifying server's founding op is not held, and it is the only path for
+/// posts from before 0.14 (no device proof). A member joining through the normal join path
+/// a self-certifying server founded before the cut (a legacy roster, no committing nonce),
+/// already cut by its owner's stamped checkpoint, holds the founding op and backfills the
+/// server's proof-less posts from before the cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn ar41b_a_joiner_of_a_server_founded_before_the_cut_holds_its_founding_op_and_its_old_posts() {
+    use crate::crdt::operations::CrdtPayload as P;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let [o_m, o_d, b_m, b_d, j_m, j_d] = [161u8, 162, 163, 164, 165, 166];
+    let (o_id, b_id, j_id) = (tag_kp(o_m).peer_id(), tag_kp(b_m).peer_id(), tag_kp(j_m).peer_id());
+    let mut o = spawn_node_full(&relay, o_m, o_d, &[&b_id, &j_id], Some(&[o_d])).await;
+    let b = spawn_node_full(&relay, b_m, b_d, &[&o_id], Some(&[b_d])).await;
+    let j = spawn_node_full(&relay, j_m, j_d, &[&o_id], Some(&[j_d])).await;
+    expect_dm_pair_ready(&relay, &o, &b, 15).await;
+    expect_dm_pair_ready(&relay, &o, &j, 15).await;
+
+    // A legacy roster has no recovery key, so the founding nonce commits to nothing.
+    let sid = create_server_and_wait(&mut o, "Before the cut").await;
+    let general = general_channel_of(&sid);
+    let founded_open = |s: &ServerState| {
+        crate::crdt::authority::founding_op(s)
+            .is_some_and(|op| matches!(&op.payload, P::ServerCreated { nonce, .. } if crate::crdt::authority::nonce_commitment(nonce).is_none()))
+    };
+    assert!(o.live_server_state(&sid).await.is_some_and(|s| !s.cut && founded_open(&s)), "precondition: a self-certifying server founded before the cut");
+    let join = async |n: &TestNode| {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+            .await
+            .unwrap();
+        let who = n.master_id.clone();
+        wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&who))).await
+    };
+    assert!(join(&b).await, "precondition: B joins");
+
+    // Posts from before 0.14: master-signed, no device proof, held by the owner.
+    let old: Vec<(&NativeKeypair, &str)> = vec![(&o.master_kp, "ar41b-013-owner"), (&b.master_kp, "ar41b-013-member")];
+    let mut dates = Vec::new();
+    for (master, mid) in &old {
+        let ts = super::types::now_ms();
+        let it = ar41_item(master, &sid, &general, mid, ts, 0);
+        let added = o.store().insert_channel_message(&sid, &general, &it.s, &it.t, false, ts, it.sig.as_deref(), it.pk.as_deref(), Some(mid), None, None, it.order_us, None, crate::storage::messages::RowV4::NONE).unwrap();
+        assert_eq!(added, 1, "precondition: the owner holds {mid}, with no proof");
+        dates.push(ts);
+    }
+
+    // The owner's first stamped checkpoint cuts the lineage; a member carries it back.
+    let s = o.live_server_state(&sid).await.expect("the owner's state");
+    let state = s.checkpoint_json(&o_id, &[], crate::crdt::hlc::wall_clock_ms()).expect("a checkpoint");
+    let cp = w3c1_device_op(&sid, &tag_kp(o_m), &tag_kp(o_d), P::ServerCheckpoint { state, covers: s.checkpoint_covers() }, 50);
+    carry_as(&b, &o, crdt_broadcast(&sid, &cp)).await;
+    let cut_on = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.cut && s.base.as_ref().is_some_and(|b| b.hash == cp.content_hash() && b.state.cp_stamped));
+    assert!(wait_until(15, async || cut_on(&o).await).await, "precondition: the owner's checkpoint is its base, the cut in force");
+    let cp_ms = i64::try_from(cp.hlc.physical_ms).unwrap();
+    assert!(dates.iter().all(|ts| *ts < cp_ms), "precondition: the old posts predate the cut");
+
+    assert!(join(&j).await, "J joins through the join path");
+    assert!(wait_until(30, async || cut_on(&j).await).await, "J holds the owner's checkpoint as its base");
+    let s = j.live_server_state(&sid).await.expect("J's state");
+    assert!(founded_open(&s), "J joined without the founding op, so rule 3 refuses every post from before 0.14");
+    for ((master, _), ts) in old.iter().zip(&dates) {
+        assert!(s.post_allowed(&master.peer_id(), None, *ts), "precondition: J's gate admits a proof-less post dated before the cut");
+    }
+    let held = || old.iter().all(|(_, mid)| j.store().channel_message_exists(mid));
+    let mut landed = false;
+    for _ in 0..3 {
+        if wait_until(10, async || held()).await {
+            landed = true;
+            break;
+        }
+        j.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.clone(), channel_id: general.clone() }).await.unwrap();
+    }
+    assert!(landed, "J never backfilled the posts from before the cut: {:?}", old.iter().map(|(_, m)| (*m, j.store().channel_message_exists(m))).collect::<Vec<_>>());
+    drop((o, b, j, global_tmp));
+}
+
+
+// e15a-a260-budget
+/// HOL-SEC-260: past the grant key cap the fold evicts a staff device's grant, and no
+/// keeper offers it again: the owner (who holds the change key) and the mod (who lost
+/// its grant) write no join lock op for longer than a grant round's gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn a260_grants_past_the_key_cap_never_churn() {
+    use crate::crdt::lock_state::MAX_GRANT_KEYS;
+    use crate::crdt::operations::CrdtPayload;
+    use std::collections::BTreeMap;
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, j, server_id) = owner_member_and_joiner(&relay, 232, 233, 234).await;
+    o.cmd_tx
+        .send(NodeCommand::ChangeRole { server_id: server_id.clone(), peer_id: m.master_id.clone(), new_role: "moderator".into() })
+        .await
+        .unwrap();
+    let m_device = relay.device_kp(&m.device_id);
+    let o_device = relay.device_kp(&o.device_id);
+    let m_key = super::join_lock::grant_key(&m.master_id, &m.device_id);
+    let tip = relay_tip(&relay, &server_id);
+    assert!(
+        wait_until(15, async || {
+            m.live_server_state(&server_id).await.is_some_and(|s| change_key_for(&server_id, &s, &tip, &m.master_kp, &m_device).is_some())
+        })
+        .await,
+        "precondition: the new mod is handed the change key",
+    );
+
+    // Grants filed under the mod for devices (of the gate's shape) that sort before its
+    // own: 256 of them, so with the owner's key the mod's own device ranks past the cap.
+    let lane = crate::crdt::hlc::lane_of(&o_device.peer_id());
+    let early = |i: u32| {
+        const B58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut id = String::from("1111");
+        let mut n = i as usize;
+        for _ in 0..4 {
+            id.push(B58[n % B58.len()] as char);
+            n /= B58.len();
+        }
+        format!("{id:z<52}")
+    };
+    for batch in 0..(MAX_GRANT_KEYS / 8) as u32 {
+        let grants: BTreeMap<String, String> = (0..8u32)
+            .map(|d| {
+                let i = batch * 8 + d;
+                (super::join_lock::grant_key(&m.master_id, &early(i)), format!("{:0>44}.{:0>64}", i, i))
+            })
+            .collect();
+        let mut op = forge_crdt_op(&server_id, &o.master_id, CrdtPayload::JoinLock { link: tip.clone(), door: None, grants }, 0, None);
+        op.hlc.counter = lane + crate::crdt::hlc::LANES * (batch + 1);
+        let pk = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, o.master_kp.public_key_protobuf());
+        op.sign(&o.master_kp, &pk);
+        op.sign_device(&o_device);
+        carry_as(&m, &o, crdt_broadcast(&server_id, &op)).await;
+        carry_as(&o, &m, crdt_broadcast(&server_id, &op)).await;
+    }
+    let settled = async |n: &TestNode| {
+        n.live_server_state(&server_id).await.is_some_and(|s| {
+            // The owner's own key sits in its own pool and, here, in the shared one too.
+            let keys: Vec<&str> = s.join_lock.grant_keys(&tip.change).collect();
+            keys.len() == MAX_GRANT_KEYS - 1 && !keys.contains(&m_key.as_str())
+        })
+    };
+    assert!(wait_until(20, async || settled(&o).await && settled(&m).await).await, "the fold keeps the cap and evicts the mod's own grant");
+
+    let lock_ops = async |n: &TestNode| {
+        n.live_server_state(&server_id).await.map_or(0, |s| s.op_log.iter().filter(|op| matches!(op.payload, CrdtPayload::JoinLock { .. })).count())
+    };
+    let before = (lock_ops(&o).await, lock_ops(&m).await);
+    sleep_ms(10_000).await; // absence: a grant round re-offering an evicted key comes every 8 s in tests
+    assert_eq!((lock_ops(&o).await, lock_ops(&m).await), before, "no keeper offered an evicted grant again");
+    assert!(settled(&o).await && settled(&m).await, "and the lock still holds the cap");
+    drop((o, m, j, relay));
+}
+
+// e15-sec300
+// HOL-SEC-300: a message id names its author. A post minted on 0.15 names its author and
+// context, so no member can take its place on another device; a different author's copy
+// of a held id, m1 or legacy, never reaches the screen or the store.
+
+const S300_DAY: i64 = 24 * 60 * 60 * 1000;
+
+fn s300_pk(kp: &NativeKeypair) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf())
+}
+
+/// What `kp` (a master) signs for a post under `mid`, as a modified app would: no id rule.
+fn s300_sign(kp: &NativeKeypair, msg_type: &str, context: &str, mid: &str, ts: i64, text: &str) -> (Option<String>, Option<String>) {
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ..Default::default() };
+    let payload = super::crypto_handler::message_signing_payload_v2(msg_type, context, &kp.peer_id(), ts, &x, text);
+    super::crypto_handler::sign_message(kp, &s300_pk(kp), &payload)
+}
+
+/// A channel post by `kp` (master and device alike) under `mid`, signed and proven.
+fn s300_channel_post(kp: &NativeKeypair, sid: &str, cid: &str, mid: &str, text: &str) -> super::types::MessageEnvelope {
+    let ts = super::types::now_ms();
+    let (sig, pk) = s300_sign(kp, "ch", &format!("{sid}:{cid}"), mid, ts, text);
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ..Default::default() };
+    let dev = super::post_proof::sign(kp, &super::post_proof::Version { sid, cid, sender: &kp.peer_id(), ts, edited_at: None, text, x: &x });
+    super::types::MessageEnvelope::ChannelMessage {
+        inner: Box::new(super::types::ChannelMessagePayload {
+            sid: sid.into(), cid: cid.into(), text: text.into(), ts, sig, pk, mid: Some(mid.into()),
+            reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev, blob_pin: None, msg_ext: None,
+        }),
+    }
+}
+
+/// A DM by `kp` to `recipient` (a master) under `mid`.
+fn s300_dm(kp: &NativeKeypair, recipient: &str, mid: &str, text: &str) -> super::types::MessageEnvelope {
+    let ts = super::types::now_ms();
+    let (sig, pk) = s300_sign(kp, "dm", recipient, mid, ts, text);
+    super::types::MessageEnvelope::DirectMessage {
+        inner: Box::new(super::types::DirectMessagePayload {
+            text: text.into(), ts, sig, pk, mid: Some(mid.into()), reply_to: None, file_id: None, link_preview: None,
+            convo: None, order_us: Some(ts * 1000), album: None, rd: None, blob_pin: None, msg_ext: None,
+        }),
+    }
+}
+
+async fn s300_post(node: &TestNode, sid: &str, cid: &str, mid: &str, text: &str) {
+    node.cmd_tx
+        .send(NodeCommand::SendChannelMessage {
+            server_id: sid.into(), channel_id: cid.into(), text: text.into(), message_id: mid.into(), reply_to_mid: None, link_preview: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// Whether `node` showed any message or change carrying `text` within `secs`.
+async fn s300_shown(node: &mut TestNode, secs: u64, text: &str) -> bool {
+    wait_event(node, std::time::Duration::from_secs(secs), |ev| match ev {
+        NetworkEvent::ChannelMessageReceived { text: t, .. }
+        | NetworkEvent::MessageReceived { text: t, .. }
+        | NetworkEvent::ChannelMessageEdited { new_text: t, .. }
+        | NetworkEvent::DmMessageEdited { new_text: t, .. } => t == text,
+        _ => false,
+    })
+    .await
+}
+
+fn s300_channel_text(node: &TestNode, mid: &str) -> Option<(String, String)> {
+    let s = node.store();
+    Some((s.get_channel_message_sender(mid)?, s.get_channel_message_sig_row(mid)?.text))
+}
+
+/// Ask `node` to catch up `cid` every two seconds until `held`: an ask inside the quiet
+/// a fresh join's catch-up leaves is not sent.
+async fn s300_sync_until(node: &TestNode, sid: &str, cid: &str, secs: u64, held: impl Fn(&TestNode) -> bool) -> bool {
+    let mut polls = 0u32;
+    wait_until(secs, async || {
+        if polls.is_multiple_of(8) {
+            let _ = node.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.into(), channel_id: cid.into() }).await;
+        }
+        polls += 1;
+        held(node)
+    })
+    .await
+}
+
+fn s300_env() -> crate::test_tmp::TestDir {
+    let tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    tmp
+}
+
+/// A FileHeader card under `mid` whose committed file id names `author`.
+fn s300_card(author: &str, sid: &str, cid: &str, mid: &str, name: &str) -> (String, super::types::MessageEnvelope) {
+    let sha = super::file_commit::sha256_hex(name.as_bytes());
+    let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author, mid, size: name.len() as u64, sha256: &sha, name, ext: "txt", vthumb: None,
+    });
+    let header: super::types::FileHeaderPayload = serde_json::from_value(serde_json::json!({
+        "fid": fid, "name": name, "ext": "txt", "mime": "text/plain", "size": name.len(), "chunks": 0,
+        "mid": mid, "sid": sid, "cid": cid, "ts": super::types::now_ms(), "author": author, "sha256": sha,
+    }))
+    .expect("header");
+    (fid, super::types::MessageEnvelope::FileHeader { inner: Box::new(header) })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_live_squat_is_refused_and_never_shown() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 231, 232, 233).await;
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+
+    // E posts under the id A's next post will carry, before V holds it: MLS and Olm.
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    drain_events(&mut v);
+    mls_envelope_as(&e, &sid, s300_channel_post(&e.master_kp, &sid, &general, &x, "squat by mls")).await;
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, &x, "squat by olm")).await;
+    let own = super::mid_commit::mint(&e.master_id, &ctx);
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, &own, "e's own post")).await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(&own)).await, "E's post under its own id lands (the path works)");
+    assert!(!s300_shown(&mut v, 2, "squat by mls").await, "never shown");
+    assert!(!v.store().channel_message_exists(&x), "nothing stored under A's id");
+
+    s300_post(&a, &sid, &general, &x, "the real post").await;
+    assert!(
+        wait_until(15, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the real post".into()))).await,
+        "A's own post takes its id",
+    );
+
+    // A legacy id V already holds: E's copy is refused live and never shown.
+    let legacy = "5300a11ce5300a11ce5300a11ce53000";
+    s300_post(&a, &sid, &general, legacy, "legacy real").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(legacy)).await);
+    drain_events(&mut v);
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, legacy, "legacy squat")).await;
+    mls_envelope_as(&e, &sid, s300_channel_post(&e.master_kp, &sid, &general, legacy, "legacy squat")).await;
+    assert!(!s300_shown(&mut v, 4, "legacy squat").await, "a different author's copy of a held id never reaches Dart");
+    assert_eq!(s300_channel_text(&v, legacy), Some((a.master_id.clone(), "legacy real".into())));
+
+    // A file card under A's post from E is refused; one under E's own post lands.
+    let (bad, header) = s300_card(&e.master_id, &sid, &general, &x, "e-card.txt");
+    olm_envelope_as(&e, &v, header).await;
+    let (good, header) = s300_card(&e.master_id, &sid, &general, &own, "e-own.txt");
+    olm_envelope_as(&e, &v, header).await;
+    assert!(wait_until(15, async || v.store().get_file_metadata(&good).ok().flatten().is_some()).await, "E's card under its own post lands");
+    assert!(v.store().get_file_metadata(&bad).ok().flatten().is_none(), "E's card never hangs under A's post");
+    drop((a, v, e, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_an_l2_refusal_emits_nothing() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 234, 235, 236).await;
+    let general = general_channel_of(&sid);
+    // A modified E signs under any id and V's signature check is passed for it: the store
+    // refuses alone, and nothing reaches Dart.
+    super::crypto_handler::skip_l1_id_check_for(&e.master_id);
+    let x = super::mid_commit::mint(&a.master_id, &format!("{sid}:{general}"));
+    drain_events(&mut v);
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, &x, "l2 channel squat")).await;
+    let fine = super::mid_commit::mint(&e.master_id, &v.master_id);
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &fine, "e's own dm")).await;
+    assert!(s300_shown(&mut v, 15, "e's own dm").await, "E's DM under its own id lands (the path works)");
+    assert!(!s300_shown(&mut v, 3, "l2 channel squat").await);
+    // The squat, then a marker on the same session: whatever the squat emits arrives first.
+    let dm_x = super::mid_commit::mint(&a.master_id, &v.master_id);
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &dm_x, "l2 dm squat")).await;
+    let marker = super::mid_commit::mint(&e.master_id, &v.master_id);
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &marker, "after the squat")).await;
+    let mut leaked = false;
+    let marker_seen = wait_event(&mut v, std::time::Duration::from_secs(15), |ev| match ev {
+        NetworkEvent::MessageReceived { text, .. } if text == "l2 dm squat" => {
+            leaked = true;
+            false
+        }
+        NetworkEvent::MessageReceived { text, .. } => text == "after the squat",
+        _ => false,
+    })
+    .await;
+    assert!(marker_seen, "the marker after the squat lands");
+    assert!(!leaked, "the DM arm shows nothing it refused");
+    assert!(!v.store().channel_message_exists(&x) && !v.store().dm_message_exists(&dm_x));
+    drop((a, v, e, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_backfilled_copy_of_a_held_legacy_id_is_refused_whole_in_a_channel() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 237, 238, 239).await;
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    let legacy = "5300bacf111ed5300bacf111ed530000";
+    s300_post(&a, &sid, &general, legacy, "legacy real").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(legacy) && e.store().channel_message_exists(legacy)).await);
+    // E's copy of the id becomes its own post, as a 0.14 E that took a squat would hold it,
+    // beside a post of its own V lacks.
+    let now = super::types::now_ms();
+    let (sig, pk) = s300_sign(&e.master_kp, "ch", &ctx, legacy, now - 60_000, "legacy squat");
+    e.store().conn_execute_for_test(&format!(
+        "UPDATE channel_messages SET sender_id = '{}', text = 'legacy squat', timestamp = {}, order_us = {}, signature = '{}', public_key = '{}' WHERE message_id = '{legacy}'",
+        e.master_id, now - 60_000, (now - 60_000) * 1000, sig.unwrap(), pk.unwrap(),
+    ));
+    let fresh = "5300f4e5400f4e5400f4e5400f4e540";
+    let (sig, pk) = s300_sign(&e.master_kp, "ch", &ctx, fresh, now, "e's newer post");
+    e.store()
+        .insert_channel_message(&sid, &general, &e.master_id, "e's newer post", true, now, sig.as_deref(), pk.as_deref(), Some(fresh), None, None, Some(now * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    drop(a);
+    drain_events(&mut v);
+    assert!(s300_sync_until(&v, &sid, &general, 40, |v| v.store().channel_message_exists(fresh)).await, "E's page landed");
+    assert!(!s300_shown(&mut v, 1, "legacy squat").await, "the refused copy emits nothing");
+    assert_eq!(s300_channel_text(&v, legacy), Some((super::resolver::resolve(&tag_kp(237).peer_id()), "legacy real".into())), "the held row is untouched");
+    drop((v, e, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_backfilled_copy_of_a_held_legacy_id_is_refused_whole_in_a_dm() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (v, e) = friend_pair(&relay, 240, 241).await;
+    let legacy = "5300d11ed5300d11ed5300d11ed53000";
+    dmc_send_dm(&v, &e.master_id, legacy, "legacy real dm").await;
+    assert!(wait_until(15, async || e.store().dm_message_exists(legacy)).await);
+    // E's copy turns into E's own message, beside a DM of E's that V lacks.
+    let now = super::types::now_ms();
+    let (sig, pk) = s300_sign(&e.master_kp, "dm", &v.master_id, legacy, now - 60_000, "legacy dm squat");
+    e.store().conn_execute_for_test(&format!(
+        "UPDATE messages SET is_mine = 1, text = 'legacy dm squat', timestamp = {}, order_us = {}, signature = '{}', public_key = '{}' WHERE message_id = '{legacy}'",
+        now - 60_000, (now - 60_000) * 1000, sig.unwrap(), pk.unwrap(),
+    ));
+    let fresh = "5300d4e5400d4e5400d4e5400d4e540";
+    let (sig, pk) = s300_sign(&e.master_kp, "dm", &v.master_id, fresh, now, "e's newer dm");
+    e.store()
+        .insert(&v.master_id, "e's newer dm", true, now, sig.as_deref(), pk.as_deref(), Some(fresh), None, None, Some(now * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let mut v = restart_node(&relay, v, 240, 240).await;
+    assert!(wait_until(30, async || v.store().dm_message_exists(fresh)).await, "E's page landed");
+    assert!(!s300_shown(&mut v, 1, "legacy dm squat").await, "the refused copy emits nothing");
+    let row = v.store().get_dm_message_sig_row(legacy).expect("held");
+    assert_eq!(row.text, "legacy real dm", "the held row is untouched");
+    assert_eq!(v.store().get_dm_message_is_mine(legacy), Some(true));
+    drop((v, e, relay));
+}
+
+/// Plant `stage` in V's database while it is down, as a 0.14 build that took a squat
+/// left it, and clear the sweep mark so this start sweeps.
+fn s300_plant_squat(sql: String) -> impl FnOnce(&str, &str) {
+    move |path: &str, pass: &str| {
+        let s = crate::storage::MessageStore::open(path, pass).expect("open V's store");
+        s.conn_execute_for_test(&sql);
+        s.conn_execute_for_test("DELETE FROM app_settings WHERE key = 'mid1_sweep_v1'");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_squat_landed_first_heals_to_the_real_post_by_sync() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v, e, sid) = three_member_server(&relay, 242, 243, 244).await;
+    drop(e);
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    // A's post X, then (on V) A's newer post 40 days on: V's per-sender mark and the
+    // 30-day digest both sit past X, so only the sweep's re-ask can bring it back. Posts
+    // must postdate the server (members only), so the newer one is dated ahead.
+    let old = super::types::now_ms();
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let (sig, pk) = s300_sign(&a.master_kp, "ch", &ctx, &x, old, "the real old post");
+    a.store()
+        .insert_channel_message(&sid, &general, &a.master_id, "the real old post", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let newer = old + 40 * S300_DAY;
+    let (nsig, npk) = s300_sign(&a.master_kp, "ch", &ctx, "5300e4e5400e4e5400e4e5400e4e540", newer, "newer");
+    let e_id = tag_kp(244).peer_id();
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{general}', '{e_id}', 'the squat', 0, {old}, '{x}');
+         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{general}', '{}', 'newer', 0, {newer}, {}, '{}', '{}', '5300e4e5400e4e5400e4e5400e4e540')",
+        a.master_id, newer * 1000, nsig.unwrap(), npk.unwrap(),
+    ));
+    let mut v = restart_node_with(&relay, v, 243, 243, plant).await;
+    assert!(
+        wait_until(40, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the real old post".into()))).await,
+        "V swept the squat and the re-ask brought A's post back: {:?}", s300_channel_text(&v, &x),
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("ch", &sid, &general).is_empty()).await, "the re-ask is answered");
+    assert!(!s300_shown(&mut v, 1, "the squat").await);
+    drop((a, v, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_squat_landed_first_heals_in_a_dm_too() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v) = friend_pair(&relay, 245, 246).await;
+    let old = super::types::now_ms() - 40 * S300_DAY;
+    let x = super::mid_commit::mint(&a.master_id, &v.master_id);
+    let (sig, pk) = s300_sign(&a.master_kp, "dm", &v.master_id, &x, old, "the real old dm");
+    a.store()
+        .insert_dm(&a.master_id, &v.master_id, "the real old dm", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    dmc_send_dm(&a, &v.master_id, "5300e4e5400e4e5400e4e5400e4e541", "newer dm").await;
+    assert!(wait_until(15, async || v.store().dm_message_exists("5300e4e5400e4e5400e4e5400e4e541")).await);
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id) VALUES ('{}', 'the dm squat', 1, {old}, '{x}')", a.master_id,
+    ));
+    let v = restart_node_with(&relay, v, 246, 246, plant).await;
+    assert!(
+        wait_until(40, async || {
+            v.store().get_dm_message_sig_row(&x).map(|r| r.text).as_deref() == Some("the real old dm")
+                && v.store().get_dm_message_is_mine(&x) == Some(false)
+        }).await,
+        "V swept the squat and the re-ask brought A's DM back",
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("dm", &a.master_id, "").is_empty()).await, "the re-ask is answered");
+    drop((a, v, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_live_refuses_a_new_legacy_id_once_interop_ends() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 247, 248, 249).await;
+    let general = general_channel_of(&sid);
+    let held = "5300c07e5300c07e5300c07e5300c070";
+    s300_post(&a, &sid, &general, held, "held before the cut").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(held)).await);
+    super::legacy_014::end_legacy_live_for(&v.master_id, true);
+    drain_events(&mut v);
+    let late = "5300c07e5300c07e5300c07e5300c071";
+    s300_post(&a, &sid, &general, late, "a 0.14 post after the cut").await;
+    let live = wait_event(&mut v, std::time::Duration::from_secs(4), |ev| {
+        matches!(ev, NetworkEvent::ChannelMessageReceived { message_id, .. } if message_id == late)
+    }).await;
+    assert!(!live, "a new legacy-id post is not taken live");
+    assert!(wait_until(30, async || v.store().channel_message_exists(late)).await, "it lands by the catch-up its refusal queued");
+    // An edit of a held legacy row still lands live; an m1 post lands live.
+    a.cmd_tx.send(NodeCommand::EditChannelMessage { server_id: sid.clone(), channel_id: general.clone(), message_id: held.into(), new_text: "edited after the cut".into() }).await.unwrap();
+    assert!(s300_shown(&mut v, 15, "edited after the cut").await, "a held legacy row's edit lands live");
+    let m1 = super::mid_commit::mint(&a.master_id, &format!("{sid}:{general}"));
+    s300_post(&a, &sid, &general, &m1, "an m1 post").await;
+    assert!(s300_shown(&mut v, 15, "an m1 post").await);
+    super::legacy_014::end_legacy_live_for(&v.master_id, false);
+    drop((a, v, e, relay));
+}
+
+/// DESIGN 2.3 D2: a sibling's DM file to a friend reaches our other device's card arm
+/// (the FileHeader names no conversation). Pinned so the card rule never refuses our own
+/// file there: the row and card land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_siblings_dm_file_to_a_friend_lands_on_the_sibling() {
+    let _g = test_guard();
+    let tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a1, a2, b) = siblings_and_friend(&relay, [250, 251, 252, 253, 254], &[]).await;
+    let a_master = tag_kp(250).peer_id();
+    let mid = super::mid_commit::mint(&a_master, &b.master_id);
+    let path = tmp.path().join("s300-sib.txt");
+    std::fs::write(&path, b"sibling file").unwrap();
+    let fid = dmc_send_dm_file(&a1, &b.master_id, &path, &mid).await;
+    assert!(wait_until(20, async || b.store().get_file_metadata(&fid).ok().flatten().is_some()).await, "the friend gets the card");
+    assert!(wait_until(20, async || a2.store().dm_message_exists(&mid)).await, "the sibling holds the row");
+    assert_eq!(a2.store().get_dm_message_peer(&mid).as_deref(), Some(b.master_id.as_str()), "filed under the friend");
+    assert_eq!(a2.store().get_dm_message_is_mine(&mid), Some(true));
+    let card = a2.store().get_file_metadata(&fid).ok().flatten();
+    assert!(card.is_some(), "the sibling keeps the card: our own DM card is never refused");
+    drop((a1, a2, b, relay));
+}
+
+/// A sibling's DM file card files under the friend it was sent to, where the row and
+/// the friend's media and sync read it, never under our own master (Saved messages).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_siblings_dm_card_files_under_the_friend() {
+    let _g = test_guard();
+    let tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a1, a2, b) = siblings_and_friend(&relay, [245, 246, 247, 248, 249], &[]).await;
+    let a_master = tag_kp(245).peer_id();
+    let mid = super::mid_commit::mint(&a_master, &b.master_id);
+    let path = tmp.path().join("s300-sib-card.txt");
+    std::fs::write(&path, b"sibling card").unwrap();
+    let fid = dmc_send_dm_file(&a1, &b.master_id, &path, &mid).await;
+    assert!(wait_until(20, async || a2.store().get_file_metadata(&fid).ok().flatten().is_some()).await, "the sibling gets the card");
+    let card = a2.store().get_file_metadata(&fid).ok().flatten().unwrap();
+    assert_eq!(card.context_type, "dm");
+    assert_eq!(card.context_id, b.master_id, "the card files under the friend, not our own master");
+    assert_eq!(card.message_id.as_deref(), Some(mid.as_str()));
+    drop((a1, a2, b, relay));
+}
+
+/// A channel row by `kp` under `mid`, signed as a modified app would and written past
+/// the store's id rule, as a 0.14 build that took a squat holds it.
+fn s300_plant_channel_squat(store: &crate::storage::MessageStore, kp: &NativeKeypair, sid: &str, cid: &str, ts: i64, mid: &str, text: &str) {
+    let (sig, pk) = s300_sign(kp, "ch", &format!("{sid}:{cid}"), mid, ts, text);
+    store.conn_execute_for_test(&format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{cid}', '{}', '{text}', 0, {ts}, {}, '{}', '{}', '{mid}')",
+        kp.peer_id(), ts * 1000, sig.unwrap(), pk.unwrap(),
+    ));
+}
+
+/// A DM FileHeader under `mid` whose committed file id names `author`, its bytes inlined
+/// as an offline image's are, so the push fetch writes its card.
+fn s300_inline_dm_card(author: &str, mid: &str, name: &str) -> (String, super::types::MessageEnvelope) {
+    use base64::Engine as _;
+    let bytes = name.as_bytes();
+    let sha = super::file_commit::sha256_hex(bytes);
+    let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author, mid, size: bytes.len() as u64, sha256: &sha, name, ext: "txt", vthumb: None,
+    });
+    let enc = crate::vault::pipeline::aes_encrypt(bytes).expect("encrypt");
+    let header: super::types::FileHeaderPayload = serde_json::from_value(serde_json::json!({
+        "fid": fid, "name": name, "ext": "txt", "mime": "text/plain", "size": bytes.len(), "chunks": 0,
+        "mid": mid, "ts": super::types::now_ms(), "author": author, "sha256": sha,
+        "inline_bytes": base64::engine::general_purpose::STANDARD.encode(&enc.ciphertext),
+        "aes_key": hex::encode(enc.key), "aes_nonce": hex::encode(enc.nonce),
+    }))
+    .expect("header");
+    (fid, super::types::MessageEnvelope::FileHeader { inner: Box::new(header) })
+}
+
+/// What `to`'s push fetch shows of every Olm frame `from` sent `to` from the `since`-th on.
+async fn s300_push_fetch_shows(relay: &MockRelay, from: &TestNode, to: &TestNode, fetch: &mut (OlmManager, CryptoStore), since: usize) -> Vec<String> {
+    let mut read = Vec::new();
+    for frame in olm_frames_for(relay, &from.device_id, to).into_iter().skip(since) {
+        let mut data = vec![0x06];
+        data.extend_from_slice(format!("{}\0{}\0", frame.room, from.device_id).as_bytes());
+        data.extend_from_slice(&frame.frame);
+        super::fetch::handle_binary_frame(
+            &data, &mut super::fetch::Wake::dm(&from.master_id), &mut fetch.0, &mut None, &mut Vec::new(), &fetch.1, &to.db_path, &to.passphrase,
+            &to.device_id, &to.master_id, &mut read,
+        );
+    }
+    assert!(fetch.1.flushed(std::time::Duration::from_secs(10)).await, "the push fetch's saves never finished");
+    read.into_iter().map(|d| d.text).collect()
+}
+
+/// D3 + K3: a squat that reaches a device only by its push fetch (the app away) is
+/// refused there too: no row, no banner, no card under another author's id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s300_a_pushed_squat_is_refused() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (e_tag, v_tag) = (196, 197);
+    relay.set_recording(&tag_kp(e_tag).peer_id(), true);
+    let (e, mut v) = friend_pair(&relay, e_tag, v_tag).await;
+    dm_read(&e, &mut v, "before").await;
+    // A, a friend of V's E has heard of: its DM ids for V are public values.
+    let a_master = tag_kp(198).peer_id();
+    let squat = super::mid_commit::mint(&a_master, &v.master_id);
+    let own = super::mid_commit::mint(&e.master_id, &v.master_id);
+    relay.hold_direct(&e.device_id, &v.device_id);
+    let mut fetch = push_fetch_of(&v);
+    let since = olm_frames_for(&relay, &e.device_id, &v).len();
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &squat, "pushed squat")).await;
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &own, "pushed own")).await;
+    let (bad, header) = s300_inline_dm_card(&e.master_id, &squat, "e-bad.txt");
+    olm_envelope_as(&e, &v, header).await;
+    let (good, header) = s300_inline_dm_card(&e.master_id, &own, "e-good.txt");
+    olm_envelope_as(&e, &v, header).await;
+    // L2 (review): a held LEGACY id has no rule an id can carry; E's copy of it is not the
+    // message V holds under it (A's DM), so it banners nothing and changes nothing.
+    let legacy = "0123456789abcdef0123456789abc301";
+    v.store().conn_execute_for_test(&format!(
+        "INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id) VALUES ('{a_master}', 'held legacy', 0, 1000, '{legacy}')",
+    ));
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, legacy, "pushed legacy copy")).await;
+    assert!(wait_until(15, async || olm_frames_for(&relay, &e.device_id, &v).len() >= since + 5).await, "E's five frames are held for V");
+    let shown = s300_push_fetch_shows(&relay, &e, &v, &mut fetch, since).await;
+    assert!(shown.iter().any(|t| t == "pushed own"), "E's DM under its own id banners (the path works): {shown:?}");
+    assert!(!shown.iter().any(|t| t == "pushed squat"), "the squat never banners");
+    assert!(!shown.iter().any(|t| t == "pushed legacy copy"), "E's copy of a held legacy id never banners");
+    let held = v.store().get_dm_message_sig_row(legacy).map(|r| r.text);
+    assert_eq!(held.as_deref(), Some("held legacy"), "the held legacy row is unchanged");
+    assert_eq!((v.store().get_dm_message_peer(legacy), v.store().get_dm_message_is_mine(legacy)), (Some(a_master.clone()), Some(false)));
+    assert!(v.store().dm_message_exists(&own));
+    assert!(!v.store().dm_message_exists(&squat), "nothing stored under A's id");
+    assert!(v.store().get_file_metadata(&good).ok().flatten().is_some(), "E's card under its own DM lands");
+    assert!(v.store().get_file_metadata(&bad).ok().flatten().is_none(), "E's card never hangs under A's id");
+    drop((fetch, e, v, relay));
+}
+
+/// C4: a windowed member scrolling past its window never sees, nor vouches for, a squat
+/// another holder serves in the peek page; the signature is the only gate there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s300_a_peeked_squat_is_never_shown() {
+    use super::history_peek::PeekDir;
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let tags = (199, 200, 201);
+    let mut t = e15_t5::t5_setup(&relay, tags, 60).await;
+    let o_master = tag_kp(tags.0).peer_id();
+    let squat = super::mid_commit::mint(&o_master, &format!("{}:{}", t.sid, t.cid));
+    let ts = t.old[30].0 + 1;
+    let x_kp = tag_kp(tags.2);
+    for n in [&t.o, &t.x] {
+        s300_plant_channel_squat(&n.store(), &x_kp, &t.sid, &t.cid, ts, &squat, "peeked squat");
+    }
+    drain_events(&mut t.m);
+    let page = e15_t5::t5_peek(&mut t, 1, PeekDir::Older, None).await;
+    let shown = e15_t5::ids(&page);
+    assert!(shown.contains(&t.old[30].1), "the rows around it show (the path works): {shown:?}");
+    assert!(!shown.contains(&squat), "a squat under the author's id never reaches Dart");
+    assert!(!t.m.store().channel_message_exists(&squat));
+    drop((t.o, t.x));
+}
+
+/// An m1 id names its context too: a DM under a channel post's id is refused, from a
+/// stranger to it and from the post's own author alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_dm_under_a_channel_id_is_refused() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, mut v, e, sid) = three_member_server(&relay, 202, 203, 204).await;
+    let general = general_channel_of(&sid);
+    let x = super::mid_commit::mint(&a.master_id, &format!("{sid}:{general}"));
+    drain_events(&mut v);
+    olm_envelope_as(&e, &v, s300_dm(&e.master_kp, &v.master_id, &x, "e's dm under a channel id")).await;
+    olm_envelope_as(&a, &v, s300_dm(&a.master_kp, &v.master_id, &x, "a's dm under its channel id")).await;
+    let fine = super::mid_commit::mint(&a.master_id, &v.master_id);
+    olm_envelope_as(&a, &v, s300_dm(&a.master_kp, &v.master_id, &fine, "a's own dm")).await;
+    assert!(s300_shown(&mut v, 15, "a's own dm").await, "A's DM under a DM id lands (the path works)");
+    assert!(!v.store().dm_message_exists(&x), "no DM under a channel post's id");
+    s300_post(&a, &sid, &general, &x, "the channel post").await;
+    assert!(
+        wait_until(15, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the channel post".into()))).await,
+        "A's channel post takes its id",
+    );
+    olm_envelope_as(&a, &v, s300_dm(&a.master_kp, &v.master_id, &x, "a's dm after the post")).await;
+    assert!(!s300_shown(&mut v, 3, "a's dm after the post").await);
+    assert!(!v.store().dm_message_exists(&x));
+    drop((a, v, e, relay));
+}
+
+/// The recent twin of the 40-day heal: inside the gap window the day digest alone brings
+/// the real post back, with no re-ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recent_squat_heals_by_the_digest() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let _no_reask = crate::storage::messages::no_reask_for_test();
+    let relay = MockRelay::new();
+    let (a, v, e, sid) = three_member_server(&relay, 205, 206, 207).await;
+    drop(e);
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    // A post both hold below X, so V vouches from under X and its day digest covers it.
+    let first = super::mid_commit::mint(&a.master_id, &ctx);
+    s300_post(&a, &sid, &general, &first, "an older post").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(&first)).await);
+    let first_ts: i64 = v.store().conn_for_test().query_row("SELECT timestamp FROM channel_messages WHERE message_id = ?1", [&first], |r| r.get(0)).unwrap();
+    let old = super::types::now_ms().max(first_ts + 1);
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let (sig, pk) = s300_sign(&a.master_kp, "ch", &ctx, &x, old, "the real recent post");
+    a.store()
+        .insert_channel_message(&sid, &general, &a.master_id, "the real recent post", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let newer = old + 2 * S300_DAY;
+    let newer_mid = "5300e4e5400e4e5400e4e5400e4e542";
+    let (nsig, npk) = s300_sign(&a.master_kp, "ch", &ctx, newer_mid, newer, "newer");
+    let e_id = tag_kp(207).peer_id();
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{general}', '{e_id}', 'the squat', 0, {old}, '{x}');
+         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{general}', '{}', 'newer', 0, {newer}, {}, '{}', '{}', '{newer_mid}')",
+        a.master_id, newer * 1000, nsig.unwrap(), npk.unwrap(),
+    ));
+    let v = restart_node_with(&relay, v, 206, 206, plant).await;
+    assert!(
+        wait_until(40, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the real recent post".into()))).await,
+        "V swept the squat and the day digest brought A's post back: {:?}", s300_channel_text(&v, &x),
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("ch", &sid, &general).is_empty()).await, "the post back settles the re-ask");
+    drop((a, v, relay));
+}
+
+/// 0.14 interop: an old app's legacy-id post still lands live, and an old holder serving
+/// a squat it took (its pages ascending, no nonce) is refused that item in one compare:
+/// the rest of its page lands and no ask loop follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_old_app_interop_both_ways() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (e, mut v, sid) = owner_and_member_on(&relay, 208, 209).await;
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    let a_master = tag_kp(210).peer_id();
+    super::legacy_014::act_as_old_app(&e.device_id, true);
+    let legacy_live = "5300a1d5300a1d5300a1d5300a1d530";
+    s300_post(&e, &sid, &general, legacy_live, "an old app's post").await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(legacy_live)).await, "a legacy id from an old app lands live");
+    let x = super::mid_commit::mint(&a_master, &ctx);
+    let now = super::types::now_ms();
+    s300_plant_channel_squat(&e.store(), &e.master_kp, &sid, &general, now, &x, "an old squat");
+    let fresh = "5300f4e5400f4e5400f4e5400f4e541";
+    let (sig, pk) = s300_sign(&e.master_kp, "ch", &ctx, fresh, now + 1, "e's newer post");
+    e.store()
+        .insert_channel_message(&sid, &general, &e.master_id, "e's newer post", true, now + 1, sig.as_deref(), pk.as_deref(), Some(fresh), None, None, Some((now + 1) * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    drain_events(&mut v);
+    assert!(s300_sync_until(&v, &sid, &general, 40, |v| v.store().channel_message_exists(fresh)).await, "the old holder's page landed");
+    assert!(!v.store().channel_message_exists(&x), "its squat did not");
+    let settled = t2_history::asks(&v, &e, &general).await.len();
+    // An absence: no further ask, over three catch-up ticks.
+    sleep_ms(6_000).await;
+    let later = t2_history::asks(&v, &e, &general).await.len();
+    assert!(later <= settled + 1, "the refused item drew an ask loop: {settled} then {later}");
+    assert!(!s300_shown(&mut v, 1, "an old squat").await);
+    super::legacy_014::act_as_old_app(&e.device_id, false);
+    drop((v, e, relay));
+}
+
+/// M3: no member's card under another author's m1 id lands on the MLS (K2) or Olm (K1)
+/// arm, so the author's own card is the only one under it and its vault relink lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s300_a_file_card_under_another_authors_id_is_refused_and_the_vault_relink_lands() {
+    let _g = test_guard();
+    let tmp = s300_env();
+    let relay = MockRelay::new();
+    let (mut a, v, e, sid) = three_member_server(&relay, 211, 212, 213).await;
+    assert!(quiet_agreed_group(&[&a, &v, &e], &sid, 60).await.is_some(), "the server group settles");
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let own = super::mid_commit::mint(&e.master_id, &ctx);
+    olm_envelope_as(&e, &v, s300_channel_post(&e.master_kp, &sid, &general, &own, "e's own post")).await;
+    assert!(wait_until(15, async || v.store().channel_message_exists(&own)).await);
+    let (bad_mls, header) = s300_card(&e.master_id, &sid, &general, &x, "e-mls.txt");
+    mls_envelope_as(&e, &sid, header).await;
+    let (bad_olm, header) = s300_card(&e.master_id, &sid, &general, &x, "e-olm.txt");
+    olm_envelope_as(&e, &v, header).await;
+    let (good_mls, header) = s300_card(&e.master_id, &sid, &general, &own, "e-own-mls.txt");
+    mls_envelope_as(&e, &sid, header).await;
+    assert!(wait_until(15, async || v.store().get_file_metadata(&good_mls).ok().flatten().is_some()).await, "E's MLS card under its own post lands (the arm works)");
+    let path = tmp.path().join("s300-a-file.txt");
+    std::fs::write(&path, b"a's own file").unwrap();
+    let fid = post_channel_file(&mut a, &sid, &general, &path, &x).await;
+    assert!(wait_until(20, async || v.store().get_file_metadata(&fid).ok().flatten().is_some()).await, "A's card lands");
+    assert!(v.store().get_file_metadata(&bad_mls).ok().flatten().is_none(), "K2: E's card never hangs under A's post");
+    assert!(v.store().get_file_metadata(&bad_olm).ok().flatten().is_none(), "K1: E's card never hangs under A's post");
+    let states: HashMap<String, ServerState> = [(sid.clone(), v.server_state(&sid).expect("V's state"))].into_iter().collect();
+    let content = "c".repeat(64);
+    let manifest = serde_json::to_string(&crate::vault::pipeline::VaultManifest {
+        content_id: content.clone(), encryption_key: "00".repeat(32), nonce: "00".repeat(12), original_size: 12,
+        k: 0, m: 0, shard_count: 0, file_name: "s300-a-file.txt".into(), mime_type: "text/plain".into(),
+        storage_tier: "standard".into(), created_at: 1, creator_peer_id: a.master_id.clone(), channel_id: general.clone(),
+        message_id: x.clone(), shard_hashes: Vec::new(),
+    })
+    .unwrap();
+    super::vault_ops::ingest_vault_manifest(&states, &a.device_id, &sid, &general, &manifest, &v.db_path, &v.passphrase);
+    assert_eq!(v.store().get_content_id_for_file(&fid).unwrap(), Some(content), "A's vault relink of its post lands");
+    drop((a, v, e, relay));
+}
+
+/// M1 (review): a squat is posted after the id it copies was seen, so it naturally
+/// carries a LATER date than the real post; the re-ask goes by id, never from that date.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev300_a_squat_dated_after_the_real_post_heals_by_sync() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v, e, sid) = three_member_server(&relay, 242, 243, 244).await;
+    drop(e);
+    let general = general_channel_of(&sid);
+    let ctx = format!("{sid}:{general}");
+    let old = super::types::now_ms();
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let (sig, pk) = s300_sign(&a.master_kp, "ch", &ctx, &x, old, "the real old post");
+    a.store()
+        .insert_channel_message(&sid, &general, &a.master_id, "the real old post", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let newer = old + 40 * S300_DAY;
+    let (nsig, npk) = s300_sign(&a.master_kp, "ch", &ctx, "5300e4e5400e4e5400e4e5400e4e540", newer, "newer");
+    let e_id = tag_kp(244).peer_id();
+    // E posted its squat a day before V's newest row, after A's post (it copied X once seen).
+    let squat_ts = newer - S300_DAY;
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{general}', '{e_id}', 'the squat', 0, {squat_ts}, '{x}');
+         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{general}', '{}', 'newer', 0, {newer}, {}, '{}', '{}', '5300e4e5400e4e5400e4e5400e4e540')",
+        a.master_id, newer * 1000, nsig.unwrap(), npk.unwrap(),
+    ));
+    // V's join left it a newcomer's hole; the re-ask must not open a RETURN hole (A2) or move it.
+    let hole = v.store().channel_hole(&sid, &general);
+    let mut v = restart_node_with(&relay, v, 243, 243, plant).await;
+    assert!(
+        wait_until(40, async || s300_channel_text(&v, &x) == Some((a.master_id.clone(), "the real old post".into()))).await,
+        "REV300: V swept the squat but the re-ask never brought A's post back: {:?}, waiting for {:?}",
+        s300_channel_text(&v, &x), v.store().mid_reask_waits("ch", &sid, &general),
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("ch", &sid, &general).is_empty()).await, "the re-ask is answered");
+    let after = v.store().channel_hole(&sid, &general);
+    assert!(after.as_ref().is_none_or(|h| !h.returned) && after == hole, "the re-ask moved the hole or opened a return hole: {hole:?} -> {after:?}");
+    assert!(!s300_shown(&mut v, 1, "the squat").await);
+    drop((a, v, relay));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev300_a_dm_squat_dated_after_the_real_dm_heals_by_sync() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v) = friend_pair(&relay, 245, 246).await;
+    let old = super::types::now_ms() - 40 * S300_DAY;
+    let x = super::mid_commit::mint(&a.master_id, &v.master_id);
+    let (sig, pk) = s300_sign(&a.master_kp, "dm", &v.master_id, &x, old, "the real old dm");
+    a.store()
+        .insert_dm(&a.master_id, &v.master_id, "the real old dm", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    dmc_send_dm(&a, &v.master_id, "5300e4e5400e4e5400e4e5400e4e541", "newer dm").await;
+    assert!(wait_until(15, async || v.store().dm_message_exists("5300e4e5400e4e5400e4e5400e4e541")).await);
+    // The squat carries the time it was posted.
+    let squat_ts = super::types::now_ms() - 60_000;
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id) VALUES ('{}', 'the dm squat', 1, {squat_ts}, '{x}')", a.master_id,
+    ));
+    let v = restart_node_with(&relay, v, 246, 246, plant).await;
+    assert!(
+        wait_until(40, async || {
+            v.store().get_dm_message_sig_row(&x).map(|r| r.text).as_deref() == Some("the real old dm")
+                && v.store().get_dm_message_is_mine(&x) == Some(false)
+        }).await,
+        "REV300: V swept the DM squat but the re-ask never brought A's DM back: {:?}, waiting for {:?}",
+        v.store().get_dm_message_sig_row(&x).map(|r| r.text), v.store().mid_reask_waits("dm", &a.master_id, ""),
+    );
+    assert!(wait_until(10, async || v.store().mid_reask_waits("dm", &a.master_id, "").is_empty()).await, "the re-ask is answered");
+    drop((a, v, relay));
+}
+
+/// L2 (review): C2, the push fetch's channel arm. A member's copy of a legacy id this
+/// device holds as another author's post banners nothing and leaves the held row as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s300_a_pushed_copy_of_a_held_legacy_id_is_refused_in_a_channel() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    const O_TAG: u8 = 247;
+    const J_TAG: u8 = 248;
+    let (o_master, j_master) = (tag_kp(O_TAG).peer_id(), tag_kp(J_TAG).peer_id());
+    let mut o = spawn_node_with_friends(&relay, O_TAG, O_TAG, &[&j_master]).await;
+    let mut j = spawn_node_with_friends(&relay, J_TAG, J_TAG, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 20).await;
+    let server_id = create_server_and_wait(&mut o, "Pushed Legacy").await;
+    let general = general_channel_of(&server_id);
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || j.mls_members(&server_id).await.len() == 2).await, "J joins the server's MLS group");
+    g13w3_post(&o, &server_id, &general, "0123456789abcdef0123456789abc310", "before").await;
+    assert!(g13w3_got_post(&mut j, "before").await);
+    // J's app is away; O posts under a legacy id J holds as its own post, and under a fresh one.
+    relay.set_online(&j.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&j.device_id)).await);
+    relay.set_recording(&o.device_id, true);
+    let (held, fresh) = ("0123456789abcdef0123456789abc311", "0123456789abcdef0123456789abc312");
+    g13w3_post(&o, &server_id, &general, held, "pushed legacy copy").await;
+    g13w3_post(&o, &server_id, &general, fresh, "pushed own").await;
+    let mls_frames = || {
+        relay
+            .recorded_frames(&o.device_id)
+            .into_iter()
+            .filter(|f| matches!(recorded_message(f), Ok(super::types::HavenMessage::MlsChannelMessage { server_id: s, .. }) if s == server_id))
+            .collect::<Vec<_>>()
+    };
+    assert!(wait_until(15, async || mls_frames().len() >= 2).await, "O never sent its posts");
+    let frames = mls_frames();
+    let (sid, cid, o_dev) = (server_id.clone(), general.clone(), o.device_id.clone());
+    let (j_dev, j_mst) = (j.device_id.clone(), j.master_id.clone());
+    let j = restart_node_with(&relay, j, J_TAG, J_TAG, |db_path, passphrase| {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let store = crate::storage::MessageStore::open(db_path, passphrase).unwrap();
+                store.conn_execute_for_test(&format!(
+                    "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{cid}', '{j_mst}', 'held legacy', 1, 1000, '{held}')",
+                ));
+                let mut olm = OlmManager::load(&store).unwrap().expect("J's Olm account");
+                let mut mls = crate::crypto::MlsManager::load_from(&store, std::slice::from_ref(&sid)).unwrap();
+                assert!(mls.is_some(), "precondition: J's fetch holds the group");
+                let crypto_store = CryptoStore::open(db_path.to_string(), passphrase.to_string()).unwrap();
+                let (mut posts, mut shown) = (Vec::new(), Vec::new());
+                let mut wake = super::fetch::Wake::channel(&sid);
+                for frame in &frames {
+                    let mut data = [&[0x08u8][..], format!("{sid}\0topic\0{o_dev}\0").as_bytes()].concat();
+                    data.extend_from_slice(frame);
+                    super::fetch::handle_binary_frame(
+                        &data, &mut wake, &mut olm, &mut mls, &mut posts, &crypto_store, db_path, passphrase, &j_dev, &j_mst, &mut shown,
+                    );
+                }
+                let texts: Vec<String> = shown.iter().map(|d| d.text.clone()).collect();
+                assert!(texts.iter().any(|t| t == "pushed own"), "O's post under its own id banners (the path works): {texts:?}");
+                assert!(!texts.iter().any(|t| t == "pushed legacy copy"), "O's copy of J's held legacy id never banners");
+                assert!(crypto_store.flushed(std::time::Duration::from_secs(10)).await);
+            })
+        });
+    })
+    .await;
+    let owner = j.store().get_channel_message_owner(held).expect("the held row");
+    assert_eq!((owner.sender_id.as_str(), j.store().get_channel_message_text(held).as_deref()), (j.master_id.as_str(), Some("held legacy")), "the held legacy row is unchanged");
+    drop((o, j, relay));
+}
+
+/// A squat may copy an id into ANOTHER channel of the server than the real post's: the
+/// re-ask goes to the channel the id names, the only one whose holders keep the post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_squat_copied_into_another_channel_heals() {
+    let _g = test_guard();
+    let _tmp = s300_env();
+    let relay = MockRelay::new();
+    let (a, v, e, sid) = three_member_server(&relay, 249, 250, 251).await;
+    drop(e);
+    let general = general_channel_of(&sid);
+    let second = crate::node::new_channel_id(&sid);
+    a.cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: second.clone(), name: "second".into(), category: None, channel_type: "text".into() })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || v.live_server_state(&sid).await.is_some_and(|s| s.channels.contains_key(&second))).await,
+        "precondition: V knows the second channel",
+    );
+    let ctx = format!("{sid}:{second}");
+    let old = super::types::now_ms();
+    let x = super::mid_commit::mint(&a.master_id, &ctx);
+    let (sig, pk) = s300_sign(&a.master_kp, "ch", &ctx, &x, old, "the real post in second");
+    a.store()
+        .insert_channel_message(&sid, &second, &a.master_id, "the real post in second", true, old, sig.as_deref(), pk.as_deref(), Some(&x), None, None, Some(old * 1000), None, crate::storage::messages::RowV4::NONE)
+        .unwrap();
+    let newer = old + 40 * S300_DAY;
+    let newer_mid = "5300e4e5400e4e5400e4e5400e4e543";
+    let (nsig, npk) = s300_sign(&a.master_kp, "ch", &ctx, newer_mid, newer, "newer");
+    let e_id = tag_kp(251).peer_id();
+    // E copied X into #general; V holds A's newer post in the second channel, past X.
+    let squat_ts = newer - S300_DAY;
+    let plant = s300_plant_squat(format!(
+        "INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, message_id) VALUES ('{sid}', '{general}', '{e_id}', 'the squat', 0, {squat_ts}, '{x}');
+         INSERT INTO channel_messages (server_id, channel_id, sender_id, text, is_mine, timestamp, order_us, signature, public_key, message_id) VALUES ('{sid}', '{second}', '{}', 'newer', 0, {newer}, {}, '{}', '{}', '{newer_mid}')",
+        a.master_id, newer * 1000, nsig.unwrap(), npk.unwrap(),
+    ));
+    let v = restart_node_with(&relay, v, 250, 250, plant).await;
+    let home = || v.store().get_channel_message_owner(&x).map(|o| (o.channel_id, v.store().get_channel_message_text(&x)));
+    assert!(
+        wait_until(40, async || home() == Some((second.clone(), Some("the real post in second".into())))).await,
+        "the squat was swept but A's post never came back to the channel it was posted in: {:?}; waiting in general {:?}, in second {:?}",
+        home(), v.store().mid_reask_waits("ch", &sid, &general), v.store().mid_reask_waits("ch", &sid, &second),
+    );
+    assert!(v.store().mid_reask_waits("ch", &sid, &general).is_empty(), "the squat's own channel is never asked");
+    drop((a, v, relay));
+}
+
+// e15-sec310
+/// HOL-SEC-310: a HEIF image sequence sent as a video, or as a motion photo's
+/// clip, leaves without the Exif and XMP items its movie's `meta` names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn fms310_a_sequence_sent_on_leaves_without_its_movies_items() {
+    use super::media_strip::fixtures::{bx, heic_with_gps, heif_sequence, ItemsIn, LOCATION, XMP_PACKET};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 199;
+    const B_MASTER: u8 = 200;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    let wait = std::time::Duration::from_secs(20);
+    let photo = [heic_with_gps(), bx(b"mpvd", &heif_sequence(ItemsIn::Top))].concat();
+    for (name, ext, original) in [("sequence.mp4", "mp4", heif_sequence(ItemsIn::Moov)), ("sequence.heic", "heic", photo)] {
+        assert!(original.windows(XMP_PACKET.len()).any(|w| w == XMP_PACKET), "precondition: {name} holds XMP");
+        let path = b.data_root.join("files").join(name);
+        super::at_rest::write_all(&path, &original).expect("kept at rest");
+        b.cmd_tx
+            .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+                peer_id: Some(a.master_id.clone()),
+                server_id: None,
+                channel_id: None,
+                file_path: path.to_str().unwrap().to_string(),
+                message_id: format!("seq-{name}"),
+                message_text: String::new(),
+                vthumb: None,
+                override_width: None,
+                override_height: None,
+                voice: false,
+                poster: None,
+                album: None,
+                read: None,
+            })))
+            .await
+            .unwrap();
+        let mut fid = None;
+        assert!(
+            wait_event(&mut a, wait, |ev| match ev {
+                NetworkEvent::FileHeaderReceived { file_id, file_name, .. } if file_name == name => {
+                    fid = Some(file_id.clone());
+                    true
+                }
+                _ => false,
+            })
+            .await,
+            "{name}: the header arrives"
+        );
+        let fid = fid.unwrap();
+        let mut stored = None;
+        assert!(
+            wait_event(&mut a, wait, |ev| match ev {
+                NetworkEvent::FileCompleted { file_id, disk_path } if *file_id == fid => {
+                    stored = Some(disk_path.clone());
+                    true
+                }
+                _ => false,
+            })
+            .await,
+            "{name}: the transfer completes"
+        );
+        let got = super::at_rest::read_all(std::path::Path::new(&stored.unwrap())).expect("receiver reads its copy");
+        for gone in [LOCATION, b"\0\0\0\x06Exif".as_slice(), b"<x:xmpmeta"] {
+            assert!(!got.windows(gone.len()).any(|w| w == gone), "{name}: the receiver holds {}", String::from_utf8_lossy(gone));
+        }
+        assert_eq!(got, super::media_strip::strip_for_send(ext, original).unwrap(), "{name}: the cleaned copy");
+    }
+}
+
+// e15-sec283
+/// HOL-SEC-283: a photo or video sent under a wrong name, no name, or a name
+/// the strip's lists do not hold leaves cleaned by what its bytes are; a file
+/// that is neither leaves as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn fms283_media_under_any_name_leaves_without_its_location() {
+    use super::media_strip::fixtures::{heic_with_gps, heif_sequence, jpeg_with_gps, mp4_with_location, ItemsIn, LOCATION};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    const A_MASTER: u8 = 201;
+    const B_MASTER: u8 = 202;
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(A_MASTER)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(B_MASTER)).peer_id();
+    let mut a = spawn_node_with_friends(&relay, A_MASTER, A_MASTER, &[&b_master]).await;
+    let mut b = spawn_node_with_friends(&relay, B_MASTER, B_MASTER, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+    drain_events(&mut a);
+    drain_events(&mut b);
+
+    let wait = std::time::Duration::from_secs(20);
+    let notes = b"plain notes +37.7749-122.4194".to_vec();
+    let files: [(&str, Vec<u8>, bool); 6] = [
+        ("photo.bin", heic_with_gps(), true),
+        ("clip", mp4_with_location(), true),
+        ("still.jfif", jpeg_with_gps(1), true),
+        ("burst.heics", heif_sequence(ItemsIn::Moov), true),
+        ("ride.insv", mp4_with_location(), true),
+        ("notes.qt", notes.clone(), false),
+    ];
+    for (name, original, media) in files {
+        assert!(original.windows(LOCATION.len()).any(|w| w == LOCATION), "precondition: {name} holds the location");
+        let path = b.data_root.join("files").join(name);
+        super::at_rest::write_all(&path, &original).expect("kept at rest");
+        b.cmd_tx
+            .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+                peer_id: Some(a.master_id.clone()),
+                server_id: None,
+                channel_id: None,
+                file_path: path.to_str().unwrap().to_string(),
+                message_id: format!("any-name-{name}"),
+                message_text: String::new(),
+                vthumb: None,
+                override_width: None,
+                override_height: None,
+                voice: false,
+                poster: None,
+                album: None,
+                read: None,
+            })))
+            .await
+            .unwrap();
+        let mut fid = None;
+        assert!(
+            wait_event(&mut a, wait, |ev| match ev {
+                NetworkEvent::FileHeaderReceived { file_id, file_name, .. } if file_name == name => {
+                    fid = Some(file_id.clone());
+                    true
+                }
+                _ => false,
+            })
+            .await,
+            "{name}: the header arrives"
+        );
+        let fid = fid.unwrap();
+        let mut stored = None;
+        assert!(
+            wait_event(&mut a, wait, |ev| match ev {
+                NetworkEvent::FileCompleted { file_id, disk_path } if *file_id == fid => {
+                    stored = Some(disk_path.clone());
+                    true
+                }
+                _ => false,
+            })
+            .await,
+            "{name}: the transfer completes"
+        );
+        let got = super::at_rest::read_all(std::path::Path::new(&stored.unwrap())).expect("receiver reads its copy");
+        if media {
+            for gone in [LOCATION, b"\0\0\0\x06Exif".as_slice(), b"<x:xmpmeta"] {
+                assert!(!got.windows(gone.len()).any(|w| w == gone), "{name}: the receiver holds {}", String::from_utf8_lossy(gone));
+            }
+            let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+            assert_eq!(got, super::media_strip::strip_for_send(&ext, original).unwrap(), "{name}: the cleaned copy");
+        } else {
+            assert_eq!(got, notes, "{name}: a file that is no photo or video keeps its bytes");
+        }
+    }
+}
+
+// e15-pace30
+
+/// A server we found is priced by its real room before its first frame (HOL-SEC-282):
+/// without the bound its posts cost the biggest server's (1,536 devices) until the 30 s
+/// tick, and a burst at creation held the owner's later frames, a join answer included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e15_pace30_a_founded_server_is_bounded_before_its_first_frame() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_on(&relay, 0xe1, 0xe2).await;
+    let sid = create_server_and_wait(&mut o, "Fresh").await;
+    // Both arrive whether or not the fix is in: the tick tells the bound within 30 s.
+    assert!(
+        wait_until(40, async || relay.room_bound_mark(&o.device_id, &sid).is_some()
+            && relay.first_command_mark(&o.device_id, "join", &sid).is_some()).await,
+        "no bound or no join for the new server",
+    );
+    let (bound_at, first) = relay.room_bound_mark(&o.device_id, &sid).unwrap();
+    let join_at = relay.first_command_mark(&o.device_id, "join", &sid).unwrap();
+    assert!(bound_at <= join_at, "the new room's join went out at {join_at}, its bound only at {bound_at}");
+    // The first one: a tick may follow it at once with the same formula.
+    assert_eq!(first, 2, "our identity as the one member, and our own device");
+    drop((o, global_tmp));
+}
+
+// e15-pace284
+
+impl MockRelay {
+    /// Forget the bound `dev` last told its pacer for `room`, as if it never had.
+    fn forget_bound(&self, dev: &str, room: &str) {
+        self.inner.lock().unwrap().room_bounds.remove(&(dev.to_string(), room.to_string()));
+    }
+}
+
+/// HOL-SEC-284: the relay charges a post for every device of the room that sees it,
+/// hidden ones too, and a co-member's roster never reaches the resolver. A member of two
+/// devices, its second one hidden and its links blind to the owner's pass, still counts as
+/// two (its MLS leaves), so the owner's bound covers what the relay counts; a reconnect
+/// tells the bound again before the tick; a server whose catch-up is not done is priced as
+/// the biggest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn e15_pace284_a_hidden_co_member_device_never_bounds_a_room_below_the_relay() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O: u8 = 231;
+    const M: u8 = 232;
+    const MB: u8 = 233;
+    const MC: u8 = 234;
+    let m_master = NativeKeypair::from_secret_bytes(&seed_bytes(M)).peer_id();
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(O)).peer_id();
+    let mut o = spawn_node_with_friends(&relay, O, O, &[&m_master]).await;
+    let mut mb = spawn_node_full(&relay, M, MB, &[&o_master], Some(&[MB, MC])).await;
+    let mut mc = spawn_node_full(&relay, M, MC, &[&o_master], Some(&[MB, MC])).await;
+    expect_siblings_ready(&relay, &mb, &mc, 15).await;
+    expect_dm_pair_ready(&relay, &o, &mb, 15).await;
+    let sid = create_server_and_wait(&mut o, "Hidden Siblings").await;
+    for node in [&mut mb, &mut mc] {
+        node.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    }
+    assert!(expect_joined(&mut mb, &sid, 20).await, "M joins");
+    assert!(
+        wait_until(30, async || {
+            let leaves = o.mls_members(&sid).await;
+            leaves.contains(&mb.device_id) && leaves.contains(&mc.device_id)
+        })
+        .await,
+        "both of M's devices hold a leaf, got {:?}",
+        o.mls_members(&sid).await
+    );
+    relay.set_background(&mc, true);
+    super::room_bounds::set_blind_for_test(&m_master, true);
+    let charged = || relay.room_devices(&sid).iter().filter(|d| **d != o.device_id && relay.sees_room(&sid, d)).count() as u32;
+    // Its two devices, the owner's one counted as a member, and the owner's own again.
+    let covers = async || relay.room_bound(&o.device_id, &sid).is_some_and(|b| b >= charged() && b >= 4);
+    let covered = wait_until(40, covers).await;
+    let seen = (relay.room_bound(&o.device_id, &sid), charged());
+    assert!(covered, "the owner bounds the room at {:?}, the relay charges {} devices", seen.0, seen.1);
+
+    // M leaves the relay first: a member's catch-up answer re-settles the server, and the
+    // reconnect's own catch-up landing after the unsettle below (slow under load) would hide
+    // the unsettled pricing from every tick.
+    relay.set_online(&mb.device_id, false);
+    relay.set_online(&mc.device_id, false);
+    // A fresh session tells every bound at once, before the tick (which sends only changes).
+    relay.forget_bound(&o.device_id, &sid);
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&o.device_id, true);
+    let retold = wait_until(5, async || relay.room_bound(&o.device_id, &sid).is_some()).await;
+
+    // The owner's catch-up starts over: until it is done the room is priced as unknown.
+    super::age_gate::unsettle(&o.store(), &sid);
+    // Two 30 s ticks: a loaded worker can run one late.
+    let unknown = wait_until(75, async || {
+        relay.room_bound(&o.device_id, &sid).is_some_and(|b| b >= super::relay_pace::UNKNOWN_SERVER_DEVICES)
+    })
+    .await;
+    super::room_bounds::set_blind_for_test(&m_master, false);
+    assert!(retold, "the reconnect told no bound for the server");
+    assert!(
+        unknown,
+        "an unsettled server stayed bounded at {:?} (settled again: {})",
+        relay.room_bound(&o.device_id, &sid),
+        super::age_gate::is_settled(&o.store(), &sid),
+    );
+    drop((o, mb, mc, global_tmp));
+}
+
+// v181-channel-voice
+
+/// Writes a recording where the app's recorder does (`<data root>/temp/voice_*.ogg`).
+fn v181_recording(root: &std::path::Path, tag: &str) -> (std::path::PathBuf, Vec<u8>) {
+    let temp = root.join("temp");
+    std::fs::create_dir_all(&temp).expect("temp dir");
+    let src = temp.join(format!("voice_1765000000000_{tag}.ogg"));
+    let contents: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(&src, &contents).expect("write the recording");
+    (src, contents)
+}
+
+/// `node` posts the recording at `src` in a channel the way the composer does: the
+/// send call, then the recorder's temp deleted once it returns.
+async fn v181_post_voice_note(node: &TestNode, server_id: &str, channel_id: &str, src: &std::path::Path, mid: &str) {
+    let read = super::file_handler::send_file_after_read(
+        &node.cmd_tx,
+        super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(server_id.to_string()),
+            channel_id: Some(channel_id.to_string()),
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: mid.to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: true,
+            poster: None,
+            album: None,
+            read: None,
+        },
+    )
+    .await
+    .expect("the send call");
+    assert!(read, "the send call returned before the node read the recording");
+    std::fs::remove_file(src).expect("the composer deletes the recorder's temp");
+}
+
+/// The sender's own copy of its voice note: (file id, contents read back).
+async fn v181_own_copy(node: &mut TestNode) -> (String, Vec<u8>) {
+    let mut own = None;
+    let mut failed = None;
+    wait_event(node, std::time::Duration::from_secs(10), |ev| match ev {
+        NetworkEvent::FileCompleted { file_id, disk_path } => {
+            own = Some((file_id.clone(), disk_path.clone()));
+            true
+        }
+        NetworkEvent::FileFailed { file_id, error } => {
+            failed = Some(format!("{file_id}: {error}"));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert!(failed.is_none(), "the sender's voice note failed: {failed:?}");
+    let (fid, path) = own.expect("the sender keeps its own copy of the voice note");
+    let bytes = super::at_rest::read_all(std::path::Path::new(&path)).expect("the sender reads its copy");
+    (fid, bytes)
+}
+
+/// Waits for `node` to complete `fid` and returns what it holds.
+async fn v181_received(node: &mut TestNode, fid: &str, secs: u64) -> Option<Vec<u8>> {
+    let mut got = None;
+    wait_event(node, std::time::Duration::from_secs(secs), |ev| match ev {
+        NetworkEvent::FileCompleted { file_id, disk_path } if file_id == fid => {
+            got = Some(disk_path.clone());
+            true
+        }
+        _ => false,
+    })
+    .await;
+    got.map(|p| super::at_rest::read_all(std::path::Path::new(&p)).expect("read the received voice note"))
+}
+
+/// Issue #181: the composer deletes the recorder's temp as soon as the send call
+/// returns, so that call must not return before the node has read the file. The
+/// sender keeps a playable copy and a member receives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn v181_a_channel_voice_note_is_kept_by_its_sender_and_reaches_a_member() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, mut m, x, server_id) = three_member_server(&relay, 181, 182, 183).await;
+    let general = general_channel_of(&server_id);
+    sleep_ms(1000).await;
+    drain_events(&mut o);
+    drain_events(&mut m);
+
+    let (src, contents) = v181_recording(global_tmp.path(), "small");
+    v181_post_voice_note(&o, &server_id, &general, &src, "v181-voice-1").await;
+    let (fid, own) = v181_own_copy(&mut o).await;
+    assert_eq!(own, contents, "the sender's copy plays the recording");
+    assert_eq!(v181_received(&mut m, &fid, 10).await.as_deref(), Some(&contents[..]), "a member receives the voice note");
+    drop(x);
+}
+
+/// Issue #181: on a server of six or more, files other than photos went to the vault
+/// alone and the sender kept no copy, so a voice note's bubble (which plays a file on
+/// disk and asks a holder for it) said "Waiting for a peer who has this file" to
+/// everyone, the sender included. Its sender now keeps it whole, as it keeps a photo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn v181_a_voice_note_on_a_server_of_six_is_kept_by_its_sender_and_pulled_by_a_member() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let tags: [u8; 6] = [184, 185, 186, 187, 188, 189];
+    let o_master = tag_kp(tags[0]).peer_id();
+    let friends: Vec<String> = tags[1..].iter().map(|t| tag_kp(*t).peer_id()).collect();
+    let friend_refs: Vec<&str> = friends.iter().map(String::as_str).collect();
+    let mut o = spawn_node_with_friends(&relay, tags[0], tags[0], &friend_refs).await;
+    let mut members = Vec::new();
+    for t in &tags[1..] {
+        members.push(spawn_node_with_friends(&relay, *t, *t, &[&o_master]).await);
+    }
+    for n in &members {
+        expect_dm_pair_ready(&relay, &o, n, 15).await;
+    }
+    let sid = create_server_and_wait(&mut o, "Six").await;
+    for n in &members {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+            .await
+            .unwrap();
+        let who = n.master_id.clone();
+        assert!(wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&who))).await, "precondition: {who} joined");
+    }
+    assert!(
+        wait_until(30, async || o.live_server_state(&sid).await.is_some_and(|s| s.members.len() >= 6)).await,
+        "precondition: the sender counts six members"
+    );
+    let mut m = members.remove(0);
+    expect_mls_leaf(&o, &sid, &m.device_id, 30).await;
+    expect_mls_leaf(&m, &sid, &o.device_id, 30).await;
+    let general = general_channel_of(&sid);
+    drain_events(&mut o);
+    drain_events(&mut m);
+
+    let (src, contents) = v181_recording(global_tmp.path(), "six");
+    v181_post_voice_note(&o, &sid, &general, &src, "v181-voice-6").await;
+    let (fid, own) = v181_own_copy(&mut o).await;
+    assert_eq!(own, contents, "the sender's copy plays the recording");
+
+    // The bubble's Download and the on-view sweep both ask the sender.
+    assert!(
+        wait_until(10, async || m.file_meta(&fid).is_some()).await,
+        "the member never got the voice note's card"
+    );
+    if m.file_meta(&fid).is_some_and(|f| f.completed_at.is_none()) {
+        m.cmd_tx
+            .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: o_master.clone(), chunks: Vec::new() })
+            .await
+            .unwrap();
+    }
+    let held = wait_until(15, async || {
+        m.file_meta(&fid)
+            .and_then(|f| f.disk_path)
+            .and_then(|p| super::at_rest::read_all(std::path::Path::new(&p)).ok())
+            .is_some_and(|b| b == contents)
+    })
+    .await;
+    assert!(held, "a member could not get the voice note from its sender");
+    drop((o, m, members, relay, global_tmp));
+}
+
+// v181-review-fixes
+
+/// #181 review F1: on a server of six or more, a non-image file posted in a RESTRICTED
+/// channel was neither vaulted (the vault refuses restricted channels) nor kept by its
+/// sender, so nobody could ever open it. Its sender keeps it now; members pull it only
+/// through the FileRequest arm's `channel_readable_by` gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn v181_a_restricted_channel_file_on_a_server_of_six_is_kept_by_its_sender() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let tags: [u8; 6] = [190, 191, 192, 193, 194, 195];
+    let o_master = tag_kp(tags[0]).peer_id();
+    let friends: Vec<String> = tags[1..].iter().map(|t| tag_kp(*t).peer_id()).collect();
+    let friend_refs: Vec<&str> = friends.iter().map(String::as_str).collect();
+    let mut o = spawn_node_with_friends(&relay, tags[0], tags[0], &friend_refs).await;
+    let mut members = Vec::new();
+    for t in &tags[1..] {
+        members.push(spawn_node_with_friends(&relay, *t, *t, &[&o_master]).await);
+    }
+    for n in &members {
+        expect_dm_pair_ready(&relay, &o, n, 15).await;
+    }
+    let sid = create_server_and_wait(&mut o, "Six").await;
+    for n in &members {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+            .await
+            .unwrap();
+        let who = n.master_id.clone();
+        assert!(wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&who))).await, "precondition: {who} joined");
+    }
+    assert!(
+        wait_until(30, async || o.live_server_state(&sid).await.is_some_and(|s| s.members.len() >= 6)).await,
+        "precondition: the sender counts six members"
+    );
+    drain_events(&mut o);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel {
+            server_id: sid.clone(),
+            channel_id: crate::node::new_channel_id(&sid),
+            name: "secret".to_string(),
+            category: None,
+            channel_type: "text".to_string(),
+        })
+        .await
+        .unwrap();
+    let mut cid = None;
+    assert!(wait_event(&mut o, std::time::Duration::from_secs(5), |ev| {
+        if let NetworkEvent::ChannelAdded { channel_id, name, .. } = ev {
+            if name == "secret" { cid = Some(channel_id.clone()); return true; }
+        }
+        false
+    }).await, "the channel");
+    let cid = cid.unwrap();
+    o.cmd_tx
+        .send(NodeCommand::SetChannelVisibility { server_id: sid.clone(), channel_id: cid.clone(), visibility: "admin".to_string() })
+        .await
+        .unwrap();
+    let subgroup = crate::crypto::subgroup_id(&sid, &cid);
+    expect_mls_leaf(&o, &subgroup, &o.device_id, 20).await;
+    assert!(
+        wait_until(10, async || o.live_server_state(&sid).await.is_some_and(|s| s.channel_uses_subgroup(&cid))).await,
+        "precondition: the channel is restricted"
+    );
+    drain_events(&mut o);
+
+    let temp = global_tmp.path().join("picked");
+    std::fs::create_dir_all(&temp).unwrap();
+    let src = temp.join("notes.txt");
+    let contents: Vec<u8> = (0..20_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    std::fs::write(&src, &contents).unwrap();
+    let read = super::file_handler::send_file_after_read(
+        &o.cmd_tx,
+        super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(sid.clone()),
+            channel_id: Some(cid.clone()),
+            file_path: src.to_str().unwrap().to_string(),
+            message_id: "v181-restricted".to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        },
+    )
+    .await
+    .expect("the send call");
+    assert!(read, "the send call returned before the node read the file");
+    let mut own = None;
+    wait_event(&mut o, std::time::Duration::from_secs(10), |ev| match ev {
+        NetworkEvent::FileCompleted { file_id, disk_path } => {
+            own = Some((file_id.clone(), disk_path.clone()));
+            true
+        }
+        _ => false,
+    })
+    .await;
+    assert!(own.is_some(), "the sender keeps no copy of a restricted channel's file on a server of six: nobody can ever open it");
+    drop((o, members, relay, global_tmp));
+}
+
+/// #181 review F5: a send whose file is missing ends the FFI wait at once, not after 15 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn v181_a_send_whose_file_is_missing_returns_at_once() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, _m, _x, sid) = three_member_server(&relay, 196, 197, 198).await;
+    let general = general_channel_of(&sid);
+    let started = std::time::Instant::now();
+    super::file_handler::send_file_after_read(
+        &o.cmd_tx,
+        super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(sid.clone()),
+            channel_id: Some(general),
+            file_path: global_tmp.path().join("temp/voice_1_gone.ogg").to_str().unwrap().to_string(),
+            message_id: "v181-missing".to_string(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: true,
+            poster: None,
+            album: None,
+            read: None,
+        },
+    )
+    .await
+    .expect("the send call");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "a failed read held the call {:?}", started.elapsed());
+}
+
+// b15-joinfix
+
+/// A friend pair and a server the first one owns.
+async fn joinfix_pair(relay: &MockRelay, o_tag: u8, j_tag: u8) -> (TestNode, TestNode, String) {
+    let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(o_tag)).peer_id();
+    let j_master = NativeKeypair::from_secret_bytes(&seed_bytes(j_tag)).peer_id();
+    let mut o = spawn_node_with_friends(relay, o_tag, o_tag, &[&j_master]).await;
+    sleep_ms(1500).await; // spawn stagger
+    let j = spawn_node_with_friends(relay, j_tag, j_tag, &[&o_master]).await;
+    expect_dm_pair_ready(relay, &o, &j, 15).await;
+    let server_id = create_server_and_wait(&mut o, "Joinfix").await;
+    (o, j, server_id)
+}
+
+fn joinfix_join(server_id: &str, nsfw_confirmed: bool) -> NodeCommand {
+    NodeCommand::JoinServer {
+        server_id: server_id.to_string(), twitch_proof_json: None, nsfw_confirmed, owner_pin: None, join_key: invite_key(server_id),
+    }
+}
+
+/// HOL-SEC-285: the owner's own word in its join answer settles a clean server before
+/// ServerJoined, so a closed phone lists it with the join, not after the catch-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_the_owners_answer_settles_a_clean_server_with_the_join() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (_o, mut j, server_id) = joinfix_pair(&relay, 199, 200).await;
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&server_id, false)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(15), |ev| matches!(
+            ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+        ))
+        .await,
+        "the join completes",
+    );
+    // Read at the event: a settle that waits for the Welcome and the catch-up comes later.
+    assert!(super::age_gate::is_settled(&j.store(), &server_id), "the owner's answer did not settle the server");
+    let state = j.server_state(&server_id).expect("held");
+    assert!(
+        !super::age_gate::hidden(&j.store(), super::age_gate::Platform::Ios, &server_id, &state),
+        "a closed phone hides a clean server its owner vouched for",
+    );
+}
+
+/// An 18+ server is never settled by the join answer: the owner says it is 18+, and a
+/// closed phone keeps it hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_an_18_plus_owners_answer_settles_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut j, server_id) = joinfix_pair(&relay, 201, 202).await;
+    o.cmd_tx
+        .send(NodeCommand::UpdateServerSetting { server_id: server_id.clone(), key: "is_nsfw".into(), value: "true".into() })
+        .await
+        .unwrap();
+    assert!(wait_until(10, async || o.live_server_state(&server_id).await.is_some_and(|s| s.is_nsfw())).await);
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&server_id, true)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(15), |ev| matches!(
+            ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+        ))
+        .await,
+        "a computer's consent joins",
+    );
+    assert!(!super::age_gate::is_settled(&j.store(), &server_id), "an 18+ owner's answer settled the server");
+    let state = j.server_state(&server_id).expect("held");
+    assert!(super::age_gate::hidden(&j.store(), super::age_gate::Platform::Ios, &server_id, &state));
+}
+
+/// A lone join's commit does not wait out the 2 s batch tick: each joiner after a first
+/// (which also waits for the relay's first roster answer) holds the group within 900 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_a_lone_join_is_welcomed_without_waiting_for_the_batch_tick() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let tags = [203u8, 204, 205, 206];
+    let masters: Vec<String> = tags.iter().map(|t| NativeKeypair::from_secret_bytes(&seed_bytes(*t)).peer_id()).collect();
+    let others: Vec<&str> = masters[1..].iter().map(String::as_str).collect();
+    let mut o = spawn_node_with_friends(&relay, tags[0], tags[0], &others).await;
+    let server_id = create_server_and_wait(&mut o, "Quick welcome").await;
+    let mut slow = Vec::new();
+    for tag in &tags[1..] {
+        sleep_ms(1500).await; // spawn stagger
+        let mut j = spawn_node_with_friends(&relay, *tag, *tag, &[&masters[0]]).await;
+        expect_dm_pair_ready(&relay, &o, &j, 15).await;
+        sleep_ms(2500).await; // the owner's tick is idle again
+        drain_events(&mut j);
+        j.cmd_tx.send(joinfix_join(&server_id, false)).await.unwrap();
+        assert!(
+            wait_event(&mut j, std::time::Duration::from_secs(15), |ev| matches!(
+                ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+            ))
+            .await,
+        );
+        let joined = std::time::Instant::now();
+        while j.mls_epoch(&server_id).await.is_none() && joined.elapsed() < std::time::Duration::from_secs(10) {
+            sleep_ms(20).await;
+        }
+        slow.push(joined.elapsed());
+    }
+    assert!(
+        slow[1..].iter().all(|d| *d < std::time::Duration::from_millis(900)),
+        "a lone join waited for the batch tick: {slow:?}",
+    );
+}
+
+/// Re-sending a friend request to someone already a friend keeps the friendship: the
+/// friend answers a repeat only once per connection, so a row put back to "Sent" stayed
+/// there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_a_request_to_an_accepted_friend_never_leaves_it_sent() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(207)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(208)).peer_id();
+    let a = spawn_node_with_friends(&relay, 207, 207, &[&b_master]).await;
+    sleep_ms(1500).await; // spawn stagger
+    let _b = spawn_node_with_friends(&relay, 208, 208, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &_b, 15).await;
+    let status = |a: &TestNode| a.store().get_friend_row(&b_master).ok().flatten().map(|(s, d, _)| (s, d));
+    assert_eq!(status(&a).map(|(s, _)| s).as_deref(), Some("accepted"), "precondition: friends");
+    for _ in 0..2 {
+        a.cmd_tx.send(NodeCommand::SendFriendRequest { peer_id: b_master.clone() }).await.unwrap();
+        sleep_ms(3000).await; // absence of a stuck row: any answer lands well inside this
+    }
+    assert_eq!(
+        status(&a).map(|(s, _)| s).as_deref(),
+        Some("accepted"),
+        "a repeated request left the friend as {:?}",
+        status(&a),
+    );
+}
+
+/// A parked join's answer may have waited at the relay past a flag set since: its owner's
+/// word settles nothing, and the server waits for a catch-up as before (HOL-SEC-285).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_a_parked_joins_answer_settles_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut j, server_id) = joinfix_pair(&relay, 210, 211).await;
+    relay.set_online(&o.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&o.device_id)).await);
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&server_id, false)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(20), |ev| matches!(
+            ev, NetworkEvent::ServerJoinParked { server_id: sid } if *sid == server_id
+        ))
+        .await,
+        "with the owner away the join parks",
+    );
+    relay.set_online(&o.device_id, true);
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(30), |ev| matches!(
+            ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+        ))
+        .await,
+        "the owner's return answers the parked join",
+    );
+    assert!(!super::age_gate::is_settled(&j.store(), &server_id), "a parked join's answer settled the server");
+}
+
+/// A stranger's join (an invite link, no friendship) is settled by the owner's word too:
+/// the join answer's own rosters place the owner's device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn joinfix_a_strangers_join_is_settled_by_the_owners_word() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 212, 212, &[]).await;
+    sleep_ms(1500).await; // spawn stagger
+    let mut j = spawn_node_with_friends(&relay, 213, 213, &[]).await;
+    let server_id = create_server_and_wait(&mut o, "Strangers").await;
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&server_id, false)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(20), |ev| matches!(
+            ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id
+        ))
+        .await,
+        "a stranger joins by the invite",
+    );
+    assert!(super::age_gate::is_settled(&j.store(), &server_id), "the owner's word did not settle a stranger's join");
+}
+
+// b15-joinfix-286
+
+/// The a16g floor shape (HOL-SEC-286): D1 checkpoints the server listing J, then admits
+/// K; the owner's phrase drops D1 (D2 kept, away), so at K the base steps back to D1's
+/// checkpoint, which lacks K, while the hold keeps K's seat. `k_dropped`: T falls before
+/// K's admission, so D2's settling (`hs286_settle`) drops K; else it keeps K.
+struct Hs286Floor {
+    relay: MockRelay,
+    master: NativeKeypair,
+    d2: TestNode,
+    j: TestNode,
+    k: TestNode,
+    sid: String,
+    t_ms: i64,
+    recovered: crate::identity::roster::Roster,
+    m_id: String,
+    d1_id: String,
+    d2_id: String,
+    k_tag: u8,
+    _tmp: crate::test_tmp::TestDir,
+}
+
+async fn hs286_floor(tags: [u8; 6], k_dropped: bool) -> Hs286Floor {
+    let [m_tag, d1_tag, d2_tag, r_tag, j_tag, k_tag] = tags;
+    let W3c1Cut { relay, master, d1, d2, j, server_id: sid, _tmp } = w3c1_cut_server_with([m_tag, d1_tag, d2_tag, r_tag, j_tag], None, false).await;
+    let m_id = master.peer_id();
+    let (j_master, k_master) = (j.master_id.clone(), tag_kp(k_tag).peer_id());
+    let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    // D2 away until the checkpoint lands, so D1 (the device the recovery drops) writes it.
+    relay.set_online(&d2.device_id, false);
+    assert!(
+        wait_until(60, async || j.live_server_state(&sid).await.is_some_and(|s| s.base.as_ref().is_some_and(|b| b.state.is_member(&j_master)))).await,
+        "precondition: D1's first checkpoint lists J",
+    );
+    relay.set_online(&d2.device_id, true);
+    let stored_max = || [&j, &d2].iter().filter_map(|n| n.store().op_seen_ms(&sid).ok()).flat_map(|m| m.into_values()).max().unwrap_or(0);
+    let mut t_ms = None;
+    if k_dropped {
+        // T before K's admission: D2 stores it only after T, so its settling drops K.
+        j.crdt_committed().await;
+        d2.crdt_committed().await;
+        let stored = stored_max();
+        assert!(wait_until(5, async || crate::crdt::hlc::wall_clock_ms() > stored + 50).await);
+        let t = crate::crdt::hlc::wall_clock_ms() as i64;
+        assert!(wait_until(5, async || crate::crdt::hlc::wall_clock_ms() as i64 > t + 50).await);
+        t_ms = Some(t);
+    }
+    relay.set_online(&j.device_id, false);
+    relay.set_online(&d2.device_id, false);
+    let k = spawn_node_with_friends(&relay, k_tag, k_tag, &[&m_id]).await;
+    a16g_expect_started(&relay, &k, &m_id).await;
+    k.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || k.live_server_state(&sid).await.is_some_and(|s| s.is_member(&k_master))).await, "precondition: K joined");
+    relay.set_online(&j.device_id, true);
+    relay.set_online(&d2.device_id, true);
+    let holds_both = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&j_master) && s.is_member(&k_master));
+    assert!(wait_until(40, async || holds_both(&j).await && holds_both(&k).await && holds_both(&d2).await).await, "precondition: J, K and D2 hold both members");
+    let t_ms = match t_ms {
+        Some(t) => t,
+        None => {
+            // T after every op stored so far and before the next.
+            for n in [&j, &k, &d2] {
+                n.crdt_committed().await;
+            }
+            let stored = stored_max().max(k.store().op_seen_ms(&sid).ok().into_iter().flat_map(|m| m.into_values()).max().unwrap_or(0));
+            assert!(wait_until(5, async || crate::crdt::hlc::wall_clock_ms() > stored + 50).await);
+            let t = crate::crdt::hlc::wall_clock_ms() as i64;
+            assert!(wait_until(5, async || crate::crdt::hlc::wall_clock_ms() as i64 > t + 50).await);
+            t
+        }
+    };
+    relay.set_online(&d2.device_id, false);
+    let roster = d2.store().load_roster(&m_id).ok().flatten().expect("the identity's roster");
+    relay.set_online(&d1.device_id, false);
+    drop(d1);
+    let recovered = {
+        let mut r = roster.clone();
+        r.add_phrase_statement(
+            &crate::identity::roster::r_pub_of(&tag_kp(r_tag)),
+            Some(crate::identity::roster::sign_recovery(&master, &tag_kp(r_tag), super::roster_book::now_ms(), std::slice::from_ref(&d2_id), false)),
+            None,
+        )
+        .expect("the phrase signs the recovery");
+        r
+    };
+    for n in [&j, &k] {
+        super::roster_book::merge_for_test(&n.store(), &recovered, &n.master_id, &n.device_id);
+    }
+    super::server_rosters::touched();
+    assert!(
+        wait_until(30, async || k.live_server_state(&sid).await.is_some_and(|s| s.in_recovery() && !s.is_member(&k_master))).await,
+        "precondition: K's base stepped back: {:?}",
+        f5lr_view(&k, &sid).await,
+    );
+    Hs286Floor { relay, master, d2, j, k, sid, t_ms, recovered, m_id, d1_id, d2_id, k_tag, _tmp }
+}
+
+/// D2 comes back and settles the recovery from its own records (8.3, in-app).
+async fn hs286_settle(w: &Hs286Floor) {
+    w.relay.set_online(&w.d2.device_id, true);
+    // The FFI's order (`api::roster::changed`): hold, save, then the command, so no tick
+    // folds D2's server under the new roster before the settling judges it.
+    assert!(super::authority_view::hold_own(&w.d2.store(), &w.m_id), "nothing held before this change");
+    super::roster_book::merge_for_test(&w.d2.store(), &w.recovered, &w.m_id, &w.d2_id);
+    super::roster_book::note_recovery_lost_since(&w.d2.store(), &w.recovered.base(), w.t_ms).unwrap();
+    w.d2.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: vec![w.d1_id.clone()] }).await.unwrap();
+    let j_master = w.j.master_id.clone();
+    let settled = async |n: &TestNode| n.live_server_state(&w.sid).await.is_some_and(|s| !s.in_recovery() && s.is_member(&j_master));
+    assert!(wait_until(60, async || settled(&w.j).await && settled(&w.d2).await).await, "the settling never reached J and D2");
+}
+
+/// DESIGN_286 15/C3: a member in a recovery hold its fold does not count rejoins the
+/// server's room when its app starts, so a direct the relay buffered for it while it was
+/// down (the owner's notice) is replayed to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_restoring_member_rejoins_the_server_room_at_start() {
+    let _g = test_guard();
+    let w = hs286_floor([11, 12, 13, 14, 15, 16], false).await;
+    let Hs286Floor { relay, master: _m, d2: _d2, j, k, sid, k_tag, _tmp, .. } = w;
+    let (k_dev, j_dev) = (k.device_id.clone(), j.device_id.clone());
+    let k = restart_node_with(&relay, k, k_tag, k_tag, |_, _| {
+        relay.send_direct_as(&sid, &j_dev, &k_dev, b"{\"hs286\":\"buffered\"}".to_vec());
+        assert_eq!(relay.buffered_in(&k_dev, &sid), 1, "precondition: the relay buffered the frame for the stopped K");
+    })
+    .await;
+    let k_master = k.master_id.clone();
+    assert!(
+        wait_until(20, async || k.live_server_state(&sid).await.is_some_and(|s| s.in_recovery() && !s.is_member(&k_master))).await,
+        "precondition: K's hold is still open after the restart: {:?}",
+        f5lr_view(&k, &sid).await,
+    );
+    assert!(wait_until(20, async || relay.room_devices(&sid).contains(&k_dev)).await, "a restarted K never rejoined the server room it holds");
+    assert!(wait_until(10, async || relay.buffered_in(&k_dev, &sid) == 0).await, "the frame buffered for K was never replayed");
+    drop((j, k, relay, _tmp));
+}
+
+/// TEST-ONLY switch of one HOL-SEC-286 path for `master`, off again on drop.
+struct Hs286Quiet(&'static std::sync::Mutex<Vec<String>>, String);
+
+impl Hs286Quiet {
+    fn asks(master: &str) -> Self {
+        super::settled_out::NO_ASKS.lock().unwrap_or_else(|e| e.into_inner()).push(master.to_string());
+        Self(&super::settled_out::NO_ASKS, master.to_string())
+    }
+    fn telling(master: &str) -> Self {
+        super::settled_out::NO_TELLING.lock().unwrap_or_else(|e| e.into_inner()).push(master.to_string());
+        Self(&super::settled_out::NO_TELLING, master.to_string())
+    }
+    fn answers(master: &str) -> Self {
+        super::settled_out::NO_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).push(master.to_string());
+        Self(&super::settled_out::NO_ANSWERS, master.to_string())
+    }
+}
+
+impl Drop for Hs286Quiet {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| *m != self.1);
+    }
+}
+
+/// Signed leave ops of `who` in `n`'s fold of `sid`.
+async fn hs286_leaves_of(n: &TestNode, sid: &str, who: &str) -> usize {
+    n.live_server_state(sid).await.map_or(0, |s| {
+        s.op_log
+            .iter()
+            .filter(|o| o.author == who && matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id, .. } if peer_id == who))
+            .count()
+    })
+}
+
+/// HOL-SEC-286: a member the settling keeps waits as Restoring (never told it may no
+/// longer be a member) and posts again once the settling reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_kept_member_goes_restoring_then_member() {
+    use super::sync_handler::OwnListing::{Member, Restoring};
+    let _g = test_guard();
+    let w = hs286_floor([21, 22, 23, 24, 25, 26], false).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring), "K, during its hold");
+    hs286_settle(&w).await;
+    let k_master = k.master_id.clone();
+    let general = general_channel_of(&sid);
+    assert!(
+        wait_until(60, async || k.live_server_state(&sid).await.is_some_and(|s| !s.in_recovery() && s.is_member(&k_master) && s.can_post_in_channel(&k_master, &general))).await,
+        "the settling that keeps K never reached it: {:?}",
+        f5lr_view(k, &sid).await,
+    );
+    assert!(wait_until(10, async || a16g_listing(k, &sid).await == Some(Member)).await, "K, kept, is listed as a member again");
+}
+
+/// HOL-SEC-286 + C5(b): a member the settling keeps that took Leave during the hold sends
+/// exactly ONE signed leave once its fold counts it, a restart in between: the leave
+/// waited hidden, and no seat is stranded at the members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_kept_member_sends_one_leave_once_counted() {
+    use super::sync_handler::OwnListing::Hidden;
+    let _g = test_guard();
+    let w = hs286_floor([31, 32, 33, 34, 35, 36], false).await;
+    let sid = w.sid.clone();
+    let k_master = w.k.master_id.clone();
+    w.k.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || a16g_listing(&w.k, &sid).await == Some(Hidden)).await, "a kept leave hides the server at once");
+    assert!(w.k.live_server_state(&sid).await.is_some(), "a kept leave keeps the state for the outcome");
+    let Hs286Floor { relay, master, d2, j, k, sid: _, t_ms, recovered, m_id, d1_id, d2_id, k_tag, _tmp } = w;
+    let k = restart_node(&relay, k, k_tag, k_tag).await;
+    assert!(wait_until(20, async || a16g_listing(&k, &sid).await == Some(Hidden)).await, "the kept leave outlived the restart");
+    assert_eq!(hs286_leaves_of(&j, &sid, &k_master).await, 0, "nothing was sent during the hold");
+    let w = Hs286Floor { relay, master, d2, j, k, sid: sid.clone(), t_ms, recovered, m_id, d1_id, d2_id, k_tag, _tmp };
+    hs286_settle(&w).await;
+    let gone = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| !s.is_member(&k_master));
+    assert!(wait_until(60, async || gone(&w.j).await && gone(&w.d2).await).await, "K's leave never reached J and D2: K's seat is stranded");
+    assert!(wait_until(20, async || w.k.live_server_state(&sid).await.is_none()).await, "K kept the server it left");
+    sleep_ms(1500).await; // ABSENCE: a second leave op the replay could send
+    assert_eq!(hs286_leaves_of(&w.j, &sid, &k_master).await, 1, "K sent its leave more than once");
+}
+
+/// HOL-SEC-286: a member the settling drops, online, hears it from the settler at once
+/// (its own asks off): Restoring, then listed held out with no composer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_dropped_member_online_gets_the_proactive_notice() {
+    use super::sync_handler::OwnListing::{HeldOut, Restoring};
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::asks(&tag_kp(46).peer_id());
+    let w = hs286_floor([41, 42, 43, 44, 45, 46], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring), "K, during its hold");
+    hs286_settle(&w).await;
+    let k_master = k.master_id.clone();
+    assert!(w.d2.live_server_state(&sid).await.is_some_and(|s| !s.is_member(&k_master)), "precondition: the settling dropped K");
+    assert!(wait_until(30, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "the settler's notice never reached K");
+    assert!(k.live_server_state(&sid).await.is_some_and(|s| s.in_recovery()), "the notice closes no hold");
+}
+
+/// HOL-SEC-286: a dropped member whose app was down when the settler told it gets the
+/// notice from the relay's buffer when it comes back (its own asks off).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_dropped_member_offline_learns_it_on_return() {
+    use super::sync_handler::OwnListing::{HeldOut, Restoring};
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::asks(&tag_kp(56).peer_id());
+    let w = hs286_floor([51, 52, 53, 54, 55, 56], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    w.relay.set_online(&k.device_id, false);
+    hs286_settle(&w).await;
+    assert!(!wait_until(5, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "precondition: K, away, heard nothing");
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring));
+    w.relay.set_online(&k.device_id, true);
+    assert!(wait_until(30, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "the buffered notice never reached K on its return");
+}
+
+/// HOL-SEC-286 + C5(a): the settler's notice is lost (it sends none), K took Leave (kept)
+/// and restarts: its ask brings the notice and K drops the server, sending nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_dropped_kept_leave_resolves_by_ask_after_restart() {
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::telling(&tag_kp(61).peer_id());
+    let w = hs286_floor([61, 62, 63, 64, 65, 66], true).await;
+    let sid = w.sid.clone();
+    let k_master = w.k.master_id.clone();
+    w.k.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || a16g_listing(&w.k, &sid).await == Some(super::sync_handler::OwnListing::Hidden)).await, "precondition: a kept leave");
+    hs286_settle(&w).await;
+    let Hs286Floor { relay, master: _m, d2, j, k, sid: _, k_tag, _tmp, .. } = w;
+    let k = restart_node(&relay, k, k_tag, k_tag).await;
+    assert!(wait_until(60, async || k.live_server_state(&sid).await.is_none()).await, "K's ask never brought the notice: the kept leave stays open");
+    sleep_ms(1500).await; // ABSENCE: a leave op K must never send
+    assert_eq!(hs286_leaves_of(&j, &sid, &k_master).await + hs286_leaves_of(&d2, &sid, &k_master).await, 0, "K, dropped, sent a leave op");
+    drop((relay, d2, j, k, _tmp));
+}
+
+/// HOL-SEC-286: a backgrounded owner device answers no ask; on screen again it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_hidden_owner_device_answers_nothing() {
+    use super::sync_handler::OwnListing::{HeldOut, Restoring};
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::telling(&tag_kp(71).peer_id());
+    let w = hs286_floor([71, 72, 73, 74, 75, 76], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    hs286_settle(&w).await;
+    w.relay.set_background(&w.d2, true);
+    assert!(!wait_until(12, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "a backgrounded owner device answered K's ask");
+    assert_eq!(a16g_listing(k, &sid).await, Some(Restoring));
+    w.relay.set_background(&w.d2, false);
+    assert!(wait_until(60, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "the owner device back on screen never answered");
+}
+
+/// HOL-SEC-286: notices from anyone but a counted owner device on the settling's line
+/// change nothing: J's device, an owner notice handed on by J, a stamp that never drops
+/// the hold's opener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_forged_wrong_signer_notices_change_nothing() {
+    use super::sync_handler::OwnListing::Restoring;
+    let _g = test_guard();
+    let (j_tag, k_tag, d1_tag, d2_tag) = (85u8, 86u8, 82u8, 83u8);
+    let _q1 = Hs286Quiet::asks(&tag_kp(k_tag).peer_id());
+    let _q2 = Hs286Quiet::telling(&tag_kp(81).peer_id());
+    let w = hs286_floor([81, d1_tag, d2_tag, 84, j_tag, k_tag], true).await;
+    let (j, k, sid) = (&w.j, &w.k, w.sid.clone());
+    let k_master = k.master_id.clone();
+    let stamp = |dropped: &str, by: u8| {
+        let mut st = crate::crdt::operations::SettleStamp { server: sid.clone(), parent: "cd".repeat(32), generation: 2, devices: vec![dropped.to_string()], t_ms: w.t_ms, sigs: Vec::new() };
+        st.sign(&tag_kp(by));
+        st
+    };
+    let notice = |dropped: &str, by: u8| super::settled_out::SettledOutNotice::signed(&sid, &k_master, &stamp(dropped, by), &"ab".repeat(32), &tag_kp(by), 1);
+    let send = |n: super::settled_out::SettledOutNotice| super::types::HavenMessage::SettledOut { notice: Box::new(n) };
+    w.relay.set_online(&w.d2.device_id, true);
+    carry_as(j, k, send(notice(&w.d1_id, j_tag))).await;
+    carry_as(j, k, send(notice(&w.d1_id, d2_tag))).await;
+    carry_as(&w.d2, k, send(notice(&w.d2_id, d2_tag))).await;
+    assert!(!wait_until(8, async || a16g_listing(k, &sid).await != Some(Restoring)).await, "a forged notice moved K's listing: {:?}", a16g_listing(k, &sid).await);
+    // Control: the same owner device, its stamp dropping the hold's opener.
+    carry_as(&w.d2, k, send(notice(&w.d1_id, d2_tag))).await;
+    assert!(
+        wait_until(20, async || a16g_listing(k, &sid).await == Some(super::sync_handler::OwnListing::HeldOut)).await,
+        "control: the owner device's notice binding K's hold never took",
+    );
+}
+
+/// HOL-SEC-286: an ask from someone the admission it carries does not name gets no
+/// answer: a real member's admission proves nothing for anyone else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_strangers_ask_is_never_answered() {
+    let _g = test_guard();
+    let _quiet = Hs286Quiet::telling(&tag_kp(91).peer_id());
+    let q2 = Hs286Quiet::asks(&tag_kp(96).peer_id());
+    let w = hs286_floor([91, 92, 93, 94, 95, 96], true).await;
+    let sid = w.sid.clone();
+    let d1_id = w.d1_id.clone();
+    let ask = w.k.live_server_state(&sid).await.and_then(|s| super::settled_out::ask_for(&s, &sid, &w.k.master_id, &|d| d == d1_id)).expect("K's ask");
+    hs286_settle(&w).await;
+    // J, whom no dropped admission names, hands on K's admission as its own ask.
+    let s = &w.j;
+    carry_as(s, &w.d2, ask.clone()).await;
+    let answered = async || w.d2.carried_to(&s.device_id).await.iter().any(|m| matches!(m, super::types::HavenMessage::SettledOut { .. }));
+    assert!(!wait_until(8, answered).await, "the owner device answered an ask from someone the admission does not name");
+    // Control: K's own ask loop is answered.
+    drop((q2, ask));
+    assert!(
+        wait_until(30, async || a16g_listing(&w.k, &sid).await == Some(super::sync_handler::OwnListing::HeldOut)).await,
+        "control: K's own ask was never answered",
+    );
+}
+
+/// HOL-SEC-286 (deviation 4, accepted residual): a lying owner device tells a kept member
+/// it was dropped. The notice closes no hold, but a Leave taken after it is resolved by
+/// it: the server drops at once and nothing is sent. When the true settling then keeps
+/// the member, its seat stays at the others (a ghost seat for someone who asked to
+/// leave); only an owner device on its own settled line can sign such a lie.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_leave_after_a_lying_notice_drops_at_once_and_sends_nothing() {
+    use super::sync_handler::OwnListing::HeldOut;
+    let _g = test_guard();
+    let d2_tag = 103u8;
+    let w = hs286_floor([101, 102, d2_tag, 104, 105, 106], false).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    let k_master = k.master_id.clone();
+    let mut st = crate::crdt::operations::SettleStamp { server: sid.clone(), parent: "cd".repeat(32), generation: 2, devices: vec![w.d1_id.clone()], t_ms: w.t_ms, sigs: Vec::new() };
+    st.sign(&tag_kp(d2_tag));
+    let lie = super::settled_out::SettledOutNotice::signed(&sid, &k_master, &st, &"ab".repeat(32), &tag_kp(d2_tag), 1);
+    // D2 is away for the settling it has not written yet: the lie reaches K first.
+    w.relay.set_online(&w.d2.device_id, true);
+    carry_as(&w.d2, k, super::types::HavenMessage::SettledOut { notice: Box::new(lie) }).await;
+    assert!(wait_until(20, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "precondition: K took the owner device's word");
+    assert!(k.live_server_state(&sid).await.is_some_and(|s| s.in_recovery()), "the lie closed K's hold");
+    k.cmd_tx.send(NodeCommand::LeaveServer { server_id: sid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || k.live_server_state(&sid).await.is_none()).await, "a Leave after a notice that applies drops the server at once");
+    hs286_settle(&w).await;
+    sleep_ms(1500).await; // ABSENCE: a leave op K must never send
+    assert_eq!(hs286_leaves_of(&w.j, &sid, &k_master).await + hs286_leaves_of(&w.d2, &sid, &k_master).await, 0, "K sent a leave op");
+    assert!(w.j.live_server_state(&sid).await.is_some_and(|s| s.is_member(&k_master)), "the residual: the settling that keeps K leaves its seat");
+}
+
+/// HOL-SEC-286 (session A, deviation 3): an ask whose admission an owner device proved
+/// that the settling never dropped (one retired long before, whatever its proof) gets no
+/// answer; the same ask with the admission the dropped device proved does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_an_admittee_of_a_long_retired_owner_device_gets_no_answer() {
+    use super::sync_handler::OwnListing::{HeldOut, Restoring};
+    let _g = test_guard();
+    let (m_tag, k_tag, retired_tag) = (121u8, 126u8, 127u8);
+    let _q1 = Hs286Quiet::telling(&tag_kp(m_tag).peer_id());
+    let _q2 = Hs286Quiet::asks(&tag_kp(k_tag).peer_id());
+    let w = hs286_floor([m_tag, 122, 123, 124, 125, k_tag], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    let d1_id = w.d1_id.clone();
+    let Some(super::types::HavenMessage::SettledAsk { server, devices, admission }) =
+        k.live_server_state(&sid).await.and_then(|s| super::settled_out::ask_for(&s, &sid, &k.master_id, &|d| d == d1_id))
+    else {
+        panic!("K's ask");
+    };
+    assert_eq!(admission.proven_device(), Some(d1_id.as_str()), "precondition: the dropped device admitted K");
+    hs286_settle(&w).await;
+    // The same admission, master-signed and proven by an owner device outside the stamp.
+    let retired = tag_kp(retired_tag);
+    let mut other = (*admission).clone();
+    let lanes = crate::crdt::hlc::LANES;
+    other.hlc.counter = other.hlc.counter - other.hlc.counter % lanes + crate::crdt::hlc::lane_of(&retired.peer_id());
+    other.sign(&w.master, &base64::Engine::encode(&base64::engine::general_purpose::STANDARD, w.master.public_key_protobuf()));
+    other.sign_device(&retired);
+    assert!(other.verify_author().is_ok() && other.proven_device() == Some(retired.peer_id().as_str()), "precondition: a well-signed admission");
+    let ask = |a: crate::crdt::operations::CrdtOp| super::types::HavenMessage::SettledAsk { server: server.clone(), devices: devices.clone(), admission: Box::new(a) };
+    carry_as_in(k, &w.d2, &sid, ask(other)).await;
+    // Hidden from each other, K and D2 key through the pinned room before the ask goes.
+    let (k_dev, d2_dev) = (k.device_id.clone(), w.d2.device_id.clone());
+    assert!(
+        wait_until(30, async || k.olm_session_id(&d2_dev).await.is_some() && w.d2.olm_session_id(&k_dev).await.is_some()).await,
+        "precondition: the ask's Olm session never formed",
+    );
+    assert!(!wait_until(8, async || a16g_listing(k, &sid).await != Some(Restoring)).await, "an admission proven outside the settling's stamp was answered");
+    // Control: the admission the dropped device proved, the same way.
+    carry_as_in(k, &w.d2, &sid, ask(*admission)).await;
+    assert!(wait_until(30, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "control: K's true ask was never answered");
+}
+
+/// HOL-SEC-286 (gap 2 of the build): with the owner device answering nothing, a dropped
+/// member's asks back off; the owner moving the join lock (a kick) brings the next ask
+/// within seconds instead of at the backed-off gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_lock_move_brings_the_next_ask_soon() {
+    let _g = test_guard();
+    let m_tag = 131u8;
+    let _q1 = Hs286Quiet::telling(&tag_kp(m_tag).peer_id());
+    let _q2 = Hs286Quiet::answers(&tag_kp(m_tag).peer_id());
+    let w = hs286_floor([m_tag, 132, 133, 134, 135, 136], true).await;
+    hs286_settle(&w).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    let d2_dev = w.d2.device_id.clone();
+    let asks = async || k.carried_to(&d2_dev).await.iter().filter(|m| matches!(m, super::types::HavenMessage::SettledAsk { .. })).count();
+    // ASK_FIRST is 3 s in tests: rounds at 3, 9, 21, 45, 93 s; after the fourth the gap is 48 s.
+    assert!(wait_until(120, async || asks().await >= 4).await, "precondition: K kept asking");
+    let before = asks().await;
+    let first = relay_tip(&w.relay, &sid);
+    w.d2.cmd_tx.send(NodeCommand::KickMember { server_id: sid.clone(), peer_id: w.j.master_id.clone() }).await.unwrap();
+    assert!(wait_until(20, async || relay_tip(&w.relay, &sid).n > first.n).await, "precondition: the kick moves the lock");
+    assert!(wait_until(30, async || asks().await > before).await, "the lock move never brought K's next ask before its backed-off gap");
+}
+
+/// HOL-SEC-286 (review R3): a peer resending the owner's roster as K already holds it is
+/// no news: K's asks keep their backed-off schedule instead of a round every few seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn hs286_a_repeated_owner_roster_does_not_speed_the_asks() {
+    let _g = test_guard();
+    let m_tag = 141u8;
+    let _q1 = Hs286Quiet::telling(&tag_kp(m_tag).peer_id());
+    let _q2 = Hs286Quiet::answers(&tag_kp(m_tag).peer_id());
+    let w = hs286_floor([m_tag, 142, 143, 144, 145, 146], true).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    let d2_dev = w.d2.device_id.clone();
+    let asks = async || k.carried_to(&d2_dev).await.iter().filter(|m| matches!(m, super::types::HavenMessage::SettledAsk { .. })).count();
+    // ASK_FIRST is 3 s in tests: rounds at 3, 9, 21, 45, 93 s; after the fourth the gap is 48 s.
+    assert!(wait_until(120, async || asks().await >= 4).await, "precondition: K kept asking");
+    let before = asks().await;
+    let held = super::roster_book::load(&k.store(), &w.m_id).expect("K holds the owner's roster");
+    let resend = serde_json::to_vec(&super::types::HavenMessage::RosterNotice { roster: held }).unwrap();
+    for _ in 0..15 {
+        w.relay.inject_direct(&sid, &w.j.device_id, &k.device_id, resend.clone());
+        sleep_ms(2000).await; // PACING: a resend every 2 s; the proof is that no ask follows
+    }
+    assert!(asks().await <= before + 1, "a resent owner roster kept K asking: {} asks in 30 s", asks().await - before);
+}
+
+// b-planned015
+/// `NodeCommand::UpdateProfile` naming us `name`, so a join ask carries our card.
+fn b15p_named(name: &str) -> NodeCommand {
+    NodeCommand::UpdateProfile {
+        display_name: name.to_string(),
+        status: String::new(),
+        about_me: String::new(),
+        avatar_bytes: None,
+        banner_bytes: None,
+        twitch_username: String::new(),
+        showcase_board: None,
+        showcase_assets: None,
+        avatar_frame: None,
+        avatar_anim: None,
+        banner_anim: None,
+        support_creds: None,
+        name_color: None,
+    }
+}
+
+/// `node`'s pending join row for `server_id`, if any.
+fn b15p_row(node: &TestNode, server_id: &str) -> Option<crate::storage::messages::PendingJoinRow> {
+    node.store().load_pending_joins().unwrap().into_iter().find(|r| r.server_id == server_id)
+}
+
+fn b15p_waits(server_id: &str) -> impl Fn(&NetworkEvent) -> bool + '_ {
+    move |e| matches!(e, NetworkEvent::JoinsWaiting { server_id: s } if s == server_id)
+}
+
+/// HOL-SEC-264 (DESIGN 49): with no withdrawal noted, a Wait sends nothing. The owner
+/// judges a live ask over the pace (its notice says it did) and the ask's parked copy
+/// lands in the ring; neither member replies to the joiner or resolves the ask in the
+/// ring, and the ask stays open. A member's Wait is silent by design, so only the owner's
+/// judgment is observed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a_wait_with_no_note_sends_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (o_t, m_t, j_t) = (241u8, 242u8, 243u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 silent wait").await;
+    join_and_wait(&mut m, &sid).await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    // The founder and the member are today's brand-new identities: the room is taken.
+    crate::crdt::limits::set_pace_for_test(Some(2));
+    crate::crdt::limits::set_join_wait_for_test(Some(600_000));
+    drain_events(&mut o);
+    // What the members wrote into the ring before the ask (M's own admission).
+    let (o_ring, m_ring) = (ring_copies_of(&relay, &sid, &o.device_id).len(), ring_copies_of(&relay, &sid, &m.device_id).len());
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(wait_event(&mut o, std::time::Duration::from_secs(20), b15p_waits(&sid)).await, "precondition: the owner judged the ask and met the pace");
+    assert!(expect_parked(&mut j, &sid).await, "precondition: nobody answers a waiting ask, so it parks");
+    assert!(wait_until(10, async || !ring_copies_of(&relay, &sid, &j.device_id).is_empty()).await, "precondition: the parked copy is in the ring");
+    let sent = |n: &TestNode, before: usize| {
+        (frames_addressed(&relay, &n.device_id, &j.device_id), ring_copies_of(&relay, &sid, &n.device_id).len() - before)
+    };
+    // ABSENCE: a reply or a resolution would follow the parked copy within a dispatch tick.
+    let answered = || sent(&o, o_ring) != (Vec::new(), 0) || sent(&m, m_ring) != (Vec::new(), 0);
+    assert!(!wait_until(5, async || answered()).await, "a member answered a waiting ask: {:?} / {:?}", sent(&o, o_ring), sent(&m, m_ring));
+    for (n, before) in [(&o, o_ring), (&m, m_ring)] {
+        assert_eq!(sent(n, before), (Vec::new(), 0), "{} replied to a waiting ask or resolved it in the ring", n.device_id);
+        assert!(!n.raw_crdt_member_keys(&sid).contains(&j.master_id), "{} admitted a joiner over the pace", n.device_id);
+    }
+    let row = b15p_row(&j, &sid).expect("the joiner's row");
+    assert_eq!((row.state.as_str(), row.reason.as_str()), ("pending", ""), "the waiting ask was answered");
+    drop((o, m, j, relay));
+}
+
+/// HOL-SEC-264, session A's condition 2: a member that may not answer produces no Wait.
+/// The owner backgrounded leaves a stranger's hidden live ask, sent to it directly, to
+/// members on screen; back
+/// from away while the relay has not ended the join ring's replay, it judges the parked
+/// copy only once the ring's wait runs out. Its notice is the only trace a Wait leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_hidden_or_returning_member_sends_no_wait_answer() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (o_t, m_t, j1_t, j2_t) = (244u8, 245u8, 246u8, 247u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    // One server per case: the owner's notice shows once a day per server.
+    let hidden = create_server_and_wait(&mut o, "sec264 hidden owner").await;
+    let back = create_server_and_wait(&mut o, "sec264 returning owner").await;
+    for sid in [&hidden, &back] {
+        join_and_wait(&mut m, sid).await;
+        assert!(wait_until(15, async || relay.topic_registered(sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    }
+    crate::crdt::limits::set_pace_for_test(Some(2));
+    crate::crdt::limits::set_join_wait_for_test(Some(600_000));
+
+    // The relay picks only members on screen for a hidden sender's broadcast, so the live
+    // ask that reaches a backgrounded member is a direct.
+    relay.set_background(&o, true);
+    drain_events(&mut o);
+    let j1 = spawn_node_with_friends(&relay, j1_t, j1_t, &[]).await;
+    relay.inject_direct(&hidden, &j1.device_id, &o.device_id, ask_sealed_to(&hidden, &j1, &relay_tip(&relay, &hidden)));
+    assert!(!wait_event(&mut o, std::time::Duration::from_secs(8), b15p_waits(&hidden)).await, "a backgrounded owner judged a hidden live ask");
+    assert!(join_answers_addressed(&relay, &o.device_id, &j1.device_id).is_empty(), "a backgrounded owner answered a hidden live ask");
+    relay.set_background(&o, false);
+
+    go_offline(&relay, &o, &back).await;
+    let mut j2 = spawn_node_with_friends(&relay, j2_t, j2_t, &[]).await;
+    j2.cmd_tx.send(join_cmd(&back)).await.unwrap();
+    assert!(expect_parked(&mut j2, &back).await, "precondition: J2 parks with the owner away");
+    expect_ring_parked_request(&relay, &back, &j2.device_id).await;
+    relay.withhold_catchup_end();
+    drain_events(&mut o);
+    relay.set_online(&o.device_id, true);
+    assert!(wait_until(15, async || relay.room_devices(&back).contains(&o.device_id)).await, "precondition: the owner is back in the room");
+    assert!(!wait_event(&mut o, std::time::Duration::from_secs(10), b15p_waits(&back)).await, "an owner back from away judged a parked ask before the ring's replay ended");
+    assert!(join_answers_addressed(&relay, &o.device_id, &j2.device_id).is_empty(), "an owner back from away answered a waiting ask");
+    assert!(
+        wait_event(&mut o, super::join_hold::RING_WAIT + std::time::Duration::from_secs(20), b15p_waits(&back)).await,
+        "the held ask was never judged once the ring's wait ran out",
+    );
+    for (n, j, sid) in [(&o, &j1, &hidden), (&o, &j2, &back), (&m, &j1, &hidden), (&m, &j2, &back)] {
+        assert!(!n.raw_crdt_member_keys(sid).contains(&j.master_id), "{} admitted a joiner over the pace", n.device_id);
+    }
+    drop((o, m, j1, j2, relay));
+}
+
+/// HOL-SEC-264 with HOL-SEC-192: an ask over the pace keeps nothing on a member, live or
+/// parked: no card, no roster, no stash entry. A joiner with room keeps both (the control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_over_pace_asks_leave_no_card_or_roster_on_members() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j1_t, j2_t) = (248u8, 249u8, 250u8, 251u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 keeps nothing").await;
+    join_and_wait(&mut m, &sid).await;
+    let kept = |n: &TestNode, master: &str| {
+        let store = n.store();
+        (store.load_signed_card(master).is_some(), store.load_roster(master).ok().flatten().is_some())
+    };
+
+    let mut j1 = spawn_node_with_friends(&relay, j1_t, j1_t, &[]).await;
+    j1.cmd_tx.send(b15p_named("Joiner one")).await.unwrap();
+    assert!(wait_until(10, async || super::profile_card::own_card(&j1.master_kp, &j1.db_path, &j1.passphrase).is_some()).await, "precondition: J1 has a card");
+    join_and_wait(&mut j1, &sid).await;
+    let j1_master = j1.master_id.clone();
+    for n in [&o, &m] {
+        assert!(wait_until(20, async || kept(n, &j1_master) == (true, true)).await, "control: {} kept no card or roster of an admitted joiner: {:?}", n.device_id, kept(n, &j1_master));
+    }
+
+    // The founder, the member and J1 are today's brand-new identities: the room is taken.
+    crate::crdt::limits::set_pace_for_test(Some(3));
+    crate::crdt::limits::set_join_wait_for_test(Some(600_000));
+    drain_events(&mut o);
+    let mut j2 = spawn_node_with_friends(&relay, j2_t, j2_t, &[]).await;
+    j2.cmd_tx.send(b15p_named("Joiner two")).await.unwrap();
+    assert!(wait_until(10, async || super::profile_card::own_card(&j2.master_kp, &j2.db_path, &j2.passphrase).is_some()).await, "precondition: J2 has a card");
+    j2.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(wait_event(&mut o, std::time::Duration::from_secs(20), b15p_waits(&sid)).await, "precondition: the owner judged the live ask");
+    assert!(expect_parked(&mut j2, &sid).await, "precondition: the ask parks");
+    expect_ring_parked_request(&relay, &sid, &j2.device_id).await;
+    let j2_master = j2.master_id.clone();
+    // ABSENCE: a kept card or roster lands with the ask's handling, parked copy included.
+    assert!(!wait_until(5, async || [&o, &m].iter().any(|n| kept(n, &j2_master) != (false, false))).await, "a member kept something of an ask over the pace");
+    for n in [&o, &m] {
+        assert_eq!(kept(n, &j2_master), (false, false), "{} kept the card or roster of an ask over the pace", n.device_id);
+        assert!(!sec264_stash_holds(n, &sid, &j2_master).await, "{} stashed an ask over the pace", n.device_id);
+    }
+    drop((o, m, j1, j2, relay));
+}
+
+/// HOL-SEC-264 (review finding 3): joiners over the pace each draw their own wait (full
+/// jitter), so their next live asks spread over the window instead of landing together.
+/// A draw shorter than the gap before our read lets that joiner ask again first (step 2),
+/// so rows are read once and only those still at step 1 are judged, at least five of six.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_queued_joiners_spread_their_reasks() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 252, 252, &[]).await;
+    let sid = create_server_and_wait(&mut o, "sec264 queue").await;
+    // The founder is today's one brand-new identity: the room is taken.
+    crate::crdt::limits::set_pace_for_test(Some(1));
+    let mut queue = Vec::new();
+    for tag in 230u8..236 {
+        let j = spawn_node_with_friends(&relay, tag, tag, &[]).await;
+        j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+        queue.push(j);
+    }
+    for j in &mut queue {
+        assert!(expect_parked(j, &sid).await, "precondition: {} parks", j.device_id);
+    }
+    assert!(
+        wait_until(10, async || queue.iter().all(|j| b15p_row(j, &sid).is_some_and(|r| r.next_ask_at > 0))).await,
+        "precondition: every parked join waits",
+    );
+    let now = super::types::now_ms();
+    let rows: Vec<(String, i64, i64)> = queue
+        .iter()
+        .map(|j| b15p_row(j, &sid).map(|r| (j.device_id.clone(), r.next_ask_at, r.wait_step)).unwrap())
+        .collect();
+    let first: Vec<i64> = rows.iter().filter(|r| r.2 == 1).map(|r| r.1).collect();
+    assert!(first.len() + 1 >= queue.len(), "more than one joiner asked again within seconds: {rows:?}");
+    for (dev, at, step) in &rows {
+        assert!((1..=2).contains(step), "{dev}: wait step {step}");
+        if *step == 1 {
+            assert!(*at <= now + crate::crdt::limits::JOIN_WAIT_BASE_MS as i64, "{dev}: a first wait past its cap ({at})");
+        }
+    }
+    let next = first;
+    let spread = next.iter().max().unwrap() - next.iter().min().unwrap();
+    // Five draws over 15 minutes all fall inside one minute about once in 10,000 runs.
+    assert!(spread > 60_000, "the queue's next asks land together: {next:?}");
+    for j in &queue {
+        assert!(!o.raw_crdt_member_keys(&sid).contains(&j.master_id), "a joiner over the pace was admitted");
+    }
+    drop((o, queue, relay));
+}
+
+/// HOL-SEC-264 (DESIGN 41, review finding 7c): a joiner over the pace that keeps asking
+/// with no wait of its own, as a 0.14.x one does, hears nothing: however often it asks
+/// again, no member answers it or admits it. A 0.15 node re-asking by hand stands in for
+/// the 0.14.x joiner (its asks look the same to members), so its row staying parked is
+/// 0.15 behaviour; the members' silence is the clause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_014_joiner_over_the_pace_stays_parked() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (o_t, m_t, j_t) = (235u8, 236u8, 237u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 old joiner").await;
+    join_and_wait(&mut m, &sid).await;
+    crate::crdt::limits::set_pace_for_test(Some(2));
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "a joiner over the pace did not park");
+    // Asks again at once, as an older client with no wait would.
+    for _ in 0..2 {
+        j.cmd_tx.send(NodeCommand::RequestPendingJoinAgain { server_id: sid.clone() }).await.unwrap();
+        let told = |e: &NetworkEvent| match e {
+            NetworkEvent::TwitchJoinRejected { server_id, .. } | NetworkEvent::ServerJoinFailed { server_id, .. } => *server_id == sid,
+            NetworkEvent::PendingJoinUpdated { server_id, state, .. } => *server_id == sid && state != "pending",
+            NetworkEvent::ServerJoined { server_id, .. } => *server_id == sid,
+            _ => false,
+        };
+        assert!(!wait_event(&mut j, std::time::Duration::from_secs(20), told).await, "a joiner over the pace was told something");
+    }
+    let row = b15p_row(&j, &sid).expect("the joiner's row stays");
+    assert_eq!((row.state.as_str(), row.reason.as_str()), ("pending", ""), "the parked tile changed");
+    for n in [&o, &m] {
+        assert!(frames_addressed(&relay, &n.device_id, &j.device_id).is_empty(), "{} answered a joiner over the pace", n.device_id);
+        assert!(!n.raw_crdt_member_keys(&sid).contains(&j.master_id), "{} admitted a joiner over the pace", n.device_id);
+    }
+    drop((o, m, j, relay));
+}
+
+/// HOL-SEC-264 at the window's edge, as 0.15 enforces it (`limits::FOLD_PACE` off: the
+/// answerer judges the pace, the fold does not). Two members each see the day's last
+/// place free and admit a different joiner, neither hearing the other's admission first.
+/// Every replica keeps both admissions and both joins complete: the day overshoots by
+/// one, and no joiner is stranded half-admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_two_answerers_at_the_window_edge_admit_both_and_strand_neither() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j1_t, j2_t) = (238u8, 239u8, 253u8, 254u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 window edge").await;
+    join_and_wait(&mut m, &sid).await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    // The founder and the member are today's brand-new identities: one place is left.
+    crate::crdt::limits::set_pace_for_test(Some(3));
+
+    // M is away while the owner fills the last place, and hears none of it on return.
+    go_offline(&relay, &m, &sid).await;
+    relay.hold_direct(&o.device_id, &m.device_id);
+    let mut j1 = spawn_node_with_friends(&relay, j1_t, j1_t, &[]).await;
+    relay.hold_direct(&j1.device_id, &m.device_id);
+    join_and_wait(&mut j1, &sid).await;
+    let j1_master = j1.master_id.clone();
+    assert!(o.raw_crdt_member_keys(&sid).contains(&j1_master), "precondition: the owner admitted J1");
+    go_offline(&relay, &o, &sid).await;
+    go_offline(&relay, &j1, &sid).await;
+    relay.drop_topic_frames_from(&sid, super::types::JOIN_TOPIC, &o.device_id);
+    relay.set_online(&m.device_id, true);
+    assert!(wait_until(15, async || relay.room_devices(&sid).contains(&m.device_id)).await, "precondition: M is back");
+    assert!(!m.raw_crdt_member_keys(&sid).contains(&j1_master), "precondition: M never heard of J1's admission");
+
+    // M sees the last place free and admits J2.
+    let mut j2 = spawn_node_with_friends(&relay, j2_t, j2_t, &[]).await;
+    join_and_wait(&mut j2, &sid).await;
+    let j2_master = j2.master_id.clone();
+    assert!(m.raw_crdt_member_keys(&sid).contains(&j2_master), "precondition: M admitted J2");
+
+    relay.release_held(&o.device_id, &m.device_id);
+    relay.release_held(&j1.device_id, &m.device_id);
+    relay.set_online(&o.device_id, true);
+    relay.set_online(&j1.device_id, true);
+    for n in [&o, &m, &j1, &j2] {
+        assert!(
+            wait_until(60, async || {
+                let members = n.raw_crdt_member_keys(&sid);
+                members.contains(&j1_master) && members.contains(&j2_master)
+            })
+            .await,
+            "{} does not count both joiners admitted at the window's edge: {:?}",
+            n.device_id,
+            n.raw_crdt_member_keys(&sid),
+        );
+    }
+    for j in [&j1, &j2] {
+        assert!(b15p_row(j, &sid).is_none(), "{} was left with a pending join", j.device_id);
+    }
+    drop((o, m, j1, j2, relay));
 }

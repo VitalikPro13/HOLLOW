@@ -1245,7 +1245,13 @@ pub(crate) async fn handle_send_friend_request(
             if master != peer_id_str {
                 let _ = store.migrate_friend_to_master(&peer_id_str, &master);
             }
-            let _ = store.save_friend(&master, "pending", "outgoing", now);
+            // A request to someone already a friend keeps the friendship: they answer a
+            // repeat once per connection, so a row put back to pending stayed "Sent".
+            // The request still goes out, for a friend whose side lost us.
+            let accepted = store.get_friend_status_direction(&master).ok().flatten().is_some_and(|(status, _)| status == "accepted");
+            if !accepted {
+                let _ = store.save_friend(&master, "pending", "outgoing", now);
+            }
         }
     }
 

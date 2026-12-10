@@ -181,14 +181,18 @@ Future<void> confirmLeaveServer(
   // A server that no longer counts us leaves with no op (R-CR-19): only this
   // device forgets it.
   final heldOut = read(serverHeldOutProvider(serverId));
+  // While a restore holds our seat the leave waits for its answer (HOL-SEC-286).
+  final restoring = read(serverRestoringProvider(serverId));
   final phoneNavigator =
       SettingsDensity.touchOf(context) ? Navigator.of(context) : null;
   final ok = await showHollowConfirm(
     context: context,
     title: 'Leave $name?',
-    message: heldOut
-        ? kHeldOutLeaveMessage
-        : "You'll need a new invite to come back.",
+    message: restoring
+        ? kRestoringLeaveMessage
+        : heldOut
+            ? kHeldOutLeaveMessage
+            : "You'll need a new invite to come back.",
     confirmLabel: 'Leave server',
     destructive: true,
     onConfirm: () => crdt_api.leaveServer(serverId: serverId),
@@ -196,7 +200,7 @@ Future<void> confirmLeaveServer(
   if (!ok) return;
   if (context.mounted) {
     HollowToast.show(
-        context, heldOut
+        context, heldOut || restoring
             ? heldOutLeftToast(serverNameShown(listed))
             : 'You left $name',
         type: HollowToastType.info);

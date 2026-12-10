@@ -36,6 +36,8 @@ struct Limits {
     // Open sockets of every kind (conn_book.h), shed by share past it.
     size_t connected = 65'536;
     bool breaker_enforce = true;
+    // OLD_CLIENTS=admit lets apps before 0.14 in (old_clients.h); refused by default.
+    bool old_clients_admit = false;
 
     // The family of an ip_limit_key: v6 keys carry a ':' (v4-mapped ones were unmapped).
     const Family& family(const std::string& ip_key) const {
@@ -139,6 +141,15 @@ inline Parsed parse(const std::function<const char*(const char*)>& env, uint64_t
             p.notes.push_back("BREAKER_MODE " + m + " is neither enforce nor shadow, using enforce");
         }
     }
+    const char* old = env("OLD_CLIENTS");
+    if (old && *old) {
+        const std::string m(old);
+        if (m == "admit") {
+            l.old_clients_admit = true;
+        } else if (m != "refuse") {
+            p.notes.push_back("OLD_CLIENTS " + m + " is neither refuse nor admit, using refuse");
+        }
+    }
     return p;
 }
 
@@ -148,7 +159,8 @@ inline std::string describe(const Limits& l) {
            " new a minute), per IPv6 /64 " + std::to_string(l.v6.cap) + " (" + std::to_string(l.v6.rate_per_min) +
            " new a minute), logging in at once " + std::to_string(l.login_per_block) + " per block and " +
            std::to_string(l.login_total) + " in all, connected in all " + std::to_string(l.connected) +
-           ", breaker " + (l.breaker_enforce ? "enforced" : "in shadow mode");
+           ", breaker " + (l.breaker_enforce ? "enforced" : "in shadow mode") + ", apps before 0.14 " +
+           (l.old_clients_admit ? "admitted" : "refused");
 }
 
 }  // namespace conn_limits

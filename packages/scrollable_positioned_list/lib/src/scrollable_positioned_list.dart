@@ -443,7 +443,7 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
                       separatorBuilder: widget.separatorBuilder,
                       findChildIndexCallback: widget.findChildIndexCallback,
                       itemCount: widget.itemCount,
-                      positionedIndex: primary.target,
+                      positionedIndex: _clampTarget(primary.target),
                       controller: primary.scrollController,
                       itemPositionsNotifier: primary.itemPositionsNotifier,
                       scrollDirection: widget.scrollDirection,
@@ -475,7 +475,7 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
                         findChildIndexCallback: widget.findChildIndexCallback,
                         itemCount: widget.itemCount,
                         itemPositionsNotifier: secondary.itemPositionsNotifier,
-                        positionedIndex: secondary.target,
+                        positionedIndex: _clampTarget(secondary.target),
                         controller: secondary.scrollController,
                         scrollDirection: widget.scrollDirection,
                         reverse: widget.reverse,
@@ -507,11 +507,15 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
         widget.minCacheExtent ?? 0,
       );
 
+  int _clampTarget(int target) =>
+      widget.itemCount == 0 ? 0 : target.clamp(0, widget.itemCount - 1);
+
   void _jumpTo({required int index, required double alignment}) {
     _stopScroll(canceled: true);
-    if (index > widget.itemCount - 1) {
-      index = widget.itemCount - 1;
-    }
+    // HOLLOW patch: a jump made as the list changes (a chat pane putting its row back
+    // the moment rows land) names an index in the NEW list, which the old itemCount
+    // would clamp to a wrong row. didUpdateWidget clamps against the new count, and
+    // the build clamps a jump no rebuild follows.
     setState(() {
       primary.scrollController.jumpTo(0);
       primary.target = index;

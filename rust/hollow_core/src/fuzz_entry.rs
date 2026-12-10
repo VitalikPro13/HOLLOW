@@ -536,17 +536,22 @@ pub fn file_names(data: &[u8]) {
 
 /// Message signature payloads: two field sets that differ (with absent and empty the
 /// same, as documented) never sign the same bytes, and `well_formed` holds both ends.
+/// Each set carries a blob pin and an extension map too, so the v4 digest is in play.
 pub fn message_sig(data: &[u8]) {
     use crate::node::crypto_handler::{message_signing_payload_v2, SignedExtras};
+    use crate::node::signed_ext::SignedExt;
     let mut c = Cursor(data);
     let mut fields: [Vec<String>; 2] = [Vec::new(), Vec::new()];
     let mut orders = [None, None];
+    let mut maps = [SignedExt::default(), SignedExt::default()];
     for (i, f) in fields.iter_mut().enumerate() {
-        for _ in 0..6 {
+        for _ in 0..7 {
             f.push(text(c.short()));
         }
         let o = c.u16();
         orders[i] = (o != 0).then_some(i64::from(o) - 1000);
+        let n = c.u8() % 4;
+        maps[i] = SignedExt::from_pairs((0..n).map(|_| (text(c.short()), text(c.short()))).collect::<Vec<_>>());
     }
     let texts = [text(c.chunk()), text(c.chunk())];
     fn opt(s: &str) -> Option<&str> {
@@ -561,6 +566,8 @@ pub fn message_sig(data: &[u8]) {
             order_us: orders[i],
             lp_digest: opt(&f[3]),
             album: opt(&f[4]),
+            blob_pin: opt(&f[5]),
+            ext: Some(&maps[i]),
         }
     };
     let (a, b) = (extras(0), extras(1));
@@ -570,9 +577,27 @@ pub fn message_sig(data: &[u8]) {
     let sender = key(1).id.clone();
     let pa = message_signing_payload_v2("dm", "ctx", &sender, 7, &a, &texts[0]);
     let pb = message_signing_payload_v2("dm", "ctx", &sender, 7, &b, &texts[1]);
-    let same = format!("{:?}", (a.mid, a.reply_to, a.file_id, a.order_us, a.lp_digest, a.album, &texts[0]))
-        == format!("{:?}", (b.mid, b.reply_to, b.file_id, b.order_us, b.lp_digest, b.album, &texts[1]));
+    let same = format!("{:?}", (a.mid, a.reply_to, a.file_id, a.order_us, a.lp_digest, a.album, a.blob_pin, maps[0].entries(), &texts[0]))
+        == format!("{:?}", (b.mid, b.reply_to, b.file_id, b.order_us, b.lp_digest, b.album, b.blob_pin, maps[1].entries(), &texts[1]));
     assert!(same || pa != pb, "two different messages sign the same bytes: {pa:?}");
+}
+
+/// The signed extension map as a peer's JSON carries it: parsing never panics, and a
+/// map judged canonical serializes back to bytes that parse to the same map and sign
+/// the same digest, so a responder re-serving a row can never change what it proves.
+pub fn signed_ext(data: &[u8]) {
+    use crate::node::crypto_handler::{extras_digest, SignedExtras};
+    use crate::node::signed_ext::SignedExt;
+    let Ok(map) = serde_json::from_slice::<SignedExt>(data) else { return };
+    let _ = (map.is_empty(), map.byte_len());
+    if !map.canonical() {
+        return;
+    }
+    let again: SignedExt = serde_json::from_str(&serde_json::to_string(&map).expect("a map serializes")).expect("a canonical map re-parses");
+    assert_eq!(again, map, "a canonical map changed on its way back");
+    let x = SignedExtras { ext: Some(&map), ..SignedExtras::default() };
+    let y = SignedExtras { ext: Some(&again), ..SignedExtras::default() };
+    assert_eq!(extras_digest(&x), extras_digest(&y));
 }
 
 /// A link card a peer attached, and the page metadata our own fetch reads from any site.
@@ -720,6 +745,30 @@ mod tests {
                 run(&std::fs::read(input.path()).unwrap());
             }
         }
+    }
+
+    /// The v4 entries run their seeds clean: maps canonical or not, and two field sets
+    /// that differ only in the pin or one map value.
+    #[test]
+    fn w1_the_v4_fuzz_entries_take_their_seeds() {
+        for map in [r#"{"a_1":"x","zz":"y"}"#, r#"{"zz":"y","a_1":"x"}"#, r#"{"k":"v","k":"w"}"#, r#"{"album":"x"}"#, r#"{"k":1}"#, "{}", "["] {
+            signed_ext(map.as_bytes());
+        }
+        // Per set: 7 short fields (length byte + bytes), an order (u16), a map count and
+        // its (name, value) pairs; then the two texts.
+        let set = |pin: &str, value: &str| {
+            let mut v = Vec::new();
+            for f in ["m1", "", "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1", "", "", pin, ""] {
+                v.push(f.len() as u8);
+                v.extend_from_slice(f.as_bytes());
+            }
+            v.extend_from_slice(&[1, 0, 1, 1, b'k', value.len() as u8]);
+            v.extend_from_slice(value.as_bytes());
+            v
+        };
+        let pin = "ab".repeat(32);
+        message_sig(&[set(&pin, "v"), set(&pin, "w"), vec![0; 8]].concat());
+        message_sig(&[set(&pin, "v"), set(&"cd".repeat(32), "v"), vec![0; 8]].concat());
     }
 }
 
@@ -967,6 +1016,9 @@ mod seeds {
         let fid_seed = format!("{}\u{1f}{}\u{1f}mid\u{1f}{}\u{1f}a.png\u{1f}png", "0".repeat(64), key(1).id, "a".repeat(64));
         out.put("file_names", &[&[1u8][..], fid_seed.as_bytes()].concat());
         out.put("message_sig", &[0u8; 64]);
+        for map in [r#"{"a_1":"x","zz":"y"}"#, r#"{"zz":"y","a_1":"x"}"#, r#"{"k":"v","k":"w"}"#, r#"{"album":"x"}"#, r#"{"k":1}"#, "{}"] {
+            out.put("signed_ext", map.as_bytes());
+        }
         for id in [key(1).id.clone(), server_id.clone(), "conf:abc".into(), crate::node::sealed_box::key_to_text(&[9; 32])] {
             out.put("peer_ids", id.as_bytes());
         }
@@ -1067,6 +1119,7 @@ pub fn by_name(name: &str) -> Option<fn(&[u8])> {
         "join_lock" => join_lock,
         "file_names" => file_names,
         "message_sig" => message_sig,
+        "signed_ext" => signed_ext,
         "link_preview" => link_preview,
         "hollowpack" => hollowpack,
         "snapshot_zip" => snapshot_zip,

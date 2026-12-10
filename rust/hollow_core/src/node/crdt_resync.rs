@@ -33,9 +33,9 @@ pub(crate) const SWEEP_KEY: &str = "crdt_resync_sweep";
 const SWEEP_GENERATION: u32 = 1;
 
 /// Skipped ops kept per server, by count and by bytes; a larger op is not kept at all.
-const KEPT_OPS: usize = 128;
-const KEPT_BYTES: usize = 512 * 1024;
-const KEPT_OP_BYTES: usize = 64 * 1024;
+pub(crate) const KEPT_OPS: usize = 128;
+pub(crate) const KEPT_BYTES: usize = 512 * 1024;
+pub(crate) const KEPT_OP_BYTES: usize = 64 * 1024;
 
 const PAGE_OPS: usize = if cfg!(test) { 8 } else { 200 };
 const PAGE_BYTES: usize = 512 * 1024;
@@ -249,6 +249,8 @@ pub(crate) struct CrdtResync {
     pub(crate) witness: super::witness::WitnessDesk,
     /// Floor candidates answers carried (track C1's `floor`), the node's one desk.
     pub(crate) floor: super::floor::FloorDesk,
+    /// The owner's notices of a settling that dropped a member, and their asks (HOL-SEC-286).
+    pub(crate) settled: super::settled_out::Desk,
     /// Roster asks for authors an ingest could not count, sent on the next sync tick.
     roster_asks: Vec<(String, HavenMessage)>,
 }
@@ -365,6 +367,7 @@ impl CrdtResync {
             rosters_aged_at: None,
             witness: Default::default(),
             floor: Default::default(),
+            settled: Default::default(),
             roster_asks: Vec::new(),
         }
     }

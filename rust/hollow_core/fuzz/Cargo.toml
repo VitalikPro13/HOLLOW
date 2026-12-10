@@ -178,3 +178,9 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "signed_ext"
+path = "fuzz_targets/signed_ext.rs"
+test = false
+doc = false
+bench = false

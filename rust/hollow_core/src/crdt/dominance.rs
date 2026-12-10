@@ -38,6 +38,119 @@ pub struct Stamps {
     /// joiner -> the withdrawals of its asks folded (`JoinWithdrawn`), oldest first.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub withdrawn: HashMap<String, Vec<Withdrawn>>,
+    /// Count floors (HOL-SEC-260): the newest stamp a cadence checkpoint dropped from that
+    /// scope's removed elements. A pin, emote or sticker ADD at or below it is decided.
+    /// channel -> floor.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pin_floor: HashMap<String, HlcTimestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emote_floor: Stamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker_floor: Stamp,
+}
+
+/// A base's floors as every judge site reads them: each the newest of the base's own and
+/// its parent's, so a child written without them (0.14.x) still decides what its parent
+/// did, one generation on (HOL-SEC-260).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Floors {
+    pub elem: Stamp,
+    pub pins: HashMap<String, HlcTimestamp>,
+    pub emotes: Stamp,
+    pub stickers: Stamp,
+}
+
+impl Floors {
+    pub(crate) fn of(state: &ServerState) -> Self {
+        let st = &state.stamps;
+        Self { elem: state.cp_elem_floor.clone(), pins: st.pin_floor.clone(), emotes: st.emote_floor.clone(), stickers: st.sticker_floor.clone() }
+    }
+
+    /// These floors standing on `parent`'s.
+    pub(crate) fn over(mut self, parent: &Floors) -> Self {
+        let up = |mine: &mut Stamp, theirs: &Stamp| {
+            if let Some(t) = theirs {
+                raise(mine, t);
+            }
+        };
+        up(&mut self.elem, &parent.elem);
+        up(&mut self.emotes, &parent.emotes);
+        up(&mut self.stickers, &parent.stickers);
+        for (c, f) in &parent.pins {
+            let mine = self.pins.entry(c.clone()).or_insert_with(|| f.clone());
+            if f > mine {
+                *mine = f.clone();
+            }
+        }
+        self
+    }
+
+    /// Write these floors into a materialized state: what its own apply guard and a
+    /// checkpoint it writes carry.
+    pub(crate) fn write_into(&self, state: &mut ServerState) {
+        state.cp_elem_floor = self.elem.clone();
+        state.stamps.pin_floor = self.pins.clone();
+        state.stamps.emote_floor = self.emotes.clone();
+        state.stamps.sticker_floor = self.stickers.clone();
+    }
+}
+
+/// Whether the element floor decides `payload` once it is dated at or below it: every
+/// op that writes a channel, the layout, a pin, a label, an assignment, an emote, a
+/// sticker or a grant. A public channel's opening is left out: the 0.15 rules refuse it
+/// anyway, and the automatic close must still see a backdated one (HOL-SEC-272).
+/// Exhaustive, so a new payload does not compile until it is classified.
+pub(crate) fn element_op(payload: &P) -> bool {
+    match payload {
+        P::ChannelAdded { .. }
+        | P::ChannelRemoved { .. }
+        | P::ChannelRenamed { .. }
+        | P::ChannelLayoutUpdated { .. }
+        | P::MessagePinned { .. }
+        | P::MessageUnpinned { .. }
+        | P::PinnedPostAuthor { .. }
+        | P::LabelCreated { .. }
+        | P::LabelDeleted { .. }
+        | P::LabelUpdated { .. }
+        | P::LabelAssigned { .. }
+        | P::LabelUnassigned { .. }
+        | P::ChannelVisibilityChanged { .. }
+        | P::ChannelPostingChanged { .. }
+        | P::ChannelVisibilityLabelsChanged { .. }
+        | P::ChannelPostingLabelsChanged { .. }
+        | P::ChannelGrantSet { .. }
+        | P::ChannelGrantRevoked { .. }
+        | P::ChannelSlowModeChanged { .. }
+        | P::ChannelMediaOnlyChanged { .. }
+        | P::ChannelVoiceChatChanged { .. }
+        | P::EmojiAdded { .. }
+        | P::EmojiRemoved { .. }
+        | P::StickerAdded { .. }
+        | P::StickerRemoved { .. } => true,
+        P::ChannelPublicChanged { is_public, .. } => !is_public,
+        P::ServerCreated { .. }
+        | P::ServerCheckpoint { .. }
+        | P::ServerRenamed { .. }
+        | P::ServerSettingChanged { .. }
+        | P::JoinKeySet { .. }
+        | P::JoinLock { .. }
+        | P::ServerDeleted { .. }
+        | P::MemberAdded { .. }
+        | P::MemberRemoved { .. }
+        | P::RoleChanged { .. }
+        | P::NicknameChanged { .. }
+        | P::TwitchUsernameChanged { .. }
+        | P::StoragePledgeChanged { .. }
+        | P::RolePermissionsChanged { .. }
+        | P::MemberBanned { .. }
+        | P::MemberUnbanned { .. }
+        | P::MemberMuted { .. }
+        | P::MemberUnmuted { .. }
+        | P::DeviceRetired { .. }
+        | P::SettleSign { .. }
+        | P::FloorMark { .. }
+        | P::JoinWithdrawn { .. } => false,
+    }
 }
 
 /// One folded withdrawal: from `at` on, an ask of its joiner at or before `ask` admits
@@ -144,6 +257,10 @@ impl Stamps {
         for w in self.withdrawn.values_mut().flatten() {
             one(&mut w.at);
         }
+        self.pin_floor.values_mut().for_each(&mut one);
+        for s in [&mut self.emote_floor, &mut self.sticker_floor].into_iter().flatten() {
+            one(s);
+        }
         n
     }
 
@@ -233,6 +350,8 @@ pub(crate) struct Judge<'a> {
     pub floor: Option<&'a HlcTimestamp>,
     /// The base's parent's `cp_retired`: a retire either lists is decided (section 8.2).
     pub parent_retired: &'a [String],
+    /// The base's floors, maxed with its parent's ([`Floors`]); `None` judges by none.
+    pub floors: Option<&'a Floors>,
 }
 
 /// Whether a floor decides `payload` once it is dated at or below it: anything but the
@@ -256,7 +375,13 @@ impl Judge<'_> {
         if self.floor.is_some_and(|f| at <= f) && below_floor_counts(&op.payload) {
             return true;
         }
+        let none = Floors::default();
+        let floors = self.floors.unwrap_or(&none);
+        if floors.elem.as_ref().is_some_and(|f| at <= f) && element_op(&op.payload) {
+            return true;
+        }
         let s = self.state;
+        let pin_floor = |c: &str| floors.pins.get(c).is_some_and(|f| at <= f);
         let reg_at = |r: Option<&HlcTimestamp>| r.is_some_and(|h| h >= at);
         match &op.payload {
             P::ServerCreated { .. } => !genesis,
@@ -270,11 +395,15 @@ impl Judge<'_> {
             }
             P::ChannelGrantSet { channel_id, peer_id, .. } | P::ChannelGrantRevoked { channel_id, peer_id } => {
                 reg_at(s.channel_grants.get(channel_id).and_then(|m| m.get(peer_id)).map(|r| r.hlc()))
+                    || self.outside_channel(channel_id, at)
             }
             P::MemberUnbanned { peer_id } => reg_at(s.banned_members.get(peer_id).map(|r| r.hlc())),
+            // A ban that found no span open at its clock wrote no event (HOL-SEC-265): its
+            // register alone decides it, else a replayed ban would ride every log.
             P::MemberBanned { peer_id, .. } => {
+                let remove = MemberEvent::Remove { at: at.clone() };
                 reg_at(s.banned_members.get(peer_id).map(|r| r.hlc()))
-                    && self.holds_event(peer_id, &MemberEvent::Remove { at: at.clone() })
+                    && (self.holds_event(peer_id, &remove) || !members::bounded(&s.events_of(peer_id), &remove))
             }
             P::MemberAdded { peer_id, display_name, ask, .. } => {
                 let ask = ask.as_ref().map_or(members::LEGACY_ASK, |a| a.at);
@@ -322,8 +451,25 @@ impl Judge<'_> {
                     && !s.late_restriction_closes(channel_id, !labels.is_empty(), true, at)
             }
             P::ChannelLayoutUpdated { .. } => covered(&s.stamps.layout, at),
-            P::MessagePinned { channel_id, message_id } | P::MessageUnpinned { channel_id, message_id } => {
+            // A count floor decides only an ADD: a late unpin of a live pin is judged by that
+            // pin's kept stamp, so an admin's churn never suppresses it.
+            P::MessagePinned { channel_id, message_id } => {
                 reg_at(s.stamps.pins.get(channel_id).and_then(|m| m.get(message_id)))
+                    || self.outside_channel(channel_id, at)
+                    || pin_floor(channel_id)
+            }
+            P::MessageUnpinned { channel_id, message_id } => {
+                reg_at(s.stamps.pins.get(channel_id).and_then(|m| m.get(message_id))) || self.outside_channel(channel_id, at)
+            }
+            // Decided once the base holds a later write of that pin, or an author bound to it,
+            // or once compaction dropped its pin under the channel's count floor; a live pin's
+            // companion never by a count floor.
+            P::PinnedPostAuthor { channel_id, message_id, pin, .. } => {
+                let kept = s.stamps.pins.get(channel_id).and_then(|m| m.get(message_id));
+                kept.is_some_and(|h| h > pin)
+                    || s.pinned_post_author.get(channel_id).and_then(|m| m.get(message_id)).is_some_and(|a| a.at >= *at)
+                    || self.outside_channel(channel_id, at)
+                    || (floors.pins.get(channel_id).is_some_and(|f| pin <= f) && kept != Some(pin))
             }
             P::LabelCreated { label_id, .. } | P::LabelDeleted { label_id } => {
                 covered(&self.label(label_id, |l| &l.exist), at)
@@ -337,9 +483,17 @@ impl Judge<'_> {
                 reg_at(s.stamps.assigned.get(peer_id).and_then(|m| m.get(label_id)))
                     || covered(&self.label(label_id, |l| &l.exist), at)
             }
-            P::EmojiAdded { name, .. } | P::EmojiRemoved { name } => reg_at(s.stamps.emotes.get(name)),
-            P::StickerAdded { hash, .. } | P::StickerRemoved { hash } => reg_at(s.stamps.stickers.get(hash)),
-            P::JoinLock { link, door, grants } => s.join_lock.decides(link, door.as_ref(), grants, at),
+            P::EmojiAdded { name, .. } => reg_at(s.stamps.emotes.get(name)) || floors.emotes.as_ref().is_some_and(|f| at <= f),
+            P::EmojiRemoved { name } => reg_at(s.stamps.emotes.get(name)),
+            P::StickerAdded { hash, .. } => {
+                reg_at(s.stamps.stickers.get(hash)) || floors.stickers.as_ref().is_some_and(|f| at <= f)
+            }
+            P::StickerRemoved { hash } => reg_at(s.stamps.stickers.get(hash)),
+            P::JoinLock { link, door, grants } => {
+                let owner = s.anchor_owner().unwrap_or_default();
+                let by_owner = !owner.is_empty() && op.author == owner;
+                s.join_lock.decides(link, door.as_ref(), grants, at, &owner, by_owner)
+            }
             P::SettleSign { .. } => false,
             P::FloorMark { .. } => false,
             // The base already spends every ask it would, from no later a point.
@@ -375,8 +529,13 @@ impl Judge<'_> {
 
     /// A channel field: its own stamp, or the channel was made again or removed after.
     fn channel_field(&self, id: &str, at: &HlcTimestamp, f: impl Fn(&ChannelStamps) -> &Stamp) -> bool {
+        self.state.stamps.channels.get(id).is_some_and(|c| covered(f(c), at)) || self.outside_channel(id, at)
+    }
+
+    /// The channel was made again or removed after `at`.
+    fn outside_channel(&self, id: &str, at: &HlcTimestamp) -> bool {
         let Some(c) = self.state.stamps.channels.get(id) else { return false };
-        covered(f(c), at) || c.created.as_ref().is_some_and(|m| m > at) || covered(&c.exist, at) && !self.state.channels.contains_key(id)
+        c.created.as_ref().is_some_and(|m| m > at) || covered(&c.exist, at) && !self.state.channels.contains_key(id)
     }
 
     fn label(&self, id: &str, f: impl Fn(&LabelStamps) -> &Stamp) -> Stamp {

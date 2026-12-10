@@ -97,6 +97,31 @@ class FlutterCaptureGainProcessor
     servo_hold_.store(hold, std::memory_order_relaxed);
   }
 
+  // Manual input threshold (#160). On: the capture leaves as silence until a
+  // 2.5 ms block of it, measured as it reaches this processor (after the
+  // platform's echo canceller and WebRTC's own pre-processing, BEFORE the AI
+  // denoiser and the chain), rises to threshold_db (dBFS); it opens from that
+  // block over a short ramp and stays open for a hold after the last loud
+  // frame, then fades. Off: the buffer is never touched once a gate switched
+  // off has ramped back to full sound (within one frame). Thread-safe, live.
+  // The Settings bar outside a call reads the raw device instead, which can
+  // sit a few dB away from this level.
+  void SetInputGate(bool enabled, float threshold_db) {
+    input_gate_db_.store(threshold_db, std::memory_order_relaxed);
+    // Release: the audio thread that sees the switch sees its threshold.
+    input_gate_.store(enabled, std::memory_order_release);
+  }
+  // Whether the gate passed the last frame (true while the gate is off): the
+  // speaking indicator follows it while the gate is on.
+  bool InputGateOpen() const {
+    return input_gate_open_.load(std::memory_order_relaxed);
+  }
+  // Decaying peak-hold of the pre-denoiser frame RMS the gate judges, in
+  // dBFS; -100 while the gate is off. Feeds the Settings meter during a call.
+  float InputGateLevelDb() const {
+    return input_gate_level_db_.load(std::memory_order_relaxed);
+  }
+
   // AI noise suppression (RNNoise default / DFN3 optional, via hollow_core's
   // C ABI, HOLLOW_PLAN ~2008): runs at the HEAD of Process — after WebRTC's
   // APM AEC, before the enhancement chain. The Rust adapter behind the ABI
@@ -334,6 +359,16 @@ class FlutterCaptureGainProcessor
   // Frame RMS -> decaying peak-hold in level_db_ (see CaptureLevelDb).
   void MeasureCaptureLevel(int num_bands, int buffer_size,
                            const float* buffer);
+  // Input gate (SetInputGate): judge the incoming frame, then scale the
+  // processed one; Release ramps a gate switched off back to full sound.
+  // Audio thread only.
+  void MeasureInputGate(int num_bands, int buffer_size, const float* buffer);
+  void ApplyInputGate(int num_bands, int buffer_size, float* buffer);
+  void ReleaseInputGate(int num_bands, int buffer_size, float* buffer);
+  // The gate's view of a buffer: one segment per band of a split-band frame,
+  // else the whole buffer, and that segment's samples per millisecond.
+  void InputGateShape(int num_bands, int buffer_size, int* seg_len,
+                      int* segments, float* per_ms) const;
 
   std::atomic<float> gain_;
   std::atomic<bool> enhance_;
@@ -367,6 +402,21 @@ class FlutterCaptureGainProcessor
   // Capture level meter (see CaptureLevelDb). Audio thread is the single
   // writer; the platform thread reads it from the method channel.
   std::atomic<float> level_db_{-100.0f};
+  // Input gate settings (platform thread writes) and readouts (audio thread
+  // writes). The rest is audio-thread state: where this frame first crossed
+  // the line (-1 = nowhere), frames of hold left, the gain ramp, whether the
+  // gate ran last frame, and whether the stream has run any frame yet (a gate
+  // on from a stream's start opens from silence, one switched on mid-stream
+  // fades from full sound).
+  std::atomic<bool> input_gate_{false};
+  std::atomic<float> input_gate_db_{-50.0f};
+  std::atomic<bool> input_gate_open_{true};
+  std::atomic<float> input_gate_level_db_{-100.0f};
+  int input_gate_onset_ = -1;
+  int input_gate_hold_left_ = 0;
+  float input_gate_gain_ = 0.0f;
+  bool input_gate_ran_ = false;
+  bool input_gate_fresh_ = true;
   // -- Performance sentinel state (see Process()). Quiet by default: each
   // anomaly logs ONCE (latched bool); counters ride the status map. Atomics
   // because the status getter reads from the platform thread; the audio
@@ -451,7 +501,8 @@ bool RenderVoiceWavOffline(const std::string& in_path,
                            const std::string& out_path, float gain,
                            bool enhance, float makeup_db, bool dynamic_mode,
                            void* dfn_handle, int dfn_engine,
-                           std::string* error);
+                           std::string* error, bool input_gate = false,
+                           float input_gate_db = -50.0f);
 
 }  // namespace flutter_webrtc_plugin
 

@@ -32,6 +32,9 @@ pub(crate) struct Removal {
     pub(crate) with_dependents: bool,
     /// Lost or stolen since this time (ms), else a retire.
     pub(crate) lost_t_ms: Option<i64>,
+    /// A retire's removal time (ms, AR-41): stamped at its first `RevokeDevice` and kept
+    /// over a restart, so a re-mint never dates the window after the removal went public.
+    pub(crate) removed_ms: Option<i64>,
 }
 
 impl Removal {
@@ -57,6 +60,7 @@ struct Round {
 struct Late {
     server: String,
     device: String,
+    removed_ms: i64,
     started: Instant,
     until: Instant,
 }
@@ -68,8 +72,9 @@ pub(crate) enum RetireStep {
     Remove(Removal),
     /// A removal held when the app quit: start its round again.
     Restart(Removal),
-    /// A second identity's round ended after a timed-out retire: mint again on `server`.
-    Again { server: String, device: String },
+    /// A second identity's round ended after a timed-out retire: mint again on `server`,
+    /// with the retire's removal time.
+    Again { server: String, device: String, removed_ms: i64 },
 }
 
 #[derive(Debug, Default)]
@@ -97,12 +102,35 @@ pub(crate) fn round_started_for_test(device: &str) -> bool {
 
 /// Note `removal` as held, so a restart finishes it.
 pub(crate) fn save_held(store: &crate::storage::MessageStore, removal: &Removal) {
-    let deps = if removal.with_dependents { "deps" } else { "one" };
-    let value = match removal.lost_t_ms {
-        Some(t) => format!("{deps};lost={t}"),
-        None => deps.to_string(),
-    };
+    let mut value = if removal.with_dependents { "deps" } else { "one" }.to_string();
+    if let Some(t) = removal.lost_t_ms {
+        value.push_str(&format!(";lost={t}"));
+    }
+    if let Some(at) = removal.removed_ms {
+        value.push_str(&format!(";at={at}"));
+    }
     let _ = store.save_setting(&format!("{HELD_PREFIX}{}", removal.device), &value);
+}
+
+/// The removal time a held retire of `device` was stamped with.
+pub(crate) fn held_removed_ms(store: &crate::storage::MessageStore, device: &str) -> Option<i64> {
+    let value = store.load_setting(&format!("{HELD_PREFIX}{device}")).ok().flatten()?;
+    parse_held(device, &value)?.removed_ms
+}
+
+/// A held record: `deps|one`, then `;lost=T` and `;at=MS` (unknown fields skipped).
+fn parse_held(device: &str, value: &str) -> Option<Removal> {
+    let mut fields = value.split(';');
+    let with_dependents = fields.next() == Some("deps");
+    let (mut lost_t_ms, mut removed_ms) = (None, None);
+    for field in fields {
+        match field.split_once('=') {
+            Some(("lost", t)) => lost_t_ms = Some(t.parse::<i64>().ok()?.max(0)),
+            Some(("at", t)) => removed_ms = t.parse::<i64>().ok().map(|t| t.max(0)),
+            _ => {}
+        }
+    }
+    Some(Removal { device: device.to_string(), with_dependents, lost_t_ms, removed_ms })
 }
 
 /// The removal of `device` was signed or given up: nothing to finish after a restart.
@@ -114,15 +142,7 @@ pub(crate) fn clear_held(store: &crate::storage::MessageStore, device: &str) {
 pub(crate) fn load_held(store: &crate::storage::MessageStore) -> Vec<Removal> {
     let rows = store.load_settings_with_prefix(HELD_PREFIX).unwrap_or_default();
     rows.into_iter()
-        .filter_map(|(k, v)| {
-            let device = k.strip_prefix(HELD_PREFIX).filter(|d| !d.is_empty())?;
-            let (deps, lost) = v.split_once(";lost=").map_or((v.as_str(), None), |(d, t)| (d, Some(t)));
-            let lost_t_ms = match lost {
-                Some(t) => Some(t.parse::<i64>().ok()?.max(0)),
-                None => None,
-            };
-            Some(Removal { device: device.to_string(), with_dependents: deps == "deps", lost_t_ms })
-        })
+        .filter_map(|(k, v)| parse_held(k.strip_prefix(HELD_PREFIX).filter(|d| !d.is_empty())?, &v))
         .take(OPEN_MAX)
         .collect()
 }
@@ -182,7 +202,7 @@ impl RetireRounds {
             if heard(&l.server, l.started) < IDENTITIES {
                 return true;
             }
-            out.push(RetireStep::Again { server: l.server.clone(), device: l.device.clone() });
+            out.push(RetireStep::Again { server: l.server.clone(), device: l.device.clone(), removed_ms: l.removed_ms });
             false
         });
         let mut late = Vec::new();
@@ -191,8 +211,10 @@ impl RetireRounds {
             if !timed_out && !r.waits.iter().all(|w| heard(&w.server, r.started) >= w.need) {
                 return true;
             }
-            for w in r.waits.iter().filter(|w| r.removal.lost_t_ms.is_none() && heard(&w.server, r.started) < IDENTITIES) {
-                late.push(Late { server: w.server.clone(), device: r.removal.device.clone(), started: r.started, until: now + LATE_FOR });
+            if let Some(removed_ms) = r.removal.removed_ms.filter(|_| r.removal.lost_t_ms.is_none()) {
+                for w in r.waits.iter().filter(|w| heard(&w.server, r.started) < IDENTITIES) {
+                    late.push(Late { server: w.server.clone(), device: r.removal.device.clone(), removed_ms, started: r.started, until: now + LATE_FOR });
+                }
             }
             out.push(RetireStep::Remove(r.removal.clone()));
             false
@@ -231,7 +253,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn removal(d: &str) -> Removal {
-        Removal { device: d.into(), with_dependents: false, lost_t_ms: None }
+        Removal { device: d.into(), with_dependents: false, lost_t_ms: None, removed_ms: Some(9_000) }
     }
 
     /// (server -> identities heard, each with when its round ended).
@@ -311,8 +333,8 @@ mod tests {
         heard.ended("s", t0 + Duration::from_secs(30));
         assert_eq!(
             rounds.due(t0 + Duration::from_secs(31), &|s, at| heard.count(s, at)),
-            vec![RetireStep::Again { server: "s".into(), device: "d".into() }],
-            "the second identity's round mints again",
+            vec![RetireStep::Again { server: "s".into(), device: "d".into(), removed_ms: 9_000 }],
+            "the second identity's round mints again, with the retire's removal time",
         );
         assert!(rounds.due(t0 + Duration::from_secs(32), &|s, at| heard.count(s, at)).is_empty(), "once");
     }
@@ -356,7 +378,7 @@ mod tests {
     /// keeps its T across a restart, and writes its settling once (no late re-mint).
     #[test]
     fn a_lost_removal_waits_for_its_round_keeps_its_t_and_never_mints_late() {
-        let lost = Removal { device: "d".into(), with_dependents: false, lost_t_ms: Some(1_234) };
+        let lost = Removal { device: "d".into(), with_dependents: false, lost_t_ms: Some(1_234), removed_ms: None };
         let store = crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).expect("store");
         save_held(&store, &lost);
         assert_eq!(load_held(&store), vec![lost.clone()], "T survives the restart");
@@ -386,9 +408,9 @@ mod tests {
     fn a_removal_held_at_quit_restarts_after_the_delay_unless_lost() {
         let store = crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).expect("store");
         save_held(&store, &removal("d"));
-        save_held(&store, &Removal { device: "e".into(), with_dependents: true, lost_t_ms: None });
+        save_held(&store, &Removal { device: "e".into(), with_dependents: true, lost_t_ms: None, removed_ms: Some(7_000) });
         let held = load_held(&store);
-        assert_eq!(held, vec![removal("d"), Removal { device: "e".into(), with_dependents: true, lost_t_ms: None }]);
+        assert_eq!(held, vec![removal("d"), Removal { device: "e".into(), with_dependents: true, lost_t_ms: None, removed_ms: Some(7_000) }]);
         let t0 = Instant::now();
         let mut rounds = RetireRounds::default();
         rounds.resume(held, t0);
@@ -399,5 +421,25 @@ mod tests {
         clear_held(&store, "d");
         clear_held(&store, "e");
         assert!(load_held(&store).is_empty());
+    }
+
+    /// AR-41 finding 4: a retire's removal time survives the restart; records written
+    /// before it read as before.
+    #[test]
+    fn a_held_retire_keeps_its_removal_time_and_old_records_still_read() {
+        let store = crate::storage::MessageStore::open(":memory:", &"ab".repeat(32)).expect("store");
+        save_held(&store, &removal("d"));
+        assert_eq!(held_removed_ms(&store, "d"), Some(9_000), "the first stamp is kept");
+        assert_eq!(load_held(&store), vec![removal("d")]);
+        assert_eq!(held_removed_ms(&store, "x"), None, "nothing held");
+        for (value, want) in [
+            ("one", Removal { device: "o".into(), with_dependents: false, lost_t_ms: None, removed_ms: None }),
+            ("deps", Removal { device: "o".into(), with_dependents: true, lost_t_ms: None, removed_ms: None }),
+            ("deps;lost=5", Removal { device: "o".into(), with_dependents: true, lost_t_ms: Some(5), removed_ms: None }),
+            ("one;at=-3;new=1", Removal { device: "o".into(), with_dependents: false, lost_t_ms: None, removed_ms: Some(0) }),
+        ] {
+            assert_eq!(parse_held("o", value), Some(want), "{value}");
+        }
+        assert_eq!(parse_held("o", "one;lost=x"), None, "an unreadable T drops the record, as before");
     }
 }

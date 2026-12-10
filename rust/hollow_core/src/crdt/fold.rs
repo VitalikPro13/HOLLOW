@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::dominance::Judge;
+use super::dominance::{Floors, Judge};
 use super::hlc::HlcTimestamp;
 use super::operations::{CrdtOp, CrdtPayload, OpReject};
 use super::server_state::{fold_order, Anchor, MemberSpan, ServerState};
@@ -25,6 +25,18 @@ const HELD_TTL: Duration = Duration::from_secs(600);
 /// An anchored log this long gets a compaction checkpoint from its owner.
 const CHECKPOINT_AFTER_OPS: usize = 2000;
 pub(super) const CHECKPOINT_MIN_GAP_MS: u64 = 3600 * 1000;
+
+/// The generation of the rules a fold judges by (`op_allowed`, the apply rules, the
+/// whole-state trims). Bump it with every such change: it rides the saved print, so the
+/// first start of a build with new rules refolds every anchored server from its log once.
+/// 1 = HOL-SEC-258 (pins). 2 = a pin's post author (T5b F1). 3 = HOL-SEC-260..266 (caps,
+/// bounds, records, sanctions) and 0.14.4's rules (271 withdrawals, 272 openings, 275
+/// assignments), whose release line had no generation of its own.
+pub(crate) const FOLD_RULES: u32 = 3;
+
+fn rules_print(print: String) -> String {
+    format!("r{FOLD_RULES}/{print}")
+}
 
 /// How long a row a rebuild refuses stays stored, judged again at every rebuild.
 pub(crate) const PARK_MS: u64 = 30 * 24 * 3600 * 1000;
@@ -241,6 +253,10 @@ pub enum RowKind {
     /// devices for 30 days from its first domination (section 7, N6): what folds again
     /// after a step back. Never folded or served.
     Own,
+    /// A member's companion (T5b F1) its point refuses for what it names: compared and
+    /// served as a 0.14 replica's unread copy is, so the two digests agree; judged again
+    /// at every rebuild, within `UNFIT_OPS`.
+    Unfit,
 }
 
 impl RowKind {
@@ -248,6 +264,7 @@ impl RowKind {
     pub fn parked_until(&self) -> Option<u64> {
         match self {
             Self::Parked(until) => Some(*until),
+            Self::Unfit => Some(UNFIT_MARK),
             _ => None,
         }
     }
@@ -259,6 +276,13 @@ impl RowKind {
 }
 
 const DAY_MS: u64 = 86_400_000;
+
+/// The stored mark of a `RowKind::Unfit` row: no parked row is ever marked at epoch 0.
+pub(crate) const UNFIT_MARK: u64 = 0;
+/// Refused companions kept as rows, per server: the bound a 0.14 replica keeps its unread
+/// ops within (`node::crdt_resync`).
+pub(crate) const UNFIT_OPS: usize = if cfg!(test) { 16 } else { crate::node::crdt_resync::KEPT_OPS };
+pub(crate) const UNFIT_BYTES: usize = crate::node::crdt_resync::KEPT_BYTES;
 
 /// Section 7: of the checkpoints a replica folded as its base, `(index, first_fold_ms)`,
 /// the newest and the oldest first folded in each window of age: the last day, 1 to 7
@@ -291,6 +315,8 @@ pub struct Base {
     pub generation: u64,
     pub parent: Option<[u8; 32]>,
     pub state: Arc<ServerState>,
+    /// Its own floors until the fold links it to its parent ([`Floors::over`]).
+    pub floors: Floors,
 }
 
 impl Base {
@@ -305,6 +331,7 @@ impl Base {
             covers: (!self.state.cp_stamped).then_some(&self.covers),
             floor: self.state.cp_floor.as_ref(),
             parent_retired: &[],
+            floors: Some(&self.floors),
         }
     }
 
@@ -803,7 +830,7 @@ impl ServerState {
     /// signed, and a try that is not kept waits `CHECKPOINT_MIN_GAP_MS` for the next.
     pub fn author_due_checkpoint(&mut self, me: &str, past_authors: &[String], now_ms: u64) -> Option<(CrdtOp, Ingested)> {
         let kept = self
-            .checkpoint_json(me, past_authors, now_ms)
+            .checkpoint_json_at(me, past_authors, now_ms, true)
             .filter(|json| checkpoint_fits(json))
             .and_then(|state| {
                 let covers = self.checkpoint_covers();
@@ -813,6 +840,12 @@ impl ServerState {
             self.cp_retry_at_ms = now_ms.saturating_add(CHECKPOINT_MIN_GAP_MS);
         }
         kept
+    }
+
+    /// Whether the checkpoint `me` would write now is past what one may hold: what keeps
+    /// `author_due_checkpoint` from writing one (HOL-SEC-260).
+    pub fn checkpoint_overflows(&self, me: &str, past_authors: &[String], now_ms: u64) -> bool {
+        self.checkpoint_json_at(me, past_authors, now_ms, true).is_some_and(|json| !checkpoint_fits(&json))
     }
 
     /// Whether the owner (`me`) owes this server a checkpoint now: once to move it off
@@ -964,7 +997,22 @@ impl ServerState {
     /// vouches for: every current member from the start, and every author of a channel
     /// post it holds up to now.
     pub fn checkpoint_json(&self, me: &str, past_authors: &[String], now_ms: u64) -> Option<String> {
+        self.checkpoint_json_at(me, past_authors, now_ms, false)
+    }
+
+    /// `checkpoint_json`; a `cadence` one (`author_due_checkpoint`) alone advances the
+    /// element floor and compacts the cosmetic tables: a settling carries its parent's
+    /// floors and stamps unchanged (HOL-SEC-260).
+    fn checkpoint_json_at(&self, me: &str, past_authors: &[String], now_ms: u64, cadence: bool) -> Option<String> {
         let mut base = self.lean_snapshot();
+        if cadence {
+            let lag = super::limits::elem_floor_lag_ms();
+            let clock = self.hlc.as_ref().map_or(now_ms, |h| h.latest().physical_ms).min(now_ms);
+            if let Some(ms) = clock.checked_sub(lag) {
+                super::dominance::raise(&mut base.cp_elem_floor, &HlcTimestamp { physical_ms: ms, counter: 0, actor: String::new() });
+            }
+            base.compact_removed();
+        }
         base.owner_pin = None;
         base.checkpoint_hlc = None;
         base.retained_print = None;
@@ -1049,6 +1097,9 @@ impl ServerState {
         snap.muted_members.clear();
         snap.label_assignments.clear();
         snap.channel_grants.clear();
+        // A member's snapshot names nobody's pin: pinners and post authors come from ops only.
+        snap.pinned_by.clear();
+        snap.pinned_post_author.clear();
         snap.retain_well_formed_channels();
         for channel in snap.channels.values_mut() {
             channel.is_public = false;
@@ -1066,6 +1117,7 @@ impl ServerState {
         snap.cp_parent = None;
         snap.cp_stamped = false;
         snap.cp_floor = None;
+        snap.cp_elem_floor = None;
         snap.retained_print = None;
         Ok(snap)
     }
@@ -1182,7 +1234,8 @@ impl ServerState {
         }
         // The tail: each op newer than everything folded, judged exactly as a rebuild of
         // the same set would judge it, or the rest of the batch rebuilds.
-        let mut enabling = false;
+        // The first op admitted here that can let others in.
+        let mut enabling: Option<usize> = None;
         for (i, op) in keep.iter().enumerate() {
             if !self.known_author(op) {
                 out.rejected += 1;
@@ -1207,7 +1260,13 @@ impl ServerState {
                     if self.voids_folded(op) {
                         return self.fold_all(keep[i..].to_vec(), out);
                     }
-                    enabling |= enables_others(&op.payload);
+                    let enables = match &op.payload {
+                        CrdtPayload::MessagePinned { .. } | CrdtPayload::MessageUnpinned { .. } => self.frees_a_held_pin(op),
+                        p => enables_others(p) || frees_room(p),
+                    };
+                    if enables {
+                        enabling.get_or_insert(i);
+                    }
                     self.cut |= genesis && commits_to_a_key(op, &self.server_id);
                     self.apply_payload(op);
                     self.log_admitted(op.clone());
@@ -1216,11 +1275,12 @@ impl ServerState {
                 }
                 Tail::Within => match self.device_refusal(op) {
                     Some(parkable) => self.park_refused(op, parkable, &mut out),
+                    None if self.keeps_unfit(op) => self.keep_unfit(op, &mut out),
                     None => self.hold(op.clone(), &mut out),
                 },
             }
         }
-        if enabling && !self.held.is_empty() {
+        if enabling.is_some_and(|i| !self.held.is_empty() || self.unfit_after(&keep[i])) {
             return self.fold_all(Vec::new(), out);
         }
         out
@@ -1389,6 +1449,12 @@ impl ServerState {
             })
     }
 
+    /// Whether a part A hold keeps `op`'s row: a floor may decide it, never drop it, so
+    /// the record settling still finds it (HOL-SEC-260).
+    fn part_a_keeps(&self, op: &CrdtOp) -> bool {
+        self.recovery.as_ref().is_some_and(|r| r.keeps(op))
+    }
+
     /// Where the base sends a live op that is not a checkpoint: to the fold, stored
     /// unfolded (decided by the base, not by its parent), or nowhere.
     fn door(&self, op: &CrdtOp, genesis: bool) -> Class {
@@ -1397,7 +1463,7 @@ impl ServerState {
             return Class::Fold;
         }
         match &self.parent {
-            Some(parent) if parent.judge().dominates(op, genesis) => Class::Drop,
+            Some(parent) if parent.judge().dominates(op, genesis) && !self.part_a_keeps(op) => Class::Drop,
             _ => Class::Row(RowKind::Dormant),
         }
     }
@@ -1496,14 +1562,20 @@ impl ServerState {
             .filter(|(_, reg)| *reg.read() == super::operations::MemberRole::Owner)
             .map(|(id, _)| id)
             .collect();
-        if parsed.server_id != self.server_id || parsed.deleted || owners != [&op.author] || parsed.cp_floor.as_ref().is_some_and(|f| f > covers) {
+        if parsed.server_id != self.server_id
+            || parsed.deleted
+            || owners != [&op.author]
+            || parsed.cp_floor.as_ref().is_some_and(|f| f > covers)
+            || !floors_behind(&parsed, &op.hlc)
+        {
             return None;
         }
         let parent = match &parsed.cp_parent {
             None => None,
             Some(text) => Some(<[u8; 32]>::try_from(hex::decode(text).ok()?).ok()?),
         };
-        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, state: parsed })
+        let floors = Floors::of(&parsed);
+        Some(Base { hash, hlc: op.hlc.clone(), covers: covers.clone(), generation: parsed.cp_generation, parent, state: parsed, floors })
     }
 
     /// An op the device clause refused at the tail: parked as a row when the rules admit it
@@ -1993,6 +2065,13 @@ impl ServerState {
         }
         let base = bases.iter().filter(|(_, b)| eligible.contains(&b.hash)).max_by(|a, b| a.1.key().cmp(&b.1.key())).cloned();
         let parent = base.as_ref().and_then(|(_, b)| b.parent).and_then(|p| bases.iter().find(|(_, q)| q.hash == p).cloned());
+        // One effective floor per base: the door, the digest and the voids read the same.
+        let base = base.map(|(i, mut b)| {
+            if let Some((_, p)) = &parent {
+                b.floors = std::mem::take(&mut b.floors).over(&p.floors);
+            }
+            (i, b)
+        });
 
         let refold_pins = base.as_ref().map(|(_, b)| refold_pins(&b.state, now_ms)).unwrap_or_default();
         let rivals = self.rival_settlings(&all, &bases, base.as_ref().map(|(_, b)| b), owner.as_deref());
@@ -2002,7 +2081,7 @@ impl ServerState {
         let base_at = base.as_ref().map(|(i, _)| *i);
         let parent_at = parent.as_ref().map(|(i, _)| *i);
         for (i, entry) in all.iter_mut().enumerate() {
-            let parked = matches!(entry.2, Class::Row(RowKind::Parked(_)));
+            let parked = matches!(entry.2, Class::Row(RowKind::Parked(_) | RowKind::Unfit));
             let op = &entry.0;
             let class = if Some(i) == base_at {
                 Class::Base
@@ -2032,7 +2111,13 @@ impl ServerState {
                 match &base {
                     Some((_, b)) if b.judge_over(parent.as_ref().map(|(_, p)| p)).dominates(op, genesis) => match &parent {
                         Some((_, p)) if p.judge().dominates(op, genesis) => {
-                            if me.as_deref() == Some(op.author.as_str()) { Class::Row(RowKind::Own) } else { Class::Drop }
+                            if me.as_deref() == Some(op.author.as_str()) {
+                                Class::Row(RowKind::Own)
+                            } else if self.part_a_keeps(op) {
+                                Class::Row(RowKind::Dormant)
+                            } else {
+                                Class::Drop
+                            }
                         }
                         _ => Class::Row(RowKind::Dormant),
                     },
@@ -2149,7 +2234,7 @@ impl ServerState {
             .ops
             .iter()
             .enumerate()
-            .filter(|(_, e)| matches!(e.2, Class::Fold | Class::Row(RowKind::Parked(_))))
+            .filter(|(_, e)| matches!(e.2, Class::Fold | Class::Row(RowKind::Parked(_) | RowKind::Unfit)))
             .map(|(i, _)| i)
             .collect();
         undecided.sort_by(|&a, &b| fold_order(&plan.ops[a].0, &plan.ops[b].0).then(plan.ops[a].1.cmp(&plan.ops[b].1)));
@@ -2429,6 +2514,7 @@ impl ServerState {
             refused.extend(unfolded);
         }
         self.cap_parked();
+        let _ = self.cap_unfit();
         self.trim_held();
         own_changes
     }
@@ -2481,12 +2567,26 @@ impl ServerState {
                             let at = held_since.get(&key).copied().unwrap_or(now);
                             self.held.push((op, at));
                         }
+                    } else if self.keeps_unfit(&op) {
+                        self.op_log_dedup.insert(key, hash);
+                        self.stored.push((op, RowKind::Unfit));
                     } else if *was_row {
                         self.op_log_dedup.insert(key, hash);
                         self.stored.push((op, RowKind::Parked(now_ms.saturating_add(PARK_MS))));
                     } else {
                         let at = held_since.get(&key).copied().unwrap_or(now);
                         self.held.push((op, at));
+                    }
+                }
+                Class::Row(RowKind::Unfit) => {
+                    self.op_log_dedup.insert(key, hash);
+                    if self.op_allowed(&op) {
+                        self.apply_payload(&op);
+                        self.op_log.push(op);
+                    } else if self.device_refusal(&op).is_none() && self.keeps_unfit(&op) {
+                        self.stored.push((op, RowKind::Unfit));
+                    } else {
+                        self.stored.push((op, RowKind::Parked(now_ms.saturating_add(PARK_MS))));
                     }
                 }
                 Class::Row(RowKind::Parked(until)) => {
@@ -2607,6 +2707,7 @@ impl ServerState {
         for (op, parked) in rows {
             self.op_log_dedup.insert((op.author.clone(), op.hlc.clone()), op.content_hash());
             match parked {
+                Some(UNFIT_MARK) => self.stored.push((op, RowKind::Unfit)),
                 Some(until) => self.stored.push((op, RowKind::Parked(until))),
                 None => self.op_log.push(op),
             }
@@ -2618,6 +2719,11 @@ impl ServerState {
             for gone in self.op_log.drain(..excess) {
                 self.op_log_dedup.remove(&(gone.author, gone.hlc));
             }
+            // A legacy state is never folded again: it is trimmed as a base is.
+            self.retain_foldable_pins();
+            self.retain_bounded();
+            let owner = self.anchor_owner().unwrap_or_default();
+            self.join_lock.rebound(&owner);
             return false;
         }
         if checkpointed && self.owner_pin.is_none() {
@@ -2630,8 +2736,10 @@ impl ServerState {
             plan = self.plan(Vec::new(), now_ms);
         }
         let folds = |c: &Class| matches!(c, Class::Founding | Class::Base | Class::Fold);
-        let print = print_of(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| &e.1))
-            + &self.view_print(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| e.0.author.as_str()));
+        let print = rules_print(
+            print_of(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| &e.1))
+                + &self.view_print(plan.ops.iter().filter(|e| folds(&e.2)).map(|e| e.0.author.as_str())),
+        );
         if self.retained_print.as_deref() == Some(print.as_str()) && plan.base.is_some() == self.checkpoint_hlc.is_some() {
             let Plan { mut ops, base, parent, quota, cut, rivals, .. } = plan;
             self.rival_settles = Arc::new(rivals);
@@ -2782,7 +2890,7 @@ impl ServerState {
     /// The fingerprint of the folded log, saved with the state (`lean_snapshot`).
     pub(crate) fn current_print(&self) -> String {
         let hashes: Vec<[u8; 32]> = self.op_log.iter().map(|o| self.content_of(o)).collect();
-        print_of(hashes.iter()) + &self.view_print(self.op_log.iter().map(|o| o.author.as_str()))
+        rules_print(print_of(hashes.iter()) + &self.view_print(self.op_log.iter().map(|o| o.author.as_str())))
     }
 
     /// What the view said about the authors of the folded set (section 10): a restart
@@ -2853,6 +2961,109 @@ impl ServerState {
     /// Rebase on `base`: replace everything materialized with its state.
     fn apply_base(&mut self, base: &Base, author: &str) {
         self.rebase_on((*base.state).clone(), author, &base.covers);
+        base.floors.write_into(self);
+    }
+
+    /// Whether this pin op can let in a held one of its channel: an unpin frees room for a
+    /// pin, a pin gives an unpin its target (HOL-SEC-258) and a companion its pin (T5b F1).
+    fn frees_a_held_pin(&self, op: &CrdtOp) -> bool {
+        let (channel, unpin) = match &op.payload {
+            CrdtPayload::MessagePinned { channel_id, .. } => (channel_id, false),
+            CrdtPayload::MessageUnpinned { channel_id, .. } => (channel_id, true),
+            _ => return false,
+        };
+        let unfit = self.stored.iter().filter(|(_, k)| *k == RowKind::Unfit).map(|(o, _)| o);
+        self.held.iter().map(|(h, _)| h).chain(unfit).any(|h| match &h.payload {
+            CrdtPayload::MessagePinned { channel_id, .. } => unpin && channel_id == channel,
+            CrdtPayload::MessageUnpinned { channel_id, .. } | CrdtPayload::PinnedPostAuthor { channel_id, .. } => !unpin && channel_id == channel,
+            _ => false,
+        })
+    }
+
+    /// Whether a refused op is a member's companion kept as a `RowKind::Unfit` row: one
+    /// refused for what it names, not for who signed it, as a 0.14 replica would keep it.
+    fn keeps_unfit(&self, op: &CrdtOp) -> bool {
+        matches!(op.payload, CrdtPayload::PinnedPostAuthor { .. })
+            && self.refused_for_its_payload(op)
+            && op_size(op) <= crate::node::crdt_resync::KEPT_OP_BYTES
+    }
+
+    /// Whether a `RowKind::Unfit` row folds after `op`. Its verdict reads only the state
+    /// at its own point, so an op folding after every such row cannot change one and
+    /// needs no rebuild to judge them again.
+    fn unfit_after(&self, op: &CrdtOp) -> bool {
+        self.stored.iter().any(|(o, k)| *k == RowKind::Unfit && fold_order(op, o) == std::cmp::Ordering::Less)
+    }
+
+    /// A refused companion `keeps_unfit` takes at the tail: a served row, within the bound.
+    fn keep_unfit(&mut self, op: &CrdtOp, out: &mut Ingested) {
+        out.rejected += 1;
+        log_refusal(op, &OpReject::NotAllowed);
+        self.op_log_dedup.insert((op.author.clone(), op.hlc.clone()), op.content_hash());
+        self.stored.push((op.clone(), RowKind::Unfit));
+        out.rows.push((op.clone(), Some(UNFIT_MARK)));
+        for gone in self.cap_unfit() {
+            self.quota.forget(&gone);
+            let key = (gone.author, gone.hlc);
+            out.rows.retain(|(o, _)| !(o.author == key.0 && o.hlc == key.1));
+            out.dropped.push(key);
+        }
+    }
+
+    /// Keep the `RowKind::Unfit` rows within `UNFIT_OPS` and `UNFIT_BYTES` as a 0.14 replica
+    /// keeps its unread ops: the author holding the most of what is over (ops or bytes)
+    /// gives up its oldest first. The rows given up.
+    pub(super) fn cap_unfit(&mut self) -> Vec<CrdtOp> {
+        let mut rows: Vec<(usize, usize)> =
+            self.stored.iter().enumerate().filter(|(_, (_, k))| *k == RowKind::Unfit).map(|(i, (o, _))| (i, op_size(o))).collect();
+        let (mut count, mut bytes) = (rows.len(), rows.iter().map(|r| r.1).sum::<usize>());
+        if count <= UNFIT_OPS && bytes <= UNFIT_BYTES {
+            return Vec::new();
+        }
+        // One sort and a heap of shares: a rebuild can find many more rows than the bound
+        // keeps, and one pass over every row per row given up would be quadratic.
+        rows.sort_by(|a, b| self.stored[a.0].0.hlc.cmp(&self.stored[b.0].0.hlc));
+        // An author's rows oldest first, its row count and its bytes.
+        type Share = (std::collections::VecDeque<(usize, usize)>, usize, usize);
+        let mut shares: HashMap<&str, Share> = HashMap::new();
+        for (i, size) in rows {
+            let share = shares.entry(self.stored[i].0.author.as_str()).or_default();
+            share.0.push_back((i, size));
+            share.1 += 1;
+            share.2 += size;
+        }
+        let mut gone: HashSet<usize> = HashSet::new();
+        for by_count in [true, false] {
+            let weight = |&(_, n, b): &Share| if by_count { (n, b) } else { (b, n) };
+            let mut heaviest: std::collections::BTreeSet<((usize, usize), &str)> =
+                shares.iter().filter(|(_, s)| s.1 > 0).map(|(a, s)| (weight(s), *a)).collect();
+            while if by_count { count > UNFIT_OPS } else { bytes > UNFIT_BYTES } {
+                let Some((_, author)) = heaviest.pop_last() else { break };
+                let Some(share) = shares.get_mut(author) else { break };
+                let Some((i, size)) = share.0.pop_front() else { break };
+                share.1 -= 1;
+                share.2 -= size;
+                count -= 1;
+                bytes -= size;
+                gone.insert(i);
+                if share.1 > 0 {
+                    heaviest.insert((weight(share), author));
+                }
+            }
+        }
+        if gone.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (i, (op, kind)) in std::mem::take(&mut self.stored).into_iter().enumerate() {
+            if gone.contains(&i) {
+                self.op_log_dedup.remove(&(op.author.clone(), op.hlc.clone()));
+                out.push(op);
+            } else {
+                self.stored.push((op, kind));
+            }
+        }
+        out
     }
 
     /// Drop held ops past their time.
@@ -2971,6 +3182,15 @@ pub(super) fn cut_after(parent: &Base) -> Option<HlcTimestamp> {
 
 /// Whether stamped `child` agrees with its held `parent` on what it copies (section 7):
 /// else it is no base.
+/// Whether a checkpoint's floors stand where its writer at `clock` could put them: the
+/// element floor at least the lag behind, a count floor (a stamp it dropped) not ahead.
+fn floors_behind(state: &ServerState, clock: &HlcTimestamp) -> bool {
+    let lag = super::limits::elem_floor_lag_ms();
+    let st = &state.stamps;
+    state.cp_elem_floor.as_ref().is_none_or(|f| f.physical_ms.saturating_add(lag) <= clock.physical_ms)
+        && st.pin_floor.values().chain(&st.emote_floor).chain(&st.sticker_floor).all(|f| f <= clock)
+}
+
 fn agrees_with_parent(child: &Base, parent: &Base) -> bool {
     // A settling names itself; any other checkpoint copies its parent's.
     let settles_here = child.state.cp_settles.as_ref().is_some_and(|s| {
@@ -3007,7 +3227,9 @@ fn print_of<'a>(hashes: impl Iterator<Item = &'a [u8; 32]>) -> String {
 }
 
 /// Ops that can make a held op valid: an admission, a grant, a lock link the next one
-/// extends, the join key an ask names, or the anchor itself.
+/// extends, the join key an ask names, an unpin that frees a capped channel or a pin an
+/// unpin needs, or the anchor itself. The tail rebuilds on a pin op only for a held one of
+/// its channel (`frees_a_held_pin`).
 pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
     matches!(
         payload,
@@ -3019,10 +3241,26 @@ pub(super) fn enables_others(payload: &CrdtPayload) -> bool {
             | CrdtPayload::LabelCreated { .. }
             | CrdtPayload::LabelUpdated { .. }
             | CrdtPayload::ChannelAdded { .. }
+            | CrdtPayload::MessagePinned { .. }
+            | CrdtPayload::MessageUnpinned { .. }
             | CrdtPayload::ServerSettingChanged { .. }
             | CrdtPayload::JoinKeySet { .. }
             | CrdtPayload::ServerCreated { .. }
             | CrdtPayload::ServerCheckpoint { .. }
+    )
+}
+
+/// Removals that free room under a cap (HOL-SEC-260, -263): an add held at the cap may fit
+/// once one folds at the tail. Kept out of `enables_others`, which also decides what waits
+/// for a roster.
+fn frees_room(payload: &CrdtPayload) -> bool {
+    matches!(
+        payload,
+        CrdtPayload::ChannelRemoved { .. }
+            | CrdtPayload::EmojiRemoved { .. }
+            | CrdtPayload::StickerRemoved { .. }
+            | CrdtPayload::LabelDeleted { .. }
+            | CrdtPayload::LabelUnassigned { .. }
     )
 }
 
@@ -3241,7 +3479,7 @@ mod tests {
         let _ = r.ingest_remote(&history[..1]);
         let _ = r.ingest_remote(std::slice::from_ref(&cp));
         assert!(r.ask_withdrawn(&id(6), ask_at), "the checkpoint lost the withdrawal");
-        let judge = super::super::dominance::Judge { state: &r, covers: None, floor: None, parent_retired: &[] };
+        let judge = super::super::dominance::Judge { state: &r, covers: None, floor: None, parent_retired: &[], floors: None };
         assert!(judge.dominates(&w, true), "the base does not decide the withdrawal it carries");
         let admit = op_at(2, &sid, t + 20, P::MemberAdded {
             peer_id: id(6), display_name: "m".into(), follow: None,
@@ -4027,7 +4265,9 @@ mod tests {
         let sid = owner.server_id.clone();
         let unban = op_at(1, &sid, t + 40, P::MemberUnbanned { peer_id: id(3) });
         let ban = op_at(1, &sid, t + 30, P::MemberBanned { peer_id: id(3), seen: None });
-        owner.ingest_remote(std::slice::from_ref(&unban));
+        // An unban needs its ban at its point (HOL-SEC-264): the owner held both; the
+        // ban's copy below arrives again, late.
+        owner.ingest_remote(&[ban.clone(), unban]);
         let cp = checkpoint(&mut owner);
         let uncovered = vec![
             op_at(4, &sid, t + 20, P::MemberRemoved { peer_id: id(4), seen: None }),
@@ -4466,6 +4706,208 @@ mod tests {
         assert_eq!(plain, crate::crdt::operations::JoinAsk::sign(&sid, 101, &kp), "no leave named = the ask as it always was");
     }
 
+    /// a15-kick (the HOL-SEC-207 residual): a removal closes a span like a leave, so a
+    /// spare of a FIRST join's ask (no leave to name), made before the kick, re-admits
+    /// nobody whoever authors the admission, whichever order the kick and the admission
+    /// arrive in. An ask made after the kick, naming it, still does.
+    #[test]
+    #[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_first_join_spare_folds_out_after_a_kick() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let ask = |at: u64| crate::crdt::operations::JoinAsk::sign(&sid, at as i64, &keys(2).0);
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let base = vec![founding.clone(), op_at(1, &sid, t + 2, admit(ask(t + 1))), op_at(1, &sid, t + 4, add(&sid, 3))];
+        let kick = op_at(1, &sid, t + 10, P::MemberRemoved { peer_id: id(2), seen: None });
+        let readmit = op_at(3, &sid, t + 11, admit(ask(t + 3)));
+
+        let mut a = joiner(&sid, 9);
+        a.ingest_remote(&base);
+        a.ingest_remote(std::slice::from_ref(&kick));
+        assert!(!a.is_member(&id(2)), "precondition: J was kicked");
+        assert!(!a.op_allowed(&readmit), "a member may re-admit a kicked first-joiner on a pre-kick spare ask");
+        a.ingest_remote(std::slice::from_ref(&readmit));
+        assert!(!a.is_member(&id(2)), "a member re-admitted a kicked first-joiner on a pre-kick spare ask");
+
+        let mut b = joiner(&sid, 8);
+        b.ingest_remote(&base);
+        b.ingest_remote(std::slice::from_ref(&readmit));
+        b.ingest_remote(std::slice::from_ref(&kick));
+        assert!(!b.is_member(&id(2)), "the spare heard before the kick re-admitted J");
+
+        let mut c = joiner(&sid, 7);
+        c.ingest_remote(&[base.clone(), vec![readmit.clone(), kick.clone()]].concat());
+        assert!(!c.is_member(&id(2)), "one batch re-admitted J");
+
+        let after = crate::crdt::operations::JoinAsk::sign_rejoin(&sid, (t + 12) as i64, None, Some(&kick.hlc), (t + 12) as i64, &keys(2).0).unwrap();
+        let control = op_at(3, &sid, t + 13, admit(after));
+        for r in [&mut a, &mut b, &mut c] {
+            r.ingest_remote(std::slice::from_ref(&control));
+            assert!(r.is_member(&id(2)), "control: an ask J made after the kick re-admits it");
+        }
+    }
+
+    /// The same on an owner checkpoint base that decided the kick: the base's record holds
+    /// the span's end, and the spare folds out on the owner and a replica of the base.
+    #[test]
+    #[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_first_join_spare_folds_out_after_a_kick_on_a_checkpoint_base() {
+        let (mut owner, founding) = founded(1);
+        let sid = owner.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let ask = |at: u64| crate::crdt::operations::JoinAsk::sign(&sid, at as i64, &keys(2).0);
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        owner.ingest_remote(&[
+            op_at(1, &sid, t + 2, admit(ask(t + 1))),
+            op_at(1, &sid, t + 4, add(&sid, 3)),
+            op_at(1, &sid, t + 10, P::MemberRemoved { peer_id: id(2), seen: None }),
+        ]);
+        assert!(!owner.is_member(&id(2)));
+        let cp = checkpoint(&mut owner);
+        let readmit = op_at(3, &sid, t + 11, admit(ask(t + 3)));
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), cp]);
+        assert!(!r.is_member(&id(2)), "precondition on the base");
+        r.ingest_remote(std::slice::from_ref(&readmit));
+        assert!(!r.is_member(&id(2)), "a checkpoint base let a pre-kick spare re-admit J");
+        owner.ingest_remote(std::slice::from_ref(&readmit));
+        assert!(!owner.is_member(&id(2)), "the owner re-admitted J on a pre-kick spare");
+    }
+
+    /// A kicked member's honest rejoin when the remover's clock leads the joiner's: the
+    /// ask is stamped past the removal (`LeaveBook::ask_floor`) though it was made at a
+    /// wall clock behind it, and opens. While 0.14.x interop lasts the ask does not name the
+    /// kick (a 0.14.0 replica reads it whole).
+    #[test]
+    fn a_kicked_members_rejoin_opens_behind_the_removers_clock() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        // The owner's clock sits 100 s past J's wall (`t + 5`).
+        let lead = 100_000;
+        let kick = op_at(1, &sid, t + lead, P::MemberRemoved { peer_id: id(2), seen: None });
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), op_at(1, &sid, t + 2, add(&sid, 2)), op_at(1, &sid, t + 3, add(&sid, 3)), kick.clone()]);
+        assert!(!r.is_member(&id(2)), "precondition: kicked");
+        let ask = crate::crdt::operations::JoinAsk::sign_rejoin(&sid, (t + lead + 1) as i64, None, Some(&kick.hlc), (t + 5) as i64, &keys(2).0).unwrap();
+        assert!(ask.follows.is_none() && ask.reads_as_0140(&sid, &id(2)), "a rejoin after a kick is no 0.14.0 ask");
+        r.ingest_remote(&[op_at(3, &sid, t + lead + 2, admit(ask))]);
+        assert!(r.is_member(&id(2)), "J's rejoin, stamped past the kick, was refused");
+    }
+
+    /// Deferred with the floor: a rejoin's ask names the kick it follows, so a spare of it
+    /// after a second kick inside the same lead folds out (`follows.made`).
+    #[test]
+    #[ignore = "naming a kick in the ask ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_spare_of_a_kicked_rejoin_folds_out_after_a_second_kick() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let rejoin = |at: u64, kick: &CrdtOp, made: u64| {
+            crate::crdt::operations::JoinAsk::sign_rejoin(&sid, at as i64, None, Some(&kick.hlc), made as i64, &keys(2).0).unwrap()
+        };
+        let lead = 100_000;
+        let kick = op_at(1, &sid, t + lead, P::MemberRemoved { peer_id: id(2), seen: None });
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), op_at(1, &sid, t + 2, add(&sid, 2)), op_at(1, &sid, t + 3, add(&sid, 3)), kick.clone()]);
+        r.ingest_remote(&[op_at(3, &sid, t + lead + 2, admit(rejoin(t + lead + 1, &kick, t + 5)))]);
+        let second = op_at(1, &sid, t + lead + 4, P::MemberRemoved { peer_id: id(2), seen: None });
+        r.ingest_remote(std::slice::from_ref(&second));
+        assert!(!r.is_member(&id(2)), "precondition: kicked again");
+        let spare = op_at(3, &sid, t + lead + 6, admit(rejoin(t + lead + 5, &kick, t + 6)));
+        assert!(!r.op_allowed(&spare), "a spare naming the first kick, made before the second, re-admitted J");
+        let fresh = op_at(3, &sid, t + lead + 6, admit(rejoin(t + lead + 5, &second, t + 7)));
+        assert!(r.op_allowed(&fresh), "an ask naming the second kick re-admits J");
+    }
+
+    /// a15-kick option A (0.14.x interop): an admission on a spare of J's first ask, made
+    /// before a kick, counts on this build exactly as on a 0.14.x replica (v0.14.0-beta's
+    /// `derive`, `members::spans_0140`), so a mixed server's membership and MLS group never
+    /// split over it. The HOL-SEC-207 residual this leaves is open until 0.14.x interop ends.
+    #[test]
+    fn a_pre_kick_spare_admission_counts_as_on_a_0140_replica() {
+        use super::super::members::{spans_0140, MemberEvent};
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let ask = |at: u64| crate::crdt::operations::JoinAsk::sign(&sid, at as i64, &keys(2).0);
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let kick = op_at(1, &sid, t + 10, P::MemberRemoved { peer_id: id(2), seen: None });
+        let readmit = op_at(3, &sid, t + 11, admit(ask(t + 3)));
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), op_at(1, &sid, t + 2, admit(ask(t + 1))), op_at(1, &sid, t + 4, add(&sid, 3)), kick.clone()]);
+        assert!(!r.is_member(&id(2)), "precondition: J was kicked");
+        r.ingest_remote(std::slice::from_ref(&readmit));
+        let at = |op: &CrdtOp| op.hlc.clone();
+        let events_0140 = vec![
+            MemberEvent::Admit { at: HlcTimestamp { physical_ms: t + 2, counter: 0, actor: id(1) }, by: id(1), ask: (t + 1) as i64, name: String::new() },
+            MemberEvent::Remove { at: at(&kick) },
+            MemberEvent::Admit { at: at(&readmit), by: id(3), ask: (t + 3) as i64, name: String::new() },
+        ];
+        assert_eq!(spans_0140(&events_0140), 2, "precondition: 0.14.x counts the pre-kick spare");
+        assert!(r.is_member(&id(2)), "this build folds a pre-kick spare unlike 0.14.x (a mixed server splits)");
+        assert_eq!(r.member_record[&id(2)].len(), 2);
+    }
+
+    /// A ban is no kick: no ask, made before it or after it and naming it, admits the
+    /// banned member.
+    #[test]
+    fn a_banned_member_stays_out_on_any_ask() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let ban = op_at(1, &sid, t + 10, P::MemberBanned { peer_id: id(2), seen: None });
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&[founding.clone(), op_at(1, &sid, t + 2, add(&sid, 2)), op_at(1, &sid, t + 3, add(&sid, 3)), ban.clone()]);
+        assert!(!r.is_member(&id(2)), "precondition: banned");
+        let before = crate::crdt::operations::JoinAsk::sign(&sid, (t + 4) as i64, &keys(2).0);
+        let after = crate::crdt::operations::JoinAsk::sign_rejoin(&sid, (t + 11) as i64, None, Some(&ban.hlc), (t + 11) as i64, &keys(2).0).unwrap();
+        for ask in [before, after] {
+            let op = op_at(3, &sid, t + 12, admit(ask));
+            assert!(!r.op_allowed(&op), "a banned member was re-admitted");
+            r.ingest_remote(std::slice::from_ref(&op));
+            assert!(!r.is_member(&id(2)), "a banned member was re-admitted");
+        }
+    }
+
+    /// a15-kick (reviewer test `review_a15_kick_014_era_readmission_folds_out`), pinning a
+    /// deliberate outcome: a log 0.14.x folded (J re-admitted after a kick on an unspent ask
+    /// it made before the kick) is judged again by today's rule on upgrade, so J and the
+    /// role the owner gave it after that re-admission fold out, and J's own replica asks
+    /// again (`refused_own_admission`) with an ask past the kick.
+    #[test]
+    #[ignore = "fold floor on a removal ships with the first release that drops 0.14.x interop (a15-kick option A)"]
+    fn a_014_era_readmission_on_a_pre_kick_ask_folds_out_after_the_upgrade() {
+        let (_owner, founding) = founded(1);
+        let sid = founding.server_id.clone();
+        let t = founding.hlc.physical_ms;
+        let ask = |at: u64| crate::crdt::operations::JoinAsk::sign(&sid, at as i64, &keys(2).0);
+        let admit = |ask| P::MemberAdded { peer_id: id(2), display_name: "m".into(), follow: None, ask: Some(ask) };
+        let log = vec![
+            founding.clone(),
+            op_at(1, &sid, t + 2, admit(ask(t + 1))),
+            op_at(1, &sid, t + 4, add(&sid, 3)),
+            op_at(1, &sid, t + 10, P::MemberRemoved { peer_id: id(2), seen: None }),
+            // J's second device's request, signed at t+8 and sealed after the kick.
+            op_at(3, &sid, t + 12, admit(ask(t + 8))),
+            op_at(1, &sid, t + 14, P::RoleChanged { peer_id: id(2), role: MemberRole::Moderator, priority: MemberRole::Moderator.priority() }),
+        ];
+        let mut r = joiner(&sid, 9);
+        r.ingest_remote(&log);
+        assert!(!r.is_member(&id(2)), "a 0.14-era re-admission on a pre-kick ask still counts");
+        assert_ne!(r.get_role(&id(2)), MemberRole::Moderator, "a role given on that re-admission still counts");
+        // J's own replica restores the rows 0.14.x stored as folded: the refold parks the
+        // re-admission, so J asks again.
+        let mut j = joiner(&sid, 2);
+        j.restore_op_log(log.iter().map(|o| (o.clone(), None)).collect());
+        assert!(!j.is_member(&id(2)), "J's own replica still counts the re-admission");
+        assert!(j.refused_own_admission(&id(2)), "J does not ask again");
+    }
+
     /// The rev 2 probe (H2): a late admission of a current member, inside the gap a kick
     /// left, on the ask that admitted it before.
     #[test]
@@ -4808,7 +5250,13 @@ mod tests {
             32 => P::LabelUnassigned { label_id: label, peer_id: id(target) },
             33 => P::EmojiAdded { name: format!("e{}", next(3)), hash: format!("{:064x}", next(3)), animated: false },
             34 => P::EmojiRemoved { name: format!("e{}", next(3)) },
-            _ => match next(8) {
+            _ => match next(9) {
+                8 => P::PinnedPostAuthor {
+                    channel_id: c,
+                    message_id: format!("m{}", next(3)),
+                    pin: crate::crdt::hlc::HlcTimestamp { physical_ms: at.saturating_sub(next(3)), counter: 0, actor: id(target) },
+                    author: id(target),
+                },
                 7 => P::JoinWithdrawn {
                     joiner: id(target),
                     withdrawal: Box::new(crate::crdt::operations::JoinWithdrawal::sign(
@@ -5426,7 +5874,8 @@ mod tests {
             op_at(1, &sid, t + 31, text(&c3)),
             op_at(1, &sid, t + 32, P::ChannelRemoved { channel_id: c4.clone() }),
             op_at(1, &sid, t + 33, P::MessagePinned { channel_id: ch.clone(), message_id: "m2".into() }),
-            op_at(1, &sid, t + 34, P::LabelAssigned { label_id: "l3".into(), peer_id: id(4) }),
+            // After the re-admission: the removal before it takes the member's labels.
+            op_at(1, &sid, t + 41, P::LabelAssigned { label_id: "l3".into(), peer_id: id(4) }),
             op_at(1, &sid, t + 35, P::LabelDeleted { label_id: "l4".into() }),
             op_at(1, &sid, t + 36, P::EmojiAdded { name: "e2".into(), hash: format!("{:064x}", 9), animated: false }),
             op_at(1, &sid, t + 37, layout(2)),
@@ -5494,6 +5943,9 @@ mod tests {
     /// moderator keeps every op beside twenty puppets flooding.
     #[test]
     fn a_puppet_tree_charges_the_member_who_started_it() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let cp = checkpoint(&mut owner);
@@ -5729,6 +6181,9 @@ mod tests {
     /// checkpoint has a bound of its own, far above a 512-identity state.
     #[test]
     fn an_op_past_its_byte_bound_is_refused() {
+        // A name the HOL-SEC-262 bound refuses: this measures the byte door alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let mut r = joiner(&sid, 9);
@@ -5753,6 +6208,9 @@ mod tests {
     /// same trees as one that folded everything at once.
     #[test]
     fn a_joiner_built_op_by_op_charges_as_a_whole_rebuild_does() {
+        // Bulk filler the HOL-SEC-261/262 bounds refuse: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (_owner, history, t) = staffed();
         let sid = history[0].server_id.clone();
         let mut all = history.clone();
@@ -5797,6 +6255,9 @@ mod tests {
     /// those acts come first now, as a whole rebuild of the same set has them.
     #[test]
     fn an_owner_promotion_at_the_bound_counts_parked_staff_acts() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, mut history, t) = staffed();
         let sid = owner.server_id.clone();
         let admit5 = op_at(1, &sid, t + 6, add(&sid, 5));
@@ -5884,6 +6345,9 @@ mod tests {
     /// `PARK_GROUP_BYTES` of it, the oldest first.
     #[test]
     fn a_group_keeps_its_parked_rows_within_their_bound() {
+        // Bulk filler the HOL-SEC-261 bound refuses: these measure the quota alone.
+        let _switches = crate::crdt::limits::test_switches();
+        crate::crdt::limits::fold_as_014("*", true);
         let (mut owner, history, t) = staffed();
         let sid = owner.server_id.clone();
         let cp = checkpoint(&mut owner);

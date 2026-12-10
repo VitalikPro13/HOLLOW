@@ -285,7 +285,7 @@ fn verify_one_message(
             file_id: msg.file_id.as_deref(),
             order_us: msg.order_us,
             lp_digest: msg.lp_digest.as_deref(),
-            album: msg.album_id.as_deref(),
+            album: msg.album_id.as_deref(), blob_pin: msg.blob_pin.as_deref(), ext: msg.ext.as_ref(),
         };
         crate::node::crypto_handler::verify_message_signature_v2(
             &msg.sender_id,
@@ -432,6 +432,10 @@ pub(crate) fn verify_archive(zip_bytes: &[u8]) -> Result<VerifyResult, String> {
         channel_name: loaded.manifest.channel_name.clone(),
         server_name: loaded.manifest.server_name.clone(),
         channels: loaded.manifest.channels.clone(),
+        history_from: loaded.manifest.history_from,
+        history_reason: loaded.manifest.history_reason.clone(),
+        history_checked_from: loaded.manifest.history_checked_from,
+        history_checked_at: loaded.manifest.history_checked_at,
     })
 }
 
@@ -702,5 +706,76 @@ mod tests {
         multihash.extend_from_slice(&long);
         let alias = bs58::encode(&multihash).with_alphabet(bs58::Alphabet::BITCOIN).into_string();
         assert!(!verify_archive_signature(&alias, &sig, &pk(&long), &hash));
+    }
+}
+
+// w1: an exported v4 message keeps its pin and map and verifies in the viewer.
+#[cfg(test)]
+mod w1_archive_tests {
+    use super::*;
+    use crate::node::crypto_handler::{sign_message_versioned, SignedExtras};
+    use crate::node::signed_ext::SignedExt;
+    use crate::storage::messages::RowV4;
+
+    #[test]
+    fn w1_an_exported_v4_dm_verifies_and_a_stripped_pin_does_not() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        let (me, friend) = (
+            crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[211; 32]),
+            crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[212; 32]),
+        );
+        let (m, f) = (me.peer_id(), friend.peer_id());
+        let pk = |k: &crate::identity::native_identity::NativeKeypair| {
+            base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf())
+        };
+        let (pin, fid, map) = ("cd".repeat(32), "f1".repeat(32), SignedExt::from_pairs([("k", "v")]));
+        let text = format!("[file:{fid}]");
+        let x = SignedExtras { mid: Some("w1-arch"), file_id: Some(&fid), order_us: Some(9_000_000), blob_pin: Some(&pin), ext: Some(&map), ..Default::default() };
+        let (sig, spk) = sign_message_versioned(&friend, &pk(&friend), "dm", &m, &f, 9_000, &x, &text);
+        assert!(sig.is_some());
+        store.insert(&f, &text, false, 9_000, sig.as_deref(), spk.as_deref(), Some("w1-arch"), None, Some(&fid), Some(9_000_000), None, RowV4::of(&x)).unwrap();
+        let zip = crate::archive::exporter::export_archive(&store, &me, ArchiveTarget::Dm { peer_id: f.clone() }, FileMode::Placeholder, tmp.path()).unwrap();
+        let loaded = load_archive(&zip).unwrap();
+        let msg = loaded.messages.iter().find(|m| m.message_id == "w1-arch").expect("exported");
+        assert_eq!((msg.blob_pin.as_deref(), msg.ext.as_ref()), (Some(pin.as_str()), Some(&map)), "the export keeps them");
+        let verdict = loaded.per_message_results.iter().find(|v| v.message_id == "w1-arch").unwrap();
+        assert!(verdict.signature_valid, "the viewer verifies the v4 row");
+
+        let mut stripped: ArchiveMessage = serde_json::from_value(serde_json::to_value(msg).unwrap()).unwrap();
+        stripped.blob_pin = None;
+        assert!(!verify_one_message(&stripped, &loaded.manifest, "dm", true, &f, &m).signature_valid, "a pin stripped in the file");
+    }
+
+    /// A channel archive and a server archive each keep a v4 post's pin and map, and
+    /// the viewer verifies the post from the file alone.
+    #[test]
+    fn w1_exported_v4_channel_and_server_archives_verify() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("m.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        let me = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[213; 32]);
+        let author = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[214; 32]);
+        let a = author.peer_id();
+        let pk = base64::engine::general_purpose::STANDARD.encode(author.public_key_protobuf());
+        let (pin, fid, map) = ("cd".repeat(32), "f1".repeat(32), SignedExt::from_pairs([("k", "v")]));
+        let text = format!("[file:{fid}]");
+        let x = SignedExtras { mid: Some("w1-arch-ch"), file_id: Some(&fid), order_us: Some(9_000_000), blob_pin: Some(&pin), ext: Some(&map), ..Default::default() };
+        let (sig, spk) = sign_message_versioned(&author, &pk, "ch", "srv:ch", &a, 9_000, &x, &text);
+        store.insert_channel_message("srv", "ch", &a, &text, false, 9_000, sig.as_deref(), spk.as_deref(), Some("w1-arch-ch"), None, Some(&fid), Some(9_000_000), None, RowV4::of(&x)).unwrap();
+        for (kind, target) in [
+            ("channel", ArchiveTarget::Channel { server_id: "srv".into(), channel_id: "ch".into(), channel_name: Some("general".into()) }),
+            ("server", ArchiveTarget::Server { server_id: "srv".into(), server_name: "S".into(), channels: vec![("ch".into(), "general".into())] }),
+        ] {
+            let out = tmp.path().join(kind);
+            std::fs::create_dir_all(&out).unwrap();
+            let zip = crate::archive::exporter::export_archive(&store, &me, target, FileMode::Placeholder, &out).unwrap();
+            let loaded = load_archive(&zip).unwrap();
+            let msg = loaded.messages.iter().find(|m| m.message_id == "w1-arch-ch").expect("exported");
+            assert_eq!((msg.blob_pin.as_deref(), msg.ext.as_ref()), (Some(pin.as_str()), Some(&map)), "{kind}: the export keeps them");
+            let verdict = loaded.per_message_results.iter().find(|v| v.message_id == "w1-arch-ch").unwrap();
+            assert!(verdict.signature_valid, "{kind}: the viewer verifies the v4 post");
+        }
     }
 }

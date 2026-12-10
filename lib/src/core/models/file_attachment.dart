@@ -23,6 +23,11 @@ class FileAttachment {
   /// image bytes are gated/undownloaded.
   final String? thumbB64;
 
+  /// A DM file a newer Hollow also put on a storage node (its author's verified
+  /// post says so). It is pulled from its author like any file; when no peer
+  /// holds it, the card asks for an update.
+  final bool nodePinned;
+
   const FileAttachment({
     required this.fileId,
     required this.fileName,
@@ -39,6 +44,7 @@ class FileAttachment {
     this.videoThumb,
     this.expiredAt,
     this.thumbB64,
+    this.nodePinned = false,
   });
 
   bool get isExpired => expiredAt != null;
@@ -78,6 +84,7 @@ class FileAttachment {
       videoThumb: videoThumb ?? this.videoThumb,
       expiredAt: expiredAt ?? this.expiredAt,
       thumbB64: thumbB64 ?? this.thumbB64,
+      nodePinned: nodePinned,
     );
   }
 }

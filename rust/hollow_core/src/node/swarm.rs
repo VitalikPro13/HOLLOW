@@ -332,7 +332,7 @@ async fn on_session_ready(
     if !had_session {
         request_dm_resync_after_rekey(
             peer_str, master_peer_str, ws_cmd_tx, ws_room_peers, db_path, db_passphrase,
-        );
+        ).await;
     }
 }
 
@@ -624,7 +624,7 @@ use super::crypto_handler::{
     key_bundle_signing_payload, key_request_signing_payload, signed_key_bundle, signed_key_request,
     verify_key_exchange, key_exchange_device_unauthorized,
     KeyExchangeAuth, REQUIRE_SIGNED_KEY_EXCHANGE,
-    check_backfill_signature, BackfillSig, PkCache,
+    check_backfill_signature, PkCache,
     persist_mls_state, persist_crypto_state, persist_olm_read,
     peer_is_reachable, is_mls_coordinator, is_vault_coordinator,
     send_mls_broadcast, send_encrypted_message,
@@ -710,11 +710,11 @@ pub(crate) async fn spawn_node(
     };
 
     let loop_device = device_keypair.clone();
-    let handle = tokio::spawn(super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { auth: ring_domain, home: super::home_relay::canonical(&relay_domain).unwrap_or_default() }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, Box::pin(run_event_loop(
+    let handle = tokio::spawn(super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { auth: ring_domain, home: super::home_relay::canonical(&relay_domain).unwrap_or_default() }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::settled_out::with_kept_leaves(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, Box::pin(run_event_loop(
         event_tx, cmd_rx, cmd_tx, olm, crypto_store, crdt_store,
         bundle_keypair, device_keypair, ws_cmd_tx, ws_event_rx, master_peer_id.clone(), device_peer_id,
         initial_invisible, db_path, db_passphrase,
-    )))))))));
+    ))))))))));
 
     // The app's "my peer id" (friendships, display) is the MASTER id.
     Ok((master_peer_id, handle))
@@ -763,11 +763,11 @@ pub(crate) async fn spawn_node_mock(
     let away = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metered = db_path.clone();
     let loop_device = device_keypair.clone();
-    let handle = tokio::spawn(super::ws_client::with_test_away(away.clone(), super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { home: super::home_relay::canonical(&relay_domain).unwrap_or_default(), auth: relay_domain }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, crate::storage::store_pool::meter::OnLoop::new(Box::pin(run_event_loop(
+    let handle = tokio::spawn(super::ws_client::with_test_away(away.clone(), super::relay_denial::with_denials(super::ws_client::with_relay_domain(super::ws_client::DialedRelay { home: super::home_relay::canonical(&relay_domain).unwrap_or_default(), auth: relay_domain }, super::olm_lane::with_carry_book(super::door_room::with_heard_routes(super::settled_out::with_kept_leaves(super::join_stash::with_join_stash(super::lock_keeper::with_loop_device(loop_device, crate::storage::store_pool::meter::OnLoop::new(Box::pin(run_event_loop(
         event_tx, cmd_rx, cmd_tx, olm, crypto_store, crdt_store,
         bundle_keypair, device_keypair, ws_cmd_tx, ws_event_rx, master_peer_id.clone(), device_peer_id,
         initial_invisible, db_path, db_passphrase,
-    )), &metered)))))))));
+    )), &metered))))))))));
 
     Ok((master_peer_id, handle, ws_cmd_rx, ws_event_tx, away))
 }
@@ -1031,6 +1031,7 @@ async fn run_event_loop(
     {
         if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
             super::resolver::warm_from_store(&store);
+            super::sync_handler::rekey_reactors_step(&db_path, &db_passphrase);
             let own_master = master_keypair.peer_id();
             announce_first_roster = super::roster_book::load(&store, &own_master).is_none()
                 && store.load_device_list(&own_master).ok().flatten().is_some();
@@ -1090,6 +1091,28 @@ async fn run_event_loop(
     for event in super::home_relay::sync(&server_states, &local_peer_str, &mut None, &ws_cmd_tx) {
         let _ = event_tx.send(event).await;
     }
+    // The one-shot HOL-SEC-300 sweep: after the warm-up (it reads the resolver for a row's
+    // author) and the servers (where a swept id belongs), before the loop sends any ask,
+    // and never on the event loop (a whole-table scan).
+    {
+        let scopes: HashMap<String, super::mid_commit::SweepScope> = server_states
+            .iter()
+            .map(|(sid, state)| {
+                let channels = state.channels.keys().filter(|c| super::sync_handler::fill_visible(state, sid, &local_peer_str, c)).cloned().collect();
+                let mut authors: Vec<String> = state.members.keys().chain(state.member_record.keys()).cloned().collect();
+                authors.sort();
+                authors.dedup();
+                (sid.clone(), super::mid_commit::SweepScope { channels, authors })
+            })
+            .collect();
+        let (path, pass, own_master) = (db_path.clone(), db_passphrase.clone(), master_keypair.peer_id());
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(store) = crate::storage::MessageStore::lease(&path, &pass) {
+                super::mid_commit::sweep_once(&store, &own_master, &scopes);
+            }
+        })
+        .await;
+    }
 
     // Ops an older build skipped: read again from what we kept, or fetched again whole.
     // It writes on its own connection, so the canonicalize saves above land first.
@@ -1104,6 +1127,8 @@ async fn run_event_loop(
     crdt_resync.unsent = super::unsent_ops::UnsentOps::load(&db_path, &db_passphrase);
     crdt_resync.unsent.retain(|sid| server_states.contains_key(sid));
     if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
+        // HOL-SEC-286: kept leaves and notices before any join or listing read can miss them.
+        crdt_resync.settled.load(&store);
         super::age_gate::init_settled(&store, server_states.keys().map(String::as_str));
     }
 
@@ -1266,6 +1291,9 @@ async fn run_event_loop(
                         refused,
                         card: card.clone(),
                         follows_leave,
+                        // A restart inside a wait asks nothing until it ends.
+                        next_ask_at: row.next_ask_at,
+                        wait_step: u8::try_from(row.wait_step.clamp(0, i64::from(crate::crdt::limits::JOIN_WAIT_MAX_STEP))).unwrap_or(0),
                         ..Default::default()
                     });
                     if let Some(p) = pending_server_joins.get_mut(&row.server_id) {
@@ -1344,6 +1372,7 @@ async fn run_event_loop(
     let mut mls_batch_interval = Duration::from_secs(2);
     let mut mls_batch_timer = tokio::time::interval(mls_batch_interval);
     mls_batch_timer.tick().await; // consume immediate first tick
+    let mut mls_early_tick = super::mls_batch_pace::EarlyTick::new(std::time::Instant::now());
 
     // MLS decrypt failure counter per server — triggers recovery after 3 consecutive failures.
 
@@ -1352,6 +1381,8 @@ async fn run_event_loop(
     let mut sync_coordinator = SyncCoordinator::new();
     let mut channel_asks = super::channel_asks::ChannelAsks::default();
 
+    // Change digests our channel asks wait for, built on a blocking thread (HOL-SEC-245).
+    let (change_digest_tx, mut change_digest_rx) = tokio::sync::mpsc::unbounded_channel::<super::sync_handler::DigestsDone>();
     let mut sync_dispatch_timer = tokio::time::interval(Duration::from_millis(100));
     sync_dispatch_timer.tick().await; // consume immediate first tick
 
@@ -1427,6 +1458,13 @@ async fn run_event_loop(
     let mut mls_persist_timer = tokio::time::interval(Duration::from_secs(2));
     mls_persist_timer.tick().await; // consume immediate first tick
     let mut mls_dirty = false;
+
+    // HOL-SEC-245: channel change keys are computed off the event loop, one batch at a
+    // time, the channels a catch-up wants first.
+    let mut change_key_timer = tokio::time::interval(Duration::from_millis(if cfg!(test) { 300 } else { 2000 }));
+    change_key_timer.tick().await;
+    let change_key_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let keep_prune_gate = std::sync::Arc::new(super::sync_handler::KeepPruneGate::default());
 
     // cfg(test) shortens the period so the harness can watch a query.
     let liveness_secs: u64 = if cfg!(test) { 3 } else { 60 };
@@ -1552,6 +1590,7 @@ async fn run_event_loop(
         // A door that just reached our state proves itself to the relay before
         // anything else goes out.
         door_rooms.sync(&server_states, &local_peer_str, &ws_cmd_tx);
+        super::room_bounds::forget_gone(&ws_cmd_tx, &server_states, &mut room_bounds_sent);
         for room in door_rooms.due_rereads(&server_states, &local_peer_str) {
             if let Some(owner) = server_states.get(&room).and_then(|s| s.anchor_owner()) {
                 lock_keeper.watch(&room, &owner, &ws_cmd_tx);
@@ -1629,11 +1668,34 @@ async fn run_event_loop(
             }
             loop_stall.check("join_hold", "release", started);
         }
+        super::sync_handler::change_digests_step(
+            &mut channel_asks, &mut change_digest_rx, &change_digest_tx, &ws_cmd_tx, &mut frame_budget, &device_peer_id, &db_path, &db_passphrase,
+            // A swept id is asked for only in a channel we may read now.
+            &|sid, cid| server_states.get(sid).is_some_and(|state| super::sync_handler::fill_visible(state, sid, &local_peer_str, cid)),
+        );
+        {
+            // Paced asks skip the carry stage, so their epoch hints are noted here.
+            let epoch_hints = frame_budget.take_epoch_hints();
+            if let Some(mgr) = mls.as_ref() {
+                for (device, server_id) in &epoch_hints {
+                    super::crypto_handler::note_epoch_hint(mgr, device, server_id);
+                }
+            }
+        }
+        {
+            let queued: usize = pending_mls_key_packages.values().map(Vec::len).sum();
+            if let Some(wait) = mls_early_tick.due(std::time::Instant::now(), queued, mls_batch_interval) {
+                mls_batch_timer.reset_after(wait);
+            }
+        }
         tokio::select! {
             Some((carry, done)) = carry_rx.recv(), if super::olm_lane::carry_lane_open(&device_peer_id) => {
                 if let super::ws_client::WsCommand::Carry { device, room, json, no_session, ticket } = carry {
                     #[cfg(test)]
                     frame_budget.note_carried(&device, &json);
+                    if let Some(mgr) = mls.as_ref() {
+                        super::crypto_handler::note_carried_epoch_hint(mgr, &device, &json);
+                    }
                     let frames = super::olm_lane::OlmLane::new(
                         &mut olm, &crypto_store, &ws_room_peers,
                         &mut pending_messages, &mut key_request_in_flight, &device_keypair, &device_peer_id,
@@ -1770,6 +1832,12 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::JoinServer { server_id, twitch_proof_json, nsfw_confirmed, owner_pin, join_key } => {
+                        // A join the person starts ends a kept leave of the server (HOL-SEC-286).
+                        if crdt_resync.settled.leaving(&server_id)
+                            && let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                        {
+                            crdt_resync.settled.cancel_leave(&store, &server_id);
+                        }
                         // The answer to a consent or Twitch question asks again with no link
                         // in hand: the invite that started the join is the one it means.
                         let remembered = join_invites.get(&server_id).cloned();
@@ -1866,9 +1934,14 @@ async fn run_event_loop(
                                 &server_states, &mut crdt_resync, &mut frame_budget, &ws_cmd_tx, &ws_room_peers,
                                 &local_peer_str, &device_peer_id, &target, lost_t_ms.map(|t| t as u64),
                             );
-                            let removal = super::retire_round::Removal { device: target.clone(), with_dependents, lost_t_ms };
-                            if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                                super::retire_round::save_held(&store, &removal);
+                            let store = crate::storage::MessageStore::lease(&db_path, &db_passphrase).ok();
+                            // AR-41: a retire keeps the removal time of its first command, a restart's too.
+                            let removed_ms = lost_t_ms.is_none().then(|| {
+                                store.as_deref().and_then(|s| super::retire_round::held_removed_ms(s, &target)).unwrap_or_else(super::types::now_ms)
+                            });
+                            let removal = super::retire_round::Removal { device: target.clone(), with_dependents, lost_t_ms, removed_ms };
+                            if let Some(store) = store.as_deref() {
+                                super::retire_round::save_held(store, &removal);
                             }
                             if retire_rounds.start(removal, asked, std::time::Instant::now()).is_none() {
                                 continue;
@@ -1877,7 +1950,8 @@ async fn run_event_loop(
                         if mode == super::roster_book::RemoveMode::Retire && !uncounted {
                             {
                                 let posts = crate::storage::MessageStore::lease(&db_path, &db_passphrase).ok();
-                                let posts_of = |sid: &str| posts.as_ref().and_then(|s| s.newest_post_of_device(sid, &local_peer_str, &target));
+                                let removed_ms = posts.as_deref().and_then(|s| super::retire_round::held_removed_ms(s, &target)).unwrap_or_else(super::types::now_ms);
+                                let posts_of = |sid: &str| Some(super::retire_window::retire_window(posts.as_deref(), sid, &local_peer_str, &target, removed_ms));
                                 sync_handler::retire_device_ops(
                                     &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
                                     &event_tx, &local_peer_str, &device_keypair, &target, None, &posts_of, &crypto_store, &crdt_store,
@@ -1893,6 +1967,7 @@ async fn run_event_loop(
                         // Section 8.3: what counted before the removal, for the settlings.
                         let views_before: HashMap<String, std::sync::Arc<crate::crdt::authority::AuthorityView>> =
                             server_states.iter().map(|(sid, s)| (sid.clone(), s.authority.clone())).collect();
+                        let members_before = super::settled_out::members_before(&server_states);
                         let owed = super::settle_owed::lost_key(&target);
                         if lost_t_ms.is_some()
                             && let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
@@ -1919,6 +1994,10 @@ async fn run_event_loop(
                                     &mut server_states, &views_before, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
                                     &event_tx, &local_peer_str, &device_keypair, &revoked, t_ms.max(0) as u64,
                                     &crypto_store, &crdt_store, &db_path, &db_passphrase,
+                                );
+                                super::settled_out::after_settlings(
+                                    &mut crdt_resync.settled, settled.iter().map(|(sid, _, _)| sid), &members_before, &server_states,
+                                    &device_keypair, &db_path, &db_passphrase,
                                 );
                                 for (sid, masters, ops) in settled {
                                     crdt_resync.floor.note_settled(&sid, masters, ops, std::time::Instant::now());
@@ -2028,6 +2107,7 @@ async fn run_event_loop(
                             .then(|| crate::storage::MessageStore::lease(&db_path, &db_passphrase).ok())
                             .flatten()
                             .and_then(|store| super::restore_flow::held_before_recovery(&server_states, &store, &local_peer_str, &newly_revoked));
+                        let members_before = super::settled_out::members_before(&server_states);
                         // Read under the roster from before the change: judge by the new one now.
                         if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
                             super::authority_view::release_own(&store, &local_peer_str);
@@ -2037,6 +2117,10 @@ async fn run_event_loop(
                                 &mut server_states, &views_before, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
                                 &event_tx, &local_peer_str, &device_keypair, &newly_revoked, t_ms,
                                 &crypto_store, &crdt_store, &db_path, &db_passphrase,
+                            );
+                            super::settled_out::after_settlings(
+                                &mut crdt_resync.settled, settled.iter().map(|(sid, _, _)| sid), &members_before, &server_states,
+                                &device_keypair, &db_path, &db_passphrase,
                             );
                             for (sid, masters, ops) in settled {
                                 crdt_resync.floor.note_settled(&sid, masters, ops, std::time::Instant::now());
@@ -2164,6 +2248,16 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::LeaveServer { server_id } => {
+                        // HOL-SEC-286: during a hold our fold does not count us in, the
+                        // outcome decides what the leave sends; it waits for it, muted.
+                        if super::settled_out::keeps_leave(server_states.get(&server_id), &local_peer_str)
+                            && let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                            && crdt_resync.settled.keep_leave(&store, &server_id)
+                        {
+                            hollow_log!("[HOLLOW-CRDT] Our leave of {server_id} waits for the restore's outcome");
+                            let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id }).await;
+                            continue;
+                        }
                         leave_server_now(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair,
                             &local_peer_str, &device_peer_id, server_id, &crypto_store, &crdt_store, &mut leave_book,
@@ -2382,7 +2476,7 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::GetOwnServerListings { reply } => {
-                        let _ = reply.send(sync_handler::own_listings(&server_states, &pending_server_joins, &local_peer_str));
+                        let _ = reply.send(sync_handler::own_listings(&server_states, &pending_server_joins, &local_peer_str, &crdt_resync.settled));
                     }
 
                     NodeCommand::MuteMember { server_id, peer_id, expires_at } => {
@@ -2519,6 +2613,45 @@ async fn run_event_loop(
                         ).await { continue; }
                     }
 
+                    NodeCommand::RequestOlderChannelHistory { server_id, channel_id } => {
+                        channel_asks.history.want_older(&server_id, &channel_id, std::time::Instant::now());
+                    }
+                    NodeCommand::HistoryWindowChanged => {
+                        channel_asks.peeks.clear_all();
+                        for sid in server_states.keys() {
+                            channel_asks.history.dirty(sid);
+                        }
+                        super::sync_handler::keep_prune_step(
+                            server_states.iter().map(|(sid, st)| (sid.clone(), super::sync_handler::server_retention_policy(st))).collect(),
+                            &keep_prune_gate, &db_path, &db_passphrase, &event_tx,
+                        );
+                    }
+                    NodeCommand::PeekChannelHistory { server_id, channel_id, request, dir, from } => {
+                        let cmd = super::history_peek::Command { sid: server_id, cid: channel_id, request, dir, from, page: 0 };
+                        let told = peek_start(
+                            &mut channel_asks, &server_states, &ws_room_peers, &local_peer_str, &device_peer_id,
+                            &ws_cmd_tx, &mut frame_budget, &db_path, &db_passphrase, cmd,
+                        );
+                        if let Some(event) = told {
+                            emit_boxed(&event_tx, event).await;
+                        }
+                    }
+                    NodeCommand::PeekClosed { server_id, channel_id } => {
+                        channel_asks.peeks.close(&server_id, &channel_id);
+                    }
+                    NodeCommand::PeekPinned { server_id, channel_id, request, page } => {
+                        let cmd = super::history_peek::Command { sid: server_id, cid: channel_id, request, dir: super::history_peek::PeekDir::Pinned, from: None, page };
+                        let told = Box::pin(async {
+                            peek_start(
+                                &mut channel_asks, &server_states, &ws_room_peers, &local_peer_str, &device_peer_id,
+                                &ws_cmd_tx, &mut frame_budget, &db_path, &db_passphrase, cmd,
+                            )
+                        })
+                        .await;
+                        if let Some(event) = told {
+                            emit_boxed(&event_tx, event).await;
+                        }
+                    }
                     NodeCommand::RequestChannelSync { server_id, channel_id } => {
                         if sync_handler::handle_request_channel_sync(
                             &server_states, &event_tx, &ws_cmd_tx,
@@ -2889,10 +3022,14 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::PinMessage { server_id, channel_id, message_id } => {
+                        // The post's author as our own copy's signature names it (T5b F1).
+                        let post_author = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                            .ok()
+                            .and_then(|store| super::history_peek::held_post_author(&store, &server_id, &channel_id, &message_id));
                         if sync_handler::handle_pin_message(
                             &mut server_states, &event_tx, &ws_cmd_tx,
                             &ws_room_peers, &mut gossip_overlays, &bundle_keypair, &local_peer_str, &device_peer_id,
-                            server_id, channel_id, message_id,
+                            server_id, channel_id, message_id, post_author,
                             &crdt_store,
                         ).await { continue; }
                     }
@@ -2995,10 +3132,10 @@ async fn run_event_loop(
 
                     // -- File sharing --
                     NodeCommand::SendFile(box_payload) => {
-                        let SendFilePayload { peer_id, server_id, channel_id, file_path, message_id, message_text, vthumb, override_width, override_height, voice, poster, album } = *box_payload;
+                        let SendFilePayload { peer_id, server_id, channel_id, file_path, message_id, message_text, vthumb, override_width, override_height, voice, poster, album, read } = *box_payload;
                         file_handler::handle_send_file(
                             peer_id, server_id, channel_id, file_path, message_id, message_text,
-                            vthumb, override_width, override_height, voice, poster, album,
+                            vthumb, override_width, override_height, voice, poster, album, read,
                             &cmd_tx,
                             &event_tx, &server_states, &bundle_keypair, &device_keypair, &pub_key_b64, &local_peer_str,
                             &device_peer_id,
@@ -3594,6 +3731,14 @@ async fn run_event_loop(
                     }
 
                     #[cfg(test)]
+                    NodeCommand::TestCarryIn { device, room, msg } => {
+                        let envelope = MessageEnvelope::Carried { msg, at_ms: super::frame_auth::seal_stamp_ms() };
+                        if let Ok(json) = serde_json::to_string(&envelope) {
+                            super::olm_lane::carry_json(&ws_cmd_tx, &device, Some(&room), json, super::olm_lane::NoSession::Reach);
+                        }
+                    }
+
+                    #[cfg(test)]
                     NodeCommand::TestEnvelopeJson { device, json } => {
                         super::olm_lane::carry_json(&ws_cmd_tx, &device, None, json, super::olm_lane::NoSession::Queue);
                     }
@@ -3631,6 +3776,11 @@ async fn run_event_loop(
                     }
 
                     #[cfg(test)]
+                    NodeCommand::TestJoinStashHolds { server_id, master, reply } => {
+                        let _ = reply.send(super::join_stash::holds_for_test(&server_id, &master));
+                    }
+
+                    #[cfg(test)]
                     NodeCommand::TestAgeHeldCommits { by } => {
                         if let Some(mls_mgr) = mls.as_mut() {
                             mls_mgr.age_held_commits(by);
@@ -3661,6 +3811,9 @@ async fn run_event_loop(
                                 if let Some(auth) = mls_mgr.epoch_auth_digest(&sid) {
                                     snap.mls_epoch_auth.insert(sid.clone(), auth);
                                 }
+                                if let Ok(key) = mls_mgr.export_secret(&sid, "sframe", b"", 32) {
+                                    snap.mls_sframe.insert(sid.clone(), hex::encode(key));
+                                }
                                 snap.mls_silent.insert(sid.clone(), mls_mgr.lead.skipped(&sid).into_iter().collect());
                             }
                             (snap.mls_held_commits, snap.mls_lapsed_commits, snap.mls_held_welcomes) = mls_mgr.held_and_lapsed();
@@ -3684,6 +3837,7 @@ async fn run_event_loop(
                             peers.extend(set.iter().cloned());
                         }
                         snap.room_peers = peers.into_iter().collect();
+                        snap.rooms = ws_room_peers.iter().map(|(room, set)| (room.clone(), set.iter().cloned().collect())).collect();
                         snap.carried = frame_budget.carried();
                         snap.olm_one_time_keys = olm.stored_one_time_key_count();
                         snap.mls_minted = mls.as_ref().map(|m| m.minted_groups()).unwrap_or_default();
@@ -3702,6 +3856,7 @@ async fn run_event_loop(
                         snap.digest_busy = crdt_resync.op_sync.busy();
                         snap.denied_rooms = denials.rooms();
                         snap.unsent_marks = server_states.keys().filter(|s| crdt_resync.unsent.marked(s)).cloned().collect();
+                        snap.channel_catch_ups = channel_asks.catch_ups();
                         if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
                             snap.device_links = store.get_all_device_links().unwrap_or_default();
                         }
@@ -3738,7 +3893,8 @@ async fn run_event_loop(
                         }
                         door_rooms.on_connected();
                         // Before the joins below, so the pacer prices them by what each room holds.
-                        super::room_bounds::send(&ws_cmd_tx, &server_states, &local_peer_str, &mut room_bounds_sent, true);
+                        let held = (&server_states, &pending_server_joins, mls.as_ref());
+                        super::room_bounds::tell(&ws_cmd_tx, held, &local_peer_str, (&db_path, &db_passphrase), &mut room_bounds_sent, true);
                         // Phase 2: if we're serving as a peer forwarder, the
                         // relay forgot our fwd room on the reconnect — rejoin
                         // (media legs survive the signaling blip).
@@ -3989,6 +4145,10 @@ async fn run_event_loop(
                         // peers re-advertise on rejoin (issue #41 pre-negotiation).
                         peer_auto_dl.clear();
                         relay_catchup_done.clear();
+                        // Sync-gating state of the dead session: only here, never on Suspended
+                        // (which keeps everything); both only forget, the asks go out later.
+                        sync_coordinator.went_away();
+                        channel_asks.went_away(std::time::Instant::now());
                         join_hold.went_away(&server_states);
                         crdt_resync.op_sync.went_away();
                         // A new socket means a fresh mailbox replay burst, so the
@@ -4366,10 +4526,7 @@ async fn run_event_loop(
                                                         if is_mls_coordinator(mls_mgr, sid, server_states.get(sid), &local_peer_str, &ws_room_peers) {
                                                             super::frame_budget::pace_plain(
                                                                 &mut frame_budget, &ws_cmd_tx, &ws_room_peers, &device_peer_id,
-                                                                &peer_id, &HavenMessage::MlsKeyPackageRequest {
-                                                                    server_id: sid.clone(),
-                                                                    channel_id: None,
-                                                                },
+                                                                &peer_id, &super::crypto_handler::key_package_request(mls_mgr, state, sid, None),
                                                             );
                                                         }
                                                     }
@@ -4414,25 +4571,16 @@ async fn run_event_loop(
                                     // not the raw device id the relay reported, or a multi-device friend's
                                     // timestamp lookup misses and we mis-page the sync.
                                     {
-                                        if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                                            let convo = super::resolver::resolve(&peer_id);
-                                            // Multi-device peer-fallback: if WE have a sibling, ask for BOTH
-                                            // directions, so a friend re-serves the messages we sent from another,
-                                            // possibly offline, device.
-                                            let multi_device =
-                                                !super::resolver::devices_for(&master_peer_str).is_empty();
-                                            let (since, gap) = store.dm_sync_anchor(&convo, multi_device);
+                                        let convo = super::resolver::resolve(&peer_id);
+                                        // Multi-device peer-fallback: if WE have a sibling, ask for BOTH
+                                        // directions, so a friend re-serves the messages we sent from another,
+                                        // possibly offline, device.
+                                        let multi_device =
+                                            !super::resolver::devices_for(&master_peer_str).is_empty();
+                                        if let Some(ask) = Box::pin(super::dm_sync::dm_sync_request_off_loop(&db_path, &db_passphrase, &peer_id, &convo, multi_device)).await {
                                             // Without a session yet, the one it will form asks on its own
                                             // (`request_dm_resync_after_rekey`).
-                                            super::olm_lane::carry(
-                                                &ws_cmd_tx, &peer_id, None,
-                                                &HavenMessage::DmSyncRequest {
-                                                    since_timestamp: since,
-                                                    both_directions: multi_device,
-                                                    gap,
-                                                },
-                                                super::olm_lane::NoSession::Drop,
-                                            );
+                                            super::olm_lane::carry(&ws_cmd_tx, &peer_id, None, &ask, super::olm_lane::NoSession::Drop);
                                         }
                                     }
 
@@ -4484,7 +4632,9 @@ async fn run_event_loop(
                         }
                         // A joiner sees nobody in a locked room: its request goes to the room.
                         if !proved
-                            && let Some(pending) = pending_server_joins.get_mut(&room).filter(|p| !p.stops_asking())
+                            && let Some(pending) = pending_server_joins
+                                .get_mut(&room)
+                                .filter(|p| !p.stops_asking() && !p.waits_to_ask(super::types::now_ms()))
                             && super::join_lane::send_request_to_room(&ws_cmd_tx, &room, &device_peer_id, pending)
                         {
                             hollow_log!("[HOLLOW-CRDT] Sent our join request for {room} to the whole room");
@@ -5049,25 +5199,16 @@ async fn run_event_loop(
                                     // High-water keyed by the peer's MASTER (conversation
                                     // key), not the raw device id (multi-device).
                                     {
-                                        if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                                            let convo = super::resolver::resolve(pid_str);
-                                            // Multi-device peer-fallback (see PeerJoined
-                                            // site): both directions from our both-way
-                                            // high-water iff we have a sibling.
-                                            let multi_device =
-                                                !super::resolver::devices_for(&master_peer_str).is_empty();
-                                            let (since, gap) = store.dm_sync_anchor(&convo, multi_device);
+                                        let convo = super::resolver::resolve(pid_str);
+                                        // Multi-device peer-fallback (see PeerJoined
+                                        // site): both directions from our both-way
+                                        // high-water iff we have a sibling.
+                                        let multi_device =
+                                            !super::resolver::devices_for(&master_peer_str).is_empty();
+                                        if let Some(ask) = Box::pin(super::dm_sync::dm_sync_request_off_loop(&db_path, &db_passphrase, pid_str, &convo, multi_device)).await {
                                             // Without a session yet, the one it will form asks on its own
                                             // (`request_dm_resync_after_rekey`).
-                                            super::olm_lane::carry(
-                                                &ws_cmd_tx, pid_str, None,
-                                                &HavenMessage::DmSyncRequest {
-                                                    since_timestamp: since,
-                                                    both_directions: multi_device,
-                                                    gap,
-                                                },
-                                                super::olm_lane::NoSession::Drop,
-                                            );
+                                            super::olm_lane::carry(&ws_cmd_tx, pid_str, None, &ask, super::olm_lane::NoSession::Drop);
                                         }
                                     }
 
@@ -5371,6 +5512,9 @@ async fn run_event_loop(
                                 );
                             }
                         }
+                        // HOL-SEC-286: the owner moved the lock past us, so ask about the restore again soon.
+                        let held_door = server_states.get(&server).and_then(|s| s.liveness_state(&local_peer_str).join_lock.newest_door_id()).map(|(n, _)| n);
+                        crdt_resync.settled.note_lock(&server, lock_keeper.relay_tip(&server).map(|t| t.n), held_door, std::time::Instant::now());
                         door_rooms.chain_read(&server, lock_keeper.relay_tip(&server).map(|t| t.n), &server_states, &local_peer_str, &ws_cmd_tx);
                         // A server we are joining: seal to it, and judge what waited for it.
                         let held = sync_handler::handle_join_lock_chain(
@@ -5689,7 +5833,10 @@ async fn run_event_loop(
                                     // A peer the relay hides from us, speaking to us as a joiner:
                                     // keep the way back to it.
                                     if !ws_room_peers.get(&room).is_some_and(|peers| peers.contains(&from))
-                                        && pending_server_joins.contains_key(&room)
+                                        && (pending_server_joins.contains_key(&room)
+                                            || super::settled_out::keeps_way_back(&room, &from, &server_states, &local_peer_str, &|state, device| {
+                                                super::settled_out::owner_counts(state, device, &db_path, &db_passphrase)
+                                            }))
                                     {
                                         super::door_room::note_heard(&from, &room);
                                     }
@@ -6051,7 +6198,7 @@ async fn run_event_loop(
                         && !state.refused_own_admission(&local_peer_str)
                         && !pending_server_joins.contains_key(&server_id);
                     if evicted {
-                        leave_evicted_server(&mut server_states, &mut mls, &crypto_store, &crdt_store, &ws_cmd_tx, &event_tx, &server_id).await;
+                        leave_evicted_server(&mut server_states, &mut mls, &crypto_store, &crdt_store, &ws_cmd_tx, &event_tx, &mut leave_book, &local_peer_str, &device_peer_id, &server_id).await;
                     } else {
                         let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id }).await;
                     }
@@ -6079,9 +6226,9 @@ async fn run_event_loop(
                                 retire_rounds.resume(vec![r], std::time::Instant::now());
                             }
                         }
-                        super::retire_round::RetireStep::Again { server, device } => {
+                        super::retire_round::RetireStep::Again { server, device, removed_ms } => {
                             let posts = crate::storage::MessageStore::lease(&db_path, &db_passphrase).ok();
-                            let posts_of = |sid: &str| posts.as_ref().and_then(|s| s.newest_post_of_device(sid, &local_peer_str, &device));
+                            let posts_of = |sid: &str| Some(super::retire_window::retire_window(posts.as_deref(), sid, &local_peer_str, &device, removed_ms));
                             sync_handler::retire_device_ops(
                                 &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
                                 &event_tx, &local_peer_str, &device_keypair, &device, Some(&server), &posts_of, &crypto_store, &crdt_store,
@@ -6147,6 +6294,9 @@ async fn run_event_loop(
                     );
                 }
                 sync_handler::reask_join_locks(&mut pending_server_joins, &ws_cmd_tx);
+                sync_handler::ask_waiting_joins_again(
+                    &mut pending_server_joins, &ws_cmd_tx, &crdt_store, &master_keypair, super::types::now_ms(),
+                );
                 outwaited_joins_step(
                     &mut pending_server_joins, &mut server_states, &mut crdt_resync.shared_joins, &mut mls,
                     &event_tx, &ws_cmd_tx, &crypto_store, &crdt_store, &mut leave_book, &local_peer_str, &device_peer_id,
@@ -6452,11 +6602,9 @@ async fn run_event_loop(
                                 |device| peer_is_reachable(&ws_room_peers, device),
                             );
                             for (peer_id_str, cid) in &asks {
-                                channel_asks.asked_aside(&server_id, cid, peer_id_str, std::time::Instant::now());
-                                super::olm_lane::carry(
-                                    &ws_cmd_tx, peer_id_str, None,
-                                    &sync_handler::channel_sync_request(&store, &server_id, cid, true),
-                                    super::olm_lane::NoSession::Queue,
+                                sync_handler::send_catch_up(
+                                    &mut channel_asks, &store, &ws_cmd_tx, &mut sync_handler::Via::Carry,
+                                    &server_id, cid, peer_id_str, super::channel_asks::Slot::Aside,
                                 );
                             }
                         }
@@ -6547,6 +6695,10 @@ async fn run_event_loop(
                         match retried {
                             Some(Ok(crate::crypto::Verdict::Accept)) => {
                                 hollow_log!("[HOLLOW-MLS] Held Welcome for {group_key} now passes, joined");
+                                // B2: a held Welcome opens no hole, even for the join it answers.
+                                if channel_id.is_none() {
+                                    channel_asks.history.take_joined(&server_id);
+                                }
                                 let sync_peer = crate::node::crypto_handler::mls_sync_partner(
                                     server_states.get(&server_id), sender.as_ref(), None,
                                 );
@@ -6626,6 +6778,8 @@ async fn run_event_loop(
                         mls_batch_timer.tick().await;
                     }
                 }
+                let queued: usize = pending_mls_key_packages.values().map(Vec::len).sum();
+                mls_early_tick.ticked(std::time::Instant::now(), queued);
             }
 
             _ = rebootstrap_timer.tick() => {
@@ -6645,7 +6799,8 @@ async fn run_event_loop(
                 // once per period, spread over the ticks; ws_client re-joins nothing
                 // unless what it was told differs (presence_audit.rs).
                 audit_tick = audit_tick.wrapping_add(1);
-                super::room_bounds::send(&ws_cmd_tx, &server_states, &local_peer_str, &mut room_bounds_sent, false);
+                let held = (&server_states, &pending_server_joins, mls.as_ref());
+                super::room_bounds::tell(&ws_cmd_tx, held, &local_peer_str, (&db_path, &db_passphrase), &mut room_bounds_sent, false);
                 for room_code in audited_rooms(&server_states, active_room.as_deref()) {
                     if super::presence_audit::due_on_tick(&room_code, &device_peer_id, audit_tick) {
                         let _ = ws_cmd_tx.send(super::ws_client::WsCommand::DiscoverPeers { room_code });
@@ -6748,6 +6903,46 @@ async fn run_event_loop(
             _ = sync_dispatch_timer.tick() => {
                 arm_started = Some(("timer", "sync_dispatch", std::time::Instant::now()));
                 let now = std::time::Instant::now();
+                // HOL-SEC-286: notices, asks, answers and kept leaves.
+                let settled_tick = {
+                    let caught_up = |sid: &str| join_hold.answers_now(sid, &super::join_hold::visible_members(sid, &server_states, &ws_room_peers));
+                    let cx = super::settled_out::TickCtx {
+                        server_states: &server_states, ws_cmd_tx: &ws_cmd_tx, us: &local_peer_str, device: &device_keypair,
+                        db_path: &db_path, db_passphrase: &db_passphrase, on_screen: !super::ws_client::backgrounded(), caught_up: &caught_up,
+                    };
+                    super::settled_out::tick(&mut crdt_resync.settled, &cx, now)
+                };
+                for server_id in settled_tick.updated {
+                    let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id }).await;
+                }
+                for server_id in settled_tick.leave_now {
+                    hollow_log!("[HOLLOW-CRDT] The restore of {server_id} decided: our kept leave runs now");
+                    leave_server_now(
+                        &mut server_states, &mut mls, &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair,
+                        &local_peer_str, &device_peer_id, server_id.clone(), &crypto_store, &crdt_store, &mut leave_book,
+                        &mut door_rooms, &mut pending_server_joins, &mut crdt_resync, &olm,
+                    ).await;
+                    // The kept leave's row goes only once the leave ran.
+                    if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
+                        crdt_resync.settled.leave_ran(&store, &server_id, server_states.contains_key(&server_id));
+                    }
+                }
+                // Live legacy-id posts held back once 0.14 interop ends (HOL-SEC-300).
+                for scope in super::mid_commit::due_catch_ups(&local_peer_str, now) {
+                    match scope {
+                        super::mid_commit::CatchUp::Channel { sid, cid } => {
+                            if !sync_handler::catch_up_held_back(
+                                &server_states, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &mut channel_asks,
+                                &mut frame_budget, &device_peer_id, &sid, &cid, &db_path, &db_passphrase,
+                            ) {
+                                super::mid_commit::retry_catch_up(&local_peer_str, super::mid_commit::CatchUp::Channel { sid, cid }, now);
+                            }
+                        }
+                        super::mid_commit::CatchUp::Dm { device } => {
+                            Box::pin(request_dm_resync_after_rekey(&device, &local_peer_str, &ws_cmd_tx, &ws_room_peers, &db_path, &db_passphrase)).await;
+                        }
+                    }
+                }
                 for queued in crdt_resync.shared_joins.due(now) {
                     let sid = queued.entry.server_id.clone();
                     super::shared_servers::start_reentry(
@@ -6798,18 +6993,21 @@ async fn run_event_loop(
                     let state = server_states.get(server_id);
                     for (channel_id, _) in channels {
                         let (Some(state), Some(store)) = (state, sync_store.as_ref()) else { continue };
+                        // A channel taken from the top gets its tail instead (history_fill).
+                        if !sync_handler::catch_up_wanted(store, &channel_asks, server_id, channel_id) {
+                            continue;
+                        }
                         let holders = super::channel_asks::holders_among(state, peers.iter(), channel_id);
                         let Some(holder) = channel_asks.start_catch_up(server_id, channel_id, &holders, std::time::Instant::now()) else {
                             continue;
                         };
-
-                        // A ChannelSyncRequest over Olm rather than an MLS ChannelProbe: an MLS
-                        // probe silently fails at a stale epoch after reconnection, so sync never
-                        // completes. The response handler uses MLS if available, Olm otherwise.
-                        let request = sync_handler::channel_sync_request(store, server_id, channel_id, true);
-                        // One ask per channel: paced, as a server of many channels would
-                        // overrun the peer's bucket.
-                        super::frame_budget::pace_carried(&mut frame_budget, &ws_cmd_tx, &device_peer_id, &holder, &request);
+                        // Over Olm rather than an MLS ChannelProbe: an MLS probe silently fails
+                        // at a stale epoch after reconnection. One ask per channel, paced, as a
+                        // server of many channels would overrun the peer's bucket.
+                        sync_handler::send_catch_up(
+                            &mut channel_asks, store, &ws_cmd_tx, &mut sync_handler::Via::Paced(&mut frame_budget, &device_peer_id),
+                            server_id, channel_id, &holder, super::channel_asks::Slot::Catch,
+                        );
                     }
 
                     let _ = event_tx.send(NetworkEvent::MessageSyncStarted {
@@ -6827,7 +7025,20 @@ async fn run_event_loop(
                             .unwrap_or_default()
                     },
                 );
-                sync_handler::ask_channel_holders(&mut frame_budget, &ws_cmd_tx, &device_peer_id, moved, &db_path, &db_passphrase);
+                if !moved.is_empty()
+                    && let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase)
+                {
+                    for (sid, cid, holder) in moved {
+                        sync_handler::send_catch_up(
+                            &mut channel_asks, &store, &ws_cmd_tx, &mut sync_handler::Via::Paced(&mut frame_budget, &device_peer_id),
+                            &sid, &cid, &holder, super::channel_asks::Slot::Catch,
+                        );
+                    }
+                }
+                drive_history_fill(
+                    &mut channel_asks, &server_states, &ws_room_peers, &mls, &local_peer_str, &device_peer_id,
+                    &ws_cmd_tx, &mut frame_budget, &event_tx, &db_path, &db_passphrase,
+                ).await;
 
                 sync_coordinator.cleanup_stale();
 
@@ -6847,10 +7058,11 @@ async fn run_event_loop(
                             continue;
                         }
                         // Beside any catch-up in flight: that one may have been refused the post.
-                        channel_asks.asked_aside(&sid, &cid, &device, std::time::Instant::now());
                         hollow_log!("[HOLLOW-SYNC] A roster asked for a refused post landed: catching up {cid} in {sid} from {device}");
-                        let request = sync_handler::channel_sync_request(&store, &sid, &cid, true);
-                        super::frame_budget::pace_carried(&mut frame_budget, &ws_cmd_tx, &device_peer_id, &device, &request);
+                        sync_handler::send_catch_up(
+                            &mut channel_asks, &store, &ws_cmd_tx, &mut sync_handler::Via::Paced(&mut frame_budget, &device_peer_id),
+                            &sid, &cid, &device, super::channel_asks::Slot::Aside,
+                        );
                     }
                 }
                 for (device, ask) in crdt_resync.take_roster_asks() {
@@ -7011,32 +7223,12 @@ async fn run_event_loop(
                         }
                     }
 
-                    // 2c. Message retention: prune old messages per server setting.
-                    // Forward-only: only prune messages sent after the policy was set.
-                    if let Ok(msg_store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
-                        for (server_id, state) in &server_states {
-                            let msg_policy = state.settings
-                                .get("retention_messages")
-                                .map(|r| r.read().clone())
-                                // Absent = PERMANENT. A year of a busy server's text is a few
-                                // megabytes, and a community losing its first year one morning is
-                                // the "where did it go" feeling Hollow exists to remove.
-                                .unwrap_or_else(|| "permanent".to_string());
-                            if let Some(days) = crate::vault::adaptive::parse_retention_days(&msg_policy) {
-                                let since = state.settings
-                                    .get("retention_messages_since")
-                                    .and_then(|r| r.read().parse::<i64>().ok())
-                                    .unwrap_or(0);
-                                let cutoff = now_ts - (days as i64 * 86400);
-                                if cutoff > since {
-                                    match msg_store.prune_channel_messages_in_range(server_id, since, cutoff) {
-                                        Ok(n) if n > 0 => hollow_log!("[HOLLOW-RETENTION] Pruned {n} channel messages older than {days}d for {server_id}"),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // 2c. Message retention (absent = PERMANENT) and this device's history
+                    // window, off the event loop: never a row held at first sight on 0.15.
+                    super::sync_handler::keep_prune_step(
+                        server_states.iter().map(|(sid, st)| (sid.clone(), super::sync_handler::server_retention_policy(st))).collect(),
+                        &keep_prune_gate, &db_path, &db_passphrase, &event_tx,
+                    );
 
                     // 3. Shard health: detect under-replicated content and request repairs via MLS.
                     // Rooms hold DEVICE ids while placements and members are MASTER-keyed, so
@@ -7339,6 +7531,17 @@ async fn run_event_loop(
                 }
             }
 
+            _ = change_key_timer.tick() => {
+                arm_started = Some(("timer", "change_keys", std::time::Instant::now()));
+                super::sync_handler::refresh_change_keys_step(&mut channel_asks, &change_key_busy, &db_path, &db_passphrase, &local_peer_str);
+                Box::pin(super::dm_sync::run_parked(
+                    &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &ws_room_peers,
+                    &mut pending_messages, &mut key_request_in_flight,
+                    &device_keypair, &device_peer_id, &local_peer_str, &db_path, &db_passphrase,
+                ))
+                .await;
+            }
+
             // Asset-rail retry sweep. Cheap by construction: an empty pending
             // table returns before it touches SQLCipher, and a non-empty one
             // opens the store at most once for the whole tick.
@@ -7541,7 +7744,7 @@ fn dm_event_convo(
 /// encrypting on a ratchet we could not decrypt, so its messages never rendered;
 /// this recovers them without the restart that used to be the only cure. The
 /// receiver dedups by message_id, so a redundant re-serve is harmless.
-fn request_dm_resync_after_rekey(
+async fn request_dm_resync_after_rekey(
     peer_str: &str,
     master_peer_str: &str,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -7555,23 +7758,14 @@ fn request_dm_resync_after_rekey(
     if peer_is_forwarder_only(ws_room_peers, peer_str) {
         return;
     }
-    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-        let convo = super::resolver::resolve(peer_str);
-        // Multi-device: if WE have a sibling, request both directions from our
-        // cross-direction high-water mark (mirrors the PeerJoined DM-sync) so a
-        // friend also re-serves messages we sent from another device.
-        let multi_device = !super::resolver::devices_for(master_peer_str).is_empty();
-        let (since, gap) = store.dm_sync_anchor(&convo, multi_device);
-        hollow_log!("[HOLLOW-SYNC] Post-rekey DM resync from {peer_str} since {since} (both={multi_device})");
-        super::olm_lane::carry(
-            ws_cmd_tx, peer_str, None,
-            &HavenMessage::DmSyncRequest {
-                since_timestamp: since,
-                both_directions: multi_device,
-                gap,
-            },
-            super::olm_lane::NoSession::Queue,
-        );
+    let convo = super::resolver::resolve(peer_str);
+    // Multi-device: if WE have a sibling, request both directions from our
+    // cross-direction high-water mark (mirrors the PeerJoined DM-sync) so a
+    // friend also re-serves messages we sent from another device.
+    let multi_device = !super::resolver::devices_for(master_peer_str).is_empty();
+    if let Some(ask) = Box::pin(super::dm_sync::dm_sync_request_off_loop(db_path, db_passphrase, peer_str, &convo, multi_device)).await {
+        hollow_log!("[HOLLOW-SYNC] Post-rekey DM resync from {peer_str} (both={multi_device})");
+        super::olm_lane::carry(ws_cmd_tx, peer_str, None, &ask, super::olm_lane::NoSession::Queue);
     }
 }
 
@@ -7579,7 +7773,7 @@ fn request_dm_resync_after_rekey(
 /// the requester built its half before asking, ours may never have been built,
 /// and a user-visible MessageSendFailed for an internal reply would be wrong.
 #[allow(clippy::too_many_arguments)]
-async fn send_dm_sync_reply(
+pub(super) async fn send_dm_sync_reply(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
     event_tx: &mpsc::Sender<NetworkEvent>,
@@ -7614,72 +7808,6 @@ async fn send_dm_sync_reply(
     }
 }
 
-/// Pack stored DM messages into wire `DmSyncItem`s, joining each message's
-/// reactions and file metadata in two batch queries. Shared by the friend
-/// `DmSyncRequest` responder and the multi-device sibling backfill responder.
-fn build_dm_sync_items(
-    store: &crate::storage::MessageStore,
-    messages: &[crate::storage::messages::StoredMessage],
-) -> super::sync_handler::SyncPage<DmSyncItem> {
-    let msg_ids: Vec<String> = messages.iter().filter_map(|m| m.message_id.clone()).collect();
-    let reactions_map = store.load_reactions_for_sync(&msg_ids).unwrap_or_default();
-    let file_ids: Vec<&str> = messages.iter().filter_map(|m| m.file_id.as_deref()).collect();
-    let file_meta_map = store.get_file_metadata_batch(&file_ids).unwrap_or_default();
-
-    let mut budget = super::sync_handler::PreviewBudget::new();
-    let mut items: Vec<DmSyncItem> = Vec::with_capacity(messages.len());
-    let mut truncated = false;
-
-    for m in messages {
-        // Budget spent → END the page (the caller flags `has_more`), never
-        // pack a message without the card it was signed with. See
-        // `sync_handler::SYNC_PREVIEW_BUDGET_BYTES`.
-        if let Some(lp) = &m.link_preview {
-            if !budget.fits(lp, items.len()) {
-                hollow_log!(
-                    "[HOLLOW-SYNC] Preview budget spent after {} DM(s) — cutting the page short (has_more)",
-                    items.len()
-                );
-                truncated = true;
-                break;
-            }
-        }
-        let reactions = m.message_id.as_ref()
-            .and_then(|mid| reactions_map.get(mid))
-            .map(|rs| rs.iter().map(|(e, p, ts, sig, pk)| SyncReactionItem {
-                e: e.clone(), p: p.clone(), ts: *ts, sig: sig.clone(), pk: pk.clone(), dev: None,
-            }).collect())
-            .unwrap_or_default();
-        let file_meta = m.file_id.as_ref().and_then(|fid| {
-            file_meta_map.get(fid.as_str()).map(|f| SyncFileMetaItem::from_stored(f, f.sender_id.clone()))
-        });
-        // Deletion proof rides with the hidden flag (REJECT-ABSENT on apply).
-        let (hidden_at, hidden_sig, hidden_pk) = message_ops::deletion_proof_fields(
-            store, m.hidden_at, m.message_id.as_deref(),
-        );
-        items.push(DmSyncItem {
-            t: m.text.clone(),
-            ts: m.timestamp,
-            mine: m.is_mine,
-            sig: m.signature.clone(),
-            pk: m.public_key.clone(),
-            mid: m.message_id.clone(),
-            edited_at: m.edited_at,
-            reply_to: m.reply_to_mid.clone(),
-            file_id: m.file_id.clone(),
-            file_meta,
-            hidden_at,
-            hidden_sig,
-            hidden_pk,
-            order_us: m.order_us,
-            lp_digest: m.link_preview.as_ref().map(crypto_handler::link_preview_digest),
-            album: m.album_id.clone(),
-            lp: m.link_preview.clone().map(Box::new),
-            reactions,
-        });
-    }
-    super::sync_handler::SyncPage { items, truncated }
-}
 
 /// Act on rosters followed from the store (another process changed them): drop the
 /// removed devices' sessions and leaves, and tell the app each device list moved.
@@ -8319,6 +8447,7 @@ async fn take_resync_page(
     voice_channel_gossip_mode: &mut HashMap<String, bool>,
     gossip_overlays: &mut HashMap<String, super::gossip::GossipOverlay>,
     pending_server_joins: &HashMap<String, PendingJoin>,
+    leave_book: &mut super::leave_book::LeaveBook,
     local_peer_str: &str,
     device_peer_id: &str,
     peer_str: &str,
@@ -8359,7 +8488,7 @@ async fn take_resync_page(
             }
             let _ = event_tx.send(NetworkEvent::ServerDeleted { server_id: server_id.clone() }).await;
         } else if evicted {
-            leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, &server_id).await;
+            leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, leave_book, local_peer_str, device_peer_id, &server_id).await;
         } else {
             let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
         }
@@ -8372,7 +8501,9 @@ async fn take_resync_page(
 }
 
 /// Drop a server our own state no longer lists us in: the state and its stored
-/// rows, the MLS group and its channel subgroups, the room, and the UI's entry.
+/// rows, the MLS group and its channel subgroups, the room, and the UI's entry. What ended
+/// our membership goes to the leave book first, for a rejoin to name.
+#[allow(clippy::too_many_arguments)]
 async fn leave_evicted_server(
     server_states: &mut HashMap<String, ServerState>,
     mls: &mut Option<MlsManager>,
@@ -8380,6 +8511,9 @@ async fn leave_evicted_server(
     crdt_store: &super::crdt_store::CrdtStore,
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     event_tx: &mpsc::Sender<NetworkEvent>,
+    leave_book: &mut super::leave_book::LeaveBook,
+    local_peer_str: &str,
+    device_peer_id: &str,
     server_id: &str,
 ) {
     if super::floor::holds_server(server_states, mls, crypto_store, crdt_store, server_id) {
@@ -8387,6 +8521,9 @@ async fn leave_evicted_server(
         return;
     }
     hollow_log!("[HOLLOW-CRDT] Our state no longer lists us in {server_id}: durable teardown");
+    if let Some(state) = server_states.get(server_id) {
+        leave_book.note_torn_down(state, local_peer_str, device_peer_id);
+    }
     super::relay_denial::forget(server_id);
     let sub_cids: Vec<String> = server_states.get(server_id)
         .map(|s| s.subgroup_channel_ids())
@@ -8551,6 +8688,7 @@ async fn apply_remote_crdt_op(
     voice_channel_participants: &mut HashMap<String, std::collections::HashSet<String>>,
     voice_channel_gossip_mode: &mut HashMap<String, bool>,
     pending_server_joins: &HashMap<String, PendingJoin>,
+    leave_book: &mut super::leave_book::LeaveBook,
     bundle_keypair: &crate::identity::native_identity::NativeKeypair,
     crdt_store: &super::crdt_store::CrdtStore,
     local_peer_str: &str,
@@ -8563,7 +8701,7 @@ async fn apply_remote_crdt_op(
     let may_take_our_seat = Box::pin(apply_remote_crdt_op_inner(
         server_states, crdt_resync, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays,
         mls, crypto_store, pending_mls_key_packages, pending_mls_removals,
-        pending_server_joins, crdt_store, local_peer_str, peer_str,
+        pending_server_joins, leave_book, crdt_store, local_peer_str, device_peer_id, peer_str,
         server_id, op_json,
     ))
     .await;
@@ -8611,8 +8749,10 @@ async fn apply_remote_crdt_op_inner(
     pending_mls_key_packages: &mut HashMap<String, Vec<(String, Vec<u8>)>>,
     pending_mls_removals: &mut HashMap<String, Vec<String>>,
     pending_server_joins: &HashMap<String, PendingJoin>,
+    leave_book: &mut super::leave_book::LeaveBook,
     crdt_store: &super::crdt_store::CrdtStore,
     local_peer_str: &str,
+    device_peer_id: &str,
     peer_str: &str,
     server_id: String,
     op_json: String,
@@ -8786,6 +8926,9 @@ async fn apply_remote_crdt_op_inner(
                         message_id: message_id.clone(),
                     }).await;
                 }
+                CrdtPayload::PinnedPostAuthor { .. } => {
+                    let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
+                }
                 // Refused by `op_allowed` since public channels went; never applied.
                 CrdtPayload::ChannelPublicChanged { .. } => {
                     let _ = event_tx.send(NetworkEvent::ServerUpdated {
@@ -8812,7 +8955,9 @@ async fn apply_remote_crdt_op_inner(
                 let sub_cids: Vec<String> = server_states.get(&server_id)
                     .map(|s| s.subgroup_channel_ids())
                     .unwrap_or_default();
-                server_states.remove(&server_id);
+                if let Some(state) = server_states.remove(&server_id) {
+                    leave_book.note_torn_down(&state, local_peer_str, device_peer_id);
+                }
                 if let Some(mls_mgr) = mls.as_mut() {
                     if mls_mgr.has_group(&server_id) {
                         mls_mgr.remove_group(&server_id);
@@ -8924,11 +9069,9 @@ fn ask_sender_for_channels(
     }
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
     for cid in &sync_cids {
-        channel_asks.asked_aside(server_id, cid, peer_str, std::time::Instant::now());
-        super::olm_lane::carry(
-            ws_cmd_tx, peer_str, None,
-            &super::sync_handler::channel_sync_request(&store, server_id, cid, true),
-            super::olm_lane::NoSession::Queue,
+        super::sync_handler::send_catch_up(
+            channel_asks, &store, ws_cmd_tx, &mut super::sync_handler::Via::Carry,
+            server_id, cid, peer_str, super::channel_asks::Slot::Aside,
         );
     }
     hollow_log!("[HOLLOW-MLS] Requested immediate sync from {peer_str} for {} channel(s) in {group_key}", sync_cids.len());
@@ -9073,23 +9216,222 @@ async fn after_welcome_joined(
                 Some(cid) => vec![cid.clone()],
                 None => state.channels.keys().cloned().collect(),
             };
-            // The member whose Welcome let us in is asked first, unless an ask of the
-            // channel is already under way (opening it while the join completed).
-            let now = std::time::Instant::now();
-            for cid in sync_cids
-                .iter()
-                .filter(|c| state.can_see_channel(&peer_master, c) && channel_asks.start_with(server_id, c, sync_peer, &peer_master, now))
-            {
-                super::olm_lane::carry(
-                    ws_cmd_tx, sync_peer, None,
-                    &super::sync_handler::channel_sync_request(&store, server_id, cid, true),
-                    super::olm_lane::NoSession::Queue,
-                );
+            // B2: the first server Welcome after a join this process completed may open
+            // holes for channels added since; a repair, a subgroup or a meeting never does.
+            if channel_id.is_none() && !super::conference::is_conference_sid(server_id) && channel_asks.history.take_joined(server_id) {
+                open_join_holes(&store, state, server_id, local_peer_str);
             }
+            // Channels taken from the top get their tail from the welcomer first
+            // (history_fill); the rest catch up from it.
+            channel_asks.history.prefer(server_id, sync_peer, &peer_master);
+            let now = std::time::Instant::now();
+            let wanted: Vec<&String> = sync_cids
+                .iter()
+                .filter(|c| state.can_see_channel(&peer_master, c) && super::sync_handler::catch_up_wanted(&store, channel_asks, server_id, c))
+                .collect();
+            let catch: Vec<&String> = wanted.into_iter().filter(|c| channel_asks.start_with(server_id, c, sync_peer, &peer_master, now)).collect();
+            let mut sent = std::collections::HashSet::new();
+            for cid in catch {
+                if super::sync_handler::send_catch_up(
+                    channel_asks, &store, ws_cmd_tx, &mut super::sync_handler::Via::Carry,
+                    server_id, cid, sync_peer, super::channel_asks::Slot::Catch,
+                ) {
+                    sent.insert(cid.clone());
+                }
+            }
+            super::sync_handler::owe_own_welcomer(channel_asks, state, server_id, sync_peer, local_peer_str, &sync_cids, &sent);
         }
     }
 }
 
+
+/// One pass of the newest-first history fill (HISTORY_SYNC_PLAN §3.3), from the 100 ms
+/// sync tick: read servers whose channels changed, open holes for channels we just came
+/// to see, move silent fills on, close start claims nobody else can confirm, send what
+/// `history_fill` wants now, and tell Dart what landed in batches.
+#[allow(clippy::too_many_arguments)]
+async fn drive_history_fill(
+    channel_asks: &mut super::channel_asks::ChannelAsks,
+    server_states: &HashMap<String, ServerState>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    mls: &Option<MlsManager>,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    frame_budget: &mut super::frame_budget::FrameBudget,
+    event_tx: &mpsc::Sender<NetworkEvent>,
+    db_path: &str,
+    db_passphrase: &str,
+) {
+    use super::channel_asks::DescKind;
+    let now = std::time::Instant::now();
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
+    let held: Vec<String> = server_states
+        .iter()
+        .filter(|(sid, s)| !super::conference::is_conference_sid(sid) && !s.is_deleted() && s.is_member(local_peer_str))
+        .map(|(sid, _)| sid.clone())
+        .collect();
+    channel_asks.set_cap(server_states.values().map(|s| s.channels.len()).sum());
+    for (sid, cid, line) in channel_asks.history.retain_servers(&held) {
+        let _ = event_tx.send(super::sync_handler::fill_line_event(&sid, &cid, line)).await;
+    }
+    let ready = |sid: &str| {
+        ws_room_peers.get(sid).is_some_and(|p| !p.is_empty()) && mls.as_ref().is_some_and(|m| m.has_group(sid))
+    };
+    let holders_of = |sid: &str, cid: &str| {
+        server_states.get(sid).map(|state| super::channel_asks::holders(ws_room_peers, state, local_peer_str, cid)).unwrap_or_default()
+    };
+    let room_sig = |sid: &str| super::sync_handler::room_sig(ws_room_peers, sid);
+    for sid in channel_asks.history.scans_due(now, &ready, &held) {
+        let Some(state) = server_states.get(&sid) else { continue };
+        let views = super::sync_handler::fill_views(&store, state, &sid, local_peer_str);
+        let gained = channel_asks.history.scan(&sid, views, now);
+        if !gained.is_empty() {
+            // S8: a channel we just came to see and hold nothing of is taken from the top.
+            let drift = i64::try_from(crate::crdt::hlc::MAX_DRIFT_MS).unwrap_or(i64::MAX);
+            let live_from = super::types::now_ms().saturating_sub(drift);
+            if store.open_top_holes(&sid, &gained, i64::MAX, live_from).is_ok_and(|opened| !opened.is_empty()) {
+                channel_asks.history.dirty(&sid);
+            }
+        }
+        // S3: a start one identity claimed is asked to be confirmed once per session.
+        for (cid, by, top) in super::sync_handler::claimed_holes(&store, state, &sid) {
+            if !channel_asks.history.is_settled(&sid, &cid) && channel_asks.claim_of(&sid, &cid).is_none() {
+                let creator = super::sync_handler::channel_creator(state, &cid);
+                if let super::channel_asks::ClaimStep::Confirmed(how, witnesses) = channel_asks.claim(&sid, &cid, &by, top.clone(), creator.as_deref(), now) {
+                    super::sync_handler::confirm_start(&store, channel_asks, &sid, &cid, how, &witnesses, top.as_ref());
+                }
+            }
+        }
+    }
+    for moved in channel_asks.sweep_fills(now, &|d| super::channel_asks::reachable(ws_room_peers, d), &holders_of) {
+        if moved.device.is_none() && moved.kind == DescKind::Tail {
+            // 0.14-interop (L3): the holders left are all old apps: the old walk.
+            let holders = holders_of(&moved.sid, &moved.cid);
+            let mut via = super::sync_handler::Via::Paced(frame_budget, device_peer_id);
+            if super::legacy_014::start_walk(channel_asks, &store, ws_cmd_tx, &mut via, &moved.sid, &moved.cid, &holders, now) {
+                channel_asks.history.settle(&moved.sid, &moved.cid, None);
+            } else {
+                channel_asks.history.settle(&moved.sid, &moved.cid, Some(room_sig(&moved.sid)));
+                super::sync_handler::catch_since_join(channel_asks, &store, &moved.sid, &moved.cid);
+            }
+        } else {
+            channel_asks.history.dirty(&moved.sid);
+        }
+    }
+    let room = super::history_peek::Room { ws_room_peers, local_master: local_peer_str, own_device: device_peer_id };
+    let outs = super::history_peek::sweep(channel_asks, &|sid| server_states.get(sid), &room, now);
+    for event in peek_outs(outs, ws_cmd_tx, frame_budget, device_peer_id) {
+        let _ = event_tx.send(event).await;
+    }
+    let listed = |sid: &str| ws_room_peers.contains_key(sid);
+    for (sid, cid, claim) in channel_asks.claims_due(now, &listed, &holders_of) {
+        if store.channel_hole(&sid, &cid).is_some() {
+            let _ = store.claim_channel_hole(&sid, &cid, &claim.by, super::types::now_ms());
+        }
+        hollow_log!("[HOLLOW-SYNC] The start of {cid} in {sid} stands on one member's word: nobody else online to confirm it");
+        channel_asks.history.settle(&sid, &cid, None);
+    }
+    let mobile = super::age_gate::Platform::current() != super::age_gate::Platform::Desktop;
+    let mut history = std::mem::take(&mut channel_asks.history);
+    let (wanted, lines_ended) = {
+        let asks = &*channel_asks;
+        let wanted = history.tick(&super::history_fill::Tick {
+            now,
+            mobile,
+            backgrounded: super::ws_client::backgrounded(),
+            ready: &ready,
+            on_screen: &|sid, cid| super::on_screen::channel_on_screen(sid, Some(cid)),
+            catch_in_flight: &|sid, cid| asks.catch_in_flight(sid, cid, now),
+            fill_in_flight: &|sid, cid| asks.fill_in_flight(sid, cid, now),
+            tail_in_flight: &|sid, cid| asks.fill_in_flight(sid, cid, now) && asks.fill_kind(sid, cid) == Some(DescKind::Tail),
+            claim_pending: &|sid, cid| asks.claim_of(sid, cid).is_some(),
+            holders_sig: &room_sig,
+        });
+        let ended = history.lines_ended(now, &|sid, cid| store.channel_hole_open(sid, cid), &|sid, cid| asks.fill_in_flight(sid, cid, now));
+        (wanted, ended)
+    };
+    channel_asks.history = history;
+    for (sid, cid, line) in lines_ended {
+        let _ = event_tx.send(super::sync_handler::fill_line_event(&sid, &cid, line)).await;
+    }
+    for ask in wanted {
+        let Some(state) = server_states.get(&ask.sid) else { continue };
+        let mut via = super::sync_handler::Via::Paced(frame_budget, device_peer_id);
+        super::sync_handler::dispatch_fill_ask(channel_asks, &store, state, ws_room_peers, local_peer_str, ws_cmd_tx, &mut via, ask, now);
+    }
+    for (server_id, new_message_count) in channel_asks.history.flush(now, mobile) {
+        let _ = event_tx.send(NetworkEvent::MessageSyncCompleted { server_id, new_message_count }).await;
+    }
+}
+
+/// A peek command (T5): its ask goes out paced, or its one verdict comes back to emit.
+#[allow(clippy::too_many_arguments)]
+fn peek_start(
+    channel_asks: &mut super::channel_asks::ChannelAsks,
+    server_states: &HashMap<String, ServerState>,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    local_peer_str: &str,
+    device_peer_id: &str,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    frame_budget: &mut super::frame_budget::FrameBudget,
+    db_path: &str,
+    db_passphrase: &str,
+    cmd: super::history_peek::Command,
+) -> Option<NetworkEvent> {
+    use super::history_peek::PeekEnd;
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else {
+        return Some(super::history_peek::told(&cmd, PeekEnd::Unavailable));
+    };
+    let hidden = super::age_gate::server_hidden_in(&store, super::age_gate::Platform::current(), &cmd.sid);
+    let room = super::history_peek::Room { ws_room_peers, local_master: local_peer_str, own_device: device_peer_id };
+    let out = super::history_peek::start(channel_asks, &store, server_states.get(&cmd.sid), &room, hidden, cmd, std::time::Instant::now());
+    drop(store);
+    peek_outs(vec![out], ws_cmd_tx, frame_budget, device_peer_id).into_iter().next()
+}
+
+/// Send a peek's asks paced (frame budget, Olm carried) and hand back its events.
+fn peek_outs(
+    outs: Vec<super::history_peek::Out>,
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    frame_budget: &mut super::frame_budget::FrameBudget,
+    device_peer_id: &str,
+) -> Vec<NetworkEvent> {
+    let mut events = Vec::new();
+    for out in outs {
+        match out {
+            super::history_peek::Out::Ask { device, msg } => {
+                let mut via = super::sync_handler::Via::Paced(frame_budget, device_peer_id);
+                super::sync_handler::send_via(ws_cmd_tx, &mut via, &device, &msg);
+            }
+            super::history_peek::Out::Emit(event) => events.push(*event),
+        }
+    }
+    events
+}
+
+/// B2: open an eager hole in every channel of `server_id` we may read and hold no row
+/// of from before our join: we know we lack its history. Never a meeting.
+fn open_join_holes(store: &crate::storage::MessageStore, state: &ServerState, server_id: &str, local_peer_str: &str) {
+    if super::conference::is_conference_sid(server_id) {
+        return;
+    }
+    // A span-less (count-capped legacy) membership cannot tell old rows from new: none.
+    let Some(since) = state.member_since(local_peer_str) else { return };
+    let drift = i64::try_from(crate::crdt::hlc::MAX_DRIFT_MS).unwrap_or(i64::MAX);
+    let joined = i64::try_from(since).unwrap_or(i64::MAX).saturating_sub(drift);
+    let channels: Vec<String> = state
+        .channels
+        .keys()
+        .filter(|c| super::sync_handler::fill_visible(state, server_id, local_peer_str, c))
+        .cloned()
+        .collect();
+    match store.open_top_holes(server_id, &channels, joined, joined) {
+        Ok(opened) if !opened.is_empty() => hollow_log!("[HOLLOW-SYNC] Taking {} channel(s) of {server_id} from the top", opened.len()),
+        Ok(_) => {}
+        Err(e) => hollow_log!("[HOLLOW-SYNC] Could not mark what {server_id} lacks: {e}"),
+    }
+}
 
 /// Handle an incoming request from a peer, as a boxed future. Not an `async fn`: the
 /// body's future (the union of every arm) is built in this short frame and boxed, so
@@ -9215,6 +9557,7 @@ async fn handle_sync_response(
     gossip_overlays: &mut HashMap<String, super::gossip::GossipOverlay>,
     voice_channel_participants: &mut HashMap<String, std::collections::HashSet<String>>,
     voice_channel_gossip_mode: &mut HashMap<String, bool>,
+    channel_asks: &mut super::channel_asks::ChannelAsks,
     db_path: &str,
     db_passphrase: &str,
     local_peer_str: &str,
@@ -9225,6 +9568,8 @@ async fn handle_sync_response(
     page: Option<super::crdt_resync::FullPage>,
     digest: Option<crate::crdt::digest::DigestReply>,
     x: Option<Box<super::sync_ext::ReplyExt>>,
+    // When the sender sealed the frame.
+    frame_ts_ms: i64,
 ) {
         hollow_log!("[HOLLOW-CRDT] SyncResponse from {peer_str} for server {server_id}");
         #[cfg(test)]
@@ -9237,7 +9582,7 @@ async fn handle_sync_response(
         {
             let cp = x.as_ref().and_then(|x| x.witness_cp.as_deref()).and_then(super::sync_ext::read_base_op);
             let ids = x.as_ref().map(|x| x.witness_rec.clone()).unwrap_or_default();
-            crdt_resync.witness.receive(peer_str, w, cp, ids, super::types::now_ms());
+            crdt_resync.witness.receive(peer_str, w, cp, ids, server_states.get(&server_id), super::types::now_ms());
         }
         // A sync re-entry (F5) hears only the friend devices it asked (finding 5), and its
         // join completes only on the answer that ends that device's digest round.
@@ -9291,7 +9636,7 @@ async fn handle_sync_response(
                     crdt_resync, server_states, crdt_store, frame_budget, mls, crypto_store,
                     ws_cmd_tx, ws_room_peers, event_tx, bundle_keypair,
                     voice_channel_participants, voice_channel_gossip_mode, gossip_overlays,
-                    pending_server_joins, local_peer_str, device_peer_id, peer_str,
+                    pending_server_joins, leave_book, local_peer_str, device_peer_id, peer_str,
                     server_id, ops_json, next,
                 ))
                 .await;
@@ -9385,14 +9730,13 @@ async fn handle_sync_response(
                 keep(&i);
                 refolded = Some(i.wanted);
             }
-            // A join folds in our identity's own leave of the server: a membership from
-            // before the leave answers no join of ours.
-            let left_here = match leave_book.left_op(&server_id).filter(|_| pending_server_joins.contains_key(&server_id)) {
-                Some(left) => {
-                    let _ = crdt_sync::merge_ops_with(state, std::slice::from_ref(&left), &mut keep);
-                    !state.is_member(local_peer_str) && state.left_at(local_peer_str).is_some()
-                }
-                None => false,
+            // A join folds in our identity's own leave of the server and the op that closed
+            // our last membership (a kick, a ban): a membership from before either answers
+            // no join of ours.
+            let closing = if pending_server_joins.contains_key(&server_id) { leave_book.closing_ops(&server_id) } else { Vec::new() };
+            let left_here = !closing.is_empty() && {
+                let _ = crdt_sync::merge_ops_with(state, &closing, &mut keep);
+                !state.is_member(local_peer_str) && state.left_at(local_peer_str).is_some()
             };
             for delta in deltas {
                 crdt_store.persist(delta);
@@ -9415,8 +9759,11 @@ async fn handle_sync_response(
                 }
             }
             if left_here {
-                hollow_log!("[HOLLOW-CRDT] A membership from before our leave of {server_id} answered our join");
-                if pending_server_joins.get(&server_id).is_some_and(|p| p.from_sibling) {
+                hollow_log!("[HOLLOW-CRDT] A membership from before our leave or removal of {server_id} answered our join");
+                // Only our identity's own leave ends a join a sibling announced: a removal says
+                // nothing of a rejoin the sibling made after it, so that join waits on.
+                let left_by_us = state.left_by(local_peer_str).is_some_and(|c| c.actor == local_peer_str);
+                if left_by_us && pending_server_joins.get(&server_id).is_some_and(|p| p.from_sibling) {
                     sync_handler::end_join_we_left(
                         pending_server_joins, server_states, mls, crypto_store, crdt_store, ws_cmd_tx,
                         leave_book.holds_room(&server_id), &server_id,
@@ -9472,6 +9819,13 @@ async fn handle_sync_response(
                             let _ = ws_cmd_tx.send(super::ws_client::WsCommand::JoinRoom { room_code: server_id.clone() });
                             return;
                         }
+                        // B2: we know we lack this server's history: every channel we may
+                        // read and hold nothing of from before the join is taken from the
+                        // top, before any live row can make us look whole.
+                        if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+                            open_join_holes(&store, state, &server_id, local_peer_str);
+                        }
+                        channel_asks.history.joined(&server_id);
                         let server_name = state.name().to_string();
                         hollow_log!("[HOLLOW-CRDT] Server join completed: {server_id}");
                         // An op a member authored while our admission was in flight
@@ -9507,6 +9861,16 @@ async fn handle_sync_response(
                         let _ = ws_cmd_tx.send(super::ws_client::WsCommand::JoinRoom {
                             room_code: server_id.clone(),
                         });
+
+                        // Before ServerJoined, so a phone's first list read already shows a
+                        // server its owner says is not 18+ (HOL-SEC-285).
+                        let word = x.as_ref().and_then(|x| x.adult);
+                        let live = !completed.parked && completed.refused.is_none();
+                        let answerer = joined_answerer(state, peer_str, db_path, db_passphrase);
+                        if super::age_gate::join_answer_settles(state, answerer.as_deref(), word, live, frame_ts_ms, super::types::now_ms()) {
+                            hollow_log!("[HOLLOW-AGEGATE] The owner's answer says {server_id} is not age-restricted");
+                            settle_age_gate_and_tell(event_tx, db_path, db_passphrase, &server_id).await;
+                        }
 
                         let _ = event_tx.send(NetworkEvent::ServerJoined {
                             server_id: server_id.clone(),
@@ -9714,7 +10078,9 @@ async fn handle_sync_response(
                         // re-announce path can even re-ADD us to a server we left,
                         // authored by a non-member, so real members reject it and we fork.
                         hollow_log!("[HOLLOW-CRDT] Offline-reconciled self-eviction from {server_id} (banned={banned_now}) — durable teardown");
-                        server_states.remove(&server_id);
+                        if let Some(state) = server_states.remove(&server_id) {
+                            leave_book.note_torn_down(&state, local_peer_str, device_peer_id);
+                        }
                         crdt_store.delete_server(server_id.clone());
                         if let Some(mls_mgr) = mls.as_mut() {
                             if mls_mgr.has_group(&server_id) {
@@ -9778,6 +10144,13 @@ async fn handle_sync_response(
                 }
             }
         }
+}
+
+/// The member the device that answered our join speaks for, when the server's own
+/// roster view places it under a member there.
+fn joined_answerer(state: &ServerState, device: &str, db_path: &str, db_passphrase: &str) -> Option<String> {
+    let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok()?;
+    super::server_rosters::place(&store, db_path, state, device).filter(|m| state.is_member(m))
 }
 
 /// A member's digest catch-up of `state` ended: what the server is flagged as is known
@@ -10768,10 +11141,10 @@ async fn handle_incoming_request_inner(
                             }).await;
                             // Re-pull anything missed while this session was unconfirmed
                             // / desynced (live equivalent of the restart re-sync).
-                            request_dm_resync_after_rekey(
+                            Box::pin(request_dm_resync_after_rekey(
                                 peer_str, master_peer_str,
                                 ws_cmd_tx, ws_room_peers, db_path, db_passphrase,
-                            );
+                            )).await;
                         }
                         opened.plaintext
                     }
@@ -10871,7 +11244,7 @@ async fn handle_incoming_request_inner(
             }
             match envelope {
                 Ok(MessageEnvelope::ChannelMessage { inner }) => {
-                    let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev } = *inner;
+                    let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, blob_pin, msg_ext } = *inner;
                     // The Olm fallback (no MLS group yet, offline replay) takes the same ingest
                     // as MLS, with the sender's DEVICE resolved to the MASTER that signs it.
                     let Some(state) = server_states.get(&sid) else {
@@ -10881,75 +11254,51 @@ async fn handle_incoming_request_inner(
                     message_ops::handle_envelope_channel_message(
                         event_tx, bundle_keypair, Some(state), slow_mode_clock, local_peer_str,
                         super::resolver::resolve(peer_str), sid, cid, text, ts,
-                        sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev,
+                        sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, (blob_pin, msg_ext),
                         db_path, db_passphrase,
                     ).await;
                 }
-                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, .. }) => {
+                Ok(MessageEnvelope::ChannelSyncBatch { sid, cid, messages, total, has_more, held_from, ask, gap_seen, changes_seen, newest_first, .. }) => {
                     hollow_log!("[HOLLOW-SYNC] Received {} sync messages for {cid} in {sid} (total: {total}, has_more: {has_more:?}, held_from: {held_from:?})", messages.len());
-                    if !crypto_handler::channel_backfill_allowed_from(server_states.get(&sid), peer_str, &cid) {
-                        return;
-                    }
-                    let page_end = if has_more == Some(true) { super::sync_handler::ChannelPageEnd::of(&messages) } else { None };
-                    crypto_handler::backfill_filter(server_states.get(&sid), &cid, &mut messages);
-                    let received_count = messages.len() as u32;
                     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
-                    let known = super::sync_handler::channel_known(server_states.get(&sid), &cid);
-                    let landed = super::sync_handler::land_channel_page(
-                        &store, channel_asks, &sid, &cid, peer_str, known, &messages, has_more, held_from, page_end, local_peer_str,
-                    );
-                    let heard = landed.heard;
-                    let new_count = landed.new_count;
+                    let page = super::sync_handler::IncomingPage { messages, total, has_more, held_from, ask, gap_seen, changes_seen, newest_first };
+                    let on_screen = super::on_screen::channel_on_screen(&sid, Some(&cid));
+                    let Some(landed) = super::sync_handler::receive_channel_page(
+                        &store, channel_asks, server_states.get(&sid), &sid, &cid, peer_str, local_peer_str, page, on_screen,
+                    ) else {
+                        return;
+                    };
                     // After the commit: Dart re-reads the rows these name.
                     for ev in landed.events {
                         let _ = event_tx.send(ev).await;
                     }
-                    if has_more == Some(true) {
-                        match landed.page_end {
-                            Some(end) => {
-                                hollow_log!("[HOLLOW-SYNC] Requesting next page for {cid} in {sid}");
-                                super::olm_lane::carry(
-                                    ws_cmd_tx, peer_str, None,
-                                    &super::sync_handler::channel_next_page_request(&store, &sid, &cid, end, landed.until),
-                                    super::olm_lane::NoSession::Queue,
-                                );
-                            }
-                            None => hollow_log!("[HOLLOW-SYNC] Not following the channel page for {cid} from {peer_str}; the next catch-up takes the rest"),
-                        }
+                    if let Some((device, next)) = landed.next {
+                        hollow_log!("[HOLLOW-SYNC] Requesting next page for {cid} in {sid}");
+                        super::olm_lane::carry(ws_cmd_tx, &device, None, &next, super::olm_lane::NoSession::Queue);
                     }
-                    if let Some(kind) = heard.again {
-                        super::olm_lane::carry(
-                            ws_cmd_tx, peer_str, None,
-                            &super::sync_handler::channel_ask_of(&store, &sid, &cid, kind),
-                            super::olm_lane::NoSession::Queue,
-                        );
-                    }
-
-                    // Emit progress so the UI can show "Syncing 47/120...". The progress line adds
-                    // up every page, so only a chain's first page brings what is left to sync.
-                    let total_count = if heard.continued { 0 } else { total };
-                    if total_count > 0 || (heard.continued && received_count > 0) {
+                    if let Some((received_count, total_count, older)) = landed.progress {
                         let _ = event_tx.send(NetworkEvent::MessageSyncProgress {
                             server_id: sid.clone(),
                             channel_id: cid.clone(),
                             received_count,
                             total_count,
+                            older,
+                            reached: None,
+                            done: false,
                         }).await;
                     }
-
-                    // Only emit completion when there are no more pages.
-                    if has_more != Some(true) {
+                    if let Some(line) = landed.fill {
+                        let _ = event_tx.send(super::sync_handler::fill_line_event(&sid, &cid, line)).await;
+                    }
+                    if landed.completed {
                         let _ = event_tx.send(NetworkEvent::MessageSyncCompleted {
                             server_id: sid.clone(),
-                            new_message_count: new_count,
+                            new_message_count: landed.new_count,
                         }).await;
-
-                        // File sync happens from the Dart side after a delay
-                        // to avoid interfering with the message sync pipeline.
                     }
                 }
                 Ok(MessageEnvelope::DirectMessage { inner }) => {
-                    let DirectMessagePayload { text: msg_text, ts, sig, pk, mid, reply_to, file_id, link_preview, convo, order_us, album, rd } = *inner;
+                    let DirectMessagePayload { text: msg_text, ts, sig, pk, mid, reply_to, file_id, link_preview, convo, order_us, album, rd, blob_pin, msg_ext } = *inner;
 
                     // Multi-device: attribute the DM to the sender's MASTER, so messages from any
                     // of a friend's devices land in the single DM thread and our own other-device
@@ -11003,7 +11352,7 @@ async fn handle_incoming_request_inner(
                             file_id: file_id.as_deref(),
                             order_us,
                             lp_digest: lp_digest.as_deref(),
-                            album: album.as_deref(),
+                            album: album.as_deref(), blob_pin: blob_pin.as_deref().map(String::as_str), ext: msg_ext.as_deref(),
                         };
                         if !crypto_handler::verify_message_signature_v2(
                             signer_m, sig.as_deref(), pk.as_deref(),
@@ -11015,9 +11364,27 @@ async fn handle_incoming_request_inner(
                         }
                     }
 
+                    // HOL-SEC-253: a DM is kept only under a well-formed id: an empty one
+                    // made every later empty-id DM a duplicate. Before any write or event.
+                    if !crate::storage::messages::is_row_message_id(mid.as_deref()) {
+                        hollow_log!("[HOLLOW-SECURITY] REJECTED DM from {peer_str}: no well-formed message id");
+                        return;
+                    }
+                    if super::mid_commit::live_legacy_held_back(mid.as_deref(), master_peer_str, || {
+                        crate::storage::MessageStore::lease(db_path, db_passphrase)
+                            .is_ok_and(|s| mid.as_deref().is_some_and(|m| s.dm_message_exists(m)))
+                    }) {
+                        hollow_log!("[HOLLOW-SECURITY] Held back a live DM from {peer_str} under a pre-0.15 id: it lands by catch-up");
+                        super::mid_commit::queue_catch_up(master_peer_str, super::mid_commit::CatchUp::Dm { device: peer_str.to_string() });
+                        return;
+                    }
+
                     // Persist with the SENDER timestamp, never a local now(), so DM sync
                     // dedups consistently. `is_own` flags an echo from our OWN device.
                     let mut is_new = true;
+                    // A copy of a held id is shown only when the held row is this same
+                    // message (HOL-SEC-300); a refused or foreign copy shows nothing.
+                    let mut shown = true;
                     {
                         // Held across the carried-removal fold below, so its digests are
                         // judged after it.
@@ -11031,18 +11398,29 @@ async fn handle_incoming_request_inner(
                             let already = mid.as_deref()
                                 .map(|m| store.dm_message_exists(m))
                                 .unwrap_or(false);
+                            let scope = message_ops::RowScope::Dm { convo: &convo_peer, is_mine: is_own_device };
                             if already {
                                 is_new = false;
+                                shown = message_ops::held_copy_may_show(store, &scope, mid.as_deref());
                             } else {
-                                match store.insert(
-                                    &convo_peer, &msg_text, is_own_device, ts,
+                                match store.insert_dm(
+                                    master_peer_str, &convo_peer, &msg_text, is_own_device, ts,
                                     sig.as_deref(), pk.as_deref(), mid.as_deref(),
-                                    reply_to.as_deref(), file_id.as_deref(), order_us, album.as_deref(),
+                                    reply_to.as_deref(), file_id.as_deref(), order_us, album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),
                                 ) {
-                                    Ok(0) => { is_new = false; } // Duplicate (legacy no-mid row)
+                                    Ok(0) => {
+                                        is_new = false;
+                                        shown = message_ops::held_copy_may_show(store, &scope, mid.as_deref());
+                                    }
                                     Ok(_) => {}
-                                    Err(_) => { is_new = false; }
+                                    Err(_) => {
+                                        is_new = false;
+                                        shown = false;
+                                    }
                                 }
+                            }
+                            if !shown {
+                                super::mid_commit::note_refused_copy(&convo_peer, mid.as_deref().unwrap_or_default(), "not the message this device holds under that id");
                             }
                             if is_new {
                                 if let (Some(lp), Some(message_id)) = (link_preview.as_ref(), mid.as_ref()) {
@@ -11077,10 +11455,13 @@ async fn handle_incoming_request_inner(
                         }
                     }
 
-                    // ALWAYS emit, even when the row already existed. A sync
-                    // batch racing this live delivery inserts the row first
-                    // WITHOUT per-message events, and suppressing the live event
-                    // too left an OPEN chat stale until re-entry.
+                    // Emit even when the row already existed: a sync batch racing this
+                    // live delivery inserts the row first WITHOUT per-message events,
+                    // and suppressing the live event too left an OPEN chat stale until
+                    // re-entry. Never for a copy that is not the held message.
+                    if !shown {
+                        return;
+                    }
                     let _ = event_tx
                         .send(NetworkEvent::MessageReceived {
                             from_peer: convo_peer.to_string(),
@@ -11098,483 +11479,19 @@ async fn handle_incoming_request_inner(
                         })
                         .await;
                 }
-                Ok(MessageEnvelope::DmSyncBatch { messages, has_more }) => {
-                    hollow_log!("[HOLLOW-SYNC] Received {} DM sync messages from {peer_str} (has_more: {has_more:?})", messages.len());
-                    let local_peer = local_peer_str.to_string();
-                    // Multi-device: the DM conversation key is the sender's MASTER id
-                    // (transport target stays raw `peer_str`). No-op on single-device.
-                    let convo_peer = super::resolver::resolve(&peer_str);
-                    // BLOCK GUARD: a blocked friend must not backfill history
-                    // through the sync path either. Siblings are exempt.
-                    if !super::resolver::same_identity(&peer_str, local_peer_str)
-                        && super::blocklist::is_blocked(&peer_str)
-                    {
-                        return;
-                    }
-                    // CRITICAL: `DmSyncItem.mine` is RESPONDER-relative, `is_mine` as stored in
-                    // the SENDER's DB, and a FRIEND's perspective is the OPPOSITE of ours: what
-                    // the friend SENT we RECEIVED, and what they received from us we sent. So on
-                    // the friend path we INVERT. From our own SIBLING, `is_mine` already means
-                    // the same on both devices, so it is kept as-is.
-                    let from_sibling = super::resolver::same_identity(&peer_str, &local_peer);
-                    if super::resolver::is_disowned_own_id(peer_str, &local_peer) {
-                        hollow_log!("[HOLLOW-SECURITY] Dropped a DM sync batch from {peer_str}, an id of ours that is no device of ours");
-                        return;
-                    }
-                    let mut new_count = 0u32;
-
-                    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                        let mut events: Vec<NetworkEvent> = Vec::new();
-                        let _ = store.begin_transaction();
-                        let mut pk_cache = PkCache::new();
-                        for msg in &messages {
-                            // Effective direction from OUR perspective (see the
-                            // responder-relative note above): invert on the friend
-                            // path, keep as-is from a sibling.
-                            let is_mine = if from_sibling { msg.mine } else { !msg.mine };
-
-                            // CRITICAL (multi-device): the signer is always a MASTER
-                            // id, never the raw device id the relay reported. The
-                            // signing context is the FRIEND conversation, direction-
-                            // dependent on OUR effective `is_mine`:
-                            //   is_mine=true  -> sender = our master, recipient = convo
-                            //   is_mine=false -> sender = convo,      recipient = our master
-                            let (sender_m, recipient_m): (&str, &str) = if is_mine {
-                                (&local_peer, &convo_peer)
-                            } else {
-                                (&convo_peer, &local_peer)
-                            };
-                            // Backfill signature rule (0.8.5): Valid or nothing.
-                            // The digest is recomputed from the shipped card
-                            // when there is one (`backfill_lp_digest`).
-                            let lp_digest = crypto_handler::backfill_lp_digest(
-                                msg.lp.as_deref(), msg.lp_digest.as_deref(),
-                            );
-                            let extras = crypto_handler::SignedExtras {
-                                mid: msg.mid.as_deref(),
-                                reply_to: msg.reply_to.as_deref(),
-                                file_id: msg.file_id.as_deref(),
-                                order_us: msg.order_us,
-                                lp_digest: lp_digest.as_deref(),
-                                album: msg.album.as_deref(),
-                            };
-                            let sig_check = check_backfill_signature(
-                                sender_m, "dm", recipient_m,
-                                msg.ts, msg.edited_at, &extras, &msg.t,
-                                msg.sig.as_deref(), msg.pk.as_deref(), &mut pk_cache,
-                            );
-                            // SECURITY: drop the whole item — the edit, file metadata,
-                            // reactions and hidden flag all ride it.
-                            if !sig_check.is_acceptable() {
-                                hollow_log!(
-                                    "[HOLLOW-SECURITY] REJECTED synced DM from {peer_str} (master {convo_peer}, is_mine={is_mine}) — {} (mid={:?}, ts={}, text_len={}, has_pk={})",
-                                    sig_check.reject_reason(), msg.mid, msg.ts, msg.t.len(), msg.pk.is_some()
-                                );
-                                continue;
-                            }
-                            let scope = message_ops::RowScope::Dm { convo: &convo_peer, is_mine };
-                            if !message_ops::change_may_touch_row(&store, &scope, msg.mid.as_deref()) {
-                                continue;
-                            }
-
-                            let already_exists = msg.mid.as_ref()
-                                .map(|mid| store.dm_message_exists(mid))
-                                .unwrap_or(false);
-                            hollow_log!(
-                                "[HOLLOW-SYNC] dm item mid={:?} ts={} wire_mine={} is_mine={is_mine} edited_at={:?} exists={} text_len={}",
-                                msg.mid, msg.ts, msg.mine, msg.edited_at, already_exists, msg.t.len()
-                            );
-
-                            // The same message stored without a mid takes this copy
-                            // instead of a duplicate row; a row with a mid never does.
-                            let reconciled = !already_exists
-                                && store.reconcile_dm_by_timestamp(
-                                    &convo_peer, is_mine, &msg.t, msg.ts, msg.edited_at,
-                                    msg.sig.as_deref(), msg.pk.as_deref(), &extras,
-                                ).unwrap_or(false);
-                            if reconciled {
-                                hollow_log!("[HOLLOW-SYNC] reconciled dm mid={:?} into existing row", msg.mid);
-                                if let Some(mid) = &msg.mid {
-                                    events.push(NetworkEvent::DmMessageEdited {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        new_text: msg.t.clone(),
-                                        edited_at: msg.edited_at.unwrap_or(msg.ts),
-                                        signature: msg.sig.clone(),
-                                        public_key: msg.pk.clone(),
-                                    });
-                                }
-                            }
-
-                            if !already_exists && !reconciled {
-                                match store.insert(
-                                    &convo_peer, &msg.t, is_mine, msg.ts,
-                                    msg.sig.as_deref(), msg.pk.as_deref(), msg.mid.as_deref(),
-                                    msg.reply_to.as_deref(), msg.file_id.as_deref(), msg.order_us,
-                                    msg.album.as_deref(),
-                                ) {
-                                    Ok(id) if id > 0 => {
-                                        new_count += 1;
-                                        // Stamp edited_at directly for freshly inserted edited messages.
-                                        // edit_dm_message would skip (old_text == new_text).
-                                        if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid) {
-                                            let _ = store.set_dm_message_edited_at(mid, edit_ts);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            } else if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid) {
-                                let edit_result = store.edit_dm_message(
-                                    mid, &msg.t, edit_ts,
-                                    msg.sig.as_deref(),
-                                    msg.pk.as_deref(),
-                                );
-                                if edit_result.unwrap_or(false) {
-                                    events.push(NetworkEvent::DmMessageEdited {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        new_text: msg.t.clone(),
-                                        edited_at: edit_ts,
-                                        signature: msg.sig.clone(),
-                                        public_key: msg.pk.clone(),
-                                    });
-                                } else {
-                                    // Text already matches (pending drain delivered edited text)
-                                    // but edited_at may be missing — stamp it.
-                                    let _ = store.set_dm_message_edited_at(mid, edit_ts);
-                                }
-                            }
-
-                            // The card the item's signature covers. Runs on every
-                            // branch above, so a friend catching up after being
-                            // offline gets the preview with the message.
-                            if sig_check == BackfillSig::Valid
-                                && let (Some(lp), Some(mid)) = (msg.lp.as_deref(), &msg.mid)
-                                && message_ops::apply_synced_link_preview(
-                                    &store, false, mid, &msg.t,
-                                    lp, msg.sig.as_deref(), msg.pk.as_deref(),
-                                )
-                            {
-                                events.push(NetworkEvent::DmLinkPreviewUpdated {
-                                    peer_id: convo_peer.clone(),
-                                    message_id: mid.clone(),
-                                    preview: Some(lp.clone()),
-                                });
-                            }
-
-                            // Apply deletion if the message was hidden on the syncing peer —
-                            // ONLY with the author's own deletion proof (REJECT-ABSENT, 0.8.4).
-                            if let (Some(hidden_ts), Some(mid)) = (msg.hidden_at, &msg.mid) {
-                                if message_ops::apply_verified_dm_deletion(
-                                    &store, &local_peer, mid, hidden_ts,
-                                    msg.hidden_sig.as_deref(), msg.hidden_pk.as_deref(),
-                                    &mut pk_cache,
-                                ) {
-                                    events.push(NetworkEvent::DmMessageDeleted {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        deleted_at: hidden_ts,
-                                    });
-                                }
-                            }
-
-                            // Insert file metadata and emit FileHeaderReceived for late joiners. A DM
-                            // file's context is the conversation MASTER (`convo_peer`), not the raw
-                            // device id, so it matches where the message row is stored and
-                            // `_reloadChatForFile` reloads the right thread.
-                            if let Some(fm) = file_handler::synced_file_meta(
-                                &store, msg.file_meta.as_ref(), msg.file_id.as_deref(), msg.mid.as_deref(), sender_m,
-                            ) {
-                                let _ = store.insert_file_metadata(
-                                    &fm.fid, &fm.name, &fm.ext, &fm.mime,
-                                    fm.size, 0, fm.img, fm.w, fm.h,
-                                    msg.mid.as_deref(), "dm", &convo_peer,
-                                    sender_m, false, fm.ts,
-                                    fm.vthumb.as_ref(),
-                                    file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime).as_deref(),
-                                    fm.sha256.as_deref(),
-                                );
-                                events.push(NetworkEvent::FileHeaderReceived {
-                                    file_id: fm.fid.clone(),
-                                    file_name: fm.name.clone(),
-                                    size_bytes: fm.size,
-                                    is_image: fm.img,
-                                    width: fm.w,
-                                    height: fm.h,
-                                    message_id: msg.mid.clone().unwrap_or_default(),
-                                    sender_id: sender_m.to_string(),
-                                    server_id: String::new(),
-                                    channel_id: convo_peer.clone(),
-                                    video_thumb: fm.vthumb.clone(),
-                                    thumb_b64: file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime),
-                                });
-                            }
-
-                            if let Some(mid) = &msg.mid {
-                                message_ops::store_synced_dm_reactions(&store, mid, &msg.reactions, &local_peer);
-                            }
-                        }
-                        let _ = store.commit_transaction();
-                        // After the commit: Dart re-reads the rows these name.
-                        for ev in events {
-                            let _ = event_tx.send(ev).await;
-                        }
-
-                        // Pagination. Carry the multi-device both-direction mode forward, or the
-                        // next page reverts to is_mine=0-only and re-strands our own sends.
-                        if has_more == Some(true) {
-                            let multi_device =
-                                !super::resolver::devices_for(master_peer_str).is_empty();
-                            match super::sync_handler::dm_next_page_since(&messages, multi_device) {
-                                Some(since) if !super::sync_handler::dm_page_asked(channel_sync_sent, peer_str, &convo_peer, since) => {
-                                    hollow_log!("[HOLLOW-SYNC] Requesting next DM page from {peer_str} since {since} (both_directions={multi_device})");
-                                    super::olm_lane::carry(
-                                        ws_cmd_tx, peer_str, None,
-                                        &HavenMessage::DmSyncRequest {
-                                            since_timestamp: since,
-                                            both_directions: multi_device,
-                                            gap: None,
-                                        },
-                                        super::olm_lane::NoSession::Queue,
-                                    );
-                                }
-                                Some(_) => {}
-                                None => hollow_log!("[HOLLOW-SYNC] DM page from {peer_str} cannot advance; the next catch-up takes the rest"),
-                            }
-                        }
-                    }
-
-                    hollow_log!("[HOLLOW-SYNC] DM sync: {new_count} new messages from {peer_str}");
-                    // Always emit DmSyncCompleted, even with 0 new messages: Dart may have
-                    // cleared its in-memory cache on disconnect and this tells it to reload
-                    // from the DB. Only on the last page.
-                    if has_more != Some(true) {
-                        let _ = event_tx.send(NetworkEvent::DmSyncCompleted {
-                            peer_id: convo_peer.clone(),
-                            new_message_count: new_count,
-                        }).await;
-                    }
+                Ok(MessageEnvelope::DmSyncBatch { messages, has_more, changes_seen, gap_seen, ask }) => {
+                    Box::pin(super::dm_sync::receive_friend_batch(
+                        event_tx, ws_cmd_tx, channel_sync_sent, db_path, db_passphrase, peer_str, local_peer_str,
+                        messages, has_more, (gap_seen, changes_seen), ask,
+                    ))
+                    .await;
                 }
-                Ok(MessageEnvelope::DmSiblingSyncBatch { convo, messages, has_more }) => {
-                    // Multi-device (Phase 6 / Step 5): a sibling backfilled one of our
-                    // conversations. Honor ONLY from our own other device.
-                    if !super::resolver::is_own_unrevoked_device(peer_str, local_peer_str) {
-                        hollow_log!("[HOLLOW-SYNC] Dropped DmSiblingSyncBatch from non-self peer {peer_str}");
-                        return;
-                    }
-                    hollow_log!("[HOLLOW-SYNC] Received {} sibling DM(s) for convo {convo} from {peer_str} (has_more: {has_more:?})", messages.len());
-                    let local_peer = local_peer_str.to_string();
-                    // File these under the REAL conversation (the friend's master), not
-                    // resolve(peer_str), which would be our own master since the sender is our
-                    // sibling. Each item carries its own `mine`, so both directions land right.
-                    let convo_peer = convo.clone();
-                    let mut new_count = 0u32;
-
-                    if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                        let mut events: Vec<NetworkEvent> = Vec::new();
-                        let _ = store.begin_transaction();
-                        let mut pk_cache = PkCache::new();
-                        for msg in &messages {
-                            // The original sig context is the FRIEND conversation, not us:
-                            //   mine=true  → sender = our master, recipient = convo
-                            //   mine=false → sender = convo,      recipient = our master
-                            // The claimed signer (whose pubkey is checked) is the SENDER master.
-                            let (sender_m, recipient_m): (&str, &str) = if msg.mine {
-                                (&local_peer, &convo_peer)
-                            } else {
-                                (&convo_peer, &local_peer)
-                            };
-                            // Backfill signature rule: Valid or nothing. A sibling is
-                            // still only as trustworthy as the batch it forwards,
-                            // including the cards in it, hence the shipped-preview digest.
-                            let lp_digest = crypto_handler::backfill_lp_digest(
-                                msg.lp.as_deref(), msg.lp_digest.as_deref(),
-                            );
-                            let extras = crypto_handler::SignedExtras {
-                                mid: msg.mid.as_deref(),
-                                reply_to: msg.reply_to.as_deref(),
-                                file_id: msg.file_id.as_deref(),
-                                order_us: msg.order_us,
-                                lp_digest: lp_digest.as_deref(),
-                                album: msg.album.as_deref(),
-                            };
-                            let sig_check = check_backfill_signature(
-                                sender_m, "dm", recipient_m,
-                                msg.ts, msg.edited_at, &extras, &msg.t,
-                                msg.sig.as_deref(), msg.pk.as_deref(), &mut pk_cache,
-                            );
-                            if !sig_check.is_acceptable() {
-                                hollow_log!(
-                                    "[HOLLOW-SECURITY] REJECTED sibling DM from {peer_str} (convo {convo_peer}, mine={}) — {} (mid={:?}, ts={})",
-                                    msg.mine, sig_check.reject_reason(), msg.mid, msg.ts
-                                );
-                                continue;
-                            }
-                            let scope = message_ops::RowScope::Dm { convo: &convo_peer, is_mine: msg.mine };
-                            if !message_ops::change_may_touch_row(&store, &scope, msg.mid.as_deref()) {
-                                continue;
-                            }
-
-                            let already_exists = msg.mid.as_ref()
-                                .map(|mid| store.dm_message_exists(mid))
-                                .unwrap_or(false);
-
-                            // Same rule as the friend batch: only a row without a mid.
-                            let reconciled = !already_exists
-                                && store.reconcile_dm_by_timestamp(
-                                    &convo_peer, msg.mine, &msg.t, msg.ts, msg.edited_at,
-                                    msg.sig.as_deref(), msg.pk.as_deref(), &extras,
-                                ).unwrap_or(false);
-                            if reconciled {
-                                if let Some(mid) = &msg.mid {
-                                    events.push(NetworkEvent::DmMessageEdited {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        new_text: msg.t.clone(),
-                                        edited_at: msg.edited_at.unwrap_or(msg.ts),
-                                        signature: msg.sig.clone(),
-                                        public_key: msg.pk.clone(),
-                                    });
-                                }
-                            }
-
-                            if !already_exists && !reconciled {
-                                match store.insert(
-                                    &convo_peer, &msg.t, msg.mine, msg.ts,
-                                    msg.sig.as_deref(), msg.pk.as_deref(), msg.mid.as_deref(),
-                                    msg.reply_to.as_deref(), msg.file_id.as_deref(), msg.order_us,
-                                    msg.album.as_deref(),
-                                ) {
-                                    Ok(id) if id > 0 => {
-                                        new_count += 1;
-                                        if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid) {
-                                            let _ = store.set_dm_message_edited_at(mid, edit_ts);
-                                        }
-                                        // Deliberately NO per-message MessageReceived here:
-                                        // that event INCREMENTS the unread counter, so
-                                        // replaying a conversation as live events inflated
-                                        // the unread pill with already-seen messages. The
-                                        // terminal `DmSyncCompleted` drives `loadHistory` plus
-                                        // `recomputeDmUnread`, which counts from the DB.
-                                    }
-                                    _ => {}
-                                }
-                            } else if let (Some(edit_ts), Some(mid)) = (msg.edited_at, &msg.mid) {
-                                let edit_result = store.edit_dm_message(
-                                    mid, &msg.t, edit_ts,
-                                    msg.sig.as_deref(),
-                                    msg.pk.as_deref(),
-                                );
-                                if edit_result.unwrap_or(false) {
-                                    events.push(NetworkEvent::DmMessageEdited {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        new_text: msg.t.clone(),
-                                        edited_at: edit_ts,
-                                        signature: msg.sig.clone(),
-                                        public_key: msg.pk.clone(),
-                                    });
-                                } else {
-                                    let _ = store.set_dm_message_edited_at(mid, edit_ts);
-                                }
-                            }
-
-                            // The card the item's signature covers, so a sibling
-                            // that was offline gets the preview alongside the
-                            // message. See `apply_synced_link_preview`.
-                            if sig_check == BackfillSig::Valid
-                                && let (Some(lp), Some(mid)) = (msg.lp.as_deref(), &msg.mid)
-                                && message_ops::apply_synced_link_preview(
-                                    &store, false, mid, &msg.t,
-                                    lp, msg.sig.as_deref(), msg.pk.as_deref(),
-                                )
-                            {
-                                events.push(NetworkEvent::DmLinkPreviewUpdated {
-                                    peer_id: convo_peer.clone(),
-                                    message_id: mid.clone(),
-                                    preview: Some(lp.clone()),
-                                });
-                            }
-
-                            // Apply deletion if hidden on the sibling — ONLY with the
-                            // author's own deletion proof (REJECT-ABSENT, 0.8.4).
-                            if let (Some(hidden_ts), Some(mid)) = (msg.hidden_at, &msg.mid) {
-                                if message_ops::apply_verified_dm_deletion(
-                                    &store, &local_peer, mid, hidden_ts,
-                                    msg.hidden_sig.as_deref(), msg.hidden_pk.as_deref(),
-                                    &mut pk_cache,
-                                ) {
-                                    events.push(NetworkEvent::DmMessageDeleted {
-                                        peer_id: convo_peer.clone(),
-                                        message_id: mid.clone(),
-                                        deleted_at: hidden_ts,
-                                    });
-                                }
-                            }
-
-                            // File metadata (so the card renders; bytes fetch on demand).
-                            if let Some(fm) = file_handler::synced_file_meta(
-                                &store, msg.file_meta.as_ref(), msg.file_id.as_deref(), msg.mid.as_deref(), sender_m,
-                            ) {
-                                let _ = store.insert_file_metadata(
-                                    &fm.fid, &fm.name, &fm.ext, &fm.mime,
-                                    fm.size, 0, fm.img, fm.w, fm.h,
-                                    msg.mid.as_deref(), "dm", &convo_peer,
-                                    sender_m, false, fm.ts,
-                                    fm.vthumb.as_ref(),
-                                    file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime).as_deref(),
-                                    fm.sha256.as_deref(),
-                                );
-                                events.push(NetworkEvent::FileHeaderReceived {
-                                    file_id: fm.fid.clone(),
-                                    file_name: fm.name.clone(),
-                                    size_bytes: fm.size,
-                                    is_image: fm.img,
-                                    width: fm.w,
-                                    height: fm.h,
-                                    message_id: msg.mid.clone().unwrap_or_default(),
-                                    sender_id: sender_m.to_string(),
-                                    server_id: String::new(),
-                                    channel_id: convo_peer.clone(),
-                                    video_thumb: fm.vthumb.clone(),
-                                    thumb_b64: file_handler::accept_header_thumb(fm.thumb.clone(), fm.img, &fm.mime),
-                                });
-                            }
-
-                            if let Some(mid) = &msg.mid {
-                                message_ops::store_synced_dm_reactions(&store, mid, &msg.reactions, &local_peer);
-                            }
-                        }
-                        let _ = store.commit_transaction();
-                        // After the commit: Dart re-reads the rows these name.
-                        for ev in events {
-                            let _ = event_tx.send(ev).await;
-                        }
-
-                        // Pagination: this convo has more, from where the page ended.
-                        if has_more == Some(true) {
-                            match super::sync_handler::dm_next_page_since(&messages, true) {
-                                Some(since) if !super::sync_handler::dm_page_asked(channel_sync_sent, peer_str, &convo_peer, since) => {
-                                    hollow_log!("[HOLLOW-SYNC] Requesting next sibling DM page for {convo_peer} from {peer_str} since {since}");
-                                    super::olm_lane::carry(
-                                        ws_cmd_tx, peer_str, None,
-                                        &super::sync_handler::sibling_next_page_request(&store, &convo_peer, since),
-                                        super::olm_lane::NoSession::Queue,
-                                    );
-                                }
-                                Some(_) => {}
-                                None => hollow_log!("[HOLLOW-SYNC] Sibling DM page for {convo_peer} cannot advance; the next backfill takes the rest"),
-                            }
-                        }
-                    }
-
-                    hollow_log!("[HOLLOW-SYNC] Sibling DM sync: {new_count} new messages for convo {convo_peer}");
-                    if has_more != Some(true) {
-                        let _ = event_tx.send(NetworkEvent::DmSyncCompleted {
-                            peer_id: convo_peer.clone(),
-                            new_message_count: new_count,
-                        }).await;
-                    }
+                Ok(MessageEnvelope::DmSiblingSyncBatch { convo, messages, has_more, changes_seen, gap_seen, ask }) => {
+                    Box::pin(super::dm_sync::receive_sibling_batch(
+                        event_tx, ws_cmd_tx, channel_sync_sent, db_path, db_passphrase, peer_str, local_peer_str,
+                        convo, messages, has_more, (gap_seen, changes_seen), ask,
+                    ))
+                    .await;
                 }
                 Ok(MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev }) => {
                     hollow_log!("[HOLLOW-EDIT] Received edit for message {mid} from {peer_str}");
@@ -11587,12 +11504,15 @@ async fn handle_incoming_request_inner(
                             sid.as_deref().and_then(|s| server_states.get(s)),
                             &super::resolver::resolve(peer_str),
                             mid, new_text, ts, sig, pk, sid, cid, dev,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
+                            Some(super::history_peek::Peeked { shown: &mut channel_asks.peeks.shown, local_master: master_peer_str }),
                             db_path, db_passphrase,
                         ).await;
                     } else {
                         message_ops::handle_envelope_dm_edit(
                             event_tx, peer_str, master_peer_str,
                             mid, new_text, ts, sig, pk,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     }
@@ -11620,12 +11540,15 @@ async fn handle_incoming_request_inner(
                         message_ops::handle_envelope_delete_message(
                             event_tx, bundle_keypair, state, &super::resolver::resolve(peer_str),
                             mid, ts, sig, pk, sid, cid, dev,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
+                            Some(super::history_peek::Peeked { shown: &mut channel_asks.peeks.shown, local_master: master_peer_str }),
                             db_path, db_passphrase,
                         ).await;
                     } else {
                         message_ops::handle_envelope_dm_delete(
                             event_tx, peer_str, master_peer_str,
                             mid, ts, sig, pk,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     }
@@ -11643,6 +11566,7 @@ async fn handle_incoming_request_inner(
                             event_tx, bundle_keypair,
                             sid.as_deref().and_then(|s| server_states.get(s)),
                             &reactor, mid, emoji, ts, sig, pk, sid, cid, dev,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     } else if !emotes::valid_reaction_emoji(&emoji) {
@@ -11651,13 +11575,25 @@ async fn handle_incoming_request_inner(
                         &reactor, "reaction", &mid, &emoji, ts, sig.as_deref(), pk.as_deref(),
                     ) {
                         let stored = crate::storage::MessageStore::lease(db_path, db_passphrase)
-                            .is_ok_and(|store| {
-                                message_ops::dm_reaction_target_ok(&store, &mid, peer_str, master_peer_str)
-                                    && store.add_reaction(
-                                        &mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref(),
-                                    ) == Ok(true)
+                            .ok()
+                            .filter(|store| message_ops::dm_reaction_target_ok(store, &mid, peer_str, master_peer_str))
+                            .and_then(|store| match store.add_reaction(
+                                &mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref(), crate::storage::messages::StampLimit::live(frame_ts_ms),
+                            ) {
+                                Ok(crate::storage::messages::AddOutcome::Added { displaced }) => Some(displaced),
+                                Ok(crate::storage::messages::AddOutcome::Replaced) => Some(None),
+                                _ => None,
                             });
-                        if stored {
+                        if let Some(displaced) = stored {
+                            if let Some(gone) = displaced {
+                                let _ = event_tx.send(NetworkEvent::DmReactionRemoved {
+                                    peer_id: dm_event_convo(peer_str, master_peer_str, &mid, db_path, db_passphrase),
+                                    message_id: mid.clone(),
+                                    emoji: gone,
+                                    reactor: reactor.clone(),
+                                    removed_at: ts,
+                                }).await;
+                            }
                             // The DM thread is the OTHER party: the reactor for a friend's
                             // reaction, the row's conversation for our own sibling's echo.
                             let _ = event_tx.send(NetworkEvent::DmReactionAdded {
@@ -11681,14 +11617,16 @@ async fn handle_incoming_request_inner(
                         message_ops::handle_envelope_remove_reaction(
                             event_tx, bundle_keypair, state, &reactor,
                             mid, emoji, ts, sig, pk, sid, cid, dev,
+                            crate::storage::messages::StampLimit::live(frame_ts_ms),
                             db_path, db_passphrase,
                         ).await;
                     } else if !message_ops::reaction_sig_rejected(
                         &reactor, "unreaction", &mid, &emoji, ts, sig.as_deref(), pk.as_deref(),
                     ) {
-                        // Only the reactor's own reaction goes, so no row check is needed.
+                        // Only a row of the reactor's conversation (HOL-SEC-250): a removal
+                        // naming another conversation's row or a channel post takes nothing.
                         let removed = crate::storage::MessageStore::lease(db_path, db_passphrase)
-                            .is_ok_and(|store| store.remove_reaction(&mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref()) == Ok(true));
+                            .is_ok_and(|store| message_ops::dm_reaction_target_ok(&store, &mid, peer_str, master_peer_str) && store.remove_reaction(&mid, &emoji, &reactor, ts, sig.as_deref(), pk.as_deref(), None, crate::storage::messages::StampLimit::live(frame_ts_ms)) == Ok(true));
                         if removed {
                             let _ = event_tx.send(NetworkEvent::DmReactionRemoved {
                                 peer_id: dm_event_convo(peer_str, master_peer_str, &mid, db_path, db_passphrase),
@@ -11702,7 +11640,7 @@ async fn handle_incoming_request_inner(
                 }
                 // -- File transfer receive handlers --
                 Ok(MessageEnvelope::FileHeader { inner }) => {
-                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, .. } = *inner;
+                    let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, sig, pk, aes_key, aes_nonce, vthumb, order_us, album, inline_bytes, thumb, voice, author, sha256, meta_dev, blob_pin, msg_ext, held_ref, .. } = *inner;
                     // Envelope-borne thumb: image blur placeholder or video
                     // poster, size-capped — see accept_header_thumb.
                     let thumb = file_handler::accept_header_thumb(thumb, img, &mime);
@@ -11710,6 +11648,11 @@ async fn handle_incoming_request_inner(
                     hollow_log!("[HOLLOW-FILE] FileHeader received: {fid} ({size} bytes, {chunks} chunks)");
 
                     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return };
+                    // A sibling's DM header names no recipient. Its companion DM (which carries
+                    // `convo`) lands first, so the held row names the conversation the card is in.
+                    let sibling_convo = (sid.is_none() && super::resolver::same_identity(peer_str, master_peer_str))
+                        .then(|| mid.as_deref().and_then(|m| store.get_dm_message_peer(m)))
+                        .flatten();
                     // A holder answering for someone else's file: the device an explicit
                     // pull asked on this connection, or the decrypt-fail retry's target.
                     let asked = pending_file_asks.get(&fid).is_some_and(|a| a.asked.contains(peer_str))
@@ -11719,7 +11662,11 @@ async fn handle_incoming_request_inner(
                     ).or_else(|| super::file_commit::header_claim_refused(
                         &fid, author.as_deref(), mid.as_deref(), size, sha256.as_deref(), &name, &ext,
                         vthumb.as_ref(), peer_str, asked,
-                    )) {
+                    )).or_else(|| {
+                        let card_author = super::file_commit::header_card_author(&fid, author.as_deref(), peer_str);
+                        let context = super::file_commit::header_card_context(sid.as_deref(), cid.as_deref(), &card_author, master_peer_str);
+                        super::file_commit::card_mid_refused(mid.as_deref(), &card_author, context.as_deref())
+                    }) {
                         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {fid} from {peer_str}: {reason}");
                         return;
                     }
@@ -11741,11 +11688,19 @@ async fn handle_incoming_request_inner(
                     let Ok(meta_proof) = file_handler::header_meta_judged(
                         &store, server_states, place, &card_owner, ts, &digest, meta_dev, asked.then_some(fid.as_str()),
                     ) else { return };
+                    // A DM file over the send limit a newer build put on a storage node: its card
+                    // lands for its author's verified v4 post, as a card only; a pull is held to
+                    // the send limit (HOL-SEC-270), so in 0.15 it ends at the update wording.
+                    let node_claim = super::node_placeholder::Claim {
+                        fid: &fid, mid: mid.as_deref(), sid: sid.as_deref(), size,
+                        pin: blob_pin.as_deref().map(String::as_str), author: author.as_deref(), sender: peer_str,
+                    };
+                    let node_backed = super::node_placeholder::lands(&store, master_peer_str, &node_claim);
                     drop(store);
                     // The stream this header's bytes ride from its sender to us.
                     let stream_id = file_handler::file_stream_id(&fid, peer_str, device_peer_id);
 
-                    // Explicit pull (manual Download / sweep / guest request)? It skips the
+                    // Explicit pull (manual Download or sweep)? It skips the
                     // auto-download gate, and is held to the send limit rather than a server
                     // limit lowered after the post: we asked for exactly this file.
                     // The receipt and the ask end only once every gate below passed, so a
@@ -11757,12 +11712,15 @@ async fn handle_incoming_request_inner(
                     // SECURITY: validate file size against the server limit (the send limit for
                     // DMs); an explicit pull against the send limit, so a lowered limit strands nothing.
                     if let Some(reason) = file_handler::header_size_refused(
-                        server_states, sid.as_deref(), size,
+                        server_states, sid.as_deref(), size, node_backed,
                         inline_bytes.as_ref().map_or(0, String::len), explicitly_requested,
                     ) {
                         hollow_log!("[HOLLOW-SECURITY] REJECTED FileHeader for {fid} from {peer_str} (size {size}): {reason}");
                         return;
                     }
+                    // Unasked, it landed only through the storage node's size exemption: the
+                    // card, never bytes. A pull of it is held to the send limit (HOL-SEC-270).
+                    let card_only = node_backed && !explicitly_requested;
 
                     // Moderation trio (receive-side, channel files only): drop files
                     // from muted members and non-media files headed into a media-only
@@ -11820,7 +11778,7 @@ async fn handle_incoming_request_inner(
                     // where the DM message row itself is stored, not the raw sender DEVICE id.
                     // Otherwise the metadata is filed under the device while the message is
                     // under the master, and Dart reloads the wrong conversation.
-                    let dm_convo = super::resolver::resolve(&peer_str);
+                    let dm_convo = sibling_convo.unwrap_or_else(|| super::resolver::resolve(peer_str));
                     let ctx_id = match (&sid, &cid) {
                         (Some(s), Some(c)) => format!("{s}:{c}"),
                         _ => dm_convo.clone(),
@@ -11843,6 +11801,9 @@ async fn handle_incoming_request_inner(
                             );
                             if sid.is_some() {
                                 file_handler::keep_meta_proof(&store, &fid, &digest, meta_proof.as_deref());
+                            }
+                            if node_backed {
+                                super::node_placeholder::land(&store, master_peer_str, &node_claim, held_ref.as_deref());
                             }
                         }
                     }
@@ -11896,7 +11857,7 @@ async fn handle_incoming_request_inner(
 
                     // Only a DM header inlines bytes (an offline image).
                     let mut inline_done = false;
-                    if !already_complete && ctx_type == "dm" {
+                    if !already_complete && !card_only && ctx_type == "dm" {
                         if let (Some(b64), Some(ak), Some(an)) =
                             (inline_bytes.as_ref(), aes_key.as_ref(), aes_nonce.as_ref())
                         {
@@ -11940,7 +11901,7 @@ async fn handle_incoming_request_inner(
                                             file_id: Some(&fid),
                                             order_us,
                                             lp_digest: None,
-                                            album: album.as_deref(),
+                                            album: album.as_deref(), blob_pin: blob_pin.as_deref().map(String::as_str), ext: msg_ext.as_deref(),
                                         };
                                         check_backfill_signature(
                                             &dm_convo, "dm", master_peer_str, ts, None,
@@ -11950,15 +11911,17 @@ async fn handle_incoming_request_inner(
                                     };
                                     if ctx_type == "dm"
                                         && sentinel_sig_ok
+                                        && crate::storage::messages::is_row_message_id(mid.as_deref())
+                                        && !super::mid_commit::live_legacy_held_back(mid.as_deref(), master_peer_str, || false)
                                         && !mid.as_deref()
                                             .map(|m| store.dm_message_exists(m))
                                             .unwrap_or(false)
                                     {
-                                        let _ = store.insert(
-                                            &dm_convo, &sentinel_text, false, ts,
+                                        let _ = store.insert_dm(
+                                            master_peer_str, &dm_convo, &sentinel_text, false, ts,
                                             sig.as_deref(), pk.as_deref(),
                                             mid.as_deref(), None, Some(&fid), order_us,
-                                            album.as_deref(),
+                                            album.as_deref(), crate::storage::messages::RowV4::new(blob_pin.as_deref().map(String::as_str), msg_ext.as_deref()),
                                         );
                                     }
                                 }
@@ -12007,7 +11970,7 @@ async fn handle_incoming_request_inner(
                     // conversation with auto-download off, or over the threshold, is
                     // declined. The metadata row still renders the card with a manual
                     // Download button, and queued bytes are deleted on arrival.
-                    if !already_complete && !inline_done && !auto_ok && aes_key.is_some() {
+                    if !already_complete && !inline_done && !auto_ok && !card_only && aes_key.is_some() {
                         declined_file_ids.insert(&fid, peer_str);
                         if let Some(early) = early_file_streams.remove(&stream_id) {
                             let _ = tokio::fs::remove_file(&early.temp_path).await;
@@ -12024,7 +11987,7 @@ async fn handle_incoming_request_inner(
                     }
 
                     // If aes_key is present, this is a streamed transfer — register for stream receive.
-                    if !already_complete && !inline_done && auto_ok && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
+                    if !already_complete && !inline_done && auto_ok && !card_only && let (Some(ak), Some(an)) = (aes_key, aes_nonce) {
                         // Preserve the retry counter across a re-registration. A DM file fans out
                         // to several of the recipient's devices, and the decrypt-fail auto-retry
                         // also re-sends a FileHeader. Resetting retry_count on every header made
@@ -12642,8 +12605,8 @@ async fn handle_incoming_request_inner(
                 server_states, bundle_keypair, device_keypair, master_peer_str, device_peer_id,
                 pending_server_joins, leave_book, awaiting_mls_after_parked_join, mls, mls_bootstrap_requested,
                 mls_welcome_grace, ws_cmd_tx, ws_room_peers, gossip_overlays, voice_channel_participants,
-                voice_channel_gossip_mode, db_path, db_passphrase, local_peer_str, peer_str, server_id, ops_json,
-                nonce, page, digest, x,
+                voice_channel_gossip_mode, channel_asks, db_path, db_passphrase, local_peer_str, peer_str, server_id, ops_json,
+                nonce, page, digest, x, frame_ts_ms,
             ))
             .await;
         }
@@ -12681,7 +12644,7 @@ async fn handle_incoming_request_inner(
                 server_states, crdt_resync, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays,
                 mls, crypto_store, pending_mls_key_packages, pending_mls_removals,
                 voice_channel_participants, voice_channel_gossip_mode,
-                pending_server_joins, bundle_keypair,
+                pending_server_joins, leave_book, bundle_keypair,
                 crdt_store, local_peer_str, device_peer_id, peer_str,
                 server_id, op_json,
             ).await;
@@ -12775,7 +12738,7 @@ async fn handle_incoming_request_inner(
             // identities are free.
             // Scoped: nothing of the verdict may live across the awaits below (the arm's
             // locals size every swarm future's frame).
-            let (keeps, owners_call) = {
+            let (keeps, staffs_call) = {
                 let early = super::join_verdict::verdict(
                     state, &member_master, member_master == master_peer_str, already_member, ask.as_ref(), old_link,
                     twitch_proof_json.as_deref(), nsfw_confirmed, local_peer_str, |id| peer_is_reachable(ws_room_peers, id),
@@ -12783,7 +12746,7 @@ async fn handle_incoming_request_inner(
                 let keeps = super::join_verdict::may_keep(
                     &early, &server_id, &member_master, already_member, state.is_banned(&member_master), ask.as_ref(),
                 );
-                (keeps && withdrawn.is_none(), early == super::join_verdict::Verdict::OwnersCall)
+                (keeps && withdrawn.is_none(), early == super::join_verdict::Verdict::StaffsCall)
             };
 
             // Who answers: every member that reads a parked ask, one member per live ask.
@@ -12876,8 +12839,8 @@ async fn handle_incoming_request_inner(
                     }
                 }
                 ours
-            // Only the owner admits here; it is online and answers itself.
-            } && !owners_call;
+            // Only staff above us admits here, and is online to answer itself.
+            } && !staffs_call;
 
             // Who is asking: the card the request carries, when it is the joiner's own.
             let card = card.filter(|c| keeps && c.master == member_master && super::profile_card::card_holds(c)).map(|card| {
@@ -12913,6 +12876,7 @@ async fn handle_incoming_request_inner(
                     let _ = event_tx.send(NetworkEvent::ProfileUpdated { peer_id: held.card.master.clone() }).await;
                 }
             } else if let Some(list) = device_list {
+                // Never an ask over the pace: `may_keep` keeps nothing of a Wait.
                 super::join_stash::hold(&server_id, &member_master, peer_str, list, card);
             }
             if !answers {
@@ -12959,11 +12923,28 @@ async fn handle_incoming_request_inner(
                 ) {
                     super::join_verdict::Verdict::Admit => {}
                     // Only the owner admits here; it is online and answers itself.
-                    super::join_verdict::Verdict::OwnersCall => return,
+                    super::join_verdict::Verdict::StaffsCall => return,
                     // No answer and no resolution: a refusal in the ring would close the
                     // parked ask for every member, and a new key may admit it.
                     super::join_verdict::Verdict::Later => {
                         hollow_log!("[HOLLOW-SECURITY] Left {peer_str}'s join ask for {server_id} unanswered: its key predates the owner's newest cut");
+                        return;
+                    }
+                    // Silent, so nothing closes the ask: a withdrawal we noted is the one
+                    // answer, recorded nowhere since over the pace the admission costs nothing.
+                    super::join_verdict::Verdict::Wait => {
+                        if withdrawn.is_some() {
+                            if requested_at != 0 {
+                                join_resolutions.insert(resolution_key, requested_at);
+                            }
+                            sync_handler::send_join_rejection(ws_cmd_tx, &answer, sync_handler::JOIN_WITHDRAWN, true, catchup_secs);
+                            return;
+                        }
+                        hollow_log!("[HOLLOW-CRDT] Left {peer_str}'s join ask for {server_id} unanswered: the day's room for new members is taken");
+                        let owner = state.current_owner().as_deref() == Some(local_peer_str);
+                        if owner && super::join_verdict::owner_notice_due("joins_waiting", &server_id, crate::crdt::hlc::wall_clock_ms()) {
+                            let _ = event_tx.send(NetworkEvent::JoinsWaiting { server_id: server_id.clone() }).await;
+                        }
                         return;
                     }
                     super::join_verdict::Verdict::Refuse { reason, settles } => {
@@ -12971,7 +12952,7 @@ async fn handle_incoming_request_inner(
                         if settles && requested_at != 0 {
                             join_resolutions.insert(resolution_key, requested_at);
                         }
-                        sync_handler::send_join_rejection(ws_cmd_tx, &answer, &reason, catchup_secs);
+                        sync_handler::send_join_rejection(ws_cmd_tx, &answer, &reason, settles, catchup_secs);
                         return;
                     }
                 }
@@ -12996,7 +12977,7 @@ async fn handle_incoming_request_inner(
                 if !already_member {
                     // Add the new member via CRDT op, keyed by the MASTER identity.
                     // The short display label is derived from the master id.
-                    let display_name = format!("{}...{}", &member_master[..4.min(member_master.len())], &member_master[member_master.len().saturating_sub(4)..]);
+                    let display_name = super::join_verdict::admission_name(&member_master);
                     // Authored through the SAME rules every member re-checks (E7), so
                     // the Twitch credential and the joiner's own ask ride along for them
                     // to verify.
@@ -13013,6 +12994,11 @@ async fn handle_incoming_request_inner(
                         .and_then(|a| u64::try_from(a.at).ok());
                     if let (Some(at), Some(hlc)) = (signed_at, state.hlc.as_mut()) {
                         hlc.witness(&crate::crdt::hlc::HlcTimestamp { physical_ms: at, counter: 0, actor: member_master.clone() });
+                    }
+                    // Never dated below the base we hold, which the backdating rule measures
+                    // from (HOL-SEC-264), whatever our wall says.
+                    if let (Some(base), Some(hlc)) = (state.checkpoint_hlc.clone(), state.hlc.as_mut()) {
+                        hlc.witness(&base);
                     }
                     let Some(op) = state.author_checked(CrdtPayload::MemberAdded {
                         peer_id: member_master.clone(),
@@ -13188,13 +13174,14 @@ async fn handle_incoming_request_inner(
                 if let Ok(ops_json) = serde_json::to_string(&all_ops) {
                     hollow_log!("[HOLLOW-CRDT] Sending snapshot + {} ops to joiner {peer_str}", all_ops.len());
                     let rosters = super::sync_rosters::join_answer_rosters(db_path, db_passphrase, state, all_ops.iter().copied());
+                    let adult = super::age_gate::owner_word(state, local_peer_str);
                     answer.reply(ws_cmd_tx, &HavenMessage::SyncResponse {
                         server_id: server_id.clone(),
                         ops_json,
                         nonce: None,
                         page: None,
                         digest: None,
-                        x: super::sync_ext::ReplyExt { rosters, ..Default::default() }.boxed(),
+                        x: super::sync_ext::ReplyExt { rosters, adult, ..Default::default() }.boxed(),
                     });
                 }
 
@@ -13300,7 +13287,7 @@ async fn handle_incoming_request_inner(
                     server_states, crdt_resync, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays,
                     mls, crypto_store, pending_mls_key_packages, pending_mls_removals,
                     voice_channel_participants, voice_channel_gossip_mode,
-                    pending_server_joins, bundle_keypair,
+                    pending_server_joins, leave_book, bundle_keypair,
                     crdt_store, local_peer_str, device_peer_id, peer_str,
                     server_id, op_json,
                 ).await;
@@ -13339,7 +13326,7 @@ async fn handle_incoming_request_inner(
                 server_states, crdt_resync, event_tx, ws_cmd_tx, ws_room_peers, gossip_overlays,
                 mls, crypto_store, pending_mls_key_packages, pending_mls_removals,
                 voice_channel_participants, voice_channel_gossip_mode,
-                pending_server_joins, bundle_keypair,
+                pending_server_joins, leave_book, bundle_keypair,
                 crdt_store, local_peer_str, device_peer_id, peer_str,
                 server_id.clone(), op_json,
             ).await;
@@ -13347,11 +13334,18 @@ async fn handle_incoming_request_inner(
                 && server_states.get(&server_id)
                     .is_some_and(|s| !s.is_member(local_peer_str) && !s.is_deleted());
             if evicted {
-                leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, &server_id).await;
+                leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, leave_book, local_peer_str, device_peer_id, &server_id).await;
             }
         }
 
-        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until } => {
+        HavenMessage::ChannelSyncRequest { server_id, channel_id, since_timestamp, sender_timestamps, gap, partial_ok, until, newest_first, limit, from_row, until_mid, after_mid, ask, gap_after, changes, changes_after, mids } => {
+            let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids };
+            #[cfg(test)] // 0.14-interop: a simulated old app reads only what 0.14 knew.
+            let shape = super::legacy_014::as_old_app(device_peer_id, shape);
+            #[cfg(test)]
+            if super::legacy_014::is_silent(device_peer_id) {
+                return;
+            }
 
             // A current member who may see the channel, and nobody else: the page carries
             // deleted rows with their text, which members keep as evidence. A public
@@ -13363,21 +13357,26 @@ async fn handle_incoming_request_inner(
 
             // The same ask from this peer within 2 s is answered once (parallel sync
             // triggers on its side); the ask for the next page differs and is answered.
-            let ask = super::sync_handler::channel_sync_ask_key(since_timestamp, &sender_timestamps, gap.as_ref(), until);
+            let ask = super::sync_handler::channel_sync_ask_key(since_timestamp, &sender_timestamps, gap.as_ref(), until, &shape);
             let resp_dedup_key = format!("{server_id}:{channel_id}:resp:{peer_str}:{ask:x}");
             if channel_sync_sent.get(&resp_dedup_key).is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
                 return;
             }
             channel_sync_sent.insert(resp_dedup_key, std::time::Instant::now());
+            // HOL-SEC-245: change compares are budgeted per asker device and channel.
+            let mut shape = shape;
+            if shape.changes.is_some() {
+                shape.changes_refused = !channel_asks.compare.allow(peer_str, &server_id, &channel_id, std::time::Instant::now());
+            }
 
-            hollow_log!("[HOLLOW-SYNC] ChannelSyncRequest from {peer_str} for {channel_id} in {server_id} since {since_timestamp} (per-sender: {} entries, gap={})", sender_timestamps.len(), gap.is_some());
+            hollow_log!("[HOLLOW-SYNC] ChannelSyncRequest from {peer_str} for {channel_id} in {server_id} since {since_timestamp} (per-sender: {} entries, gap={}, {})", sender_timestamps.len(), gap.is_some(), shape.describe());
 
-            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
+            {
                 // Per-sender sync when watermarks were sent, legacy single-timestamp
                 // fallback otherwise — shared with the MLS/Olm responders.
-                if let Ok((envelope, count)) = super::sync_handler::build_channel_sync_batch(
-                    &store, &server_id, &channel_id, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until,
-                ) {
+                if let Some((envelope, count)) = Box::pin(super::sync_handler::build_channel_sync_batch_off_loop(
+                    db_path, db_passphrase, server_id.clone(), channel_id.clone(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape,
+                )).await {
                     hollow_log!("[HOLLOW-SYNC] Sending {count} sync messages for {channel_id}");
                     // Over Olm, never MLS: a peer that asked before its Welcome cannot
                     // read MLS yet. Paced, as a peer asks once per channel and a server
@@ -13396,158 +13395,52 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap } => {
-            hollow_log!("[HOLLOW-SYNC] DmSyncRequest from {peer_str} since {since_timestamp} (both_directions={both_directions}, gap={})", gap.is_some());
-            if super::blocklist::is_blocked(peer_str) {
-                hollow_log!("[HOLLOW-SECURITY] Dropped a DmSyncRequest from blocked {peer_str}");
-                return;
+        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask } => {
+            hollow_log!("[HOLLOW-SYNC] DmSyncRequest from {peer_str} since {since_timestamp} (both_directions={both_directions}, gap={}, changes={})", gap.is_some(), changes.is_some());
+            let ask_key = (since_timestamp, both_directions, gap.clone());
+            let req = super::dm_sync::FriendAsk {
+                since: since_timestamp, both: both_directions, gap,
+                changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), gap_after: gap_after.map(|c| *c), ask,
+            };
+            let answer = Box::pin(super::dm_sync::answer_friend_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            for page in &answer.pages {
+                send_dm_sync_reply(
+                    olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
+                    pending_messages, key_request_in_flight,
+                    device_keypair, device_peer_id, peer_str, page,
+                ).await;
             }
-
-            // Multi-device: the requester sends its DEVICE id, but our DM rows for
-            // that person are keyed by their MASTER id. A multi-device requester
-            // therefore matched ZERO rows under the raw device id and the catch-up
-            // sync silently delivered nothing. Resolve to the master for the
-            // lookup; the transport send still targets the raw device.
+            // Ask a friend back, once per ask of its (#152): it may hold rows we lack,
+            // written while we missed its leave and return, and a fresh session only asks.
+            // Never a continuation's.
             let convo_peer = super::resolver::resolve(peer_str);
-
-            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                // A device its own roster removed serves no history: what it holds is for
-                // its person until the wipe, and a contact that missed the removal asks it.
-                if super::roster_book::own_removal(&store).is_some() {
-                    hollow_log!("[HOLLOW-SECURITY] Left a DmSyncRequest from {peer_str} unanswered: this device was removed");
-                    return;
-                }
-                // Multi-device peer-fallback: a multi-device requester sets
-                // `both_directions` so we re-serve the requester's OWN messages
-                // (stored here as is_mine=0) alongside ours, which are otherwise
-                // stranded when that device is offline.
-                let gap_rows = gap
-                    .as_ref()
-                    .map(|g| {
-                        store
-                            .get_dm_gap_messages(&convo_peer, g, !both_directions, 200)
-                            .unwrap_or_default()
-                    })
-                    .unwrap_or_default();
-                if !gap_rows.is_empty() {
-                    let super::sync_handler::SyncPage { items, .. } =
-                        build_dm_sync_items(&store, &gap_rows);
-                    hollow_log!("[HOLLOW-SYNC] Re-serving {} DM(s) behind {since_timestamp} to {peer_str} (convo {convo_peer})", items.len());
-                    // Never paginated: whatever did not fit is still missing at the
-                    // next sync and is served then.
-                    send_dm_sync_reply(
-                        olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
-                        pending_messages, key_request_in_flight,
-                        device_keypair, device_peer_id, peer_str,
-                        &MessageEnvelope::DmSyncBatch { messages: items, has_more: None },
-                    ).await;
-                }
-
-                let messages_result = if both_directions {
-                    store.get_dm_messages_for_sibling(&convo_peer, since_timestamp, 200)
-                } else {
-                    store.get_dm_messages_since(&convo_peer, since_timestamp, 200)
-                };
-                if let Ok(messages) = messages_result {
-                    hollow_log!("[HOLLOW-SYNC] Sending {} DM sync messages to {peer_str} (convo {convo_peer}, both_directions={both_directions})", messages.len());
-                    let super::sync_handler::SyncPage { items, truncated } =
-                        build_dm_sync_items(&store, &messages);
-
-                    if !items.is_empty() {
-                        // `truncated` = the preview budget ended the page
-                        // early, so there is more to serve regardless of
-                        // how short it came out.
-                        let has_more = if truncated || items.len() >= 200 {
-                            Some(true)
-                        } else {
-                            None
-                        };
-                        send_dm_sync_reply(
-                            olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
-                            pending_messages, key_request_in_flight,
-                            device_keypair, device_peer_id, peer_str,
-                            &MessageEnvelope::DmSyncBatch { messages: items, has_more },
-                        ).await;
-                    }
-                }
-
-                // Ask a friend back, once per ask of its (#152): it may hold rows we lack,
-                // written while we missed its leave and return, and a fresh session only asks.
-                if store.get_friend_status(&convo_peer).ok().flatten().as_deref() == Some("accepted")
-                    && super::sync_handler::should_ask_dm_back(channel_sync_sent, peer_str, since_timestamp, both_directions, gap.as_ref())
-                {
-                    let multi_device = !super::resolver::devices_for(master_peer_str).is_empty();
-                    let (since, gap) = store.dm_sync_anchor(&convo_peer, multi_device);
-                    hollow_log!("[HOLLOW-SYNC] Asking {peer_str} back for DMs since {since} (both={multi_device})");
-                    super::olm_lane::carry(
-                        ws_cmd_tx, peer_str, None,
-                        &HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: multi_device, gap },
-                        super::olm_lane::NoSession::Drop,
-                    );
+            if answer.ask_back
+                && crate::storage::MessageStore::lease(db_path, db_passphrase)
+                    .ok()
+                    .and_then(|store| store.get_friend_status(&convo_peer).ok().flatten())
+                    .as_deref()
+                    == Some("accepted")
+                && super::sync_handler::should_ask_dm_back(channel_sync_sent, peer_str, ask_key.0, ask_key.1, ask_key.2.as_ref())
+            {
+                let multi_device = !super::resolver::devices_for(master_peer_str).is_empty();
+                if let Some(back) = Box::pin(super::dm_sync::dm_sync_request_off_loop(db_path, db_passphrase, peer_str, &convo_peer, multi_device)).await {
+                    hollow_log!("[HOLLOW-SYNC] Asking {peer_str} back for DMs (both={multi_device})");
+                    super::olm_lane::carry(ws_cmd_tx, peer_str, None, &back, super::olm_lane::NoSession::Drop);
                 }
             }
         }
 
-        HavenMessage::DmSiblingSyncRequest { per_convo_since, mut gaps } => {
-            // Multi-device (Phase 6 / Step 5): a sibling device asks for our FULL
-            // DM history across ALL conversations, both directions. Honor ONLY for
-            // our own other device — a friend must never pull our whole DB.
-            if !super::resolver::is_own_unrevoked_device(peer_str, local_peer_str) {
-                hollow_log!(
-                    "[HOLLOW-SYNC] Dropped DmSiblingSyncRequest from non-self peer {peer_str}"
-                );
-                return;
-            }
-            let since_map: std::collections::HashMap<String, i64> =
-                per_convo_since.into_iter().collect();
-
-            if let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                let convos = store.get_dm_peer_ids();
-                hollow_log!(
-                    "[HOLLOW-SYNC] DmSiblingSyncRequest from sibling {peer_str} — serving {} conversation(s)",
-                    convos.len()
-                );
-                for convo in convos {
-                    let since = since_map.get(&convo).copied().unwrap_or(0);
-                    // The gap batch goes first and is never paginated; see the
-                    // friend responder above.
-                    let gap_rows = gaps
-                        .remove(&convo)
-                        .map(|g| store.get_dm_gap_messages(&convo, &g, false, 200).unwrap_or_default())
-                        .unwrap_or_default();
-                    let mut batches: Vec<(Vec<crate::storage::messages::StoredMessage>, bool)> =
-                        Vec::with_capacity(2);
-                    if !gap_rows.is_empty() {
-                        batches.push((gap_rows, false));
-                    }
-                    match store.get_dm_messages_for_sibling(&convo, since, 200) {
-                        Ok(m) if !m.is_empty() => batches.push((m, true)),
-                        Ok(_) => {}
-                        Err(e) => hollow_log!("[HOLLOW-SYNC] sibling sync read failed for {convo}: {e}"),
-                    }
-                    for (messages, paged) in batches {
-                        let super::sync_handler::SyncPage { items, truncated } =
-                            build_dm_sync_items(&store, &messages);
-                        // `truncated` = the preview budget cut the page short, so
-                        // more remains even when the page is under the limit.
-                        let has_more = (paged && (truncated || messages.len() >= 200)).then_some(true);
-                        hollow_log!(
-                            "[HOLLOW-SYNC] Sending {} sibling DM(s) for convo {convo} to {peer_str} (gap={}, has_more={has_more:?})",
-                            items.len(),
-                            !paged
-                        );
-                        send_dm_sync_reply(
-                            olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
-                            pending_messages, key_request_in_flight,
-                            device_keypair, device_peer_id, peer_str,
-                            &MessageEnvelope::DmSiblingSyncBatch {
-                                convo: convo.clone(),
-                                messages: items,
-                                has_more,
-                            },
-                        ).await;
-                    }
-                }
+        HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, changes_after, gap_after, ask } => {
+            // Multi-device: a sibling device asks for our FULL DM history across ALL
+            // conversations, both directions. Honoured ONLY for our own other device.
+            let req = super::dm_sync::SiblingAsk { per_convo_since, gaps, changes, changes_after, gap_after, ask };
+            let pages = Box::pin(super::dm_sync::answer_sibling_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            for page in &pages {
+                send_dm_sync_reply(
+                    olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
+                    pending_messages, key_request_in_flight,
+                    device_keypair, device_peer_id, peer_str, page,
+                ).await;
             }
         }
         HavenMessage::SiblingServerAnnounce { server_id, owner, join_key, fresh } => {
@@ -13602,6 +13495,18 @@ async fn handle_incoming_request_inner(
 
         HavenMessage::AgeGateSync { entry } => {
             take_sibling_age_gate(event_tx, peer_str, local_peer_str, entry, frame_ts_ms, db_path, db_passphrase).await;
+        }
+
+        HavenMessage::SettledOut { notice } => {
+            let server_id = notice.server.clone();
+            if super::settled_out::take_notice(&mut crdt_resync.settled, server_states, &notice, peer_str, local_peer_str, db_path, db_passphrase) {
+                let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id }).await;
+            }
+        }
+
+        HavenMessage::SettledAsk { server, devices, admission } => {
+            // Judged on the loop's tick, where on-screen and caught-up are known.
+            crdt_resync.settled.queue_ask(super::settled_out::HeldAsk { from: peer_str.to_string(), server, devices, admission: *admission });
         }
 
         // -- MLS message handlers --
@@ -13753,7 +13658,7 @@ async fn handle_incoming_request_inner(
 
                         match envelope {
                             MessageEnvelope::ChannelMessage { inner } => {
-                                let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev } = *inner;
+                                let ChannelMessagePayload { sid, cid, text, ts, sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, blob_pin, msg_ext } = *inner;
                                 let Some(state) = server_states.get(&sid) else {
                                     hollow_log!("[HOLLOW-SECURITY] REJECTED MLS ChannelMessage for unknown server {sid}");
                                     return;
@@ -13761,7 +13666,7 @@ async fn handle_incoming_request_inner(
                                 message_ops::handle_envelope_channel_message(
                                     event_tx, bundle_keypair, Some(state), slow_mode_clock, &local_peer,
                                     sender_master.clone(), sid, cid, text, ts,
-                                    sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev,
+                                    sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, (blob_pin, msg_ext),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -13770,6 +13675,8 @@ async fn handle_incoming_request_inner(
                                 message_ops::handle_envelope_edit_message(
                                     event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, new_text, ts, sig, pk, sid, cid, dev,
+                                    crate::storage::messages::StampLimit::live(frame_ts_ms),
+                                    Some(super::history_peek::Peeked { shown: &mut channel_asks.peeks.shown, local_master: master_peer_str }),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -13789,6 +13696,8 @@ async fn handle_incoming_request_inner(
                                 message_ops::handle_envelope_delete_message(
                                     event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, ts, sig, pk, sid, cid, dev,
+                                    crate::storage::messages::StampLimit::live(frame_ts_ms),
+                                    Some(super::history_peek::Peeked { shown: &mut channel_asks.peeks.shown, local_master: master_peer_str }),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -13797,6 +13706,7 @@ async fn handle_incoming_request_inner(
                                 message_ops::handle_envelope_add_reaction(
                                     event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, emoji, ts, sig, pk, sid, cid, dev,
+                                    crate::storage::messages::StampLimit::live(frame_ts_ms),
                                     db_path, db_passphrase,
                                 ).await;
                             }
@@ -13805,10 +13715,12 @@ async fn handle_incoming_request_inner(
                                 message_ops::handle_envelope_remove_reaction(
                                     event_tx, bundle_keypair, Some(state), &sender_master,
                                     mid, emoji, ts, sig, pk, sid, cid, dev,
+                                    crate::storage::messages::StampLimit::live(frame_ts_ms),
                                     db_path, db_passphrase,
                                 ).await;
                             }
                             MessageEnvelope::FileHeader { inner } => {
+                                // A server header builds no message row, so its v4 fields go unread.
                                 let FileHeaderPayload { fid, name, ext, mime, size, chunks, img, w, h, mid, sid, cid, ts, aes_key, aes_nonce, vthumb, thumb, voice, author, sha256, meta_dev, .. } = *inner;
                                 file_handler::handle_envelope_file_header(
                                     server_states, pending_file_streams, pending_shard_streams,
@@ -13882,7 +13794,7 @@ async fn handle_incoming_request_inner(
                                         .unwrap_or(false);
                                 if self_evicted {
                                     hollow_log!("[HOLLOW-CRDT] Self-eviction via MLS CrdtOp for {sid}");
-                                    leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, &sid).await;
+                                    leave_evicted_server(server_states, mls, crypto_store, crdt_store, ws_cmd_tx, event_tx, leave_book, local_peer_str, device_peer_id, &sid).await;
                                 }
 
                                 if affects_subgroups {
@@ -13972,27 +13884,10 @@ async fn handle_incoming_request_inner(
                                 );
                             }
 
-                            MessageEnvelope::ChannelSyncBatch { sid, cid, mut messages, total, has_more, held_from, .. } => {
-                                if crypto_handler::channel_backfill_allowed_from(server_states.get(&sid), &sender_master, &cid) {
-                                    let page_end = if has_more == Some(true) { sync_handler::ChannelPageEnd::of(&messages) } else { None };
-                                    crypto_handler::backfill_filter(server_states.get(&sid), &cid, &mut messages);
-                                    let landed = match crate::storage::MessageStore::lease(db_path, db_passphrase) {
-                                        Ok(store) => {
-                                            let known = sync_handler::channel_known(server_states.get(&sid), &cid);
-                                            Some(sync_handler::land_channel_page(
-                                                &store, channel_asks, &sid, &cid, &sender_peer_id, known, &messages, has_more, held_from, page_end, &local_peer,
-                                            ))
-                                        }
-                                        Err(_) => None,
-                                    };
-                                    if let Some(landed) = landed {
-                                        sync_handler::handle_envelope_channel_sync_batch(
-                                            event_tx, ws_cmd_tx, &sender_peer_id,
-                                            sid, cid, has_more, landed,
-                                            db_path, db_passphrase,
-                                        ).await;
-                                    }
-                                }
+                            // Sync pages ride Olm only (the responder never sends one over MLS):
+                            // one landing site, one set of gates.
+                            MessageEnvelope::ChannelSyncBatch { .. } => {
+                                hollow_log!("[HOLLOW-SECURITY] Dropped a channel sync page from leaf {sender_peer_id} sent over MLS");
                             }
 
                             // -- Vault envelopes via MLS --
@@ -14703,7 +14598,7 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::MlsKeyPackageRequest { server_id, channel_id: kpr_channel_id } => {
+        HavenMessage::MlsKeyPackageRequest { server_id, channel_id: kpr_channel_id, view } => {
             let group_key = match &kpr_channel_id {
                 Some(cid) => crate::crypto::subgroup_id(&server_id, cid),
                 None => server_id.clone(),
@@ -14743,11 +14638,9 @@ async fn handle_incoming_request_inner(
                 m.lead.heard(&group_key, &requester_master);
             }
             let lead = mls.as_ref().map(|m| crate::node::crypto_handler::responder_view(m, state, &server_id, kpr_channel_id.as_deref())).unwrap_or_default();
-            if holds_leaf
-                && !mls.as_ref().is_some_and(|m| crate::node::crypto_handler::may_repair_held_leaf(
-                    m, state, kpr_channel_id.as_deref(), local_peer_str, ws_room_peers, &requester_master, &lead,
-                ))
-            {
+            if holds_leaf && !mls.as_ref().is_some_and(|m| crate::node::crypto_handler::may_repair_held_leaf(
+                m, state, kpr_channel_id.as_deref(), local_peer_str, ws_room_peers, &requester_master, &lead, view.as_ref(),
+            )) {
                 hollow_log!("[HOLLOW-SECURITY] REJECTED MlsKeyPackageRequest from {peer_str} for {group_key}: {requester_master} may not repair our leaf");
                 return;
             }
@@ -16167,7 +16060,7 @@ async fn handle_incoming_request_inner(
                                     .flatten();
                                 // Members / DM parties: Olm-wrapped header (existing path).
                                 let header = MessageEnvelope::FileHeader {
-                                    inner: Box::new(FileHeaderPayload { meta_dev,
+                                    inner: Box::new(FileHeaderPayload { meta_dev, held_ref: None,
                                         fid: file_id.clone(),
                                         name: file_meta.file_name.clone(),
                                         ext: file_meta.file_ext.clone(),
@@ -16199,7 +16092,7 @@ async fn handle_incoming_request_inner(
                                         // is persisted to rehydrate from.
                                         voice: false,
                                         author: served_author.clone(),
-                                        sha256: file_meta.sha256.clone(),
+                                        sha256: file_meta.sha256.clone(), blob_pin: None, msg_ext: None,
                                     }),
                                 };
                                 let header_json = serde_json::to_string(&header).unwrap_or_default();
@@ -16561,6 +16454,15 @@ async fn handle_incoming_request_inner(
                 local_peer_str, ws_room_peers, pending_mls_removals,
             );
             if let Some(subject) = roster_heard {
+                // HOL-SEC-286: a change of an owner's roster brings our next ask about its
+                // servers soon; a resent or refused one does not.
+                if outcome.changed {
+                    for (sid, state) in server_states.iter() {
+                        if state.anchor_owner().as_deref() == Some(subject.as_str()) {
+                            crdt_resync.settled.reset_asks(Some(sid), std::time::Instant::now());
+                        }
+                    }
+                }
                 super::roster_reach::note_answer(device_peer_id, peer_str, &subject);
             }
             if let Some((subject, waiting)) = roster_ask {

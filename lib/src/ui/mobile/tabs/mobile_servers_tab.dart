@@ -16,6 +16,7 @@ import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_section_header.dart';
+import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/pending_join_ui.dart';
 import 'package:hollow/src/ui/components/server_avatar.dart';
 import 'package:hollow/src/ui/components/server_name_text.dart';
@@ -311,9 +312,10 @@ class _ServerRow extends ConsumerWidget {
 /// A join we asked for that nobody has answered yet.
 ///
 /// Greyed on purpose: there is nothing to open, and all we know about the
-/// server is the id from the invite link. No spinner either, because the wait
-/// is for another person to open their app. Tap and long press open the same
-/// sheet: a tap that did nothing would read as broken.
+/// server is the id from the invite link. A spinner only while the tap's own
+/// request is out (joining); a parked wait is for another person to open their
+/// app, so it shows a clock. Tap and long press open the same sheet: a tap that
+/// did nothing would read as broken.
 class _PendingJoinRow extends ConsumerWidget {
   final String serverId;
 
@@ -324,15 +326,17 @@ class _PendingJoinRow extends ConsumerWidget {
     final hollow = HollowTheme.of(context);
     final info = ref.watch(pendingJoinsProvider)[serverId];
     final rejected = info?.isRejected ?? false;
+    final joining = info?.isJoining ?? false;
     final denied = ref.watch(serverRelayDeniedProvider(serverId));
+    final title =
+        pendingJoinTitle(rejected: rejected, denied: denied, joining: joining);
     void openSheet() =>
         showPendingJoinSheet(context: context, ref: ref, serverId: serverId);
 
     return HollowPressable(
       onTap: openSheet,
       onLongPress: openSheet,
-      semanticLabel:
-          '${pendingJoinTitle(rejected: rejected, denied: denied)}, show actions',
+      semanticLabel: '$title, show actions',
       subtle: true,
       borderRadius: BorderRadius.zero,
       padding: const EdgeInsets.symmetric(
@@ -349,11 +353,13 @@ class _PendingJoinRow extends ConsumerWidget {
               borderRadius: BorderRadius.circular(hollow.radiusMd),
             ),
             alignment: Alignment.center,
-            child: Icon(
-              rejected || denied ? LucideIcons.ban : LucideIcons.clock,
-              size: 20,
-              color: hollow.textTertiary,
-            ),
+            child: joining
+                ? const HollowSpinner(size: HollowSpinnerSize.medium)
+                : Icon(
+                    rejected || denied ? LucideIcons.ban : LucideIcons.clock,
+                    size: 20,
+                    color: hollow.textTertiary,
+                  ),
           ),
           const SizedBox(width: HollowSpacing.md),
           Expanded(
@@ -361,7 +367,7 @@ class _PendingJoinRow extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  pendingJoinTitle(rejected: rejected, denied: denied),
+                  title,
                   style: HollowTypography.subheading.copyWith(
                     color: hollow.textSecondary,
                     fontWeight: FontWeight.w500,
@@ -374,6 +380,7 @@ class _PendingJoinRow extends ConsumerWidget {
                     rejected: rejected,
                     reason: info?.reason ?? '',
                     denied: denied,
+                    joining: joining,
                   ),
                   style: HollowTypography.body
                       .copyWith(color: hollow.textTertiary),

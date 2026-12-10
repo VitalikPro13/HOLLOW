@@ -2,14 +2,19 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/profile_registry.dart';
+import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/core/providers/server_settings_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
+import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/core/services/recording_service.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
+import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -80,6 +85,141 @@ class _FilesCacheCapSlider extends ConsumerWidget {
       valueLabel: _mbLabel(cap),
       onChanged: (value) => _save(context,
           ref.read(filesCacheCapProvider.notifier).setCap(value.round())),
+    );
+  }
+}
+
+/// How much server history this device keeps (T4). Local to this device and
+/// never synced; a server's own retention shows beside it.
+class StorageHistorySection extends StatelessWidget {
+  const StorageHistorySection({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const SettingsSection(
+      title: 'Message history',
+      children: [_HistoryWindowRow(), _ServerRetentionNotes()],
+    );
+  }
+}
+
+class _HistoryWindowRow extends ConsumerWidget {
+  const _HistoryWindowRow();
+
+  static const _options = <(int?, String)>[
+    (7, '1 week'),
+    (30, '30 days'),
+    (90, '90 days'),
+    (365, '1 year'),
+    (null, 'All'),
+  ];
+
+  static String _span(int days) => switch (days) {
+        7 => '1 week',
+        365 => '1 year',
+        _ => '$days days',
+      };
+
+  /// "the last week", "the last 30 days".
+  static String _last(int days) => switch (days) {
+        7 => 'the last week',
+        365 => 'the last year',
+        _ => 'the last $days days',
+      };
+
+  Future<void> _pick(BuildContext context, WidgetRef ref, int? current, int? days) async {
+    if (days == current) return;
+    final notifier = ref.read(historyWindowProvider.notifier);
+    final narrower = days != null && (current == null || days < current);
+    if (!narrower) {
+      try {
+        await notifier.set(days);
+        if (context.mounted) {
+          HollowToast.show(context, "Older messages return from other members when they're online.");
+        }
+      } catch (e) {
+        if (context.mounted) {
+          HollowToast.show(context, friendlyError(e, fallback: 'Could not save that setting'),
+              type: HollowToastType.error);
+        }
+      }
+      return;
+    }
+    final span = _span(days);
+    await showHollowConfirm(
+      context: context,
+      title: 'Keep only ${_last(days)}?',
+      message: 'Server messages older than $span are deleted from this device, '
+          'with their downloaded files. Other members keep their copies. '
+          'Choose a longer time later to get them back from members who still '
+          'have them.',
+      confirmLabel: 'Keep $span',
+      destructive: true,
+      onConfirm: () => notifier.set(days),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final async = ref.watch(historyWindowProvider);
+    final current = async.valueOrNull;
+    return SettingsChoiceRow<int?>(
+      title: 'Keep server messages',
+      subtitle: current == null
+          ? 'Every server message stays on this device.'
+          : 'Only ${_last(current)} ${current == 7 || current == 365 ? 'stays' : 'stay'} '
+              'on this device. Other members keep theirs.',
+      value: current,
+      options: _options,
+      // Until the saved value loads, a pick could narrow from the wrong one.
+      onChanged: async.hasValue ? (days) => _pick(context, ref, current, days) : null,
+    );
+  }
+}
+
+/// The servers whose owner set a message retention: what this device holds of
+/// them follows it too.
+class _ServerRetentionNotes extends ConsumerWidget {
+  const _ServerRetentionNotes();
+
+  static const _shown = 3;
+
+  static String? _span(String policy) => switch (policy) {
+        '30d' => '30 days',
+        '90d' => '90 days',
+        '180d' => '180 days',
+        '365d' => '365 days',
+        _ => null,
+      };
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // A hidden server's name stays out of every list.
+    final hidden = ref.watch(ageGateProvider.select((g) => g.hidden));
+    final servers = ref.watch(serverListProvider);
+    final kept = <(String, String)>[];
+    for (final entry in servers.entries) {
+      if (hidden.contains(entry.key)) continue;
+      final policy = ref
+          .watch(serverSettingProvider((serverId: entry.key, key: 'retention_messages')))
+          .valueOrNull;
+      final span = policy == null ? null : _span(policy);
+      if (span != null) kept.add((entry.value.name, span));
+    }
+    if (kept.isEmpty) return const SizedBox.shrink();
+    kept.sort((a, b) => a.$1.toLowerCase().compareTo(b.$1.toLowerCase()));
+    final rest = kept.length - _shown;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (name, span) in kept.take(_shown))
+          SettingsNote('$name keeps messages for $span.'),
+        if (rest > 0)
+          SettingsNote(rest == 1
+              ? '1 more server keeps messages for a limited time.'
+              : '$rest more servers keep messages for a limited time.'),
+      ],
     );
   }
 }

@@ -41,6 +41,11 @@ void main() {
           'This request was withdrawn. Request again to join.');
     });
 
+    test('the rejoin limit names who can still let you in', () {
+      expect(pendingJoinReasonText('rejoin_limit'),
+          'You have left and rejoined this server too many times. A moderator or the owner can still let you in.');
+    });
+
     test('a nameless private/full still reads', () {
       expect(pendingJoinReasonText('server_private:'),
           'This server is private');
@@ -149,6 +154,41 @@ void main() {
       expect(info.isRejected, isFalse);
       expect(info.reason, '');
       expect(outline(), '?s1');
+    });
+
+    // b15-joinfix: the row shows from the Join tap, before Rust says anything.
+    test('a Join tap shows a joining tile at once', () async {
+      layout().state = const [ServerStripItem(serverId: 'a')];
+      String? asked;
+      debugJoinServer = (id) async => asked = id;
+      addTearDown(() => debugJoinServer = null);
+      await joinServerFromInvite(container.read, serverId: 's1');
+      expect(asked, 's1');
+      expect(container.read(pendingJoinsProvider)['s1']!.isJoining, isTrue);
+      expect(outline(), 'a ?s1');
+
+      // Nobody online: Rust parks it, and the same tile says so.
+      pending().park('s1');
+      expect(container.read(pendingJoinsProvider)['s1']!.isJoining, isFalse);
+      expect(outline(), 'a ?s1');
+    });
+
+    test('a join that cannot start takes its joining tile away', () async {
+      debugJoinServer = (_) async => throw StateError('Node is not running');
+      addTearDown(() => debugJoinServer = null);
+      await expectLater(
+          joinServerFromInvite(container.read, serverId: 's1'), throwsStateError);
+      expect(container.read(pendingJoinsProvider), isEmpty);
+      expect(outline(), '');
+    });
+
+    test('a joining row never replaces a row Rust holds, and ending it spares one',
+        () {
+      pending().park('s1');
+      pending().joining('s1');
+      expect(container.read(pendingJoinsProvider)['s1']!.isJoining, isFalse);
+      pending().endJoining('s1');
+      expect(container.read(pendingJoinsProvider).containsKey('s1'), isTrue);
     });
 
     test('a completed join replaces its tile IN PLACE', () {

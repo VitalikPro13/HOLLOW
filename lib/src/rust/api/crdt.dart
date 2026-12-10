@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `channels_from_state`, `invite_link_read`, `invite_paused_for`, `joined_servers_in`, `live_own_listings`, `live_server_state`, `stored_own_listing`
+// These functions are ignored because they are not marked as `pub`: `channels_for`, `channels_from_state`, `invite_link_read`, `invite_paused_for`, `joined_servers_in`, `live_own_listings`, `live_server_state`, `stored_own_listing`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `eq`, `fmt`
 
 /// Create a new server. Returns the server_id.
@@ -1036,6 +1036,10 @@ class ServerFfi {
   /// settling dropped us): the app says we may no longer be a member and offers Leave.
   final bool heldOut;
 
+  /// HOL-SEC-286: a recovery hold keeps our seat while our fold does not count us; we
+  /// wait to learn whether we are still a member. No posting; Leave waits for the outcome.
+  final bool restoring;
+
   const ServerFfi({
     required this.serverId,
     required this.name,
@@ -1043,6 +1047,7 @@ class ServerFfi {
     required this.channelCount,
     required this.isNsfw,
     required this.heldOut,
+    required this.restoring,
   });
 
   @override
@@ -1052,7 +1057,8 @@ class ServerFfi {
       memberCount.hashCode ^
       channelCount.hashCode ^
       isNsfw.hashCode ^
-      heldOut.hashCode;
+      heldOut.hashCode ^
+      restoring.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1064,7 +1070,8 @@ class ServerFfi {
           memberCount == other.memberCount &&
           channelCount == other.channelCount &&
           isNsfw == other.isNsfw &&
-          heldOut == other.heldOut;
+          heldOut == other.heldOut &&
+          restoring == other.restoring;
 }
 
 /// Storage stats for a server, returned to Dart via FFI.

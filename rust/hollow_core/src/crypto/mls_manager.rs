@@ -391,6 +391,8 @@ pub(crate) const HELD_MAX_AGE: std::time::Duration = std::time::Duration::from_s
 /// key and the same bytes never process twice.
 struct HeldCommit {
     staged: StagedCommit,
+    /// The frame as it came, for the catch-up ring once it merges.
+    commit_b64: String,
     facts: CommitFacts,
     epoch: u64,
     since: std::time::Instant,
@@ -1072,6 +1074,7 @@ impl MlsManager {
         hollow_log!("[HOLLOW-MLS] Created MLS group for server {server_id}");
         self.groups.insert(server_id.to_string(), group);
         self.sibling_asks.remove(server_id);
+        self.commit_cache.remove(server_id);
         self.epoch_digests.remove(server_id);
         self.note_epoch(server_id);
         Ok(())
@@ -1328,9 +1331,9 @@ impl MlsManager {
     }
 
     /// Masters of the group the tree shows unfit to act for it ([`super::mls_rate::unfit`]).
-    pub(crate) fn unfit_masters(&self, group_key: &str, as_committer: bool, is_owner: impl Fn(&str) -> bool) -> HashSet<String> {
+    pub(crate) fn unfit_masters(&self, group_key: &str, duty: super::mls_rate::Duty, is_owner: impl Fn(&str) -> bool) -> HashSet<String> {
         let Ok(epoch) = self.epoch(group_key) else { return HashSet::new() };
-        super::mls_rate::unfit_masters(&self.leaf_records(group_key), epoch, as_committer, is_owner)
+        super::mls_rate::unfit_masters(&self.leaf_records(group_key), epoch, duty, is_owner)
     }
 
     /// Devices whose leaf change in a planned commit must wait, where receivers judge
@@ -1452,8 +1455,8 @@ impl MlsManager {
         self.groups.iter().filter(|(_, g)| g.pending_commit().is_some()).map(|(k, _)| k.clone()).collect()
     }
 
-    /// Merge the pending commit after add/remove.
-    /// Must be called by the committer after broadcasting the commit.
+    /// Merge the pending commit after add/remove. The committer merges FIRST, then
+    /// broadcasts via `broadcast_mls_commit`, which files the commit under the epoch now.
     pub fn merge_pending_commit(&mut self, server_id: &str) -> Result<(), String> {
         let group = self.groups.get_mut(server_id)
             .ok_or_else(|| format!("No MLS group for server {server_id}"))?;
@@ -1839,6 +1842,7 @@ impl MlsManager {
             hollow_log!("[HOLLOW-MLS] Our self-update for {server_id} was relayed, new epoch: {:?}", group.epoch());
             self.past.keep(server_id, before, group.epoch().as_u64());
             self.note_epoch(server_id);
+            self.cache_commit(server_id, base64::engine::general_purpose::STANDARD.encode(commit_bytes));
             return Ok(Verdict::Accept);
         }
 
@@ -1936,7 +1940,8 @@ impl MlsManager {
                 let held = self.held_commits.entry(server_id.to_string()).or_default();
                 held.retain(|h| committer_key(&h.facts) != from);
                 if held.len() < HELD_COMMITS_CAP {
-                    held.push(HeldCommit { staged, facts, epoch, since: std::time::Instant::now() });
+                    let commit_b64 = base64::engine::general_purpose::STANDARD.encode(commit_bytes);
+                    held.push(HeldCommit { staged, commit_b64, facts, epoch, since: std::time::Instant::now() });
                 } else {
                     // Its key is spent all the same, so it is dropped as one held past its bound.
                     self.note_lapsed(server_id, facts, epoch);
@@ -1947,6 +1952,7 @@ impl MlsManager {
         }
         if matches!(verdict, Verdict::Accept) {
             self.note_epoch(server_id);
+            self.cache_commit(server_id, base64::engine::general_purpose::STANDARD.encode(commit_bytes));
         }
         Ok(verdict)
     }
@@ -1995,7 +2001,7 @@ impl MlsManager {
         let Some(group) = self.groups.get_mut(group_key) else {
             return Some(Ok(Verdict::Refuse("group gone".to_string())));
         };
-        let (mut kept, mut lapsing, mut ruling) = (Vec::new(), Vec::new(), None);
+        let (mut kept, mut lapsing, mut ruling, mut merged) = (Vec::new(), Vec::new(), None, None);
         for commit in held {
             if matches!(ruling, Some(Verdict::Accept)) || group.epoch().as_u64() != commit.epoch {
                 ruling.get_or_insert(Verdict::Refuse("overtaken by another commit".to_string()));
@@ -2014,6 +2020,7 @@ impl MlsManager {
                     }
                     self.past.keep(group_key, before, group.epoch().as_u64());
                     note_eviction(&mut self.evictions, group_key, &commit.facts);
+                    merged = Some(commit.commit_b64);
                     ruling = Some(Verdict::Accept);
                 }
                 Verdict::Hold(why) => {
@@ -2032,6 +2039,9 @@ impl MlsManager {
         }
         if matches!(ruling, Some(Verdict::Accept)) {
             self.note_epoch(group_key);
+            if let Some(commit_b64) = merged {
+                self.cache_commit(group_key, commit_b64);
+            }
         } else if !kept.is_empty() {
             self.held_commits.insert(group_key.to_string(), kept);
         }
@@ -2332,15 +2342,22 @@ impl MlsManager {
             .unwrap_or_default()
     }
 
-    /// Record a commit frame (authored or applied) for catch-up replay.
-    /// Idempotent per epoch; keeps the ring ascending and capped.
-    pub fn cache_commit(&mut self, group_key: &str, epoch: u64, commit_b64: String) {
-        let ring = self.commit_cache.entry(group_key.to_string()).or_default();
-        if ring.iter().any(|(e, _)| *e == epoch) {
-            return;
+    /// Record, for catch-up replay, the commit this copy of the group just merged, under
+    /// the epoch it produced: the group's epoch now, never an epoch a frame claims (a
+    /// mislabelled commit would pin wrong bytes at a later epoch, HOL-SEC-281). Call only
+    /// right after the merge.
+    pub fn cache_commit(&mut self, group_key: &str, commit_b64: String) {
+        if let Ok(epoch) = self.epoch(group_key) {
+            self.cache_commit_at(group_key, epoch, commit_b64);
         }
+    }
+
+    /// The newest entry wins its epoch and drops every entry above it: those belong to a
+    /// copy of the group this one no longer continues.
+    fn cache_commit_at(&mut self, group_key: &str, epoch: u64, commit_b64: String) {
+        let ring = self.commit_cache.entry(group_key.to_string()).or_default();
+        ring.retain(|(e, _)| *e < epoch);
         ring.push_back((epoch, commit_b64));
-        ring.make_contiguous().sort_by_key(|(e, _)| *e);
         while ring.len() > COMMIT_CACHE_CAP
             || (ring.len() > 1 && ring.iter().map(|(_, c)| c.len()).sum::<usize>() > COMMIT_CACHE_BYTES)
         {
@@ -2522,6 +2539,14 @@ pub(crate) mod test_keys {
         (MlsManager::new(&device, &master).unwrap(), device.peer_id())
     }
 
+    /// `mgr`'s group `group_key` one epoch on: a bound device (tags 3, 4) added and merged.
+    pub(crate) fn advance(mgr: &mut MlsManager, group_key: &str) {
+        let (joiner, device) = bound(3, 4);
+        let kp = joiner.generate_key_package_for(group_key, false).unwrap();
+        mgr.commit_membership(group_key, &[], &[(device, kp)]).unwrap();
+        mgr.merge_pending_commit(group_key).unwrap();
+    }
+
     /// Seat `joiner` (device id `joiner_id`) in `owner`'s `group` from a KeyPackage it mints,
     /// for node/ tests, whose source a guard keeps free of raw mints.
     pub(crate) fn seat(owner: &mut MlsManager, group: &str, joiner: &MlsManager, joiner_id: &str) {
@@ -2546,9 +2571,9 @@ mod commit_cache_tests {
     #[test]
     fn cache_bridges_only_contiguous_ranges() {
         let (mut mgr, _) = bound(1, 2);
-        mgr.cache_commit("g", 5, "c5".into());
-        mgr.cache_commit("g", 6, "c6".into());
-        mgr.cache_commit("g", 8, "c8".into()); // gap at 7
+        mgr.cache_commit_at("g", 5, "c5".into());
+        mgr.cache_commit_at("g", 6, "c6".into());
+        mgr.cache_commit_at("g", 8, "c8".into()); // gap at 7
 
         // Contiguous (4, 6] bridges.
         let bridged = mgr.cached_commits_after("g", 4, 6).expect("bridge 5..=6");
@@ -2566,19 +2591,12 @@ mod commit_cache_tests {
     }
 
     #[test]
-    fn cache_caps_dedups_and_clears_with_group() {
+    fn cache_caps_and_clears_with_group() {
         let (mut mgr, _) = bound(1, 3);
-        // Duplicate epoch is idempotent (first frame wins).
-        mgr.cache_commit("g", 1, "first".into());
-        mgr.cache_commit("g", 1, "second".into());
-        assert_eq!(
-            mgr.cached_commits_after("g", 0, 1),
-            Some(vec![(1, "first".to_string())])
-        );
         // Cap: only the newest COMMIT_CACHE_CAP entries survive.
         let last = super::COMMIT_CACHE_CAP as u64 + 12;
         for e in 2..=last {
-            mgr.cache_commit("g", e, format!("c{e}"));
+            mgr.cache_commit_at("g", e, format!("c{e}"));
         }
         assert!(mgr.cached_commits_after("g", 0, last).is_none(), "old entries evicted");
         let tail_start = last - super::COMMIT_CACHE_CAP as u64;
@@ -2594,13 +2612,83 @@ mod commit_cache_tests {
         let (mut mgr, _) = bound(1, 3);
         let big = "x".repeat(super::COMMIT_CACHE_BYTES / 3 + 1);
         for e in 1..=4u64 {
-            mgr.cache_commit("g", e, big.clone());
+            mgr.cache_commit_at("g", e, big.clone());
         }
         assert!(mgr.cached_commits_after("g", 1, 4).is_none(), "three such commits exceed the budget");
         assert_eq!(mgr.cached_commits_after("g", 2, 4).map(|c| c.len()), Some(2));
         let huge = "y".repeat(super::COMMIT_CACHE_BYTES + 1);
-        mgr.cache_commit("g", 5, huge);
+        mgr.cache_commit_at("g", 5, huge);
         assert_eq!(mgr.cached_commits_after("g", 4, 5).map(|c| c.len()), Some(1), "one commit over the budget is still kept");
+    }
+
+    /// A commit merged at an epoch the ring already holds is the copy we continue: it
+    /// takes that epoch and drops every entry above, which a catch-up would otherwise
+    /// splice onto it (HOL-SEC-281).
+    #[test]
+    fn the_newest_commit_at_an_epoch_takes_it_and_drops_the_entries_above() {
+        let (mut mgr, _) = bound(1, 3);
+        for e in 1..=4u64 {
+            mgr.cache_commit_at("g", e, format!("old{e}"));
+        }
+        mgr.cache_commit_at("g", 2, "new2".into());
+        assert_eq!(mgr.cached_commits_after("g", 0, 2), Some(vec![(1, "old1".to_string()), (2, "new2".to_string())]));
+        assert!(mgr.cached_commits_after("g", 2, 3).is_none(), "an entry above the newest commit survived");
+    }
+
+    /// Only a merged commit enters the ring, under the epoch its merge produced: a held or
+    /// refused commit takes no slot; an accepted one, a held one accepted on its retry and
+    /// our own relayed self-update do.
+    #[test]
+    fn only_a_merged_commit_is_cached_under_the_epoch_it_produced() {
+        use super::{MlsManager, Verdict};
+        use crate::crypto::mls_tally::{today, Tally};
+        use base64::Engine as _;
+        let b64 = |c: &[u8]| base64::engine::general_purpose::STANDARD.encode(c);
+        let (joiner, _) = bound(5, 6);
+        // A member at epoch e and the owner's commit adding `joiner`, not yet processed.
+        let fresh = || -> (MlsManager, MlsManager, u64, Vec<u8>) {
+            let (mut owner, _) = bound(1, 2);
+            let (mut member, _) = bound(3, 4);
+            owner.create_group("s").unwrap();
+            let (_, welcome) = owner.add_member("s", &member.generate_key_package().unwrap()).unwrap();
+            owner.merge_pending_commit("s").unwrap();
+            member.join_from_welcome("s", &welcome).unwrap();
+            let (add, _) = owner.add_member("s", &joiner.generate_key_package().unwrap()).unwrap();
+            owner.merge_pending_commit("s").unwrap();
+            let e = member.epoch("s").unwrap();
+            (owner, member, e, add)
+        };
+
+        let (_, mut member, e, add) = fresh();
+        member.process_commit_judged("s", &add, |_| Verdict::Hold("lag".into())).unwrap();
+        let held = member.cached_commits_after("s", e, e + 1);
+        member.retry_held_commit("s", |_| Verdict::Refuse("no".into()));
+        let refused_after_hold = member.cached_commits_after("s", e, e + 1);
+        let (_, mut member, e, add) = fresh();
+        member.process_commit_judged("s", &add, |_| Verdict::Refuse("no".into())).unwrap();
+        let refused = member.cached_commits_after("s", e, e + 1);
+        let (_, mut member, e, add) = fresh();
+        member.process_commit_judged("s", &add, |_| Verdict::Hold("lag".into())).unwrap();
+        assert_eq!(member.retry_held_commit("s", |_| Verdict::Accept).unwrap().unwrap(), Verdict::Accept);
+        let accepted_on_retry = (member.cached_commits_after("s", e, e + 1), Some(vec![(e + 1, b64(&add))]));
+
+        let (mut owner, mut member, e, add) = fresh();
+        assert_eq!(member.process_commit_judged("s", &add, |_| Verdict::Accept).unwrap(), Verdict::Accept);
+        let accepted = member.cached_commits_after("s", e, e + 1);
+        let tally = Tally { refreshed_day: today(), epochs: vec![e + 1], carried: vec![] };
+        let own = member.stage_self_update("s", &tally).unwrap();
+        assert_eq!(owner.process_commit_judged("s", &own, |_| Verdict::Accept).unwrap(), Verdict::Accept);
+        assert_eq!(member.process_commit_judged("s", &own, |_| Verdict::Refuse("not asked".into())).unwrap(), Verdict::Accept);
+        let relayed = member.cached_commits_after("s", e + 1, e + 2);
+        let relaying = owner.cached_commits_after("s", e + 1, e + 2);
+
+        assert!(held.is_none(), "a held commit took a slot in the ring");
+        assert!(refused_after_hold.is_none(), "a held commit refused on its retry took a slot in the ring");
+        assert!(refused.is_none(), "a refused commit took a slot in the ring");
+        assert_eq!(accepted_on_retry.0, accepted_on_retry.1, "a held commit merged on its retry is not cached at the epoch it produced");
+        assert_eq!(accepted, Some(vec![(e + 1, b64(&add))]), "an accepted commit is not cached at the epoch it produced");
+        assert_eq!(relayed, Some(vec![(e + 2, b64(&own))]), "our own relayed self-update is not cached at the epoch it produced");
+        assert_eq!(relaying, relayed, "the committer relaying a self-update did not cache it at the epoch it produced");
     }
 }
 

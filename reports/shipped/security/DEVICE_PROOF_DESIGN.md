@@ -783,7 +783,8 @@ Order of steps on the remover, per server where the device has ops:
 2. `DeviceRetired` chunks naming every op of that device the remover FOLDED and the base
    does not dominate (the base and its parent included, if that device wrote them).
    Parked, held, own-kept or unread ops are never listed (C2). `posts_until_ms` = the
-   newest timestamp among that device's posts the remover holds.
+   later of the newest timestamp among that device's posts the remover holds and the
+   removal time (AR-41, 0.15; section 13).
 3. If our identity is a mod or above there, move the lock (section 12).
 4. Re-sign the device's counting removals (8.5), then sign and publish the removal.
 
@@ -821,8 +822,14 @@ The writer builds both carried sets by four rules:
    every ref to an op BY a dropped device unless the settler's own records hold that op
    with `seen_ms < T`; it sets `until_ms = T` for each dropped device.
 
-At most 4,096 refs (past it the oldest by clock go, and those ops need a fresh endorsement
-or a proof) and 16 post windows per author identity, 4,096 in all (the smallest go first).
+At most 256 refs, fair by author (past it the author naming the most loses its oldest
+first, standing breaking a tie; those ops need a fresh endorsement or a proof), and a
+retire naming a ref dated after its own clock is refused; 16 post windows per author
+identity (its largest), 1,024 in all, authors taken by standing (role tier, admission
+position, id), so fresh identities never push out an established member's window
+(HOL-SEC-260, the checkpoint budget). Windows never age out between bases: every removed
+device keeps one for the server's life, so the bound is 1,024 removed devices, not a span
+of time.
 
 Readers: an op that an entry of the base names reads as `Counted` when its proof verifies
 for `device` and the entry's `by` is `Counted` in the reader's view (section 10, step 6).
@@ -1095,10 +1102,17 @@ access revert that does not wait is a channel the dropped device made public aft
 - **The owner's review (decision 20).** Each re-fold writes one `cp_refolded` entry for the
   pair (shape below). An entry is UNANSWERED (listed or waiting) or ANSWERED.
   - **Items.** `review`: one item per REVIEW write, `{ key, stamp }` (the element or event,
-    and the dropped lane's stamp on it), at most 256, the newest first; past 256 the entry
-    carries the newest 256, and when it is answered the answering checkpoint writes a
-    continuation entry for the same pair with `below` = the oldest listed stamp, listing
-    the next 256 older than `below`. `unpublished`: one record per Unpublish revert, `{
+    and the dropped lane's stamp on it), at most 64 (HOL-SEC-260), the newest first; past
+    64 the entry carries the newest 64, and when a person answers it the answering
+    checkpoint turns it into the continuation for the same pair: `below` = the oldest
+    listed stamp, unanswered and waiting, re-signed, and when it lists, the walk lists the
+    next 64 older than `below`. One op can write more REVIEW items at one stamp than a page
+    holds (a channel removal lifts every grant of the channel at its clock), so when that
+    stamp's group runs past the page the waiting continuation carries the first unlisted
+    item as its only item, and the walk lists the group from it on before what is older; an
+    owner device matches its stored answer to a page by `below` and that start item, so one
+    page's answer never answers the next. The continuation replaces the answered page,
+    whose answer was already applied. `unpublished`: one record per Unpublish revert, `{
     channel, stamp }` (the dropped lane's `public` stamp it reverted), at most 64.
   - **Listed or waiting, never closed by count (R34-5).** Unanswered entries rank by their
     author's standing in the base (role tier, then `MemberSpan.admitted` position, then
@@ -1164,7 +1178,7 @@ access revert that does not wait is a channel the dropped device made public aft
     base's entry carries a person's answer and shows "Answered on {device}" (appendix A).
   - **Declined ("Keep all").** The entry is answered with nothing undone and nothing put
     back. The items shown stay as the base has them and are never listed again; when the
-    re-fold had more than 256 items, the ones not yet shown open as the continuation entry
+    re-fold had more than 64 items, the ones not yet shown open as the continuation entry
     (R34-12). Unpublished channels stay not public. The pins go once no unanswered entry
     needs them.
   - **Never answered.** Nothing on the list is reverted, and every owner device keeps
@@ -1199,8 +1213,13 @@ access revert that does not wait is a channel the dropped device made public aft
   updates its entry), an entry or answer whose `by` the writer's view does not count drops
   (rule 3; a dropped answer re-opens its entry). Retiring an owner device re-signs its
   entries and answers with the remover as `by` (section 8.5), so an honest retire never
-  re-opens a review the owner answered. At most 1,024 entries: past that, answered entries
-  go first, the oldest DR clock first.
+  re-opens a review the owner answered. At most 128 answered entries beside the 256
+  unanswered (HOL-SEC-260): past that, answered entries go first, the lowest-standing DR
+  author's first, then the oldest `at` (L3). Their answers list at most 1,024 item keys in
+  all: past that, the oldest answers keep
+  their outcome alone (lists emptied, the timeout flag kept), signed again by the writing
+  owner device, as section 8.5 re-signs; their choices were applied when they were
+  written, and nothing but the owner's list of past answers reads the lists.
 - **A settling and `cp_refolded` (D35-1).** A settling's state is R's fold (above), so a
   re-fold or a confirm written after R is checkpoint content the settling does not hold.
   Its `cp_refolded` is therefore R's entries, never the current base's: rule 3 applies, and
@@ -1319,9 +1338,18 @@ ask names it as unknown.
    one line or whose folded ages differ by more than 10 minutes, and then the one naming
    the oldest X (LOW).
 2. Contents: each distinct X is checked as a base (`base_of`, owner from section 5,
-   `cp_lineage`, `cp_cut` and `cp_settled` consistent). At most 16 distinct contents and
-   64 MiB per server: the ones named by F's contacts first, then by how many identities
-   name them, then the newest.
+   `cp_lineage`, `cp_cut` and `cp_settled` consistent), once, when F holds it. Each
+   asked identity is charged ONE content: of its answers that name one, the one folded
+   longest ago, as step 1 takes the oldest of devices that disagree (a "none" or a newer
+   sibling answer never moves the charge off it). So at most 64 distinct contents (one
+   per asked identity) and every one of them is checked: a count of puppet answers never
+   leaves the honest X unchecked (HOL-SEC-288). F takes one answer per ask (a re-answer
+   to the same nonce is dropped) and keeps at most 3 answers per asked identity (its
+   oldest "none" gives way first, else its oldest; a "none" never takes the place of an
+   answer naming something), so devices puppets bring each round never fill the book
+   against a member that answers later. Past 64 MiB the heaviest share gives way (a
+   content's bytes split across the identities naming it, then the fewest namers, then
+   one no contact or friend's entry names), never by age or size alone.
 3. SUPPORTERS of X: identities that are members of X and whose own witness is X or a
    checkpoint whose `cp_lineage` holds X.
 4. CANDIDATES: checkpoints with at least 2 supporters.
@@ -1341,7 +1369,14 @@ ask names it as unknown.
    sibling forks of one ancestor, make the choice AMBIGUOUS (R3-8).
 7. THE WAIT (R3-2). F shows a pick only after every asked identity answered, or after a
    bounded window: W after a pick first exists, restarted by each new counted witness, at
-   most 2 minutes after the first ask round. Until then it shows progress. A witness that
+   most 2 minutes after the first ask round. A record named by a witness that arrived
+   within those 2 minutes and was never checked holds the wait past that bound (fail
+   closed), for at most one 2-second tick more per answer the wait can bring (3 devices
+   of each of 64 asked identities, `RECORD_WAIT_MAX_MS`, 504 s from the first ask);
+   past that, or for a witness that came later, a never-checked record counts for nothing
+   (no identity, no point) until it is checked. Records are checked one fold a tick,
+   fewest ids first, and a record listing an op F does not hold costs only lookups.
+   Until then it shows progress. A witness that
    arrives later, before the person taps Restore, re-runs steps 1 to 6 and the screen
    follows. W = 30 s (decided 2026-11-01), so a recovery waits at most 2 minutes for
    answers.
@@ -1968,6 +2003,29 @@ or without a floor (a killed floor still steps back).
   reads above, and admits to a seat only masters that held a leaf in that group at this
   replica's trigger or whose admission the new view counts; CRDT state, `op_allowed` and
   every authority check read the fold as it is.
+- **A member the settling drops (HOL-SEC-286, 0.15).** The settling reaches only the settled
+  state's members, and no clock ends a hold, so during the hold a member the settling will
+  keep and one it drops hold the same local state: a hold open and a fold that does not
+  count them on their own (`ServerState::counts_on_own`, `settled_out::in_question`). Such a
+  member lists the server as RESTORING (no channels, members, invites or composer; the copy
+  says it waits to learn whether it is still a member) and never guesses. An owner device
+  tells it (`HavenMessage::SettledOut`, Olm-carried): the settler right after its settling
+  folds (8.3 and 8.4), one notice per device of each member the settling dropped, paced at
+  16 a second and pinned to the server room so the relay buffers it; and any owner device on
+  screen, caught up and on its own settled line answers the member's `SettledAsk`, whose
+  owner-signed admission must name the asker and be proven by a device that settling dropped
+  (asks 30 s after the hold opens or the app starts, doubling to 6 h, sooner after roster news
+  or a lock move). The member judges a notice against ITS hold: anchored server, signer
+  placed under the owner, signatures, and every device that opened the hold named in the
+  stamp and no longer counted by its held owner roster. A good notice is kept in a local row
+  and lists the server held out; it never closes the hold, so a later settling that keeps the
+  member still lands, and it never touches a member whose fold counts it on its own. A
+  Leave during the hold by a member the fold does not seat is KEPT (hidden and muted at
+  once, nothing sent): once the fold counts the member its one signed leave goes, and once
+  the hold ends without it or a notice applies the server just drops. A member the hold's
+  kept ops seat sends its signed leave at once. Residuals (R-CR-35): with a 0.14.x owner the member stays
+  RESTORING and a kept leave never resolves; a false notice from an owner device on its own
+  settled line can leave a ghost seat for a member that pressed Leave.
 
 Tests: `a_floor_keeps_the_members_base_when_the_only_writer_is_dropped`,
 `a_floor_never_moves_past_an_honest_mark`, `a_puppet_mark_on_a_fork_falls_back_to_the_step_back`,
@@ -2000,7 +2058,9 @@ auto-leave), `t14d_a_server_the_owner_never_reaches_keeps_its_members_and_channe
 (D34-1), `t14d_a_floorless_member_offline_at_the_settling_gets_it_from_a_co_member`
 (R33-4), `t14d_a_puppet_mods_kick_during_a_recovery_keeps_the_shell_until_the_settling`
 (R33-11, extended for R34-2 with D1 on and the puppet moving the lock) and
-`t14d_a_late_member_steered_by_a_puppet_sync_seats_no_post_notice_identity` (R34-3).
+`t14d_a_late_member_steered_by_a_puppet_sync_seats_no_post_notice_identity` (R34-3), and
+for HOL-SEC-286 `settled_out::tests` (judge, binding, answer gate, bounds) with harness
+`hs286_*` and `a16g_a_member_a_settling_dropped_lists_its_server_held_out`.
 
 ## 9. Rosters reach every co-member (H3, H4, N10)
 
@@ -2257,8 +2317,9 @@ vectors in `test/test_join_lock.cpp` and the Rust test, changed in one commit.
 4. **Grants are sealed per counted device.** `JoinLock.grants` keys become DEVICE ids, each
    sealed to `peer_x25519(device)`, for every device the mover's view counts for each owner,
    admin and mod, at most 8 per identity, best rank first. `open_grant` takes the device
-   keypair; the core's "4 newest grants per master" becomes per device; `lock_state.rs`
-   follows. A removed device never receives a new change key or door.
+   keypair; the core's "4 newest grants per master" becomes per device (HOL-SEC-260: grants
+   an op the owner authored filed for its own devices keep 4 in the owner's pool, every
+   other grant 1 in the shared pool); `lock_state.rs` follows. A removed device never receives a new change key or door.
 5. **The race the remover order closes.** Moving BEFORE publishing the removal makes the
    honest link the relay's tip when the removed device learns. One case cannot be ordered:
    a mod or admin recovering by phrase on a fresh install while its stolen device holds the
@@ -2338,11 +2399,29 @@ Channel and public channel posts are master-signed (`crypto_handler::sign_messag
   1. its proof verifies for a device the author's view counts;
   2. the base's `cp_posts_until[device]`, or a held counted `DeviceRetired` for that device,
      is at or above the post's timestamp;
-  3. the post is dated before the base's `cp_cut` (N9: one clock per lineage, copied and
-     checked, so neither a rival early checkpoint nor a late one moves it).
-- **Retire** writes the newest date of what that device proved that the remover holds:
-  its posts and edits and every change proof below, each at the date the gate judged it
-  (decided 2026-11-06).
+  3. the post is dated before the lineage's cut clock: the base's `cp_cut` (N9: one clock
+     per lineage, copied and checked, so neither a rival early checkpoint nor a late one
+     moves it). On a lineage cut at its founding (a committing founding nonce) rule 3
+     admits nothing (0.15, HOL-SEC-279): no honest post predates that cut, and such a
+     lineage's `cp_cut` is its first checkpoint's clock, which would let that checkpoint
+     admit, after the fact, every post a removed device or a bare master key dates before
+     it. A self-certifying id whose founding op the replica does not hold yet admits nothing
+     by rule 3 either (the id alone does not show whether its nonce commits). Only the
+     reading changes: checkpoints still write `cp_cut` as before, so 0.14's parent check
+     and `base_of` still match.
+- **Retire** writes the later of the removal time and the newest date of what that
+  device proved that the remover holds: its posts and edits and every change proof
+  below, each at the date the gate judged it (decided 2026-11-06). The removal time is
+  there as lost or stolen writes T (AR-41, Vitalik 2026-11-19, option b, widened to every
+  retire 2026-11-20; `node/retire_window.rs`): no mark proves a remover holds every row,
+  since a hole or floor mark records what a device vouches for, not what it holds. It is
+  stamped at the first removal command, kept in the held retire record over a restart,
+  and carried by the late mint; a late mint never writes below what our retires hold, nor
+  below the window our base carries for that device once a checkpoint folded our retire
+  into it (0.15, HOL-SEC-280: a remover that cleared the device's rows would otherwise mint
+  the removal time again under the carried date). The
+  newest held post alone (the precise window) needs a positive per-channel completeness
+  record (session B track T9).
   **Lost or stolen** writes T: posts dated before T keep arriving by backfill, later ones do
   not (decided 2026-11-01).
 - **Changes riding a post (decided 2026-11-06, close all in 0.14).** A deletion, a link
@@ -2350,7 +2429,8 @@ Channel and public channel posts are master-signed (`crypto_handler::sign_messag
   proof and pass the same gate at the later of the post's date and the change's own.
 - **Residual.** Rules 2 and 3 compare a date the author picks: a stolen device can still
   insert posts, or changes to posts, dated before T or before the cut through a stale
-  replica. That is content at an old date, not authority.
+  replica. That is content at an old date, not authority. On a lineage cut at its founding
+  rule 3 reads no date at all, so only a window admits such a post (HOL-SEC-279).
 
 *Build notes (builders 14 and 15, `node/post_proof.rs`):* a proof covers one version of a
 post (`post_proof::Version`). The post's proof signs `hollow-msg-dev1:` + the SHA-256 of the
@@ -2362,11 +2442,13 @@ preview re-sign keeps the proof. Edits carry their proof on `EditMessage.dev` an
 backfill (a synced item with `edited_at` is its edit). Storage is two columns, `dev_device`
 and `dev_sig`, holding the proof of the version the row holds: a post's first verifying
 proof, replaced by each applied edit's verified proof or cleared by an edit without one. The
-gate runs live, in backfill (`backfill_filter`) and on the public answer we SERVE (a guest
-holds no view to judge with); push fetch keeps the proof and judges nothing, and applies no
+gate runs live and in backfill (`backfill_filter`); it also ran on the public answer we
+served until public channels were removed in 0.14.4. Push fetch keeps the proof and judges nothing, and applies no
 channel edits. Rule 2's windows are what the next checkpoint would carry
 (`carried_posts_until`); the current owner's are skipped while a floor holds. Rule 3 needs a
-stamped base (`cp_cut`, else its own clock). A retire's window is the newest date of the
+stamped base (`cp_cut`, else its own clock) and, on a self-certifying id, a held founding op
+whose nonce commits to no key: a lineage cut at its founding admits nothing by rule 3
+(`ServerState::post_cut_ms`, HOL-SEC-279). A retire's window is the newest date of the
 posts, edits and changes that device proved (`newest_post_of_device`, each change at the
 later of its post's date and its own). The gate reads the author's roster through the view's
 source when the view holds no entry for it (`PostGate`, REVIEW-C F2): posts come from every
@@ -2412,15 +2494,15 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | Roster vouches | 128, valid vouchers first, then signer rank; each device's tree vouch from its best valid voucher (R31-4) | the order's tail |
 | `DeviceRetired` | 256 refs per op, ranked first in the author's quota group, at most 64 undominated per author | that author's own oldest park |
 | `cp_retired` | the DR ids since the parent | bounded by the line above |
-| `cp_endorsed` | 4,096 refs, each entry with its DR id and signer | oldest by clock go |
-| `cp_posts_until` | 16 per author identity, 4,096 in all, each with its DR id and signer | smallest values go |
+| `cp_endorsed` | 256 refs, each entry with its DR id and signer (HOL-SEC-260); no ref dated after its retire | fair by author: the author naming the most loses its oldest first, standing breaks a tie |
+| `cp_posts_until` | 16 per author identity, 1,024 in all, each with its DR id and signer (HOL-SEC-260) | per author the smallest go; past 1,024 the authors lowest by standing |
 | `SettleSign` (settle marks) | one op per (settling id, signing device), the lower (ms, counter, id) kept; at most 8 per settling id, 32 settling ids per server, about 1 KB each | marks with no counted signer first; then each mark charged to its lightest counted signer, the device charged the most loses its smallest (generation, settling id) first (RC32-9, R33-6) |
 | `SettlePin` | one stored copy per parent content id, 32 MiB per server | evicted with the last `SettleSign` naming it |
 | `FloorMark` | stored only from a member of the named checkpoint with that checkpoint held; at most 4 per member identity (counted first, then the lowest named), 512 authors per server, in the author's quota group | per identity the order's tail; past 512 authors, by (counted, names a kept pin, lowest named, id) (RC32-6) |
 | `FloorPin` | 32 distinct named checkpoints, 64 MiB per server | `keep`: one line = the 32 lowest; else the lowest fork pair plus the lowest rest; all drop under a counted settling or a dominating rule 1 to 3 checkpoint |
 | `floor_pending` | one local row per server in recovery: `trigger_ms`, the pre-trigger base op, the pre-trigger state (one server state), the trigger leaves (masters per group, at most the MLS cap each) and `floor_b` | cleared when the recovery ends |
 | `floor_base` | one checkpoint op per sync answer, inside the answer's size | not sent |
-| `cp_refolded` | 1,024 entries per checkpoint, inherited by rules 1 and 3 of section 8.2 (a settling carries R's, D35-1); at most 256 unanswered, of which 8 listed (one per DR author identity, by standing) and the rest waiting with no items; 256 review items and 64 Unpublish records per entry | answered entries first, the oldest DR clock first; nothing closes by count: a listed entry ranked out goes back to waiting; past 256 unanswered the lowest-ranked is dropped or not written; past 256 items, the rest follow in a continuation entry (`below`) once this one is answered |
+| `cp_refolded` | 384 entries per checkpoint, inherited by rules 1 and 3 of section 8.2 (a settling carries R's, D35-1): at most 128 answered and 256 unanswered, of which 8 listed (one per DR author identity, by standing) and the rest waiting with no items but a continuation's start item; 64 review items and 64 Unpublish records per entry; 1,024 answer item keys in all (HOL-SEC-260) | answered entries first, the lowest-standing author's first, then the oldest `at` (L3); nothing closes by count: a listed entry ranked out goes back to waiting; past 256 unanswered the lowest-ranked is dropped or not written; past 64 items, the rest follow in the continuation (`below`, and a start item when one op's writes at that stamp run past the page) once a person answers this page; past 1,024 answer keys the oldest answers keep their outcome alone, re-signed by the writing owner device |
 | `RefoldPin` | one stored copy per content id: R while an unanswered entry names it, the DR while its entry is unanswered and for 30 days of owner clock after the entry's `at`; 64 MiB of its own per server, inside the core's per-device ceiling | R pins of the lowest-ranked entries first (the re-fold then takes the nearest older held checkpoint as R), then DR pins of answered entries, oldest `at` first |
 | `refold_answer` | one local row per unanswered entry answered on this device | dropped when the base's entry carries a person's answer |
 | `cp_lineage` | 64 ids (4 KB) | fixed |
@@ -2432,7 +2514,7 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | Parked ops | `op_allowed`-passing ops of `member_record` authors, the core's quota, 30 days | the core's rules |
 | `server_rosters` | masters in this replica's authority sets, and members whose roster we asked after a refused post, bytes in the author's group, 30 days after the last need | the author reads as `Missing` |
 | `rd`, `rosters_wanted`, `asker_roster` | 512 pairs, 64 masters, 1 MiB answer, one roster per ask | the next round continues |
-| Witness asks | 64 identities per server from the union list incl. those named in received contents: contacts sharing the server, then members friends name, then most-named; answers once per (server, asker device) per 10 min | dropped |
+| Witness asks | 64 identities per server from the union list incl. those named in received contents (online, not yet counted, before the cut): contacts sharing the server, then members friends name, then most-named, equals by a hash salted per list (an id is free to grind); answers once per (server, asker device) per 10 min | dropped |
 | Witness wait | W = 30 s after a pick first exists, restarted per witness, 2 min after the first round at most | shown |
 | `base_content` | one checkpoint per ask, only after `base_unknown` | the next ask |
 | `SharedServers` | 64 servers per answer, 64 member ids per server, always 4 frames of 16 entries padded to one size; once per (asker device) per 10 min, counted askers only; F re-asks per arriving friend device | dropped |
@@ -2440,10 +2522,12 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | Room `RosterNotice` in the book | masters in that server's authority set only (elsewhere: own, friend rows, first-party paths under their own bounds) | dropped, nothing stored |
 | Re-fold reach | only a DR with `restore` on the base's line, whose device the owner's view does not count and whose lane no device that view counts for that member shares; only that device's lane; on its own only what its member may still write and Unpublish (after T), the rest on the owner's confirm; R at most the oldest base-line checkpoint the owner first folded within 30 days; once per (member, device) | no re-fold; that checkpoint; listed |
 | A hidden F's `RosterNotice` per server room | 3 frames, 10 s apart | none |
-| Witness contents | 16 distinct, 64 MiB per server | contacts' first, then most named, then newest |
+| Witness contents | one per asked identity (64), 64 MiB per server | heaviest share (bytes over namers) gives way past the bytes (HOL-SEC-288) |
+| Witness answers taken | 3 per asked identity (192 per server), 64 servers | that identity's oldest answer |
+| Record checks | one fold of the replica per batch tick on the event loop; a record not fully held costs its lookups in one shared index | waits, judged by its last check; a never-checked one answered within the wait holds it, at most 192 ticks past it, and counts for nothing until checked |
 | Missing or uncounted roster asks | once per (server, master) per 10 min, two carriers (a refused post's: one device of another identity, 64 queued per server, 16 channels per ask) | dropped |
-| View-triggered rebuilds | once per 10 s per server | coalesced |
-| Lock grants | 8 devices per owner, admin or mod identity | best rank first |
+| View-triggered rebuilds | once per 10 s per server; at most 4 per tick; a save that stops counting one of the owner's devices on a server not in recovery rebuilds it first (oldest such mark first) inside the gap, its new owner entry installed only on that tick (HOL-SEC-234) | coalesced |
+| Lock grants | 8 devices per owner, admin or mod identity per op, keys of two peer ids at most; grants of the 2 newest change keys whose door is held only, per change key an owner pool (what ops the owner authored filed for its own devices, 8 keys, 4 newest grants each) and a shared pool (256 keys less the owner pool's, the newest grant each) (HOL-SEC-260) | best rank first; past the shared pool's keys the holder with the most loses its last by key order (a round order the change key reshuffles); a door-less sibling never counts; a keeper offers only keys the fold keeps |
 | Relay reset step | `tip.n + 2^20` | refused |
 | Per-device total | the core's ceiling across servers covers parked, own-kept, restore, `server_rosters`, floor and settle pin rows | the core's rule |
 
@@ -2489,6 +2573,15 @@ unread op keeps its proof.
   in backfill and LIVE alike (decided 2026-11-06: 0.14 is a clean break), and so are a 0.13
   member's edits, deletions, reactions and link cards dated after the cut. The RED notice
   says "update to keep posting" (appendix A).
+- **0.14 replicas and rule 3 (HOL-SEC-279, 0.15).** On a server founded under the cut, a
+  0.14 replica holding the first checkpoint still reads that checkpoint's clock, so it
+  admits and serves a removed device's posts, and a proof-less post signed with the master
+  key, dated before that checkpoint. A 0.15 replica admits nothing by rule 3 on such a
+  lineage and refuses them, live and in backfill. Their channel copies then
+  differ by those posts; a 0.15 catch-up served one refuses it like a forged row, the
+  landing counts as applied nothing, and nothing asks again for it (harness
+  `ar41_a_catch_up_settles_on_a_post_only_an_old_replica_admits`). Lineages founded before
+  the cut read their first checkpoint's clock in both versions.
 - **0.13 witnesses**: a 0.13 member answers no witness ask and keeps no restore points, so a
   fresh-install recovery counts only 0.14 members.
 - **0.13 relays and rosters**: a roster with more than 96 removals fails a 0.13 relay's
@@ -2726,9 +2819,9 @@ L7 is shared (C1 keeps the shell out of every membership read, C2's door code re
   higher-standing authors are listed its REVIEW writes stand. A timeout would close it as
   kept, which makes the same writes stand for good without the owner ever seeing them;
   waiting keeps the list's promise that the owner sees it once a slot frees.
-- **L3, to build (owner re-fold review list, build step 7).** Past 1,024 entries, answered entries are evicted by standing (the
-  lowest-standing DR author first, then the oldest DR clock), as unanswered ones are, never
-  by DR clock alone.
+- **L3, built (owner re-fold review list, build step 7).** Past 128 answered entries, answered entries are evicted by standing (the
+  lowest-standing DR author first, then the oldest `at`: the entry carries no DR clock), as
+  unanswered ones are, never by clock alone (`cap_entries`, `cap_refolded`).
 - **L4, to build (witnesses, build step 5).** F's settling (section 8.4) names the witnessed base it replaces as its
   pre-settling base for the direct send, and the direct settling plus `DoorGrant` fan-out is
   paced through `frame_budget`.

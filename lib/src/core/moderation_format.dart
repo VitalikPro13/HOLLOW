@@ -1,4 +1,3 @@
-import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/rust/api/crdt.dart';
 
 /// File extensions the chat renders inline (images / GIFs / videos) — the
@@ -25,18 +24,11 @@ String formatMuteRemaining(Duration d) {
   return '${d.inSeconds}s';
 }
 
-/// When the local user may next post in a slow-mode channel, DERIVED from the
-/// loaded message list, never from ephemeral widget state, so it survives
-/// channel switches and can't drift from the Rust gate. Null = no cooldown.
-DateTime? slowModeReadyAtFrom(List<ChannelChatMessage> messages, int slowSecs) {
-  if (slowSecs <= 0) return null;
-  DateTime? lastOwn;
-  for (final m in messages) {
-    if (m.isMe && (lastOwn == null || m.timestamp.isAfter(lastOwn))) {
-      lastOwn = m.timestamp;
-    }
-  }
-  if (lastOwn == null) return null;
+/// When the local user may next post in a slow-mode channel, given their last post
+/// at [lastOwn], DERIVED from the rows in memory (never ephemeral widget state, so
+/// it survives channel switches and cannot drift from the Rust gate). Null = none.
+DateTime? slowModeReadyAfter(DateTime? lastOwn, int slowSecs) {
+  if (slowSecs <= 0 || lastOwn == null) return null;
   final ready = lastOwn.add(Duration(seconds: slowSecs));
   return ready.isAfter(DateTime.now()) ? ready : null;
 }

@@ -2,6 +2,10 @@
 
 #include "pulse_sink_input_capturer.h"
 
+#include <unistd.h>
+
+#include "share_target_linux.h"
+
 #include <pulse/pulseaudio.h>
 
 #include <algorithm>
@@ -147,6 +151,9 @@ bool PulseSinkInputCapturer::Start(Mode mode, int target_pid,
   if (running_.load()) return true;
   mode_ = mode;
   target_pid_ = target_pid;
+  hollow_names_ = mode == Mode::kIncludeTree
+      ? share_target_linux::HollowNames(getpid(), share_target_linux::ReadProc)
+      : std::vector<std::string>{};
   callback_ = std::move(callback);
 
   ml_ = pa_threaded_mainloop_new();
@@ -237,6 +244,10 @@ bool PulseSinkInputCapturer::IsRelevantPidApp(
   if (mode_ == Mode::kIncludeTree) {
     // Per-app share: ONLY the target app's tree. Unknown pid -> not captured;
     // unresolvable target -> silence. NEVER the system mix.
+    if (share_target_linux::StreamRefused(pid, app_name, hollow_names_,
+                                          share_target_linux::ReadProc)) {
+      return false;
+    }
     return target_pid_ > 0 && pid > 0 && PidInTree(pid, target_pid_);
   }
 

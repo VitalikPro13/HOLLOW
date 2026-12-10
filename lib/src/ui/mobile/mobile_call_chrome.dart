@@ -766,7 +766,7 @@ class MobileOwnShare extends ConsumerWidget {
     final watchers = share.watchers;
     final who = switch (watchers.length) {
       0 => 'Nobody is watching yet',
-      1 => '${displayNameFor(profiles, watchers.first)} is watching',
+      1 => '${share.firstWatcherName ?? displayNameFor(profiles, watchers.first)} is watching',
       _ => '${watchers.length} watching',
     };
     return DecoratedBox(

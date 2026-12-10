@@ -198,6 +198,12 @@ pub enum NetworkEvent {
     /// The personal emote set changed through a sibling device, so Dart
     /// invalidates `personalEmotesProvider`.
     PersonalEmotesUpdated,
+    /// A server we own left a join ask unanswered: the day's room for brand-new identities
+    /// is taken (HOL-SEC-264). At most once a day per server, on owner devices only.
+    JoinsWaiting { server_id: String },
+    /// A server we own could not write its checkpoint: the state no longer fits one
+    /// (HOL-SEC-260). At most once a day per server, on owner devices only.
+    CheckpointTooLarge { server_id: String },
     ChannelAdded { server_id: String, channel_id: String, name: String, channel_type: String },
     ChannelRemoved { server_id: String, channel_id: String },
     ChannelRenamed { server_id: String, channel_id: String, new_name: String },
@@ -220,7 +226,12 @@ pub enum NetworkEvent {
     MessageSyncStarted { server_id: String, peer_id: String },
     MessageSyncCompleted { server_id: String, new_message_count: u32 },
     MessageSyncFailed { server_id: String, error: String },
-    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32 },
+    /// A catch-up's "N of M", or with `older` a newest-first fill's line of a channel:
+    /// `received_count` = rows this device took in so far in that fill (`total_count` 0),
+    /// `reached` = how far down from where it began to its lowest point (0 to 1, never
+    /// lower than before; `None` = no lowest point known), `done` = the fill ended or
+    /// stalled. Older lines outlive `MessageSyncCompleted` (it comes in batches mid-fill).
+    MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
     // -- Profile events (Phase 3.5) --
@@ -424,6 +435,9 @@ pub enum NetworkEvent {
     SiblingCallState { device: String, active: bool, kind: String, with: String, channel: String, started_ms: i64 },
     /// A sibling told us whether it is a desktop or a phone: re-read the kinds.
     DeviceKindsChanged,
+    /// A prune (this device's history window or a server's retention) deleted rows of
+    /// these channels from the database: the app drops them from memory too.
+    ChannelHistoryPruned { channels: Vec<PrunedChannelFfi> },
     // -- Voice channel events (Phase 5C) --
     /// `is_self` = our own join/leave, decided by the Rust handler that knows. Dart
     /// branches on this flag, never on comparing peer_id to a local id: peer_id is the
@@ -528,6 +542,56 @@ pub enum NetworkEvent {
     // -- Stream overlay server (#97) --
     OverlayPortChanged { port: u16 },
     OverlayStreamsChanged { open: u32 },
+    // -- History peek (e15-t5) --
+    /// The one answer to `peek_channel_history`: rows another member keeps past this
+    /// device's history window, read-only and in memory only. `request` = the id the
+    /// call named; `next_*` = where the next peek of this direction continues.
+    ChannelOlderPage {
+        server_id: String,
+        channel_id: String,
+        request: u32,
+        newer: bool,
+        rows: Vec<PeekRowFfi>,
+        next_ts: Option<i64>,
+        next_mid: Option<String>,
+        end: PeekEndFfi,
+        /// For `Busy`: when to ask again.
+        retry_ms: u32,
+    },
+    // -- Live changes to peeked rows (e15-t5b) --
+    /// The author deleted (`deleted_at` set) or edited (`new_text` and `edited_at` set) a
+    /// row shown from a peek, verified as a change to a kept row would be. For the peek
+    /// caches only, never the saved list.
+    ChannelPeekedChanged {
+        server_id: String,
+        channel_id: String,
+        message_id: String,
+        deleted_at: Option<i64>,
+        new_text: Option<String>,
+        edited_at: Option<i64>,
+    },
+    /// An answer to `peek_pinned_messages`: pinned posts past this device's history
+    /// window, read-only and in memory only, each as its pinner vouches. Events of one
+    /// `request` end `More` but the last, whose `missing` names the ids not found.
+    ChannelPinnedPage {
+        server_id: String,
+        channel_id: String,
+        request: u32,
+        rows: Vec<PeekRowFfi>,
+        missing: Vec<String>,
+        end: PeekEndFfi,
+        retry_ms: u32,
+    },
+}
+
+/// One channel a prune took rows from, all dated in `[from_ms, to_ms]`. `whole` = no row
+/// of the channel in that span is left, so memory may drop the span without a re-read.
+pub struct PrunedChannelFfi {
+    pub server_id: String,
+    pub channel_id: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub whole: bool,
 }
 
 /// FFI mirror of `node::types::ReadMarker`: one conversation's read pointer.
@@ -549,6 +613,43 @@ pub(crate) struct NodeState {
 
 // The node state: None = not running, Some = running.
 static NODE: OnceLock<Mutex<Option<NodeState>>> = OnceLock::new();
+
+/// The running node's MASTER id, for the message id mints: they run on the UI isolate
+/// and never wait on the node mutex, which a send holds across a full command channel.
+static MINT_MASTER: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub(crate) fn set_mint_master(master: Option<String>) {
+    *MINT_MASTER.write().unwrap_or_else(|p| p.into_inner()) = master;
+}
+
+fn mint_master() -> Result<String, String> {
+    MINT_MASTER.read().unwrap_or_else(|p| p.into_inner()).clone().ok_or_else(|| "Node is not running".to_string())
+}
+
+/// A new message id for a DM to `peer_id` (the friend's MASTER, as `send_message` takes it;
+/// ours for Saved messages): only our identity can carry it in that conversation
+/// (HOL-SEC-300).
+#[frb(sync)]
+pub fn mint_dm_message_id(peer_id: String) -> Result<String, String> {
+    Ok(node::mid_commit::mint(&mint_master()?, &peer_id))
+}
+
+/// A new message id for a post in this channel; only our identity can carry it there.
+#[frb(sync)]
+pub fn mint_channel_message_id(server_id: String, channel_id: String) -> Result<String, String> {
+    Ok(node::mid_commit::mint(&mint_master()?, &format!("{server_id}:{channel_id}")))
+}
+
+/// A new post goes out only under an id the mint gave us for its conversation, so every
+/// post this app sends names its author (HOL-SEC-300). Edits and cards keep their row's id.
+pub(crate) fn refuse_unminted_id(message_id: &str, context: &str) -> Result<(), String> {
+    if node::mid_commit::certifies(message_id, &mint_master()?, context) {
+        Ok(())
+    } else {
+        hollow_log!("[HOLLOW-SECURITY] Refused to send a new message under an id the mint did not give us");
+        Err("This message could not be sent.".to_string())
+    }
+}
 static TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 // Event receiver — stored separately so watch_network_events() can take ownership.
@@ -747,7 +848,7 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::MessageSyncFailed { server_id, error } => {
             hollow_log!("[HOLLOW] Message sync failed for {server_id}: {error}");
         }
-        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count } => {
+        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, .. } => {
             hollow_log!("[HOLLOW] Sync progress for {channel_id} in {server_id}: {received_count}/{total_count}");
         }
         node::NetworkEvent::RoleChanged { server_id, peer_id, new_role } => {
@@ -904,6 +1005,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             NetworkEvent::EmoteAssetsReceived { hashes }
         }
         node::NetworkEvent::PersonalEmotesUpdated => NetworkEvent::PersonalEmotesUpdated,
+        node::NetworkEvent::JoinsWaiting { server_id } => NetworkEvent::JoinsWaiting { server_id },
+        node::NetworkEvent::CheckpointTooLarge { server_id } => NetworkEvent::CheckpointTooLarge { server_id },
         node::NetworkEvent::ChannelAdded { server_id, channel_id, name, channel_type } => {
             NetworkEvent::ChannelAdded { server_id, channel_id, name, channel_type }
         }
@@ -946,8 +1049,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::MessageSyncFailed { server_id, error } => {
             NetworkEvent::MessageSyncFailed { server_id, error }
         }
-        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count } => {
-            NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count }
+        node::NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older, reached, done } => {
+            NetworkEvent::MessageSyncProgress { server_id, channel_id, received_count, total_count, older, reached, done }
         }
         node::NetworkEvent::RoleChanged { server_id, peer_id, new_role } => {
             NetworkEvent::RoleChanged { server_id, peer_id, new_role }
@@ -1203,6 +1306,12 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
             NetworkEvent::SiblingCallState { device, active, kind, with, channel, started_ms }
         }
         node::NetworkEvent::DeviceKindsChanged => NetworkEvent::DeviceKindsChanged,
+        node::NetworkEvent::ChannelHistoryPruned { channels } => NetworkEvent::ChannelHistoryPruned {
+            channels: channels
+                .into_iter()
+                .map(|c| PrunedChannelFfi { server_id: c.server_id, channel_id: c.channel_id, from_ms: c.from_ms, to_ms: c.to_ms, whole: c.whole })
+                .collect(),
+        },
         // -- Voice channel events (Phase 5C) --
         node::NetworkEvent::VoiceChannelJoined { server_id, channel_id, peer_id, is_self } => {
             NetworkEvent::VoiceChannelJoined { server_id, channel_id, peer_id, is_self }
@@ -1312,6 +1421,15 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::OverlayFieldChanged { master } => NetworkEvent::OverlayFieldChanged { master },
         node::NetworkEvent::OverlayPortChanged { port } => NetworkEvent::OverlayPortChanged { port },
         node::NetworkEvent::OverlayStreamsChanged { open } => NetworkEvent::OverlayStreamsChanged { open },
+        node::NetworkEvent::ChannelOlderPage(page) | node::NetworkEvent::ChannelPinnedPage(page) => peek_page_ffi(*page),
+        node::NetworkEvent::ChannelPeekedChanged(c) => {
+            let node::history_peek::PeekedChange { server_id, channel_id, message_id, change } = *c;
+            let (deleted_at, new_text, edited_at) = match change {
+                node::history_peek::PeekedChangeKind::Deleted { at } => (Some(at), None, None),
+                node::history_peek::PeekedChangeKind::Edited { text, edited_at } => (None, Some(text), Some(edited_at)),
+            };
+            NetworkEvent::ChannelPeekedChanged { server_id, channel_id, message_id, deleted_at, new_text, edited_at }
+        }
     }
 }
 
@@ -1560,6 +1678,7 @@ pub fn start_node() -> Result<String, String> {
     *get_event_rx().lock().map_err(|e| format!("Lock poisoned: {e}"))? =
         Some(EventFeed { rx: event_rx, crdt_store: feed_store });
 
+    set_mint_master(Some(peer_id_str.clone()));
     *guard = Some(NodeState {
         local_peer_id: peer_id_str.clone(),
         cmd_tx,
@@ -1613,15 +1732,44 @@ fn reads_persisted_server_state(event: &node::NetworkEvent) -> bool {
 /// How long one event may wait on the CRDT actor before it goes to Dart anyway.
 const CRDT_COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Where converted events go: Dart's stream, or a test's channel.
+trait EventSink: Clone + Send + 'static {
+    fn push(&self, event: NetworkEvent) -> bool;
+}
+
+impl EventSink for std::sync::Arc<StreamSink<NetworkEvent>> {
+    fn push(&self, event: NetworkEvent) -> bool {
+        self.add(event).is_ok()
+    }
+}
+
+/// A peek page converts in a task of its own: its card thumbs are decoded and
+/// re-encoded, and no other event waits behind them. `None` = handed off.
+fn forward_off_loop<S: EventSink>(event: node::NetworkEvent, sink: &S) -> Option<node::NetworkEvent> {
+    if !matches!(event, node::NetworkEvent::ChannelOlderPage(_) | node::NetworkEvent::ChannelPinnedPage(_)) {
+        return Some(event);
+    }
+    let sink = sink.clone();
+    tokio::spawn(async move {
+        if let Ok(ffi) = tokio::task::spawn_blocking(move || to_ffi_event(event)).await {
+            sink.push(ffi);
+        }
+    });
+    None
+}
+
 async fn event_forwarding_task(mut feed: EventFeed, sink: StreamSink<NetworkEvent>) {
+    // Shared with the tasks converting peek pages (the sink is not `Clone`).
+    let sink = std::sync::Arc::new(sink);
     while let Some(event) = feed.rx.recv().await {
         // Dart re-reads the server on these. Read before the commit, it shows the
         // state one change behind: a rename appears only with the next one.
         if reads_persisted_server_state(&event) {
             let _ = tokio::time::timeout(CRDT_COMMIT_WAIT, feed.crdt_store.committed()).await;
         }
+        let Some(event) = forward_off_loop(event, &sink) else { continue };
         let ffi_event = to_ffi_event(event);
-        if sink.add(ffi_event).is_err() {
+        if !sink.push(ffi_event) {
             hollow_log!("[HOLLOW] Event stream sink closed, stopping forwarding");
             break;
         }
@@ -1862,7 +2010,7 @@ pub struct MessageProofV2 {
     pub has_signature: bool,
     pub valid: bool,
     /// 2 = verified against the v2 payload, 3 = against the v3 (album) payload,
-    /// 0 = did not verify. `1` (legacy v1, text
+    /// 4 = against the v4 (blob pin or extension map) payload, 0 = did not verify. `1` (legacy v1, text
     /// only) is no longer produced; the variant stays out of the contract rather than
     /// out of the range so old Dart builds that switch on `== 2` keep behaving.
     pub sig_version: i32,
@@ -1880,6 +2028,10 @@ pub struct MessageProofV2 {
     pub album_id: Option<String>,
     pub signature_b64: Option<String>,
     pub public_key_b64: Option<String>,
+    /// The v4 blob commitment, for the exported proof JSON.
+    pub blob_pin: Option<String>,
+    /// The v4 extension map as its signed JSON object (names in signed order).
+    pub ext_json: Option<String>,
 }
 
 /// v2 verification for the Message Proof dialog (no v1 fallback since 0.8.5).
@@ -1907,40 +2059,50 @@ pub fn verify_message_proof_v2(
         .map_err(|e| format!("Data dir: {e}"))?
         .join("messages.db");
     let store = MessageStore::open(db_path.to_str().ok_or("Invalid path encoding")?, &passphrase)?;
+    message_proof_of(&store, &msg_type, &context, &sender_peer_id, &message_id)
+}
+
+/// [`verify_message_proof_v2`] over the row `message_id` holds in `store`.
+fn message_proof_of(
+    store: &MessageStore,
+    msg_type: &str,
+    context: &str,
+    sender_peer_id: &str,
+    message_id: &str,
+) -> Result<MessageProofV2, String> {
     let row = if msg_type == "dm" {
-        store.get_dm_message_sig_row(&message_id)
+        store.get_dm_message_sig_row(message_id)
     } else {
-        store.get_channel_message_sig_row(&message_id)
+        store.get_channel_message_sig_row(message_id)
     }
     .ok_or("Message not found")?;
 
     let lp_digest = row.link_preview.as_ref()
         .map(crate::node::crypto_handler::link_preview_digest);
     let extras = crate::node::crypto_handler::SignedExtras {
-        mid: Some(&message_id),
+        mid: Some(message_id),
         reply_to: row.reply_to_mid.as_deref(),
         file_id: row.file_id.as_deref(),
         order_us: row.order_us,
         lp_digest: lp_digest.as_deref(),
-        album: row.album_id.as_deref(),
+        album: row.album_id.as_deref(), blob_pin: row.blob_pin.as_deref(), ext: row.ext.as_ref(),
     };
     let ts = row.edited_at.unwrap_or(row.timestamp);
     let v2 = crate::node::crypto_handler::message_signing_payload_v2(
-        &msg_type, &context, &sender_peer_id, ts, &extras, &row.text,
+        msg_type, context, sender_peer_id, ts, &extras, &row.text,
     );
     let has_signature = row.signature.is_some() && row.public_key.is_some();
     // v2 or nothing: a row signed by an old build reports sig_version 0 and displays
     // as unverified, because the v1 grammar covered text only and accepting it here
     // would let a grafted file_id, reply_to or preview show as VERIFIED.
-    let album = row.album_id.as_deref().filter(|a| !a.is_empty());
     // The one verify point every receive path uses, so the proof holds the same rules.
     let valid = has_signature
         && crate::node::crypto_handler::verify_message_signature_v2(
-            &sender_peer_id, row.signature.as_deref(), row.public_key.as_deref(), &msg_type,
-            &context, ts, &extras, &row.text, &mut crate::node::crypto_handler::PkCache::new(),
+            sender_peer_id, row.signature.as_deref(), row.public_key.as_deref(), msg_type,
+            context, ts, &extras, &row.text, &mut crate::node::crypto_handler::PkCache::new(),
         );
-    let version = if album.is_some() { 3 } else { 2 };
-    let (sig_version, canonical_payload) = (if valid { version } else { 0 }, v2);
+    let version = crate::node::crypto_handler::signature_version(&extras);
+    let (sig_version, canonical_payload) = (if valid { i32::from(version) } else { 0 }, v2);
     Ok(MessageProofV2 {
         has_signature,
         valid,
@@ -1956,6 +2118,8 @@ pub fn verify_message_proof_v2(
         album_id: row.album_id,
         signature_b64: row.signature,
         public_key_b64: row.public_key,
+        blob_pin: row.blob_pin.clone(),
+        ext_json: row.ext.as_ref().and_then(|e| serde_json::to_string(e).ok()),
     })
 }
 
@@ -1999,15 +2163,17 @@ pub fn send_message(
     link_preview: Option<LinkPreviewRef>,
 ) -> Result<(), String> {
     refuse_oversized_message(&text)?;
+    refuse_unminted_id(&message_id, &peer_id)?;
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-
-    let state = guard.as_ref().ok_or("Node is not running")?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    // Drop the mutex before the send: holding it across block_on(send) stalls every
+    // other FFI call behind a full command channel.
+    drop(guard);
 
     let rt = get_runtime();
     rt.block_on(
-        state
-            .cmd_tx
+        cmd_tx
             .send(node::NodeCommand::SendMessage {
                 peer_id,
                 text,
@@ -2032,6 +2198,7 @@ pub fn send_channel_message(
     link_preview: Option<LinkPreviewRef>,
 ) -> Result<(), String> {
     refuse_oversized_message(&text)?;
+    refuse_unminted_id(&message_id, &format!("{server_id}:{channel_id}"))?;
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
@@ -3221,6 +3388,19 @@ pub fn request_channel_sync(server_id: String, channel_id: String) -> Result<(),
     Ok(())
 }
 
+/// The channel pane reached the top of the rows this device holds: ask other members
+/// for the page below it now, when the channel's history here begins later.
+#[frb]
+pub fn request_older_channel_history(server_id: String, channel_id: String) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::RequestOlderChannelHistory { server_id, channel_id }))
+        .map_err(|e| format!("Failed to send command: {e}"))
+}
+
 /// Notify all connected peers that we are shutting down, so they update state at
 /// once. Call before closing the app.
 #[frb]
@@ -3760,6 +3940,7 @@ pub fn stop_node() -> Result<(), String> {
         *rx_guard = None;
     }
 
+    set_mint_master(None);
     match guard.take() {
         Some(state) => {
             state.handle.abort();
@@ -3789,6 +3970,9 @@ pub fn stop_node() -> Result<(), String> {
 /// receiver's auto-download gate. `poster_bytes` is a video's extracted first frame,
 /// re-encoded here into the FileHeader's small poster. `album` groups back-to-back
 /// sends into one rendered album; empty means none, a non-UUID is refused.
+/// Waits for the node to read the file: `true` = read, the caller may delete it (the
+/// composer deletes a voice recording); `false` = not read yet (the node stopped or 15 s
+/// passed), the caller must keep it.
 #[frb]
 pub fn send_file(
     peer_id: Option<String>,
@@ -3803,41 +3987,45 @@ pub fn send_file(
     is_voice: Option<bool>,
     poster_bytes: Option<Vec<u8>>,
     album: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let album = album.filter(|a| !a.is_empty());
     if album.as_deref().is_some_and(|a| !node::crypto_handler::is_album_id_shape(a)) {
         return Err("Invalid album id".to_string());
     }
     refuse_oversized_message(&message_text)?;
+    let peer = peer_id.filter(|id| !id.is_empty());
+    let context = match (&peer, &server_id, &channel_id) {
+        (Some(p), _, _) => p.clone(),
+        (None, Some(s), Some(c)) => format!("{s}:{c}"),
+        _ => return Err("This message could not be sent.".to_string()),
+    };
+    refuse_unminted_id(&message_id, &context)?;
     let node = get_node();
     let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let state = guard.as_ref().ok_or("Node is not running")?;
 
-    let peer = peer_id.filter(|id| !id.is_empty());
-
+    let cmd_tx = state.cmd_tx.clone();
+    drop(guard);
     let rt = get_runtime();
-    rt.block_on(
-        state
-            .cmd_tx
-            .send(node::NodeCommand::SendFile(Box::new(node::SendFilePayload {
-                peer_id: peer,
-                server_id,
-                channel_id,
-                file_path,
-                message_id,
-                message_text,
-                vthumb: vthumb.map(node::VideoThumbRef::from),
-                override_width,
-                override_height,
-                voice: is_voice.unwrap_or(false),
-                // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
-                poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
-                album,
-            }))),
-    )
-    .map_err(|e| format!("Failed to send command: {e}"))?;
-
-    Ok(())
+    rt.block_on(node::file_handler::send_file_after_read(
+        &cmd_tx,
+        node::SendFilePayload {
+            peer_id: peer,
+            server_id,
+            channel_id,
+            file_path,
+            message_id,
+            message_text,
+            vthumb: vthumb.map(node::VideoThumbRef::from),
+            override_width,
+            override_height,
+            voice: is_voice.unwrap_or(false),
+            // Defensive cap: a poster is one extracted frame, a few hundred KB at most.
+            poster: poster_bytes.filter(|p| !p.is_empty() && p.len() <= 8 * 1024 * 1024),
+            album,
+            read: None,
+        },
+    ))
 }
 
 /// Request file chunks from a specific peer.
@@ -4349,6 +4537,158 @@ pub fn webrtc_broadcast_received(
     Ok(())
 }
 
+/// How a peek ended, for Dart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeekEndFfi {
+    More,
+    Start,
+    BoundCleared,
+    BoundRetention,
+    Joined,
+    Nobody,
+    NotKept,
+    Unavailable,
+    Busy,
+    /// Pins: every id asked was answered (`missing` names the rest).
+    Done,
+}
+
+/// A peeked row's file card: never its id, content hash or a path, so nothing in the
+/// app can request, fetch or share the file. `named` false = a stub (the rest empty).
+pub struct PeekFileFfi {
+    pub named: bool,
+    pub name: String,
+    pub ext: String,
+    pub mime: String,
+    pub size: u64,
+    pub is_image: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// One reaction on a peeked row (shown read-only).
+pub struct PeekReactionFfi {
+    pub emoji: String,
+    pub peer_id: String,
+    pub added_at: i64,
+}
+
+/// A row shown from another member's copy, read-only. `sender_id` is the master.
+pub struct PeekRowFfi {
+    pub sender_id: String,
+    pub text: String,
+    pub timestamp: i64,
+    pub message_id: String,
+    pub order_us: Option<i64>,
+    pub edited_at: Option<i64>,
+    pub reply_to: Option<String>,
+    pub album_id: Option<String>,
+    pub reactions: Vec<PeekReactionFfi>,
+    pub file: Option<PeekFileFfi>,
+    pub link_preview: Option<LinkPreviewRef>,
+}
+
+fn peek_page_ffi(page: node::history_peek::PeekPage) -> NetworkEvent {
+    use node::history_peek::{PeekBound, PeekDir, PeekEnd, PeekFile};
+    let (end, retry_ms) = match page.end {
+        PeekEnd::More => (PeekEndFfi::More, 0),
+        PeekEnd::Start | PeekEnd::Bound(PeekBound::None) => (PeekEndFfi::Start, 0),
+        PeekEnd::Bound(PeekBound::Cleared) => (PeekEndFfi::BoundCleared, 0),
+        PeekEnd::Bound(PeekBound::Retention) => (PeekEndFfi::BoundRetention, 0),
+        PeekEnd::Joined => (PeekEndFfi::Joined, 0),
+        PeekEnd::Nobody => (PeekEndFfi::Nobody, 0),
+        PeekEnd::NotKept => (PeekEndFfi::NotKept, 0),
+        PeekEnd::Unavailable => (PeekEndFfi::Unavailable, 0),
+        PeekEnd::Busy { retry_ms } => (PeekEndFfi::Busy, retry_ms),
+        PeekEnd::Done => (PeekEndFfi::Done, 0),
+    };
+    let rows = page
+        .rows
+        .into_iter()
+        .map(|r| PeekRowFfi {
+            sender_id: r.sender_id,
+            text: r.text,
+            timestamp: r.timestamp,
+            message_id: r.message_id,
+            order_us: r.order_us,
+            edited_at: r.edited_at,
+            reply_to: r.reply_to,
+            album_id: r.album_id,
+            reactions: r.reactions.into_iter().map(|x| PeekReactionFfi { emoji: x.emoji, peer_id: x.reactor, added_at: x.added_at }).collect(),
+            file: r.file.map(|f| match f {
+                PeekFile::Named { name, ext, mime, size, is_image, width, height } => PeekFileFfi { named: true, name, ext, mime, size, is_image, width, height },
+                PeekFile::Stub => PeekFileFfi { named: false, name: String::new(), ext: String::new(), mime: String::new(), size: 0, is_image: false, width: None, height: None },
+            }),
+            link_preview: r.link_preview.map(LinkPreviewRef::from),
+        })
+        .collect();
+    if page.dir == PeekDir::Pinned {
+        return NetworkEvent::ChannelPinnedPage {
+            server_id: page.server_id,
+            channel_id: page.channel_id,
+            request: page.request,
+            rows,
+            missing: page.missing,
+            end,
+            retry_ms,
+        };
+    }
+    let (next_ts, next_mid) = page.next.map_or((None, None), |(ts, mid)| (Some(ts), Some(mid)));
+    NetworkEvent::ChannelOlderPage {
+        server_id: page.server_id,
+        channel_id: page.channel_id,
+        request: page.request,
+        newer: page.dir == PeekDir::Newer,
+        rows,
+        next_ts,
+        next_mid,
+        end,
+        retry_ms,
+    }
+}
+
+/// Show a channel's rows past this device's history window (T5): Older below the
+/// oldest peeked row Dart holds (none = below what this device keeps), Newer after the
+/// newest. Exactly one `ChannelOlderPage` answers, naming `request`.
+#[frb]
+pub fn peek_channel_history(server_id: String, channel_id: String, request: u32, newer: bool, from_ts: Option<i64>, from_mid: Option<String>) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    let dir = if newer { node::history_peek::PeekDir::Newer } else { node::history_peek::PeekDir::Older };
+    let from = from_ts.map(|ts| (ts, from_mid.unwrap_or_default()));
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::PeekChannelHistory { server_id, channel_id, request, dir, from }))
+        .map_err(|e| format!("Failed to send command: {e}"))
+}
+
+/// Show a channel's pinned posts this device lacks past its history window (T5b): page
+/// `page` (0 = the newest) of its unheld pins, 32 a page, chosen by the node from the pin
+/// set alone. `ChannelPinnedPage` events answer, naming `request`.
+#[frb]
+pub fn peek_pinned_messages(server_id: String, channel_id: String, request: u32, page: u8) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::PeekPinned { server_id, channel_id, request, page }))
+        .map_err(|e| format!("Failed to send command: {e}"))
+}
+
+/// The pane that showed peeked rows of a channel closed: the node forgets its peek.
+#[frb]
+pub fn peek_closed(server_id: String, channel_id: String) -> Result<(), String> {
+    let node = get_node();
+    let guard = node.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let cmd_tx = guard.as_ref().ok_or("Node is not running")?.cmd_tx.clone();
+    drop(guard);
+    get_runtime()
+        .block_on(cmd_tx.send(node::NodeCommand::PeekClosed { server_id, channel_id }))
+        .map_err(|e| format!("Failed to send command: {e}"))
+}
+
 #[cfg(test)]
 mod link_preview_ffi_tests {
     use super::*;
@@ -4379,6 +4719,72 @@ mod link_preview_ffi_tests {
             thumb_h: Some(10),
             rich: None,
         }
+    }
+
+    fn peek_event(cards: Vec<node::LinkPreviewRef>) -> node::NetworkEvent {
+        use node::history_peek::{PeekDir, PeekEnd, PeekPage, PeekRow};
+        let rows = cards
+            .into_iter()
+            .enumerate()
+            .map(|(i, lp)| PeekRow {
+                sender_id: "s".into(),
+                text: "t".into(),
+                timestamp: i as i64,
+                message_id: format!("m{i}"),
+                order_us: None,
+                edited_at: None,
+                reply_to: None,
+                album_id: None,
+                reactions: Vec::new(),
+                file: None,
+                link_preview: Some(lp),
+            })
+            .collect();
+        node::NetworkEvent::ChannelOlderPage(Box::new(PeekPage { server_id: "s".into(), channel_id: "c".into(), request: 1, dir: PeekDir::Older, rows, next: None, end: PeekEnd::More, missing: Vec::new() }))
+    }
+
+    /// T5: a peeked card's thumb crosses to Dart through the same conversion.
+    #[test]
+    fn a_peeked_card_thumb_is_re_encoded_or_dropped() {
+        let junk = b64(b"RIFF\x10\x00\x00\x00WEBPjunkjunk");
+        let theirs = b64(&webp(120, 80));
+        let NetworkEvent::ChannelOlderPage { rows, .. } = to_ffi_event(peek_event(vec![card("https://a.example/", Some(junk)), card("https://a.example/", Some(theirs.clone()))])) else {
+            panic!("not a peek page")
+        };
+        assert!(rows[0].link_preview.as_ref().unwrap().thumb_webp_b64.is_none(), "a junk thumb reached Dart");
+        assert!(rows[1].link_preview.as_ref().unwrap().thumb_webp_b64.as_ref().is_some_and(|t| *t != theirs), "a peer's thumb reached Dart as sent");
+    }
+
+    #[derive(Clone, Default)]
+    struct OrderSink(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    impl EventSink for OrderSink {
+        fn push(&self, event: NetworkEvent) -> bool {
+            let kind = if matches!(event, NetworkEvent::ChannelOlderPage { .. }) { "page" } else { "other" };
+            self.0.lock().unwrap().push(kind);
+            true
+        }
+    }
+
+    /// (F2) A peek page of heavy thumbs converts off the forwarding loop: an event after
+    /// it reaches Dart first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peek_page_of_thumbs_does_not_hold_back_other_events() {
+        let sink = OrderSink::default();
+        let heavy = b64(&webp(1024, 1024));
+        let page = peek_event((0..node::history_peek::PEEK_THUMBS_PER_EVENT).map(|_| card("https://a.example/", Some(heavy.clone()))).collect());
+        for event in [page, node::NetworkEvent::ServerUpdated { server_id: "s".into() }] {
+            if let Some(event) = forward_off_loop(event, &sink) {
+                sink.push(to_ffi_event(event));
+            }
+        }
+        for _ in 0..600 {
+            if sink.0.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(*sink.0.lock().unwrap(), vec!["other", "page"], "a peek page held back the event after it");
     }
 
     /// C-FILES-04: a card's thumb reaches Dart re-encoded, or not at all.
@@ -4486,6 +4892,46 @@ mod tests_t17_name_color {
             None, None, None, None, None, None, Some("1:ff0000,00ff00".into()),
         );
         assert_ne!(ok, Err("That name colour can't be used".to_string()));
+    }
+}
+
+// w1 fix round: the proof dialog's FFI on a v4 row.
+#[cfg(test)]
+mod w1_proof_tests {
+    use super::*;
+    use crate::node::crypto_handler::{sign_message_versioned, SignedExtras};
+    use crate::node::signed_ext::SignedExt;
+    use base64::Engine as _;
+
+    /// The proof of a v4 post reports version 4, the pin, and the map as JSON in the
+    /// order the signature reads it (names sorted by bytes); with the pin dropped from
+    /// the row it no longer verifies and reports version 0.
+    #[test]
+    fn w1_the_proof_ffi_reports_v4_with_the_map_in_signed_order() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = MessageStore::open(tmp.path().join("m.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let k = crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[233; 32]);
+        let a = k.peer_id();
+        let pk = base64::engine::general_purpose::STANDARD.encode(k.public_key_protobuf());
+        let (pin, fid) = ("ab".repeat(32), "f1".repeat(32));
+        let map = SignedExt::from_pairs([("a_first", "1"), ("b_second", "2"), ("z_last", "3")]);
+        let text = format!("[file:{fid}]");
+        let x = SignedExtras { mid: Some("w1-proof"), file_id: Some(&fid), order_us: Some(1_000_000), blob_pin: Some(&pin), ext: Some(&map), ..Default::default() };
+        let insert = |mid: &str, v4: crate::storage::messages::RowV4| {
+            let (sig, spk) = sign_message_versioned(&k, &pk, "ch", "srv:ch", &a, 1_000, &SignedExtras { mid: Some(mid), ..x }, &text);
+            store.insert_channel_message("srv", "ch", &a, &text, false, 1_000, sig.as_deref(), spk.as_deref(), Some(mid), None, Some(&fid), Some(1_000_000), None, v4).unwrap();
+        };
+        insert("w1-proof", crate::storage::messages::RowV4::of(&x));
+        let proof = message_proof_of(&store, "ch", "srv:ch", &a, "w1-proof").unwrap();
+        assert!(proof.valid, "the v4 row verifies");
+        assert_eq!(proof.sig_version, 4);
+        assert_eq!(proof.blob_pin.as_deref(), Some(pin.as_str()));
+        assert_eq!(proof.ext_json.as_deref(), Some(r#"{"a_first":"1","b_second":"2","z_last":"3"}"#), "the map in signed order");
+        assert!(proof.canonical_payload.starts_with("hollow-msg4:"), "the v4 payload: {}", proof.canonical_payload);
+
+        insert("w1-proof-unpinned", crate::storage::messages::RowV4 { blob_pin: None, ext: Some(&map) });
+        let stripped = message_proof_of(&store, "ch", "srv:ch", &a, "w1-proof-unpinned").unwrap();
+        assert!(!stripped.valid && stripped.sig_version == 0, "a row that lost its pin proves nothing");
     }
 }
 

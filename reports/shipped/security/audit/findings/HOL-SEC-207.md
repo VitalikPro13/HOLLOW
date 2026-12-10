@@ -2,6 +2,8 @@
 
 ```
 ID:          HOL-SEC-207                 Status: Fixed in 0.14.1
+                                          0.15 update: track a15-kick (local, not
+                                          released); the kick residual stays open
 Severity:    Low                         (Impact L: a former member is listed as a member
                                           again against their will, so members' fan-out
                                           reaches their devices until someone removes them;
@@ -72,6 +74,9 @@ Residual risk.
 
 ## Residual risk
 
+As of 0.14.1; the 0.15 update below keeps the first three open (the second on purpose)
+and closes the fourth.
+
 - Only asks that carry `follows` are judged by it: rejoin asks an updated client signed
   with a clock lead. Ask2 spares that 0.14.0 joiners already signed, and every ask with
   no lead, stay under the 0.14.0 rule. For a rejoin with no lead that rule holds: a later
@@ -82,13 +87,88 @@ Residual risk.
 - Kicks are covered only for asks carrying `follows`. `members::derive` sets no last leave
   on a removal, so a spare of a FIRST join's ask (or of any ask without `follows`) made
   before a kick still opens a span when a member authors the admission (reviewer test
-  `review207_a_first_join_spare_after_a_kick`, not ported). Making `opens` count a
-  removal would fork from 0.14.0 replicas, so it is planned for 0.15, the next clean
-  break (Vitalii, 2026-11-16).
+  `review207_a_first_join_spare_after_a_kick`). Making `opens` count a removal forks from
+  0.14.x replicas, so it was planned for 0.15 (Vitalii, 2026-11-16) and then deferred to
+  the first release that drops 0.14.x interop (below).
 - Mixed with 0.14.0 members: a rejoin made inside a clock lead signs ask3, which a 0.14.0
   member refuses live and keeps unread in the fold until it updates, so it never counts
   the joiner or takes its MLS leaf. This lasts only while the lead does (at most
   `MAX_DRIFT_MS`): a re-ask once the wall clock has passed the stamp signs ask2.
-- A rejoin pending across a restart re-signs its ask from the leave book. No test reaches
-  that path (it re-sends only on a live peer or after 12 h), and a mutant that names no
-  leave there survives; if it named none, that one ask would fall back to the 0.14.0 rule.
+- A rejoin pending across a restart re-signs its ask from the leave book. No test reached
+  that path, and a mutant naming no leave there survived.
+
+## Update: 0.15 (track a15-kick, local, not released)
+
+The kick residual stays OPEN (Low, as in 0.14.1). A fold in which a removal sets a floor
+for the next ask, as a leave does, was built and works, but 0.15 must interoperate with
+0.14.x clients on shared servers, and 0.14.x replicas fold an ask made before a kick as
+newer than nothing. With different folds, an admission on such an ask (a member that had
+not heard the kick answering a pending spare, or one doing it on purpose) would count the
+joiner on 0.14.x replicas only: CRDT catch-up would re-send the refused op on every round,
+and the server's MLS group would wedge (0.15 replicas hold a commit adding a leaf whose
+master they do not count, 0.14.x replicas hold any commit removing it, and neither side
+can take the other's Welcome). So 0.15 folds a removal exactly as 0.14.x does (it closes
+the span and sets no floor), pinned by `a_pre_kick_spare_admission_counts_as_on_a_0140_replica`
+and `a_rejoin_after_a_kick_without_a_clock_lead_counts_on_a_0140_replica`. The floor ships
+with the first release that drops 0.14.x interop; its tests are kept, ignored with that
+reason (`a_removal_closes_like_a_leave`, `a_held_span_opened_before_its_kick_folds_back_unchanged`,
+`a_first_join_spare_folds_out_after_a_kick`, `a_first_join_spare_folds_out_after_a_kick_on_a_checkpoint_base`,
+`a_014_era_readmission_on_a_pre_kick_ask_folds_out_after_the_upgrade`, harness
+`a15_kick_a_member_readmits_no_kicked_member_on_a_spare_ask`,
+`a_spare_of_a_kicked_rejoin_folds_out_after_a_second_kick`). For the same reason a signed
+ask names only our identity's own leave (its clock's actor is our master), never a kick:
+an ask3 naming a kick would be kept unread by a 0.14.0 replica. A rejoin after a kick is
+the 0.14.0 ask, stamped past the kick (`a_kicked_rejoin_with_a_lead_reads_on_0140`).
+
+When 0.14.x interop ends: set the floor on a removal in `members::derive` (with the
+exemption for spans whose opening has no author), let `JoinAsk::sign_rejoin` name a kick
+again (drop its own-leave filter), un-ignore the tests above, and flip the two interop
+pins (`a_pre_kick_spare_admission_counts_as_on_a_0140_replica`,
+`a_rejoin_after_a_kick_without_a_clock_lead_counts_on_a_0140_replica`).
+
+What 0.15 does close:
+
+- A kicked member's rejoin behind the kicker's clock. The kicked device notes the removal
+  in its leave book when it tears the server down (`LeaveBook::note_removed` via
+  `note_torn_down`, on the apply, sync reconcile and eviction teardown paths; the last
+  covers a removal heard over MLS, a resync page and a view that stops counting our
+  admission), naming this device as the one that heard it. Its next ask is stamped past
+  the kick and its sealed request names the kick (`follows_leave`), so the live gate counts
+  its stamp and a remover's clock running ahead no longer refuses the rejoin.
+- A membership from before the kick answering the rejoin. The mark keeps the removal op
+  itself (at most 64 KiB, the newest one), which a join folds in beside our own leave
+  (`LeaveBook::closing_ops`): a member that never heard the kick answers no rejoin with
+  the membership the kick ended, and the book keeps the kick until a real admission lands.
+  A join a sibling announced ends only when the closer is our identity's own leave; a
+  removal says nothing of a rejoin the sibling made after it, so that join waits on
+  (`a15_kick_a_kick_ends_no_join_a_sibling_announced`). The kept ops of the whole book
+  weigh at most 1 MiB; past it the oldest lose their op and keep their clock
+  (`the_kept_kicks_fit_the_books_budget`).
+- The restart residual: a restored parked row signs from the same book, now tested.
+
+The rejoin's ask is signed as in 0.14.1: it names our own leave (ask3) only when its stamp
+leads the joiner's wall clock, else it is the exact 0.14.0 ask2 or ask1, which 0.14.0 and
+0.14.1 replicas read whole and count. An always-ask3 rejoin (which a 0.14.0 replica never
+counts) was built and reverted.
+
+Tests: units `a_rejoin_without_a_clock_lead_signs_the_0140_ask` (now with a kick),
+`a_rejoin_after_a_kick_without_a_clock_lead_counts_on_a_0140_replica` (re-reads the ask
+through 0.14.0's `JoinAsk` and folds it with v0.14.0-beta's `derive`, `members::spans_0140`),
+`a_pre_kick_spare_admission_counts_as_on_a_0140_replica`,
+`a_kicked_members_rejoin_opens_behind_the_removers_clock`, `a_banned_member_stays_out_on_any_ask`,
+`a_new_ask_names_the_removal_that_ended_our_membership`, `a_kick_is_kept_for_a_join_to_fold_in`,
+`a_teardown_notes_the_kick_and_this_device`; harness
+`a15_kick_a_kicked_member_rejoins_behind_the_kickers_clock`,
+`a15_kick_a_member_kicked_while_away_rejoins_behind_the_kickers_clock`,
+`a15_kick_a_rejoin_restored_after_a_restart_names_its_kick`,
+`a15_kick_a_kick_heard_over_mls_is_noted_for_the_rejoin`,
+`a15_kick_a_membership_from_before_the_kick_answers_no_rejoin`,
+`t15_a_rejoin_without_a_clock_lead_signs_the_0140_ask`.
+
+Residual risk (0.15): the first three items above, unchanged. For the first, a spare
+reopens a membership after a later leave only when that leave is stamped at or below the
+spare, that is when a sibling of the joiner leaves from a clock running behind the one that
+stamped the ask; a later leave by the device that signed the ask never does, since it is
+stamped past that device's wall clock and the ask at or before it. A kick sets no floor, so
+any spare newer than the ask that last admitted the member may reopen after a kick when a
+member authors the admission (the second item).

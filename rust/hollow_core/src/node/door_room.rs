@@ -644,9 +644,9 @@ mod tests {
         assert!(!ask(&mut doors, &states, &olm, "kicked-device") && rx.try_recv().is_err(), "told of the same removal again");
         assert!(!ask(&mut doors, &states, &olm, &keys(9).1) && rx.try_recv().is_err(), "a stranger was told something");
 
-        // Admitted again on a newer ask and removed again: that removal is news.
+        // Admitted again on an ask made after the kick and removed again: that removal is news.
         states.get_mut(&sid).unwrap().ingest_remote(&[
-            op_at(1, &sid, t + 3, admit(2)),
+            op_at(1, &sid, t + 3, admit((t + 3) as i64)),
             op_at(1, &sid, t + 4, CrdtPayload::MemberRemoved { peer_id: kicked.clone(), seen: None }),
         ]);
         assert!(ask(&mut doors, &states, &olm, "kicked-device"), "a second removal was never told");

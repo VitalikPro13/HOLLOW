@@ -412,7 +412,7 @@ mod tests {
                     .insert_channel_message(
                         "srv", chan, "sender", "hi", false, ts,
                         None, None, Some(&format!("{chan}-{ts}")), None, None, None,
-                        None,
+                        None, crate::storage::messages::RowV4::NONE
                     )
                     .expect("insert");
             }
@@ -480,7 +480,7 @@ mod tests {
                 store
                     .insert_channel_message(
                         "srv", &format!("c{i}"), "sender", "hi", false, 1_000 + i as i64,
-                        None, None, Some(&format!("m{i}")), None, None, None, None,
+                        None, None, Some(&format!("m{i}")), None, None, None, None, crate::storage::messages::RowV4::NONE
                     )
                     .expect("insert");
             }
@@ -565,6 +565,8 @@ mod tests {
             join_key: Some("k".into()),
             reply_secret: None,
             left_at: 0,
+            next_ask_at: 0,
+            wait_step: 0,
         });
         let row = actor.load_pending_join("srv".into()).await;
         let _ = read.await;
