@@ -200,13 +200,13 @@ work. Then:
 sudo apt install git
 git clone --recurse-submodules https://github.com/VitalikPro13/HOLLOW.git
 cd HOLLOW
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
-git checkout v0.14.4-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.15.0-beta
+git checkout v0.15.0-beta
 git submodule update --init --recursive
 sudo bash relay-uws/install.sh
 ```
 
-Use the newest release tag in place of `v0.14.4-beta`. The newest is at the top
+Use the newest release tag in place of `v0.15.0-beta`. The newest is at the top
 of the project's Releases page, and tags before 0.14.0 are not signed.
 `verify-tag` should print a line that starts with `Good "git" signature` and
 names the release key, `SHA256:S474PF7v/QSTHwpXexCX4EzKFsNfDajUtcfP71jO+R4`. If
@@ -425,13 +425,13 @@ newest release:
 ```bash
 cd HOLLOW
 git fetch --tags
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
-git checkout v0.14.4-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.15.0-beta
+git checkout v0.15.0-beta
 git submodule update --init --recursive
 sudo bash relay-uws/install.sh
 ```
 
-Use the newest release tag in place of `v0.14.4-beta`, as in [Updates](#updates).
+Use the newest release tag in place of `v0.15.0-beta`, as in [Updates](#updates).
 
 It finds the relay, changes nothing, and shows **A relay is already here** with
 what it found: how it runs, the address, the certificate and how it renews,
@@ -591,15 +591,15 @@ again. Put the id in `.env` as `FORWARDER_PEER_ID`, then run
 ```bash
 cd HOLLOW
 git fetch --tags
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
-git checkout v0.14.4-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.15.0-beta
+git checkout v0.15.0-beta
 git submodule update --init --recursive
 cd relay-uws
 docker compose build
 docker compose up -d
 ```
 
-Use the newest release tag in place of `v0.14.4-beta`, as in [Updates](#updates).
+Use the newest release tag in place of `v0.15.0-beta`, as in [Updates](#updates).
 
 This restarts the relay, which drops what it holds in memory, so pick a quiet
 moment.
@@ -805,8 +805,8 @@ program and the scripts, and restart:
 ```bash
 cd HOLLOW
 git fetch --tags
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
-git checkout v0.14.4-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.15.0-beta
+git checkout v0.15.0-beta
 git submodule update --init --recursive
 cmake --build relay-uws/build -j"$(nproc)"
 sudo install -m 0755 relay-uws/build/hollow-relay /usr/local/bin/hollow-relay
@@ -814,7 +814,7 @@ sudo cp -R relay-uws/deploy /usr/local/lib/hollow-relay/installer/
 sudo systemctl restart hollow-relay
 ```
 
-Use the newest release tag in place of `v0.14.4-beta`, as in [Updates](#updates).
+Use the newest release tag in place of `v0.15.0-beta`, as in [Updates](#updates).
 
 Messages waiting for offline people survive this restart, and connected apps
 pick up where they were within about 10 seconds. If `push-sidecar` changed, copy
@@ -1204,13 +1204,13 @@ repository and run the setup from it:
 ```bash
 cd HOLLOW
 git fetch --tags
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.14.4-beta
-git checkout v0.14.4-beta
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.15.0-beta
+git checkout v0.15.0-beta
 git submodule update --init --recursive
 sudo bash relay-uws/install.sh
 ```
 
-Use the newest release tag in place of `v0.14.4-beta` and check what `verify-tag`
+Use the newest release tag in place of `v0.15.0-beta` and check what `verify-tag`
 prints, as in [Get the repository](#get-the-repository). Your copy sits on a
 release tag, not on a branch, so `git pull` stops there with an error.
 `git fetch --tags` brings in the tags made since you cloned. Without it,

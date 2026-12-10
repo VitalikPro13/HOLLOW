@@ -58,10 +58,10 @@ If you find a vulnerability, please report it privately as described in [SECURIT
 
 | Platform | Links |
 |----------|------|
-| Windows (10+) | [.exe](https://anonlisten.com/hollow/releases/hollow-0.14.4-win64-setup.exe) / [.zip](https://anonlisten.com/hollow/releases/hollow-0.14.4-win64.zip) |
-| macOS (12+) | [.dmg](https://anonlisten.com/hollow/releases/hollow-0.14.4.dmg) |
-| Linux | [Flatpak](https://anonlisten.com/hollow/releases/hollow-0.14.4-linux-x86_64.flatpak) / [.tar.gz](https://anonlisten.com/hollow/releases/hollow-0.14.4-linux.tar.gz) |
-| Android (7+) | [.apk](https://anonlisten.com/hollow/releases/hollow-0.14.4-android.apk) |
+| Windows (10+) | [.exe](https://anonlisten.com/hollow/releases/hollow-0.15.0-win64-setup.exe) / [.zip](https://anonlisten.com/hollow/releases/hollow-0.15.0-win64.zip) |
+| macOS (12+) | [.dmg](https://anonlisten.com/hollow/releases/hollow-0.15.0.dmg) |
+| Linux | [Flatpak](https://anonlisten.com/hollow/releases/hollow-0.15.0-linux-x86_64.flatpak) / [.tar.gz](https://anonlisten.com/hollow/releases/hollow-0.15.0-linux.tar.gz) |
+| Android (7+) | [.apk](https://anonlisten.com/hollow/releases/hollow-0.15.0-android.apk) |
 | iOS (15+) | [App Store](https://apps.apple.com/app/id6777748033) |
 
 What changed in each version is on the [releases page](https://github.com/VitalikPro13/HOLLOW/releases).
@@ -88,7 +88,7 @@ The relay is written in C++ on uWebSockets. It handles TLS 1.3 itself, with no r
 - [Privacy Policy](legal/PRIVACY_POLICY.md): what data exists, where, and what we can access (nothing)
 - [Terms of Use](legal/TERMS_OF_USE.md): plain-language terms
 - [Relay Documentation](relay-uws/README.md): relay architecture, benchmarks, deployment
-- [Internal Security Review](reports/shipped/security/SECURITY_AUDIT_2026_10.pdf): advisories for released versions and a record of what the reviews caught before release, as of 0.14.4, revised Dec 4, 2026 (PDF)
+- [Internal Security Review](reports/shipped/security/SECURITY_AUDIT_2026_10.pdf): advisories for released versions and a record of what the reviews caught before release, as of 0.15.0, revised Dec 10, 2026 (PDF)
 - [Legality Research](legal/legality.md): age verification, illegal-content/CSAM liability, encryption regulations, legal precedents (US/UK/EU)
 - [Transparency Report](legal/transparency_report.md): legal requests received and data disclosure
 

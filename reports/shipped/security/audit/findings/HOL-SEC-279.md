@@ -19,7 +19,7 @@ Attacker:    whoever holds a device its owner removed (retired, lost or stolen),
              through any replica that relays or serves its posts
 Found:       2026-12-06 (track e15-ar41 diagnosis, F1)
 Affected:    every client since 0.14.0
-Fix commit:  pending (track e15-ar41b)
+Fix commit:  7e0e8c4f (track e15-ar41b)
 Disclosure:  private until the 0.15 release
 ```
 

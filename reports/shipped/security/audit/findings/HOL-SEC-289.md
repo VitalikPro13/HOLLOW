@@ -17,7 +17,7 @@ Traces to:   R-AR-11, C-FILES-03
 Attacker:    any recipient
 Found:       2026-12-10 (hostile review of HOL-SEC-287, finding L4)
 Affected:    every client since the strip shipped in 0.12.0 (HOL-SEC-150), through 0.14.4
-Fix commit:  (0.15)
+Fix commit:  e3deace0 (0.15)
 Disclosure:  published with 0.15
 ```
 

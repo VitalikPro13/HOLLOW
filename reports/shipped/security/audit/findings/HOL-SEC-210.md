@@ -20,7 +20,7 @@ Attacker:    a device its identity removed (or a thief holding it) that still ho
 Found:       2026-11-20 (hostile review of track a15-relay)
 Affected:    every relay since 0.14.0 (track R) holding a chain whose links carry no
              device proof
-Fix commit:  not committed (a15-relay worktree, epic/0.15, embargoed)
+Fix commit:  a87dcb39 (track a15-relay, epic/0.15)
 Disclosure:  with the 0.15 release notes
 ```
 

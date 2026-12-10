@@ -27,7 +27,7 @@ Traces to:   R-CR-22, R-CR-23, R-CR-24, R-CR-32, R-CR-33, R-CR-34
 Attacker:    a member whose role holds MANAGE_CHANNELS
 Found:       2026-11-23 (session A's CRDT review, designed and built by session B)
 Affected:    every release through 0.14.4
-Fix commit:  pending (track e15-sec260)
+Fix commit:  3c67df5d, 6401d030, c920757b, 36ca8be4 and follow-ups (track e15-sec260)
 Disclosure:  private until the 0.15 release
 ```
 

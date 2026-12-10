@@ -25,7 +25,7 @@ Found:       2026-12-10 (hostile review 3 of fix/015-sec234b; pre-existing check
 Affected:    v0.14.0-beta to v0.14.4-beta and integ/0.15 a86d1038 (checkpoint ranking and
              the 16-content check since 0.14.0, the record flood since 0.14.3 when records
              shipped)
-Fix commit:  pending (fix/015-sec234b follow-up)
+Fix commit:  ff8cdda2, c18351a1, 032e5750 (fix/015-sec234b follow-up)
 Disclosure:  private until the 0.15 release
 ```
 

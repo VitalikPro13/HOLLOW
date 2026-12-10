@@ -17,7 +17,7 @@ Traces to:   R-CR-25
 Attacker:    any member of the server
 Found:       2026-11-23 (session B, while designing the HOL-SEC-260 fix)
 Affected:    every release through 0.14.4
-Fix commit:  pending (track e15-sec260)
+Fix commit:  da0efdda (track e15-sec260)
 Disclosure:  private until the 0.15 release
 ```
 

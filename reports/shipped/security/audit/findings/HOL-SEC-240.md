@@ -23,8 +23,8 @@ Attacker:    a member of a server, or a friend for DM pages
 Found:       2026-11-20 (hostile code review of history sync track T1, proven by
              t1rev_a_closed_millisecond_page_fits_one_relay_frame and
              t1rev_preexisting_an_ascending_page_fits_one_relay_frame before the fix)
-Affected:    every release through 0.14.2 (ascending channel pages, DM friend, DM gap,
-             sibling and guest pages); the newest-first page track T1 added had the same
+Affected:    every release through 0.14.4 (ascending channel pages, DM friend, DM gap,
+             sibling pages, and guest pages through 0.14.3); the newest-first page track T1 added had the same
              flaw before its fix round and never shipped
 Fix commit:  194c93aa (epic/0.15-history)
 Disclosure:  private until 0.15 ships

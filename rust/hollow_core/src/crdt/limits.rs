@@ -209,7 +209,7 @@ pub(crate) const FOLD_PACE: bool = false;
 
 /// The pace and the backdating clause judge only fresh admissions dated at or after this,
 /// so no fold, a no-base record settling included, re-judges an earlier burst.
-pub(crate) const PACE_FROM_MS: u64 = 1_796_083_200_000;
+pub(crate) const PACE_FROM_MS: u64 = 1_796_860_800_000;
 
 /// The pace in force for a server whose owner set `setting` (or nothing).
 pub(crate) fn fresh_member_pace(setting: Option<&str>) -> u32 {

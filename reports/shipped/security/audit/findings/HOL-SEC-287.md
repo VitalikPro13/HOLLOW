@@ -21,7 +21,7 @@ Affected:    no released client: the sound clean, the Motion JPEG frame walk and
              0.15 line (c55908c1c, Dec 6, in no tag); 0.14 sent such a sound file
              whole (HOL-SEC-283) and ended a JPEG at its first EOI, so a later
              picture never left
-Fix commit:  (0.15)
+Fix commit:  10fbf4c3 (0.15)
 Disclosure:  published with 0.15
 ```
 

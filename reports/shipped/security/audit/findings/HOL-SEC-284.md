@@ -16,7 +16,7 @@ Attacker:    none for the fixed part (an honest member's own posts); a member ha
              the door is a stated residual
 Found:       2026-12-05 (hostile review of HOL-SEC-282, finding L4)
 Affected:    every client since the breaker was enforced (0.14)
-Fix commit:  pending (track e15-pace284)
+Fix commit:  3db362b0 (track e15-pace284)
 Disclosure:  private until the 0.15 release
 ```
 

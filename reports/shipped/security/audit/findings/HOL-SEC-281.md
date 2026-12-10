@@ -20,7 +20,7 @@ Attacker:    a member of the server with a modified client, holding a bound leaf
              whose commits pass the rules
 Found:       2026-12-06 (track e15 fork review, F3(b))
 Affected:    every client since the commit catch-up shipped (2026-08)
-Fix commit:  pending (track e15-f3)
+Fix commit:  396d02b4 (track e15-f3)
 Disclosure:  private until the 0.15 release
 ```
 

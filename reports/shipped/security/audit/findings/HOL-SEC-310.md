@@ -17,7 +17,7 @@ Traces to:   R-AR-11, R-RB-04, C-FILES-03
 Attacker:    any recipient
 Found:       2026-11-24 (focused review of HOL-SEC-308/309)
 Affected:    every client since the strip shipped (HOL-SEC-150); the clip path since 0.14.3
-Fix commit:  (0.15)
+Fix commit:  c55908c1 (0.15)
 Disclosure:  published with 0.15
 ```
 

@@ -15,7 +15,7 @@ Traces to:   R-CR-31, R-CR-20
 Attacker:    a member whose role holds KICK_MEMBERS
 Found:       2026-11-23 (the HOL-SEC-260 design review)
 Affected:    every release through 0.14.4
-Fix commit:  pending (track e15-sec260)
+Fix commit:  53897788 (track e15-sec260)
 Disclosure:  private until the 0.15 release
 ```
 

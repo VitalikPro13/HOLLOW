@@ -18,8 +18,8 @@ Boundary:    TB-2 (peer to device)
 Traces to:   R-CR-01, R-CR-03, R-CR-06, R-CR-21
 Attacker:    a member whose role holds MANAGE_CHANNELS
 Found:       2026-11-23 (session A's CRDT review, built by session B)
-Affected:    every release with pins, through 0.14.3
-Fix commit:  pending (track e15-sec258)
+Affected:    every release with pins, through 0.14.4
+Fix commit:  51a42c46, c1548540 (track e15-sec258)
 Disclosure:  private until the 0.15 release
 ```
 

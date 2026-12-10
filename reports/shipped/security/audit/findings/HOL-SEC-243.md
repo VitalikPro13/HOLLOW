@@ -26,7 +26,7 @@ Attacker:    a device one identity's roster removed while another member's roste
              counts the same key
 Found:       2026-11-20 (design review of history sync track T2, proven RED on dfad8444
              by pre_channel_backfill_gate_refuses_a_key_another_roster_removed)
-Affected:    every release with design ID-1 rosters through 0.14.2
+Affected:    every release with design ID-1 rosters through 0.14.4
 Fix commit:  41c03071 (epic/0.15-history)
 Disclosure:  private until 0.15 ships
 ```

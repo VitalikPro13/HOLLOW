@@ -18,7 +18,7 @@ Traces to:   R-CR-27, R-CH-25
 Attacker:    a member whose role holds MANAGE_EMOTES or MANAGE_ROLES
 Found:       2026-11-23 (session B, while designing the HOL-SEC-260 fix)
 Affected:    every release through 0.14.4
-Fix commit:  pending (track e15-sec260)
+Fix commit:  3c67df5d, 7a886ce1 (track e15-sec260)
 Disclosure:  private until the 0.15 release
 ```
 

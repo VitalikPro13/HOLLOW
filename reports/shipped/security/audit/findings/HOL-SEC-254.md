@@ -14,7 +14,7 @@ Component:   rust/hollow_core/src/node/at_rest_server.rs (resolve, media_url)
 Boundary:    local programs on the user's machine
 Found:       2026-11-22 (session B lead, pre-existing)
 Affected:    every release since 0.12.0 (issue 78, the at-rest media server)
-Fix commit:  pending (e15/sec254)
+Fix commit:  5229c3ec (e15/sec254)
 ```
 
 ## Description

@@ -26,8 +26,8 @@ Traces to:   CLAUDE.md "MLS stand-in authority = STANDING ... catch-up excludes 
 Attacker:    a member of the server with a modified client
 Found:       2026-11-20 (track a15-leader, a test written for an observation in the
              track's handoff)
-Affected:    0.14.0, 0.14.1
-Fix commit:  not committed (a15-leader worktree)
+Affected:    0.14.0 to 0.14.4
+Fix commit:  a8d54877 (track a15-leader)
 Disclosure:  with the next release's notes
 ```
 
