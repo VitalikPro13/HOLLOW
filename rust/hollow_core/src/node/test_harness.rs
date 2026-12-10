@@ -81257,6 +81257,10 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
     assert!(t7_invite_link(j, sid).await.is_some_and(|r| r.key.is_none()), "a paused read hands out the key in force");
     let n = spawn_node_with_friends(&w.relay, n_tag, n_tag, &[&j.master_id]).await;
     assert_eq!(t7_invite_link(&n, sid).await, None, "a server N does not hold reads as known");
+    // The parked ask's first wait is drawn up to its cap: one ending before the settling
+    // re-asks under a new nonce, and J's answer to the ring copy then names the old one.
+    // The ask that waits through the hold is the subject here, so the wait is its cap.
+    crate::crdt::limits::set_join_wait_for_test(Some(crate::crdt::limits::JOIN_WAIT_BASE_MS));
     n.cmd_tx
         .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: Some(key.clone()) })
         .await
