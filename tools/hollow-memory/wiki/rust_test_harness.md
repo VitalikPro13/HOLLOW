@@ -265,6 +265,14 @@ master-signed list path is relay-only (the mock models 0.12). `relay.inbox_owner
 reads who owns it; `relay.age_inbox_wait(master, device, ms)` moves the relay's first sight
 back. To prove a device's OWN report reaches the relay, make the device it removes deaf to it
 (`swallow_direct` + `set_broadcast_deaf`), or the removed device reports its removal itself.
+To prove a node learned a removal ONLY from a co-member (the sync roster trade), also close the
+relay's copy: `relay.silence_roster_check(node, master)` before the removal. The node's own
+`roster_check` answer carries the relay's fold into its BOOK (`ingest_relay`, by design), and
+whether that check runs before or after the removal is timing:
+`w3c2_a_co_member_learns_a_removal_through_the_sync_roster_trade` failed 3 runs in 4 on the
+Windows PC (Dec 10), never on Linux, until it was closed. Set every swallow before the removal
+too: the mock checks a swallow when a frame is SENT, so a frame buffered for an offline node
+before the swallow still reaches it on return.
 Tests: `mailbox_requires_a_roster_that_counts_the_device`,
 `authz_the_master_key_alone_never_owns_a_protected_inbox`,
 `authz_a_removed_device_loses_the_inbox_at_once`; mutation script `tmp_id1r_mutate.py`.

@@ -402,6 +402,8 @@ struct RelayInner {
     roster_check_silent: bool,
     /// Every `roster_check` asked: (asker, master).
     roster_checks: Vec<(String, String)>,
+    /// (asker, master) pairs whose `roster_check`s this relay never answers.
+    roster_check_silenced: HashSet<(String, String)>,
     /// `roster_checked` answers held back until the test releases them: (asker, answer).
     roster_answers_held: Option<Vec<(String, WsEvent)>>,
     /// nickname -> (claimer device_peer_id, claimer's self-reported master).
@@ -1398,6 +1400,11 @@ impl MockRelay {
         self.inner.lock().unwrap().roster_check_silent = true;
     }
 
+    /// Never answer `asker`'s `roster_check`s about `master`.
+    pub(crate) fn silence_roster_check(&self, asker: &str, master: &str) {
+        self.inner.lock().unwrap().roster_check_silenced.insert((asker.to_string(), master.to_string()));
+    }
+
     /// Hold every `roster_checked` answer until [`Self::release_roster_answers`].
     pub(crate) fn hold_roster_answers(&self) {
         self.inner.lock().unwrap().roster_answers_held = Some(Vec::new());
@@ -1957,7 +1964,10 @@ impl RelayInner {
             WsCommand::RosterCheck { room_code, master, device, n } => {
                 // The relay's rule (roster_check_vectors.json) over this relay's rooms and book.
                 inner.roster_checks.push((from.to_string(), master.clone()));
-                if inner.roster_check_off || inner.roster_check_silent {
+                if inner.roster_check_off
+                    || inner.roster_check_silent
+                    || inner.roster_check_silenced.contains(&(from.to_string(), master.clone()))
+                {
                     return;
                 }
                 let in_room = |p: &str| inner.rooms.get(&room_code).is_some_and(|s| s.contains(p));
@@ -62037,18 +62047,22 @@ async fn w3c2_a_co_member_learns_a_removal_through_the_sync_roster_trade() {
     let k_counts_o2 = |k: &TestNode| super::server_rosters::counts(&k.store(), &k.db_path, &o_master, &o2_dev);
     assert!(k_counts_o2(&k), "precondition: K counts O's second device");
 
-    // O1 removes O2 while K is away; P hears it. K hears nothing from O's devices after.
+    // O1 removes O2 while K is away; P hears it. K hears nothing from O's devices after,
+    // nor the relay's copy of O's roster (a channel K's book trusts, `ingest_relay`): only
+    // the trade with P can tell K. Closed before the removal, so nothing O sends K is
+    // buffered for K's return.
+    relay.silence_roster_check(&k.device_id, &o_master);
     relay.set_online(&k.device_id, false);
     assert!(wait_until(10, async || !relay.online_devices().contains(&k.device_id)).await);
+    for from in [&o1.device_id, &o2.device_id] {
+        relay.swallow_direct(from, &k.device_id);
+    }
+    relay.set_broadcast_deaf(&k.device_id, true);
     o1.cmd_tx.send(NodeCommand::RevokeDevice { device_peer_id: o2_dev.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false }).await.unwrap();
     assert!(
         wait_until(20, async || p.revoked_devices(&o_master).contains(&o2_dev)).await,
         "precondition: P holds the removal",
     );
-    for from in [&o1.device_id, &o2.device_id] {
-        relay.swallow_direct(from, &k.device_id);
-    }
-    relay.set_broadcast_deaf(&k.device_id, true);
     relay.set_online(&k.device_id, true);
     let k_dev = k.device_id.clone();
     assert!(wait_until(15, async || relay.room_devices(&sid).contains(&k_dev)).await, "K is back in the room");
