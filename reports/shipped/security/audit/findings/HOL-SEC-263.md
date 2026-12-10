@@ -89,4 +89,4 @@ missing label (HOL-SEC-275); 0.14.0 to 0.14.3 keep it.
 `crdt::floor_tests::emote_and_sticker_floors_decide_adds_only`;
 `crdt::server_state::tests::hs275_a_deleted_label_cannot_be_assigned` (the live-label rule);
 `crdt::table_014_tests::a_014_style_fold_and_ours_differ_only_where_the_table_says`.
-*Planned*: `two_replicas_agree_on_emotes_and_labels_in_different_orders`.
+Added after release review: `crdt::channel_cap_tests::two_replicas_agree_on_emotes_and_labels_in_different_orders`.

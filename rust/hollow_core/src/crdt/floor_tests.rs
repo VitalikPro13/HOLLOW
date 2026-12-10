@@ -532,3 +532,209 @@ fn no_new_fold_clause_reads_the_resolver() {
         }
     }
 }
+
+// b-planned015
+/// HOL-SEC-272 under the floor: an opening is no element op, so one dated below both
+/// floors (a 0.14.0-0.14.3 admin's, which those replicas still fold open) is held, never
+/// dropped at the door; the channel is named for the automatic close, and the close
+/// dates above the floor and ends the naming on every replica.
+#[test]
+fn a_backdated_public_opening_under_the_floor_is_still_named_and_closed() {
+    let (mut owner, mut ops, t) = staffed();
+    let sid = owner.server_id.clone();
+    let ch = general(&owner);
+    let _switches = limits::test_switches();
+    limits::set_elem_floor_lag_for_test(Some(0));
+    let head = op_at(ADMIN, &sid, t + 400, pin(&ch, "m1"));
+    owner.ingest_remote(std::slice::from_ref(&head));
+    ops.push(head);
+    let parent = cadence(&mut owner, t + 150);
+    ops.push(parent);
+    let cp = cadence(&mut owner, t + 300);
+    let mut m = member_on(&ops, &cp);
+    assert!(m.parent.is_some(), "precondition: the base stands on a floor-bearing parent");
+
+    let open = op_at(ADMIN, &sid, t + 50, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: true });
+    let old_close = op_at(ADMIN, &sid, t + 51, P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false });
+    {
+        let judge = m.base.as_ref().unwrap().judge_over(m.parent.as_deref());
+        assert!(judge.dominates(&old_close, true), "precondition: the floor decides an element op dated beside the opening");
+        assert!(!judge.dominates(&open, true), "the floor decided a backdated opening");
+    }
+    for (who, s) in [("owner", &mut owner), ("member", &mut m)] {
+        s.ingest_remote(std::slice::from_ref(&open));
+        assert!(s.every_held().any(|o| o.author == open.author && o.hlc == open.hlc), "{who}: the backdated opening was dropped, not held");
+        assert!(!s.channels[&ch].is_public, "{who}: the opening is refused");
+        assert_eq!(s.channels_old_clients_serve(), vec![ch.clone()], "{who}: a channel old replicas serve open is not named");
+    }
+
+    let close = owner
+        .author_checked(P::ChannelPublicChanged { channel_id: ch.clone(), is_public: false })
+        .expect("the owner closes the named channel");
+    assert!(close.hlc > open.hlc, "the close dates after the opening it answers");
+    assert!(owner.channels_old_clients_serve().is_empty(), "the owner still names a closed channel");
+    assert!(
+        !m.base.as_ref().unwrap().judge_over(m.parent.as_deref()).dominates(&close, true),
+        "the floor decides the close itself",
+    );
+    m.ingest_remote(std::slice::from_ref(&close));
+    assert!(folded(&m, &close), "the close never folded on the member");
+    assert!(m.channels_old_clients_serve().is_empty(), "the member still names a closed channel");
+}
+
+/// HOL-SEC-260: a 0.14.x replica reads no floor, so a compacted base must still date
+/// every access element itself (no access tombstone drops before 0.16). Judged with no
+/// floors, as 0.14.x judges, a replay of the access ops behind the base (a revoked grant,
+/// a deleted access label and its assignment, a removed restricted channel, an assignment
+/// an unassignment and a leave ended) is decided, and folding it brings nothing back.
+/// Cosmetic adds can come back there: `a_014_replica_may_regain_a_compacted_cosmetic_add`.
+#[test]
+fn a_014_replica_on_a_compacted_base_regains_no_access_element_by_replay() {
+    use crate::crdt::dominance::{Floors, Judge};
+    let (mut owner, mut ops, t) = staffed();
+    let sid = owner.server_id.clone();
+    let ch = general(&owner);
+    let rc = format!("{}-rc", &sid[..8]);
+    let member = id(MEMBER);
+    let (gate, plain, kept) = ("lbl-00000001", "lbl-00000002", "lbl-00000003");
+    let label = |l: &str, access: bool| P::LabelCreated { label_id: l.into(), name: "L".into(), color: "#a0b0c0".into(), access };
+    let assign = |l: &str| P::LabelAssigned { label_id: l.into(), peer_id: member.clone() };
+    let access = vec![
+        op_at(ADMIN, &sid, t + 10, text(&rc)),
+        op_at(ADMIN, &sid, t + 11, label(gate, true)),
+        op_at(ADMIN, &sid, t + 12, P::ChannelVisibilityChanged { channel_id: rc.clone(), visibility: "admin".into() }),
+        op_at(ADMIN, &sid, t + 13, P::ChannelVisibilityLabelsChanged { channel_id: rc.clone(), labels: vec![gate.into()] }),
+        op_at(ADMIN, &sid, t + 14, P::ChannelGrantSet { channel_id: ch.clone(), peer_id: member.clone(), expires_at: u64::MAX }),
+        op_at(ADMIN, &sid, t + 15, P::ChannelGrantRevoked { channel_id: ch.clone(), peer_id: member.clone() }),
+        op_at(ADMIN, &sid, t + 16, assign(gate)),
+        op_at(ADMIN, &sid, t + 17, P::LabelDeleted { label_id: gate.into() }),
+        op_at(ADMIN, &sid, t + 18, label(plain, false)),
+        op_at(ADMIN, &sid, t + 19, assign(plain)),
+        op_at(ADMIN, &sid, t + 20, P::LabelUnassigned { label_id: plain.into(), peer_id: member.clone() }),
+        op_at(ADMIN, &sid, t + 21, label(kept, false)),
+        op_at(ADMIN, &sid, t + 22, assign(kept)),
+        op_at(ADMIN, &sid, t + 25, P::ChannelRemoved { channel_id: rc.clone() }),
+        op_at(MEMBER, &sid, t + 30, P::MemberRemoved { peer_id: member.clone(), seen: None }),
+    ];
+    owner.ingest_remote(&access);
+    for op in &access {
+        assert!(folded(&owner, op), "precondition: {:?} folds", op.payload);
+    }
+    // Cosmetic churn, so the cadence checkpoint compacts and sets count floors.
+    let churn: Vec<CrdtOp> = (0..limits::EMOTE_TOMBSTONES_KEPT as u64 + 2)
+        .flat_map(|i| [op_at(OWNER, &sid, t + 40 + 2 * i, emote(&format!("e{i:03}"))), op_at(OWNER, &sid, t + 41 + 2 * i, P::EmojiRemoved { name: format!("e{i:03}") })])
+        .chain((0..12u64).flat_map(|i| [op_at(ADMIN, &sid, t + 300 + 2 * i, pin(&ch, &format!("m{i:02}"))), op_at(ADMIN, &sid, t + 301 + 2 * i, unpin(&ch, &format!("m{i:02}")))]))
+        .collect();
+    owner.ingest_remote(&churn);
+    let head = op_at(ADMIN, &sid, t + 900, pin(&ch, "head"));
+    owner.ingest_remote(std::slice::from_ref(&head));
+    ops.extend(access.iter().cloned().chain(churn).chain([head]));
+    let _switches = limits::test_switches();
+    limits::set_elem_floor_lag_for_test(Some(0));
+    let cp = cadence(&mut owner, t + 800);
+    let mut r = member_on(&ops, &cp);
+    let floors = r.base.as_ref().unwrap().floors.clone();
+    assert!(floors.elem.is_some() && floors.emotes.is_some() && !floors.pins.is_empty(), "precondition: a compacted base: {floors:?}");
+
+    let replays: Vec<CrdtOp> = access.iter().filter(|o| matches!(o.payload, P::ChannelAdded { .. } | P::LabelCreated { .. } | P::LabelAssigned { .. } | P::ChannelGrantSet { .. } | P::ChannelVisibilityChanged { .. } | P::ChannelVisibilityLabelsChanged { .. })).cloned().collect();
+    assert_eq!(replays.len(), 10, "precondition: every adding op is replayed");
+    {
+        let base = r.base.as_ref().unwrap();
+        let as_014 = Judge { floors: None, ..base.judge() };
+        for op in &replays {
+            assert!(base.judge().dominates(op, true), "precondition: this build's floor decides {:?}", op.payload);
+            assert!(as_014.dominates(op, true), "with no floor (0.14.x) the base does not decide {:?}", op.payload);
+        }
+    }
+
+    // Fold them on a replica that holds no floor, as a 0.14.x one.
+    r.base.as_mut().unwrap().floors = Floors::default();
+    if let Some(p) = r.parent.as_mut() {
+        p.floors = Floors::default();
+    }
+    r.cp_elem_floor = None;
+    r.stamps.pin_floor.clear();
+    r.stamps.emote_floor = None;
+    r.stamps.sticker_floor = None;
+    let access_state = |s: &ServerState| serde_json::to_value((&s.channels, &s.labels, &s.label_assignments, &s.channel_grants)).unwrap();
+    let before = access_state(&r);
+    r.ingest_remote(&replays);
+    for op in &replays {
+        assert!(!folded(&r, op), "a 0.14.x replica folded the replayed {:?}", op.payload);
+    }
+    assert!(!r.channels.contains_key(&rc), "the removed restricted channel came back");
+    assert!(!r.labels.contains_key(gate), "the deleted access label came back");
+    assert!(!r.label_assignments.contains_key(&member), "an assignment came back");
+    assert_eq!(access_state(&r), before, "the replay changed access state");
+}
+
+/// HOL-SEC-260 residual, pinned: compaction drops the stamps of the oldest removed pins,
+/// emotes and stickers, and only the count floor still decides their adds. A 0.14.x
+/// replica reads no floor, so on that base (a replica that joined on it, never holding
+/// the churn) a replay of such an add folds back (cosmetic, until it updates), while a
+/// 0.15 replica on the same base refuses it.
+#[test]
+fn a_014_replica_may_regain_a_compacted_cosmetic_add() {
+    use crate::crdt::dominance::{Floors, Judge};
+    let (mut owner, ops, t) = staffed();
+    let sid = owner.server_id.clone();
+    let ch = general(&owner);
+    let mut churn = Vec::new();
+    for i in 0..limits::EMOTE_TOMBSTONES_KEPT.max(limits::STICKER_TOMBSTONES_KEPT) as u64 + 2 {
+        churn.push(op_at(OWNER, &sid, t + 10 + 4 * i, emote(&format!("e{i:03}"))));
+        churn.push(op_at(OWNER, &sid, t + 11 + 4 * i, P::EmojiRemoved { name: format!("e{i:03}") }));
+        churn.push(op_at(OWNER, &sid, t + 12 + 4 * i, sticker(i as usize)));
+        churn.push(op_at(OWNER, &sid, t + 13 + 4 * i, P::StickerRemoved { hash: format!("{i:064x}") }));
+    }
+    for i in 0..limits::PIN_TOMBSTONES_KEPT as u64 + 2 {
+        churn.push(op_at(ADMIN, &sid, t + 1000 + 2 * i, pin(&ch, &format!("m{i:02}"))));
+        churn.push(op_at(ADMIN, &sid, t + 1001 + 2 * i, unpin(&ch, &format!("m{i:02}"))));
+    }
+    owner.ingest_remote(&churn);
+    for op in &churn {
+        assert!(folded(&owner, op), "precondition: {:?} folds", op.payload);
+    }
+    let cp = cadence(&mut owner, crate::crdt::hlc::wall_clock_ms());
+    let oldest = |p: fn(&P) -> bool| churn.iter().find(|o| p(&o.payload)).cloned().unwrap();
+    let replays = [
+        oldest(|p| matches!(p, P::EmojiAdded { .. })),
+        oldest(|p| matches!(p, P::StickerAdded { .. })),
+        oldest(|p| matches!(p, P::MessagePinned { .. })),
+    ];
+    // What a 0.14.x replica reads of the same checkpoint: its state with no floor fields.
+    let cp_014 = {
+        let P::ServerCheckpoint { state, covers } = &cp.payload else { panic!("a cadence checkpoint") };
+        let mut st: ServerState = serde_json::from_str(state).unwrap();
+        Floors::default().write_into(&mut st);
+        let (kp, _, pk) = keys(OWNER);
+        let mut op = CrdtOp { payload: P::ServerCheckpoint { state: serde_json::to_string(&st).unwrap(), covers: covers.clone() }, auth: None, dev: None, ..cp.clone() };
+        op.sign(&kp, &pk);
+        op
+    };
+
+    let mut r_015 = member_on(&ops, &cp);
+    {
+        let base = r_015.base.as_ref().unwrap();
+        assert!(!base.state.stamps.emotes.contains_key("e000"), "precondition: e000's stamp was compacted");
+        assert!(!base.state.stamps.stickers.contains_key(&format!("{:064x}", 0)), "precondition: sticker 0's stamp was compacted");
+        assert!(base.state.stamps.pins.get(&ch).is_none_or(|m| !m.contains_key("m00")), "precondition: m00's stamp was compacted");
+        let as_014 = Judge { floors: None, ..base.judge() };
+        for op in &replays {
+            assert!(base.judge().dominates(op, true), "a 0.15 floor does not decide the replayed {:?}", op.payload);
+            assert!(!as_014.dominates(op, true), "residual gone: with no floor the base decides the replayed {:?}", op.payload);
+        }
+    }
+    r_015.ingest_remote(&replays);
+
+    let _switches = limits::test_switches();
+    limits::fold_as_014(&id(9), true);
+    let mut r_014 = member_on(&ops, &cp_014);
+    assert_eq!(r_014.base.as_ref().unwrap().floors, Floors::default(), "precondition: the 0.14.x view holds no floor");
+    r_014.ingest_remote(&replays);
+    for (who, s, back) in [("0.15", &r_015, false), ("0.14.x", &r_014, true)] {
+        assert_eq!(s.emotes.contains_key("e000"), back, "{who}: the replayed emote add");
+        assert_eq!(s.stickers.contains_key(&format!("{:064x}", 0)), back, "{who}: the replayed sticker add");
+        let pinned = s.pinned_messages.get(&ch).is_some_and(|l| l.iter().any(|m| m == "m00"));
+        assert_eq!(pinned, back, "{who}: the replayed pin");
+    }
+}

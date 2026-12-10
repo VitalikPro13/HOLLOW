@@ -125,6 +125,13 @@ on 0.15 (a grant 0.15 refuses opens nothing there). A 0.14.x replica holds no fl
 generation. A 0.14.x owner's checkpoint makes every replica take that owner's verdicts, as
 before. Ops are unchanged on the wire.
 
+Because a 0.14.x replica reads no floor, compaction leaves it one cosmetic gap. Once a
+cadence checkpoint drops the stamps of the oldest removed pins, emotes and stickers, only
+the count floor still decides their adds, so a replay of such an old add folds back on a
+0.14.x replica: an old pin, emote or sticker can reappear there until it updates, while
+0.15 replicas refuse it. It reaches pins, emotes and stickers only, never access: no
+channel, label, assignment or grant tombstone is dropped before 0.16.
+
 For session A's families: a 0.14.x replica keeps more lock grants (nine change keys, four
 per key, no key cap), so a staff device past the cap can still open a change key there; it
 reads no owner pool, only the shared pool's copies of those grants. A 0.14.x owner device in
@@ -226,5 +233,6 @@ answered_entries_past_the_cap_go_by_standing, answers_past_the_key_budget_keep_t
 a_checkpoint_bounds_the_answers_it_carries,
 review_a_page_cut_inside_one_ops_items_lists_the_rest_later,
 a_group_larger_than_a_page_lists_page_by_page}`.
-*Planned*: `a_backdated_public_opening_under_the_floor_is_still_named_and_closed`,
-`a_014_replica_on_a_compacted_base_regains_nothing_by_replay`.
+Added after release review: `crdt::floor_tests::{a_backdated_public_opening_under_the_floor_is_still_named_and_closed,
+a_014_replica_on_a_compacted_base_regains_no_access_element_by_replay,
+a_014_replica_may_regain_a_compacted_cosmetic_add}`.

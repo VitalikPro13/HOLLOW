@@ -146,6 +146,9 @@ brand-new identities, and leave the eviction of departed members to 0.16.
 - One member or invite holder can fill the day's pace every day and keep honest newcomers
   waiting; the owner's notice says to raise the limit, reset the invite link or remove the
   admitter.
+- Two members answering at the window's edge, neither yet holding the other's admission,
+  both admit, and every replica keeps both: the day overshoots the pace by the race, and no
+  joiner is stranded. The fold takes the pace over with the 0.16 relay floor.
 - A parked join whose members never read its ring copy waits up to 6 hours after a member
   comes online, since the joiner's live asks wait.
 - The backdating room is the time since the owner's last cadence checkpoint minus 72 hours.
@@ -187,10 +190,11 @@ harness `sec264_a_014_admission_over_the_pace_forks_no_group`,
 `test/pending_join_test.dart` (the rejoin limit names who can still let you in),
 `test/owner_notice_life_test.dart`, `test/widget/owner_notice_access_test.dart`,
 `test/widget/owner_notice_dot_test.dart`.
-*Planned*: `the_answer_order_is_reset_later_ban_withdrawn_then_the_pace`,
-`a_paused_key_is_later_never_wait`, `a_wait_with_no_note_sends_nothing`,
-`an_owner_reentry_and_a_rejoin_are_never_charged`, harness
+Also: `crdt::pace_tests::{the_answer_order_is_reset_later_ban_withdrawn_then_the_pace,
+a_paused_key_is_later_never_wait}`; added after release review,
+`crdt::pace_tests::an_owner_reentry_and_a_rejoin_are_never_charged`, harness
+`a_wait_with_no_note_sends_nothing`,
 `sec264_a_hidden_or_returning_member_sends_no_wait_answer`,
 `sec264_over_pace_asks_leave_no_card_or_roster_on_members`,
 `sec264_queued_joiners_spread_their_reasks`, `sec264_a_014_joiner_over_the_pace_stays_parked`,
-`sec264_two_answerers_at_the_window_edge_admit_one_and_the_other_reasks`.
+`sec264_two_answerers_at_the_window_edge_admit_both_and_strand_neither`.
