@@ -337,12 +337,15 @@ fn checked_contents(
 
 type RecordIds = std::sync::Arc<std::collections::BTreeSet<[u8; 32]>>;
 
-/// Record ops checked per tick at most: a full check folds every op of a record, so the
-/// records of a flood wait their turn (oldest check first) and are judged by their last
-/// check meanwhile, rather than stalling the event loop.
-const RECORD_OPS_PER_TICK: usize = crate::crdt::record::RECORD_OPS_MAX;
-/// Identities the checked contents name, passed on for asks (the smallest ids; at most
-/// [`super::union_list::MAX_ASKED`] are ever asked, so some of these are always new).
+/// Records verified and folded per tick at most. Such a check costs about one fold of our
+/// whole replica (`record_members`) whatever the record's length, so a tick runs at most
+/// this many on the event loop (HOL-SEC-288 review 4); a record listing an op we do not
+/// hold costs only its lookups and never waits. The rest are judged by their last check
+/// meanwhile, and a restore never leaves its wait while one was never checked
+/// (`WitnessDesk::stage`).
+const RECORD_FOLDS_PER_TICK: usize = 1;
+/// Identities the checked contents name, passed on for asks (the smallest ids of those
+/// still worth an ask; at most [`super::union_list::MAX_ASKED`] are ever asked).
 const NAMED_MAX: usize = 2 * super::union_list::MAX_ASKED + 1;
 
 /// What a record check reads of our replica: a check stands until it changes.
@@ -357,30 +360,50 @@ fn state_stamp(state: &ServerState) -> u64 {
     h.finish()
 }
 
+/// One tick's record checks: the folds left, the held-op index every lookup shares (built
+/// once, when a check runs), and the trial copy the folds run on.
+struct RecordTick<'a> {
+    folds: usize,
+    index: Option<HashMap<String, &'a CrdtOp>>,
+    trial: Option<ServerState>,
+}
+
+impl RecordTick<'_> {
+    fn new(folds: usize) -> Self {
+        Self { folds, index: None, trial: None }
+    }
+}
+
 /// Check kept record `rec` (`ids`) against `state` when its last check is older than
-/// `stamp` and `budget` (ops) allows; else its last check, or `None` (waits).
+/// `stamp` and, for a record whose every op we hold, a fold is left this tick; else its
+/// last check, or `None` (waits).
 #[allow(clippy::too_many_arguments)]
-fn record_check(
+fn record_check<'a>(
     desk: &mut WitnessDesk,
-    state: &ServerState,
-    trial: &mut Option<ServerState>,
+    state: &'a ServerState,
+    tick: &mut RecordTick<'a>,
     rec: &str,
     ids: &[String],
     stamp: u64,
-    budget: &mut usize,
     now_ms: i64,
 ) -> Option<super::witness::RecordVerdict> {
     use super::witness::RecordVerdict as V;
     let last = desk.record_check(&state.server_id, rec).cloned();
-    if last.as_ref().is_some_and(|c| c.stamp == stamp) || *budget < ids.len() {
+    if last.as_ref().is_some_and(|c| c.stamp == stamp) {
         return last.map(|c| c.verdict);
     }
-    *budget -= ids.len();
-    let verdict = match state.record_ops(ids) {
+    let held = tick.index.get_or_insert_with(|| state.held_index());
+    if ids.iter().all(|id| held.contains_key(id)) {
+        if tick.folds == 0 {
+            return last.map(|c| c.verdict);
+        }
+        tick.folds -= 1;
+    }
+    let verdict = match state.record_ops_in(ids, held) {
         Ok(ops) => match ops.iter().map(|o| o.hlc.clone()).max() {
             Some(hlc) => {
                 let set: std::collections::BTreeSet<[u8; 32]> = ops.iter().map(CrdtOp::content_hash).collect();
-                let members = trial.get_or_insert_with(|| state.clone()).record_members(&set);
+                let members = tick.trial.get_or_insert_with(|| state.clone()).record_members(&set);
                 let f = CpFacts { generation: set.len() as u64, hlc, lineage: Default::default(), members: std::sync::Arc::new(members) };
                 V::Facts(f, std::sync::Arc::new(set))
             }
@@ -393,12 +416,13 @@ fn record_check(
     Some(verdict)
 }
 
-/// The [`NAMED_MAX`] smallest member identities the checked contents name, sorted,
-/// without collecting every member a large state lists.
-fn first_named(facts: &HashMap<String, CpFacts>) -> Vec<String> {
+/// The [`NAMED_MAX`] smallest member identities the checked contents name that are
+/// `wanted` (online, not counted yet), sorted, without collecting every member a large
+/// state lists. Filtered before the cut, so names nobody can ask never crowd out one we can.
+fn first_named(facts: &HashMap<String, CpFacts>, wanted: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut named: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for m in facts.values().flat_map(|f| f.members.iter()) {
-        if named.len() < NAMED_MAX || named.last().is_some_and(|l| m.as_str() < *l) {
+        if (named.len() < NAMED_MAX || named.last().is_some_and(|l| m.as_str() < *l)) && !named.contains(m.as_str()) && wanted(m) {
             named.insert(m);
             if named.len() > NAMED_MAX {
                 named.pop_last();
@@ -409,8 +433,9 @@ fn first_named(facts: &HashMap<String, CpFacts>) -> Vec<String> {
 }
 
 /// The verdict of every kept record a taken witness names, checking those whose last
-/// check is older than `stamp` within `budget` ops: unchecked first, then the oldest.
-fn check_records(desk: &mut WitnessDesk, state: &ServerState, stamp: u64, budget: usize, now_ms: i64) -> HashMap<String, super::witness::RecordVerdict> {
+/// check is older than `stamp`, at most `folds` of them folded: never checked first (the
+/// fewest ids first), then the oldest check.
+fn check_records(desk: &mut WitnessDesk, state: &ServerState, stamp: u64, folds: usize, now_ms: i64) -> HashMap<String, super::witness::RecordVerdict> {
     let sid = &state.server_id;
     let mut recs: Vec<(String, Vec<String>)> = Vec::new();
     for t in desk.taken(sid) {
@@ -421,15 +446,15 @@ fn check_records(desk: &mut WitnessDesk, state: &ServerState, stamp: u64, budget
             recs.push((t.witness.rec.clone(), ids.to_vec()));
         }
     }
-    recs.sort_by_key(|(r, _)| match desk.record_check(sid, r) {
-        None => (0, 0),
-        Some(c) if c.stamp != stamp => (1, c.at_ms),
-        Some(_) => (2, 0),
+    recs.sort_by_key(|(r, ids)| match desk.record_check(sid, r) {
+        None => (0, ids.len(), 0),
+        Some(c) if c.stamp != stamp => (1, 0, c.at_ms),
+        Some(_) => (2, 0, 0),
     });
-    let (mut budget, mut trial) = (budget, None);
+    let mut tick = RecordTick::new(folds);
     let mut verdicts = HashMap::new();
     for (rec, ids) in recs {
-        if let Some(v) = record_check(desk, state, &mut trial, &rec, &ids, stamp, &mut budget, now_ms) {
+        if let Some(v) = record_check(desk, state, &mut tick, &rec, &ids, stamp, now_ms) {
             verdicts.insert(rec, v);
         }
     }
@@ -437,11 +462,21 @@ fn check_records(desk: &mut WitnessDesk, state: &ServerState, stamp: u64, budget
 }
 
 /// Judge `server_id` again over what arrived (steps 1 to 6) and return the identities
-/// the checked contents name, for the next asks.
-fn rejudge(desk: &mut WitnessDesk, state: &ServerState, store: &MessageStore, db_path: &str, contacts: &std::collections::HashSet<String>, me: &str, now_ms: i64) -> Vec<String> {
+/// the checked contents name that are `online`, for the next asks.
+#[allow(clippy::too_many_arguments)]
+fn rejudge(
+    desk: &mut WitnessDesk,
+    state: &ServerState,
+    store: &MessageStore,
+    db_path: &str,
+    contacts: &std::collections::HashSet<String>,
+    online: &dyn Fn(&str) -> bool,
+    me: &str,
+    now_ms: i64,
+) -> Vec<String> {
     use super::witness::RecordVerdict as V;
     let sid = state.server_id.clone();
-    let verdicts = check_records(desk, state, state_stamp(state), RECORD_OPS_PER_TICK, now_ms);
+    let verdicts = check_records(desk, state, state_stamp(state), RECORD_FOLDS_PER_TICK, now_ms);
     let mut seen = Vec::new();
     for super::witness::Taken { witness: w, received_ms: at, .. } in desk.taken(&sid) {
         let Some(identity) = super::server_rosters::place(store, db_path, state, &w.by) else { continue };
@@ -473,8 +508,8 @@ fn rejudge(desk: &mut WitnessDesk, state: &ServerState, store: &MessageStore, db
     let held = desk.held(&sid);
     let facts = checked_contents(state, &seen, &held, &records, &|m| contacts.contains(m), me);
     let checked = held.keys().filter(|cp| facts.contains_key(*cp)).cloned().collect();
-    let named = first_named(&facts);
     let judged = super::witness::judge(&seen, &facts, &|m| desk.listed(&sid, m));
+    let named = first_named(&facts, &|m| online(m) && !judged.counted.contains(m));
     desk.update(&sid, judged, now_ms);
     desk.keep_contents(&sid, checked);
     named
@@ -521,6 +556,8 @@ pub(crate) fn tick(
         return;
     }
     let contacts = super::union_list::contacts(&store);
+    // Identities with a device online now, read once for every restore's named asks.
+    let online: std::collections::HashSet<String> = ws_room_peers.values().flatten().map(|p| super::resolver::resolve(p)).collect();
     for sid in restoring {
         let Some(state) = server_states.get(&sid) else { continue };
         // A lost removal's restore may know no member to ask: the members our state
@@ -532,7 +569,7 @@ pub(crate) fn tick(
             let members = crdt_resync.union.sources(&sid, &|m| contacts.contains(m), local_master);
             crdt_resync.witness.note_members(&sid, members);
         }
-        let named = rejudge(&mut crdt_resync.witness, state, &store, db_path, &contacts, local_master, now_ms);
+        let named = rejudge(&mut crdt_resync.witness, state, &store, db_path, &contacts, &|m| online.contains(m), local_master, now_ms);
         keep_witnesses(&mut crdt_resync.witness, &store, &sid);
         if let Some((choice, started, round_at)) = crdt_resync.witness.chosen_round(&sid) {
             let heard = crdt_resync.op_sync.ended_since(&sid, round_at).iter().filter(|d| !super::resolver::same_identity(d, local_master)).count();
@@ -1022,13 +1059,13 @@ mod tests {
             desk.receive(&dev, w, None, r.clone(), None, 2_000 + k as i64);
         }
         let at = |d: &WitnessDesk, k: usize| d.record_check(&sid, &recs[k].0).map(|c| c.at_ms);
-        let v = check_records(&mut desk, &m, 1, 10, 100);
+        let v = check_records(&mut desk, &m, 1, 2, 100);
         assert_eq!(v.len(), 2, "past the budget a record was checked, or within it one was not");
         assert!(v.values().all(|v| matches!(v, super::super::witness::RecordVerdict::Facts(..))), "precondition: the records check");
-        let v = check_records(&mut desk, &m, 1, 10, 200);
+        let v = check_records(&mut desk, &m, 1, 2, 200);
         assert_eq!(v.len(), 3, "the waiting record was not checked on the next tick");
         assert_eq!((at(&desk, 0), at(&desk, 1), at(&desk, 2)), (Some(100), Some(100), Some(200)), "a check ran again with our replica unchanged");
-        check_records(&mut desk, &m, 2, 10, 300);
+        check_records(&mut desk, &m, 2, 2, 300);
         assert_eq!((at(&desk, 0), at(&desk, 1), at(&desk, 2)), (Some(300), Some(300), Some(200)), "after a change the oldest checks did not run first");
     }
 
@@ -1044,7 +1081,10 @@ mod tests {
         };
         let all: Vec<String> = (0..3 * NAMED_MAX).map(|i| format!("m{i:04}")).collect();
         let facts: HashMap<String, CpFacts> = [("a".to_string(), f(&all[NAMED_MAX..])), ("b".to_string(), f(&all[..2 * NAMED_MAX]))].into();
-        assert_eq!(first_named(&facts), all[..NAMED_MAX].to_vec());
+        assert_eq!(first_named(&facts, &|_| true), all[..NAMED_MAX].to_vec());
+        // Names nobody can ask (offline, or counted already) never take a place in the cut.
+        let wanted = |m: &str| m >= all[NAMED_MAX].as_str();
+        assert_eq!(first_named(&facts, &wanted), all[NAMED_MAX..2 * NAMED_MAX].to_vec(), "unwanted names crowded out the ones we can ask");
     }
 
     /// A held content checked under another owner than our replica's anchor owner now, or
@@ -1104,15 +1144,15 @@ mod tests {
         let mut desk = WitnessDesk::default();
         let stamp = state_stamp(&m);
         let t0 = std::time::Instant::now();
-        let (mut budget, mut trial) = (RECORD_OPS_PER_TICK, None);
-        let checked_in_a_tick = recs.iter().filter(|(r, ids)| record_check(&mut desk, &m, &mut trial, r, ids, stamp, &mut budget, 1).is_some()).count();
+        let mut tick = RecordTick::new(RECORD_FOLDS_PER_TICK);
+        let checked_in_a_tick = recs.iter().filter(|(r, ids)| record_check(&mut desk, &m, &mut tick, r, ids, stamp, 1).is_some()).count();
         let tick_ms = t0.elapsed().as_millis();
         let t1 = std::time::Instant::now();
-        let (mut budget, mut trial) = (usize::MAX, None);
+        let mut tick = RecordTick::new(usize::MAX);
         let mut records: HashMap<String, (CpFacts, RecordIds)> = HashMap::new();
         let mut seen = Vec::new();
         for (k, (rec, ids)) in recs.iter().enumerate() {
-            if let Some(super::super::witness::RecordVerdict::Facts(f, set)) = record_check(&mut desk, &m, &mut trial, rec, ids, stamp, &mut budget, 1) {
+            if let Some(super::super::witness::RecordVerdict::Facts(f, set)) = record_check(&mut desk, &m, &mut tick, rec, ids, stamp, 1) {
                 records.insert(rec.clone(), (f, set));
             }
             seen.push(Seen { identity: crate::crdt::testkeys::keys_n(7_000 + k as u32).1, cp: rec.clone(), folded_age_ms: 0, received_ms: 1 });
@@ -1207,3 +1247,7 @@ mod tests {
         assert!(!views.contains_key("between"), "a server first held after T was settled from our records");
     }
 }
+
+#[cfg(test)]
+#[path = "restore_flow_review4_tests.rs"]
+mod review4_tests;

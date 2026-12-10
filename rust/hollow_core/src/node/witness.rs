@@ -536,14 +536,27 @@ impl WitnessDesk {
     }
 
     /// Keep a witness that passed the receipt checks: one per witness device, at most
-    /// [`TAKEN_PER_SERVER`] per server and [`TAKEN_SERVERS`] servers. A content or record
-    /// no asked identity is charged with any more stops being held.
+    /// [`super::retire_round::ASKED`] per asked identity (its OLDEST gives way, so the
+    /// devices puppets bring each round never fill the book against a later honest
+    /// member; HOL-SEC-288 review 4), [`TAKEN_PER_SERVER`] per server and [`TAKEN_SERVERS`]
+    /// servers. A content or record no asked identity is charged with any more stops being held.
     fn take(&mut self, witness: CpWitness, ids: Vec<String>, asked: Asked, received_ms: i64) -> bool {
         if self.taken.len() >= TAKEN_SERVERS && !self.taken.contains_key(&witness.server) {
             return false;
         }
         let list = self.taken.entry(witness.server.clone()).or_default();
         list.retain(|t| t.witness.by != witness.by);
+        let who = if asked.identity.is_empty() { witness.by.clone() } else { asked.identity.clone() };
+        let theirs = || list.iter().enumerate().filter(|(_, t)| taken_identity(t) == who);
+        if theirs().count() >= retire_round_asked() {
+            let oldest = theirs().min_by(|(_, a), (_, b)| (a.received_ms, &a.witness.by).cmp(&(b.received_ms, &b.witness.by))).map(|(i, t)| (i, t.received_ms));
+            match oldest {
+                Some((i, at)) if at <= received_ms => {
+                    list.remove(i);
+                }
+                _ => return false,
+            }
+        }
         if list.len() >= TAKEN_PER_SERVER {
             return false;
         }
@@ -557,22 +570,26 @@ impl WitnessDesk {
         true
     }
 
-    /// What each asked identity is charged with in `server`: the content or record id its
-    /// NEWEST taken answer names (a record wins over a content, as `rejudge` reads it; ""
-    /// = none, which names nothing held). One per identity, so its other devices add nothing and an identity can
-    /// keep at most one thing held. A device asked for no identity stands for itself.
+    /// What each asked identity is charged with in `server`: the content or record id of
+    /// its taken answer THAT NAMES ONE folded longest ago (then the newest received; a
+    /// record wins over a content, as `rejudge` reads it). One per identity, so an identity
+    /// keeps at most one thing held. A "none" charges nothing and never releases what a
+    /// sibling device named, and of devices that disagree the oldest stands, as step 1
+    /// takes it (HOL-SEC-288 review 4). A device asked for no identity stands for itself.
     fn charges(&self, server: &str) -> HashMap<&str, &str> {
-        let mut newest: HashMap<&str, &Taken> = HashMap::new();
-        for t in self.taken.get(server).into_iter().flatten() {
-            let who = if t.asked.identity.is_empty() { t.witness.by.as_str() } else { t.asked.identity.as_str() };
-            match newest.get(who) {
-                Some(n) if (n.received_ms, n.witness.by.as_str()) >= (t.received_ms, t.witness.by.as_str()) => {}
+        // An unknown first fold (-1) was held since before the witness kept fold times.
+        let rank = |t: &Taken| (if t.witness.folded_age_ms < 0 { i64::MAX } else { t.witness.folded_age_ms }, t.received_ms);
+        let mut best: HashMap<&str, &Taken> = HashMap::new();
+        for t in self.taken.get(server).into_iter().flatten().filter(|t| !(t.witness.rec.is_empty() && t.witness.cp.is_empty())) {
+            let who = taken_identity(t);
+            match best.get(who) {
+                Some(n) if (rank(n), n.witness.by.as_str()) >= (rank(t), t.witness.by.as_str()) => {}
                 _ => {
-                    newest.insert(who, t);
+                    best.insert(who, t);
                 }
             }
         }
-        newest
+        best
             .into_iter()
             .map(|(who, t)| (who, if t.witness.rec.is_empty() { t.witness.cp.as_str() } else { t.witness.rec.as_str() }))
             .collect()
@@ -833,6 +850,19 @@ impl WitnessDesk {
         self.record_checks.get(server_id)?.get(rec)
     }
 
+    /// Whether a taken answer of `server_id` names a kept record never checked yet.
+    fn record_unchecked(&self, server_id: &str) -> bool {
+        let Some(kept) = self.records.get(server_id) else { return false };
+        self.taken.get(server_id).into_iter().flatten().any(|t| kept.contains_key(&t.witness.rec) && self.record_check(server_id, &t.witness.rec).is_none())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ask_identity_for_test(&mut self, nonce: &str, identity: &str) {
+        if let Some(a) = self.asked.get_mut(nonce) {
+            a.identity = identity.to_string();
+        }
+    }
+
     /// Note a check of `rec`, while it is kept.
     pub(crate) fn note_record_check(&mut self, server_id: &str, rec: &str, checked: RecordChecked) {
         if self.records.get(server_id).is_some_and(|k| k.contains_key(rec)) {
@@ -993,7 +1023,9 @@ impl WitnessDesk {
         let counted = &rec.judged.counted;
         let all_answered = rec.asked.keys().all(|m| counted.contains(m));
         let settled = rec.pick_since.is_some_and(|p| now_ms.saturating_sub(p.max(rec.grew_at.unwrap_or(p))) >= WAIT_MS);
-        if !(all_answered || settled || now_ms.saturating_sub(first) >= WAIT_MAX_MS) {
+        // Fail closed: a witness whose record was never checked counts for nothing yet,
+        // so no judgment without it ends the wait (HOL-SEC-288 review 4).
+        if self.record_unchecked(server_id) || !(all_answered || settled || now_ms.saturating_sub(first) >= WAIT_MAX_MS) {
             return Some(if counted.is_empty() { Stage::Checking } else { Stage::Waiting });
         }
         Some(if counted.is_empty() {
@@ -1109,6 +1141,11 @@ impl WitnessDesk {
 
 fn retire_round_asked() -> usize {
     super::retire_round::ASKED
+}
+
+/// The asked identity a taken answer is charged to (a device asked for none: itself).
+fn taken_identity(t: &Taken) -> &str {
+    if t.asked.identity.is_empty() { t.witness.by.as_str() } else { t.asked.identity.as_str() }
 }
 
 /// What the judgment needs of a checked checkpoint content (section 8.4 step 2).
@@ -2041,15 +2078,15 @@ pub(crate) mod tests {
         name(&mut d, &small, "b", Some(small_op.clone()));
         assert_eq!(held(&d), vec![small.clone()], "past the byte budget the heavier of two shares stays");
 
-        // An identity is charged only what its newest answer names: its older devices'
-        // contents stop being held, and a device naming none frees what it named.
+        // An identity is charged one content (folded equally long ago: the newest answer's),
+        // its other devices' contents stop being held, and a device naming none frees nothing.
         let mut d = desk_with((CONTENTS_MAX, CONTENT_BYTES_MAX));
         name(&mut d, &small, "a", Some(small_op));
         assert_eq!(held(&d), vec![small.clone()], "precondition");
         name(&mut d, &large, "a", Some(large_op));
         assert_eq!(held(&d), vec![large.clone()], "an identity kept two contents held");
         name(&mut d, "", "a", None);
-        assert!(held(&d).is_empty(), "a witness naming nothing kept a content held");
+        assert_eq!(held(&d), vec![large.clone()], "a sibling's none released what another device named");
     }
 
     /// Each asked identity holds its own record, past the old cap of 16: 20 puppet
@@ -2076,8 +2113,8 @@ pub(crate) mod tests {
         assert_eq!(kept, who.len(), "an asked identity's record was left out");
     }
 
-    /// A record an identity's newer answer no longer names is never kept, in whatever
-    /// order a restart takes the answers back.
+    /// A record an identity's newer answer (folded as long ago) moved its charge off is
+    /// never kept, in whatever order a restart takes the answers back; a "none" moves nothing.
     #[test]
     fn a_record_an_identitys_newer_answer_dropped_is_not_kept_after_a_restart() {
         let us = keys(31).1;
@@ -2087,7 +2124,7 @@ pub(crate) mod tests {
         let rec = crate::crdt::record::record_id(sid, &ids);
         let mut d = WitnessDesk::default();
         d.recover(sid, KEPT_T);
-        let mut answer = |d: &mut WitnessDesk, n: u32, rec: &str, ids: Vec<String>| {
+        let answer = |d: &mut WitnessDesk, n: u32, rec: &str, ids: Vec<String>| {
             let (kp, dev, _) = crate::crdt::testkeys::keys_n(1_200 + n);
             let nonce = format!("x{n}");
             assert!(d.asked(&us, &dev, sid, &nonce, t_age_ms, NOW));
@@ -2098,14 +2135,19 @@ pub(crate) mod tests {
         answer(&mut d, 1, &rec, ids.clone());
         assert!(d.record_ids(sid, &rec).is_some(), "precondition: the record is kept");
         answer(&mut d, 2, "", Vec::new());
+        assert!(d.record_ids(sid, &rec).is_some(), "a sibling's none dropped the record");
+        let ids2 = vec!["c".repeat(64), "d".repeat(64)];
+        let rec2 = crate::crdt::record::record_id(sid, &ids2);
+        answer(&mut d, 3, &rec2, ids2.clone());
         assert!(d.record_ids(sid, &rec).is_none(), "a record the identity's newer answer dropped is still kept");
         let mut row = kept_row(&d, sid);
         row.answers.reverse();
         let mut back = WitnessDesk::default();
         back.recover(sid, KEPT_T);
-        assert!(back.restore_kept(sid, &us, row, vec![(rec.clone(), ids)], Vec::new(), None, NOW + 60_000));
-        assert_eq!(back.taken(sid).len(), 2, "precondition: both answers came back");
+        assert!(back.restore_kept(sid, &us, row, vec![(rec.clone(), ids), (rec2.clone(), ids2)], Vec::new(), None, NOW + 60_000));
+        assert_eq!(back.taken(sid).len(), 3, "precondition: every answer came back");
         assert!(back.record_ids(sid, &rec).is_none(), "the older answer's record was kept after a restart");
+        assert!(back.record_ids(sid, &rec2).is_some(), "the charged record was not kept after a restart");
     }
 
     /// Whether a content's namers include a member a contact or a friend's entry lists.
