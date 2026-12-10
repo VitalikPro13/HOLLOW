@@ -1,5 +1,11 @@
 [
   {
+    "id": "2026-12-10-v0150",
+    "date": "December 10, 2026",
+    "title": "v0.15 - Faster History, Input Threshold & Middle-Button Scrolling",
+    "body": "Bad code is when you write the logic to load messages from oldest to newest instead of newest to oldest. Well, that's how it worked in all text channels. Now it doesn't! Optimization is key (and so is a better optimized brain, for me too). Anyway, the iOS upload to the App Store is a bit delayed because of some technical issues, but I'll get it fixed as soon as possible!"
+  },
+  {
     "id": "2026-12-05-v0144",
     "date": "December 5, 2026",
     "title": "v0.14.4 - IP Privacy, Share Switching & macOS Audio Devices",

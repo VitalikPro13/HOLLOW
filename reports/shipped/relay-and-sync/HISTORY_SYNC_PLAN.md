@@ -1,6 +1,6 @@
 # History sync for big servers: newest-first join and a per-device history window (0.15)
 
-Status: built for 0.15 on `epic/0.15-history` (T0-T6, T8 and A2 done; T7 waits for STORAGE_NODES phase 2b; A2 results in §9). Area: relay-and-sync. Related: `STORAGE_NODES_PLAN.md` §17 and phase 2b (referenced, not edited), wiki `security_write_gates` §55 and §65, memories `project_local_history_storage`, `project_storage_node_server_answer`, `project_issue90_dm_gap_digest`, `project_restricted_channel_backfill_gate`, finding HOL-SEC-185.
+Status: shipped in 0.15.0 (T0-T6, T8 and A2; A2 results in §9). T7 waits for STORAGE_NODES phase 2b. Area: relay-and-sync. Related: `STORAGE_NODES_PLAN.md` §17 and phase 2b (referenced, not edited), wiki `security_write_gates` §55 and §65, memories `project_local_history_storage`, `project_storage_node_server_answer`, `project_issue90_dm_gap_digest`, `project_restricted_channel_backfill_gate`, finding HOL-SEC-185.
 
 ## 0. Summary
 
