@@ -174,14 +174,16 @@ fn jpeg_header(d: &[u8]) -> bool {
 /// A box header at `i` of one of `kinds` whose size fits the file; a movie's
 /// `mdat` may run past a cut file's end.
 fn known_box(d: &[u8], i: usize, kinds: &[&[u8; 4]]) -> bool {
-    let Some(kind) = d.get(i + 4..i + 8) else { return false };
+    let Some(kind) = i.checked_add(8).and_then(|end| d.get(end - 4..end)) else { return false };
     if !kinds.iter().any(|k| &k[..] == kind) {
         return false;
     }
+    // A size the sum would wrap past is no box: it never fits.
+    let fits = |n: u64| kind == b"mdat" || (i as u64).checked_add(n).is_some_and(|end| end <= d.len() as u64);
     match be32(d, i) {
         Ok(0) => true,
-        Ok(1) => be_sized(d, i + 8, 8).is_ok_and(|n| n >= 16 && (kind == b"mdat" || i as u64 + n <= d.len() as u64)),
-        Ok(n) => n >= 8 && (kind == b"mdat" || i + n as usize <= d.len()),
+        Ok(1) => be_sized(d, i + 8, 8).is_ok_and(|n| n >= 16 && fits(n)),
+        Ok(n) => n >= 8 && fits(u64::from(n)),
         Err(_) => false,
     }
 }
@@ -251,7 +253,7 @@ fn raf_preview(d: &[u8]) -> bool {
 /// A Canon CRW heap whose last word places its directory inside it.
 fn crw_directory(d: &[u8]) -> bool {
     let Some(last) = d.len().checked_sub(4) else { return false };
-    le32(d, last).is_ok_and(|off| 26usize.checked_add(off as usize).is_some_and(|dir| dir + 2 <= last))
+    le32(d, last).is_ok_and(|off| 26usize.checked_add(off as usize).and_then(|dir| dir.checked_add(2)).is_some_and(|end| end <= last))
 }
 
 /// A Sigma X3F version: major 2 to 5, minor under 10.
@@ -397,26 +399,26 @@ pub(crate) fn strip_image(data: Vec<u8>) -> Result<Vec<u8>, String> {
 
 // ── byte helpers ────────────────────────────────────────────────────────────
 
+/// The `n` bytes at `i`, where `i` may be an offset the file chose.
+fn bytes_at(d: &[u8], i: usize, n: usize) -> Result<&[u8], String> {
+    i.checked_add(n).and_then(|end| d.get(i..end)).ok_or_else(|| "truncated".into())
+}
+
 fn be16(d: &[u8], i: usize) -> Result<u16, String> {
-    d.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]])).ok_or_else(|| "truncated".into())
+    bytes_at(d, i, 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
 }
 
 fn be32(d: &[u8], i: usize) -> Result<u32, String> {
-    d.get(i..i + 4)
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| "truncated".into())
+    bytes_at(d, i, 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn le32(d: &[u8], i: usize) -> Result<u32, String> {
-    d.get(i..i + 4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| "truncated".into())
+    bytes_at(d, i, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// A big-endian unsigned field of 0, 4 or 8 bytes, as `iloc` sizes them.
 fn be_sized(d: &[u8], i: usize, n: usize) -> Result<u64, String> {
-    let b = d.get(i..i + n).ok_or("truncated")?;
-    Ok(b.iter().fold(0u64, |v, x| (v << 8) | *x as u64))
+    Ok(bytes_at(d, i, n)?.iter().fold(0u64, |v, x| (v << 8) | *x as u64))
 }
 
 fn zero(d: &mut [u8], r: Range<usize>) -> Result<(), String> {
@@ -879,7 +881,7 @@ fn fragment_runs(
                 let size_at = q + if tflags & 0x100 != 0 { 4 } else { 0 };
                 let mut sum = 0u64;
                 for k in 0..count {
-                    sum += u64::from(be32(m, size_at + k * record)?);
+                    sum = sum.checked_add(u64::from(be32(m, size_at + k * record)?)).ok_or("run past the file")?;
                 }
                 Some(sum)
             } else {
@@ -1606,15 +1608,9 @@ fn exif_orientation(tiff: &[u8]) -> Option<u16> {
         b"MM" => false,
         _ => return None,
     };
-    let rd16 = |o: usize| {
-        tiff.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
-    };
-    let rd32 = |o: usize| {
-        tiff.get(o..o + 4).map(|b| {
-            let a = [b[0], b[1], b[2], b[3]];
-            if le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }
-        })
-    };
+    let t = Tiff { d: tiff, le };
+    let rd16 = |o: usize| t.u16(o).ok();
+    let rd32 = |o: usize| t.u32(o).ok();
     if rd16(2)? != 42 {
         return None;
     }
@@ -2704,7 +2700,8 @@ fn strip_psd(d: &[u8]) -> Result<Vec<u8>, String> {
         _ => return Err("an unknown Photoshop version".into()),
     };
     let res_at = 30usize.checked_add(be32(d, 26)? as usize).ok_or("truncated")?;
-    let res_end = (res_at + 4).checked_add(be32(d, res_at)? as usize).filter(|e| *e <= d.len()).ok_or("resources overrun the file")?;
+    let res_len = be32(d, res_at)? as usize;
+    let res_end = res_at.checked_add(4).and_then(|a| a.checked_add(res_len)).filter(|e| *e <= d.len()).ok_or("resources overrun the file")?;
     let mut kept = Vec::new();
     let mut i = res_at + 4;
     while i < res_end {
@@ -6981,3 +6978,85 @@ pub(crate) mod hol278 {
     }
 }
 
+
+/// Offsets and sizes a file chooses never wrap a sum: a box or field that
+/// would reach past the end of memory is no box, and the file is judged as
+/// damage.
+#[cfg(test)]
+mod offset_sums {
+    use super::*;
+
+    /// An `ftyp`, a `moov` claiming `size` bytes in a 64-bit size field, then
+    /// a sound track's handler where a damaged movie's scan finds it.
+    fn ftyp_then_huge_box(size: u64) -> Vec<u8> {
+        let mut d = 16u32.to_be_bytes().to_vec();
+        d.extend_from_slice(b"ftypisom\0\0\0\0");
+        d.extend_from_slice(&1u32.to_be_bytes());
+        d.extend_from_slice(b"moov");
+        d.extend_from_slice(&size.to_be_bytes());
+        d.extend_from_slice(b"hdlr\0\0\0\0\0\0\0\0soun");
+        d
+    }
+
+    #[test]
+    fn a_box_with_a_64_bit_size_past_u64_is_not_known() {
+        let len = ftyp_then_huge_box(0).len() as u64;
+        // The first three wrapped the old `i + n` to under the file's length.
+        for size in [u64::MAX, u64::MAX - 7, u64::MAX - 15, 1 << 63] {
+            let d = ftyp_then_huge_box(size);
+            assert!(!known_box(&d, 16, AFTER_FTYP), "{size:#x}: a box past the file is no box");
+            assert_eq!(content_of(&d), None, "{size:#x}: no format claims these bytes");
+            assert_eq!(strip_for_send("bin", d.clone()).as_deref(), Ok(d.as_slice()), "{size:#x}: a file keeps its bytes");
+            for ext in ["jpg", "mp4"] {
+                assert!(strip_for_send(ext, d.clone()).is_err(), "{size:#x} .{ext}: refused under a media name");
+            }
+            // A QuickTime movie without `ftyp` reads its second box the same way.
+            let mut qt = 8u32.to_be_bytes().to_vec();
+            qt.extend_from_slice(b"wide");
+            qt.extend_from_slice(&d[16..]);
+            assert!(!known_box(&qt, 8, QUICKTIME_FIRST) && !known_box(&qt, 8, AFTER_FTYP), "{size:#x}: QuickTime");
+            assert_eq!(content_of(&qt), None, "{size:#x}: QuickTime");
+        }
+        // What fits is still a box, and a movie's `mdat` may still run on.
+        let fits = ftyp_then_huge_box(len - 16);
+        assert!(known_box(&fits, 16, AFTER_FTYP));
+        let mut mdat = ftyp_then_huge_box(u64::MAX);
+        mdat[20..24].copy_from_slice(b"mdat");
+        assert!(known_box(&mdat, 16, AFTER_FTYP));
+    }
+
+    #[test]
+    fn a_read_at_the_end_of_the_address_space_is_truncated() {
+        let d = ftyp_then_huge_box(64);
+        for back in 0..=16 {
+            let i = usize::MAX - back;
+            assert!(!known_box(&d, i, AFTER_FTYP), "known_box at MAX-{back}");
+            assert!(be16(&d, i).is_err() && be32(&d, i).is_err() && le32(&d, i).is_err(), "MAX-{back}");
+            assert!(be_sized(&d, i, 8).is_err(), "be_sized at MAX-{back}");
+        }
+    }
+
+    /// Offsets read as 32 bits sum past `usize` only on a 32-bit build (the
+    /// arm32 Android library): there each must read as damage too.
+    #[test]
+    fn a_32_bit_offset_at_its_limit_reads_as_damage() {
+        for off in [u32::MAX, u32::MAX - 1, u32::MAX - 3, u32::MAX - 26, u32::MAX - 27, u32::MAX - 29] {
+            // An Exif IFD at the top of the range holds no orientation.
+            let mut tiff = b"MM\0\x2A".to_vec();
+            tiff.extend_from_slice(&off.to_be_bytes());
+            tiff.extend_from_slice(&[0; 16]);
+            assert_eq!(exif_orientation(&tiff), None, "Exif IFD at {off:#x}");
+            // A CRW heap whose directory would end past the end of memory.
+            let mut crw = b"II\x1a\0\0\0HEAPCCDR".to_vec();
+            crw.extend_from_slice(&[0; 32]);
+            crw.extend_from_slice(&off.to_le_bytes());
+            assert!(!crw_directory(&crw), "CRW directory at {off:#x}");
+            assert_eq!(strip_for_send("bin", crw.clone()).as_deref(), Ok(crw.as_slice()), "CRW at {off:#x}");
+            // A Photoshop file whose resources start there.
+            let mut psd = b"8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x10\0\0\0\x10\0\x08\0\x03".to_vec();
+            psd.extend_from_slice(&off.to_be_bytes());
+            psd.extend_from_slice(&[0; 16]);
+            assert!(strip_psd(&psd).is_err(), "PSD resources at {off:#x}");
+        }
+    }
+}
