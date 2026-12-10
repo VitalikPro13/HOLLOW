@@ -100,6 +100,45 @@ pub(crate) fn note_lost_restore(store: &MessageStore, state: &ServerState, local
     }
 }
 
+/// `app_settings` prefix of what a restart keeps of a restore (`WitnessDesk::kept`):
+/// members answer one asking device once per 10 minutes, so answers held only in RAM
+/// would leave a restarted restore at "Checking" that long. This device's own row, never
+/// in a copy; deleted when the restore settles or no longer stands.
+pub(crate) const KEPT_WITNESSES: &str = "restore_witness:";
+/// A kept restore larger than this is neither written nor read (its checked contents
+/// are bounded by [`super::witness::CONTENT_BYTES_MAX`], escaped once in the row).
+const KEPT_BYTES_MAX: usize = 2 * super::witness::CONTENT_BYTES_MAX;
+
+/// Write what the desk holds of `server_id` when it changed since the last write.
+pub(crate) fn keep_witnesses(desk: &mut WitnessDesk, store: &MessageStore, server_id: &str) {
+    if !desk.take_dirty(server_id) {
+        return;
+    }
+    let key = format!("{KEPT_WITNESSES}{server_id}");
+    match desk.kept(server_id).and_then(|k| serde_json::to_string(&k).ok()) {
+        Some(json) if json.len() <= KEPT_BYTES_MAX => {
+            let _ = store.save_setting(&key, &json);
+        }
+        Some(_) => {}
+        None => {
+            let _ = store.delete_setting(&key);
+        }
+    }
+}
+
+/// Once per process, after the first registration: each kept restore the desk still
+/// runs from the same T is taken back (every answer checked again, `restore_kept`); the
+/// rest are deleted.
+pub(crate) fn load_kept_witnesses(desk: &mut WitnessDesk, store: &MessageStore, device_id: &str, now_ms: i64) {
+    for (key, json) in store.load_settings_with_prefix(KEPT_WITNESSES).unwrap_or_default() {
+        let Some(sid) = key.strip_prefix(KEPT_WITNESSES) else { continue };
+        let kept = (json.len() <= KEPT_BYTES_MAX).then(|| serde_json::from_str::<super::witness::KeptRestore>(&json).ok()).flatten();
+        if !kept.is_some_and(|k| desk.restore_kept(sid, device_id, k, now_ms)) {
+            let _ = store.delete_setting(&key);
+        }
+    }
+}
+
 /// Mark for restore every server we own that this device first held at or after the T
 /// of our current recovery or of a lost removal (it holds no record from before, so
 /// section 8.3 cannot settle it here) and has not settled yet.
@@ -182,7 +221,7 @@ fn rejudge(desk: &mut WitnessDesk, state: &ServerState, store: &MessageStore, db
     let mut seen = Vec::new();
     let mut contents: HashMap<String, CrdtOp> = HashMap::new();
     let mut records: HashMap<String, Vec<CrdtOp>> = HashMap::new();
-    for (w, content, at) in desk.taken(&sid) {
+    for super::witness::Taken { witness: w, content, received_ms: at, .. } in desk.taken(&sid) {
         let Some(identity) = super::server_rosters::place(store, db_path, state, &w.by) else { continue };
         if identity == me {
             continue;
@@ -245,11 +284,14 @@ pub(crate) fn tick(
         return;
     }
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
+    let device_id = device.peer_id();
     if due {
         register(&mut crdt_resync.witness, server_states, &store, local_master);
+        if crdt_resync.witness.kept_due() {
+            load_kept_witnesses(&mut crdt_resync.witness, &store, &device_id, now_ms);
+        }
     }
     let restoring = crdt_resync.witness.restoring();
-    let device_id = device.peer_id();
     if restoring.is_empty() {
         publish(&crdt_resync.witness, &store, &device_id, now_ms);
         return;
@@ -267,6 +309,7 @@ pub(crate) fn tick(
             crdt_resync.witness.note_members(&sid, members);
         }
         let named = rejudge(&mut crdt_resync.witness, state, &store, db_path, &contacts, local_master, now_ms);
+        keep_witnesses(&mut crdt_resync.witness, &store, &sid);
         if let Some((choice, started, round_at)) = crdt_resync.witness.chosen_round(&sid) {
             let heard = crdt_resync.op_sync.ended_since(&sid, round_at).iter().filter(|d| !super::resolver::same_identity(d, local_master)).count();
             if heard >= super::retire_round::IDENTITIES || now_ms.saturating_sub(started) >= ROUND_WAIT_MS {
@@ -433,6 +476,7 @@ fn settle(
         super::sync_handler::broadcast_op_mls_first(mls, ws_cmd_tx, ws_room_peers, gossip_overlays, event_tx, state, local_master, server_id, op, crypto_store);
     }
     desk.finish(server_id);
+    let _ = store.delete_setting(&format!("{KEPT_WITNESSES}{server_id}"));
     // HOL-SEC-286: the members this settling drops hear it from us.
     crdt_resync.settled.after_settling(server_id, &members_before, state, device, &|m| super::settled_out::roster_devices(store, m));
     let back = super::floor::settled_newcomers(&counted, state, local_master);
@@ -536,11 +580,61 @@ pub(crate) fn snapshot_of(device_id: &str) -> Vec<RestoreSnap> {
     SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).get(device_id).cloned().unwrap_or_default()
 }
 
+/// Harness: drop what a stopped node of `device_id` published. A real restart is a new
+/// process; the harness's keeps this table, so the old node's stage would read as the new one's.
+#[cfg(test)]
+pub(crate) fn forget_for_test(device_id: &str) {
+    SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).remove(device_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::native_identity::NativeKeypair;
     use crate::identity::roster::Roster;
+
+    /// A restore's witnesses survive a restart in its own row, are taken back while the
+    /// server restores from the same T, and the row goes once the restore no longer
+    /// stands there (another T, or no restore) or does not read.
+    #[test]
+    fn kept_witnesses_survive_a_restart_and_a_stale_row_goes() {
+        use super::super::witness::tests::{desk_with_a_taken_witness, KEPT_T};
+        let store = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        let (mut desk, sid, us, ..) = desk_with_a_taken_witness();
+        let key = format!("{KEPT_WITNESSES}{sid}");
+        keep_witnesses(&mut desk, &store, &sid);
+        assert!(store.load_setting(&key).unwrap().is_some(), "the taken witness was not kept");
+        let now = super::super::types::now_ms();
+        let restoring = |t: i64| {
+            let mut d = WitnessDesk::default();
+            d.recover(&sid, t);
+            d
+        };
+
+        let mut back = restoring(KEPT_T);
+        assert!(back.kept_due() && !back.kept_due(), "kept restores load once per desk");
+        load_kept_witnesses(&mut back, &store, &us, now);
+        assert_eq!(back.taken(&sid).len(), 1, "the restart lost the witness");
+        assert!(store.load_setting(&key).unwrap().is_some(), "a row still in use went");
+
+        let mut moved = restoring(KEPT_T + 1);
+        load_kept_witnesses(&mut moved, &store, &us, now);
+        assert!(moved.taken(&sid).is_empty() && store.load_setting(&key).unwrap().is_none(), "a row for another T stayed");
+        keep_again(&mut desk, &store, &sid);
+        load_kept_witnesses(&mut WitnessDesk::default(), &store, &us, now);
+        assert!(store.load_setting(&key).unwrap().is_none(), "a row no restore uses stayed");
+        store.save_setting(&key, "not json").unwrap();
+        load_kept_witnesses(&mut restoring(KEPT_T), &store, &us, now);
+        assert!(store.load_setting(&key).unwrap().is_none(), "an unreadable row stayed");
+    }
+
+    fn keep_again(desk: &mut WitnessDesk, store: &MessageStore, sid: &str) {
+        let contents = desk.taken(sid).iter().filter_map(|t| t.content.clone().map(|op| (t.witness.cp.clone(), op))).collect();
+        desk.keep_contents(sid, HashMap::new());
+        desk.keep_contents(sid, contents);
+        keep_witnesses(desk, store, sid);
+        assert!(store.load_setting(&format!("{KEPT_WITNESSES}{sid}")).unwrap().is_some(), "precondition: kept again");
+    }
 
     /// A "not sure" recovery (T = 0) has each server's T at its oldest restore point
     /// held here, so a server held for a year still settles from our records.

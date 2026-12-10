@@ -76062,7 +76062,9 @@ async fn pr216_a_device_that_held_nothing_before_t_keeps_what_the_lost_device_di
     let settled = |s: &ServerState| s.base.as_ref().is_some_and(|b| b.state.cp_settles.is_some());
     assert!(!j.live_server_state(&server_id).await.is_some_and(|s| settled(&s)), "F settled the server from records that start after T");
 
-    let f = restart_node(&relay, f, m_tag, f_tag).await;
+    // The owner's cut rebuilds the view at once, so the stopped F may already have
+    // published its pick: that goes with it, and only the restarted F's own stage counts.
+    let f = restart_node_with(&relay, f, m_tag, f_tag, |_, _| super::restore_flow::forget_for_test(&f_dev)).await;
     let restore = || super::restore_flow::snapshot_of(&f.device_id).into_iter().find(|s| s.server_id == server_id);
     assert!(
         wait_until(90, async || restore().is_some_and(|r| r.stage == super::witness::Stage::Pick)).await,
@@ -76080,6 +76082,8 @@ async fn pr216_a_device_that_held_nothing_before_t_keeps_what_the_lost_device_di
     );
     assert_eq!(name_at(&j).await.as_deref(), Some("honest"), "what the lost device did before T was undone");
     assert!(wait_until(15, async || f.store().load_setting(&lost_restore).unwrap().is_none()).await, "the restore row outlived the restore");
+    let kept = format!("{}{server_id}", super::restore_flow::KEPT_WITNESSES);
+    assert!(f.store().load_setting(&kept).unwrap().is_none(), "the kept witnesses outlived the restore");
     drop((d1, k));
 }
 

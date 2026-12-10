@@ -6694,6 +6694,7 @@ impl MessageStore {
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
                  DELETE FROM app_settings WHERE key >= 'lost_restore:' AND key < 'lost_restore;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness:' AND key < 'restore_witness;';
                  DELETE FROM app_settings WHERE key = 'welcome_restore';
                  DELETE FROM app_settings WHERE key = 'own_phrase_statement';
                  DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
@@ -6735,6 +6736,7 @@ impl MessageStore {
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
                  DELETE FROM app_settings WHERE key >= 'lost_restore:' AND key < 'lost_restore;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness:' AND key < 'restore_witness;';
                  DELETE FROM app_settings WHERE key = 'welcome_restore';
                  DELETE FROM app_settings WHERE key = 'own_phrase_statement';
                  DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
@@ -11834,9 +11836,11 @@ mod tests {
         store.save_setting("retire_held:dev", "one").unwrap();
         store.save_setting("retire_heldx", "kept").unwrap();
         store.save_setting("settle_owed:lost:dev", "{}").unwrap();
+        store.save_setting("restore_witness:srv", "{}").unwrap();
         store.scrub_device_secrets().unwrap();
         assert_eq!(store.load_setting("retire_held:dev").unwrap(), None);
         assert_eq!(store.load_setting("settle_owed:lost:dev").unwrap(), None, "an owed settling is this device's own work too");
+        assert_eq!(store.load_setting("restore_witness:srv").unwrap(), None, "witness answers to this device's asks are its own");
         assert_eq!(store.load_setting("retire_heldx").unwrap().as_deref(), Some("kept"));
     }
 
@@ -11863,7 +11867,7 @@ mod tests {
         store.save_olm_read_mark("peer", 5).unwrap();
         assert!(store.insert_live_frame_nonce("peer", &[1; 16], i64::MAX, "peer", false).unwrap());
         store.save_mls_identity(b"signer", b"credential", b"storage").unwrap();
-        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
+        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "restore_witness:srv", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
             store.save_setting(key, "x").unwrap();
         }
         store.save_setting("theme", "dark").unwrap();
@@ -11878,7 +11882,7 @@ mod tests {
         assert!(store.load_olm_read_marks().unwrap().is_empty());
         assert!(store.load_live_frame_nonces(0, i64::MAX).unwrap().is_empty());
         assert!(store.load_mls_identity().unwrap().is_none(), "the old device's MLS identity stayed");
-        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
+        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "restore_witness:srv", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
             assert_eq!(store.load_setting(key).unwrap(), None, "{key} stayed");
         }
         assert_eq!(store.image_verdict("h", 1), None);
