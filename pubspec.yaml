@@ -124,7 +124,7 @@ dev_dependencies:
   integration_test:
     sdk: flutter
   # The fleet probe's `mem` op reads its own isolate's heap (leak soaks, #176).
-  vm_service: ^15.0.2
+  vm_service: ^15.4.0
   freezed: ^4.0.3
   build_runner: ^2.17.1
   flutter_launcher_icons: ^0.14.4
