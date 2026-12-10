@@ -96,9 +96,18 @@ live and after a restart.
   so at most one such fold runs a tick (`RECORD_FOLDS_PER_TICK`); a record listing an op we
   do not hold costs only lookups in one held-op index built once a tick and never waits.
   Never-checked records go first, fewest ids first, then the oldest check. A check stands
-  until our replica changes. The restore never leaves its wait, even past the 2-minute
-  bound, while a record a taken answer names was never checked (`WitnessDesk::stage`), so
-  puppet records that answer first cannot get a pick shown before an honest record counts.
+  until our replica changes. The restore does not leave its wait, even past the 2-minute
+  bound, while a record named by an answer that arrived within those 2 minutes was never
+  checked (`WitnessDesk::stage`), so puppet records that answer first cannot get a pick
+  shown before an honest record counts. That hold ends at `RECORD_WAIT_MAX_MS` (the wait
+  plus one 2-second tick per answer the wait can bring, 3 devices of each of 64 asked
+  identities, 504 s, so puppet records arriving in the wait never push an honest one past
+  it); past it, and for an answer that arrived
+  after the wait, a never-checked record still counts for nothing (`restore_flow::seen_of`:
+  no identity counted, no point) until a check of it runs. Each ask takes ONE answer: the
+  first answer to a nonce uses it up, so a device cannot re-answer one ask with a fresh
+  record every tick (review 5: two puppets doing so kept one record unchecked, and the
+  restore waiting, forever).
   The fold still runs on the event loop: one batch tick can carry one fold of the server
   (about 200 ms on a 5,000-op server in a release build). Moving record checks off the
   event loop (`spawn_blocking` on a snapshot) is planned after 0.15.
@@ -106,6 +115,10 @@ live and after a restart.
   name that have a device online and are not counted yet, filtered before the cut. Members
   named by equally many sources are asked in the order of a hash salted per list (random,
   RAM only), never by their id, which is free to grind.
+- Answers per identity: at most 3; its oldest "none" gives way first, else its oldest, and
+  a "none" never takes the place of an answer naming something (it is refused), so later
+  "none" answers from an identity's other devices never release the record or content it
+  named (review 5).
 - Kept rows: each record now lives in its own row (`restore_witness_rec:{sid}:{id}`), written
   once like the content rows, size-checked before it is read and dropped when its ids do
   not recompute its id. Both scrubs clear the new prefix.
@@ -128,7 +141,17 @@ live and after a restart.
   first. Pinned by `review4_residual_puppets_named_by_more_sources_take_every_ask_slot`.
 - Waiting: puppet records naming ops we hold each cost one fold, one a tick, so 64 of them
   hold the restore at "Checking" for about two minutes (64 batch ticks) before any record is
-  judged; the restore waits, it never shows a wrong pick.
+  judged; the restore waits, it never shows a wrong pick. Past `RECORD_WAIT_MAX_MS` it goes
+  on with what was checked: an honest record still unchecked then counts for nothing until
+  its check runs, so the screen may first show the points the checked answers name and
+  follow once it counts (as any witness arriving late).
+- Charge order against step 1 (review 5, planned after 0.15): an identity is charged the
+  answer folded longest ago, while step 1 takes the OLDER POINT by generation. An honest
+  member whose second device holds a thief checkpoint it cannot date (upgraded to 0.14
+  after T, so it answers -1, ranked oldest) is charged the thief point, and its dated X is
+  released when it is the only honest namer. Needs T before 0.14 reached that device and a
+  sole honest namer; not a regression. Pinned (ignored in the default run) by
+  `review5_an_honest_undated_sibling_naming_a_thief_point_drops_x`.
 
 ## Test
 
@@ -172,3 +195,13 @@ answer was refused). Green with the fix round, plus
 `equal_names_rank_by_the_lists_salt_never_by_id`; the ask-slot residual is pinned by
 `review4_residual_puppets_named_by_more_sources_take_every_ask_slot` (the reviewer's
 scenario, which the salt does not change).
+
+Review 5 (hostile review of c18351a1), RED on c18351a1 (`.team/review5/r5_run1.log`):
+`review5_puppets_reanswering_with_fresh_records_hold_the_restore_forever` (two puppets
+re-answering one ask with a fresh record every tick kept the restore waiting on all 200
+ticks, 400 s past the wait) and `review5_three_later_nones_evict_the_identitys_naming_answer`
+(three later "none" answers of one identity evicted its naming answer and dropped X).
+Green with the fix, plus `review5_a_reanswer_to_the_same_ask_is_dropped`,
+`review5_a_record_answered_past_the_wait_never_holds_it`,
+`review5_an_unchecked_record_past_the_bound_counts_for_nothing` and
+`review5_a_none_never_takes_a_naming_answers_place`.

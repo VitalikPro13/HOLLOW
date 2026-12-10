@@ -397,6 +397,11 @@ pub(crate) const NONE_REASK_MS: i64 = 3 * 3600 * 1000;
 pub(crate) const WAIT_MS: i64 = 30_000;
 /// The longest a restore waits for answers after its first ask.
 pub(crate) const WAIT_MAX_MS: i64 = 120_000;
+/// The longest a restore waits past its first ask for records that answered within
+/// [`WAIT_MAX_MS`] to be checked: one fold a 2-s batch tick (`restore_flow::
+/// RECORD_FOLDS_PER_TICK`) for every answer the wait can bring (one per ask: each asked
+/// identity's devices, once), so puppet records never push an honest one past it.
+pub(crate) const RECORD_WAIT_MAX_MS: i64 = WAIT_MAX_MS + (super::retire_round::ASKED * super::union_list::MAX_ASKED) as i64 * 2_000;
 
 fn fresh_nonce() -> Option<String> {
     let mut b = [0u8; 16];
@@ -511,7 +516,8 @@ impl WitnessDesk {
 
     /// A witness answer arrived from `from` for a server we are recovering. Kept only when
     /// it answers an ask of ours (nonce, age, server, our device), comes from the device it
-    /// names and its signature verifies; one per witness device, the newest.
+    /// names and its signature verifies; one per witness device, the newest, and one per
+    /// ask: the first answer to a nonce uses it up.
     /// A witness naming a record carries its content ids, which must recompute its id. The
     /// content it carries is checked against `state`, our replica of the server.
     pub(crate) fn receive(&mut self, from: &str, witness: CpWitness, content: Option<CrdtOp>, ids: Vec<String>, state: Option<&ServerState>, now_ms: i64) {
@@ -519,7 +525,9 @@ impl WitnessDesk {
         if witness.by != from || !answers(&witness.nonce, asked, &self.us, &witness, content.as_ref(), &ids) {
             return;
         }
-        let asked = asked.clone();
+        // Else a device re-answering one ask with a fresh record every tick keeps a record
+        // unchecked for good and the restore waiting (HOL-SEC-288 review 5).
+        let Some(asked) = self.asked.remove(&witness.nonce) else { return };
         let server = witness.server.clone();
         if self.take(witness, ids, asked, now_ms)
             && let (Some(op), Some(state)) = (content, state)
@@ -536,10 +544,11 @@ impl WitnessDesk {
     }
 
     /// Keep a witness that passed the receipt checks: one per witness device, at most
-    /// [`super::retire_round::ASKED`] per asked identity (its OLDEST gives way, so the
-    /// devices puppets bring each round never fill the book against a later honest
-    /// member; HOL-SEC-288 review 4), [`TAKEN_PER_SERVER`] per server and [`TAKEN_SERVERS`]
-    /// servers. A content or record no asked identity is charged with any more stops being held.
+    /// [`super::retire_round::ASKED`] per asked identity (its oldest "none" gives way, else
+    /// its OLDEST, so the devices puppets bring each round never fill the book against a
+    /// later honest member; HOL-SEC-288 review 4; a "none" never takes a naming answer's
+    /// place, review 5), [`TAKEN_PER_SERVER`] per server and [`TAKEN_SERVERS`] servers. A
+    /// content or record no asked identity is charged with any more stops being held.
     fn take(&mut self, witness: CpWitness, ids: Vec<String>, asked: Asked, received_ms: i64) -> bool {
         if self.taken.len() >= TAKEN_SERVERS && !self.taken.contains_key(&witness.server) {
             return false;
@@ -549,8 +558,14 @@ impl WitnessDesk {
         let who = if asked.identity.is_empty() { witness.by.clone() } else { asked.identity.clone() };
         let theirs = || list.iter().enumerate().filter(|(_, t)| taken_identity(t) == who);
         if theirs().count() >= retire_round_asked() {
-            let oldest = theirs().min_by(|(_, a), (_, b)| (a.received_ms, &a.witness.by).cmp(&(b.received_ms, &b.witness.by))).map(|(i, t)| (i, t.received_ms));
-            match oldest {
+            let oldest = |nones: bool| {
+                theirs()
+                    .filter(|(_, t)| names_nothing(&t.witness) == nones)
+                    .min_by(|(_, a), (_, b)| (a.received_ms, &a.witness.by).cmp(&(b.received_ms, &b.witness.by)))
+                    .map(|(i, t)| (i, t.received_ms))
+            };
+            let victim = oldest(true).or_else(|| if names_nothing(&witness) { None } else { oldest(false) });
+            match victim {
                 Some((i, at)) if at <= received_ms => {
                     list.remove(i);
                 }
@@ -580,7 +595,7 @@ impl WitnessDesk {
         // An unknown first fold (-1) was held since before the witness kept fold times.
         let rank = |t: &Taken| (if t.witness.folded_age_ms < 0 { i64::MAX } else { t.witness.folded_age_ms }, t.received_ms);
         let mut best: HashMap<&str, &Taken> = HashMap::new();
-        for t in self.taken.get(server).into_iter().flatten().filter(|t| !(t.witness.rec.is_empty() && t.witness.cp.is_empty())) {
+        for t in self.taken.get(server).into_iter().flatten().filter(|t| !names_nothing(&t.witness)) {
             let who = taken_identity(t);
             match best.get(who) {
                 Some(n) if (rank(n), n.witness.by.as_str()) >= (rank(t), t.witness.by.as_str()) => {}
@@ -850,10 +865,16 @@ impl WitnessDesk {
         self.record_checks.get(server_id)?.get(rec)
     }
 
-    /// Whether a taken answer of `server_id` names a kept record never checked yet.
-    fn record_unchecked(&self, server_id: &str) -> bool {
+    /// Whether an answer of `server_id` that arrived within the wait (from `first`, the
+    /// first ask) names a kept record never checked yet, until [`RECORD_WAIT_MAX_MS`].
+    fn record_unchecked(&self, server_id: &str, first: i64, now_ms: i64) -> bool {
         let Some(kept) = self.records.get(server_id) else { return false };
-        self.taken.get(server_id).into_iter().flatten().any(|t| kept.contains_key(&t.witness.rec) && self.record_check(server_id, &t.witness.rec).is_none())
+        if now_ms.saturating_sub(first) >= RECORD_WAIT_MAX_MS {
+            return false;
+        }
+        self.taken.get(server_id).into_iter().flatten().any(|t| {
+            t.received_ms.saturating_sub(first) < WAIT_MAX_MS && kept.contains_key(&t.witness.rec) && self.record_check(server_id, &t.witness.rec).is_none()
+        })
     }
 
     #[cfg(test)]
@@ -1024,8 +1045,9 @@ impl WitnessDesk {
         let all_answered = rec.asked.keys().all(|m| counted.contains(m));
         let settled = rec.pick_since.is_some_and(|p| now_ms.saturating_sub(p.max(rec.grew_at.unwrap_or(p))) >= WAIT_MS);
         // Fail closed: a witness whose record was never checked counts for nothing yet,
-        // so no judgment without it ends the wait (HOL-SEC-288 review 4).
-        if self.record_unchecked(server_id) || !(all_answered || settled || now_ms.saturating_sub(first) >= WAIT_MAX_MS) {
+        // so no judgment without it ends the wait (HOL-SEC-288 review 4), up to a bound;
+        // past it such a record still counts for nothing (`rejudge`).
+        if self.record_unchecked(server_id, first, now_ms) || !(all_answered || settled || now_ms.saturating_sub(first) >= WAIT_MAX_MS) {
             return Some(if counted.is_empty() { Stage::Checking } else { Stage::Waiting });
         }
         Some(if counted.is_empty() {
@@ -1141,6 +1163,11 @@ impl WitnessDesk {
 
 fn retire_round_asked() -> usize {
     super::retire_round::ASKED
+}
+
+/// Whether a witness names neither a point nor a record ("none").
+fn names_nothing(w: &CpWitness) -> bool {
+    w.rec.is_empty() && w.cp.is_empty()
 }
 
 /// The asked identity a taken answer is charged to (a device asked for none: itself).

@@ -461,6 +461,38 @@ fn check_records(desk: &mut WitnessDesk, state: &ServerState, stamp: u64, folds:
     verdicts
 }
 
+/// The taken witnesses of `sid` as judging reads them, each placed (`place`) at its
+/// identity, ours left out. A record names a point once every op it lists is held here and
+/// checks; one that fails a check names none; one still syncing or never checked counts for
+/// NOTHING, whether or not the wait still holds for it.
+fn seen_of(
+    desk: &WitnessDesk,
+    sid: &str,
+    verdicts: &HashMap<String, super::witness::RecordVerdict>,
+    place: &dyn Fn(&str) -> Option<String>,
+    me: &str,
+) -> Vec<Seen> {
+    use super::witness::RecordVerdict as V;
+    let mut seen = Vec::new();
+    for super::witness::Taken { witness: w, received_ms: at, .. } in desk.taken(sid) {
+        let Some(identity) = place(&w.by) else { continue };
+        if identity == me {
+            continue;
+        }
+        let cp = if w.rec.is_empty() {
+            w.cp.clone()
+        } else {
+            match verdicts.get(&w.rec) {
+                Some(V::Facts(..)) => w.rec.clone(),
+                Some(V::Void) => String::new(),
+                Some(V::NotHeld) | None => continue,
+            }
+        };
+        seen.push(Seen { identity, cp, folded_age_ms: w.folded_age_ms, received_ms: *at });
+    }
+    seen
+}
+
 /// Judge `server_id` again over what arrived (steps 1 to 6) and return the identities
 /// the checked contents name that are `online`, for the next asks.
 #[allow(clippy::too_many_arguments)]
@@ -477,25 +509,7 @@ fn rejudge(
     use super::witness::RecordVerdict as V;
     let sid = state.server_id.clone();
     let verdicts = check_records(desk, state, state_stamp(state), RECORD_FOLDS_PER_TICK, now_ms);
-    let mut seen = Vec::new();
-    for super::witness::Taken { witness: w, received_ms: at, .. } in desk.taken(&sid) {
-        let Some(identity) = super::server_rosters::place(store, db_path, state, &w.by) else { continue };
-        if identity == me {
-            continue;
-        }
-        // A record names a point once every op it lists is held here and checks; one
-        // that fails a check names none, one still syncing waits.
-        let cp = if w.rec.is_empty() {
-            w.cp.clone()
-        } else {
-            match verdicts.get(&w.rec) {
-                Some(V::Facts(..)) => w.rec.clone(),
-                Some(V::Void) => String::new(),
-                Some(V::NotHeld) | None => continue,
-            }
-        };
-        seen.push(Seen { identity, cp, folded_age_ms: w.folded_age_ms, received_ms: *at });
-    }
+    let seen = seen_of(desk, &sid, &verdicts, &|by| super::server_rosters::place(store, db_path, state, by), me);
     let records: HashMap<String, (CpFacts, RecordIds)> = verdicts
         .into_iter()
         .filter_map(|(r, v)| match v {
@@ -1251,3 +1265,7 @@ mod tests {
 #[cfg(test)]
 #[path = "restore_flow_review4_tests.rs"]
 mod review4_tests;
+
+#[cfg(test)]
+#[path = "restore_flow_review5_tests.rs"]
+mod review5_tests;
