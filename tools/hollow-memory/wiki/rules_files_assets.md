@@ -114,8 +114,16 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   every signature in front of the repo's text files); a failed check falls back to the
   by-name answer. An ISO movie is SOUND when every track is `soun`/`text` (damaged: the
   handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its tags and loses
-  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A GIF is never cut
-  (a broken block or junk past `;` refuses), a Motion JPEG keeps every frame, a PSB
+  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A sound walk that FAILS
+  REFUSES (a key list or `meta` that parses to no handler too): the byte scan
+  `names_a_place` (`©xyz`/`loci` headers, any location key) is a second guard, never what
+  lets a file through; a `moov` past the end makes a CUT movie (`known_box`, as `mdat` did;
+  the walk refuses it) and a sound name over unclaimed bytes refuses (not `.aac`); the only cut
+  read as whole is a last `mdat` past the end AFTER a walked `moov`, sent untouched only when
+  the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
+  (a broken block or junk past `;` refuses), a Motion JPEG keeps every frame (a later frame
+  whose walk FAILS ends the stream where the walk stopped, if a kept kind was cut or the next
+  picture starts there; any other failure refuses; unwalked bytes never leave, HOL-SEC-287), a PSB
   cleans like a PSD, a file ending in Insta360's trailer magic refuses. A video
   keeps every byte position (metadata becomes `free`/Void/JUNK padding), so the file id
   and `vthumb.size` still match. A timed GPS track goes with its
@@ -161,7 +169,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   bytes (a received file sent on): it never panics, never recurses or walks a table
   without a bound, holds nothing per sample (HOL-SEC-267..269, 301, 302), never adds
   an offset or size the file chose without a check (a 64-bit box size wrapped `known_box`
-  in release; reads go through `bytes_at`, sums through `checked_add`, and a sum past the
+  in release; a `moov`/`mdat` size is never summed; reads go through `bytes_at`, sums through `checked_add`, and a sum past the
   end of memory is damage, on 32-bit arm too: `offset_sums` tests), and an honest file's output stays byte for byte
   what it was (`strip_answers_as_0_14_did` digests every answer; change it only with
   a reason).
