@@ -107,24 +107,32 @@ pub(crate) fn note_lost_restore(store: &MessageStore, state: &ServerState, local
 pub(crate) const KEPT_WITNESSES: &str = "restore_witness:";
 /// One held content of a restore per row, `{KEPT_CONTENT}{sid}:{content id}`, written once.
 pub(crate) const KEPT_CONTENT: &str = "restore_witness_cp:";
-/// A kept answers row past this is read as stale (answers, asks and records stay far
-/// below it; past it the records are left out, never the answers).
+/// One kept record of a restore per row, `{KEPT_RECORD}{sid}:{record id}` = its content
+/// ids, written once.
+pub(crate) const KEPT_RECORD: &str = "restore_witness_rec:";
+/// A kept answers row past this is read as stale (answers and asks stay far below it).
 const KEPT_ROW_MAX: usize = 16 * 1024 * 1024;
 /// A kept content row past this (one checkpoint op as the wire carries it) is not kept.
 const KEPT_CONTENT_MAX: usize = super::sync_ext::MAX_BASE_OP_BYTES;
+/// A kept record row past this (its most ids as JSON) is not kept.
+const KEPT_RECORD_MAX: usize = crate::crdt::record::RECORD_OPS_MAX * 67 + 2;
 
-fn content_key(server_id: &str, cp: &str) -> String {
-    format!("{KEPT_CONTENT}{server_id}:{cp}")
+fn row_key(prefix: &str, server_id: &str, id: &str) -> String {
+    format!("{prefix}{server_id}:{id}")
 }
 
-/// The content rows of `server_id`: (key, content id, value length).
-fn content_rows(store: &MessageStore, server_id: &str) -> Vec<(String, String, usize)> {
-    let prefix = format!("{KEPT_CONTENT}{server_id}:");
+fn content_key(server_id: &str, cp: &str) -> String {
+    row_key(KEPT_CONTENT, server_id, cp)
+}
+
+/// The rows of one kind (`prefix`) of `server_id`: (key, id, value length).
+fn kept_rows(store: &MessageStore, prefix: &str, server_id: &str) -> Vec<(String, String, usize)> {
+    let prefix = format!("{prefix}{server_id}:");
     let rows = store.setting_sizes_with_prefix(&prefix).unwrap_or_default();
     rows.into_iter()
         .filter_map(|(key, len)| {
-            let cp = key.strip_prefix(&prefix).filter(|cp| crate::crdt::record::hex64(cp))?.to_string();
-            Some((key, cp, len))
+            let id = key.strip_prefix(&prefix).filter(|id| crate::crdt::record::hex64(id))?.to_string();
+            Some((key, id, len))
         })
         .collect()
 }
@@ -132,18 +140,21 @@ fn content_rows(store: &MessageStore, server_id: &str) -> Vec<(String, String, u
 /// Delete everything kept of `server_id`'s restore.
 pub(crate) fn forget_kept(store: &MessageStore, server_id: &str) {
     let _ = store.delete_setting(&format!("{KEPT_WITNESSES}{server_id}"));
-    for (key, _, _) in content_rows(store, server_id) {
-        let _ = store.delete_setting(&key);
+    for prefix in [KEPT_CONTENT, KEPT_RECORD] {
+        for (key, _, _) in kept_rows(store, prefix, server_id) {
+            let _ = store.delete_setting(&key);
+        }
     }
 }
 
-/// Write what changed of `server_id`'s restore: each newly held content once in its own
-/// row, rows of contents no longer held deleted, the answers row when it changed.
+/// Write what changed of `server_id`'s restore: each newly held content and kept record
+/// once in its own row, rows of those no longer held deleted, the answers row when it
+/// changed.
 pub(crate) fn keep_witnesses(desk: &mut WitnessDesk, store: &MessageStore, server_id: &str) {
-    keep_witnesses_within(desk, store, server_id, KEPT_ROW_MAX, KEPT_CONTENT_MAX);
+    keep_witnesses_within(desk, store, server_id, KEPT_CONTENT_MAX, KEPT_RECORD_MAX);
 }
 
-fn keep_witnesses_within(desk: &mut WitnessDesk, store: &MessageStore, server_id: &str, row_max: usize, content_max: usize) {
+fn keep_witnesses_within(desk: &mut WitnessDesk, store: &MessageStore, server_id: &str, content_max: usize, record_max: usize) {
     let (fresh, gone) = desk.take_content_changes(server_id);
     for (cp, op) in fresh {
         if let Ok(json) = serde_json::to_string(op)
@@ -155,6 +166,17 @@ fn keep_witnesses_within(desk: &mut WitnessDesk, store: &MessageStore, server_id
     for cp in gone {
         let _ = store.delete_setting(&content_key(server_id, &cp));
     }
+    let (fresh, gone) = desk.take_record_changes(server_id);
+    for (rec, ids) in fresh {
+        if let Ok(json) = serde_json::to_string(ids)
+            && json.len() <= record_max
+        {
+            let _ = store.save_setting(&row_key(KEPT_RECORD, server_id, &rec), &json);
+        }
+    }
+    for rec in gone {
+        let _ = store.delete_setting(&row_key(KEPT_RECORD, server_id, &rec));
+    }
     if !desk.take_dirty(server_id) {
         return;
     }
@@ -162,21 +184,22 @@ fn keep_witnesses_within(desk: &mut WitnessDesk, store: &MessageStore, server_id
         forget_kept(store, server_id);
         return;
     };
-    let whole = serde_json::to_string(&kept).ok().filter(|j| j.len() <= row_max);
-    if let Some(json) = whole.or_else(|| serde_json::to_string(&kept.without_records()).ok()) {
+    if let Ok(json) = serde_json::to_string(&kept) {
         let _ = store.save_setting(&format!("{KEPT_WITNESSES}{server_id}"), &json);
     }
 }
 
 /// Once per process, after the first registration: each kept restore the desk still
-/// runs from the same T is taken back (every answer checked again, `restore_kept`), with
-/// at most [`super::witness::CONTENTS_MAX`] content rows and
-/// [`super::witness::CONTENT_BYTES_MAX`], each size read before its value; the rest go.
-pub(crate) fn load_kept_witnesses(desk: &mut WitnessDesk, store: &MessageStore, device_id: &str, now_ms: i64) {
-    load_kept_within(desk, store, device_id, now_ms, KEPT_ROW_MAX, KEPT_CONTENT_MAX);
+/// runs from the same T is taken back (every answer checked again, each content checked
+/// against our replica in `server_states`, `restore_kept`), with at most
+/// [`super::witness::CONTENTS_MAX`] content rows within
+/// [`super::witness::CONTENT_BYTES_MAX`] and as many record rows, each size read before
+/// its value; the rest go.
+pub(crate) fn load_kept_witnesses(desk: &mut WitnessDesk, store: &MessageStore, server_states: &ServerStates, device_id: &str, now_ms: i64) {
+    load_kept_within(desk, store, server_states, device_id, now_ms, KEPT_ROW_MAX, KEPT_CONTENT_MAX);
 }
 
-fn load_kept_within(desk: &mut WitnessDesk, store: &MessageStore, device_id: &str, now_ms: i64, row_max: usize, content_max: usize) {
+fn load_kept_within(desk: &mut WitnessDesk, store: &MessageStore, server_states: &ServerStates, device_id: &str, now_ms: i64, row_max: usize, content_max: usize) {
     let mut live = std::collections::HashSet::new();
     for (key, len) in store.setting_sizes_with_prefix(KEPT_WITNESSES).unwrap_or_default() {
         let Some(sid) = key.strip_prefix(KEPT_WITNESSES) else { continue };
@@ -190,7 +213,7 @@ fn load_kept_within(desk: &mut WitnessDesk, store: &MessageStore, device_id: &st
             continue;
         };
         let (mut contents, mut bytes) = (Vec::new(), 0usize);
-        for (ckey, cp, clen) in content_rows(store, sid) {
+        for (ckey, cp, clen) in kept_rows(store, KEPT_CONTENT, sid) {
             let fits = clen <= content_max && contents.len() < super::witness::CONTENTS_MAX && bytes.saturating_add(clen) <= super::witness::CONTENT_BYTES_MAX;
             match fits.then(|| store.load_setting(&ckey).ok().flatten()).flatten().and_then(|j| super::sync_ext::read_base_op(&j)) {
                 Some(op) => {
@@ -202,16 +225,33 @@ fn load_kept_within(desk: &mut WitnessDesk, store: &MessageStore, device_id: &st
                 }
             }
         }
-        if desk.restore_kept(sid, device_id, kept, contents, now_ms) {
+        let mut records = Vec::new();
+        for (rkey, rec, rlen) in kept_rows(store, KEPT_RECORD, sid) {
+            let fits = rlen <= KEPT_RECORD_MAX && records.len() < super::witness::CONTENTS_MAX;
+            let ids = fits
+                .then(|| store.load_setting(&rkey).ok().flatten())
+                .flatten()
+                .and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
+                .filter(|ids| crate::crdt::record::ids_shape(ids) && crate::crdt::record::record_id(sid, ids) == rec);
+            match ids {
+                Some(ids) => records.push((rec, ids)),
+                None => {
+                    let _ = store.delete_setting(&rkey);
+                }
+            }
+        }
+        if desk.restore_kept(sid, device_id, kept, records, contents, server_states.get(sid), now_ms) {
             live.insert(sid.to_string());
         } else {
             forget_kept(store, sid);
         }
     }
-    for (key, _) in store.setting_sizes_with_prefix(KEPT_CONTENT).unwrap_or_default() {
-        let sid = key.strip_prefix(KEPT_CONTENT).and_then(|rest| rest.rsplit_once(':')).map(|(sid, _)| sid);
-        if !sid.is_some_and(|sid| live.contains(sid)) {
-            let _ = store.delete_setting(&key);
+    for prefix in [KEPT_CONTENT, KEPT_RECORD] {
+        for (key, _) in store.setting_sizes_with_prefix(prefix).unwrap_or_default() {
+            let sid = key.strip_prefix(prefix).and_then(|rest| rest.rsplit_once(':')).map(|(sid, _)| sid);
+            if !sid.is_some_and(|sid| live.contains(sid)) {
+                let _ = store.delete_setting(&key);
+            }
         }
     }
 }
@@ -242,61 +282,167 @@ pub(crate) fn register(desk: &mut WitnessDesk, server_states: &ServerStates, sto
 
 /// The contents the witnesses named that check as bases of the server: signed by our
 /// identity with a device proof, at most [`super::witness::CONTENTS_MAX`] and
-/// [`super::witness::CONTENT_BYTES_MAX`] in step 2's order. A record that checked
-/// (`records`, its ops) is a point too (HOL-SEC-230 part B): its generation is its size,
-/// its line the other records it holds every op of, its members those of a settling on
-/// it (`trial`, a copy of our state). A record and a checkpoint are never on one line.
+/// [`super::witness::CONTENT_BYTES_MAX`] in step 2's order, so every content an asked
+/// identity is charged with is checked (HOL-SEC-288). A held content was checked when it
+/// was held and is checked again only when the anchor owner changed. A record that checked
+/// (`records`, `record_check`) is a point too (HOL-SEC-230 part B): its line is the other
+/// records it holds every op of. A record and a checkpoint are never on one line.
 fn checked_contents(
     state: &ServerState,
     seen: &[Seen],
-    contents: &HashMap<String, &CrdtOp>,
-    records: &HashMap<String, Vec<CrdtOp>>,
+    contents: &HashMap<String, &super::witness::Held>,
+    records: &HashMap<String, (CpFacts, RecordIds)>,
     contact: &dyn Fn(&str) -> bool,
     me: &str,
 ) -> HashMap<String, CpFacts> {
     let mut facts = HashMap::new();
     let mut bytes = 0usize;
-    let mut trial: Option<ServerState> = None;
-    let mut sets: Vec<(String, std::collections::BTreeSet<[u8; 32]>)> = Vec::new();
+    let mut sets: Vec<(String, RecordIds)> = Vec::new();
     for cp in super::witness::content_order(seen, contact) {
-        if facts.len() >= super::witness::CONTENTS_MAX {
+        if facts.len() >= 2 * super::witness::CONTENTS_MAX {
             break;
         }
-        if let Some(ops) = records.get(&cp) {
-            let ids: std::collections::BTreeSet<[u8; 32]> = ops.iter().map(CrdtOp::content_hash).collect();
-            let Some(hlc) = ops.iter().map(|o| o.hlc.clone()).max() else { continue };
-            let members = trial.get_or_insert_with(|| state.clone()).record_members(&ids);
-            facts.insert(cp.clone(), CpFacts { generation: ids.len() as u64, hlc, lineage: Vec::new(), members });
-            sets.push((cp, ids));
+        if let Some((f, ids)) = records.get(&cp) {
+            facts.insert(cp.clone(), f.clone());
+            sets.push((cp, ids.clone()));
             continue;
         }
-        let Some(op) = contents.get(&cp).copied() else { continue };
-        if op.author != me || op.verify_author().is_err() || op.proven_device().is_none() {
+        let Some(held) = contents.get(&cp).copied() else { continue };
+        let op = &held.op;
+        if op.author != me {
             continue;
         }
-        let size = serde_json::to_string(op).map(|j| j.len()).unwrap_or(usize::MAX);
+        let size = held.bytes;
         if bytes.saturating_add(size) > super::witness::CONTENT_BYTES_MAX {
             continue;
         }
-        if let Some(base) = state.base_of_content(op).filter(|b| hex::encode(b.hash) == cp) {
+        let checked = if let Some(f) = held.facts.as_ref().filter(|_| held.owner == state.anchor_owner()) {
+            Some(f.clone())
+        } else {
+            state.base_of_content(op).filter(|b| hex::encode(b.hash) == cp).map(|b| CpFacts::of(&b))
+        };
+        if let Some(f) = checked {
             bytes += size;
-            facts.insert(cp, CpFacts::of(&base));
+            facts.insert(cp, f);
         }
     }
+    let sets: Vec<(String, &std::collections::BTreeSet<[u8; 32]>)> = sets.iter().map(|(x, ids)| (x.clone(), &**ids)).collect();
     for (x, line) in crate::crdt::record::record_lineage(&sets) {
         if let Some(f) = facts.get_mut(&x) {
-            f.lineage = line;
+            f.lineage = std::sync::Arc::new(line);
         }
     }
     facts
 }
 
+type RecordIds = std::sync::Arc<std::collections::BTreeSet<[u8; 32]>>;
+
+/// Record ops checked per tick at most: a full check folds every op of a record, so the
+/// records of a flood wait their turn (oldest check first) and are judged by their last
+/// check meanwhile, rather than stalling the event loop.
+const RECORD_OPS_PER_TICK: usize = crate::crdt::record::RECORD_OPS_MAX;
+/// Identities the checked contents name, passed on for asks (the smallest ids; at most
+/// [`super::union_list::MAX_ASKED`] are ever asked, so some of these are always new).
+const NAMED_MAX: usize = 2 * super::union_list::MAX_ASKED + 1;
+
+/// What a record check reads of our replica: a check stands until it changes.
+fn state_stamp(state: &ServerState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (state.op_log.len(), state.stored.len(), state.held_ops().count()).hash(&mut h);
+    state.op_log.last().map(CrdtOp::content_hash).hash(&mut h);
+    state.base.as_ref().map(|b| b.hash).hash(&mut h);
+    (std::sync::Arc::as_ptr(&state.authority) as usize).hash(&mut h);
+    state.anchor_owner().hash(&mut h);
+    h.finish()
+}
+
+/// Check kept record `rec` (`ids`) against `state` when its last check is older than
+/// `stamp` and `budget` (ops) allows; else its last check, or `None` (waits).
+#[allow(clippy::too_many_arguments)]
+fn record_check(
+    desk: &mut WitnessDesk,
+    state: &ServerState,
+    trial: &mut Option<ServerState>,
+    rec: &str,
+    ids: &[String],
+    stamp: u64,
+    budget: &mut usize,
+    now_ms: i64,
+) -> Option<super::witness::RecordVerdict> {
+    use super::witness::RecordVerdict as V;
+    let last = desk.record_check(&state.server_id, rec).cloned();
+    if last.as_ref().is_some_and(|c| c.stamp == stamp) || *budget < ids.len() {
+        return last.map(|c| c.verdict);
+    }
+    *budget -= ids.len();
+    let verdict = match state.record_ops(ids) {
+        Ok(ops) => match ops.iter().map(|o| o.hlc.clone()).max() {
+            Some(hlc) => {
+                let set: std::collections::BTreeSet<[u8; 32]> = ops.iter().map(CrdtOp::content_hash).collect();
+                let members = trial.get_or_insert_with(|| state.clone()).record_members(&set);
+                let f = CpFacts { generation: set.len() as u64, hlc, lineage: Default::default(), members: std::sync::Arc::new(members) };
+                V::Facts(f, std::sync::Arc::new(set))
+            }
+            None => V::Void,
+        },
+        Err(crate::crdt::record::RecordCheck::Void) => V::Void,
+        Err(crate::crdt::record::RecordCheck::NotHeld) => V::NotHeld,
+    };
+    desk.note_record_check(&state.server_id, rec, super::witness::RecordChecked { stamp, at_ms: now_ms, verdict: verdict.clone() });
+    Some(verdict)
+}
+
+/// The [`NAMED_MAX`] smallest member identities the checked contents name, sorted,
+/// without collecting every member a large state lists.
+fn first_named(facts: &HashMap<String, CpFacts>) -> Vec<String> {
+    let mut named: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for m in facts.values().flat_map(|f| f.members.iter()) {
+        if named.len() < NAMED_MAX || named.last().is_some_and(|l| m.as_str() < *l) {
+            named.insert(m);
+            if named.len() > NAMED_MAX {
+                named.pop_last();
+            }
+        }
+    }
+    named.into_iter().map(str::to_string).collect()
+}
+
+/// The verdict of every kept record a taken witness names, checking those whose last
+/// check is older than `stamp` within `budget` ops: unchecked first, then the oldest.
+fn check_records(desk: &mut WitnessDesk, state: &ServerState, stamp: u64, budget: usize, now_ms: i64) -> HashMap<String, super::witness::RecordVerdict> {
+    let sid = &state.server_id;
+    let mut recs: Vec<(String, Vec<String>)> = Vec::new();
+    for t in desk.taken(sid) {
+        if !t.witness.rec.is_empty()
+            && !recs.iter().any(|(r, _)| *r == t.witness.rec)
+            && let Some(ids) = desk.record_ids(sid, &t.witness.rec)
+        {
+            recs.push((t.witness.rec.clone(), ids.to_vec()));
+        }
+    }
+    recs.sort_by_key(|(r, _)| match desk.record_check(sid, r) {
+        None => (0, 0),
+        Some(c) if c.stamp != stamp => (1, c.at_ms),
+        Some(_) => (2, 0),
+    });
+    let (mut budget, mut trial) = (budget, None);
+    let mut verdicts = HashMap::new();
+    for (rec, ids) in recs {
+        if let Some(v) = record_check(desk, state, &mut trial, &rec, &ids, stamp, &mut budget, now_ms) {
+            verdicts.insert(rec, v);
+        }
+    }
+    verdicts
+}
+
 /// Judge `server_id` again over what arrived (steps 1 to 6) and return the identities
 /// the checked contents name, for the next asks.
 fn rejudge(desk: &mut WitnessDesk, state: &ServerState, store: &MessageStore, db_path: &str, contacts: &std::collections::HashSet<String>, me: &str, now_ms: i64) -> Vec<String> {
+    use super::witness::RecordVerdict as V;
     let sid = state.server_id.clone();
+    let verdicts = check_records(desk, state, state_stamp(state), RECORD_OPS_PER_TICK, now_ms);
     let mut seen = Vec::new();
-    let mut records: HashMap<String, Vec<CrdtOp>> = HashMap::new();
     for super::witness::Taken { witness: w, received_ms: at, .. } in desk.taken(&sid) {
         let Some(identity) = super::server_rosters::place(store, db_path, state, &w.by) else { continue };
         if identity == me {
@@ -306,28 +452,28 @@ fn rejudge(desk: &mut WitnessDesk, state: &ServerState, store: &MessageStore, db
         // that fails a check names none, one still syncing waits.
         let cp = if w.rec.is_empty() {
             w.cp.clone()
-        } else if records.contains_key(&w.rec) {
-            w.rec.clone()
         } else {
-            match desk.record_ids(&sid, &w.rec).map(|ids| state.record_ops(ids)) {
-                Some(Ok(ops)) => {
-                    records.insert(w.rec.clone(), ops);
-                    w.rec.clone()
-                }
-                Some(Err(crate::crdt::record::RecordCheck::Void)) => String::new(),
-                Some(Err(crate::crdt::record::RecordCheck::NotHeld)) | None => continue,
+            match verdicts.get(&w.rec) {
+                Some(V::Facts(..)) => w.rec.clone(),
+                Some(V::Void) => String::new(),
+                Some(V::NotHeld) | None => continue,
             }
         };
         seen.push(Seen { identity, cp, folded_age_ms: w.folded_age_ms, received_ms: *at });
     }
+    let records: HashMap<String, (CpFacts, RecordIds)> = verdicts
+        .into_iter()
+        .filter_map(|(r, v)| match v {
+            V::Facts(f, ids) => Some((r, (f, ids))),
+            _ => None,
+        })
+        .collect();
     // One copy per content id, whichever taken witness carried it (an answer that changes
     // or stops counting never takes a point's content with it).
     let held = desk.held(&sid);
     let facts = checked_contents(state, &seen, &held, &records, &|m| contacts.contains(m), me);
     let checked = held.keys().filter(|cp| facts.contains_key(*cp)).cloned().collect();
-    let mut named: Vec<String> = facts.values().flat_map(|f| f.members.iter().cloned()).collect();
-    named.sort();
-    named.dedup();
+    let named = first_named(&facts);
     let judged = super::witness::judge(&seen, &facts, &|m| desk.listed(&sid, m));
     desk.update(&sid, judged, now_ms);
     desk.keep_contents(&sid, checked);
@@ -366,7 +512,7 @@ pub(crate) fn tick(
     if due {
         register(&mut crdt_resync.witness, server_states, &store, local_master);
         if crdt_resync.witness.kept_due() {
-            load_kept_witnesses(&mut crdt_resync.witness, &store, &device_id, now_ms);
+            load_kept_witnesses(&mut crdt_resync.witness, &store, server_states, &device_id, now_ms);
         }
     }
     let restoring = crdt_resync.witness.restoring();
@@ -679,7 +825,8 @@ mod tests {
     fn kept_witnesses_survive_a_restart_and_a_stale_row_goes() {
         use super::super::witness::tests::{desk_with_a_taken_witness, TakenWorld, KEPT_T};
         let store = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
-        let TakenWorld { mut desk, sid, us, owner, w, .. } = desk_with_a_taken_witness();
+        let TakenWorld { mut desk, sid, us, owner, w, state, .. } = desk_with_a_taken_witness();
+        let states: ServerStates = [(sid.clone(), state)].into();
         let (key, ckey) = (format!("{KEPT_WITNESSES}{sid}"), content_key(&sid, &w.cp));
         let row = |k: &str| store.load_setting(k).unwrap();
         keep_witnesses(&mut desk, &store, &sid);
@@ -701,49 +848,50 @@ mod tests {
 
         let mut back = restoring(KEPT_T);
         assert!(back.kept_due() && !back.kept_due(), "kept restores load once per desk");
-        load_kept_witnesses(&mut back, &store, &us, now);
+        load_kept_witnesses(&mut back, &store, &states, &us, now);
         assert_eq!(back.taken(&sid).len(), 1, "the restart lost the witness");
         assert!(back.held_content(&sid, &w.cp).is_some(), "the restart lost its content");
         assert!(row(&key).is_some() && row(&ckey).is_some(), "rows still in use went");
 
         let mut moved = restoring(KEPT_T + 1);
-        load_kept_witnesses(&mut moved, &store, &us, now);
+        load_kept_witnesses(&mut moved, &store, &states, &us, now);
         assert!(moved.taken(&sid).is_empty() && row(&key).is_none() && row(&ckey).is_none(), "rows for another T stayed");
         keep_again(&mut desk);
-        load_kept_witnesses(&mut WitnessDesk::default(), &store, &us, now);
+        load_kept_witnesses(&mut WitnessDesk::default(), &store, &states, &us, now);
         assert!(row(&key).is_none() && row(&ckey).is_none(), "rows no restore uses stayed");
         keep_again(&mut desk);
         store.save_setting(&key, "not json").unwrap();
-        load_kept_witnesses(&mut restoring(KEPT_T), &store, &us, now);
+        load_kept_witnesses(&mut restoring(KEPT_T), &store, &states, &us, now);
         assert!(row(&key).is_none() && row(&ckey).is_none(), "an unreadable row stayed");
         keep_again(&mut desk);
         let _ = store.delete_setting(&key);
-        load_kept_witnesses(&mut restoring(KEPT_T), &store, &us, now);
+        load_kept_witnesses(&mut restoring(KEPT_T), &store, &states, &us, now);
         assert!(row(&ckey).is_none(), "a content row of no kept restore stayed");
 
         // Sizes are read before values: a row past its cap is never read.
         keep_again(&mut desk);
         let answers_len = row(&key).unwrap().len();
         let mut small = restoring(KEPT_T);
-        load_kept_within(&mut small, &store, &us, now, answers_len - 1, KEPT_CONTENT_MAX);
+        load_kept_within(&mut small, &store, &states, &us, now, answers_len - 1, KEPT_CONTENT_MAX);
         assert!(small.taken(&sid).is_empty() && row(&key).is_none(), "an answers row past its cap was read");
         keep_again(&mut desk);
         let content_len = row(&ckey).unwrap().len();
         let mut small = restoring(KEPT_T);
-        load_kept_within(&mut small, &store, &us, now, KEPT_ROW_MAX, content_len - 1);
+        load_kept_within(&mut small, &store, &states, &us, now, KEPT_ROW_MAX, content_len - 1);
         assert_eq!(small.taken(&sid).len(), 1, "a content past its cap cost the answers");
         assert!(small.held_content(&sid, &w.cp).is_none() && row(&ckey).is_none(), "a content row past its cap was read");
     }
 
-    /// Past its cap a content is not written, never the answers; past the row cap the
-    /// answers row drops its records, never its answers.
+    /// Past its cap a content or a record is not written, never the answers. A record
+    /// lives in its own row, written once, taken back only as an answer names it, and
+    /// gone once no answer does.
     #[test]
     fn kept_rows_over_their_caps_keep_the_answers() {
         use super::super::witness::tests::{desk_with_a_taken_witness, TakenWorld};
         let store = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
         let TakenWorld { mut desk, sid, w, .. } = desk_with_a_taken_witness();
         let (key, ckey) = (format!("{KEPT_WITNESSES}{sid}"), content_key(&sid, &w.cp));
-        keep_witnesses_within(&mut desk, &store, &sid, KEPT_ROW_MAX, 10);
+        keep_witnesses_within(&mut desk, &store, &sid, 10, KEPT_RECORD_MAX);
         assert!(store.load_setting(&ckey).unwrap().is_none(), "a content past its cap was written");
         assert!(store.load_setting(&key).unwrap().is_some(), "the answers were not written beside a content past its cap");
 
@@ -752,18 +900,234 @@ mod tests {
         let ids = vec!["a".repeat(64), "b".repeat(64)];
         let rec = crate::crdt::record::record_id("r", &ids);
         let ask = crate::crdt::authority::WitnessAsk { nonce: "n1".into(), t_age_ms: 1_000 };
-        let v3 = crate::crdt::authority::CpWitness::sign_with("r", &us, &ask, String::new(), rec, 5, &me).unwrap();
+        let v3 = crate::crdt::authority::CpWitness::sign_with("r", &us, &ask, String::new(), rec.clone(), 5, &me).unwrap();
         let mut d = WitnessDesk::default();
         d.recover("r", 5_000);
         assert!(d.asked(&us, &me.peer_id(), "r", "n1", 1_000, 6_000));
-        d.receive(&me.peer_id(), v3, None, ids, 6_000);
+        d.receive(&me.peer_id(), v3.clone(), None, ids.clone(), None, 6_000);
         assert_eq!(d.taken("r").len(), 1, "precondition: the record's witness is taken");
-        let kept = d.kept("r").unwrap();
-        let bare = serde_json::to_string(&kept.clone().without_records()).unwrap().len();
-        assert!(serde_json::to_string(&kept).unwrap().len() > bare, "precondition: the records weigh");
-        keep_witnesses_within(&mut d, &store, "r", bare, KEPT_CONTENT_MAX);
-        let saved = store.load_setting(&format!("{KEPT_WITNESSES}r")).unwrap().expect("the answers were not written past the row cap");
-        assert_eq!(saved.len(), bare, "past the row cap the records stayed, or the answers went");
+        let rkey = row_key(KEPT_RECORD, "r", &rec);
+        let rows = |s: &MessageStore| (s.load_setting(&format!("{KEPT_WITNESSES}r")).unwrap(), s.load_setting(&rkey).unwrap());
+        let small = MessageStore::open(":memory:", &"ab".repeat(32)).unwrap();
+        keep_witnesses_within(&mut d, &small, "r", KEPT_CONTENT_MAX, 10);
+        assert!(matches!(rows(&small), (Some(_), None)), "a record past its cap was written, or the answers went");
+        d.mark_unwritten_for_test("r");
+        keep_witnesses_within(&mut d, &store, "r", KEPT_CONTENT_MAX, KEPT_RECORD_MAX);
+        let (answers, record) = rows(&store);
+        assert!(!answers.unwrap().contains(&ids[0]), "the answers row carries the record");
+        assert_eq!(record.as_deref(), Some(serde_json::to_string(&ids).unwrap().as_str()), "the record was not kept in its own row");
+        keep_witnesses_within(&mut d, &store, "r", KEPT_CONTENT_MAX, KEPT_RECORD_MAX);
+        let (fresh, _) = d.take_record_changes("r");
+        assert!(fresh.is_empty(), "a written record is written again");
+
+        let mut back = WitnessDesk::default();
+        back.recover("r", 5_000);
+        load_kept_witnesses(&mut back, &store, &ServerStates::new(), &me.peer_id(), 7_000);
+        assert!(back.taken("r").is_empty(), "precondition: answers to another device's asks");
+        assert!(rows(&store).1.is_some(), "the record row of a restore still kept went");
+        let mut back = WitnessDesk::default();
+        back.recover("r", 5_000);
+        store.save_setting(&rkey, &serde_json::to_string(&ids[..1]).unwrap()).unwrap();
+        load_kept_witnesses(&mut back, &store, &ServerStates::new(), &us, 7_000);
+        assert!(back.taken("r").is_empty() && rows(&store).1.is_none(), "a record row whose ids are not its id was read");
+        store.save_setting(&rkey, &serde_json::to_string(&ids).unwrap()).unwrap();
+        let mut back = WitnessDesk::default();
+        back.recover("r", 5_000);
+        load_kept_witnesses(&mut back, &store, &ServerStates::new(), &us, 7_000);
+        assert_eq!(back.record_ids("r", &rec), Some(ids.as_slice()), "the restart lost the record");
+        assert!(back.take_record_changes("r").0.is_empty(), "a loaded record is written again");
+        let ask2 = crate::crdt::authority::WitnessAsk { nonce: "n2".into(), t_age_ms: 3_000 };
+        assert!(back.asked(&us, &me.peer_id(), "r", "n2", 3_000, 8_000));
+        let none = crate::crdt::authority::CpWitness::sign("r", &us, &ask2, String::new(), 5, &me).unwrap();
+        back.receive(&me.peer_id(), none, None, Vec::new(), None, 8_000);
+        assert!(back.record_ids("r", &rec).is_none(), "a record no answer names is still kept");
+        keep_witnesses(&mut back, &store, "r");
+        assert!(rows(&store).1.is_none(), "its row stayed");
+        store.save_setting(&rkey, &serde_json::to_string(&ids).unwrap()).unwrap();
+        forget_kept(&store, "r");
+        assert!(rows(&store).1.is_none(), "forgetting a restore left its record row");
+    }
+
+    /// The witnesses of a count flood, live (no restart): two honest members (no contact
+    /// of ours) name the phone's checkpoint X; 16 puppets the thief admitted after T name
+    /// 16 checkpoints the stolen laptop chained on X, three devices each, each puppet a
+    /// member of every one of them. Returns the owner's replica, X, the thief checkpoints,
+    /// our master and the witnesses as `rejudge` places them.
+    fn count_flood() -> (ServerState, CrdtOp, Vec<CrdtOp>, String, Vec<Seen>) {
+        use crate::crdt::testkeys::keys_n;
+        let honest: Vec<String> = (0..2).map(|i| keys_n(2_000 + i).1).collect();
+        let puppets: Vec<String> = (0..16).map(|i| keys_n(3_000 + i).1).collect();
+        let (state, x, junk, me) = crate::crdt::settle::tests::flood_world(&honest, &puppets, 16);
+        let id = |op: &CrdtOp| hex::encode(op.content_hash());
+        let now = 10_000_000;
+        let mut seen: Vec<Seen> = honest.iter().map(|h| Seen { identity: h.clone(), cp: id(&x), folded_age_ms: 3_600_000, received_ms: now }).collect();
+        for (p, m) in puppets.iter().enumerate() {
+            seen.extend((0..3).map(|d| Seen { identity: m.clone(), cp: id(&junk[(3 * p + d) % junk.len()]), folded_age_ms: 1_000, received_ms: now }));
+        }
+        (state, x, junk, me, seen)
+    }
+
+    /// Step 2 checks every content an asked identity names, so a count flood of thief
+    /// checkpoints never keeps the honest point out of the check, and one honest witness
+    /// still blocks the puppet line (section 8.4). Before, only the 16 contents named by
+    /// the most identities (each device adding its identity to every content it named)
+    /// were checked: X was 17th, its honest witnesses stopped counting, and the newest
+    /// thief checkpoint became the pick.
+    #[test]
+    fn a_count_flood_never_keeps_the_honest_point_out_of_the_check() {
+        let (state, x, junk, me, seen) = count_flood();
+        let id = |op: &CrdtOp| hex::encode(op.content_hash());
+        let held: HashMap<String, super::super::witness::Held> =
+            std::iter::once(&x).chain(junk.iter()).map(|op| (id(op), super::super::witness::Held::checked_for_test(op, &state).expect("a base"))).collect();
+        let contents: HashMap<String, &super::super::witness::Held> = held.iter().map(|(k, h)| (k.clone(), h)).collect();
+        let facts = checked_contents(&state, &seen, &contents, &HashMap::new(), &|_| false, &me);
+        assert!(junk.iter().all(|j| facts.contains_key(&id(j))), "precondition: every thief checkpoint checks as a base");
+        let judged = super::super::witness::judge(&seen, &facts, &|_| false);
+        assert!(facts.contains_key(&id(&x)), "the honest point was kept out of the check (pick {:?}, newest thief checkpoint {})", judged.pick, id(junk.last().unwrap()));
+        assert_eq!(judged.pick, Some(id(&x)), "the puppet line became the pick");
+    }
+
+    /// Record checks are bounded per tick and kept per replica stamp: past the budget a
+    /// record waits its turn, a check stands until our replica changes, and after a
+    /// change the oldest checks run again first.
+    #[test]
+    fn record_checks_are_paced_and_kept_until_the_replica_changes() {
+        use crate::crdt::hold::tests::{baseless_world, baseless_replica, view_after, MEMBER, MEMBER_PHONE};
+        use crate::crdt::testkeys::keys_n;
+        let (mut owner, mut log) = baseless_world();
+        for i in 0..12 {
+            let add = crate::crdt::operations::CrdtPayload::ChannelAdded { channel_id: format!("c{i}"), name: format!("c{i}"), category: None, channel_type: "text".into() };
+            log.extend(owner.author_checked(add));
+        }
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view_after(false);
+        let any = |_: &str| true;
+        let scope = m.record_scope(&any).expect("a scope");
+        let mut ids: Vec<String> = m.held_ops().filter(|o| scope(o)).map(|o| hex::encode(o.content_hash())).collect();
+        drop(scope);
+        ids.sort();
+        ids.dedup();
+        assert!(ids.len() >= 15, "precondition: ops in the record scope ({})", ids.len());
+        let sid = m.server_id.clone();
+        let us = keys_n(900).1;
+        let mut desk = WitnessDesk::default();
+        desk.recover(&sid, 1_000);
+        let recs: Vec<(String, Vec<String>)> = (0..3).map(|k| ids[k * 5..k * 5 + 5].to_vec()).map(|r| (crate::crdt::record::record_id(&sid, &r), r)).collect();
+        for (k, (rec, r)) in recs.iter().enumerate() {
+            let (kp, dev, _) = keys_n(910 + k as u32);
+            let nonce = format!("r{k}");
+            assert!(desk.asked(&us, &dev, &sid, &nonce, 1_000, 2_000));
+            let ask = crate::crdt::authority::WitnessAsk { nonce, t_age_ms: 1_000 };
+            let w = crate::crdt::authority::CpWitness::sign_with(&sid, &us, &ask, String::new(), rec.clone(), 5, &kp).unwrap();
+            desk.receive(&dev, w, None, r.clone(), None, 2_000 + k as i64);
+        }
+        let at = |d: &WitnessDesk, k: usize| d.record_check(&sid, &recs[k].0).map(|c| c.at_ms);
+        let v = check_records(&mut desk, &m, 1, 10, 100);
+        assert_eq!(v.len(), 2, "past the budget a record was checked, or within it one was not");
+        assert!(v.values().all(|v| matches!(v, super::super::witness::RecordVerdict::Facts(..))), "precondition: the records check");
+        let v = check_records(&mut desk, &m, 1, 10, 200);
+        assert_eq!(v.len(), 3, "the waiting record was not checked on the next tick");
+        assert_eq!((at(&desk, 0), at(&desk, 1), at(&desk, 2)), (Some(100), Some(100), Some(200)), "a check ran again with our replica unchanged");
+        check_records(&mut desk, &m, 2, 10, 300);
+        assert_eq!((at(&desk, 0), at(&desk, 1), at(&desk, 2)), (Some(300), Some(300), Some(200)), "after a change the oldest checks did not run first");
+    }
+
+    /// The identities passed on for asks are the smallest the checked contents name, at
+    /// most [`NAMED_MAX`], each once.
+    #[test]
+    fn the_named_identities_are_the_smallest_each_once() {
+        let f = |members: &[String]| CpFacts {
+            generation: 1,
+            hlc: crate::crdt::hlc::HlcTimestamp { physical_ms: 1, counter: 0, actor: "a".into() },
+            lineage: Default::default(),
+            members: std::sync::Arc::new(members.iter().cloned().collect()),
+        };
+        let all: Vec<String> = (0..3 * NAMED_MAX).map(|i| format!("m{i:04}")).collect();
+        let facts: HashMap<String, CpFacts> = [("a".to_string(), f(&all[NAMED_MAX..])), ("b".to_string(), f(&all[..2 * NAMED_MAX]))].into();
+        assert_eq!(first_named(&facts), all[..NAMED_MAX].to_vec());
+    }
+
+    /// A held content checked under another owner than our replica's anchor owner now, or
+    /// held before our replica named one, is checked again: one that is no base then names
+    /// no point, the honest one does.
+    #[test]
+    fn a_held_content_is_checked_again_when_the_owner_changed() {
+        let (state, cp1, _, owner, _) = crate::crdt::settle::tests::thief_checkpoints(0);
+        let no_base = crate::crdt::settle::tests::checkpoint_no_base(&state);
+        let id = |op: &CrdtOp| hex::encode(op.content_hash());
+        let mut stale = super::super::witness::Held::checked_for_test(&cp1, &state).expect("a base");
+        stale.op = no_base.clone();
+        stale.owner = Some("someone else".into());
+        let seen = vec![Seen { identity: "m".into(), cp: id(&no_base), folded_age_ms: 0, received_ms: 1 }];
+        let contents: HashMap<String, &super::super::witness::Held> = [(id(&no_base), &stale)].into();
+        assert!(checked_contents(&state, &seen, &contents, &HashMap::new(), &|_| false, &owner).is_empty(), "a content checked under another owner stood unchecked");
+        stale.owner = state.anchor_owner();
+        let contents: HashMap<String, &super::super::witness::Held> = [(id(&no_base), &stale)].into();
+        assert_eq!(checked_contents(&state, &seen, &contents, &HashMap::new(), &|_| false, &owner).len(), 1, "control: under the same owner the check stands");
+        let mut unjudged = super::super::witness::Held::checked_for_test(&cp1, &state).expect("a base");
+        (unjudged.facts, unjudged.owner) = (None, None);
+        let seen = vec![Seen { identity: "m".into(), cp: id(&cp1), folded_age_ms: 0, received_ms: 1 }];
+        let contents: HashMap<String, &super::super::witness::Held> = [(id(&cp1), &unjudged)].into();
+        assert!(checked_contents(&state, &seen, &contents, &HashMap::new(), &|_| false, &owner).contains_key(&id(&cp1)), "a content held before our replica could judge it was never checked");
+    }
+
+    /// CPU of one rejudge at the caps (HOL-SEC-288 raised them to 64): 64 records of up
+    /// to `n` ops a puppet could name from ops we hold, and 64 held contents. Run alone:
+    /// `cargo nextest run --lib --run-ignored ignored-only -E 'test(/rejudge_cost_at_the_caps/)'`.
+    #[test]
+    #[ignore]
+    fn rejudge_cost_at_the_caps() {
+        use crate::crdt::hold::tests::{baseless_world, baseless_replica, view_after, MEMBER, MEMBER_PHONE};
+        let n: usize = std::env::var("HOLLOW_BENCH_OPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4_000);
+        let (mut owner, mut log) = baseless_world();
+        for i in 0..n {
+            let add = crate::crdt::operations::CrdtPayload::ChannelAdded { channel_id: format!("c{i}"), name: format!("c{i}"), category: None, channel_type: "text".into() };
+            log.extend(owner.author_checked(add));
+            let lay = crate::crdt::operations::CrdtPayload::ChannelRenamed { channel_id: format!("c{i}"), new_name: format!("d{i}") };
+            log.extend(owner.author_checked(lay));
+        }
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        // No rebuild: the fold would drop most of the dropped device's ops, so this holds
+        // more in scope than a fresh install can (an upper bound).
+        m.authority = view_after(false);
+        let scope_ids: Vec<String> = {
+            let any = |_: &str| true;
+            let scope = m.record_scope(&any).expect("a scope");
+            let mut v: Vec<String> = m.held_ops().filter(|o| scope(o)).map(|o| hex::encode(o.content_hash())).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        assert!(scope_ids.len() > 64, "precondition: ops in the record scope ({})", scope_ids.len());
+        let take = scope_ids.len().min(crate::crdt::record::RECORD_OPS_MAX);
+        let recs: Vec<(String, Vec<String>)> = (0..64).map(|k| scope_ids[k..take].to_vec()).map(|ids| (crate::crdt::record::record_id(&m.server_id, &ids), ids)).collect();
+        let mut desk = WitnessDesk::default();
+        let stamp = state_stamp(&m);
+        let t0 = std::time::Instant::now();
+        let (mut budget, mut trial) = (RECORD_OPS_PER_TICK, None);
+        let checked_in_a_tick = recs.iter().filter(|(r, ids)| record_check(&mut desk, &m, &mut trial, r, ids, stamp, &mut budget, 1).is_some()).count();
+        let tick_ms = t0.elapsed().as_millis();
+        let t1 = std::time::Instant::now();
+        let (mut budget, mut trial) = (usize::MAX, None);
+        let mut records: HashMap<String, (CpFacts, RecordIds)> = HashMap::new();
+        let mut seen = Vec::new();
+        for (k, (rec, ids)) in recs.iter().enumerate() {
+            if let Some(super::super::witness::RecordVerdict::Facts(f, set)) = record_check(&mut desk, &m, &mut trial, rec, ids, stamp, &mut budget, 1) {
+                records.insert(rec.clone(), (f, set));
+            }
+            seen.push(Seen { identity: crate::crdt::testkeys::keys_n(7_000 + k as u32).1, cp: rec.clone(), folded_age_ms: 0, received_ms: 1 });
+        }
+        let all_ms = t1.elapsed().as_millis();
+        let t2 = std::time::Instant::now();
+        let facts = checked_contents(&m, &seen, &HashMap::new(), &records, &|_| false, "me");
+        let facts_ms = t2.elapsed().as_millis();
+        let t3 = std::time::Instant::now();
+        let _ = super::super::witness::judge(&seen, &facts, &|_| false);
+        let judge_ms = t3.elapsed().as_millis();
+        hollow_log!(
+            "[BENCH-288] ops={n} record_len={take} one tick checks {checked_in_a_tick} records in {tick_ms} ms; all 64 unbounded {all_ms} ms; checked_contents over {} records {facts_ms} ms; judge {judge_ms} ms",
+            facts.len()
+        );
     }
 
     /// A "not sure" recovery (T = 0) has each server's T at its oldest restore point

@@ -166,17 +166,15 @@ pub(crate) struct KeptAnswer {
     received_ms: i64,
 }
 
-/// What a restart keeps of one server's restore beside its held contents (each in its own
-/// row, `restore_flow::KEPT_CONTENT`): its T, the taken witnesses, the records they name,
-/// every identity asked and when, and the first ask.
+/// What a restart keeps of one server's restore beside its held contents and records
+/// (each in its own row, `restore_flow::KEPT_CONTENT`, `KEPT_RECORD`): its T, the taken
+/// witnesses, every identity asked and when, and the first ask.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct KeptRestore {
     #[serde(default)]
     t_ms: i64,
     #[serde(default)]
     answers: Vec<KeptAnswer>,
-    #[serde(default)]
-    records: Vec<(String, Vec<String>)>,
     #[serde(default)]
     asked: Vec<(String, i64)>,
     #[serde(default)]
@@ -187,19 +185,100 @@ impl KeptRestore {
     pub(crate) fn t_ms(&self) -> i64 {
         self.t_ms
     }
+}
 
-    /// The row without its records (the largest part), when the whole does not fit.
-    pub(crate) fn without_records(mut self) -> Self {
-        self.records.clear();
-        self
+/// A held content: its serialized size and what step 2 checked of it as a base of the
+/// server against the anchor owner our replica named then (checked once, when held;
+/// `None` while our replica names no owner yet, and then checked on every judgment).
+#[derive(Debug, Clone)]
+pub(crate) struct Held {
+    pub(crate) op: CrdtOp,
+    pub(crate) bytes: usize,
+    pub(crate) facts: Option<CpFacts>,
+    pub(crate) owner: Option<String>,
+}
+
+#[cfg(test)]
+impl Held {
+    /// `op` checked as a base of `state`, as [`WitnessDesk::hold`] keeps it.
+    pub(crate) fn checked_for_test(op: &CrdtOp, state: &ServerState) -> Option<Self> {
+        let base = state.base_of_content(op)?;
+        let bytes = serde_json::to_string(op).ok()?.len();
+        Some(Held { op: op.clone(), bytes, facts: Some(CpFacts::of(&base)), owner: state.anchor_owner() })
     }
 }
 
-/// A held content and its serialized size.
+/// A kept record checked against our replica (`restore_flow::rejudge`): its facts and op
+/// ids, or why it names no point (void) or none yet (still syncing).
 #[derive(Debug, Clone)]
-struct Held {
-    op: CrdtOp,
-    bytes: usize,
+pub(crate) enum RecordVerdict {
+    Facts(CpFacts, std::sync::Arc<std::collections::BTreeSet<[u8; 32]>>),
+    Void,
+    NotHeld,
+}
+
+/// A record's last check: the replica's stamp it ran against, when, and its verdict.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordChecked {
+    pub(crate) stamp: u64,
+    pub(crate) at_ms: i64,
+    pub(crate) verdict: RecordVerdict,
+}
+
+/// Rows of one kind (contents or records) held but not written yet, and written ones no
+/// longer held, per server.
+#[derive(Debug, Default)]
+struct RowChanges {
+    unwritten: HashMap<String, std::collections::BTreeSet<String>>,
+    gone: HashMap<String, std::collections::BTreeSet<String>>,
+}
+
+impl RowChanges {
+    fn added(&mut self, server: &str, id: &str) {
+        self.unwritten.entry(server.to_string()).or_default().insert(id.to_string());
+    }
+
+    fn removed(&mut self, server: &str, id: &str) {
+        if !self.unwritten.get_mut(server).is_some_and(|u| u.remove(id)) {
+            self.gone.entry(server.to_string()).or_default().insert(id.to_string());
+        }
+    }
+
+    /// A row loaded from the store: on disk already, or to delete when it was not taken back.
+    fn loaded(&mut self, server: &str, id: &str, held: bool) {
+        if held {
+            self.unwritten.get_mut(server).map(|u| u.remove(id));
+        } else {
+            self.gone.entry(server.to_string()).or_default().insert(id.to_string());
+        }
+    }
+
+    fn take(&mut self, server: &str) -> (std::collections::BTreeSet<String>, Vec<String>) {
+        let gone = self.gone.remove(server).map(|g| g.into_iter().collect()).unwrap_or_default();
+        (self.unwritten.remove(server).unwrap_or_default(), gone)
+    }
+
+    fn forget(&mut self, server: &str) {
+        self.unwritten.remove(server);
+        self.gone.remove(server);
+    }
+}
+
+/// Of `entries` (id, bytes, identities charged with it, named by a contact or a friend's
+/// entry), the one that gives way when a table is full: the HEAVIEST share (its bytes split
+/// across the identities naming it, `fair_share.h`), then the fewest namers, then one no
+/// listed member names, then `incoming` (a newcomer never displaces its equal). Never by
+/// age, size alone or how many devices answered.
+fn gives_way<'a>(entries: impl Iterator<Item = (&'a str, usize, usize, bool)>, incoming: &str) -> Option<&'a str> {
+    let heavier = |a: &(&str, usize, usize, bool), b: &(&str, usize, usize, bool)| {
+        (a.1 as u128 * b.2.max(1) as u128)
+            .cmp(&(b.1 as u128 * a.2.max(1) as u128))
+            .then(b.2.cmp(&a.2))
+            .then((!a.3).cmp(&!b.3))
+            .then((a.0 == incoming).cmp(&(b.0 == incoming)))
+            .then(a.0.cmp(b.0))
+    };
+    entries.max_by(heavier).map(|e| e.0)
 }
 
 /// The receipt checks of a witness answering our ask `nonce` (`asked`) for our device
@@ -241,15 +320,18 @@ pub(crate) struct WitnessDesk {
     registered_at: i64,
     deferred: Vec<Deferred>,
     /// Per server, the contents taken witnesses carried, ONE copy per content id, held
-    /// while a taken witness names it, at most [`CONTENTS_MAX`] and [`CONTENT_BYTES_MAX`].
+    /// while an asked identity is charged with it (`charges`), at most [`CONTENTS_MAX`] and
+    /// [`CONTENT_BYTES_MAX`].
     held: HashMap<String, HashMap<String, Held>>,
     /// Our identity: a content counts only when it signed it (`set_identity`).
     me: String,
     /// Servers whose kept row (answers, asks, records) changed since it was written.
     dirty: std::collections::HashSet<String>,
-    /// Per server, held contents not written yet, and written ones no longer held.
-    unwritten: HashMap<String, std::collections::BTreeSet<String>>,
-    gone: HashMap<String, std::collections::BTreeSet<String>>,
+    /// Per server, the last check of each kept record (only kept ones).
+    record_checks: HashMap<String, HashMap<String, RecordChecked>>,
+    /// Held contents and records not written yet, and written ones no longer held.
+    content_rows: RowChanges,
+    record_rows: RowChanges,
     kept_loaded: bool,
     #[cfg(test)]
     held_caps: Option<(usize, usize)>,
@@ -430,8 +512,9 @@ impl WitnessDesk {
     /// A witness answer arrived from `from` for a server we are recovering. Kept only when
     /// it answers an ask of ours (nonce, age, server, our device), comes from the device it
     /// names and its signature verifies; one per witness device, the newest.
-    /// A witness naming a record carries its content ids, which must recompute its id.
-    pub(crate) fn receive(&mut self, from: &str, witness: CpWitness, content: Option<CrdtOp>, ids: Vec<String>, now_ms: i64) {
+    /// A witness naming a record carries its content ids, which must recompute its id. The
+    /// content it carries is checked against `state`, our replica of the server.
+    pub(crate) fn receive(&mut self, from: &str, witness: CpWitness, content: Option<CrdtOp>, ids: Vec<String>, state: Option<&ServerState>, now_ms: i64) {
         let Some(asked) = self.asked.get(&witness.nonce) else { return };
         if witness.by != from || !answers(&witness.nonce, asked, &self.us, &witness, content.as_ref(), &ids) {
             return;
@@ -439,9 +522,9 @@ impl WitnessDesk {
         let asked = asked.clone();
         let server = witness.server.clone();
         if self.take(witness, ids, asked, now_ms)
-            && let Some(op) = content
+            && let (Some(op), Some(state)) = (content, state)
         {
-            self.hold(&server, op);
+            self.hold(&server, op, state);
         }
     }
 
@@ -453,8 +536,8 @@ impl WitnessDesk {
     }
 
     /// Keep a witness that passed the receipt checks: one per witness device, at most
-    /// [`TAKEN_PER_SERVER`] per server and [`TAKEN_SERVERS`] servers. A content no taken
-    /// witness names any more stops being held.
+    /// [`TAKEN_PER_SERVER`] per server and [`TAKEN_SERVERS`] servers. A content or record
+    /// no asked identity is charged with any more stops being held.
     fn take(&mut self, witness: CpWitness, ids: Vec<String>, asked: Asked, received_ms: i64) -> bool {
         if self.taken.len() >= TAKEN_SERVERS && !self.taken.contains_key(&witness.server) {
             return false;
@@ -466,72 +549,98 @@ impl WitnessDesk {
         }
         let (server, rec) = (witness.server.clone(), witness.rec.clone());
         list.push(Taken { witness, received_ms, asked });
+        self.drop_uncharged(&server);
         if !rec.is_empty() {
             self.keep_record(&server, rec, ids);
         }
-        self.drop_unnamed(&server);
         self.dirty.insert(server);
         true
     }
 
-    /// Identities (as we asked them; a device asked for none counts alone) whose taken
-    /// witness names content `cp` of `server`.
-    fn namers(&self, server: &str, cp: &str) -> usize {
-        let mut ids: Vec<&str> = self
-            .taken
-            .get(server)
+    /// What each asked identity is charged with in `server`: the content or record id its
+    /// NEWEST taken answer names (a record wins over a content, as `rejudge` reads it; ""
+    /// = none, which names nothing held). One per identity, so its other devices add nothing and an identity can
+    /// keep at most one thing held. A device asked for no identity stands for itself.
+    fn charges(&self, server: &str) -> HashMap<&str, &str> {
+        let mut newest: HashMap<&str, &Taken> = HashMap::new();
+        for t in self.taken.get(server).into_iter().flatten() {
+            let who = if t.asked.identity.is_empty() { t.witness.by.as_str() } else { t.asked.identity.as_str() };
+            match newest.get(who) {
+                Some(n) if (n.received_ms, n.witness.by.as_str()) >= (t.received_ms, t.witness.by.as_str()) => {}
+                _ => {
+                    newest.insert(who, t);
+                }
+            }
+        }
+        newest
             .into_iter()
-            .flatten()
-            .filter(|t| t.witness.cp == cp)
-            .map(|t| if t.asked.identity.is_empty() { t.witness.by.as_str() } else { t.asked.identity.as_str() })
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids.len()
+            .map(|(who, t)| (who, if t.witness.rec.is_empty() { t.witness.cp.as_str() } else { t.witness.rec.as_str() }))
+            .collect()
+    }
+
+    /// Per content or record id of `server`: the identities charged with it, and whether
+    /// a contact or a friend's entry lists one of them.
+    fn namers(&self, server: &str) -> HashMap<String, (usize, bool)> {
+        let mut out: HashMap<String, (usize, bool)> = HashMap::new();
+        for (who, id) in self.charges(server) {
+            let e = out.entry(id.to_string()).or_default();
+            e.0 += 1;
+            e.1 |= self.listed(server, who);
+        }
+        out
     }
 
     /// Hold `op` as the content its id names, once per id: a checkpoint of `server` our
-    /// identity signed with a device proof that a taken witness names. When full, it
-    /// takes the place of the held content named by the fewest identities (the largest
-    /// first among equals) only if that one ranks below it; else it is not held.
-    fn hold(&mut self, server: &str, op: CrdtOp) -> bool {
+    /// identity signed with a device proof that checks as a base of our replica `state`
+    /// (so a content that is no restore point takes no room; while our replica names no
+    /// anchor owner it cannot be judged yet and is held unchecked), and that an asked identity
+    /// is charged with. At most [`CONTENTS_MAX`] (one per asked identity, never reached by
+    /// honest asks) and [`CONTENT_BYTES_MAX`]; past that the heaviest share gives way
+    /// ([`gives_way`]), the newcomer too.
+    fn hold(&mut self, server: &str, op: CrdtOp, state: &ServerState) -> bool {
         let cp = hex::encode(op.content_hash());
         if self.held.get(server).is_some_and(|h| h.contains_key(&cp)) {
             return true;
         }
-        let fits = matches!(op.payload, crate::crdt::operations::CrdtPayload::ServerCheckpoint { .. })
+        let namers = self.namers(server);
+        let Some(&(named, listed)) = namers.get(&cp) else { return false };
+        let (count_max, bytes_max) = self.held_caps();
+        let bytes = serde_json::to_string(&op).map(|j| j.len()).unwrap_or(usize::MAX);
+        let ours = matches!(op.payload, crate::crdt::operations::CrdtPayload::ServerCheckpoint { .. })
             && op.server_id == server
+            && state.server_id == server
             && !self.me.is_empty()
             && op.author == self.me
             && op.proven_device().is_some()
             && op.verify_author().is_ok();
-        let (count_max, bytes_max) = self.held_caps();
-        let bytes = serde_json::to_string(&op).map(|j| j.len()).unwrap_or(usize::MAX);
-        if !fits || bytes > bytes_max || self.namers(server, &cp) == 0 {
+        if !ours || bytes > bytes_max {
             return false;
         }
-        let rank = (self.namers(server, &cp), std::cmp::Reverse(bytes));
+        let owner = state.anchor_owner();
+        let facts = match state.base_of_content(&op).filter(|b| hex::encode(b.hash) == cp) {
+            Some(base) => Some(CpFacts::of(&base)),
+            None if owner.is_none() => None,
+            None => return false,
+        };
         loop {
             let held = self.held.get(server);
             let (count, total) = held.map_or((0, 0), |h| (h.len(), h.values().map(|x| x.bytes).sum::<usize>()));
             if count < count_max && total.saturating_add(bytes) <= bytes_max {
                 break;
             }
-            let Some((victim, victim_rank)) = held
-                .into_iter()
-                .flatten()
-                .map(|(id, x)| (id.clone(), (self.namers(server, id), std::cmp::Reverse(x.bytes))))
-                .min_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            else {
-                return false;
+            let entries = held.into_iter().flatten().map(|(id, x)| {
+                let (n, l) = namers.get(id).copied().unwrap_or_default();
+                (id.as_str(), x.bytes, n, l)
+            });
+            let victim = match gives_way(entries.chain(std::iter::once((cp.as_str(), bytes, named, listed))), &cp) {
+                Some(v) if v != cp => v.to_string(),
+                _ => return false,
             };
-            if victim_rank >= rank {
-                return false;
-            }
             self.release(server, &victim);
         }
-        self.held.entry(server.to_string()).or_default().insert(cp.clone(), Held { op, bytes });
-        self.unwritten.entry(server.to_string()).or_default().insert(cp);
+        let held = Held { op, bytes, facts, owner };
+        self.held.entry(server.to_string()).or_default().insert(cp.clone(), held);
+        self.content_rows.added(server, &cp);
         true
     }
 
@@ -545,16 +654,23 @@ impl WitnessDesk {
 
     /// Stop holding content `cp` of `server`; its row goes at the next write.
     fn release(&mut self, server: &str, cp: &str) {
-        if self.held.get_mut(server).and_then(|h| h.remove(cp)).is_some() && !self.unwritten.get_mut(server).is_some_and(|u| u.remove(cp)) {
-            self.gone.entry(server.to_string()).or_default().insert(cp.to_string());
+        if self.held.get_mut(server).and_then(|h| h.remove(cp)).is_some() {
+            self.content_rows.removed(server, cp);
         }
     }
 
-    fn drop_unnamed(&mut self, server: &str) {
-        let unnamed: Vec<String> =
-            self.held.get(server).into_iter().flatten().map(|(cp, _)| cp.clone()).filter(|cp| self.namers(server, cp) == 0).collect();
-        for cp in unnamed {
+    /// Stop holding every content and record of `server` no asked identity is charged with.
+    fn drop_uncharged(&mut self, server: &str) {
+        let charged: std::collections::HashSet<String> = self.charges(server).into_values().map(str::to_string).collect();
+        let contents: Vec<String> = self.held.get(server).into_iter().flatten().map(|(cp, _)| cp.clone()).filter(|cp| !charged.contains(cp)).collect();
+        for cp in contents {
             self.release(server, &cp);
+        }
+        let records: Vec<String> = self.records.get(server).into_iter().flatten().map(|(r, _)| r.clone()).filter(|r| !charged.contains(r)).collect();
+        for r in records {
+            self.records.get_mut(server).map(|h| h.remove(&r));
+            self.record_checks.get_mut(server).map(|c| c.remove(&r));
+            self.record_rows.removed(server, &r);
         }
     }
 
@@ -563,9 +679,9 @@ impl WitnessDesk {
         self.held.get(server_id)?.get(cp).map(|h| &h.op)
     }
 
-    /// Every content held for `server_id`, by content id.
-    pub(crate) fn held(&self, server_id: &str) -> HashMap<String, &CrdtOp> {
-        self.held.get(server_id).into_iter().flatten().map(|(cp, h)| (cp.clone(), &h.op)).collect()
+    /// Every content held for `server_id`, by content id, with what checked of it.
+    pub(crate) fn held(&self, server_id: &str) -> HashMap<String, &Held> {
+        self.held.get(server_id).into_iter().flatten().map(|(cp, h)| (cp.clone(), h)).collect()
     }
 
     /// Whether the kept row of `server_id` changed since it was last written.
@@ -576,19 +692,32 @@ impl WitnessDesk {
     /// The held contents of `server_id` not written yet (each written once), and the ids
     /// of written ones no longer held (their rows go).
     pub(crate) fn take_content_changes(&mut self, server_id: &str) -> (Vec<(String, &CrdtOp)>, Vec<String>) {
-        let gone = self.gone.remove(server_id).map(|g| g.into_iter().collect()).unwrap_or_default();
-        let fresh = self.unwritten.remove(server_id).unwrap_or_default();
+        let (fresh, gone) = self.content_rows.take(server_id);
         let held = self.held.get(server_id);
         let fresh = fresh.into_iter().filter_map(|cp| held.and_then(|h| h.get(&cp)).map(|h| (cp, &h.op))).collect();
+        (fresh, gone)
+    }
+
+    /// [`Self::take_content_changes`] for the records: (id, content ids) not written yet,
+    /// and written ones no longer kept.
+    pub(crate) fn take_record_changes(&mut self, server_id: &str) -> (Vec<(String, &[String])>, Vec<String>) {
+        let (fresh, gone) = self.record_rows.take(server_id);
+        let kept = self.records.get(server_id);
+        let fresh = fresh.into_iter().filter_map(|r| kept.and_then(|k| k.get(&r)).map(|ids| (r, ids.as_slice()))).collect();
         (fresh, gone)
     }
 
     /// Harness: everything held for `server_id` is due to be written again.
     #[cfg(test)]
     pub(crate) fn mark_unwritten_for_test(&mut self, server_id: &str) {
-        let held: std::collections::BTreeSet<String> = self.held.get(server_id).into_iter().flatten().map(|(cp, _)| cp.clone()).collect();
-        self.unwritten.insert(server_id.to_string(), held);
-        self.gone.remove(server_id);
+        for cp in self.held.get(server_id).into_iter().flatten().map(|(cp, _)| cp.clone()).collect::<Vec<_>>() {
+            self.content_rows.added(server_id, &cp);
+        }
+        for r in self.records.get(server_id).into_iter().flatten().map(|(r, _)| r.clone()).collect::<Vec<_>>() {
+            self.record_rows.added(server_id, &r);
+        }
+        self.content_rows.gone.remove(server_id);
+        self.record_rows.gone.remove(server_id);
         self.dirty.insert(server_id.to_string());
     }
 
@@ -597,8 +726,8 @@ impl WitnessDesk {
         !std::mem::replace(&mut self.kept_loaded, true)
     }
 
-    /// What a restart keeps of `server_id` beside its held contents (`None` when it is
-    /// not being restored): the taken witnesses, the records they name, every ask.
+    /// What a restart keeps of `server_id` beside its held contents and records (`None`
+    /// when it is not being restored): the taken witnesses and every ask.
     pub(crate) fn kept(&self, server_id: &str) -> Option<KeptRestore> {
         let rec = self.recovering.get(server_id).filter(|r| !r.done)?;
         let taken = self.taken.get(server_id).map(Vec::as_slice).unwrap_or_default();
@@ -614,27 +743,34 @@ impl WitnessDesk {
                 received_ms: t.received_ms,
             })
             .collect();
-        let held = self.records.get(server_id);
-        let mut records: Vec<(String, Vec<String>)> =
-            held.into_iter().flatten().filter(|(r, _)| taken.iter().any(|t| &t.witness.rec == *r)).map(|(r, ids)| (r.clone(), ids.clone())).collect();
-        records.sort();
         let mut asked: Vec<(String, i64)> = rec.asked.iter().map(|(m, at)| (m.clone(), *at)).collect();
         asked.sort();
-        Some(KeptRestore { t_ms: rec.t_ms, answers, records, asked, first_ask_ms: rec.first_ask_ms })
+        Some(KeptRestore { t_ms: rec.t_ms, answers, asked, first_ask_ms: rec.first_ask_ms })
     }
 
     /// Take back what the last process kept of `server_id` for our device `us`: only while
     /// the server is still being restored from the same T, and only answers that pass
     /// every receipt check again, answer an ask made for that T, arrived after it and not
-    /// in our future; then the kept `contents` (`(id, op)`, each held again by the rule a
-    /// live one meets). False when the kept restore is stale (no longer restored, another
+    /// in our future; the kept `records` (`(id, content ids)`) only as answers name them,
+    /// then the kept `contents` (`(id, op)`), each held again by the rule a live one meets
+    /// against `state`. False when the kept restore is stale (no longer restored, another
     /// T): the caller deletes it. Whom the view counts is judged per tick (`rejudge`), as
     /// for a live answer. The nonce names the last process's ask: our kept ask binds it.
-    pub(crate) fn restore_kept(&mut self, server_id: &str, us: &str, kept: KeptRestore, contents: Vec<(String, CrdtOp)>, now_ms: i64) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_kept(
+        &mut self,
+        server_id: &str,
+        us: &str,
+        kept: KeptRestore,
+        records: Vec<(String, Vec<String>)>,
+        contents: Vec<(String, CrdtOp)>,
+        state: Option<&ServerState>,
+        now_ms: i64,
+    ) -> bool {
         if !self.recovering.get(server_id).is_some_and(|r| !r.done && r.t_ms > 0 && r.t_ms == kept.t_ms) {
             return false;
         }
-        let records: HashMap<String, Vec<String>> = kept.records.into_iter().collect();
+        let records: HashMap<String, Vec<String>> = records.into_iter().collect();
         for a in kept.answers {
             let asked = Asked { server: server_id.to_string(), t_age_ms: a.t_age_ms, device: a.device, at_ms: a.asked_ms, identity: a.identity };
             let ids = if a.witness.rec.is_empty() { Vec::new() } else { records.get(&a.witness.rec).cloned().unwrap_or_default() };
@@ -644,12 +780,13 @@ impl WitnessDesk {
             }
             self.take(a.witness, ids, asked, a.received_ms);
         }
+        for rec in records.keys() {
+            let kept = self.records.get(server_id).is_some_and(|k| k.contains_key(rec));
+            self.record_rows.loaded(server_id, rec, kept);
+        }
         for (cp, op) in contents {
-            if hex::encode(op.content_hash()) == cp && self.hold(server_id, op) {
-                self.unwritten.get_mut(server_id).map(|u| u.remove(&cp));
-            } else {
-                self.gone.entry(server_id.to_string()).or_default().insert(cp);
-            }
+            let held = hex::encode(op.content_hash()) == cp && state.is_some_and(|s| self.hold(server_id, op, s));
+            self.content_rows.loaded(server_id, &cp, held);
         }
         self.dirty.remove(server_id);
         let Some(rec) = self.recovering.get_mut(server_id) else { return true };
@@ -663,21 +800,44 @@ impl WitnessDesk {
         true
     }
 
-    /// Keep a record's ids, at most [`CONTENTS_MAX`] records per server (no more are
-    /// checked): a new one takes the place of one named by at most one witness, the
-    /// fewest named first, so two honest namers keep theirs against single puppets.
+    /// Keep a record's ids while an asked identity is charged with it, at most
+    /// [`CONTENTS_MAX`] records per server (one per asked identity); past that the
+    /// heaviest share gives way ([`gives_way`]), the newcomer too.
     fn keep_record(&mut self, server: &str, rec: String, ids: Vec<String>) {
-        let namers = |taken: &HashMap<String, Vec<Taken>>, r: &str| taken.get(server).map_or(0, |l| l.iter().filter(|t| t.witness.rec == r).count());
-        let held = self.records.entry(server.to_string()).or_default();
-        held.retain(|r, _| namers(&self.taken, r) > 0);
-        if !held.contains_key(&rec) && held.len() >= CONTENTS_MAX {
-            let Some(weakest) = held.keys().map(|r| (namers(&self.taken, r), r.clone())).min() else { return };
-            if weakest.0 > 1 {
-                return;
-            }
-            held.remove(&weakest.1);
+        if self.records.get(server).is_some_and(|k| k.contains_key(&rec)) {
+            return;
         }
-        held.insert(rec, ids);
+        let namers = self.namers(server);
+        let Some(&(named, listed)) = namers.get(&rec) else { return };
+        let weight = |ids: &[String]| ids.iter().map(String::len).sum::<usize>();
+        let kept = self.records.entry(server.to_string()).or_default();
+        while kept.len() >= CONTENTS_MAX {
+            let entries = kept.iter().map(|(r, ids)| {
+                let (n, l) = namers.get(r).copied().unwrap_or_default();
+                (r.as_str(), weight(ids), n, l)
+            });
+            let victim = match gives_way(entries.chain(std::iter::once((rec.as_str(), weight(&ids), named, listed))), &rec) {
+                Some(v) if v != rec => v.to_string(),
+                _ => return,
+            };
+            kept.remove(&victim);
+            self.record_checks.get_mut(server).map(|c| c.remove(&victim));
+            self.record_rows.removed(server, &victim);
+        }
+        kept.insert(rec.clone(), ids);
+        self.record_rows.added(server, &rec);
+    }
+
+    /// The last check of kept record `rec` of `server_id`.
+    pub(crate) fn record_check(&self, server_id: &str, rec: &str) -> Option<&RecordChecked> {
+        self.record_checks.get(server_id)?.get(rec)
+    }
+
+    /// Note a check of `rec`, while it is kept.
+    pub(crate) fn note_record_check(&mut self, server_id: &str, rec: &str, checked: RecordChecked) {
+        if self.records.get(server_id).is_some_and(|k| k.contains_key(rec)) {
+            self.record_checks.entry(server_id.to_string()).or_default().insert(rec.to_string(), checked);
+        }
     }
 
     /// The content ids of record `rec` of `server_id`, as a witness listed them.
@@ -928,8 +1088,9 @@ impl WitnessDesk {
         self.records.remove(server_id);
         self.held.remove(server_id);
         self.dirty.remove(server_id);
-        self.unwritten.remove(server_id);
-        self.gone.remove(server_id);
+        self.content_rows.forget(server_id);
+        self.record_rows.forget(server_id);
+        self.record_checks.remove(server_id);
         self.asked.retain(|_, a| a.server != server_id);
     }
 
@@ -955,10 +1116,11 @@ fn retire_round_asked() -> usize {
 pub(crate) struct CpFacts {
     pub(crate) generation: u64,
     pub(crate) hlc: crate::crdt::hlc::HlcTimestamp,
-    /// Ancestors by content id, newest first (`cp_lineage`).
-    pub(crate) lineage: Vec<String>,
+    /// Ancestors by content id, newest first (`cp_lineage`). Shared: held facts are read
+    /// every tick and a thief's state may list many.
+    pub(crate) lineage: std::sync::Arc<Vec<String>>,
     /// Member identities of its state.
-    pub(crate) members: std::collections::BTreeSet<String>,
+    pub(crate) members: std::sync::Arc<std::collections::BTreeSet<String>>,
 }
 
 impl CpFacts {
@@ -966,8 +1128,8 @@ impl CpFacts {
         CpFacts {
             generation: base.generation,
             hlc: base.hlc.clone(),
-            lineage: base.state.cp_lineage.clone(),
-            members: base.state.members.keys().cloned().collect(),
+            lineage: std::sync::Arc::new(base.state.cp_lineage.clone()),
+            members: std::sync::Arc::new(base.state.members.keys().cloned().collect()),
         }
     }
 }
@@ -1010,9 +1172,13 @@ pub(crate) struct Judged {
 
 /// Two named ages further apart than this on one identity's devices make it a doubt.
 const LINE_AGE_MS: i64 = 10 * 60 * 1000;
-/// Distinct contents checked per server, and their bytes.
-pub(crate) const CONTENTS_MAX: usize = 16;
+/// Distinct contents, and distinct records, held and checked per server: one per asked
+/// identity, so a count flood never evicts (HOL-SEC-288). Their bytes: a byte flood gives
+/// way by heaviest share ([`gives_way`]).
+pub(crate) const CONTENTS_MAX: usize = super::union_list::MAX_ASKED;
 pub(crate) const CONTENT_BYTES_MAX: usize = 64 * 1024 * 1024;
+// A content at the wire cap always fits once heavier shares gave way.
+const _: () = assert!(super::sync_ext::MAX_BASE_OP_BYTES <= CONTENT_BYTES_MAX);
 
 fn order_key<'a>(facts: &'a std::collections::HashMap<String, CpFacts>, id: &'a str) -> (u64, &'a crate::crdt::hlc::HlcTimestamp, &'a str) {
     let f = &facts[id];
@@ -1204,33 +1370,33 @@ pub(crate) mod tests {
         let (w, op, _) = WitnessDesk::default().answer(&store(), &state, &view, &ask("n1", 3_000), &us, &me, NOW).unwrap();
         let mut desk = WitnessDesk::default();
         desk.set_identity(&owner);
-        desk.receive(&me.peer_id(), w.clone(), op.clone(), vec![], NOW);
+        desk.receive(&me.peer_id(), w.clone(), op.clone(), vec![], Some(&state), NOW);
         assert!(desk.taken(&state.server_id).is_empty(), "an answer to no ask of ours");
         desk.asked(&us, &me.peer_id(), &state.server_id, "n1", w.t_age_ms, NOW);
-        desk.receive(&keys(33).1, w.clone(), op.clone(), vec![], NOW);
+        desk.receive(&keys(33).1, w.clone(), op.clone(), vec![], Some(&state), NOW);
         assert!(desk.taken(&state.server_id).is_empty(), "relayed by a device it does not name");
         let mut forged = w.clone();
         forged.cp = hex::encode(thief_cp.content_hash());
-        desk.receive(&me.peer_id(), forged, Some(thief_cp.clone()), vec![], NOW);
+        desk.receive(&me.peer_id(), forged, Some(thief_cp.clone()), vec![], Some(&state), NOW);
         assert!(desk.taken(&state.server_id).is_empty(), "a changed field breaks the signature");
-        desk.receive(&me.peer_id(), w.clone(), Some(thief_cp.clone()), vec![], NOW);
+        desk.receive(&me.peer_id(), w.clone(), Some(thief_cp.clone()), vec![], Some(&state), NOW);
         assert!(desk.taken(&state.server_id).is_empty(), "content that is not the named checkpoint");
         let mut aged = w.clone();
         aged.t_age_ms += 1;
-        desk.receive(&me.peer_id(), aged, op.clone(), vec![], NOW);
+        desk.receive(&me.peer_id(), aged, op.clone(), vec![], Some(&state), NOW);
         assert!(desk.taken(&state.server_id).is_empty(), "an age our ask did not name");
         let (signed_other_age, other_op, _) = WitnessDesk::default().answer(&store(), &state, &view, &ask("n1", 2_000), &us, &me, NOW).unwrap();
         assert!(signed_other_age.verifies());
-        desk.receive(&me.peer_id(), signed_other_age, other_op, vec![], NOW);
+        desk.receive(&me.peer_id(), signed_other_age, other_op, vec![], Some(&state), NOW);
         assert!(desk.taken(&state.server_id).is_empty(), "a well-signed witness to an age our ask did not name");
         let other = keys(34).0;
         let (unasked, unasked_op, _) = WitnessDesk::default().answer(&store(), &state, &view, &ask("n1", 3_000), &us, &other, NOW).unwrap();
-        desk.receive(&other.peer_id(), unasked, unasked_op, vec![], NOW);
+        desk.receive(&other.peer_id(), unasked, unasked_op, vec![], Some(&state), NOW);
         assert!(desk.taken(&state.server_id).is_empty(), "a well-signed witness from a device the nonce never went to");
         let elsewhere = CpWitness::sign("zz", &us, &WitnessAsk { nonce: w.nonce.clone(), t_age_ms: w.t_age_ms }, w.cp.clone(), w.folded_age_ms, &me).unwrap();
-        desk.receive(&me.peer_id(), elsewhere, None, vec![], NOW);
+        desk.receive(&me.peer_id(), elsewhere, None, vec![], Some(&state), NOW);
         assert!(desk.taken(&state.server_id).is_empty() && desk.taken("zz").is_empty(), "a well-signed witness for a server our ask did not name");
-        desk.receive(&me.peer_id(), w.clone(), op, vec![], NOW);
+        desk.receive(&me.peer_id(), w.clone(), op, vec![], Some(&state), NOW);
         assert_eq!(desk.taken(&state.server_id).len(), 1, "the witness is kept");
         assert_eq!(desk.held_content(&state.server_id, &hex::encode(cp1.content_hash())).map(|o| o.hlc.clone()), Some(cp1.hlc));
     }
@@ -1240,7 +1406,7 @@ pub(crate) mod tests {
             .iter()
             .map(|(id, generation, lineage, members)| {
                 let hlc = crate::crdt::hlc::HlcTimestamp { physical_ms: *generation * 1_000, counter: 0, actor: "o".into() };
-                let f = CpFacts { generation: *generation, hlc, lineage: lineage.iter().map(|l| l.to_string()).collect(), members: members.iter().map(|m| m.to_string()).collect() };
+                let f = CpFacts { generation: *generation, hlc, lineage: std::sync::Arc::new(lineage.iter().map(|l| l.to_string()).collect()), members: std::sync::Arc::new(members.iter().map(|m| m.to_string()).collect()) };
                 (id.to_string(), f)
             })
             .collect()
@@ -1248,6 +1414,127 @@ pub(crate) mod tests {
 
     fn seen(identity: &str, cp: &str, age: i64) -> Seen {
         Seen { identity: identity.into(), cp: cp.into(), folded_age_ms: age, received_ms: 1_000_000 }
+    }
+
+    /// Review 3: thief checkpoints (the stolen owner device signs them, its own device
+    /// proof) named by puppet identities fill the 16 held slots, each named by as many
+    /// asked identities as the honest point X or more: X's only content is evicted, and an
+    /// honest member's new answer carrying X never brings it back. Puppets are asked by
+    /// the real `due_asks` (union list, three devices per identity per round; a puppet is
+    /// not counted, so asked again every ten minutes, and new devices answer each time).
+    fn review3_run(puppets: usize) -> (bool, bool, Vec<usize>, usize) {
+        use crate::crdt::testkeys::keys_n;
+        let (state, cp1, phone, owner, junk) = crate::crdt::settle::tests::thief_checkpoints(16);
+        let us = phone.peer_id();
+        let sid = state.server_id.clone();
+        let x = hex::encode(cp1.content_hash());
+        for j in &junk {
+            assert!(j.author == owner && j.server_id == sid && j.proven_device().is_some() && j.verify_author().is_ok(), "precondition: a thief checkpoint the hold rule takes: author {} server {} ({sid}) dev {:?} verify {:?} payload cp {}", j.author == owner, j.server_id, j.proven_device(), j.verify_author().is_ok(), matches!(j.payload, crate::crdt::operations::CrdtPayload::ServerCheckpoint { .. }));
+        }
+        let size = |op: &CrdtOp| serde_json::to_string(op).unwrap().len();
+        // device id -> (keys_n index, junk index or None for X)
+        let mut dev: HashMap<String, (u32, Option<usize>)> = HashMap::new();
+        let honest: Vec<(String, String)> = (0..2u32).map(|i| {
+            let (id, d) = (keys_n(2_000 + i).1, keys_n(2_100 + i).1);
+            dev.insert(d.clone(), (2_100 + i, None));
+            (id, d)
+        }).collect();
+        let per = 3 * 7;
+        let puppet: Vec<(String, Vec<String>)> = (0..puppets as u32).map(|p| {
+            let id = keys_n(3_000 + p).1;
+            let ds = (0..per as u32).map(|k| {
+                let n = 4_000 + p * 100 + k;
+                let d = keys_n(n).1;
+                dev.insert(d.clone(), (n, Some(k as usize % 16)));
+                d
+            }).collect();
+            (id, ds)
+        }).collect();
+        let mut desk = WitnessDesk::default();
+        desk.set_identity(&owner);
+        desk.recover(&sid, KEPT_T);
+        let mut members: Vec<(String, MemberSource)> = honest.iter().map(|(m, _)| (m.clone(), MemberSource::Contact)).collect();
+        members.extend(puppet.iter().map(|(m, _)| (m.clone(), MemberSource::JoinAnswer)));
+        desk.note_members(&sid, members);
+        let mut evicted_at = None;
+        for round in 0..7usize {
+            let now = NOW + round as i64 * ANSWER_EVERY_MS;
+            let devices_of = |m: &str| -> Vec<String> {
+                if let Some((_, d)) = honest.iter().find(|(i, _)| i == m) {
+                    return vec![d.clone()];
+                }
+                puppet.iter().find(|(i, _)| i == m).map(|(_, ds)| ds[round * 3..round * 3 + 3].to_vec()).unwrap_or_default()
+            };
+            let asks = desk.due_asks(&sid, &[], &devices_of, &owner, &us, now);
+            for (to, ask) in asks {
+                let (n, j) = dev[&to];
+                let op = match j { None => cp1.clone(), Some(j) => junk[j].clone() };
+                let w = CpWitness::sign(&sid, &us, &ask, hex::encode(op.content_hash()), 0, &keys_n(n).0).unwrap();
+                desk.receive(&to, w, Some(op), vec![], Some(&state), now + 10);
+                if evicted_at.is_none() && desk.held_content(&sid, &x).is_none() {
+                    evicted_at = Some(round);
+                }
+            }
+        }
+        let evicted = evicted_at.is_some();
+        let back = desk.held_content(&sid, &x).is_some();
+        hollow_log!("[REVIEW3] puppets={puppets} X bytes={} junk bytes={:?} evicted_at_round={evicted_at:?} X held at the end={back} held={}", size(&cp1), junk.iter().map(size).collect::<Vec<_>>(), desk.held(&sid).len());
+        (evicted, back, junk.iter().map(size).collect(), size(&cp1))
+    }
+
+    #[test]
+    fn review3_puppet_named_thief_checkpoints_never_evict_the_honest_point() {
+        let (evicted, back, _, _) = review3_run(3);
+        assert!(!evicted && back, "thief checkpoints named by 3 puppet identities evicted the honest point named by 2 honest members (evicted={evicted}, held at the end={back})");
+    }
+
+    #[test]
+    fn review3_tie_by_size_with_as_many_puppets_as_honest_namers() {
+        let (evicted, back, junk, x) = review3_run(2);
+        assert!(!evicted && back, "2 puppet identities, as many as X's honest namers, evicted X by the size tie-break (X {x} bytes, junk {junk:?})");
+    }
+
+    /// A record flood, live: 11 puppet identities answer first, three devices each, naming
+    /// 16 records two devices apiece; the one honest member's device names its own record
+    /// last. Each asked identity is charged one record, so the honest one is kept (and
+    /// checkable). Before, records were ranked by the DEVICES naming them, 16 at most, and
+    /// a new one took a place only from a record named once: the honest record never got in.
+    #[test]
+    fn a_record_flood_never_keeps_an_honest_record_out() {
+        use crate::crdt::testkeys::keys_n;
+        let (sid, t_ms, now) = ("r", 3_000, 10_000);
+        let (us, owner) = (keys_n(1_000).1, keys_n(1_001).1);
+        let (honest, honest_dev) = (keys_n(2_000).1, keys_n(2_100).0);
+        let puppets: Vec<(String, Vec<NativeKeypair>)> = (0..11u32).map(|p| (keys_n(3_000 + p).1, (0..3).map(|d| keys_n(4_000 + p * 10 + d).0).collect())).collect();
+        let ids_of = |n: u32| vec![format!("{:064x}", 2 * n + 1), format!("{:064x}", 2 * n + 2)];
+        let mut desk = WitnessDesk::default();
+        desk.recover(sid, t_ms);
+        let mut members: Vec<(String, MemberSource)> = puppets.iter().map(|(m, _)| (m.clone(), MemberSource::JoinAnswer)).collect();
+        members.push((honest.clone(), MemberSource::JoinAnswer));
+        desk.note_members(sid, members);
+        let devices_of = |m: &str| -> Vec<String> {
+            if m == honest {
+                return vec![honest_dev.peer_id()];
+            }
+            puppets.iter().find(|(p, _)| p == m).map(|(_, ds)| ds.iter().map(|d| d.peer_id()).collect()).unwrap_or_default()
+        };
+        let key_of = |d: &str| puppets.iter().flat_map(|(_, ds)| ds.iter()).chain(std::iter::once(&honest_dev)).find(|k| k.peer_id() == d).unwrap();
+        let asks = desk.due_asks(sid, &[], &devices_of, &owner, &us, now);
+        assert_eq!(asks.len(), 34, "precondition: every device is asked");
+        let mut k = 0u32;
+        for (to, ask) in asks {
+            let ids = if to == honest_dev.peer_id() {
+                ids_of(100)
+            } else {
+                k += 1;
+                ids_of(((k - 1) / 2).min(15))
+            };
+            let w = CpWitness::sign_with(sid, &us, &ask, String::new(), crate::crdt::record::record_id(sid, &ids), 5, key_of(&to)).unwrap();
+            desk.receive(&to, w, None, ids, None, now + 10);
+        }
+        let honest_rec = crate::crdt::record::record_id(sid, &ids_of(100));
+        assert!(desk.taken(sid).iter().any(|t| t.witness.rec == honest_rec), "precondition: the honest witness is taken");
+        assert!(desk.record_ids(sid, &honest_rec).is_some(), "the honest member's record was kept out by puppet records");
     }
 
     /// Review F5b item 1: on a server without a point before T, two puppets naming one
@@ -1439,13 +1726,13 @@ pub(crate) mod tests {
 
         let mut desk = WitnessDesk::default();
         assert!(desk.asked(&asker, &me.peer_id(), "s", "n1", a.t_age_ms, NOW));
-        desk.receive(&me.peer_id(), v3.clone(), None, ids[..1].to_vec(), NOW);
+        desk.receive(&me.peer_id(), v3.clone(), None, ids[..1].to_vec(), None, NOW);
         assert!(desk.taken("s").is_empty(), "ids that do not recompute the record");
-        desk.receive(&me.peer_id(), v3.clone(), None, vec![ids[1].clone(), ids[0].clone()], NOW);
+        desk.receive(&me.peer_id(), v3.clone(), None, vec![ids[1].clone(), ids[0].clone()], None, NOW);
         assert!(desk.taken("s").is_empty(), "ids out of order");
-        desk.receive(&me.peer_id(), v2.clone(), None, ids.clone(), NOW);
+        desk.receive(&me.peer_id(), v2.clone(), None, ids.clone(), None, NOW);
         assert!(desk.taken("s").is_empty(), "ids beside a witness naming no record");
-        desk.receive(&me.peer_id(), v3, None, ids.clone(), NOW);
+        desk.receive(&me.peer_id(), v3, None, ids.clone(), None, NOW);
         assert_eq!(desk.taken("s").len(), 1);
         assert_eq!(desk.record_ids("s", &rec), Some(ids.as_slice()));
     }
@@ -1464,6 +1751,7 @@ pub(crate) mod tests {
         pub(crate) w: CpWitness,
         pub(crate) cp1: CrdtOp,
         pub(crate) thief_cp: CrdtOp,
+        pub(crate) state: ServerState,
     }
 
     /// A restore from T = [`KEPT_T`] that asked one member's device at `NOW` and took its
@@ -1480,11 +1768,11 @@ pub(crate) mod tests {
         let asks = desk.due_asks(&sid, &[], &|_| vec![member_dev.clone()], &owner, &us, NOW);
         let (to, a) = asks.into_iter().next().expect("the member is asked");
         let (w, op, _) = WitnessDesk::default().answer(&store(), &state, &view, &a, &us, &member, NOW).expect("answered");
-        desk.receive(&to, w.clone(), op, vec![], NOW + 100);
+        desk.receive(&to, w.clone(), op, vec![], Some(&state), NOW + 100);
         assert_eq!(desk.taken(&sid).len(), 1, "precondition: the witness is taken");
         assert!(desk.held_content(&sid, &w.cp).is_some(), "precondition: its content is held");
         desk.keep_contents(&sid, [w.cp.clone()].into());
-        TakenWorld { desk, sid, us, owner, member_dev, member, w, cp1, thief_cp }
+        TakenWorld { desk, sid, us, owner, member_dev, member, w, cp1, thief_cp, state }
     }
 
     fn kept_row(desk: &WitnessDesk, sid: &str) -> KeptRestore {
@@ -1498,7 +1786,7 @@ pub(crate) mod tests {
     /// dropped, and a kept content is held again only under its own id.
     #[test]
     fn kept_witnesses_come_back_after_a_restart_only_as_they_were_taken() {
-        let TakenWorld { mut desk, sid, us, owner, member_dev, member, w, cp1, thief_cp } = desk_with_a_taken_witness();
+        let TakenWorld { mut desk, sid, us, owner, member_dev, member, w, cp1, thief_cp, state } = desk_with_a_taken_witness();
         assert!(desk.take_dirty(&sid), "a taken witness is due to be kept");
         let row = kept_row(&desk, &sid);
         let contents = vec![(w.cp.clone(), cp1.clone())];
@@ -1512,7 +1800,7 @@ pub(crate) mod tests {
         let later = NOW + 60_000;
 
         let mut back = fresh(KEPT_T);
-        assert!(back.restore_kept(&sid, &us, row.clone(), contents.clone(), later));
+        assert!(back.restore_kept(&sid, &us, row.clone(), Vec::new(), contents.clone(), Some(&state), later));
         assert_eq!(back.taken(&sid).len(), 1, "the kept witness did not come back");
         let t = &back.taken(&sid)[0];
         assert_eq!((&t.witness, t.received_ms), (&w, NOW + 100));
@@ -1524,11 +1812,11 @@ pub(crate) mod tests {
 
         let none = |d: &WitnessDesk| d.taken(&sid).is_empty();
         let mut moved = fresh(KEPT_T + 1);
-        assert!(!moved.restore_kept(&sid, &us, row.clone(), contents.clone(), later) && none(&moved), "a restore moved to another T took the old answers");
+        assert!(!moved.restore_kept(&sid, &us, row.clone(), Vec::new(), contents.clone(), Some(&state), later) && none(&moved), "a restore moved to another T took the old answers");
         let mut idle = WitnessDesk::default();
-        assert!(!idle.restore_kept(&sid, &us, row.clone(), contents.clone(), later) && none(&idle), "a server no longer restored took answers");
+        assert!(!idle.restore_kept(&sid, &us, row.clone(), Vec::new(), contents.clone(), Some(&state), later) && none(&idle), "a server no longer restored took answers");
         let mut other = fresh(KEPT_T);
-        assert!(other.restore_kept(&sid, &keys(33).1, row.clone(), contents.clone(), later) && none(&other), "answers to another device's asks");
+        assert!(other.restore_kept(&sid, &keys(33).1, row.clone(), Vec::new(), contents.clone(), Some(&state), later) && none(&other), "answers to another device's asks");
 
         let mut changed: Vec<(&str, KeptRestore)> = Vec::new();
         let mut r = row.clone();
@@ -1554,19 +1842,19 @@ pub(crate) mod tests {
         changed.push(("an answer from before its ask", r));
         for (why, r) in changed {
             let mut d = fresh(KEPT_T);
-            assert!(d.restore_kept(&sid, &us, r, contents.clone(), later) && none(&d), "{why}");
+            assert!(d.restore_kept(&sid, &us, r, Vec::new(), contents.clone(), Some(&state), later) && none(&d), "{why}");
             assert!(d.held_content(&sid, &w.cp).is_none(), "{why}: its content was held with no answer naming it");
         }
         let mut early = fresh(KEPT_T);
-        assert!(early.restore_kept(&sid, &us, row.clone(), contents.clone(), NOW) && none(&early), "an answer from our future");
+        assert!(early.restore_kept(&sid, &us, row.clone(), Vec::new(), contents.clone(), Some(&state), NOW) && none(&early), "an answer from our future");
         let mut d = fresh(KEPT_T);
-        assert!(d.restore_kept(&sid, &us, row.clone(), vec![(w.cp.clone(), thief_cp.clone())], later));
+        assert!(d.restore_kept(&sid, &us, row.clone(), Vec::new(), vec![(w.cp.clone(), thief_cp.clone())], Some(&state), later));
         assert!(d.held_content(&sid, &w.cp).is_none(), "a content that is not the one named was held under its id");
         assert_eq!(d.take_content_changes(&sid).1, vec![w.cp.clone()], "its row goes");
 
         desk.finish(&sid);
         assert!(desk.kept(&sid).is_none(), "a finished restore keeps nothing");
-        assert!(!desk.restore_kept(&sid, &us, row, contents, later) && none(&desk), "a finished restore took answers back");
+        assert!(!desk.restore_kept(&sid, &us, row, Vec::new(), contents, Some(&state), later) && none(&desk), "a finished restore took answers back");
     }
 
     /// A kept restore takes back one answer per witness device, at most
@@ -1585,7 +1873,7 @@ pub(crate) mod tests {
         answers.extend((0..TAKEN_PER_SERVER as u32 + 10).map(answer));
         let mut desk = WitnessDesk::default();
         desk.recover("s", KEPT_T);
-        assert!(desk.restore_kept("s", &us, KeptRestore { t_ms: KEPT_T, answers, ..Default::default() }, Vec::new(), NOW));
+        assert!(desk.restore_kept("s", &us, KeptRestore { t_ms: KEPT_T, answers, ..Default::default() }, Vec::new(), Vec::new(), None, NOW));
         let taken = desk.taken("s");
         assert_eq!(taken.len(), TAKEN_PER_SERVER, "more answers than a server takes");
         let devices: std::collections::HashSet<&str> = taken.iter().map(|t| t.witness.by.as_str()).collect();
@@ -1604,7 +1892,7 @@ pub(crate) mod tests {
         desk.note_members("s", vec![(silent.clone(), MemberSource::Contact)]);
         let asked = vec![(silent.clone(), NOW), ("not an id".into(), NOW), (keys(42).1, NOW + 120_000)];
         let kept = KeptRestore { t_ms: KEPT_T, asked, first_ask_ms: Some(NOW), ..Default::default() };
-        assert!(desk.restore_kept("s", &us, kept, Vec::new(), NOW + 60_000));
+        assert!(desk.restore_kept("s", &us, kept, Vec::new(), Vec::new(), None, NOW + 60_000));
         let devices = |_: &str| vec![keys(43).1];
         assert_eq!(desk.stage("s", NOW + 60_000), Some(Stage::Checking), "an asked member that has not answered ended the wait");
         assert!(desk.due_asks("s", &[], &devices, "owner", &us, NOW + 60_000).is_empty(), "the silent member was asked again inside its ten minutes");
@@ -1623,7 +1911,7 @@ pub(crate) mod tests {
         let many: Vec<(String, i64)> = (0..super::super::union_list::MAX_ASKED as u32 + 6).map(|n| (crate::crdt::testkeys::keys_n(n).1, NOW)).collect();
         let mut desk = WitnessDesk::default();
         desk.recover("s", KEPT_T);
-        assert!(desk.restore_kept("s", &us, KeptRestore { t_ms: KEPT_T, asked: many, ..Default::default() }, Vec::new(), NOW));
+        assert!(desk.restore_kept("s", &us, KeptRestore { t_ms: KEPT_T, asked: many, ..Default::default() }, Vec::new(), Vec::new(), None, NOW));
         assert_eq!(desk.recovering["s"].asked.len(), super::super::union_list::MAX_ASKED, "more asked identities than a restore asks");
     }
 
@@ -1649,8 +1937,8 @@ pub(crate) mod tests {
         assert!(desk.asked(&us, &puppet.peer_id(), sid, "p1", t_age_ms, NOW));
         assert!(desk.asked(&us, &honest.peer_id(), sid, "h1", t_age_ms, NOW));
         // The puppet answers first, naming the honest point with its content.
-        desk.receive(&puppet.peer_id(), sign("p1", cp.clone(), &puppet, t_age_ms), Some(cp1.clone()), vec![], NOW + 10);
-        desk.receive(&honest.peer_id(), sign("h1", cp.clone(), &honest, t_age_ms), Some(cp1.clone()), vec![], NOW + 20);
+        desk.receive(&puppet.peer_id(), sign("p1", cp.clone(), &puppet, t_age_ms), Some(cp1.clone()), vec![], Some(&state), NOW + 10);
+        desk.receive(&honest.peer_id(), sign("h1", cp.clone(), &honest, t_age_ms), Some(cp1.clone()), vec![], Some(&state), NOW + 20);
         assert_eq!(desk.taken(sid).len(), 2, "precondition: both taken");
         assert_eq!(desk.held(sid).len(), 1, "one copy per content id");
         desk.keep_contents(sid, [cp.clone()].into());
@@ -1660,7 +1948,7 @@ pub(crate) mod tests {
         let reanswer = |d: &mut WitnessDesk| {
             let age = reask_at - KEPT_T;
             assert!(d.asked(&us, &puppet.peer_id(), sid, "p2", age, reask_at));
-            d.receive(&puppet.peer_id(), sign("p2", String::new(), &puppet, age), None, vec![], reask_at + 10);
+            d.receive(&puppet.peer_id(), sign("p2", String::new(), &puppet, age), None, vec![], None, reask_at + 10);
         };
         let x_checkable = |d: &WitnessDesk| d.held_content(sid, &cp).is_some();
 
@@ -1670,7 +1958,7 @@ pub(crate) mod tests {
         let mut back = WitnessDesk::default();
         back.set_identity(&owner);
         back.recover(sid, KEPT_T);
-        assert!(back.restore_kept(sid, &us, row, vec![(cp.clone(), cp1.clone())], NOW + 500));
+        assert!(back.restore_kept(sid, &us, row, Vec::new(), vec![(cp.clone(), cp1.clone())], Some(&state), NOW + 500));
         assert_eq!(back.taken(sid).len(), 2, "precondition: both answers came back");
         assert!(x_checkable(&back), "precondition: X came back");
         reanswer(&mut back);
@@ -1678,14 +1966,15 @@ pub(crate) mod tests {
 
         let age = reask_at - KEPT_T;
         assert!(back.asked(&us, &honest.peer_id(), sid, "h2", age, reask_at));
-        back.receive(&honest.peer_id(), sign("h2", String::new(), &honest, age), None, vec![], reask_at + 20);
+        back.receive(&honest.peer_id(), sign("h2", String::new(), &honest, age), None, vec![], None, reask_at + 20);
         assert!(!x_checkable(&back), "a content no taken witness names is still held");
         assert_eq!(back.take_content_changes(sid).1, vec![cp], "its row is not deleted");
     }
 
-    /// Only a checkpoint of the server our identity signed with a device proof, named by
-    /// a taken witness, is held; when full, a content named by more identities (the
-    /// smaller among equals) takes the place of the one ranking lowest, never the reverse.
+    /// Only a checkpoint of the server our identity signed with a device proof, that
+    /// checks as a base and that an asked identity is charged with, is held. When a table
+    /// is full the heaviest share (bytes split across the identities naming it) gives way,
+    /// the newcomer too; an identity counts once, whatever its devices name.
     #[test]
     fn held_contents_are_ours_bounded_and_fair() {
         let (state, _, cp1, thief_cp, phone, owner) = crate::crdt::settle::tests::witness_world();
@@ -1700,7 +1989,7 @@ pub(crate) mod tests {
         let (kp, dev, _) = crate::crdt::testkeys::keys_n(999);
         assert!(d.asked(&us, &dev, "other", "o1", t_age_ms, NOW));
         let w = CpWitness::sign("other", &us, &WitnessAsk { nonce: "o1".into(), t_age_ms }, x.clone(), 0, &kp).unwrap();
-        d.receive(&dev, w, Some(cp1.clone()), vec![], NOW);
+        d.receive(&dev, w, Some(cp1.clone()), vec![], Some(&state), NOW);
         assert!(d.taken("other").len() == 1 && d.held("other").is_empty(), "a checkpoint of another server");
         let mut name = |d: &mut WitnessDesk, cp: &str, identity: &str, content: Option<CrdtOp>| {
             n += 1;
@@ -1709,7 +1998,7 @@ pub(crate) mod tests {
             assert!(d.asked(&us, &dev, &sid, &nonce, t_age_ms, NOW));
             d.asked.get_mut(&nonce).unwrap().identity = identity.to_string();
             let w = CpWitness::sign(&sid, &us, &WitnessAsk { nonce, t_age_ms }, cp.to_string(), 0, &kp).unwrap();
-            d.receive(&dev, w, content, vec![], NOW);
+            d.receive(&dev, w, content, vec![], Some(&state), NOW + i64::from(n));
         };
         let desk_with = |caps: (usize, usize)| {
             let mut d = WitnessDesk::default();
@@ -1727,6 +2016,11 @@ pub(crate) mod tests {
         let mut d = desk_with((CONTENTS_MAX, CONTENT_BYTES_MAX));
         name(&mut d, &hex::encode(founding.content_hash()), "a", Some(founding));
         assert!(d.held(&sid).is_empty(), "an op that is no checkpoint");
+        let no_base = crate::crdt::settle::tests::checkpoint_no_base(&state);
+        assert!(no_base.author == owner && no_base.server_id == sid && no_base.proven_device().is_some() && no_base.verify_author().is_ok() && state.base_of_content(&no_base).is_none(), "precondition");
+        let mut d = desk_with((CONTENTS_MAX, CONTENT_BYTES_MAX));
+        name(&mut d, &hex::encode(no_base.content_hash()), "a", Some(no_base));
+        assert!(d.held(&sid).is_empty(), "a checkpoint that is no base took room");
 
         let size = |op: &CrdtOp| serde_json::to_string(op).unwrap().len();
         let (small, large, small_op, large_op) = if size(&cp1) < size(&thief_cp) { (x.clone(), y.clone(), cp1.clone(), thief_cp.clone()) } else { (y.clone(), x.clone(), thief_cp.clone(), cp1.clone()) };
@@ -1734,16 +2028,183 @@ pub(crate) mod tests {
         let mut d = desk_with((1, CONTENT_BYTES_MAX));
         name(&mut d, &small, "a", Some(small_op.clone()));
         name(&mut d, &large, "b", Some(large_op.clone()));
-        assert_eq!(held(&d), vec![small.clone()], "a larger content named by as many identities took the place of a smaller one");
+        assert_eq!(held(&d), vec![small.clone()], "a heavier share took the place of a lighter one");
         name(&mut d, &large, "c", Some(large_op.clone()));
-        assert_eq!(held(&d), vec![large.clone()], "two identities' content did not take the place of one's");
+        assert_eq!(held(&d), vec![large.clone()], "a content two identities share did not take the place of one's alone");
         name(&mut d, &small, "a", Some(small_op.clone()));
         assert_eq!(held(&d), vec![large.clone()], "one identity naming it twice counted twice");
+        name(&mut d, &small, "d", Some(small_op.clone()));
+        assert_eq!(held(&d), vec![small.clone()], "a lighter share (two identities, fewer bytes) did not take the place of a heavier one");
 
         let mut d = desk_with((CONTENTS_MAX, size(&cp1).max(size(&thief_cp))));
+        name(&mut d, &large, "a", Some(large_op.clone()));
+        name(&mut d, &small, "b", Some(small_op.clone()));
+        assert_eq!(held(&d), vec![small.clone()], "past the byte budget the heavier of two shares stays");
+
+        // An identity is charged only what its newest answer names: its older devices'
+        // contents stop being held, and a device naming none frees what it named.
+        let mut d = desk_with((CONTENTS_MAX, CONTENT_BYTES_MAX));
+        name(&mut d, &small, "a", Some(small_op));
+        assert_eq!(held(&d), vec![small.clone()], "precondition");
         name(&mut d, &large, "a", Some(large_op));
-        name(&mut d, &small, "b", Some(small_op));
-        assert_eq!(held(&d), vec![small], "past the byte budget the larger of two equally named contents stays");
+        assert_eq!(held(&d), vec![large.clone()], "an identity kept two contents held");
+        name(&mut d, "", "a", None);
+        assert!(held(&d).is_empty(), "a witness naming nothing kept a content held");
+    }
+
+    /// Each asked identity holds its own record, past the old cap of 16: 20 puppet
+    /// identities name a record each before the honest member names its own.
+    #[test]
+    fn every_asked_identity_keeps_its_own_record_past_sixteen() {
+        use crate::crdt::testkeys::keys_n;
+        let (sid, t_ms, now) = ("r", 3_000, 10_000);
+        let (us, owner) = (keys_n(1_000).1, keys_n(1_001).1);
+        let who: Vec<(String, NativeKeypair)> = (0..21u32).map(|p| (keys_n(3_100 + p).1, keys_n(4_100 + p).0)).collect();
+        let ids_of = |n: usize| vec![format!("{:064x}", 2 * n + 1), format!("{:064x}", 2 * n + 2)];
+        let mut desk = WitnessDesk::default();
+        desk.recover(sid, t_ms);
+        desk.note_members(sid, who.iter().map(|(m, _)| (m.clone(), MemberSource::JoinAnswer)).collect());
+        let devices_of = |m: &str| who.iter().find(|(i, _)| i == m).map(|(_, k)| vec![k.peer_id()]).unwrap_or_default();
+        let asks = desk.due_asks(sid, &[], &devices_of, &owner, &us, now);
+        assert_eq!(asks.len(), who.len(), "precondition: every identity is asked");
+        for (to, ask) in asks {
+            let n = who.iter().position(|(_, k)| k.peer_id() == to).unwrap();
+            let w = CpWitness::sign_with(sid, &us, &ask, String::new(), crate::crdt::record::record_id(sid, &ids_of(n)), 5, &who[n].1).unwrap();
+            desk.receive(&to, w, None, ids_of(n), None, now + n as i64);
+        }
+        let kept = (0..who.len()).filter(|n| desk.record_ids(sid, &crate::crdt::record::record_id(sid, &ids_of(*n))).is_some()).count();
+        assert_eq!(kept, who.len(), "an asked identity's record was left out");
+    }
+
+    /// A record an identity's newer answer no longer names is never kept, in whatever
+    /// order a restart takes the answers back.
+    #[test]
+    fn a_record_an_identitys_newer_answer_dropped_is_not_kept_after_a_restart() {
+        let us = keys(31).1;
+        let sid = "r";
+        let t_age_ms = NOW - KEPT_T;
+        let ids = vec!["a".repeat(64), "b".repeat(64)];
+        let rec = crate::crdt::record::record_id(sid, &ids);
+        let mut d = WitnessDesk::default();
+        d.recover(sid, KEPT_T);
+        let mut answer = |d: &mut WitnessDesk, n: u32, rec: &str, ids: Vec<String>| {
+            let (kp, dev, _) = crate::crdt::testkeys::keys_n(1_200 + n);
+            let nonce = format!("x{n}");
+            assert!(d.asked(&us, &dev, sid, &nonce, t_age_ms, NOW));
+            d.asked.get_mut(&nonce).unwrap().identity = "a".into();
+            let w = CpWitness::sign_with(sid, &us, &WitnessAsk { nonce, t_age_ms }, String::new(), rec.to_string(), 5, &kp).unwrap();
+            d.receive(&dev, w, None, ids, None, NOW + i64::from(n));
+        };
+        answer(&mut d, 1, &rec, ids.clone());
+        assert!(d.record_ids(sid, &rec).is_some(), "precondition: the record is kept");
+        answer(&mut d, 2, "", Vec::new());
+        assert!(d.record_ids(sid, &rec).is_none(), "a record the identity's newer answer dropped is still kept");
+        let mut row = kept_row(&d, sid);
+        row.answers.reverse();
+        let mut back = WitnessDesk::default();
+        back.recover(sid, KEPT_T);
+        assert!(back.restore_kept(sid, &us, row, vec![(rec.clone(), ids)], Vec::new(), None, NOW + 60_000));
+        assert_eq!(back.taken(sid).len(), 2, "precondition: both answers came back");
+        assert!(back.record_ids(sid, &rec).is_none(), "the older answer's record was kept after a restart");
+    }
+
+    /// Whether a content's namers include a member a contact or a friend's entry lists.
+    #[test]
+    fn a_contents_namers_note_a_listed_member() {
+        let us = keys(31).1;
+        let t_age_ms = NOW - KEPT_T;
+        let cp = "c".repeat(64);
+        let mut d = WitnessDesk::default();
+        d.recover("s", KEPT_T);
+        d.note_members("s", vec![("listed".into(), MemberSource::Contact), ("answered".into(), MemberSource::JoinAnswer)]);
+        for (n, who) in [(1u32, "answered"), (2, "listed")] {
+            let (kp, dev, _) = crate::crdt::testkeys::keys_n(1_300 + n);
+            let nonce = format!("l{n}");
+            assert!(d.asked(&us, &dev, "s", &nonce, t_age_ms, NOW));
+            d.asked.get_mut(&nonce).unwrap().identity = who.into();
+            let w = CpWitness::sign("s", &us, &WitnessAsk { nonce, t_age_ms }, cp.clone(), 0, &kp).unwrap();
+            d.receive(&dev, w, None, vec![], None, NOW);
+            assert_eq!(d.namers("s").get(&cp).copied(), Some((n as usize, who == "listed")), "after {who}");
+        }
+    }
+
+    /// A content our replica cannot judge yet (it names no anchor owner) is held
+    /// unchecked, never refused for good; with no replica it is not held.
+    #[test]
+    fn a_content_our_replica_cannot_judge_yet_is_held_unchecked() {
+        let (state, view, cp1, _, phone, owner) = crate::crdt::settle::tests::witness_world();
+        let sid = state.server_id.clone();
+        let us = phone.peer_id();
+        let (member, member_dev, _) = keys(30);
+        let bare = ServerState::skeleton(sid.clone());
+        assert!(bare.anchor_owner().is_none() && state.anchor_owner().is_some(), "precondition");
+        for replica in [None, Some(&bare)] {
+            let mut desk = WitnessDesk::default();
+            desk.set_identity(&owner);
+            desk.recover(&sid, KEPT_T);
+            desk.note_members(&sid, vec![(keys(40).1, MemberSource::Contact)]);
+            let (to, a) = desk.due_asks(&sid, &[], &|_| vec![member_dev.clone()], &owner, &us, NOW).into_iter().next().expect("asked");
+            let (w, op, _) = WitnessDesk::default().answer(&store(), &state, &view, &a, &us, &member, NOW).expect("answered");
+            assert!(op.as_ref().is_some_and(|o| o.content_hash() == cp1.content_hash()), "precondition: the witness carries cp1");
+            desk.receive(&to, w.clone(), op, vec![], replica, NOW + 100);
+            let held = desk.held(&sid);
+            match replica {
+                None => assert!(held.is_empty(), "a content held with no replica to judge it by"),
+                Some(_) => assert!(held.get(&w.cp).is_some_and(|h| h.facts.is_none()), "a content our replica cannot judge yet was refused or judged"),
+            }
+        }
+    }
+
+    /// A byte flood gives way by heaviest share: one honest identity names X, 63 puppet
+    /// identities each name a heavier thief checkpoint, and the budget is 64 times X. X is
+    /// held at the end whether it arrives first or last; a share at most the budget over
+    /// [`CONTENTS_MAX`] never gives way, since each asked identity carries one share.
+    #[test]
+    fn a_byte_flood_gives_way_by_heaviest_share() {
+        let (state, cp1, phone, owner, junk) = crate::crdt::settle::tests::thief_checkpoints(CONTENTS_MAX - 1);
+        let us = phone.peer_id();
+        let sid = state.server_id.clone();
+        let x = hex::encode(cp1.content_hash());
+        let size = |op: &CrdtOp| serde_json::to_string(op).unwrap().len();
+        assert!(junk.iter().all(|j| size(j) > size(&cp1)), "precondition: every thief checkpoint is heavier than X");
+        let budget = CONTENTS_MAX * size(&cp1);
+        assert!(junk.iter().map(size).sum::<usize>() + size(&cp1) > budget, "precondition: the flood passes the budget");
+        let t_age_ms = NOW - KEPT_T;
+        for x_last in [false, true] {
+            let mut d = WitnessDesk::default();
+            d.set_identity(&owner);
+            d.recover(&sid, KEPT_T);
+            d.held_caps = Some((CONTENTS_MAX, budget));
+            let mut order: Vec<(u32, &CrdtOp)> = junk.iter().enumerate().map(|(i, j)| (i as u32 + 1, j)).collect();
+            if x_last {
+                order.push((0, &cp1));
+            } else {
+                order.insert(0, (0, &cp1));
+            }
+            for (k, (n, op)) in order.into_iter().enumerate() {
+                let (kp, dev, _) = crate::crdt::testkeys::keys_n(5_000 + n);
+                let nonce = format!("b{n}");
+                assert!(d.asked(&us, &dev, &sid, &nonce, t_age_ms, NOW));
+                d.asked.get_mut(&nonce).unwrap().identity = crate::crdt::testkeys::keys_n(6_000 + n).1;
+                let w = CpWitness::sign(&sid, &us, &WitnessAsk { nonce, t_age_ms }, hex::encode(op.content_hash()), 0, &kp).unwrap();
+                d.receive(&dev, w, Some(op.clone()), vec![], Some(&state), NOW + k as i64);
+            }
+            let held = d.held(&sid);
+            assert!(held.contains_key(&x), "the honest point gave way to heavier shares (X last: {x_last}, held {})", held.len());
+            assert!(held.values().map(|h| h.bytes).sum::<usize>() <= budget, "past the budget");
+        }
+    }
+
+    /// The heaviest share gives way (bytes over namers); among equal shares the one fewer
+    /// identities name, then one no contact or friend's entry lists, then the newcomer.
+    #[test]
+    fn the_heaviest_share_gives_way_then_the_fewest_namers_then_the_unlisted_then_the_newcomer() {
+        let pick = |e: &[(&'static str, usize, usize, bool)], incoming: &str| gives_way(e.iter().copied(), incoming);
+        assert_eq!(pick(&[("a", 100, 1, false), ("b", 150, 2, false)], "z"), Some("a"), "a heavier share stayed");
+        assert_eq!(pick(&[("a", 100, 1, false), ("b", 200, 2, false)], "z"), Some("a"), "of equal shares the one more identities name gave way");
+        assert_eq!(pick(&[("a", 100, 1, true), ("b", 100, 1, false)], "z"), Some("b"), "of equal shares the one a listed member names gave way");
+        assert_eq!(pick(&[("i", 100, 1, false), ("h", 100, 1, false)], "i"), Some("i"), "an equal newcomer displaced the held one");
+        assert_eq!(pick(&[("b", 100, 1, false), ("a", 100, 1, false)], "a"), Some("a"), "an equal newcomer displaced the held one");
     }
 
     fn rec_facts(sets: &[(&str, &[u8], &[&str])]) -> HashMap<String, CpFacts> {
@@ -1754,8 +2215,8 @@ pub(crate) mod tests {
                 let f = CpFacts {
                     generation: ids.len() as u64,
                     hlc: crate::crdt::hlc::HlcTimestamp { physical_ms: 1, counter: 0, actor: "a".into() },
-                    lineage: lines[*x].clone(),
-                    members: members.iter().map(|m| m.to_string()).collect(),
+                    lineage: std::sync::Arc::new(lines[*x].clone()),
+                    members: std::sync::Arc::new(members.iter().map(|m| m.to_string()).collect()),
                 };
                 (x.to_string(), f)
             })

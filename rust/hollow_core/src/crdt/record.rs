@@ -98,11 +98,13 @@ pub(crate) fn ids_shape(ids: &[String]) -> bool {
 
 /// Each record's line (`CpFacts::lineage`): the other records whose every op it holds,
 /// largest first. Equal sets are one record (one id), so only proper subsets count.
-pub(crate) fn record_lineage(sets: &[(String, BTreeSet<[u8; 32]>)]) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn record_lineage<S: std::borrow::Borrow<BTreeSet<[u8; 32]>>>(sets: &[(String, S)]) -> BTreeMap<String, Vec<String>> {
     sets.iter()
         .map(|(x, ids)| {
-            let mut below: Vec<&(String, BTreeSet<[u8; 32]>)> = sets.iter().filter(|(y, sub)| y != x && sub.len() < ids.len() && sub.is_subset(ids)).collect();
-            below.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+            let ids = ids.borrow();
+            let mut below: Vec<(&String, &BTreeSet<[u8; 32]>)> =
+                sets.iter().map(|(y, sub)| (y, sub.borrow())).filter(|(y, sub)| *y != x && sub.len() < ids.len() && sub.is_subset(ids)).collect();
+            below.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
             (x.clone(), below.into_iter().map(|(y, _)| y.clone()).collect())
         })
         .collect()
@@ -146,7 +148,7 @@ impl ServerState {
         })
     }
 
-    pub(super) fn held_ops(&self) -> impl Iterator<Item = &CrdtOp> {
+    pub(crate) fn held_ops(&self) -> impl Iterator<Item = &CrdtOp> {
         self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).chain(self.held.iter().map(|(o, _)| o))
     }
 

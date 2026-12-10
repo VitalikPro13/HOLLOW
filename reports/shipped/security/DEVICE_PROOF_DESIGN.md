@@ -1338,9 +1338,13 @@ ask names it as unknown.
    one line or whose folded ages differ by more than 10 minutes, and then the one naming
    the oldest X (LOW).
 2. Contents: each distinct X is checked as a base (`base_of`, owner from section 5,
-   `cp_lineage`, `cp_cut` and `cp_settled` consistent). At most 16 distinct contents and
-   64 MiB per server: the ones named by F's contacts first, then by how many identities
-   name them, then the newest.
+   `cp_lineage`, `cp_cut` and `cp_settled` consistent), once, when F holds it. Each
+   asked identity is charged ONE content, the one its newest answer names (its other
+   devices and a "none" add nothing), so at most 64 distinct contents (one per asked
+   identity) and every one of them is checked: a count of puppet answers never leaves
+   the honest X unchecked (HOL-SEC-288). Past 64 MiB the heaviest share gives way (a
+   content's bytes split across the identities naming it, then the fewest namers, then
+   one no contact or friend's entry names), never by age or size alone.
 3. SUPPORTERS of X: identities that are members of X and whose own witness is X or a
    checkpoint whose `cp_lineage` holds X.
 4. CANDIDATES: checkpoints with at least 2 supporters.
@@ -2506,7 +2510,7 @@ title and description caps, 4 KiB fields, 512 KiB thumbnail). Push fetch stores 
 | Room `RosterNotice` in the book | masters in that server's authority set only (elsewhere: own, friend rows, first-party paths under their own bounds) | dropped, nothing stored |
 | Re-fold reach | only a DR with `restore` on the base's line, whose device the owner's view does not count and whose lane no device that view counts for that member shares; only that device's lane; on its own only what its member may still write and Unpublish (after T), the rest on the owner's confirm; R at most the oldest base-line checkpoint the owner first folded within 30 days; once per (member, device) | no re-fold; that checkpoint; listed |
 | A hidden F's `RosterNotice` per server room | 3 frames, 10 s apart | none |
-| Witness contents | 16 distinct, 64 MiB per server | contacts' first, then most named, then newest |
+| Witness contents | one per asked identity (64), 64 MiB per server | heaviest share (bytes over namers) gives way past the bytes (HOL-SEC-288) |
 | Missing or uncounted roster asks | once per (server, master) per 10 min, two carriers (a refused post's: one device of another identity, 64 queued per server, 16 channels per ask) | dropped |
 | View-triggered rebuilds | once per 10 s per server; at most 4 per tick; a save that stops counting one of the owner's devices on a server not in recovery rebuilds it first (oldest such mark first) inside the gap, its new owner entry installed only on that tick (HOL-SEC-234) | coalesced |
 | Lock grants | 8 devices per owner, admin or mod identity per op, keys of two peer ids at most; grants of the 2 newest change keys whose door is held only, per change key an owner pool (what ops the owner authored filed for its own devices, 8 keys, 4 newest grants each) and a shared pool (256 keys less the owner pool's, the newest grant each) (HOL-SEC-260) | best rank first; past the shared pool's keys the holder with the most loses its last by key order (a round order the change key reshuffles); a door-less sibling never counts; a keeper offers only keys the fold keeps |

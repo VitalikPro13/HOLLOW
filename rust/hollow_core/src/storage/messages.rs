@@ -6696,6 +6696,7 @@ impl MessageStore {
                  DELETE FROM app_settings WHERE key >= 'lost_restore:' AND key < 'lost_restore;';
                  DELETE FROM app_settings WHERE key >= 'restore_witness:' AND key < 'restore_witness;';
                  DELETE FROM app_settings WHERE key >= 'restore_witness_cp:' AND key < 'restore_witness_cp;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness_rec:' AND key < 'restore_witness_rec;';
                  DELETE FROM app_settings WHERE key = 'welcome_restore';
                  DELETE FROM app_settings WHERE key = 'own_phrase_statement';
                  DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
@@ -6739,6 +6740,7 @@ impl MessageStore {
                  DELETE FROM app_settings WHERE key >= 'lost_restore:' AND key < 'lost_restore;';
                  DELETE FROM app_settings WHERE key >= 'restore_witness:' AND key < 'restore_witness;';
                  DELETE FROM app_settings WHERE key >= 'restore_witness_cp:' AND key < 'restore_witness_cp;';
+                 DELETE FROM app_settings WHERE key >= 'restore_witness_rec:' AND key < 'restore_witness_rec;';
                  DELETE FROM app_settings WHERE key = 'welcome_restore';
                  DELETE FROM app_settings WHERE key = 'own_phrase_statement';
                  DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
@@ -11853,11 +11855,13 @@ mod tests {
         store.save_setting("settle_owed:lost:dev", "{}").unwrap();
         store.save_setting("restore_witness:srv", "{}").unwrap();
         store.save_setting("restore_witness_cp:srv:cp", "{}").unwrap();
+        store.save_setting("restore_witness_rec:srv:rec", "[]").unwrap();
         store.scrub_device_secrets().unwrap();
         assert_eq!(store.load_setting("retire_held:dev").unwrap(), None);
         assert_eq!(store.load_setting("settle_owed:lost:dev").unwrap(), None, "an owed settling is this device's own work too");
         assert_eq!(store.load_setting("restore_witness:srv").unwrap(), None, "witness answers to this device's asks are its own");
         assert_eq!(store.load_setting("restore_witness_cp:srv:cp").unwrap(), None, "so are the contents they carried");
+        assert_eq!(store.load_setting("restore_witness_rec:srv:rec").unwrap(), None, "and the records they named");
         assert_eq!(store.load_setting("retire_heldx").unwrap().as_deref(), Some("kept"));
     }
 
@@ -11884,7 +11888,7 @@ mod tests {
         store.save_olm_read_mark("peer", 5).unwrap();
         assert!(store.insert_live_frame_nonce("peer", &[1; 16], i64::MAX, "peer", false).unwrap());
         store.save_mls_identity(b"signer", b"credential", b"storage").unwrap();
-        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "restore_witness:srv", "restore_witness_cp:srv:cp", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
+        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "restore_witness:srv", "restore_witness_cp:srv:cp", "restore_witness_rec:srv:rec", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
             store.save_setting(key, "x").unwrap();
         }
         store.save_setting("theme", "dark").unwrap();
@@ -11899,7 +11903,7 @@ mod tests {
         assert!(store.load_olm_read_marks().unwrap().is_empty());
         assert!(store.load_live_frame_nonces(0, i64::MAX).unwrap().is_empty());
         assert!(store.load_mls_identity().unwrap().is_none(), "the old device's MLS identity stayed");
-        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "restore_witness:srv", "restore_witness_cp:srv:cp", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
+        for key in ["retire_held:dev", "settle_owed:lost:dev", "lost_restore:srv", "restore_witness:srv", "restore_witness_cp:srv:cp", "restore_witness_rec:srv:rec", "welcome_restore", "own_phrase_statement", "age_consent:srv", "recovery_mnemonic"] {
             assert_eq!(store.load_setting(key).unwrap(), None, "{key} stayed");
         }
         assert_eq!(store.image_verdict("h", 1), None);
