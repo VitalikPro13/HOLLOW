@@ -4383,6 +4383,24 @@ mod tests {
 
     const TEST_CA: &str = "-----BEGIN CERTIFICATE-----\nMIIC3jCCAcagAwIBAgIJAKri/RG2wNyJMA0GCSqGSIb3DQEBCwUAMBwxGjAYBgNV\nBAMMEUhvbGxvdyBHMiB0ZXN0IENBMB4XDTI2MTAyMzA2MTQzMFoXDTI2MTEyMjA2\nMTQzMFowHDEaMBgGA1UEAwwRSG9sbG93IEcyIHRlc3QgQ0EwggEiMA0GCSqGSIb3\nDQEBAQUAA4IBDwAwggEKAoIBAQC9z7ytH8jJ9f9HxP3rPkK/dyXXAY823wDLM+jA\nQ1VmpoAmmIeTm2fhMf2zeHFWHIS3AUus5vMOGa+vrs2RcXtioPic7p1aiV5cDmik\nvvwtUT10mo0TQ9se2+duyME1NLoh5HhASx9XasgKsZacM3mlHSKQPilml6cn7o9h\nSyur447AYyZfjwi//QBWDADY9lNGioUdIXvFK/gVc+G7GqBJE53Jk0ONxW4sQQXO\nR8wuXIKGtlLwNG0LcIQWio3GoeQ3Y+x2c8+KEDylov4Y5yOiNV8MWxV+ENGchdFK\n/fl86hmoxkjT66Q4WDw3ybyLQNFuD6dhGp87Ve7SftYDTHSHAgMBAAGjIzAhMA8G\nA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4IB\nAQC5jKbLWzcHy91ybTEixul+rGHCT8W39PRnSaHjGgk+6GcCN9OaHIeaNdh9znHB\nFn5+8WqERu/mAwfZOq11jXQIXyRAkgR38PMJHM6gzWq5m+EmmpQzjmgSJQJublV7\n2qRoK6hxKkKV7w/bj8uYyeTGD55TxjAJUg4eIhnX9mibMyMSXAY2H8QlNX47SmDc\nrHkNQy81QTTE5lZf8AMDXySAPP1VczSaQZeE4DAQ1R/pNqa9i2mVWNkszgheBJz2\nOMPIaH9deFohKlgto8ks2yqg57y378hrGiUvusgU6wrnprF1WIkXzFByeW8chc4g\nmHIYC0j8hO4nKC48GjfuclrR\n-----END CERTIFICATE-----\n";
 
+    /// A 0.16 relay reads the `app` mark as `<major>.<minor>.<patch>` in plain digits (no
+    /// leading zeros, major 1-2 digits, minor and patch 1-3) and turns away a build below its
+    /// floor of 0.15, so a release that names itself otherwise cannot connect.
+    #[test]
+    fn the_app_version_mark_reads_as_the_relay_reads_it() {
+        let version = crate::api::updater::APP_VERSION;
+        let parts: Vec<&str> = version.split('.').collect();
+        let plain = |s: &str, max: usize| {
+            !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit()) && !(s.len() > 1 && s.starts_with('0'))
+        };
+        assert!(
+            parts.len() == 3 && plain(parts[0], 2) && plain(parts[1], 3) && plain(parts[2], 3),
+            "APP_VERSION {version:?} is not <major>.<minor>.<patch>"
+        );
+        let rank = parts[0].parse::<u64>().unwrap() * 1000 + parts[1].parse::<u64>().unwrap();
+        assert!(rank >= 15, "APP_VERSION {version:?} is below the 0.16 relay's default floor of 0.15");
+    }
+
     #[test]
     fn test_auth_message_format() {
         let hello = serde_json::to_string(&ClientMsg::AuthHello).unwrap();
