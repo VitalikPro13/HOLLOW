@@ -1,6 +1,6 @@
-// e16-s7 (D15, A-S7-9 pending): the keep-alive runs while a node-only upload
-// or a large pass runs and stops once none does; a binding that throws never
-// reaches the event handler.
+// e16-s7 (D15, A-S7-9): the keep-alive runs while a node-only upload or a
+// large pass runs and stops once none does; the notification names one file at
+// a time; a binding that throws never reaches the event handler.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/services/keep_alive_controller.dart';
 
@@ -50,7 +50,6 @@ void main() {
       'start a.zip 0',
       'update a.zip 40',
       'update big.iso 10',
-      'update big.iso 10',
       'stop',
     ]);
     expect(k.runningCount, 0);
@@ -84,7 +83,34 @@ void main() {
     expect(() => placement('a', 'placed', 2, 2), returnsNormally);
   });
 
-  test('the default binding holds nothing (A-S7-9 pending)', () {
+  test('two uploads at once: the notification stays on the first one', () {
+    placement('a', 'uploading', 10, 100);
+    placement('b', 'uploading', 50, 100);
+    placement('b', 'uploading', 60, 100);
+    placement('a', 'uploading', 10, 100);
+    placement('a', 'uploading', 20, 100);
+    placement('a', 'placed', 100, 100);
+    expect(log.calls, [
+      'start a.zip 10',
+      'update a.zip 20',
+      'update b.zip 60',
+    ]);
+  });
+
+  test('refresh re-posts what is shown; stopAll ends every hold at once', () {
+    k.refresh();
+    expect(log.calls, isEmpty, reason: 'nothing runs, nothing to show');
+    placement('a', 'uploading', 1, 2);
+    k.onLargePass('pass', 'big.iso', 10);
+    k.refresh();
+    k.stopAll();
+    expect(k.runningCount, 0);
+    placement('a', 'placed', 2, 2);
+    k.stopAll();
+    expect(log.calls, ['start a.zip 50', 'update a.zip 50', 'stop', 'stop']);
+  });
+
+  test('the default binding holds nothing', () {
     k.resetForTest();
     expect(k.binding, isA<NoKeepAlive>());
     expect(() => placement('a', 'uploading', 1, 2), returnsNormally);

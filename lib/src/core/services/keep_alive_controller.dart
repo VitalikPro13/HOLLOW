@@ -10,9 +10,8 @@ abstract class KeepAliveBinding {
   void stop();
 }
 
-/// Holds nothing. Every platform today: the Android user-initiated job and
-/// dataSync service are session A's to build (A-S7-9, pending); iOS uploads
-/// only while Hollow is open.
+/// Holds nothing: iOS (uploads only while Hollow is open) and the desktops.
+/// Android's binding is `AndroidKeepAlive` (storage_keep_alive.dart).
 class NoKeepAlive implements KeepAliveBinding {
   const NoKeepAlive();
   @override
@@ -24,7 +23,9 @@ class NoKeepAlive implements KeepAliveBinding {
 }
 
 /// Drives the binding from `FilePlacement` events of node-only posts and from
-/// the large send's pass: on while any runs, off once none does.
+/// the large send's pass: on while any runs, off once none does. The
+/// notification follows the oldest one running, so two uploads never make it
+/// flip between files.
 class KeepAliveController {
   KeepAliveController._();
   static final KeepAliveController instance = KeepAliveController._();
@@ -33,6 +34,7 @@ class KeepAliveController {
   KeepAliveBinding binding = const NoKeepAlive();
 
   final Map<String, ({String name, int percent})> _running = {};
+  ({String name, int percent})? _shown;
 
   @visibleForTesting
   int get runningCount => _running.length;
@@ -86,19 +88,44 @@ class KeepAliveController {
   void _begin(String key, String fileName, int percent) {
     final wasIdle = _running.isEmpty;
     _running[key] = (name: fileName, percent: percent);
-    _safely(() => wasIdle
-        ? binding.start(fileName, percent)
-        : binding.update(fileName, percent));
+    if (wasIdle) {
+      final first = _running.values.first;
+      _shown = first;
+      _safely(() => binding.start(first.name, first.percent));
+    } else {
+      _show();
+    }
   }
 
   void _end(String key) {
     if (_running.remove(key) == null) return;
     if (_running.isEmpty) {
+      _shown = null;
       _safely(binding.stop);
     } else {
-      final next = _running.values.first;
-      _safely(() => binding.update(next.name, next.percent));
+      _show();
     }
+  }
+
+  void _show({bool force = false}) {
+    final first = _running.values.first;
+    if (!force && first == _shown) return;
+    _shown = first;
+    _safely(() => binding.update(first.name, first.percent));
+  }
+
+  /// Posts what is shown again, for a binding whose own filter changed (App
+  /// Lock rising hides the file name).
+  void refresh() {
+    if (_running.isNotEmpty) _show(force: true);
+  }
+
+  /// Ends every hold at once: the app is being wiped. Stops the binding even
+  /// when nothing seems to run, since it is only a signal.
+  void stopAll() {
+    _running.clear();
+    _shown = null;
+    _safely(binding.stop);
   }
 
   void _safely(void Function() f) {
@@ -110,6 +137,7 @@ class KeepAliveController {
   @visibleForTesting
   void resetForTest() {
     _running.clear();
+    _shown = null;
     binding = const NoKeepAlive();
   }
 }
