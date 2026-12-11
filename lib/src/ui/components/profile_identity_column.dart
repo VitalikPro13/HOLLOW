@@ -96,6 +96,10 @@ class ProfileIdentityColumn extends ConsumerStatefulWidget {
   final VoidCallback? onEditShowcase;
   final bool showActions;
 
+  /// A section the host keeps above About, so a long bio never pushes it out
+  /// of view (the phone sheet's storage node link). Its own header included.
+  final Widget? aboveAbout;
+
   const ProfileIdentityColumn({
     super.key,
     required this.peerId,
@@ -112,6 +116,7 @@ class ProfileIdentityColumn extends ConsumerStatefulWidget {
     this.onEditProfile,
     this.onEditShowcase,
     this.showActions = true,
+    this.aboveAbout,
   });
 
   @override
@@ -334,6 +339,15 @@ class _ProfileIdentityColumnState extends ConsumerState<ProfileIdentityColumn> {
                   isVerified: isVerified,
                   isBlocked: isBlocked,
                 ),
+              ],
+              if (widget.aboveAbout case final section?) ...[
+                Padding(
+                  padding: EdgeInsets.symmetric(
+                    vertical: _compact ? HollowSpacing.lg : HollowSpacing.xl,
+                  ),
+                  child: const HollowDivider(),
+                ),
+                section,
               ],
               if (aboutMe.isNotEmpty) ...[
                 Padding(

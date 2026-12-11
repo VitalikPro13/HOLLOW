@@ -1045,3 +1045,86 @@ fn s3_a_waiting_device_online_holds_no_counted_device_back() {
     let online = HashMap::from([(format!("inbox:{me}"), std::collections::HashSet::from([p.peer_id()]))]);
     assert!(super::super::node_offer_wire::leads_offers(&w.store, &online, &me, &lowest));
 }
+
+/// S8: the F10 alert stays up until the person dismisses it on this device, and a later
+/// report (the next day's) raises it again.
+#[test]
+fn s8_a_foreign_offer_alert_holds_until_dismissed() {
+    let _g = guard();
+    let friend = Ident::new(30, 1);
+    let w = world(Ident::new(10, 1), &[&friend]);
+    let (f, t) = (friend.master(), now());
+    assert!(!foreign_offer_alert(&w.store, &f), "nothing reported, no alert");
+    assert!(record_foreign_node_offer(&w.store, &f, t));
+    assert!(foreign_offer_alert(&w.store, &f), "a report raises it");
+    assert!(!foreign_offer_alert(&w.store, &Ident::new(50, 1).master()), "only for the friend who reported");
+    dismiss_foreign_offer_alert(&w.store, &f);
+    assert!(!foreign_offer_alert(&w.store, &f), "dismissed");
+    assert!(!record_foreign_node_offer(&w.store, &f, t + 1000), "the same day records nothing new");
+    assert!(!foreign_offer_alert(&w.store, &f));
+    assert!(record_foreign_node_offer(&w.store, &f, t + DAY + 1));
+    assert!(foreign_offer_alert(&w.store, &f), "the next report raises it again");
+}
+
+/// UI F1 (S8 review): "Stop offering" one friend under "All friends" leaves out only that
+/// friend; every other friend, and one befriended later, still gets an offer.
+#[test]
+fn s8_all_friends_leaves_out_only_the_friends_named() {
+    let _g = guard();
+    let b = Ident::new(31, 1);
+    let c = Ident::new(51, 1);
+    let d = Ident::new(71, 1);
+    let w = world(Ident::new(11, 1), &[&b, &c]);
+    let (t, me) = (now(), w.me.master());
+    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: addr(1).endpoint, key: addr(1).key, removed: false }, t), t);
+    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![b.master()] }, t + 1), t + 1);
+    assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master()]), "b is left out, c is not");
+    w.store.save_friend(&d.master(), "accepted", "outgoing", t).unwrap();
+    assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master(), d.master()]), "a later friend gets an offer");
+    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "none".into(), picks: vec![c.master()] }, t + 2), t + 2);
+    assert!(grantees(&w.store, &me).is_empty(), "nobody means nobody, whatever the list");
+}
+
+/// Lead decision (S8 review): an unanswered offer notifies ONCE, not again every day;
+/// only a new offer (after a decline, or a changed one) notifies again. The note and the
+/// profile row stay until answered.
+#[test]
+fn s8_an_offer_notifies_once_until_a_new_offer() {
+    use crate::node::node_offer_wire::defaults_due;
+    let _g = guard();
+    let owner = Ident::new(13, 1);
+    let w = world(Ident::new(33, 1), &[&owner]);
+    let (t, m, me) = (now(), owner.master(), w.me.master());
+    let first = sign_offer(&owner.d[0], &m, &me, t, Some(addr(1)));
+    ingest_offer(&w.store, &me, &owner.dev(0), &first, t);
+    let ask = |at: i64| defaults_due(&w.store, &w.me.d[0], &me, "", "", at).1;
+    assert_eq!(ask(t), vec![m.clone()], "the first look notifies");
+    assert!(ask(t + 2 * DAY).is_empty(), "the same offer never notifies again");
+    assert_eq!(unanswered(&w.store), vec![first.clone()], "it still waits for an answer");
+    // "Not now", then the owner offers again: a new offer, a new notification.
+    record_own_choice(&w.store, &sign_choice(&w.me.d[0], &me, &m, &first, false, t + 1));
+    let again = sign_offer(&owner.d[0], &m, &me, t + 2, Some(addr(2)));
+    ingest_offer(&w.store, &me, &owner.dev(0), &again, t + 2);
+    assert_eq!(ask(t + 4 * DAY), vec![m.clone()], "a new offer notifies");
+    assert!(ask(t + 6 * DAY).is_empty());
+}
+
+/// F3 (S8 review): Test connection refreshes this device's own view; only the leading
+/// device's tap may tell friends, and only as its hourly look (R-SN-31).
+#[test]
+fn s8_test_connection_tells_friends_only_from_the_leader_hourly() {
+    use crate::node::node_offer_wire::{test_due, test_tells_friends};
+    let (lead, other) = ("s8-test-lead", "s8-test-other");
+    crate::node::blob_place::forget_health_for_test(lead);
+    crate::node::blob_place::forget_health_for_test(other);
+    let t = 1_900_000_000_000;
+    assert!(!test_tells_friends(false, other, t), "a device that does not lead never tells friends");
+    assert!(test_tells_friends(true, other, t), "and its tap spent nothing of the hourly look");
+    assert!(test_tells_friends(true, lead, t));
+    assert!(!test_tells_friends(true, lead, t + 30 * 60 * 1000), "at most hourly");
+    assert!(test_tells_friends(true, lead, t + 61 * 60 * 1000));
+    assert!(test_due(lead, t));
+    assert!(!test_due(lead, t + 5_000), "a second tap re-reads the last look");
+    assert!(test_due(lead, t + 11_000));
+    assert!(test_due(other, t + 5_000), "per device");
+}

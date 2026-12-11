@@ -415,6 +415,20 @@ pub(crate) fn key_changed(target: &NodeTarget) -> bool {
     changed_keys().lock().is_ok_and(|b| b.contains_key(&target.book_key()))
 }
 
+/// The person compared `target`'s key again and re-trusted it (Settings connect): the
+/// mark goes for exactly this (endpoint, key); any other key there stays refused.
+pub(crate) fn forget_key_changed(target: &NodeTarget) {
+    if let Ok(mut b) = changed_keys().lock() {
+        b.remove(&target.book_key());
+    }
+    note_health(target, |h| h.key_changed = false);
+}
+
+#[cfg(test)]
+pub(crate) fn mark_key_changed_for_test(target: &NodeTarget) {
+    mark_key_changed(target);
+}
+
 fn mark_key_changed(target: &NodeTarget) {
     if let Ok(mut b) = changed_keys().lock() {
         book_insert(&mut b, target.book_key(), (), super::types::now_ms());

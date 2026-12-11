@@ -6,20 +6,48 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ask_node`, `local_device`, `local_master`, `route_ffi`, `set_own`, `with_store`
+// These functions are ignored because they are not marked as `pub`: `ask_node`, `fingerprint_of`, `host_of`, `local_device`, `local_master`, `own_node_ok`, `route_ffi`, `set_own`, `with_store`
 
 OwnNodeFfi? storageNodeOwn() =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeOwn();
 
-/// Our node's address and key (hex), once the node is claimed. Our own node may be on a
-/// home network; offering it to friends needs a public address.
-Future<void> storageNodeSetOwn({
+/// Reads the key the node at `endpoint` names and proves it with a status signed over our
+/// own challenge. Settings shows its fingerprint to compare; nothing is trusted here.
+Future<NodeProbeFfi> storageNodeProbe({required String endpoint}) => RustLib
+    .instance
+    .api
+    .crateApiStorageNodeStorageNodeProbe(endpoint: endpoint);
+
+/// Makes the node the person compared ours: `node_id` is the one whose fingerprint was
+/// shown, `token` the setup token for an unclaimed node (empty for one of ours). A key
+/// that changed since the probe is refused.
+Future<void> storageNodeConnect({
   required String endpoint,
-  required String nodeKeyHex,
-}) => RustLib.instance.api.crateApiStorageNodeStorageNodeSetOwn(
+  required String nodeId,
+  required String token,
+}) => RustLib.instance.api.crateApiStorageNodeStorageNodeConnect(
   endpoint: endpoint,
-  nodeKeyHex: nodeKeyHex,
+  nodeId: nodeId,
+  token: token,
 );
+
+/// Probes our own node now; read `storage_node_own_health` after.
+Future<void> storageNodeTest() =>
+    RustLib.instance.api.crateApiStorageNodeStorageNodeTest();
+
+/// The friends whose answer to our live offer of our current node is an accept.
+List<String> storageNodeFriendsUsing() =>
+    RustLib.instance.api.crateApiStorageNodeStorageNodeFriendsUsing();
+
+/// `friend` reported answering an offer our identity never made, and the alert was not
+/// dismissed since.
+bool storageNodeForeignOffer({required String friend}) => RustLib.instance.api
+    .crateApiStorageNodeStorageNodeForeignOffer(friend: friend);
+
+void storageNodeDismissForeignOffer({required String friend}) => RustLib
+    .instance
+    .api
+    .crateApiStorageNodeStorageNodeDismissForeignOffer(friend: friend);
 
 /// Forget our node on every device of ours; friends it was offered to are told.
 Future<void> storageNodeRemoveOwn() =>
@@ -28,12 +56,15 @@ Future<void> storageNodeRemoveOwn() =>
 NodeGrantsFfi storageNodeGrants() =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeGrants();
 
+/// `picks` count under "picked", `left_out` under "all"; the other list is ignored.
 Future<void> storageNodeSetGrants({
   required String mode,
   required List<String> picks,
+  required List<String> leftOut,
 }) => RustLib.instance.api.crateApiStorageNodeStorageNodeSetGrants(
   mode: mode,
   picks: picks,
+  leftOut: leftOut,
 );
 
 /// "ask" | "always" | "never".
@@ -151,14 +182,19 @@ class IncomingOfferFfi {
   /// "ask" | "accepted" | "declined".
   final String state;
 
+  /// When the owner signed the offer (ms): where the chat places its note.
+  final PlatformInt64 atMs;
+
   const IncomingOfferFfi({
     required this.owner,
     required this.host,
     required this.state,
+    required this.atMs,
   });
 
   @override
-  int get hashCode => owner.hashCode ^ host.hashCode ^ state.hashCode;
+  int get hashCode =>
+      owner.hashCode ^ host.hashCode ^ state.hashCode ^ atMs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -167,18 +203,28 @@ class IncomingOfferFfi {
           runtimeType == other.runtimeType &&
           owner == other.owner &&
           host == other.host &&
-          state == other.state;
+          state == other.state &&
+          atMs == other.atMs;
 }
 
 class NodeGrantsFfi {
   /// "none" | "all" | "picked".
   final String mode;
+
+  /// "picked": the friends offered.
   final List<String> picks;
 
-  const NodeGrantsFfi({required this.mode, required this.picks});
+  /// "all": the friends left out; everyone else, later friends too, gets an offer.
+  final List<String> leftOut;
+
+  const NodeGrantsFfi({
+    required this.mode,
+    required this.picks,
+    required this.leftOut,
+  });
 
   @override
-  int get hashCode => mode.hashCode ^ picks.hashCode;
+  int get hashCode => mode.hashCode ^ picks.hashCode ^ leftOut.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -186,7 +232,8 @@ class NodeGrantsFfi {
       other is NodeGrantsFfi &&
           runtimeType == other.runtimeType &&
           mode == other.mode &&
-          picks == other.picks;
+          picks == other.picks &&
+          leftOut == other.leftOut;
 }
 
 /// The node link with one friend, both ways.
@@ -207,6 +254,18 @@ class NodeLinkFfi {
   final bool? theirOwnerOk;
   final bool? theirFriendOk;
 
+  /// Our own node answers under its key and holds what we probed, as this device last
+  /// saw it; None before a look.
+  final bool? ourNodeOk;
+
+  /// This device reached their node on its last real download from it; None before
+  /// one. Never probed for this: no contact with a friend's node but a download.
+  final bool? weReachTheirs;
+
+  /// Hosts only, for display.
+  final String ourHost;
+  final String theirHost;
+
   const NodeLinkFfi({
     required this.weOffer,
     this.theyAccepted,
@@ -214,6 +273,10 @@ class NodeLinkFfi {
     this.weAccepted,
     this.theirOwnerOk,
     this.theirFriendOk,
+    this.ourNodeOk,
+    this.weReachTheirs,
+    required this.ourHost,
+    required this.theirHost,
   });
 
   @override
@@ -223,7 +286,11 @@ class NodeLinkFfi {
       theyOffer.hashCode ^
       weAccepted.hashCode ^
       theirOwnerOk.hashCode ^
-      theirFriendOk.hashCode;
+      theirFriendOk.hashCode ^
+      ourNodeOk.hashCode ^
+      weReachTheirs.hashCode ^
+      ourHost.hashCode ^
+      theirHost.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -235,7 +302,53 @@ class NodeLinkFfi {
           theyOffer == other.theyOffer &&
           weAccepted == other.weAccepted &&
           theirOwnerOk == other.theirOwnerOk &&
-          theirFriendOk == other.theirFriendOk;
+          theirFriendOk == other.theirFriendOk &&
+          ourNodeOk == other.ourNodeOk &&
+          weReachTheirs == other.weReachTheirs &&
+          ourHost == other.ourHost &&
+          theirHost == other.theirHost;
+}
+
+/// What a node at an address the person typed says it is, before anything is trusted.
+class NodeProbeFfi {
+  /// The address in the form it is kept.
+  final String endpoint;
+  final String nodeId;
+  final String fingerprint;
+
+  /// Some identity holds it already: no setup token is asked for, and only a node that
+  /// already serves our roster connects.
+  final bool claimed;
+
+  /// The key our identity already uses (a new address for our node).
+  final bool sameAsOurs;
+
+  const NodeProbeFfi({
+    required this.endpoint,
+    required this.nodeId,
+    required this.fingerprint,
+    required this.claimed,
+    required this.sameAsOurs,
+  });
+
+  @override
+  int get hashCode =>
+      endpoint.hashCode ^
+      nodeId.hashCode ^
+      fingerprint.hashCode ^
+      claimed.hashCode ^
+      sameAsOurs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NodeProbeFfi &&
+          runtimeType == other.runtimeType &&
+          endpoint == other.endpoint &&
+          nodeId == other.nodeId &&
+          fingerprint == other.fingerprint &&
+          claimed == other.claimed &&
+          sameAsOurs == other.sameAsOurs;
 }
 
 class OwnNodeFfi {
@@ -244,10 +357,18 @@ class OwnNodeFfi {
   /// The node's short public name (`node_id`).
   final String nodeId;
 
-  const OwnNodeFfi({required this.endpoint, required this.nodeId});
+  /// The node id as `hollow-blobd` prints it, in groups of four.
+  final String fingerprint;
+
+  const OwnNodeFfi({
+    required this.endpoint,
+    required this.nodeId,
+    required this.fingerprint,
+  });
 
   @override
-  int get hashCode => endpoint.hashCode ^ nodeId.hashCode;
+  int get hashCode =>
+      endpoint.hashCode ^ nodeId.hashCode ^ fingerprint.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -255,7 +376,8 @@ class OwnNodeFfi {
       other is OwnNodeFfi &&
           runtimeType == other.runtimeType &&
           endpoint == other.endpoint &&
-          nodeId == other.nodeId;
+          nodeId == other.nodeId &&
+          fingerprint == other.fingerprint;
 }
 
 /// What this device sees of our own node (S8 shows it).
@@ -271,6 +393,11 @@ class OwnNodeHealthFfi {
   final int waiting;
   final int failed;
 
+  /// The node's own figures from its newest signed status (the operator sets them).
+  final BigInt? usedBytes;
+  final BigInt? quotaBytes;
+  final BigInt? maxFileBytes;
+
   const OwnNodeHealthFfi({
     required this.answers,
     required this.accepting,
@@ -282,6 +409,9 @@ class OwnNodeHealthFfi {
     required this.uploading,
     required this.waiting,
     required this.failed,
+    this.usedBytes,
+    this.quotaBytes,
+    this.maxFileBytes,
   });
 
   @override
@@ -295,7 +425,10 @@ class OwnNodeHealthFfi {
       queued.hashCode ^
       uploading.hashCode ^
       waiting.hashCode ^
-      failed.hashCode;
+      failed.hashCode ^
+      usedBytes.hashCode ^
+      quotaBytes.hashCode ^
+      maxFileBytes.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -311,7 +444,10 @@ class OwnNodeHealthFfi {
           queued == other.queued &&
           uploading == other.uploading &&
           waiting == other.waiting &&
-          failed == other.failed;
+          failed == other.failed &&
+          usedBytes == other.usedBytes &&
+          quotaBytes == other.quotaBytes &&
+          maxFileBytes == other.maxFileBytes;
 }
 
 /// One of this device's own placement jobs, as a card shows it (no key, no blob id).

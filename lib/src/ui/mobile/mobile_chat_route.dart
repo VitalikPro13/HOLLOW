@@ -45,6 +45,10 @@ import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/ui/chat/blocked_conversation_notice.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/ui/storage_node/node_link_status.dart';
+import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
@@ -1603,6 +1607,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
               // scrollback and restarts, and self-hiding when clear.
               if (widget.isDm) SecurityAlertBanner(peerId: widget.peerId!),
               if (widget.isDm)
+                NodeForeignOfferNotice(peerId: widget.peerId!, touch: true),
+              if (widget.isDm)
                 IdentityDestroyedBanner(peerId: widget.peerId!),
               // The call you are in, from any chat: tap it to open the call.
               const MobileMinimisedCall(),
@@ -2347,7 +2353,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       conversationStart: () {
         final savedId = ref.watch(savedMessagesPeerIdProvider);
         return dmConversationStart(
-          calls: ref.watch(dmCallRecordsProvider(_callPeer)),
+          calls: ref.watch(dmTimelineMarksProvider(_callPeer)),
           isSavedMessages: savedId != null &&
               ref.watch(deviceLinkProvider).identityOf(widget.peerId!) ==
                   savedId,
@@ -2401,7 +2407,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final prev = index > 0 ? messages[index - 1] : null;
     final profiles = ref.watch(profileProvider);
     final calls = callRecordsAround(
-      records: ref.watch(dmCallRecordsProvider(_callPeer)),
+      records: ref.watch(dmTimelineMarksProvider(_callPeer)),
       previous: prev?.timestamp,
       current: msg.timestamp,
       isNewest: index == messages.length - 1,
@@ -3495,11 +3501,16 @@ class _MobileChatHeader extends ConsumerWidget {
     final leading = isSaved
         ? const SavedMessagesAvatar(size: 32)
         : isDm
-            ? PresenceAvatar(
+            // The avatar opens the profile sheet: it wears the node link's dot.
+            ? NodeLinkWarningDot(
                 peerId: peerId!,
-                size: 32,
-                online: !blocked && identityIsOnline(ref, peerId!),
-                ring: hollow.surface,
+                inset: -HollowSpacing.xxs,
+                child: PresenceAvatar(
+                  peerId: peerId!,
+                  size: 32,
+                  online: !blocked && identityIsOnline(ref, peerId!),
+                  ring: hollow.surface,
+                ),
               )
             : Icon(
                 // A meeting's chat has no channel list to read.
@@ -3515,7 +3526,12 @@ class _MobileChatHeader extends ConsumerWidget {
       onTap: isDm && !isSaved
           ? () => showMobileProfileSheet(context, peerId: peerId!)
           : null,
-      semanticLabel: isDm && !isSaved ? 'Profile of $title' : null,
+      semanticLabel: isDm && !isSaved
+          ? ref.watch(nodeLinkProblemProvider(
+                  ref.watch(deviceLinkProvider).identityOf(peerId!)))
+              ? 'Profile of $title, $kNodeLinkProblemLabel'
+              : 'Profile of $title'
+          : null,
       borderRadius: BorderRadius.circular(hollow.radiusMd),
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 44),

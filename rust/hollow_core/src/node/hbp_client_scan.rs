@@ -35,6 +35,7 @@ const STORAGE_FILES: &[&str] = &[
     "node/hbp_client.rs",
     "node/hbp_auth.rs",
     "node/storage_nodes.rs",
+    "node/node_connect.rs",
     "node/node_offer.rs",
     "node/node_offer_wire.rs",
     "node/node_addr.rs",

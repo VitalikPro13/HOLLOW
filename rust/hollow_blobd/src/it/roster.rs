@@ -21,8 +21,16 @@ async fn s3_claim_consumes_the_setup_token_once() {
     assert_eq!(n.claim(&kp(200), &token, &roster).await.error(), "not_counted");
     let legacy = Roster::legacy_for_test(&master(), &[&kp(3)]);
     assert_eq!(n.claim(&kp(3), &token, &legacy).await.error(), "bad_pass");
+    // The raw token is no claim (S8 F4): only a proof of it is read.
+    let raw = serde_json::to_vec(&serde_json::json!({ "token": token, "roster": roster })).unwrap();
+    let h = n.signed_body(&kp(3), &n.pass(&kp(3)), "POST", "/admin/claim", &raw);
+    assert_eq!(n.req("POST", "/admin/claim", &h, &raw).await.error(), "body");
+    // A proof another device made does not claim for this one.
+    let theirs = n.claim_body(&kp(200), &token, &roster);
+    let h = n.signed_body(&kp(3), &n.pass(&kp(3)), "POST", "/admin/claim", &theirs);
+    assert_eq!(n.req("POST", "/admin/claim", &h, &theirs).await.error(), "bad_token");
     // A body that does not hash to its binding.
-    let body = serde_json::to_vec(&serde_json::json!({ "token": token, "roster": roster })).unwrap();
+    let body = n.claim_body(&kp(3), &token, &roster);
     let mut h = n.signed_body(&kp(3), &n.pass(&kp(3)), "POST", "/admin/claim", &body);
     h.retain(|(k, _)| k != "Hbp-Body");
     h.push(("Hbp-Body".into(), "00".repeat(32)));
@@ -253,5 +261,37 @@ async fn pre_auth_refusals_from_one_address_are_bounded() {
     n.set_now(n.now() + 3600);
     let h = n.signed(&device(1), &n.pass(&device(1)), "DELETE", &path, 0);
     assert_eq!(n.req("DELETE", &path, &h, b"").await.status, 404);
+    n.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev_claim_two_racing_claims_take_the_node_once_and_it_survives_a_restart() {
+    let cfg = config("revclaim");
+    let n = TestNode::start_unclaimed(cfg.clone()).await;
+    let roster = owner_roster();
+    let token = n.mint_token().await;
+    let (d3, d1) = (kp(3), device(1));
+    let (a, b) = tokio::join!(n.claim(&d3, &token, &roster), n.claim(&d1, &token, &roster));
+    let codes = [a.status, b.status];
+    assert_eq!(codes.iter().filter(|c| **c == 200).count(), 1, "{codes:?} {} {}", a.error(), b.error());
+    n.stop().await;
+    let n = TestNode::start_unclaimed(cfg).await;
+    assert_eq!(n.claim(&device(2), &token, &roster).await.error(), "claimed");
+    assert_eq!(n.put(&device(1), &blob_of_plain(10, 2)).await.status, 201);
+    n.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev_claim_a_token_reminted_before_the_reload_is_void_at_once() {
+    let n = TestNode::start_unclaimed(config("revclaim2")).await;
+    let roster = owner_roster();
+    let t1 = n.mint_token().await;
+    {
+        let store = n.node.store.lock().unwrap();
+        crate::mint_setup_token(&store, &n.node_key()).unwrap();
+    }
+    let r = n.claim(&kp(3), &t1, &roster).await;
+    assert_eq!(r.status, 503, "an old token after a re-mint is never a claim: {}", r.error());
+    assert_eq!(r.error(), "retry");
     n.stop().await;
 }

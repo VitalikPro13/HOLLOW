@@ -901,6 +901,55 @@ mod real {
         assert!(health(&fresh).is_some_and(|h| h.answers && !h.key_changed));
     }
 
+    /// REVIEW PROOF (S8 F2): the address briefly answers for another key, then the node
+    /// comes back under the key we trusted. The person re-runs the connect dialog,
+    /// compares the SAME fingerprint, and connect says Ok; `spawn_connect` then clears the
+    /// mark for exactly that (endpoint, key), so our node works again without a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rev_s8_reconfirming_the_trusted_key_after_a_flap_clears_the_mark() {
+        let t = tls();
+        let lookup = Arc::new(MapLookup::default());
+        let c = client(&t, &lookup, timeouts());
+        let mut first = TNode::start(&t, None, |_| {}).await;
+        let me = Ident::new(92, 1);
+        let target = claim(&c, &first, &me).await;
+        assert!(c.status(&target).await.is_ok());
+        let at: SocketAddr = format!("127.0.0.1:{}", first.port).parse().unwrap();
+        let (key_file, data) = (first.dir.path().join("node").join("node.key"), first.dir.path().join("node"));
+        first.stop().await;
+
+        // Someone else answers at the address for a while (another key signs our challenge).
+        let mut other = TNode::start(&t, Some(at), |_| {}).await;
+        let theirs = NodeTarget { addr: NodeAddr { key: hex::encode(other.node.node_pub), endpoint: target.addr.endpoint.clone() }, own: true };
+        c.forget_pins();
+        storage_nodes::forget_clock(&target.addr);
+        assert_eq!(c.status(&target).await.unwrap_err(), HbpError::KeyChanged);
+        other.stop().await;
+
+        // Our node is back, same key and data.
+        let _back = TNode::start(&t, Some(at), move |cfg| {
+            cfg.node_key_file = key_file;
+            cfg.data = data;
+        })
+        .await;
+        c.forget_pins();
+        storage_nodes::forget_clock(&target.addr);
+        // The S8 dialog: probe shows the trusted fingerprint, the person confirms it.
+        let p = crate::node::node_connect::probe(&c, &target.addr.endpoint, crate::node::types::now_ms()).await.unwrap();
+        assert_eq!(p.addr, target.addr, "the probe proves the key we trusted");
+        let id = p.addr.node_id().unwrap();
+        let got = crate::node::node_connect::connect(&c, &me.d[0], &me.roster(), &target.addr.endpoint, &id, "", crate::node::types::now_ms()).await;
+        assert_eq!(got, Ok(target.addr.clone()), "connect re-trusts the same key");
+        // What spawn_connect does once the node is set as ours again.
+        forget_key_changed(&target);
+        assert!(c.status(&target).await.is_ok(), "our node stays refused after the person re-trusted its key: {:?}", c.status(&target).await);
+        assert!(health(&target).is_some_and(|h| !h.key_changed), "Settings stops saying the key changed");
+        // Only that key: another one at the address is still a changed key.
+        mark_key_changed(&theirs);
+        forget_key_changed(&target);
+        assert!(key_changed(&theirs), "the mark of another key at the address stays");
+    }
+
     /// A device the roster removed writes nothing more: the node refuses it with a code the
     /// caller reads as revoked, and nothing is kept.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

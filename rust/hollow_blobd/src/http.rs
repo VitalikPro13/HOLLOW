@@ -1101,12 +1101,13 @@ async fn admin_body(body: Body, cl: u64) -> Result<(Vec<u8>, [u8; 32]), Response
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimBody {
-    token: String,
+    /// `hbp_auth::claim_proof` in hex: the setup token itself never travels.
+    proof: String,
     roster: crate::identity::roster::Roster,
 }
 
-/// `POST /admin/claim` (A2): the one-time setup token plus a phrase-rooted roster
-/// that counts the claiming device pins this node to that identity.
+/// `POST /admin/claim` (A2): proof of the one-time setup token plus a phrase-rooted
+/// roster that counts the claiming device pins this node to that identity.
 async fn admin_claim(State(node): State<Shared>, ctx: Ctx, req: Request) -> Response {
     let now = (node.clock)() as i64;
     if node.preauth.blocked(ctx.ip, now) {
@@ -1138,10 +1139,10 @@ async fn admin_claim(State(node): State<Shared>, ctx: Ctx, req: Request) -> Resp
     let Ok(claim) = serde_json::from_slice::<ClaimBody>(&raw) else {
         return preauth_refused(&node, &ctx, now, err(StatusCode::BAD_REQUEST, "body"));
     };
-    let Some(token) = envelope::lower_hex::<32>(&claim.token) else {
-        return preauth_refused(&node, &ctx, now, err(StatusCode::BAD_REQUEST, "token"));
+    let Some(proof) = envelope::lower_hex::<64>(&claim.proof) else {
+        return preauth_refused(&node, &ctx, now, err(StatusCode::BAD_REQUEST, "proof"));
     };
-    let outcome = match admin_change(&node, &ctx, &env, AdminOp::Claim { token, roster: claim.roster }, raw.len() as u64, hash, now).await {
+    let outcome = match admin_change(&node, &ctx, &env, AdminOp::Claim { proof, roster: claim.roster }, raw.len() as u64, hash, now).await {
         Ok(o) => o,
         Err(r) => return r,
     };

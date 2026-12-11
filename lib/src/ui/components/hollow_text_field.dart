@@ -95,6 +95,11 @@ class HollowTextField extends StatefulWidget {
   final VoidCallback? onEditingComplete;
   final TapRegionCallback? onTapOutside;
 
+  /// Off for secrets (tokens, codes): the keyboard neither changes nor learns
+  /// them.
+  final bool autocorrect;
+  final bool enableSuggestions;
+
   const HollowTextField({
     super.key,
     this.controller,
@@ -120,6 +125,8 @@ class HollowTextField extends StatefulWidget {
     this.textInputAction,
     this.onEditingComplete,
     this.onTapOutside,
+    this.autocorrect = true,
+    this.enableSuggestions = true,
   });
 
   @override
@@ -229,6 +236,8 @@ class _HollowTextFieldState extends State<HollowTextField>
       textInputAction: widget.textInputAction,
       onEditingComplete: widget.onEditingComplete,
       onTapOutside: widget.onTapOutside,
+      autocorrect: widget.autocorrect,
+      enableSuggestions: widget.enableSuggestions,
       cursorColor: hollow.accent,
       cursorWidth: HollowCaret.width,
       cursorHeight: HollowCaret.fieldHeight(style, scaler),

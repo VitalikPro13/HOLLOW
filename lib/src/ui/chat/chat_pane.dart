@@ -50,6 +50,10 @@ import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/ui/storage_node/node_link_status.dart';
+import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -810,6 +814,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           // warning has to survive scrollback and restarts.
           if (!isSavedMessages) SecurityAlertBanner(peerId: widget.peerId),
 
+          if (!isSavedMessages) NodeForeignOfferNotice(peerId: widget.peerId),
+
           if (!isSavedMessages)
             IdentityDestroyedBanner(peerId: widget.peerId),
 
@@ -953,6 +959,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final realName = displayNameForPeer(profile, widget.peerId);
     final hasNick = localNick != null && localNick.isNotEmpty;
     final status = profile?.status ?? '';
+    final nodeProblem = !isSavedMessages &&
+        ref.watch(nodeLinkProblemProvider(
+            ref.watch(deviceLinkProvider).identityOf(widget.peerId)));
     return ChatHeaderBar(
       leading: isSavedMessages
           ? const SavedMessagesAvatar(size: 28)
@@ -1018,19 +1027,35 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         if (stageShown) ...[
           _stagePanelButton(_StagePanel.chat, LucideIcons.messageSquare,
               'Show the chat', 'Hide the chat'),
-          _stagePanelButton(_StagePanel.profile, LucideIcons.circleUser,
-              'Show profile', 'Hide profile'),
+          _withNodeDot(
+            _stagePanel != _StagePanel.profile && nodeProblem,
+            _stagePanelButton(_StagePanel.profile, LucideIcons.circleUser,
+                nodeProblem ? 'Show profile, $kNodeLinkProblemLabel' : 'Show profile',
+                'Hide profile'),
+          ),
         ] else
-          HollowIconButton(
-            icon: LucideIcons.circleUser,
-            label: showProfilePanel ? 'Hide profile' : 'Show profile',
-            selected: showProfilePanel,
-            onPressed: () => ref.read(dmProfilePanelProvider.notifier).state =
-                !showProfilePanel,
+          _withNodeDot(
+            !showProfilePanel && nodeProblem,
+            HollowIconButton(
+              icon: LucideIcons.circleUser,
+              label: showProfilePanel
+                  ? 'Hide profile'
+                  : nodeProblem
+                      ? 'Show profile, $kNodeLinkProblemLabel'
+                      : 'Show profile',
+              selected: showProfilePanel,
+              onPressed: () => ref.read(dmProfilePanelProvider.notifier).state =
+                  !showProfilePanel,
+            ),
           ),
       ],
     );
   }
+
+  /// The profile button wears the node link's warning dot while the panel
+  /// that would show the problem is closed.
+  Widget _withNodeDot(bool show, Widget button) =>
+      show ? NodeLinkWarningDot(peerId: widget.peerId, child: button) : button;
 
   /// Panels swap instantly: a width animation re-lays the stage.
   Widget _stagePanelButton(
@@ -1303,7 +1328,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       start: () {
         final savedId = ref.watch(savedMessagesPeerIdProvider);
         return dmConversationStart(
-          calls: ref.watch(dmCallRecordsProvider(_callPeer)),
+          calls: ref.watch(dmTimelineMarksProvider(_callPeer)),
           isSavedMessages: savedId != null &&
               ref.watch(deviceLinkProvider).identityOf(widget.peerId) ==
                   savedId,
@@ -1333,7 +1358,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     // Computed once per build against the list actually on screen, so the
     // reversed index handed to the rail and the chronological one handed to the
     // rows cannot disagree (issue #54).
-    final calls = ref.watch(dmCallRecordsProvider(_callPeer));
+    final calls = ref.watch(dmTimelineMarksProvider(_callPeer));
     final visit = ref.watch(unreadMarkerProvider)[dmMarkerKey(widget.peerId)];
     final unreadIndex = unreadDividerIndex(
       count: messages.length,
@@ -1417,7 +1442,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     Map<String, storage_api.UserProfile> profiles,
     String localPeerId,
     int? unreadIndex,
-    List<DmCallRecord> callRecords,
+    List<DmTimelineMark> callRecords,
   ) {
     // Map the reversed builder index back to chronological order; all row logic
     // below stays in chronological terms.

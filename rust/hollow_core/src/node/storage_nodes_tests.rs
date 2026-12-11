@@ -92,7 +92,7 @@ impl FakeNodes {
             ("POST", "/admin/claim") => {
                 let v: serde_json::Value = serde_json::from_slice(&req.body).map_err(|e| e.to_string())?;
                 AdminOp::Claim {
-                    token: v["token"].as_str().and_then(lower_hex::<32>).ok_or("token")?,
+                    proof: v["proof"].as_str().and_then(lower_hex::<64>).ok_or("proof")?,
                     roster: serde_json::from_value(v["roster"].clone()).map_err(|e| e.to_string())?,
                 }
             }

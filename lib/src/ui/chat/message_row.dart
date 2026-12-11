@@ -17,6 +17,7 @@ import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
+import 'package:hollow/src/ui/components/hollow_mark.dart';
 import 'package:hollow/src/ui/chat/album_bubble.dart';
 import 'package:hollow/src/ui/chat/bubble_perf.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
@@ -560,6 +561,99 @@ class CallRecordRow extends ConsumerWidget {
                     Text(time, style: _timeStyle(hollow)),
                   ],
                 ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The name Hollow's own notes go by.
+const kHollowNoteName = 'Hollow';
+
+/// A message from Hollow itself in a DM's timeline (a friend's storage node
+/// offer): the Hollow mark for an avatar and "Hollow" for a name, with no
+/// profile to open, placed by time like a call line. [body] is what it says
+/// and asks.
+class HollowNoteRow extends ConsumerWidget {
+  final DateTime timestamp;
+
+  /// The whole note for a screen reader, its controls aside.
+  final String semanticLabel;
+  final Widget body;
+
+  const HollowNoteRow({
+    super.key,
+    required this.timestamp,
+    required this.semanticLabel,
+    required this.body,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final hollow = HollowTheme.of(context);
+    final time = _clock(timestamp);
+    final nameStyle =
+        (isTouchForm ? HollowTypography.bodyTouch : HollowTypography.body)
+            .copyWith(fontWeight: FontWeight.w600, color: hollow.textPrimary);
+    final compact =
+        ref.watch(messageDisplayProvider) == MessageDisplay.compact;
+    final header = Row(
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
+      children: [
+        if (compact) ...[
+          MessageTimeLabel(time, width: _compactTimeWidth(context)),
+          const SizedBox(width: HollowSpacing.sm),
+        ],
+        Text(kHollowNoteName, style: nameStyle),
+        if (!compact) ...[
+          const SizedBox(width: HollowSpacing.sm),
+          Text(time, style: _timeStyle(hollow)),
+        ],
+      ],
+    );
+    return Semantics(
+      container: true,
+      label: '$kHollowNoteName, $time. $semanticLabel',
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(
+          MessageRow.horizontalInset,
+          HollowSpacing.sm,
+          MessageRow.horizontalInset,
+          HollowSpacing.xs,
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (!compact) ...[
+              Padding(
+                padding: const EdgeInsets.only(top: HollowSpacing.xxs),
+                child: ExcludeSemantics(
+                  child: Container(
+                    width: kMessageAvatarSize,
+                    height: kMessageAvatarSize,
+                    decoration: BoxDecoration(
+                      color: hollow.elevated,
+                      borderRadius: BorderRadius.circular(hollow.radiusMd),
+                    ),
+                    alignment: Alignment.center,
+                    child: HollowMark(
+                      size: kMessageAvatarSize / 2,
+                      color: hollow.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: HollowSpacing.md),
+            ],
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [ExcludeSemantics(child: header), body],
+              ),
+            ),
+          ],
         ),
       ),
     );

@@ -92034,3 +92034,101 @@ async fn sec264_two_answerers_at_the_window_edge_admit_both_and_strand_neither()
     }
     drop((o, m, j1, j2, relay));
 }
+
+// e16-s8b-connect
+/// S8, Q12: Settings' connect on a real node. The key the probe proved is set as ours
+/// only under the node id whose fingerprint the person compared; any other id sets
+/// nothing, and the node stays unclaimed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s8_settings_connect_sets_only_the_compared_node_as_ours() {
+    let _g = test_guard();
+    let relay = MockRelay::new();
+    let (m, d) = (231u8, 232u8);
+    let o = spawn_node_full(&relay, m, d, &[], None).await;
+    let master = tag_kp(m).peer_id();
+    // The node writes its own first roster as it starts; the phrase goes on top of it.
+    let rooted = || super::roster_book::load(&o.store(), &master).is_some_and(|r| !r.verified(super::types::now_ms()).recoveries.is_empty());
+    assert!(wait_until(20, async || super::roster_book::load(&o.store(), &master).is_some()).await, "O holds its roster");
+    super::roster_book::recover(&tag_kp(m), &recovery_kp(m), &tag_kp(d), std::slice::from_ref(&o.device_id), true, None, &o.db_path, &o.passphrase)
+        .expect("the roster gets its phrase");
+    o.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: Vec::new() }).await.unwrap();
+    assert!(wait_until(20, async || rooted()).await, "O's roster is phrase-rooted");
+    let node = super::blobd_fixture::Blobd::start(|_| {}).await;
+    let token = node.setup_token().await;
+    super::node_offer_wire::set_connect_client(&o.device_id, Some(node.client()));
+    let connect = async |node_id: String, token: &str| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        o.cmd_tx
+            .send(NodeCommand::NodeConnect { endpoint: node.endpoint(), node_id, token: token.to_owned(), reply: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    };
+    let now = super::types::now_ms();
+
+    let claimed = async || super::node_connect::probe(&node.client(), &node.endpoint(), super::types::now_ms()).await.expect("probe").claimed;
+    assert!(connect(super::node_offer::node_id(&node.node.node_pub), &token).await.is_err(), "nothing compared yet");
+    let probed = super::node_connect::probe(&node.client(), &node.endpoint(), now).await.expect("probe");
+    assert!(!probed.claimed);
+    let shown = probed.addr.node_id().unwrap();
+    // The address once answered under another key (F2): a refused connect keeps the mark.
+    let target = super::hbp_client::NodeTarget { addr: probed.addr.clone(), own: true };
+    super::hbp_client::mark_key_changed_for_test(&target);
+    assert!(connect("0".repeat(32), &token).await.is_err(), "another node id");
+    assert!(super::hbp_client::key_changed(&target), "a refused connect clears nothing");
+    assert!(super::node_offer::own_node(&o.store(), &master).is_none(), "nothing set");
+    assert!(!claimed().await, "nothing claimed");
+    let probed = super::node_connect::probe(&node.client(), &node.endpoint(), now).await.expect("probe again");
+
+    assert_eq!(connect(shown, &token).await, Ok(()));
+    assert_eq!(super::node_offer::own_node(&o.store(), &master), Some(probed.addr), "the compared node is ours");
+    assert!(claimed().await, "and claimed");
+    assert!(!super::hbp_client::key_changed(&target), "the key the person compared again is trusted again");
+    super::node_offer_wire::set_connect_client(&o.device_id, None);
+}
+
+// e16-s8b-fix
+/// S8 review F3: Test connection on a device that does not lead refreshes only its own
+/// view; friends hear an owner verdict only from the leading device (R-SN-31).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s8_test_connection_on_a_device_that_does_not_lead_tells_no_friend() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let p = s7_pair_with(&relay, [247, 248, 249, 250], Some(true), true, Some((251, true)), |_| {}).await;
+    let o2 = p.o2.as_ref().expect("sibling");
+    super::blob_place::set_health_client(&o2.device_id, Some(p.node.client()));
+    let (lead, other) = if p.o.device_id < o2.device_id { (&p.o, o2) } else { (o2, &p.o) };
+    for n in [lead, other] {
+        assert!(wait_until(30, async || super::node_offer::own_node(&n.store(), &p.o_master).is_some()).await, "both devices hold our node");
+    }
+    for d in [&lead.device_id, &other.device_id] {
+        super::blob_place::forget_health_for_test(d);
+    }
+    let test = async |n: &TestNode| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        n.cmd_tx.send(NodeCommand::NodeTest { reply: tx }).await.unwrap();
+        rx.await.unwrap()
+    };
+    let heard = || super::node_offer::heard_health(&p.o_master, "owner").map(|(_, at)| at);
+    let before = heard();
+    assert_eq!(test(other).await, Ok(()), "the tap probes our node");
+    assert!(
+        super::hbp_client::health(&super::hbp_client::NodeTarget {
+            addr: super::node_offer::own_node(&other.store(), &p.o_master).unwrap(),
+            own: true,
+        })
+        .is_some_and(|h| h.answers),
+        "and refreshes this device's own view",
+    );
+    // Absence: a verdict that is never sent has no signal of its own.
+    sleep_ms(2000).await;
+    assert_eq!(heard(), before, "B heard nothing from the device that does not lead");
+    assert_eq!(test(lead).await, Ok(()));
+    assert!(wait_until(20, async || heard() != before).await, "control: the leading device's tap tells B");
+}

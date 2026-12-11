@@ -128,8 +128,15 @@ impl TestNode {
         token
     }
 
+    /// A claim body as the app sends it: a proof of the token, never the token.
+    pub fn claim_body(&self, dev: &NativeKeypair, token: &str, roster: &Roster) -> Vec<u8> {
+        let token: [u8; 32] = hex::decode(token).unwrap().try_into().unwrap();
+        let proof = crate::node::hbp_auth::claim_proof(&token, &self.node.node_pub, &dev.peer_id(), &roster.master);
+        serde_json::to_vec(&serde_json::json!({ "proof": hex::encode(proof), "roster": roster })).unwrap()
+    }
+
     pub async fn claim(&self, dev: &NativeKeypair, token: &str, roster: &Roster) -> Resp {
-        let body = serde_json::to_vec(&serde_json::json!({ "token": token, "roster": roster })).unwrap();
+        let body = self.claim_body(dev, token, roster);
         let h = self.signed_body(dev, &self.pass(dev), "POST", "/admin/claim", &body);
         self.req("POST", "/admin/claim", &h, &body).await
     }

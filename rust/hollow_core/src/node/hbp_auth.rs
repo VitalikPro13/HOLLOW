@@ -32,6 +32,8 @@ const REQ_DOMAIN: &[u8] = b"hollow-hbp-req1";
 const SCOPE_DOMAIN: &[u8] = b"hollow-hbp-scope1";
 const STATUS_DOMAIN: &[u8] = b"hollow-hbp-status1";
 const NODE_ID_DOMAIN: &[u8] = b"hollow-node-id1";
+const SETUP_DOMAIN: &[u8] = b"hollow-hbp-setup1";
+const CLAIM_DOMAIN: &[u8] = b"hollow-hbp-claim1";
 
 /// u32_be(len) || bytes.
 fn lp(out: &mut Vec<u8>, b: &[u8]) {
@@ -77,6 +79,35 @@ fn scope_shape(s: &str) -> bool {
 
 fn verify(key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     VerifyingKey::from_bytes(key).is_ok_and(|vk| vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
+}
+
+// ------------------------------------------------------------------ the setup token
+
+/// The key a setup token stands for: seed = SHA-256("hollow-hbp-setup1" || token). The
+/// node keeps only its public half, so neither the wire nor the node's disk carries
+/// anything that claims the node.
+pub(crate) fn setup_signer(token: &[u8; 32]) -> NativeKeypair {
+    let mut h = Sha256::new();
+    h.update(SETUP_DOMAIN);
+    h.update(token);
+    let seed = zeroize::Zeroizing::new(<[u8; 32]>::from(h.finalize()));
+    NativeKeypair::from_secret_bytes(&seed)
+}
+
+/// claim_bytes = "hollow-hbp-claim1" || lp(node_key) || lp(device) || lp(master): the
+/// token holder names this node and the device whose signed request (nonce, body hash
+/// over the roster) carries the proof, so a copy is worth nothing to anyone else.
+pub(crate) fn claim_bytes(node_key: &[u8; 32], device: &str, master: &str) -> Vec<u8> {
+    let mut m = CLAIM_DOMAIN.to_vec();
+    lp(&mut m, node_key);
+    lp(&mut m, device.as_bytes());
+    lp(&mut m, master.as_bytes());
+    m
+}
+
+/// What a claim carries instead of the token.
+pub(crate) fn claim_proof(token: &[u8; 32], node_key: &[u8; 32], device: &str, master: &str) -> [u8; 64] {
+    setup_signer(token).sign(&claim_bytes(node_key, device, master))
 }
 
 // ------------------------------------------------------------------ passes
@@ -311,7 +342,8 @@ pub(crate) struct Writer {
 }
 
 pub(crate) enum AdminOp {
-    Claim { token: [u8; 32], roster: Roster },
+    /// `proof` = [`claim_proof`] by the token's setup key.
+    Claim { proof: [u8; 64], roster: Roster },
     Push { roster: Roster },
 }
 
@@ -372,8 +404,9 @@ struct Owner {
 struct Persisted {
     #[serde(default)]
     owner: Option<Owner>,
+    /// The setup token's public key (hex), while unclaimed.
     #[serde(default)]
-    token_hash: Option<String>,
+    setup_key: Option<String>,
 }
 
 /// A personal node's authority: the owner's roster, learned only from claim and from
@@ -381,7 +414,7 @@ struct Persisted {
 pub(crate) struct RosterAuthority {
     node_key: [u8; 32],
     owner: Option<Owner>,
-    token_hash: Option<[u8; 32]>,
+    setup_key: Option<[u8; 32]>,
     authority: Authority,
     lineage: BTreeMap<String, String>,
 }
@@ -413,7 +446,7 @@ impl RosterAuthority {
                 o.roster = o.roster.reverified();
                 o
             }),
-            token_hash: p.token_hash.as_deref().and_then(lower_hex::<32>),
+            setup_key: p.setup_key.as_deref().and_then(lower_hex::<32>),
             authority: Authority::default(),
             lineage: BTreeMap::new(),
         };
@@ -421,19 +454,20 @@ impl RosterAuthority {
         a
     }
 
-    /// Sets the one-time claim token (stored as its hash). False once claimed.
+    /// Sets the one-time claim token (only its setup key's public half is kept). False
+    /// once claimed.
     pub(crate) fn set_setup_token(&mut self, token: &[u8; 32]) -> bool {
         if self.owner.is_some() {
             return false;
         }
-        self.token_hash = Some(Sha256::digest(token).into());
+        self.setup_key = Some(setup_signer(token).public_key_bytes());
         true
     }
 
     /// The operator's `release-owner`: forget the owner; a new claim needs a new token.
     pub(crate) fn release_owner(&mut self) {
         self.owner = None;
-        self.token_hash = None;
+        self.setup_key = None;
         self.recompute();
     }
 
@@ -576,10 +610,6 @@ fn verify_b64(id: &str, msg: &[u8], sig_b64: &str) -> bool {
     pubkey_from_peer_id(id).is_some_and(|k| verify_b64_key(&k, msg, sig_b64))
 }
 
-fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 impl WriteAuthority for RosterAuthority {
     fn judge(&self, req: &HbpRequest<'_>, now: i64) -> Result<Writer, Refusal> {
         let owner = self.owner.as_ref().ok_or(Refusal::Unclaimed)?;
@@ -598,14 +628,14 @@ impl WriteAuthority for RosterAuthority {
 
     fn admit(&self, op: AdminOp, req: &HbpRequest<'_>, now: i64) -> Result<Admitted, Refusal> {
         match op {
-            AdminOp::Claim { token, roster } => {
+            AdminOp::Claim { proof, roster } => {
                 let scope = personal_scope(&roster.master);
                 let pass = self.signed(req, now, &scope, None)?;
                 if self.owner.is_some() {
                     return Err(Refusal::AlreadyClaimed);
                 }
-                let held = self.token_hash.ok_or(Refusal::BadToken)?;
-                if !ct_eq32(&Sha256::digest(token).into(), &held) {
+                let held = self.setup_key.ok_or(Refusal::BadToken)?;
+                if !verify(&held, &claim_bytes(&self.node_key, &pass.sub, &roster.master), &proof) {
                     return Err(Refusal::BadToken);
                 }
                 let verified = roster.verified(ms(now));
@@ -646,7 +676,7 @@ impl WriteAuthority for RosterAuthority {
                     claimed_at: now,
                     roster,
                 });
-                self.token_hash = None;
+                self.setup_key = None;
             }
             Change::Push { roster } => {
                 let owner = self.owner.clone().ok_or(Refusal::Unclaimed)?;
@@ -674,7 +704,7 @@ impl WriteAuthority for RosterAuthority {
     }
 
     fn export(&self) -> Vec<u8> {
-        serde_json::to_vec(&Persisted { owner: self.owner.clone(), token_hash: self.token_hash.map(hex::encode) })
+        serde_json::to_vec(&Persisted { owner: self.owner.clone(), setup_key: self.setup_key.map(hex::encode) })
             .unwrap_or_default()
     }
 }
@@ -761,6 +791,11 @@ pub(crate) mod tests {
         Req { method, path: path.into(), query: String::new(), cl, binding, time: NOW, nonce: [4; NONCE_LEN], pass, sig }
     }
 
+    /// A claim proof for this test node, as the app makes it.
+    pub(crate) fn proof_for(token: &[u8; 32], dev: &NativeKeypair, master: &str) -> [u8; 64] {
+        claim_proof(token, &NODE, &dev.peer_id(), master)
+    }
+
     fn claimed(id: &Id) -> RosterAuthority {
         let mut a = RosterAuthority::new(NODE, None);
         assert!(a.set_setup_token(&[5; 32]));
@@ -768,7 +803,7 @@ pub(crate) mod tests {
         let body = serde_json::to_vec(&serde_json::json!({"x": 1})).unwrap();
         let h: [u8; 32] = Sha256::digest(&body).into();
         let r = signed_req(&kp(3), pass_for(&kp(3), &scope, NOW, NOW + 86_400), "POST", "/admin/claim", body.len() as u64, Some(h));
-        a.admin(AdminOp::Claim { token: [5; 32], roster: id.roster.clone() }, &r.as_hbp(Some(h)), NOW).unwrap();
+        a.admin(AdminOp::Claim { proof: proof_for(&[5; 32], &kp(3), &id.m()), roster: id.roster.clone() }, &r.as_hbp(Some(h)), NOW).unwrap();
         a
     }
 
@@ -851,7 +886,7 @@ pub(crate) mod tests {
         a2.set_setup_token(&[5; 32]);
         let scope = personal_scope(&m);
         let r = signed_req(&kp(3), pass_for(&kp(3), &scope, NOW, NOW + 10), "POST", "/admin/claim", 0, None);
-        a2.admin(AdminOp::Claim { token: [5; 32], roster: id.roster.clone() }, &r.as_hbp(None), NOW).unwrap();
+        a2.admin(AdminOp::Claim { proof: proof_for(&[5; 32], &kp(3), &m), roster: id.roster.clone() }, &r.as_hbp(None), NOW).unwrap();
         assert_eq!(write(&a2, &kp(41), &scope), Err(Refusal::NotCounted));
     }
 
@@ -1074,7 +1109,7 @@ pub(crate) mod tests {
         let s = personal_scope(&id.m());
         let claim = |a: &mut RosterAuthority, dev: &NativeKeypair, token: [u8; 32], roster: &Roster| {
             let r = signed_req(dev, pass_for(dev, &s, NOW, NOW + 100), "POST", "/admin/claim", 0, None);
-            a.admin(AdminOp::Claim { token, roster: roster.clone() }, &r.as_hbp(None), NOW)
+            a.admin(AdminOp::Claim { proof: proof_for(&token, dev, &roster.master), roster: roster.clone() }, &r.as_hbp(None), NOW)
         };
         let mut a = RosterAuthority::new(NODE, None);
         assert_eq!(claim(&mut a, &kp(3), [5; 32], &id.roster), Err(Refusal::BadToken), "no token minted");
@@ -1097,6 +1132,56 @@ pub(crate) mod tests {
         c.release_owner();
         assert_eq!(write(&c, &kp(3), &s), Err(Refusal::Unclaimed));
         assert!(c.set_setup_token(&[1; 32]), "released: a new token may be minted");
+    }
+
+    /// F4 (S8 review): the token never travels and the node never holds it. A claim
+    /// carries a proof by the token's setup key over (node, claiming device, master),
+    /// so a proof seen in transit claims nothing for another device, node or identity.
+    #[test]
+    fn s8_a_claim_proves_the_token_without_sending_it() {
+        let mut id = identity();
+        id.vouch(&kp(3), &kp(10));
+        let s = personal_scope(&id.m());
+        let token = [5u8; 32];
+        let attempt = |a: &mut RosterAuthority, dev: &NativeKeypair, proof: [u8; 64]| {
+            let r = signed_req(dev, pass_for(dev, &s, NOW, NOW + 100), "POST", "/admin/claim", 0, None);
+            a.admin(AdminOp::Claim { proof, roster: id.roster.clone() }, &r.as_hbp(None), NOW)
+        };
+        let mut a = RosterAuthority::new(NODE, None);
+        a.set_setup_token(&token);
+        let saved = String::from_utf8(a.export()).unwrap();
+        assert!(!saved.contains(&hex::encode(token)), "the node keeps no copy of the token");
+        assert!(!saved.contains(&hex::encode(Sha256::digest(token))), "nor anything that claims with it");
+        // A proof made for kp(3), replayed by another counted device of the same identity.
+        let seen = proof_for(&token, &kp(3), &id.m());
+        assert_eq!(attempt(&mut a, &kp(10), seen), Err(Refusal::BadToken));
+        // A proof for another node, another identity, or the raw token bytes.
+        let elsewhere = claim_proof(&token, &[8; 32], &kp(3).peer_id(), &id.m());
+        assert_eq!(attempt(&mut a, &kp(3), elsewhere), Err(Refusal::BadToken));
+        assert_eq!(attempt(&mut a, &kp(3), proof_for(&token, &kp(3), &kp(77).peer_id())), Err(Refusal::BadToken));
+        let mut raw = [0u8; 64];
+        raw[..32].copy_from_slice(&token);
+        assert_eq!(attempt(&mut a, &kp(3), raw), Err(Refusal::BadToken));
+        assert!(!a.claimed());
+        attempt(&mut a, &kp(3), seen).unwrap();
+        assert!(a.claimed());
+    }
+
+    #[test]
+    fn s8_claim_bytes_layout() {
+        let m = claim_bytes(&[1; 32], "D", "M");
+        let mut want = b"hollow-hbp-claim1".to_vec();
+        for part in [&[1u8; 32][..], b"D", b"M"] {
+            want.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            want.extend_from_slice(part);
+        }
+        assert_eq!(m, want);
+        // The setup key is SHA-256("hollow-hbp-setup1" || token) as an Ed25519 seed.
+        let mut h = Sha256::new();
+        h.update(b"hollow-hbp-setup1");
+        h.update([5u8; 32]);
+        let seed: [u8; 32] = h.finalize().into();
+        assert_eq!(setup_signer(&[5; 32]).public_key_bytes(), NativeKeypair::from_secret_bytes(&seed).public_key_bytes());
     }
 
     #[test]
@@ -1131,5 +1216,50 @@ pub(crate) mod tests {
         let mut p = mint_personal_pass(&kp(3), &NODE, &personal_scope("x"), 1, 2, [0; 16]);
         p.iss = "not-a-peer-id".into();
         assert_eq!(parse_pass(&encode_pass(&p)), Err(Refusal::Malformed));
+    }
+
+    #[test]
+    fn rev_claim_a_pre_s8_token_hash_row_refuses_every_claim() {
+        let id = identity();
+        let s = personal_scope(&id.m());
+        let token = [5u8; 32];
+        let legacy = serde_json::to_vec(&serde_json::json!({"owner": null, "token_hash": hex::encode(Sha256::digest(token))})).unwrap();
+        let mut a = RosterAuthority::new(NODE, Some(&legacy));
+        let r = signed_req(&kp(3), pass_for(&kp(3), &s, NOW, NOW + 100), "POST", "/admin/claim", 0, None);
+        assert_eq!(a.admin(AdminOp::Claim { proof: proof_for(&token, &kp(3), &id.m()), roster: id.roster.clone() }, &r.as_hbp(None), NOW), Err(Refusal::BadToken));
+        let mut forged = [0u8; 64];
+        forged[..32].copy_from_slice(&Sha256::digest(token));
+        assert_eq!(a.admin(AdminOp::Claim { proof: forged, roster: id.roster.clone() }, &r.as_hbp(None), NOW), Err(Refusal::BadToken));
+        assert!(!a.claimed());
+        // A malformed or uppercase stored key fails closed.
+        let up = serde_json::to_vec(&serde_json::json!({"setup_key": hex::encode(setup_signer(&token).public_key_bytes()).to_uppercase()})).unwrap();
+        let mut b = RosterAuthority::new(NODE, Some(&up));
+        assert_eq!(b.admin(AdminOp::Claim { proof: proof_for(&token, &kp(3), &id.m()), roster: id.roster.clone() }, &r.as_hbp(None), NOW), Err(Refusal::BadToken));
+    }
+
+    #[test]
+    fn rev_claim_a_new_mint_voids_the_old_token_and_a_claim_spends_it() {
+        let id = identity();
+        let s = personal_scope(&id.m());
+        let claim = |a: &mut RosterAuthority, token: [u8; 32]| {
+            let r = signed_req(&kp(3), pass_for(&kp(3), &s, NOW, NOW + 100), "POST", "/admin/claim", 0, None);
+            a.admin(AdminOp::Claim { proof: proof_for(&token, &kp(3), &id.m()), roster: id.roster.clone() }, &r.as_hbp(None), NOW)
+        };
+        let mut a = RosterAuthority::new(NODE, None);
+        a.set_setup_token(&[1; 32]);
+        a.set_setup_token(&[2; 32]);
+        assert_eq!(claim(&mut a, [1; 32]), Err(Refusal::BadToken));
+        claim(&mut a, [2; 32]).unwrap();
+        let saved = String::from_utf8(a.export()).unwrap();
+        assert!(saved.contains("\"setup_key\":null"), "{saved}");
+        let mut b = RosterAuthority::new(NODE, Some(saved.as_bytes()));
+        b.release_owner();
+        assert_eq!(claim(&mut b, [2; 32]), Err(Refusal::BadToken), "release voids the spent token");
+        // The node key or the device key signing claim_bytes is no proof.
+        let mut c = RosterAuthority::new(NODE, None);
+        c.set_setup_token(&[3; 32]);
+        let r = signed_req(&kp(3), pass_for(&kp(3), &s, NOW, NOW + 100), "POST", "/admin/claim", 0, None);
+        let by_dev = kp(3).sign(&claim_bytes(&NODE, &kp(3).peer_id(), &id.m()));
+        assert_eq!(c.admin(AdminOp::Claim { proof: by_dev, roster: id.roster.clone() }, &r.as_hbp(None), NOW), Err(Refusal::BadToken));
     }
 }

@@ -1,0 +1,155 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/models/call_record.dart';
+import 'package:hollow/src/core/models/storage_node_view.dart';
+import 'package:hollow/src/core/providers/blocked_users_provider.dart';
+import 'package:hollow/src/core/providers/call_records_provider.dart';
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
+
+/// Bumped by every storage node event and action, so each read below runs
+/// again: the reads are cheap sync FFI over the store and the client's RAM.
+final storageNodeRevisionProvider = StateProvider<int>((_) => 0);
+
+T? _read<T extends Object>(T? Function() f) {
+  try {
+    return f();
+  } catch (e) {
+    // No node or store yet (start, lock, tests): nothing to show.
+    debugPrint('[HOLLOW-NODE] a storage node read failed: $e');
+    return null;
+  }
+}
+
+/// Our own node setting could not be read (store locked, node not running):
+/// Settings says so and offers a retry, never "No node connected".
+final ownNodeReadFailedProvider = Provider<bool>((ref) {
+  ref.watch(storageNodeRevisionProvider);
+  try {
+    node_api.storageNodeOwn();
+    return false;
+  } catch (_) {
+    return true;
+  }
+});
+
+/// Our own node; null while none is set or while it cannot be read
+/// ([ownNodeReadFailedProvider] tells the two apart).
+final ownNodeViewProvider = Provider<OwnNodeView?>((ref) {
+  ref.watch(storageNodeRevisionProvider);
+  final own = _read(node_api.storageNodeOwn);
+  if (own == null) return null;
+  return ownNodeViewFrom(
+    own,
+    _read(node_api.storageNodeOwnHealth),
+    _read(node_api.storageNodeFriendsUsing) ?? const [],
+  );
+});
+
+final nodeSharingProvider = Provider<NodeSharingView>((ref) {
+  ref.watch(storageNodeRevisionProvider);
+  final grants = _read(node_api.storageNodeGrants);
+  return NodeSharingView(
+    mode: grants?.mode ?? 'none',
+    picks: grants?.picks ?? const [],
+    leftOut: grants?.leftOut ?? const [],
+    offerDefault: _read(node_api.storageNodeOfferDefault) ?? 'ask',
+  );
+});
+
+/// The node link with the friend whose MASTER id is the argument.
+final nodeLinkViewProvider =
+    Provider.family<NodeLinkView?, String>((ref, master) {
+  ref.watch(storageNodeRevisionProvider);
+  final link = _read(() => node_api.storageNodeLink(friend: master));
+  return link == null ? null : NodeLinkView.from(link);
+});
+
+/// That friend's offer of their node, answered or not; null when they offer
+/// none.
+final nodeOfferViewProvider =
+    Provider.family<NodeOfferView?, String>((ref, master) {
+  ref.watch(storageNodeRevisionProvider);
+  final offers = _read(node_api.storageNodeIncomingOffers) ?? const [];
+  for (final o in offers) {
+    if (o.owner == master) return NodeOfferView.from(o);
+  }
+  return null;
+});
+
+/// That friend reported answering an offer our identity never made
+/// (`NetworkEvent.nodeForeignOffer`), and the alert was not dismissed since.
+final nodeForeignOfferProvider = Provider.family<bool, String>((ref, master) {
+  ref.watch(storageNodeRevisionProvider);
+  return _read(() => node_api.storageNodeForeignOffer(friend: master)) ??
+      false;
+});
+
+/// Whether the DM with a friend (MASTER id) shows its node link: a section in
+/// the profile panel (phone: the profile sheet).
+final nodeLinkShownProvider = Provider.family<bool, String>(
+    (ref, master) => !(ref.watch(nodeLinkViewProvider(master))?.isEmpty ?? true));
+
+/// What the DM with a friend places between its messages by time: the calls,
+/// and that friend's node offer as a Hollow note.
+final dmTimelineMarksProvider =
+    Provider.family<List<DmTimelineMark>, String>((ref, master) {
+  final calls = ref.watch(dmCallRecordsProvider(master));
+  // A blocked person's offer is their words too (Apple 1.2).
+  final offer = ref.watch(peerBlockedProvider(master))
+      ? null
+      : ref.watch(nodeOfferViewProvider(master));
+  if (offer == null) return calls;
+  return [...calls, offer]..sort((a, b) => a.placedAt.compareTo(b.placedAt));
+});
+
+/// What the storage node screens can ask for. Every change re-reads the
+/// views through [onChanged].
+class NodeActions {
+  final VoidCallback onChanged;
+
+  const NodeActions({required this.onChanged});
+
+  Future<T> _then<T>(Future<T> f) async {
+    try {
+      return await f;
+    } finally {
+      onChanged();
+    }
+  }
+
+  /// What the node at [endpoint] says it is, its key proven by a status it
+  /// signed for us. Nothing is trusted until [connect].
+  Future<NodeProbeView> probe(String endpoint) async => NodeProbeView.from(
+      await node_api.storageNodeProbe(endpoint: endpoint));
+
+  /// Makes the node the person compared ours: [nodeId] is the one whose
+  /// fingerprint was shown; Rust refuses any other key. [token] is the setup
+  /// token of an unclaimed node, empty for one of ours.
+  Future<void> connect(String endpoint, String nodeId, String token) => _then(
+      node_api.storageNodeConnect(
+          endpoint: endpoint, nodeId: nodeId, token: token));
+
+  Future<void> test() => _then(node_api.storageNodeTest());
+
+  Future<void> removeOwn() => _then(node_api.storageNodeRemoveOwn());
+
+  /// [picks] count under "picked", [leftOut] under "all".
+  Future<void> setGrants(String mode,
+          {List<String> picks = const [], List<String> leftOut = const []}) =>
+      _then(node_api.storageNodeSetGrants(
+          mode: mode, picks: picks, leftOut: leftOut));
+
+  Future<void> setOfferDefault(String value) =>
+      _then(node_api.storageNodeSetOfferDefault(value: value));
+
+  /// Accept, or decline ("Not now", "Stop using"); a decline is signed (Q9).
+  Future<void> answerOffer(String owner, bool accept) =>
+      _then(node_api.storageNodeAnswerOffer(owner: owner, accept: accept));
+
+  /// Clears the foreign-offer alert for [friend] on this device.
+  Future<void> dismissForeignOffer(String friend) => _then(Future.sync(
+      () => node_api.storageNodeDismissForeignOffer(friend: friend)));
+}
+
+final nodeActionsProvider = Provider<NodeActions>((ref) => NodeActions(
+    onChanged: () => ref.read(storageNodeRevisionProvider.notifier).state++));

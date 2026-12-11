@@ -72,13 +72,19 @@ impl Blobd {
         format!("https://friend.test:{}/", self.port)
     }
 
-    /// `device` claims the node for the identity `roster` names; the key trusted on first use.
-    pub(crate) async fn claim(&self, device: &NativeKeypair, roster: &Roster) -> NodeAddr {
+    /// A one-time claim token, as `hollow-blobd setup-token` prints it.
+    pub(crate) async fn setup_token(&self) -> String {
         let token = {
             let store = self.node.store.lock().unwrap();
             hollow_blobd::mint_setup_token(&store, &self.node.node_pub).unwrap().0
         };
         self.node.reload_authority_if_changed().await;
+        token
+    }
+
+    /// `device` claims the node for the identity `roster` names; the key trusted on first use.
+    pub(crate) async fn claim(&self, device: &NativeKeypair, roster: &Roster) -> NodeAddr {
+        let token = self.setup_token().await;
         super::storage_nodes::claim(&self.client(), device, &self.endpoint(), &token, roster).await.expect("claim")
     }
 

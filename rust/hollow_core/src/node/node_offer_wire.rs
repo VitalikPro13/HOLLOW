@@ -97,7 +97,8 @@ pub(crate) fn answer(
 }
 
 /// Unanswered offers under our default: `always` and `never` answer now; `ask` returns
-/// the owners whose dialog may show (at most one per owner a day, N11).
+/// the owners to notify: once per offer (a new statement, as after a decline, notifies
+/// again), at most one per owner a day (N11). The note and profile row stay until answered.
 pub(crate) fn defaults_due(
     store: &MessageStore,
     device: &NativeKeypair,
@@ -117,13 +118,32 @@ pub(crate) fn defaults_due(
                 }
             }
             _ => {
+                if offer_asked(store, &offer) {
+                    continue;
+                }
                 if no::throttle_daily(&format!("ask:{}", offer.owner), now_ms) {
+                    let _ = store.save_setting(&asked_key(&offer.owner), &asked_mark(&offer));
                     ask.push(offer.owner);
                 }
             }
         }
     }
     (out, ask)
+}
+
+fn asked_key(owner: &str) -> String {
+    format!("node_offer_asked:{owner}")
+}
+
+/// The offer a notification was for: its signing time and node.
+fn asked_mark(offer: &no::NodeOfferStmt) -> String {
+    let node = offer.node.as_ref().and_then(|n| n.node_id()).unwrap_or_default();
+    format!("{}:{node}", offer.at)
+}
+
+/// This device already notified about exactly this offer.
+fn offer_asked(store: &MessageStore, offer: &no::NodeOfferStmt) -> bool {
+    store.load_setting(&asked_key(&offer.owner)).ok().flatten().is_some_and(|m| m == asked_mark(offer))
 }
 
 /// Our current statement to `friend` again (B4): a live offer it has not answered, or
@@ -414,6 +434,35 @@ pub(crate) fn command_step<'a>(
                 }
                 return;
             }
+            NodeCommand::NodeConnect { endpoint, node_id, token, reply } => {
+                // Zeroized from here on, every return included.
+                let token = zeroize::Zeroizing::new(token);
+                let roster = lease().ok().and_then(|s| super::roster_book::load(&s, local_master));
+                spawn_connect(cmd_tx, device, roster, endpoint, node_id, token, reply);
+                return;
+            }
+            NodeCommand::NodeTest { reply } => {
+                let now = super::types::now_ms();
+                if !test_due(device_peer_id, now) {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
+                let leads = lease().is_ok_and(|s| leads_offers(&s, room_peers, local_master, device_peer_id));
+                let tell = test_tells_friends(leads, device_peer_id, now);
+                let (cmd_tx, device, master, p, q) =
+                    (cmd_tx.clone(), device_peer_id.to_owned(), local_master.to_owned(), db_path.to_owned(), db_passphrase.to_owned());
+                tokio::spawn(async move {
+                    let Some(send) = super::blob_place::probe_health(&device, &master, &p, &q).await else {
+                        let _ = reply.send(Err("No storage node is set".into()));
+                        return;
+                    };
+                    if tell && super::blob_place::health_send_due(&device, &send, super::types::now_ms()) {
+                        let _ = cmd_tx.send(NodeCommand::NodeHealth(Box::new(send))).await;
+                    }
+                    let _ = reply.send(Ok(()));
+                });
+                return;
+            }
             _ => return,
         };
         let ok = outs.as_ref().map(|_| ()).map_err(Clone::clone);
@@ -434,6 +483,97 @@ pub(crate) fn command_step<'a>(
             let _ = event_tx.send(NetworkEvent::NodeOfferReceived { owner }).await;
         }
     })
+}
+
+/// Claims or adopts the compared node off the loop, then sets it as ours through
+/// `NodeOwnSet`, whose answer is the person's.
+fn spawn_connect(
+    cmd_tx: &CmdTx,
+    device: &NativeKeypair,
+    roster: Option<crate::identity::roster::Roster>,
+    endpoint: String,
+    node_id: String,
+    token: zeroize::Zeroizing<String>,
+    reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+) {
+    let (cmd_tx, device) = (cmd_tx.clone(), device.clone());
+    tokio::spawn(async move {
+        let Some(roster) = roster else {
+            let _ = reply.send(Err("This device has no roster to show the node yet".into()));
+            return;
+        };
+        let Some(client) = connect_client(&device.peer_id()) else {
+            let _ = reply.send(Err("The storage node client is not running".into()));
+            return;
+        };
+        match super::node_connect::connect(&client, &device, &roster, &endpoint, &node_id, &token, super::types::now_ms()).await {
+            Ok(addr) => {
+                let target = super::hbp_client::NodeTarget { addr: addr.clone(), own: true };
+                let body = no::OwnBody::Node { endpoint: addr.endpoint, key: addr.key, removed: false };
+                let (set_tx, set_rx) = tokio::sync::oneshot::channel();
+                let set = match cmd_tx.send(super::types::NodeCommand::NodeOwnSet { body, reply: set_tx }).await {
+                    Ok(()) => set_rx.await.unwrap_or_else(|_| Err("The node stopped before answering".into())),
+                    Err(_) => Err("The node stopped before answering".into()),
+                };
+                // The person compared this very key again: a flap of the address that
+                // marked it as changed no longer refuses it (F2).
+                if set.is_ok() {
+                    super::hbp_client::forget_key_changed(&target);
+                }
+                let _ = reply.send(set);
+            }
+            Err(why) => {
+                let _ = reply.send(Err(why.to_string()));
+            }
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn connect_client(_device: &str) -> Option<super::hbp_client::HbpClient> {
+    Some(super::hbp_client::shared())
+}
+
+#[cfg(test)]
+fn connect_client(device: &str) -> Option<super::hbp_client::HbpClient> {
+    connect_clients().lock().unwrap_or_else(|p| p.into_inner()).get(device).cloned()
+}
+
+#[cfg(test)]
+fn connect_clients() -> &'static std::sync::Mutex<HashMap<String, super::hbp_client::HbpClient>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<HashMap<String, super::hbp_client::HbpClient>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The HBP client a harness device connects its node with (tests only).
+#[cfg(test)]
+pub(crate) fn set_connect_client(device: &str, c: Option<super::hbp_client::HbpClient>) {
+    let mut m = connect_clients().lock().unwrap_or_else(|p| p.into_inner());
+    match c {
+        Some(c) => m.insert(device.to_owned(), c),
+        None => m.remove(device),
+    };
+}
+
+/// Taps on Test connection closer together than this re-read the last look.
+const TEST_GAP_MS: i64 = 10_000;
+
+/// Whether a Test connection tap on `device` probes our node now.
+pub(crate) fn test_due(device: &str, now_ms: i64) -> bool {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<HashMap<String, i64>>> = std::sync::OnceLock::new();
+    let mut last = LAST.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    if last.get(device).is_some_and(|t| (0..TEST_GAP_MS).contains(&now_ms.saturating_sub(*t))) {
+        return false;
+    }
+    last.insert(device.to_owned(), now_ms);
+    true
+}
+
+/// A tap refreshes only this device's own view; its verdict reaches friends only from
+/// the leading device, and only as that device's hourly look (R-SN-31), so a phone on a
+/// network that cannot reach the node never contradicts the leader.
+pub(crate) fn test_tells_friends(leads: bool, device: &str, now_ms: i64) -> bool {
+    leads && super::blob_place::health_due(device, now_ms)
 }
 
 /// The leading device's hourly look at our own node (D11): probed off the loop, and the

@@ -74,6 +74,7 @@ pub(crate) mod strip_stream;
 pub(crate) mod member_cap;
 pub(crate) mod message_ops;
 pub(crate) mod node_addr;
+pub(crate) mod node_connect;
 pub(crate) mod node_offer;
 pub(crate) mod node_offer_wire;
 pub(crate) mod storage_nodes;

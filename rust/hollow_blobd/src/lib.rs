@@ -186,7 +186,8 @@ pub fn with_authority_lock<T>(root: &std::path::Path, f: impl FnOnce() -> Result
     out
 }
 
-/// Operator CLI: mints a setup token while unclaimed (stored as its hash) and returns
+/// Operator CLI: mints a setup token while unclaimed (only the public half of the key it
+/// seeds is stored, `hbp_auth::setup_signer`) and returns
 /// it with the node fingerprint; refuses once claimed.
 pub fn mint_setup_token(store: &Store, node_pub: &[u8; 32]) -> Result<(String, String), String> {
     let mut token = zeroize::Zeroizing::new([0u8; 32]);

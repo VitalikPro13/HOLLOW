@@ -10,6 +10,8 @@ import 'package:hollow/src/core/providers/clock_skew_provider.dart';
 import 'package:hollow/src/core/providers/avatar_provider.dart';
 import 'package:hollow/src/core/providers/banner_provider.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart' show kNodeOfferNotificationBody;
 import 'package:hollow/src/core/providers/roster_provider.dart';
 import 'package:hollow/src/core/providers/showcase_assets_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
@@ -2057,18 +2059,44 @@ class EventStreamNotifier extends Notifier<bool> {
             NetworkEvent_OverlayStreamsChanged():
         applyOverlayEvent(ref.read, event);
 
-      // Storage node offers: the offer notice, chat card and node status come with
-      // the storage node UI (track S8).
-      case NetworkEvent_NodeOfferReceived() ||
-            NetworkEvent_NodeLinkChanged() ||
+      // Storage node offers and our node (S8): every view re-reads; a new
+      // offer also notifies, the way a message from that friend would.
+      case NetworkEvent_NodeOfferReceived(:final owner):
+        ref.read(storageNodeRevisionProvider.notifier).state++;
+        _notifyNodeOffer(owner);
+
+      case NetworkEvent_NodeLinkChanged() ||
             NetworkEvent_OwnNodeChanged() ||
             NetworkEvent_NodeForeignOffer():
-        break;
+        ref.read(storageNodeRevisionProvider.notifier).state++;
 
     }
     } catch (e, st) {
       debugPrint('[HOLLOW] Unhandled dispatch error: $e\n$st');
     }
+  }
+
+  /// A friend's storage node offer notifies like their message would (DM
+  /// mute, App Lock and the OS surfaces included), unless their chat is in
+  /// front of the person, where the note itself shows.
+  void _notifyNodeOffer(String owner) {
+    if (ref.read(peerBlockedProvider(owner))) return;
+    final windowVisible = ref.read(windowVisibleProvider);
+    final appActive = (Platform.isAndroid || Platform.isIOS)
+        ? !ref.read(appLifecycleProvider).isBackground
+        : ref.read(windowFocusedProvider);
+    final viewing = windowVisible &&
+        appActive &&
+        ref.read(selectedPeerProvider) == owner &&
+        ref.read(selectedServerProvider) == null;
+    if (viewing) return;
+    ref
+        .read(systemNotificationProvider.notifier)
+        .notifyDm(
+            fromPeerId: owner,
+            text: kNodeOfferNotificationBody,
+            replyToMid: null)
+        .catchError((_) {});
   }
 
   /// Per-file throttle for the missing-file sweeps: a request that produced no
