@@ -333,6 +333,9 @@ pub(crate) use fetch_kept::{KeptFrame, KeptPool};
 mod change_keys;
 mod dm_change_keys;
 pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
+mod dm_holes;
+pub(crate) use dm_holes::DmHole;
+mod dm_pane_page;
 mod keep_window;
 pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
 mod mid_sweep;
@@ -2810,6 +2813,7 @@ impl MessageStore {
             crate::hollow_log!("[HOLLOW] DM change keys wait for the startup window: {e}");
         }
         mid_sweep::create(conn)?;
+        dm_holes::create(conn)?;
 
         Ok(())
     }
@@ -4027,7 +4031,12 @@ impl MessageStore {
             self.get_latest_dm_timestamp(peer_id)
         };
         let since = (latest.unwrap_or(None).unwrap_or(0) - SYNC_LOOKBACK_MS).max(0);
-        (since, gap_window(since).and_then(|(from, until)| self.dm_gap_digest(peer_id, from, until).ok()))
+        // A return's hole above every row we hold: catch up from its top, never walk it.
+        let since = self.dm_hole(peer_id).filter(|h| h.returned).map_or(since, |h| since.max(h.below.saturating_sub(SYNC_LOOKBACK_MS)));
+        // A hole's lack is the filler's to fetch, never shown as missing days.
+        let held = self.dm_held_from(peer_id).unwrap_or(i64::MIN);
+        let window = gap_window(since).map(|(from, until)| (from.max(held), until)).filter(|(from, until)| from < until);
+        (since, window.and_then(|(from, until)| self.dm_gap_digest(peer_id, from, until).ok()))
     }
 
     /// Digest of what we hold in one channel behind our newest message minus the

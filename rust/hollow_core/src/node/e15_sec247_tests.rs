@@ -107,12 +107,12 @@ fn clean() -> std::sync::MutexGuard<'static, ()> {
 
 /// B's routine friend ask about its conversation with A, as B builds it.
 fn ask_from(store_b: &MessageStore, book: &mut DmChangeAsks, both: bool) -> FriendAsk {
-    let HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask } =
+    let Some(HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask, .. }) =
         dm_sync::dm_sync_request(store_b, book, "a-dev", &a(), both, Instant::now())
     else {
         panic!("not a DM ask")
     };
-    FriendAsk { since: since_timestamp, both: both_directions, gap, changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), gap_after: gap_after.map(|c| *c), ask }
+    FriendAsk { since: since_timestamp, both: both_directions, gap, changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), gap_after: gap_after.map(|c| *c), ask, newest_first: false, limit: None, until: None }
 }
 
 fn pages_items(pages: &[MessageEnvelope]) -> Vec<(Vec<String>, bool, bool)> {
@@ -658,7 +658,7 @@ fn a_sibling_ask_compares_capped_conversations_in_a_rotation() {
     assert_eq!(seen.len(), n, "a quiet conversation was never compared");
     crate::node::resolver::seed_self(&a(), &["sib-dev".to_string()]);
     let all: HashMap<String, GapDigest> = s.get_dm_peer_ids().into_iter().map(|c| (c, GapDigest { rows_from: None, from: t - HOUR, until: now(), days: Vec::new() })).collect();
-    let req = SiblingAsk { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: all, changes_after: HashMap::new(), gap_after: HashMap::new(), ask: Some(1) };
+    let req = SiblingAsk { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: all, changes_after: HashMap::new(), gap_after: HashMap::new(), ask: Some(1), tails: false, limit: None, desc: Default::default() };
     let pages = dm_sync::answer_sibling(&s, &mut DmChangeAsks::default(), "sib-dev", &a(), &req, Instant::now());
     let compared = pages.iter().filter(|p| matches!(p, MessageEnvelope::DmSiblingSyncBatch { changes_seen: Some(_), .. })).count();
     assert!(compared > 0 && compared <= crate::node::dm_change_asks::DM_SIBLING_COMPARE_MAX, "the responder compared {compared} conversations");
@@ -678,8 +678,7 @@ fn a_sibling_continuation_serves_no_since_rows_of_other_conversations() {
     let changes = HashMap::from([(b(), GapDigest { rows_from: None, from: t - HOUR, until: now(), days: Vec::new() })]);
     let req = SiblingAsk {
         per_convo_since: Vec::new(), gaps: HashMap::new(), changes,
-        changes_after: HashMap::from([(b(), RowCursor { ts: i64::MIN, mid: String::new() })]), gap_after: HashMap::new(), ask: Some(9),
-    };
+        changes_after: HashMap::from([(b(), RowCursor { ts: i64::MIN, mid: String::new() })]), gap_after: HashMap::new(), ask: Some(9), tails: false, limit: None, desc: Default::default() };
     let pages = dm_sync::answer_sibling(&s, &mut DmChangeAsks::default(), "sib-dev", &a(), &req, Instant::now());
     assert!(!pages.is_empty(), "the continued change part was not served");
     for p in &pages {
@@ -701,7 +700,7 @@ fn a_removed_device_or_blocked_asker_gets_no_change_compare() {
     crate::node::blocklist::clear_for_test();
     crate::node::roster_book::note_own_removal_for_test(&on_a, Some("someone"));
     assert!(dm_sync::answer_friend(&on_a, &mut book, "b-dev", &a(), &req, Instant::now()).pages.is_empty(), "a removed device answered");
-    let sib = SiblingAsk { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None };
+    let sib = SiblingAsk { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default() };
     crate::node::resolver::seed_self(&a(), &["sib-dev".to_string()]);
     assert!(dm_sync::answer_sibling(&on_a, &mut book, "sib-dev", &a(), &sib, Instant::now()).is_empty(), "a removed device answered its sibling");
     assert_eq!(book.sizes()[0], 0, "a refused ask was charged");
@@ -756,16 +755,17 @@ fn dm_asks_without_dm_rows_or_to_a_blocked_conversation_carry_no_digest() {
     let s = open();
     let mut book = DmChangeAsks::default();
     let ask = dm_sync::dm_sync_request(&s, &mut book, "b-dev", &b(), false, Instant::now());
-    assert!(matches!(ask, HavenMessage::DmSyncRequest { changes: None, ask: None, .. }));
+    // 0.15.1: a conversation we hold nothing of is asked for its newest page instead.
+    assert!(matches!(ask, Some(HavenMessage::DmSyncRequest { changes: None, newest_first: true, .. })));
     assert_eq!(book.sizes()[3], 0, "an ask without DM rows was recorded");
     dm(&s, &bob(), &a(), &b(), false, now() - HOUR, "bl-1");
     react(&s, &bob(), "bl-1", "👍", now() - HOUR + 1);
     s.ready_dm_change_keys_for_test(&a());
     let ask = dm_sync::dm_sync_request(&s, &mut book, "b-dev", &b(), false, Instant::now());
-    assert!(matches!(ask, HavenMessage::DmSyncRequest { changes: Some(_), .. }), "precondition: a digest rides");
+    assert!(matches!(ask, Some(HavenMessage::DmSyncRequest { changes: Some(_), .. })), "precondition: a digest rides");
     crate::node::blocklist::block(&b());
     let ask = dm_sync::dm_sync_request(&s, &mut book, "b-dev", &b(), false, Instant::now());
-    assert!(matches!(ask, HavenMessage::DmSyncRequest { changes: None, .. }), "a blocked conversation sent its change digest");
+    assert!(matches!(ask, Some(HavenMessage::DmSyncRequest { changes: None, .. })), "a blocked conversation sent its change digest");
 }
 
 /// B1: a not-ready asker sends its routine ask without a digest and its change part once
@@ -779,7 +779,7 @@ fn a_not_ready_asker_sends_its_change_part_once_ready() {
     let mut book = DmChangeAsks::default();
     let t0 = Instant::now();
     let ask = dm_sync::dm_sync_request(&s, &mut book, "b-dev", &b(), false, t0);
-    assert!(matches!(ask, HavenMessage::DmSyncRequest { changes: None, ask: Some(_), .. }), "a not-ready copy sent a change digest");
+    assert!(matches!(ask, Some(HavenMessage::DmSyncRequest { changes: None, ask: Some(_), .. })), "a not-ready copy sent a change digest");
     assert!(dm_sync::ready_asks(&s, &mut book, t0).is_empty(), "sent before the keys were fresh");
     s.ready_dm_change_keys_for_test(&a());
     let sent = dm_sync::ready_asks(&s, &mut book, t0 + Duration::from_millis(500));
@@ -1219,7 +1219,7 @@ async fn rows_a_sibling_page_inserted_are_announced_while_it_pages_on() {
     let mut sent_map = HashMap::new();
     // The sibling answers our backfill ask.
     crate::node::dm_change_asks::with(&path, |book| book.grant_sibling("sib-dev", Instant::now()));
-    dm_sync::receive_sibling_batch(&event_tx, &ws_cmd_tx, &mut sent_map, &path, &pass, "sib-dev", &a(), b(), vec![item], Some(true), (None, None), None).await;
+    dm_sync::receive_sibling_batch(&event_tx, &ws_cmd_tx, &mut sent_map, &path, &pass, "sib-dev", &a(), b(), vec![item], Some(true), (None, None), None, Default::default()).await;
     assert!(MessageStore::open(&path, &pass).unwrap().dm_message_exists("sp-1"), "precondition: the sibling page inserted its row");
     let mut completed = false;
     while let Ok(ev) = event_rx.try_recv() {
@@ -1449,7 +1449,7 @@ mod rev247 {
         let (ws_cmd_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut sent_map = HashMap::new();
         let page_echo = Some(Box::new(echo(Vec::new(), Some(RowCursor { ts: 99, mid: String::new() }))));
-        dm_sync::receive_friend_batch(&event_tx, &ws_cmd_tx, &mut sent_map, &path, &pass, "b-dev", &a(), vec![item], None, (None, page_echo), Some(nonce)).await;
+        dm_sync::receive_friend_batch(&event_tx, &ws_cmd_tx, &mut sent_map, &path, &pass, "b-dev", &a(), vec![item], None, (None, page_echo), Some(nonce), Default::default()).await;
         let store_a = MessageStore::open(&path, &pass).unwrap();
         assert!(store_a.dm_message_exists("cp-1"), "precondition: the page inserted its row");
         let due = crate::node::dm_change_asks::with(&path, |book| dm_sync::due_continuations(&store_a, book, Instant::now() + Duration::from_secs(5)));
@@ -1498,12 +1498,12 @@ mod rev247 {
         let t = Instant::now();
         let ask = dm_sync::dm_sync_request(&s, &mut book, "b-dev", &them, false, Instant::now());
         let ask_took = t.elapsed();
-        let HavenMessage::DmSyncRequest { changes, .. } = &ask else { panic!() };
+        let Some(HavenMessage::DmSyncRequest { changes, .. }) = &ask else { panic!() };
         assert!(changes.is_some(), "precondition: a change digest");
         let until = now();
         let from = (until - 30 * 24 * HOUR).div_euclid(24 * HOUR) * 24 * HOUR;
         let fake = GapDigest { rows_from: None, from, until, days: (from / (24 * HOUR)..=until / (24 * HOUR)).map(|d| GapDay { d, n: 1, h: 1 }).collect() };
-        let req = FriendAsk { since: i64::MAX, both: false, gap: None, changes: Some(fake), changes_after: None, gap_after: None, ask: Some(7) };
+        let req = FriendAsk { since: i64::MAX, both: false, gap: None, changes: Some(fake), changes_after: None, gap_after: None, ask: Some(7), newest_first: false, limit: None, until: None };
         let t = Instant::now();
         let answer = dm_sync::answer_friend(&s, &mut DmChangeAsks::default(), "b-dev", &me, &req, Instant::now());
         let answer_took = t.elapsed();

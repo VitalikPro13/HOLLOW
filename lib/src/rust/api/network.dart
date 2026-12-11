@@ -1830,6 +1830,17 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String peerId,
     required int newMessageCount,
   }) = NetworkEvent_DmSyncCompleted;
+
+  /// A conversation's older history arriving newest first, for the DM pane's "Loading
+  /// older messages" line: `loaded` = rows this device took in so far in that fill,
+  /// `reached` = how far back it has come (0 to 1; `None` = no lowest point known),
+  /// `done` = the fill ended. A stalled fill sends nothing more.
+  const factory NetworkEvent.dmHistoryProgress({
+    required String peerId,
+    required int loaded,
+    double? reached,
+    required bool done,
+  }) = NetworkEvent_DmHistoryProgress;
   const factory NetworkEvent.profileUpdated({required String peerId}) =
       NetworkEvent_ProfileUpdated;
 

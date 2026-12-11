@@ -174,25 +174,39 @@ pub fn load_messages(peer_id: String, limit: i32) -> Result<Vec<StoredMessage>, 
 
     let rows = ms.load_for_peer(&peer_id, limit)?;
     drop(guard);
-    Ok(rows
-        .into_iter()
-        .map(|r| StoredMessage {
-            id: r.id,
-            peer_id: r.peer_id,
-            text: r.text,
-            is_mine: r.is_mine,
-            timestamp: r.timestamp,
-            signature: r.signature,
-            public_key: r.public_key,
-            message_id: r.message_id,
-            edited_at: r.edited_at,
-            hidden_at: r.hidden_at,
-            reply_to_mid: r.reply_to_mid,
-            file_id: r.file_id,
-            link_preview: r.link_preview.map(Into::into),
-            album_id: r.album_id,
-        })
-        .collect())
+    Ok(rows.into_iter().map(dm_row_to_ffi).collect())
+}
+
+/// The `limit` DM messages just older than the row the pane shows at its top
+/// (`before_mid`, at `before_ts`), oldest-first, from this device only: the DM pane's
+/// scroll-up. Same rows and filter as [`load_messages`]; nothing leaves the device.
+#[frb]
+pub fn load_messages_before(peer_id: String, before_ts: i64, before_mid: Option<String>, limit: i32) -> Result<Vec<StoredMessage>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let rows = ms.load_dm_messages_before(&peer_id, before_ts, before_mid.as_deref(), limit)?;
+    drop(guard);
+    Ok(rows.into_iter().map(dm_row_to_ffi).collect())
+}
+
+fn dm_row_to_ffi(r: crate::storage::messages::StoredMessage) -> StoredMessage {
+    StoredMessage {
+        id: r.id,
+        peer_id: r.peer_id,
+        text: r.text,
+        is_mine: r.is_mine,
+        timestamp: r.timestamp,
+        signature: r.signature,
+        public_key: r.public_key,
+        message_id: r.message_id,
+        edited_at: r.edited_at,
+        hidden_at: r.hidden_at,
+        reply_to_mid: r.reply_to_mid,
+        file_id: r.file_id,
+        link_preview: r.link_preview.map(Into::into),
+        album_id: r.album_id,
+    }
 }
 
 /// Load ALL DM messages for a peer including hidden ones, oldest-first and unlimited,

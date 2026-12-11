@@ -46,6 +46,7 @@ import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
@@ -1066,6 +1067,15 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_RoleChanged(:final serverId, :final peerId, :final newRole):
         debugPrint('[HOLLOW] Role changed: $peerId is now $newRole in $serverId');
         _refreshServerState(serverId);
+
+      case NetworkEvent_DmHistoryProgress(
+            :final peerId,
+            :final loaded,
+            :final reached,
+            :final done):
+        ref
+            .read(dmOlderProgressProvider.notifier)
+            .update(peerId, loaded, reached, done: done);
 
       case NetworkEvent_DmSyncCompleted(:final peerId, :final newMessageCount):
         debugPrint('[HOLLOW] DM sync completed for $peerId: $newMessageCount new messages');

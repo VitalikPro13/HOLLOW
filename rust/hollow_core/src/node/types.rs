@@ -387,6 +387,10 @@ pub(crate) enum NetworkEvent {
     MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
+    /// A conversation's newest-first fill (`dm_fill_progress`): `loaded` = rows its fill
+    /// pages took in so far, `reached` = how far down its span (0..1, `None` = unknown),
+    /// `done` = it ended.
+    DmHistoryProgress { peer_id: String, loaded: u32, reached: Option<f64>, done: bool },
     // -- Profile events --
     ProfileUpdated { peer_id: String },
     /// A device list was ingested for `master_peer_id`; Dart invalidates its
@@ -2299,6 +2303,20 @@ pub(crate) enum HavenMessage {
         /// The asker's nonce, echoed on the gap and change pages answering it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// 0.15.1 (`DM_HISTORY_PLAN.md`): one page of the conversation's newest rows after
+        /// `since_timestamp` and strictly below the cursor, sent oldest first; no gap,
+        /// change or ask-back part. A 0.15.0 app answers it ascending from `since`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        /// Rows of a newest-first page, clamped to 20..=200.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+        /// With `until_mid`, the newest-first cursor: rows strictly below it in
+        /// (timestamp, message id) order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_mid: Option<String>,
     },
 
     /// Multi-device sibling DM backfill: a sibling device asks for the FULL DM
@@ -2328,6 +2346,17 @@ pub(crate) enum HavenMessage {
         /// The asker's nonce, echoed on every gap and change page.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// 0.15.1: a conversation `per_convo_since` leaves out gets only its newest page,
+        /// newest first, instead of its whole history from the start.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tails: bool,
+        /// Rows of each newest-first page, clamped to 20..=200.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+        /// 0.15.1, a FILL ask: only these conversations, each one newest-first page below
+        /// its cursor; `per_convo_since` is then read by 0.15.0 apps only.
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        desc: HashMap<String, DescCursor>,
     },
 
     /// Multi-device: the creator of a NEW server tells its OWN siblings that the
@@ -3724,6 +3753,17 @@ pub(crate) enum MessageEnvelope {
         /// Echo of the ask's nonce (`DmSyncRequest::ask`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// 0.15.1: this page answers a newest-first ask. With it, `has_more` = rows below
+        /// the page inside the stretch, `held_from` = the responder has nothing below X.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        /// The responder lacks part of the conversation and vouches only from this row's
+        /// time (AR-39 for DMs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_from: Option<i64>,
+        /// The first ascending page of a catch-up: rows its since names (A2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
     },
     /// Multi-device sibling DM backfill batch: one conversation's missed DMs, BOTH
     /// directions (each item carries `mine`). `convo` is the OTHER party's master
@@ -3745,6 +3785,15 @@ pub(crate) enum MessageEnvelope {
         /// See `DmSyncBatch::ask`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// See `DmSyncBatch::newest_first`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        /// See `DmSyncBatch::held_from`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_from: Option<i64>,
+        /// See `DmSyncBatch::total`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
     },
     /// Edit an existing message (channel or DM).
     #[serde(rename = "edit")]
@@ -5518,6 +5567,16 @@ pub(crate) struct GapDigest {
     /// to them heals too. Absent = from `from_row`; a gap or DM digest never sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows_from: Option<i64>,
+}
+
+/// One conversation of a sibling FILL ask (`DmSiblingSyncRequest::desc`): its rows
+/// strictly after `since` and strictly below `until` (none = its newest).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DescCursor {
+    #[serde(default)]
+    pub since: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<RowCursor>,
 }
 
 /// A position in (timestamp, message id) order: "strictly after" it. `mid` "" sorts

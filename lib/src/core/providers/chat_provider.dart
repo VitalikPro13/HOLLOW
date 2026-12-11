@@ -288,87 +288,11 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
         peerId: peerId,
         limit: 200,
       );
-
-      final messageIds = stored
-          .where((m) => m.messageId != null)
-          .map((m) => m.messageId!)
-          .toList();
-      ref
-          .read(deletedMessagesProvider.notifier)
-          .resolveReplyTargets(stored.map((m) => m.replyToMid), messageIds)
-          .catchError((_) {});
-
-      Map<String, Map<String, List<String>>> reactionsMap = {};
-      if (messageIds.isNotEmpty) {
-        try {
-          final storedReactions =
-              await storage_api.loadReactions(messageIds: messageIds);
-          for (final r in storedReactions) {
-            reactionsMap
-                .putIfAbsent(r.messageId, () => {})
-                .putIfAbsent(r.emoji, () => [])
-                .add(r.peerId);
-          }
-        } catch (_) {}
-      }
-
-      final fileIds = stored
-          .where((m) => m.fileId != null)
-          .map((m) => m.fileId!)
-          .toSet();
-      Map<String, FileAttachment> fileMap = {};
-      for (final fid in fileIds) {
-        try {
-          final info = await storage_api.getFileMetadata(fileId: fid);
-          if (info != null) {
-            fileMap[fid] = FileAttachment(
-              fileId: info.fileId,
-              fileName: info.fileName,
-              fileExt: info.fileExt,
-              mimeType: info.mimeType,
-              sizeBytes: info.sizeBytes.toInt(),
-              isImage: info.isImage,
-              width: info.width?.toInt(),
-              height: info.height?.toInt(),
-              totalChunks: info.chunkCount,
-              chunksReceived: info.chunksReceived,
-              isComplete: info.completedAt != null,
-              diskPath: info.diskPath,
-              videoThumb: info.videoThumb,
-              expiredAt: info.expiredAt?.toInt(),
-              thumbB64: info.thumbB64,
-              nodePinned: info.nodePinned,
-            );
-          }
-        } catch (_) {}
-      }
-
-      final messages = stored
-          .map((m) => ChatMessage(
-                text: m.text,
-                isMe: m.isMine,
-                timestamp:
-                    DateTime.fromMillisecondsSinceEpoch(m.timestamp),
-                signature: m.signature,
-                publicKey: m.publicKey,
-                messageId: m.messageId,
-                editedAt: m.editedAt != null
-                    ? DateTime.fromMillisecondsSinceEpoch(m.editedAt!)
-                    : null,
-                replyToMid: m.replyToMid,
-                reactions: m.messageId != null
-                    ? reactionsMap[m.messageId]
-                    : null,
-                fileAttachment: m.fileId != null
-                    ? fileMap[m.fileId]
-                    : null,
-                linkPreview: m.linkPreview,
-                albumId: m.albumId,
-              ))
-          .toList();
+      final messages = await _toChatMessages(stored);
 
       // DB is the source of truth, but preserve in-memory messages not yet in the
-      // snapshot: a message arriving mid-load, and optimistic in-flight sends.
+      // snapshot: a message arriving mid-load, optimistic in-flight sends, and the
+      // older rows a scroll-up read.
       final existing = state[peerId] ?? const <ChatMessage>[];
       final loadedIds = messages
           .where((m) => m.messageId != null)
@@ -381,6 +305,9 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       // wall-clock, so rapid messages share a millisecond and an unstable resort
       // shuffles them. Tie-break by pre-sort index instead.
       final merged = _stableSortByTimestamp([...messages, ...carryOver]);
+      // Rows may have landed below the oldest one read (the history fill), so a
+      // pane at its top may read again.
+      _olderDone.remove(peerId);
       final updated = Map.of(state);
       updated[peerId] = merged;
       state = updated;
@@ -398,6 +325,160 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
       return false;
     }
     return true;
+  }
+
+  /// Rows a scroll-up reads per page.
+  static const olderPage = 100;
+
+  /// Rows a conversation keeps in memory once scrolled up: older pages stop here.
+  static const hardCap = 2000;
+
+  /// Rows kept once the reader is back within this many of the newest.
+  static const softCap = 1000;
+
+  /// Conversations whose oldest row on this device is in memory.
+  final _olderDone = <String>{};
+  final _loadingOlder = <String>{};
+
+  /// Conversations holding rows a scroll-up read: arrivals keep them.
+  final _paged = <String>{};
+
+  /// Whether a scroll-up of [peerId] has nothing older on this device to read,
+  /// until rows land below (the next [loadHistory] clears it).
+  bool olderDone(String peerId) => _olderDone.contains(peerId);
+
+  /// Reads the page of this device's rows just older than the oldest one in
+  /// memory and puts it on top; the number of rows added. At the oldest row it
+  /// marks [olderDone]; refuses past [hardCap].
+  Future<int> loadOlder(String peerId) async {
+    final list = state[peerId];
+    if (list == null ||
+        list.isEmpty ||
+        _olderDone.contains(peerId) ||
+        _loadingOlder.contains(peerId) ||
+        list.length >= hardCap) {
+      return 0;
+    }
+    final top = list.firstWhere((m) => m.messageId != null,
+        orElse: () => list.first);
+    _loadingOlder.add(peerId);
+    try {
+      final stored = await ref.read(storageServiceProvider).loadMessagesBefore(
+            peerId: peerId,
+            beforeTs: top.timestamp.millisecondsSinceEpoch,
+            beforeMid: top.messageId,
+            limit: olderPage,
+          );
+      final page = await _toChatMessages(stored);
+      final now = state[peerId] ?? const <ChatMessage>[];
+      final held = {
+        for (final m in now)
+          if (m.messageId != null) m.messageId!
+      };
+      final fresh = [
+        for (final m in page)
+          if (m.messageId == null || !held.contains(m.messageId)) m
+      ];
+      if (stored.length < olderPage) _olderDone.add(peerId);
+      if (fresh.isEmpty) return 0;
+      _paged.add(peerId);
+      state = {...state, peerId: [...fresh, ...now]};
+      return fresh.length;
+    } catch (e) {
+      debugPrint('[HOLLOW] Failed to load older messages for $peerId: $e');
+      return 0;
+    } finally {
+      _loadingOlder.remove(peerId);
+    }
+  }
+
+  /// Lets the [start] oldest rows of [peerId] go (the reader is far below
+  /// them); a later scroll-up reads them again.
+  void trimOlder(String peerId, int start) {
+    final list = state[peerId];
+    if (list == null || start <= 0 || start >= list.length) return;
+    final kept = list.sublist(start);
+    _olderDone.remove(peerId);
+    if (kept.length <= _maxMessages) _paged.remove(peerId);
+    state = {...state, peerId: kept};
+  }
+
+  /// Stored rows as the pane shows them: reactions, file cards, reply targets.
+  Future<List<ChatMessage>> _toChatMessages(
+      List<storage_api.StoredMessage> stored) async {
+    final messageIds = stored
+        .where((m) => m.messageId != null)
+        .map((m) => m.messageId!)
+        .toList();
+    ref
+        .read(deletedMessagesProvider.notifier)
+        .resolveReplyTargets(stored.map((m) => m.replyToMid), messageIds)
+        .catchError((_) {});
+
+    Map<String, Map<String, List<String>>> reactionsMap = {};
+    if (messageIds.isNotEmpty) {
+      try {
+        final storedReactions =
+            await storage_api.loadReactions(messageIds: messageIds);
+        for (final r in storedReactions) {
+          reactionsMap
+              .putIfAbsent(r.messageId, () => {})
+              .putIfAbsent(r.emoji, () => [])
+              .add(r.peerId);
+        }
+      } catch (_) {}
+    }
+
+    final fileIds = stored
+        .where((m) => m.fileId != null)
+        .map((m) => m.fileId!)
+        .toSet();
+    Map<String, FileAttachment> fileMap = {};
+    for (final fid in fileIds) {
+      try {
+        final info = await storage_api.getFileMetadata(fileId: fid);
+        if (info != null) {
+          fileMap[fid] = FileAttachment(
+            fileId: info.fileId,
+            fileName: info.fileName,
+            fileExt: info.fileExt,
+            mimeType: info.mimeType,
+            sizeBytes: info.sizeBytes.toInt(),
+            isImage: info.isImage,
+            width: info.width?.toInt(),
+            height: info.height?.toInt(),
+            totalChunks: info.chunkCount,
+            chunksReceived: info.chunksReceived,
+            isComplete: info.completedAt != null,
+            diskPath: info.diskPath,
+            videoThumb: info.videoThumb,
+            expiredAt: info.expiredAt?.toInt(),
+            thumbB64: info.thumbB64,
+            nodePinned: info.nodePinned,
+          );
+        }
+      } catch (_) {}
+    }
+
+    return stored
+        .map((m) => ChatMessage(
+              text: m.text,
+              isMe: m.isMine,
+              timestamp: DateTime.fromMillisecondsSinceEpoch(m.timestamp),
+              signature: m.signature,
+              publicKey: m.publicKey,
+              messageId: m.messageId,
+              editedAt: m.editedAt != null
+                  ? DateTime.fromMillisecondsSinceEpoch(m.editedAt!)
+                  : null,
+              replyToMid: m.replyToMid,
+              reactions:
+                  m.messageId != null ? reactionsMap[m.messageId] : null,
+              fileAttachment: m.fileId != null ? fileMap[m.fileId] : null,
+              linkPreview: m.linkPreview,
+              albumId: m.albumId,
+            ))
+        .toList();
   }
 
   /// Add a file message optimistically (sender side).
@@ -481,6 +562,8 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
 
   /// Clear cached messages for a peer (forces reload from DB on next view).
   void clearPeerCache(String peerId) {
+    _olderDone.remove(peerId);
+    _paged.remove(peerId);
     final updated = Map.of(state);
     updated.remove(peerId);
     state = updated;
@@ -502,8 +585,12 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
     // reorders the live conversation. Out-of-order arrivals are fixed by the
     // `DmSyncCompleted` -> `loadHistory()` resort, which reads the DB in order.
     var list = <ChatMessage>[...current, message];
-    if (list.length > _maxMessages) {
-      list = list.sublist(list.length - _maxMessages);
+    // Rows a scroll-up read stay while the reader may be among them; the pane
+    // lets them go once the reader is back down.
+    final cap = _paged.contains(peerId) ? hardCap : _maxMessages;
+    if (list.length > cap) {
+      list = list.sublist(list.length - cap);
+      _olderDone.remove(peerId);
     }
     final updated = Map.of(state);
     updated[peerId] = list;

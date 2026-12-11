@@ -38,6 +38,8 @@ import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/ui/chat/channel_paging.dart';
+import 'package:hollow/src/ui/chat/dm_paging.dart';
+import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/ui/chat/channel_peek_section.dart';
 import 'package:hollow/src/ui/chat/relay_denied_notice.dart';
 import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
@@ -271,6 +273,13 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       if (!mounted) return;
       ref.read(systemNotificationProvider.notifier).dismissDm(widget.peerId!);
     });
+    _dmPager = DmPager(
+      peerId: widget.peerId!,
+      notifier: () => ref.read(chatProvider.notifier),
+      raw: () => ref.read(chatProvider)[widget.peerId!] ?? const [],
+      positions: _positionsListener,
+      alive: () => mounted && !_routeDeactivated,
+    );
     _loadDmHistory();
     // Re-request files whose bytes never arrived, from the friend or an online
     // sibling.
@@ -280,6 +289,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   /// Scroll-up paging from this device's rows; none for RAM-only meeting chat.
   ChannelPager? _pager;
+
+  /// A DM's scroll-up paging.
+  DmPager? _dmPager;
   ChannelChatNotifier? _chats;
   String? _reader() => _pager?.readerRowId();
 
@@ -389,6 +401,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   @override
   void dispose() {
     _pager?.dispose();
+    _dmPager?.dispose();
     _chats?.paneClosed(widget.serverId!, widget.channelId!, reader: _reader);
     _fileSweepDebounce?.cancel();
     _urlDebounce?.cancel();
@@ -413,6 +426,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     if (positions.isEmpty) return;
     _requestViewportFiles();
     _pager?.onPositions();
+    _dmPager?.onPositions();
     final minIndex =
         positions.map((p) => p.index).reduce((a, b) => a < b ? a : b);
     final wasInZone = _isInAutoScrollZone;
@@ -1615,6 +1629,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                           _buildSearchBar(HollowTheme.of(context))),
                 ),
               if (!widget.isDm) _buildSyncIndicator(hollow),
+              if (widget.isDm) _buildDmOlderIndicator(hollow),
               if (!widget.isDm && !_isConference)
                 ServerRecoveryNotices(serverId: widget.serverId!, touch: true),
               if (chatClosed)
@@ -2163,6 +2178,23 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     }
   }
 
+  /// The DM twin of the channel's older-history line, while this
+  /// conversation's older messages arrive.
+  Widget _buildDmOlderIndicator(HollowTheme hollow) {
+    final all = ref.watch(dmOlderProgressProvider);
+    final p = all[widget.peerId!] ??
+        all[ref.watch(deviceLinkProvider).identityOf(widget.peerId!)];
+    if (p == null) return const SizedBox.shrink();
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: HollowSpacing.md,
+        vertical: HollowSpacing.xs,
+      ),
+      color: hollow.surface,
+      child: OlderHistoryLine(progress: p),
+    );
+  }
+
   Widget _buildSyncIndicator(HollowTheme hollow) {
     final status = ref.watch(serverSyncStatusProvider(widget.serverId!));
     final older =
@@ -2283,7 +2315,10 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     );
 
     return NotificationListener<ScrollNotification>(
-      onNotification: (n) => _pager?.onScrollNotification(n) ?? false,
+      onNotification: (n) =>
+          _pager?.onScrollNotification(n) ??
+          _dmPager?.onScrollNotification(n) ??
+          false,
       child: reversedChatList(
       context: context,
       itemScrollController: _scrollController,
@@ -2327,6 +2362,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final allMessages =
         ref.watch(chatProvider.select((m) => m[widget.peerId!])) ?? [];
     final messages = _displayMessages(allMessages);
+    _dmPager?.shown = messages;
 
     // Following re-pins to the newest row; reading history freezes the display.
     ref.listen<Map<String, List<ChatMessage>>>(
@@ -2354,12 +2390,23 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   void _onDmMessagesChanged(
       Map<String, List<ChatMessage>>? prev, Map<String, List<ChatMessage>> next) {
     if (!mounted || _routeDeactivated) return;
-    final prevLen = (prev?[widget.peerId!] ?? const []).length;
-    final nextLen = (next[widget.peerId!] ?? const []).length;
-    if (nextLen <= prevLen) return;
-    if (_frozenLen != null) return;
+    final before = prev?[widget.peerId!] ?? const <ChatMessage>[];
+    final after = next[widget.peerId!] ?? const <ChatMessage>[];
+    if (identical(before, after)) return;
+    // A reader at the top may read again: rows can land below the oldest one.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_routeDeactivated) _dmPager?.onPositions();
+    });
+    String? idOf(ChatMessage m) => m.messageId;
+    if (_frozenLen != null) {
+      // Older rows on top, the far ones let go, or a row deleted: the freeze
+      // keeps ending at the same row.
+      _frozenLen = frozenLenAfterBy(before, after, _frozenLen, idOf);
+      return;
+    }
+    if (after.length <= before.length) return;
     if (!_isInAutoScrollZone) {
-      _frozenLen = prevLen;
+      _frozenLen = frozenLenAfterBy(before, after, before.length, idOf);
       return;
     }
     // Not the bare jump: this also marks the arrival seen, which is right
@@ -2401,7 +2448,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       isNewest: index == messages.length - 1,
       historyComplete:
           (ref.read(chatProvider)[widget.peerId!]?.length ?? 0) <
-              kCallRecordWindow,
+                  kCallRecordWindow ||
+              ref.read(chatProvider.notifier).olderDone(widget.peerId!),
     );
 
     // A call line between two messages breaks the run, like a new sender.

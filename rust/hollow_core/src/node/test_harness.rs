@@ -6266,7 +6266,7 @@ async fn authz_olm_prekey_relay_cannot_open_a_session_as_another_device() {
     // the relay: a sync request carried in that device's name pulls the old history,
     // and a new DM rides the same session.
     let sync_request = MessageEnvelope::Carried {
-        msg: Box::new(HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }),
+        msg: Box::new(HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None }),
         at_ms: super::frame_auth::now_ms(),
     };
     let (message_type, ciphertext) = relay_olm
@@ -27792,7 +27792,11 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-12-07 (b15-joinfix, HOL-SEC-286): three absence proofs that a kept or dropped
     // member sends no leave op (nothing marks "no op"), and the 2 s pacing of a resent
     // owner roster whose point is that nothing follows it (6.5 s).
-    const BUDGET_MS: u64 = 1_412_242;
+    // 2026-12-11 (a-dmhist): the DM newest-first tests add seven spawn staggers and one
+    // absence proof, a newest-first page nobody asked for landing nothing (9.9 s).
+    // 2026-12-11 (a-dmhist fix round): the review's partial-sibling test adds one spawn
+    // stagger (1.2 s).
+    const BUDGET_MS: u64 = 1_423_342;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -41115,7 +41119,7 @@ async fn authz_a_dm_sync_item_cannot_move_text_into_another_slot() {
     };
 
     let batch = vec![item(tail, None, Some(":Do not click this")), control("control", ts, None)];
-    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
+    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None }).await;
     assert!(shows("control", CONTROL).await, "A takes the first batch");
     assert!(
         a.store().get_dm_message_sig_row(MID).is_none_or(|r| r.text == text),
@@ -41123,14 +41127,14 @@ async fn authz_a_dm_sync_item_cannot_move_text_into_another_slot() {
     );
 
     let batch = vec![item(text, None, None)];
-    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
+    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None }).await;
     assert!(shows(text, MID).await, "control: the genuine copy lands");
 
     let batch = vec![
         item(tail, Some(row.timestamp), Some(":Do not click this")),
         control("control, edited", ts + 5, Some(ts + 5)),
     ];
-    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
+    olm_envelope_as(&b, &a, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None }).await;
     assert!(shows("control, edited", CONTROL).await, "control: a genuine edit in a synced batch applies");
     assert_eq!(a.store().get_dm_message_sig_row(MID).unwrap().text, text, "the held row keeps its text");
 }
@@ -42283,8 +42287,7 @@ async fn a_flood_past_the_bucket_costs_one_repair_after_it_stops() {
     let junk = serde_json::to_vec(&super::types::HavenMessage::DmSyncRequest {
         since_timestamp: 0,
         both_directions: false,
-        gap: None, changes: None, changes_after: None, gap_after: None, ask: None,
-    })
+        gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None })
     .unwrap();
     let flood = |n: usize| {
         for _ in 0..n {
@@ -42411,7 +42414,7 @@ async fn a_dm_sync_page_continues_past_a_dm_that_arrived_while_paging() {
         .await
         .unwrap();
     expect_held(&relay, &a.device_id, &b.device_id, 1, "the live DM").await;
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None };
     send_envelope_as(&b, &a, &carried(ask)).await;
     expect_held(&relay, &a.device_id, &b.device_id, 2, "the first page").await;
     relay.release_held(&a.device_id, &b.device_id);
@@ -42539,7 +42542,7 @@ async fn a_sibling_backfill_pages_each_conversation_once_past_a_live_dm() {
     // D1's first pages wait at the relay while the friend's live DM, newer than every
     // planted row, reaches D2.
     relay.hold_direct(&n1.device_id, &n2.device_id);
-    let ask = super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None };
+    let ask = super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default() };
     send_envelope_as(&n2, &n1, &carried(ask)).await;
     expect_held(&relay, &n1.device_id, &n2.device_id, 2, "both first pages").await;
     f.cmd_tx
@@ -46908,7 +46911,7 @@ async fn authz_a_repaired_sibling_still_refuses_a_tampered_row_or_a_misnamed_ros
         item("0123456789abcdef0123456789abcd01", "pay me", "pay mallory", ts),
         item("0123456789abcdef0123456789abcd02", "genuine", "genuine", ts + 1),
     ];
-    olm_envelope_as(&x, &d2, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
+    olm_envelope_as(&x, &d2, super::types::MessageEnvelope::DmSyncBatch { messages: batch, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None }).await;
     assert!(
         wait_until(15, async || d2.dm_thread(&x_master).iter().any(|b| b.text == "genuine")).await,
         "control: the genuine row lands",
@@ -50760,7 +50763,7 @@ async fn d_small_sibling_asks(relay: &MockRelay, room: &str, c: &TestNode, b: &T
     let roster = super::roster_book::load(&c.store(), &c.master_id).expect("C holds our roster");
     let asks = [
         HavenMessage::RosterSync { roster, reply: false, waiting: false },
-        HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None },
+        HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default() },
         HavenMessage::SiblingServerAnnounce { server_id: sid.to_string(), owner: None, join_key: Some("ab".repeat(32)), fresh: false },
         HavenMessage::PersonalEmoteSync {
             emotes: vec![PersonalEmoteEntry { name: format!("ds_{tag}"), hash: String::new(), animated: false, source: String::new(), added_at: now }],
@@ -50772,7 +50775,7 @@ async fn d_small_sibling_asks(relay: &MockRelay, room: &str, c: &TestNode, b: &T
     for ask in asks {
         send_as(relay, room, c, b, ask).await;
     }
-    olm_envelope_as(c, b, MessageEnvelope::DmSiblingSyncBatch { convo: convo.to_string(), messages: Vec::new(), has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
+    olm_envelope_as(c, b, MessageEnvelope::DmSiblingSyncBatch { convo: convo.to_string(), messages: Vec::new(), has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None }).await;
 }
 
 /// Rows only our own devices file without a fresh signature, sent by `c` to `b`: a
@@ -50803,7 +50806,7 @@ async fn d_small_own_rows(c: &TestNode, b: &TestNode, master: &NativeKeypair, ta
         "t": "planted", "ts": ts, "mine": true, "sig": sig, "pk": pk, "mid": sync_mid, "order_us": ts * 1000,
     }))
     .expect("item");
-    olm_envelope_as(c, b, MessageEnvelope::DmSyncBatch { messages: vec![item], has_more: None, changes_seen: None, gap_seen: None, ask: None }).await;
+    olm_envelope_as(c, b, MessageEnvelope::DmSyncBatch { messages: vec![item], has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None }).await;
     (image_mid, sync_mid)
 }
 
@@ -51370,7 +51373,7 @@ async fn b3_a_removed_device_serves_no_dm_sync() {
     let (d1, s, mut f) = ar29_cast(&relay, [O, 246, 247, 248]).await;
     let o_master = d1.master_id.clone();
     let f_master = f.master_id.clone();
-    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None });
+    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None });
     let profiles = async |s: &TestNode, to: &str| {
         s.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileUpdate { .. })).count()
     };
@@ -51432,7 +51435,7 @@ async fn b3_a_device_marked_removed_answers_no_sync_or_profile_ask() {
     let (d1, s, mut f) = ar29_cast(&relay, [O, 250, 251, 252]).await;
     let o_master = d1.master_id.clone();
     let f_master = f.master_id.clone();
-    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None });
+    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None });
     let profiles = async |s: &TestNode, to: &str| {
         s.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileUpdate { .. })).count()
     };
@@ -70652,7 +70655,7 @@ fn dmc_sibling_ask(node: &TestNode) -> super::types::HavenMessage {
         }
         per_convo_since.push((convo, since));
     }
-    super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None }
+    super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default() }
 }
 
 /// Delete DM `mid` on `node` as the delete path signs it (`signer_tag`'s master, toward
@@ -70745,7 +70748,7 @@ async fn dmc_a_deleted_dm_stays_with_both_parties_and_reaches_the_other_partys_n
     let b2 = spawn_node_full(&relay, DMC_B, DMC_B2, &[&a_master], Some(&[DMC_B1, DMC_B2])).await;
     expect_dm_pair_ready(&relay, &a, &b2, 20).await;
     let (since, gap) = b2.store().dm_sync_anchor(&a_master, true);
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap, changes: None, changes_after: None, gap_after: None, ask: None };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None };
     send_envelope_as(&b2, &a, &carried(ask)).await;
     assert!(
         wait_until(20, async || dmc_all_deleted(&b2, "messages", &mids)).await,
@@ -70785,7 +70788,7 @@ async fn dmc_a_dm_gap_digest_carries_a_deleted_dm_with_its_text() {
     let (since, gap) = b.store().dm_sync_anchor(&a.master_id, false);
     assert!(since > deleted_at, "precondition: only the gap digest reaches the deleted row (since {since}, deleted {deleted_at})");
     assert!(gap.is_some(), "precondition: the catch-up carries a gap digest");
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: false, gap, changes: None, changes_after: None, gap_after: None, ask: None };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: false, gap, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None };
     send_envelope_as(&b, &a, &carried(ask)).await;
     assert!(
         wait_until(20, async || dmc_all_deleted(&b, "messages", &["dmc-gap-old"])).await,
@@ -72495,7 +72498,7 @@ async fn w1_a_synced_dm_with_another_map_leaves_the_held_row() {
 
     // The friend's sync arm.
     let edit_at = now + 1;
-    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None };
     olm_envelope_as(&a, &b, batch(vec![
         w1_dm_item(&a_kp, &m_master, true, "w1-held", ts, order_us, Some(edit_at), "rewritten by sync", None, Some(&other)),
         w1_dm_item(&a_kp, &m_master, true, "w1-empty-sync", now, now * 1000, None, "sync, empty pin", Some(""), None),
@@ -72521,8 +72524,7 @@ async fn w1_a_synced_dm_with_another_map_leaves_the_held_row() {
             w1_dm_item(&a_kp, &m_master, false, "w1-held", ts, order_us, Some(edit_at), "rewritten by a sibling", None, Some(&other)),
             w1_dm_item(&a_kp, &m_master, false, "w1-empty-sib", now, now * 1000, None, "sibling, empty pin", Some(""), None),
         ],
-        has_more: None, changes_seen: None, gap_seen: None, ask: None,
-    })
+        has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None })
     .await;
     assert!(wait_until(15, async || b.store().get_dm_message_sig_row("w1-empty-sib").is_some()).await, "the sibling's v2 DM lands");
     assert_eq!(b.store().get_dm_message_sig_row("w1-empty-sib").unwrap().blob_pin, None, "sibling: no empty pin is stored");
@@ -72668,7 +72670,7 @@ async fn a_synced_dm_with_another_file_or_stamp_leaves_the_held_row() {
     let held_x = |mid: &'static str| super::crypto_handler::SignedExtras {
         mid: Some(mid), reply_to: Some("s242-parent"), file_id: Some(f.as_str()), order_us: Some(t0 * 1000), album: Some(album), ..Default::default()
     };
-    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None };
     let (held_f, held_s) = ("s242-held-f", "s242-held-s");
     olm_envelope_as(&a, &b, batch([held_f, held_s].map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &held_x(m), None, "held words", None)).into())).await;
     assert!(
@@ -72727,7 +72729,7 @@ async fn a_synced_dm_with_another_file_or_stamp_leaves_the_held_row() {
     assert!(wait_until(15, async || b.store().get_dm_message_sig_row("s242-mark-f").is_some()).await, "the friend's batch is through");
 
     // A sibling's backfill arm.
-    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None };
     let mut items = copies(held_s, false);
     items.push(s242_dm_item(&a_kp, &m_master, false, t0 + 7, &mark_x("s242-mark-s"), None, "marker", None));
     olm_envelope_as(&c, &b, sibling(items)).await;
@@ -72792,8 +72794,8 @@ async fn sec242_a_synced_copy_with_another_edit_date_leaves_the_held_row_verifyi
 
     let t0 = super::types::now_ms() - 60_000;
     let x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000), ..Default::default() };
-    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
-    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None };
     // Per arm: an unedited row, and one edited once, honestly, to "edited words".
     let (stamps, cards) = (["rv-stamp-f", "rv-stamp-s"], ["rv-card-f", "rv-card-s"]);
     let mut held: Vec<_> = stamps.iter().chain(&cards).map(|m| s242_dm_item(&a_kp, &m_master, true, t0, &x(m), None, "held words", None)).collect();
@@ -72848,8 +72850,8 @@ async fn sec242_a_drained_dm_takes_later_synced_changes() {
     let t0 = super::types::now_ms() - 60_000;
     let (e1, e2) = (t0 + 5_000, t0 + 9_000);
     let x = |mid: &'static str| super::crypto_handler::SignedExtras { mid: Some(mid), order_us: Some(t0 * 1000), ..Default::default() };
-    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
-    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let batch = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSyncBatch { messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None };
+    let sibling = |items: Vec<super::types::DmSyncItem>| super::types::MessageEnvelope::DmSiblingSyncBatch { convo: a_master.clone(), messages: items, has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None };
     let arms = [("friend", "dr-f", true), ("sibling", "dr-s", false)];
     let send = async |arm: &str, items: Vec<super::types::DmSyncItem>| {
         if arm == "friend" { olm_envelope_as(&a, &b, batch(items)).await } else { olm_envelope_as(&c, &b, sibling(items)).await }
@@ -72955,7 +72957,7 @@ async fn int5_a_paged_dm_catch_up_is_asked_back_once_per_ask_beside_a_channel_ca
     let base = (sync_asks_to(&o, &j_dev).await.0, sync_asks_to(&j, &o_dev).await.0);
     j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
     // A fresh install's DM ask, in the same window as its join-time channel catch-up.
-    carry_as(&j, &o, super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }).await;
+    carry_as(&j, &o, super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None }).await;
     assert!(expect_joined(&mut j, &server_id, 20).await, "J joins");
 
     let dm_ids: Vec<String> = dms.iter().map(|(_, mid)| mid.clone()).collect();
@@ -73892,7 +73894,7 @@ mod e15_sec247 {
         for both in [false, true] {
             let store = asker.store();
             let mut book = super::super::dm_change_asks::BookAt(&asker.db_path);
-            let ask = super::super::dm_sync::dm_sync_request(&store, &mut book, &responder.device_id, &responder.master_id, both, std::time::Instant::now());
+            let ask = super::super::dm_sync::dm_sync_request(&store, &mut book, &responder.device_id, &responder.master_id, both, std::time::Instant::now()).expect("a routine ask");
             assert!(matches!(&ask, super::super::types::HavenMessage::DmSyncRequest { changes: Some(_), .. }), "precondition: the ask carries a change digest");
             send_envelope_as(asker, responder, &carried(ask)).await;
         }
@@ -74791,7 +74793,7 @@ async fn fix152r_a_stranger_is_never_asked_back() {
     let before = sync_asks_to(&y, &x.device_id).await.0;
     let x_before = sync_asks_to(&x, &y.device_id).await.0;
     for since in [5, 6] {
-        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None }).await;
+        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None }).await;
     }
     assert!(
         wait_until(15, async || sync_asks_to(&x, &y.device_id).await.0 >= x_before + 2).await,
@@ -74818,7 +74820,7 @@ async fn fix152r_each_device_is_asked_back_for_the_same_ask() {
     expect_dm_pair_ready(&relay, &a, &b, 25).await;
     expect_dm_pair_ready(&relay, &c, &b, 25).await;
     let (to_a, to_c) = (sync_asks_to(&b, &a.device_id).await.0, sync_asks_to(&b, &c.device_id).await.0);
-    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None };
+    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None };
     carry_as(&a, &b, same.clone()).await;
     carry_as(&c, &b, same).await;
     assert!(
@@ -75819,7 +75821,7 @@ async fn w2_a_synced_node_card_lands_pinned() {
     let pin = w1_pin(26);
     let (node_fid, node_item) = item("w2-synced", Some(&pin), Some(w2_ref(6)));
     let (plain_fid, plain_item) = item("w2-synced-v2", None, Some(w2_ref(7)));
-    let batch = super::types::MessageEnvelope::DmSyncBatch { messages: Vec::new(), has_more: None, changes_seen: None, gap_seen: None, ask: None };
+    let batch = super::types::MessageEnvelope::DmSyncBatch { messages: Vec::new(), has_more: None, changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None };
     let mut json = serde_json::to_value(&batch).unwrap();
     json["messages"] = serde_json::json!([node_item, plain_item]);
     w2_send_json(&a, &b, json.to_string()).await;
@@ -88999,4 +89001,363 @@ async fn sec264_two_answerers_at_the_window_edge_admit_both_and_strand_neither()
         assert!(b15p_row(j, &sid).is_none(), "{} was left with a pending join", j.device_id);
     }
     drop((o, m, j1, j2, relay));
+}
+
+// a-dmhist
+// DMs newest first (0.15.1, reports/planned/relay-and-sync/DM_HISTORY_PLAN.md): a device
+// holding nothing of a conversation lands its newest page first and fills the rest
+// top-down; a 0.15.0 holder still yields everything.
+
+const DMH_F: u8 = 211;
+const DMH_M: u8 = 212;
+const DMH_D1: u8 = 213;
+const DMH_D2: u8 = 214;
+
+struct DmhIds {
+    f_master: String,
+    m_master: String,
+    d1: String,
+    d2: String,
+}
+
+/// F and M (devices D1, D2), with M's roster known to everyone.
+fn dmh_ids() -> DmhIds {
+    let id = |t: u8| NativeKeypair::from_secret_bytes(&seed_bytes(t)).peer_id();
+    let ids = DmhIds { f_master: id(DMH_F), m_master: id(DMH_M), d1: id(DMH_D1), d2: id(DMH_D2) };
+    super::resolver::seed_self(&ids.m_master, &[ids.d1.clone(), ids.d2.clone()]);
+    super::resolver::update_many(&ids.m_master, [ids.d1.as_str(), ids.d2.as_str()]);
+    ids
+}
+
+/// Row `i` of `n` of the F-M conversation: one a minute (so a catch-up's 30-minute
+/// lookback covers 30 rows), the newest an hour ago; F sends the even ones.
+fn dmh_row(i: usize, n: usize) -> (i64, String) {
+    static BASE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(|| super::types::now_ms() / 60_000 * 60_000 - 3_600_000);
+    (base - (n - i) as i64 * 60_000, format!("dmh{i:05}"))
+}
+
+/// Rows `range` of an `n`-row conversation on `node`: F's copy when `friend_side`.
+fn dmh_plant(node: &TestNode, ids: &DmhIds, n: usize, range: std::ops::Range<usize>, friend_side: bool) {
+    dmh_plant_in(&node.store(), ids, n, range, friend_side);
+}
+
+fn dmh_plant_in(store: &crate::storage::MessageStore, ids: &DmhIds, n: usize, range: std::ops::Range<usize>, friend_side: bool) {
+    let rows: Vec<(usize, (i64, String))> = range.map(|i| (i, dmh_row(i, n))).collect();
+    let (fs, ms): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(i, _)| i % 2 == 0);
+    let fs: Vec<(i64, String)> = fs.into_iter().map(|(_, r)| r).collect();
+    let ms: Vec<(i64, String)> = ms.into_iter().map(|(_, r)| r).collect();
+    let convo = if friend_side { &ids.m_master } else { &ids.f_master };
+    plant_signed_dm_rows(store, DMH_F, &ids.m_master, convo, friend_side, &fs);
+    plant_signed_dm_rows(store, DMH_M, &ids.f_master, convo, !friend_side, &ms);
+}
+
+fn dmh_count(node: &TestNode, convo: &str) -> u32 {
+    node.store().dm_rows_from(convo, 0, None)
+}
+
+/// The local row id `mid` landed under: the order rows arrived in.
+fn dmh_local_id(node: &TestNode, mid: &str) -> i64 {
+    node.store().conn_for_test().query_row("SELECT id FROM messages WHERE message_id = ?1", [mid], |r| r.get(0)).expect("the row landed")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmh_a_new_sibling_takes_the_newest_page_first_then_every_row() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 3_000;
+
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    sleep_ms(1200).await;
+    let n1 = spawn_node_full(&relay, DMH_M, DMH_D1, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    expect_dm_pair_ready(&relay, &f, &n1, 15).await;
+    dmh_plant(&n1, &ids, N, 0..N, false);
+    dmh_plant(&f, &ids, N, 0..N, true);
+    // Only the sibling can hand the new device its history.
+    relay.set_online(&f.device_id, false);
+    let n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    assert!(
+        wait_until(120, async || dmh_count(&n2, &ids.f_master) == N as u32).await,
+        "the new sibling holds {} of {N} rows",
+        dmh_count(&n2, &ids.f_master)
+    );
+    let (newest, oldest) = (dmh_row(N - 1, N).1, dmh_row(0, N).1);
+    assert!(
+        dmh_local_id(&n2, &newest) < dmh_local_id(&n2, &oldest),
+        "the newest message must land before the oldest: newest-first history"
+    );
+    // Our own sibling's word alone never says where the conversation starts.
+    assert!(n2.store().dm_hole(&ids.f_master).is_some(), "the sibling's claim closed the hole");
+    relay.set_online(&f.device_id, true);
+    assert!(wait_until(30, async || n2.store().dm_hole(&ids.f_master).is_none()).await, "the friend confirms the start");
+    drop((f, n1, n2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmh_a_friend_alone_fills_a_new_device_newest_first() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 2_500;
+
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    dmh_plant(&f, &ids, N, 0..N, true);
+    sleep_ms(1200).await;
+    // A device recovered from the phrase: no sibling online, nothing held.
+    let n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    assert!(
+        wait_until(120, async || dmh_count(&n2, &ids.f_master) == N as u32).await,
+        "the new device holds {} of {N} rows",
+        dmh_count(&n2, &ids.f_master)
+    );
+    let (newest, oldest) = (dmh_row(N - 1, N).1, dmh_row(0, N).1);
+    assert!(dmh_local_id(&n2, &newest) < dmh_local_id(&n2, &oldest), "the friend's newest page must land first");
+    assert!(n2.store().dm_rows_from(&ids.f_master, 0, Some(true)) > 0, "our own sends come back too (both directions)");
+    assert!(wait_until(10, async || n2.store().dm_hole(&ids.f_master).is_none()).await);
+    drop((f, n2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmh_a_0150_friend_still_yields_everything() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 1_200;
+
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    super::dm_history::act_as_old_app(&f.device_id, true);
+    dmh_plant(&f, &ids, N, 0..N, true);
+    sleep_ms(1200).await;
+    let n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    let all = wait_until(120, async || dmh_count(&n2, &ids.f_master) == N as u32).await;
+    super::dm_history::act_as_old_app(&f.device_id, false);
+    assert!(all, "an old friend's ascending answers still bring every row: {} of {N}", dmh_count(&n2, &ids.f_master));
+    assert!(n2.store().dm_hole(&ids.f_master).is_none_or(|h| h.probe), "an ascending answer opens no hole (a probe of rows no party vouched for may)");
+    drop((f, n2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmh_a_fill_resumes_after_a_restart_and_an_old_apps_walk_closes_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 1_500;
+    const HELD: usize = 300;
+
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    sleep_ms(1200).await;
+    let n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    expect_dm_pair_ready(&relay, &f, &n2, 15).await;
+    dmh_plant(&f, &ids, N, 0..N, true);
+    // Stopped mid-fill: the newest rows held and a hole below them, kept in the store.
+    let (top_ts, top_mid) = dmh_row(N - HELD, N);
+    let ids_ref = &ids;
+    let n2 = restart_node_with(&relay, n2, DMH_M, DMH_D2, |path, pass| {
+        let store = crate::storage::MessageStore::open(path, pass).expect("open the stopped node's store");
+        dmh_plant_in(&store, ids_ref, N, N - HELD..N, false);
+        assert!(store.open_dm_hole(&ids_ref.f_master, (top_ts, &top_mid), 0, false, top_ts).unwrap());
+    })
+    .await;
+    assert!(
+        wait_until(120, async || dmh_count(&n2, &ids.f_master) == N as u32).await,
+        "the fill resumed from the hole: {} of {N} rows",
+        dmh_count(&n2, &ids.f_master)
+    );
+    let below = dmh_row(N - HELD - 1, N).1;
+    assert!(dmh_local_id(&n2, &below) < dmh_local_id(&n2, &dmh_row(0, N).1), "the fill went on top-down from the hole");
+    assert!(wait_until(10, async || n2.store().dm_hole(&ids.f_master).is_none()).await);
+
+    // The same again with only a 0.15.0 friend to ask: its ascending walk of the hole
+    // brings every row and closes the hole when it ends.
+    let n2 = restart_node_with(&relay, n2, DMH_M, DMH_D2, |path, pass| {
+        let store = crate::storage::MessageStore::open(path, pass).expect("open the stopped node's store");
+        store.conn_for_test().execute("DELETE FROM messages WHERE timestamp < ?1", [top_ts]).expect("drop the old rows");
+        assert!(store.open_dm_hole(&ids_ref.f_master, (top_ts, &top_mid), 0, false, top_ts).unwrap());
+    })
+    .await;
+    super::dm_history::act_as_old_app(&f.device_id, true);
+    let all = wait_until(120, async || dmh_count(&n2, &ids.f_master) == N as u32).await;
+    let closed = wait_until(10, async || n2.store().dm_hole(&ids.f_master).is_none()).await;
+    super::dm_history::act_as_old_app(&f.device_id, false);
+    assert!(all, "an old app's walk brings every row: {} of {N}", dmh_count(&n2, &ids.f_master));
+    assert!(closed, "the walk's end closes the hole on the friend's word");
+    drop((f, n2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmh_a_partial_sibling_says_held_from_and_the_friend_fills_the_rest() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 2_000;
+    const HELD: usize = 600;
+
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    sleep_ms(1200).await;
+    let n1 = spawn_node_full(&relay, DMH_M, DMH_D1, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    expect_dm_pair_ready(&relay, &f, &n1, 15).await;
+    dmh_plant(&f, &ids, N, 0..N, true);
+    relay.set_online(&f.device_id, false);
+    // D1 lacks all but the newest HELD rows (its own fill waits for the friend).
+    let (top_ts, top_mid) = dmh_row(N - HELD, N);
+    dmh_plant(&n1, &ids, N, N - HELD..N, false);
+    assert!(n1.store().open_dm_hole(&ids.f_master, (top_ts, &top_mid), 0, false, top_ts).unwrap());
+    let n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    // From D1 alone D2 takes what D1 vouches for and no more: D1 says where it starts.
+    assert!(
+        wait_until(60, async || dmh_count(&n2, &ids.f_master) == (HELD - 1) as u32
+            && n2.store().dm_hole(&ids.f_master).is_some_and(|h| h.below == top_ts + 60_000)).await,
+        "D2 should hold D1's {} vouched rows above a hole: {} rows, hole {:?}",
+        HELD - 1,
+        dmh_count(&n2, &ids.f_master),
+        n2.store().dm_hole(&ids.f_master)
+    );
+    relay.set_online(&f.device_id, true);
+    assert!(
+        wait_until(120, async || dmh_count(&n2, &ids.f_master) == N as u32).await,
+        "the friend fills the rest: {} of {N}",
+        dmh_count(&n2, &ids.f_master)
+    );
+    assert!(wait_until(10, async || n2.store().dm_hole(&ids.f_master).is_none()).await);
+    drop((f, n1, n2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmh_a_long_absence_turns_newest_first() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 3_100;
+    const OLD: usize = 100;
+
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    sleep_ms(1200).await;
+    let n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    expect_dm_pair_ready(&relay, &f, &n2, 15).await;
+    relay.set_online(&n2.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&n2.device_id)).await);
+    // D2 held the first OLD rows; 3,000 came while it was away.
+    dmh_plant(&n2, &ids, N, 0..OLD, false);
+    dmh_plant(&f, &ids, N, 0..N, true);
+    relay.set_online(&n2.device_id, true);
+    assert!(
+        wait_until(120, async || dmh_count(&n2, &ids.f_master) == N as u32).await,
+        "the return takes every missed row: {} of {N}",
+        dmh_count(&n2, &ids.f_master)
+    );
+    // The first ascending page (rows OLD..OLD+200) came first; the newest came next.
+    let newest = dmh_local_id(&n2, &dmh_row(N - 1, N).1);
+    assert!(newest < dmh_local_id(&n2, &dmh_row(OLD + 400, N).1), "after the first page the newest rows must land, not the next oldest");
+    // Ascending chains begun before the turn share F's page window (HOL-SEC-259) with the
+    // fill, whose last page may wait a window for it.
+    assert!(wait_until(75, async || n2.store().dm_hole(&ids.f_master).is_none()).await, "the friend's word closes the return's hole");
+    drop((f, n2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn dmh_an_unasked_newest_first_page_lands_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 40;
+
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    sleep_ms(1200).await;
+    let n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    expect_dm_pair_ready(&relay, &f, &n2, 15).await;
+    // F's honest rows, served as a newest-first page nobody asked for. F itself holds
+    // none, so no answer of its own can bring them (D2's tail of the empty conversation
+    // left D2 holding credit for F).
+    let scratch = crate::storage::MessageStore::open(":memory:", &"ef".repeat(32)).expect("a scratch store");
+    dmh_plant_in(&scratch, &ids, N, 0..N, true);
+    let page = super::dm_history::desc_page(&scratch, &ids.m_master, false, -1, None, Some(100), &ids.f_master).expect("a page");
+    for ask in [None, Some(0x5eed_u64)] {
+        let env = super::types::MessageEnvelope::DmSyncBatch {
+            messages: page.items.clone(), has_more: None, changes_seen: None, gap_seen: None, ask, newest_first: true, held_from: None, total: None,
+        };
+        olm_envelope_as(&f, &n2, env).await;
+    }
+    sleep_ms(1500).await;
+    assert_eq!(dmh_count(&n2, &ids.f_master), 0, "a newest-first page that answers no ask of ours lands nothing");
+    assert!(n2.store().dm_hole(&ids.f_master).is_none_or(|h| h.probe), "and opens no hole (a probe of rows no party vouched for may)");
+    drop((f, n2));
+}
+
+// review a-dmhist (hostile review): failing proofs.
+
+/// Row `i` of `n`, one an HOUR (so most of the conversation lies past the 30-day gap
+/// compare), the newest an hour ago; F sends the even ones.
+fn rev_dmh_row(i: usize, n: usize) -> (i64, String) {
+    static BASE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(|| super::types::now_ms() / 60_000 * 60_000 - 3_600_000);
+    (base - (n - 1 - i) as i64 * 3_600_000, format!("rvh{i:05}"))
+}
+
+fn rev_dmh_plant(node: &TestNode, ids: &DmhIds, n: usize, range: std::ops::Range<usize>, friend_side: bool) {
+    let store = node.store();
+    let rows: Vec<(usize, (i64, String))> = range.map(|i| (i, rev_dmh_row(i, n))).collect();
+    let (fs, ms): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(i, _)| i % 2 == 0);
+    let fs: Vec<(i64, String)> = fs.into_iter().map(|(_, r)| r).collect();
+    let ms: Vec<(i64, String)> = ms.into_iter().map(|(_, r)| r).collect();
+    let convo = if friend_side { &ids.m_master } else { &ids.f_master };
+    plant_signed_dm_rows(&store, DMH_F, &ids.m_master, convo, friend_side, &fs);
+    plant_signed_dm_rows(&store, DMH_M, &ids.f_master, convo, !friend_side, &ms);
+}
+
+/// F2: D1 holds only the newest part of the conversation and no hole (a device that
+/// held a row before its first catch-up never tails, so never opens one: it sent a DM
+/// first, or a live DM landed first, or F1). A new device D2 asks its siblings first,
+/// and D1's page reaching D1's own oldest row is taken as the conversation's start
+/// (decision 6), closing D2's hole although the friend, online the whole time, holds
+/// all of it. Everything past the 30-day gap compare is lost to D2 for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn rev_dmh_a_partial_sibling_without_a_hole_never_ends_a_new_devices_fill() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 1_500;
+    const HELD: usize = 300;
+
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    sleep_ms(1200).await;
+    let n1 = spawn_node_full(&relay, DMH_M, DMH_D1, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    expect_dm_pair_ready(&relay, &f, &n1, 15).await;
+    rev_dmh_plant(&f, &ids, N, 0..N, true);
+    rev_dmh_plant(&n1, &ids, N, N - HELD..N, false);
+    assert!(n1.store().dm_hole(&ids.f_master).is_none_or(|h| h.probe), "precondition: D1 holds part with no hole (a probe vouches as before)");
+    let n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    let all = wait_until(90, async || dmh_count(&n2, &ids.f_master) == N as u32).await;
+    assert!(
+        all,
+        "the friend holds all {N} rows and is online, yet the new device ends with {} (D1 holds {}), hole {:?}",
+        dmh_count(&n2, &ids.f_master),
+        dmh_count(&n1, &ids.f_master),
+        n2.store().dm_hole(&ids.f_master)
+    );
+    drop((f, n1, n2));
 }

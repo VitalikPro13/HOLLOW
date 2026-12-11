@@ -6902,6 +6902,8 @@ async fn run_event_loop(
             // and are ready to dispatch channel sync probes across peers.
             _ = sync_dispatch_timer.tick() => {
                 arm_started = Some(("timer", "sync_dispatch", std::time::Instant::now()));
+                // DM history below a tail, top-down (0.15.1).
+                Box::pin(super::dm_history::tick(&event_tx, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &device_peer_id, &db_path, &db_passphrase)).await;
                 let now = std::time::Instant::now();
                 // HOL-SEC-286: notices, asks, answers and kept leaves.
                 let settled_tick = {
@@ -11479,17 +11481,17 @@ async fn handle_incoming_request_inner(
                         })
                         .await;
                 }
-                Ok(MessageEnvelope::DmSyncBatch { messages, has_more, changes_seen, gap_seen, ask }) => {
+                Ok(MessageEnvelope::DmSyncBatch { messages, has_more, changes_seen, gap_seen, ask, newest_first, held_from, total }) => {
                     Box::pin(super::dm_sync::receive_friend_batch(
                         event_tx, ws_cmd_tx, channel_sync_sent, db_path, db_passphrase, peer_str, local_peer_str,
-                        messages, has_more, (gap_seen, changes_seen), ask,
+                        messages, has_more, (gap_seen, changes_seen), ask, super::dm_sync::PageMeta { newest_first, held_from, total },
                     ))
                     .await;
                 }
-                Ok(MessageEnvelope::DmSiblingSyncBatch { convo, messages, has_more, changes_seen, gap_seen, ask }) => {
+                Ok(MessageEnvelope::DmSiblingSyncBatch { convo, messages, has_more, changes_seen, gap_seen, ask, newest_first, held_from, total }) => {
                     Box::pin(super::dm_sync::receive_sibling_batch(
                         event_tx, ws_cmd_tx, channel_sync_sent, db_path, db_passphrase, peer_str, local_peer_str,
-                        convo, messages, has_more, (gap_seen, changes_seen), ask,
+                        convo, messages, has_more, (gap_seen, changes_seen), ask, super::dm_sync::PageMeta { newest_first, held_from, total },
                     ))
                     .await;
                 }
@@ -13395,14 +13397,22 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask } => {
+        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask, newest_first, limit, until, until_mid } => {
+            #[cfg(test)]
+            let (newest_first, limit, until) = if super::dm_history::acts_old(device_peer_id) { (false, None, None) } else { (newest_first, limit, until) };
             hollow_log!("[HOLLOW-SYNC] DmSyncRequest from {peer_str} since {since_timestamp} (both_directions={both_directions}, gap={}, changes={})", gap.is_some(), changes.is_some());
             let ask_key = (since_timestamp, both_directions, gap.clone());
             let req = super::dm_sync::FriendAsk {
                 since: since_timestamp, both: both_directions, gap,
                 changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), gap_after: gap_after.map(|c| *c), ask,
+                newest_first, limit, until: until.map(|ts| (ts, until_mid.unwrap_or_default())),
             };
-            let answer = Box::pin(super::dm_sync::answer_friend_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            #[allow(unused_mut)]
+            let mut answer = Box::pin(super::dm_sync::answer_friend_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            #[cfg(test)]
+            if super::dm_history::acts_old(device_peer_id) {
+                answer.pages.iter_mut().for_each(super::dm_history::as_old_page);
+            }
             for page in &answer.pages {
                 send_dm_sync_reply(
                     olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
@@ -13430,11 +13440,18 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, changes_after, gap_after, ask } => {
+        HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, changes_after, gap_after, ask, tails, limit, desc } => {
             // Multi-device: a sibling device asks for our FULL DM history across ALL
             // conversations, both directions. Honoured ONLY for our own other device.
-            let req = super::dm_sync::SiblingAsk { per_convo_since, gaps, changes, changes_after, gap_after, ask };
-            let pages = Box::pin(super::dm_sync::answer_sibling_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            #[cfg(test)]
+            let (tails, limit, desc) = if super::dm_history::acts_old(device_peer_id) { (false, None, HashMap::new()) } else { (tails, limit, desc) };
+            let req = super::dm_sync::SiblingAsk { per_convo_since, gaps, changes, changes_after, gap_after, ask, tails, limit, desc };
+            #[allow(unused_mut)]
+            let mut pages = Box::pin(super::dm_sync::answer_sibling_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            #[cfg(test)]
+            if super::dm_history::acts_old(device_peer_id) {
+                pages.iter_mut().for_each(super::dm_history::as_old_page);
+            }
             for page in &pages {
                 send_dm_sync_reply(
                     olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,

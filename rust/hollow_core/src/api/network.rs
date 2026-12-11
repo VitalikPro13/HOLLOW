@@ -234,6 +234,11 @@ pub enum NetworkEvent {
     MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
+    /// A conversation's older history arriving newest first, for the DM pane's "Loading
+    /// older messages" line: `loaded` = rows this device took in so far in that fill,
+    /// `reached` = how far back it has come (0 to 1; `None` = no lowest point known),
+    /// `done` = the fill ended. A stalled fill sends nothing more.
+    DmHistoryProgress { peer_id: String, loaded: u32, reached: Option<f64>, done: bool },
     // -- Profile events (Phase 3.5) --
     ProfileUpdated { peer_id: String },
     /// A device list was ingested for `master_peer_id` (multi-device, Phase 6).
@@ -857,6 +862,9 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::DmSyncCompleted { peer_id, new_message_count } => {
             hollow_log!("[HOLLOW] DM sync completed for {peer_id}: {new_message_count} new messages");
         }
+        node::NetworkEvent::DmHistoryProgress { peer_id, loaded, done, .. } => {
+            hollow_log!("[HOLLOW] Older DM history of {peer_id}: {loaded} so far (done: {done})");
+        }
         node::NetworkEvent::ProfileUpdated { peer_id } => {
             hollow_log!("[HOLLOW] Profile updated for {peer_id}");
         }
@@ -1054,6 +1062,9 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         }
         node::NetworkEvent::RoleChanged { server_id, peer_id, new_role } => {
             NetworkEvent::RoleChanged { server_id, peer_id, new_role }
+        }
+        node::NetworkEvent::DmHistoryProgress { peer_id, loaded, reached, done } => {
+            NetworkEvent::DmHistoryProgress { peer_id, loaded, reached, done }
         }
         node::NetworkEvent::DmSyncCompleted { peer_id, new_message_count } => {
             NetworkEvent::DmSyncCompleted { peer_id, new_message_count }
