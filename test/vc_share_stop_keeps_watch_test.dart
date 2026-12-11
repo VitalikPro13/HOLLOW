@@ -5,7 +5,13 @@ import 'dart:typed_data';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart'
-    show FrameCryptorState, MediaStream, MediaStreamTrack;
+    show
+        FrameCryptorState,
+        MediaStream,
+        MediaStreamTrack,
+        RTCPeerConnection,
+        RTCRtpReceiver,
+        RTCRtpSender;
 import 'package:hollow/src/core/providers/forwarder_info_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/providers/webrtc_provider.dart';
@@ -362,6 +368,104 @@ void main() {
         reason: 'with nothing else watched, our own share takes it');
     expect(s.focusedScreenSharePeerId, isNot('kai'));
   });
+
+  // Windows lists a trackless sender beside the screen's on a share leg, and
+  // native reads the track's kind to make a cryptor: one on it crashes the
+  // app. The real app lived only because it was listed second.
+  group('a share leg listing a trackless sender or receiver first', () {
+    test('a direct leg seals its screen sender and nothing else', () async {
+      final c = ProviderContainer(overrides: [
+        voiceChannelProvider.overrideWith(_SharingToBobRoom.new),
+        webRtcProvider.overrideWith(_Dc.new),
+        forwarderInfoProvider.overrideWith(_NoVps.new),
+      ]);
+      addTearDown(c.dispose);
+      final vc = c.read(voiceChannelProvider.notifier);
+      addTearDown(vc.stopScreenShare);
+      final factory = FakeFrameCryptorFactory();
+      final sframe = FrameCryptorService(factory: factory);
+      await sframe.init();
+      await sframe.rotateKey(1, Uint8List(32));
+      final blank = FakeRtpSender.trackless('tx-blank');
+      final screen = FakeRtpSender('tx-screen');
+      vc.debugDirectLegFactory = () => _PcLeg(senders: [blank, screen]);
+      vc.debugAdoptCall(_Mesh()..frameCryptor = sframe,
+          audioConnected: {'bob'}, captureStream: _Capture());
+      vc.debugAdoptShare(originPeer: 'me-device');
+
+      await vc.handleSignal(
+          'bob', 'screen_watch', jsonEncode({'want': true}), 'srv', 'vc');
+      await pumpEventQueue();
+
+      expect(api.signals.where((s) => s.type == 'screen_offer'), hasLength(1));
+      expect(factory.nativeCrashes, isEmpty,
+          reason: 'native crashes on a cryptor made on a trackless sender');
+      expect(factory.seals(screen), isTrue);
+    });
+
+    test('a key change seals and opens every share leg past them', () async {
+      final factory = FakeFrameCryptorFactory();
+      final sframe = FrameCryptorService(factory: factory);
+      await sframe.init();
+      await sframe.rotateKey(1, Uint8List(32));
+      final c = ProviderContainer(overrides: [
+        voiceChannelProvider.overrideWith(_BothSharingRoom.new),
+        webRtcProvider.overrideWith(_Dc.new),
+        forwarderInfoProvider.overrideWith(_Vps.new),
+      ]);
+      addTearDown(c.dispose);
+      final vc = c.read(voiceChannelProvider.notifier);
+      addTearDown(vc.stopScreenShare);
+      final toBob = FakeRtpSender('tx-bob');
+      final fromBob = FakeRtpReceiver('rx-bob');
+      final toFwd = FakeRtpSender('tx-fwd');
+      vc.debugAdoptCall(
+        _Mesh()..frameCryptor = sframe,
+        incomingShares: {
+          'bob': _PcLeg(receivers: [FakeRtpReceiver.trackless('rx-0'), fromBob]),
+        },
+        forwarderIngests: {
+          'fwd-vps': _PcLeg(senders: [FakeRtpSender.trackless('tx-1'), toFwd]),
+        },
+        audioConnected: {'bob'},
+        captureStream: _Capture(),
+      );
+      vc.debugAdoptShare(originPeer: 'me-device', outgoingShares: {
+        'bob': _PcLeg(senders: [FakeRtpSender.trackless('tx-0'), toBob]),
+      });
+
+      await vc.onEpochChanged('srv', 2, Uint8List(32));
+
+      expect(factory.nativeCrashes, isEmpty);
+      expect(factory.seals(toBob), isTrue);
+      expect(factory.opens(fromBob), isTrue);
+      expect(factory.seals(toFwd), isTrue);
+    });
+  });
+}
+
+/// A share leg on a connection that lists [senders] and [receivers].
+class _PcLeg extends _Leg {
+  _PcLeg({
+    List<RTCRtpSender> senders = const [],
+    List<RTCRtpReceiver> receivers = const [],
+  }) : fakePc = _ListedPc(senders, receivers);
+  final _ListedPc fakePc;
+
+  @override
+  RTCPeerConnection? get pc => fakePc;
+}
+
+class _ListedPc extends Fake implements RTCPeerConnection {
+  _ListedPc(this.listedSenders, this.listedReceivers);
+  final List<RTCRtpSender> listedSenders;
+  final List<RTCRtpReceiver> listedReceivers;
+
+  @override
+  Future<List<RTCRtpSender>> getSenders() async => listedSenders;
+
+  @override
+  Future<List<RTCRtpReceiver>> getReceivers() async => listedReceivers;
 }
 
 class _TwoWatchedRoom extends VoiceChannelNotifier {

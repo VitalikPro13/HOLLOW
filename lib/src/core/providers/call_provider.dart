@@ -376,6 +376,11 @@ class CallNotifier extends Notifier<CallState> {
   /// voice session, so it says nothing about what the peer holds.
   bool _answersPredateOurRebuild = false;
 
+  /// Its twin for the shares we watch: until our next `screen_watch`, an
+  /// unmarked offer was sealed before our `media_restart` reached that peer,
+  /// by an encryptor that died with its voice session.
+  bool _offersPredateOurRebuild = false;
+
   /// What each leg sealed or opened, and the watched leg's last decryptor
   /// state, for the fleet probe ([shareSealProbe]).
   final Expando<List<String>> _shareLegKinds = Expando<List<String>>();
@@ -2330,6 +2335,7 @@ class CallNotifier extends Notifier<CallState> {
     final callId = state.callId!;
 
     state = state.copyWith(watchingRemoteShare: true);
+    _offersPredateOurRebuild = false;
     // Ship our display resolution so the sharer clamps to what we can show.
     final (viewerW, viewerH) = largestDisplayResolution();
     _sendSignal(
@@ -3119,7 +3125,9 @@ class CallNotifier extends Notifier<CallState> {
     final seals = shareSdpSeals(sdp);
     _peerMarksShares = seals != null;
     final heldBefore = Set<String>.of(_oldSharerHolds);
-    if (seals == null && state.sframeKey.isNotEmpty) {
+    if (seals == null &&
+        state.sframeKey.isNotEmpty &&
+        !_offersPredateOurRebuild) {
       _oldSharerHolds.addAll(shareSdpKinds(sdp));
     }
 
@@ -3402,6 +3410,7 @@ class CallNotifier extends Notifier<CallState> {
     _oldSharerHolds.clear();
     _shareLegsStale = false;
     _answersPredateOurRebuild = false;
+    _offersPredateOurRebuild = false;
     _shareDecryptTimer?.cancel();
     _shareDecryptTimer = null;
     _shareTxState = null;
@@ -3519,20 +3528,6 @@ class CallNotifier extends Notifier<CallState> {
   String _shareLegName(ScreenShareService leg, String peerId) =>
       _shareLegNames[leg] ??= 'screen:$peerId/${++_shareLegSeq}';
 
-  /// One entry per native sender or receiver that carries a track: a
-  /// connection may list one more than once (a cryptor sits on the object it
-  /// was made on), and Windows lists a trackless sender beside the screen's.
-  /// A trackless one sends nothing, and native crashes making a cryptor on it
-  /// (it reads the track's kind).
-  static List<T> _onePerId<T>(List<T> listed, String Function(T) id,
-      MediaStreamTrack? Function(T) track) {
-    final seen = <String>{};
-    return [
-      for (final x in listed)
-        if (track(x) != null && seen.add(id(x))) x
-    ];
-  }
-
   /// The cryptor name part for the [n]th sender or receiver of [kind] in one
   /// leg: every one of them gets its own cryptor, and a kind's first keeps the
   /// plain name.
@@ -3547,7 +3542,7 @@ class CallNotifier extends Notifier<CallState> {
       ScreenShareService leg, String peerId) async {
     final pc = leg.pc;
     final listed = pc == null ? const <RTCRtpSender>[] : await pc.getSenders();
-    final senders = _onePerId(listed, (RTCRtpSender s) => s.senderId,
+    final senders = cryptorTargets(listed, (RTCRtpSender s) => s.senderId,
         (RTCRtpSender s) => s.track);
     final kinds = {for (final s in senders) _shareKind(s.track)};
     final Set<String> want;
@@ -3604,7 +3599,7 @@ class CallNotifier extends Notifier<CallState> {
       ScreenShareService leg, String peerId, Set<String>? named,
       {required Set<String> oldSharerHeld}) async {
     final pc = leg.pc;
-    final receivers = _onePerId(
+    final receivers = cryptorTargets(
         pc == null ? const <RTCRtpReceiver>[] : await pc.getReceivers(),
         (RTCRtpReceiver r) => r.receiverId,
         (RTCRtpReceiver r) => r.track);
@@ -3669,13 +3664,17 @@ class CallNotifier extends Notifier<CallState> {
   /// unsealed and it seals afresh after: ours follow, and the legs are offered
   /// or watched again once the rebuilt session connects. A marking peer keeps
   /// its share cryptors apart, as we do, and nothing moves. [ours]: we sent
-  /// the `media_restart`, so answers already on their way predate it.
+  /// the `media_restart`, so answers and offers already on their way predate
+  /// it.
   void _shareLegsFollowRebuild({required bool ours}) {
     if (_peerMarksShares == true) return;
     _oldViewerHolds.clear();
     _oldSharerHolds.clear();
     _shareLegsStale = true;
-    if (ours) _answersPredateOurRebuild = true;
+    if (ours) {
+      _answersPredateOurRebuild = true;
+      _offersPredateOurRebuild = true;
+    }
     // Not heard from yet (our first offer unanswered): a marking viewer keeps
     // waiting to decrypt, so the seals stay. A 0.15.0 one sees the leg frozen
     // until it is offered again: never plaintext into a decryptor.

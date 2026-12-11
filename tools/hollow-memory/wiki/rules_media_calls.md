@@ -657,15 +657,18 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   after that run DTLS-only at both ends (never one end sealed). A rebuild beside a peer KNOWN to
   be 0.15.0 drops the live share cryptors and offers or watches the shares again once the call
   reconnects; while its mark is still unknown the seals stay (never drop on null), and an
-  unmarked answer arriving after our own `media_restart` adds no holdings until our next offer.
+  unmarked answer arriving after our own `media_restart` adds no holdings until our next offer,
+  an unmarked offer none until our next `screen_watch` (both died with that peer's voice session).
   The share cryptor service is tied to its call id (`_shareCryptorsEnded` set before `_cleanup`'s
   first await). Windows libwebrtc lists a TRACKLESS sender beside the screen's on a DM share
   leg, and native `frameCryptorFromRtpSender`/`FromRtpReceiver` read `track()->kind()`: a
   cryptor on a trackless one CRASHES the app (null deref). Only senders/receivers with a track
-  get one (`_onePerId`: with a track, one per native id; a second of a kind gets `kind#n`); a
-  trackless sender sends nothing. Fakes enforce it with `FakeFrameCryptorFactory.nativeTrackRule`
-  (their senders must then carry tracks). The VC share path (`_enableSframeOnScreenShare`)
-  still maps a trackless sender to 'video' and survives only because it comes second. A DM
+  get one (`cryptorTargets` in `frame_cryptor_service.dart`: with a track, one per native id; a
+  second of a kind gets `kind#n`); a trackless sender sends nothing. The VC share path
+  (`_enableSframeOnScreenSharePc`: direct legs, forwarder ingest, epoch and heal re-enables) filters
+  the same way; a new share cryptor path does too. `FakeFrameCryptorFactory.nativeTrackRule` is ON by
+  default and fails the test at its end (`FakeRtpSender`/`FakeRtpReceiver` carry tracks; `.trackless`
+  makes one without). A DM
   share answer names its offer's `o=` session id (`markShareAnswer`); one naming another leg is
   dropped. The fleet probe reads `dmShareSeal` (`CallNotifier.shareSealProbe`). A leg that must
   be sealed or opened and cannot be is not offered or answered. A

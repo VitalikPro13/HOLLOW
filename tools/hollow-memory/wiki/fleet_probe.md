@@ -1485,6 +1485,7 @@ may cut a real network; `t7_dm_call_direct`).
   builder's "the fix does not work" verdict came from a stale staged build).
 - `fleet.ps1 -Build` builds through `scripts\flutter_win.ps1` (plain `flutter build` picks Strawberry's
   cmake in a fresh worktree and the webcrypto hook fails).
+- `fleet.ps1 -Build` does not ship a Mac worktree to the PC, so run `scripts/pc_sync.sh <name> <worktree>` first.
 - A freshly linked device shows the AR-34 "Set a lock on this device" offer; `Close-LockOffer` in
   `fleet_lib.ps1` waits for it (bounded) and taps "Not now"; every linking script calls it.
 - `scripts\fleet_t1_sibling_server.ps1` (g,h,i): server created while the sibling device is away,

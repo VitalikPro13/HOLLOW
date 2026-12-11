@@ -48,7 +48,7 @@ void main() {
   test('a DM share leg offered again after an unwatch is SFrame-sealed',
       () async {
     final rig = _Rig([]);
-    final factory = FakeFrameCryptorFactory()..nativeTrackRule = true;
+    final factory = FakeFrameCryptorFactory();
     final fc = FrameCryptorService(factory: factory);
     await fc.init();
     await fc.rotateKey(0, Uint8List(32));
