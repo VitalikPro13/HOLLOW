@@ -133,6 +133,8 @@ flutter run -d <device-id>         # debug
 flutter build apk --release        # one APK for every ABI, as releases ship
 ```
 
+A release APK comes out unsigned and does not install as is. Releases are signed by `scripts/build_release.ps1` through `scripts/android_signing.ps1`, which checks the certificates against `android/signing_pins.txt`. To try release-mode speed on a phone, use `flutter run --profile`, which is signed with your own debug key.
+
 If the Rust build fails, `flutter build apk` can still report success and package the `libhollow_core.so` left over from the previous build. Check the output for `error occurred in cc-rs` or `warning: build failed` before trusting an APK.
 
 Gradle checks the WebRTC library (`io.github.webrtc-sdk:android`) against the SHA-256 values in `android/gradle/verification-metadata.xml` and fails on any other file. When `packages/flutter_webrtc/android/build.gradle` moves to a new version, put the new version and its `.aar` and `.pom` digests in that file. Maven publishes a `.sha256` next to each file; check it against a fresh download. The `audioswitch` library is built from source kept in the repo (`packages/flutter_webrtc/android/third_party/audioswitch`), so the build fetches nothing from JitPack.

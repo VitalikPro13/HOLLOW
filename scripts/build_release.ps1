@@ -15,7 +15,8 @@
       3. Inno Setup compile installer\hollow.iss into setup.exe
       4. scripts\sign_file.ps1      (sign the setup.exe)
       5. Compress the Release folder into hollow-<ver>-win64.zip (portable)
-      6. flutter build apk --release -> rename -> installer\Output\
+      6. flutter build apk --release (unsigned) -> android_signing.ps1 signs and
+         verifies it against android\signing_pins.txt -> installer\Output\
       7. scp-pull macOS dmg + zip from the Mac     (MAC_SSH)
       8. scp-pull Linux flatpak + tarball from VM  (LINUX_SSH)
 
@@ -39,7 +40,8 @@
     Skip 'flutter build windows' (use the existing Release folder as-is).
 
 .PARAMETER SkipSign
-    Skip both signing steps (an unsigned candidate build for testing; never a release).
+    Skip every signing step (an unsigned candidate build for testing; never a release).
+    The APK is then left unsigned as hollow-<ver>-android-unsigned.apk.
 
 .PARAMETER SkipInstaller
     Skip Inno Setup + installer signing (produce only the signed ZIP).
@@ -298,10 +300,28 @@ if (-not $SkipAndroid) {
             throw "flutter build apk reported native (cargokit) build errors; the APK may carry a STALE libhollow_core.so. Full log: $apkLog"
         }
     } finally { Pop-Location }
+    # Gradle leaves the release APK unsigned; it is signed here and refused unless its
+    # certificates match android\signing_pins.txt (android_signing.ps1).
     $builtApk = Join-Path $repo 'build\app\outputs\flutter-apk\app-release.apk'
     if (Test-Path $builtApk) {
-        $apkPath = Join-Path $outDir "hollow-$Tag-android.apk"
-        Copy-Item $builtApk $apkPath -Force
+        if ($SkipSign) {
+            $apkPath = Join-Path $outDir "hollow-$Tag-android-unsigned.apk"
+            Copy-Item $builtApk $apkPath -Force
+        } else {
+            . (Join-Path $PSScriptRoot 'android_signing.ps1')
+            $oldKs = $cfg['ANDROID_OLD_KEYSTORE']
+            if (-not $oldKs -and $env:ANDROID_USER_HOME) { $oldKs = Join-Path $env:ANDROID_USER_HOME 'debug.keystore' }
+            if (-not $oldKs) { throw 'no ANDROID_OLD_KEYSTORE in release.local.env and no ANDROID_USER_HOME' }
+            $oldAlias = $cfg['ANDROID_OLD_KEY_ALIAS']
+            if (-not $oldAlias) { $oldAlias = 'androiddebugkey' }
+            $apkPath = Join-Path $outDir "hollow-$Tag-android.apk"
+            $signMode = Invoke-AndroidReleaseSign -Repo $repo -InApk $builtApk -OutApk $apkPath `
+                -PinFile (Join-Path $repo 'android\signing_pins.txt') `
+                -OldKeystore $oldKs -OldKeyAlias $oldAlias `
+                -ReleaseKeystore $cfg['ANDROID_RELEASE_KEYSTORE'] -ReleaseKeyAlias $cfg['ANDROID_RELEASE_KEY_ALIAS'] `
+                -Lineage $cfg['ANDROID_LINEAGE']
+            Write-Host "  APK signed and verified ($signMode)" -ForegroundColor Green
+        }
     } else {
         Write-Host "[WARN] APK not found at $builtApk (skipped)" -ForegroundColor Yellow
     }

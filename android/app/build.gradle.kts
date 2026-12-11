@@ -34,9 +34,11 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // Unsigned on purpose: scripts/android_signing.ps1 signs release APKs (the
+            // old key's v2 plus the release key's v3 rotation, which Gradle cannot do) and
+            // checks them against android/signing_pins.txt. Debug and profile builds keep
+            // the machine's debug key; a local release-mode run is `flutter run --profile`.
+            signingConfig = null
         }
     }
 }
