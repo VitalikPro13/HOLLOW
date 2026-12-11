@@ -538,6 +538,10 @@ SFrame E2EE is applied to:
 
 Every audio and video track now carries SFrame. A re-offer narrows each video transceiver to VP8 on its own, so an answerer never meets a codec its decryptor cannot handle. Voice forwarding along the gossip tree of a large voice channel, which carried no SFrame layer before 0.14, is switched off (§6.5). Screen share audio is the one stream outside SFrame, since it rides a data channel rather than a media track (§6.8).
 
+In a voice channel, closing a share connection drops only the cryptors of its own direction, because both directions between two people use one name. Every share description a member sends carries the session name `hollow-share-sframe1`, so a member can tell when a 0.15.0 build has left a connection without a cryptor and rebuild it.
+
+**Known gap in 1:1 calls.** In a DM call, only the first screen-share connection of a call is SFrame-encrypted. When the viewer stops watching and watches again, the sharer stops and starts again, or the share is offered again at a new resolution, the new connection carries the video under DTLS-SRTP alone, peer to peer or through TURN. So does a share connection made after the call's media has been rebuilt. Shares in server voice channels are not affected. This is an open item.
+
 Every SFrame-protected track in a session or epoch uses the same key.
 
 Voice and video calls are available on all platforms, including mobile (Android and iOS), with the same SFrame encryption. Screen-share sending and system-audio capture are likewise available on every platform: Windows, macOS, Linux, Android (MediaProjection + AudioPlaybackCapture), and iOS (a ReplayKit Broadcast Upload Extension). The platform-specific capture paths are described in §6.8.

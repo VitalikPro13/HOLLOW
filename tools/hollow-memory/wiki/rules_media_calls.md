@@ -632,7 +632,17 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `screen:<peer>` in BOTH directions, so a closing leg drops only its own side
   (`_dropShareSenders`/`_dropShareReceivers`, `FrameCryptorService.disableSendersFor`/
   `disableReceiversFor`), never `disableForPeer`: that froze the share we still watched when we
-  stopped ours. `test/vc_share_stop_keeps_watch_test.dart`.
+  stopped ours. The drop of an incoming leg is QUEUED before its first await (`_releaseWatch`), so
+  a re-watch landing during the close keeps its decryptor. A 0.15.0 member still drops both ways:
+  every share SDP we send names `s=hollow-share-sframe1` (`share_sframe.dart`, offers and answers,
+  meant for DM shares too), `_shareMarks` remembers who did not, and a leg such a member left
+  keyless is rebuilt after `oldPeerDropSettle` (its handlers run un-awaited): its share stopping or
+  our unwatch = `_reofferAfterOldDrop` (direct leg re-offered; on a branch, taken off as 0.15.0
+  does); its unwatch of ours or our share ending = `_rewatchShare` (unwatch, settle, watch; focus
+  kept; 3 per share). Share cryptors NEVER run the MLS heal ladder (`_onShareCryptorState`): a
+  decryptor failing past `shareDecryptGrace` (4 s) re-watches its share. A share ending runs the
+  same release as an unwatch (forwarder detach, assignment, early ICE), minus the `screen_watch`.
+  `test/vc_share_stop_keeps_watch_test.dart`.
 - A live share changes source without ending (#172, `switchScreenShareSource` in both
   providers, "Change what you share" beside Stop sharing): a new capture opens with the share's
   own settings, the share's stream field moves FIRST (track pollers, new legs and

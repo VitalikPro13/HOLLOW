@@ -1,15 +1,17 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart'
-    show MediaStream, MediaStreamTrack;
+    show FrameCryptorState, MediaStream, MediaStreamTrack;
 import 'package:hollow/src/core/providers/forwarder_info_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/providers/webrtc_provider.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
+import 'package:hollow/src/core/services/share_sframe.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/core/services/webrtc_service.dart';
@@ -30,11 +32,17 @@ void main() {
     RustLib.initMock(api: api);
     SoundService.enabled = false;
   });
-  setUp(api.fwdSignals.clear);
+  setUp(() {
+    api.fwdSignals.clear();
+    api.signals.clear();
+    api.heals.clear();
+    VoiceChannelNotifier.oldPeerDropSettle = Duration.zero;
+    VoiceChannelNotifier.shareDecryptGrace = const Duration(milliseconds: 50);
+  });
 
   /// We share to bob over [toBob] (bob watches us) and watch bob's share
   /// over [fromBob]. Both legs carry their SFrame cryptors under 'screen:bob'.
-  Future<_Rig> bothSharing() async {
+  Future<_Rig> bothSharing({bool vps = false}) async {
     final factory = FakeFrameCryptorFactory();
     final sframe = FrameCryptorService(factory: factory);
     await sframe.init();
@@ -44,12 +52,13 @@ void main() {
       overrides: [
         voiceChannelProvider.overrideWith(_BothSharingRoom.new),
         webRtcProvider.overrideWith(_Dc.new),
-        forwarderInfoProvider.overrideWith(_NoVps.new),
+        forwarderInfoProvider.overrideWith(vps ? _Vps.new : _NoVps.new),
       ],
     );
     addTearDown(c.dispose);
     final vc = c.read(voiceChannelProvider.notifier);
     addTearDown(vc.stopScreenShare);
+    vc.debugDirectLegFactory = _Leg.new;
     final toBob = _Leg();
     final fromBob = _Leg();
     vc.debugAdoptCall(
@@ -70,7 +79,7 @@ void main() {
     final rx = FakeRtpReceiver('share-from-bob');
     await sframe.enableForSender('screen:bob', tx, kind: 'screen_video');
     await sframe.enableForReceiver('screen:bob', rx, kind: 'screen_video');
-    return _Rig(vc, factory, toBob, fromBob, tx, rx);
+    return _Rig(vc, factory, sframe, toBob, fromBob, tx, rx);
   }
 
   test('bob ending his own share leaves our share to him running', () async {
@@ -157,6 +166,179 @@ void main() {
     expect(vc.shareAudioTargets, {'bob'});
   });
 
+  // A 0.15.0 peer drops `screen:<us>` BOTH ways whenever it closes either leg,
+  // and its SDPs carry no share mark (s=hollow-share-sframe1).
+  const oldSdp = 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n';
+  final newSdp = markShareSframe(oldSdp);
+
+  group('beside a 0.15.0 peer', () {
+    test('our share leg to a 0.15.0 viewer is offered again once it stops '
+        'its own share', () async {
+      final r = await bothSharing();
+      r.vc.debugHeardShareSdp('bob', oldSdp);
+      api.signals.clear();
+
+      await r.vc.handleSignal('bob', 'screen_state',
+          jsonEncode({'enabled': false}), 'srv', 'vc');
+      await pumpEventQueue();
+
+      expect(r.toBob.closes, 1, reason: 'its decryptor of our share is gone');
+      expect(r.vc.debugDirectLeg('bob'), isNot(same(r.toBob)));
+      final offer = api.signals.singleWhere((s) => s.type == 'screen_offer');
+      expect(offer.peer, 'bob');
+      expect(sdpMarksShareSframe(offer.payload['sdp'] as String), isTrue,
+          reason: 'what we send names the rule we follow');
+    });
+
+    test('a viewer that names the mark keeps its leg', () async {
+      final r = await bothSharing();
+      r.vc.debugHeardShareSdp('bob', newSdp);
+      await r.vc.handleSignal('bob', 'screen_state',
+          jsonEncode({'enabled': false}), 'srv', 'vc');
+      await pumpEventQueue();
+      expect(r.toBob.closes, 0);
+      expect(api.signals.where((s) => s.type == 'screen_offer'), isEmpty);
+    });
+
+    test("a 0.15.0 viewer leaving our share makes us watch its share again",
+        () async {
+      final r = await bothSharing();
+      r.vc.debugHeardShareSdp('bob', oldSdp);
+      api.signals.clear();
+
+      await r.vc.handleSignal(
+          'bob', 'screen_watch', jsonEncode({'want': false}), 'srv', 'vc');
+      await pumpEventQueue();
+
+      final watches = [
+        for (final s in api.signals)
+          if (s.type == 'screen_watch') s.payload['want'],
+      ];
+      expect(watches, [false, true],
+          reason: 'its encryptor of its share to us is gone: a new leg');
+      expect(r.fromBob.closes, 1);
+      expect(r.vc.state.watchingScreenShares, {'bob'});
+    });
+
+    test('our unwatch of a 0.15.0 sharer offers its watch of ours again',
+        () async {
+      final r = await bothSharing();
+      r.vc.debugHeardShareSdp('bob', oldSdp);
+      api.signals.clear();
+
+      await r.vc.stopWatchingScreenShare('bob');
+      await pumpEventQueue();
+
+      expect(r.toBob.closes, 1);
+      expect(api.signals.where((s) => s.type == 'screen_offer'), hasLength(1));
+    });
+
+    test('ending our share watches a 0.15.0 sharer again at once', () async {
+      final r = await bothSharing();
+      r.vc.debugHeardShareSdp('bob', oldSdp);
+      api.signals.clear();
+
+      await r.vc.stopScreenShare();
+      await pumpEventQueue();
+
+      final watches = [
+        for (final s in api.signals)
+          if (s.type == 'screen_watch') s.payload['want'],
+      ];
+      expect(watches, [false, true],
+          reason: 'it tears its leg to us down when our share ends');
+    });
+  });
+
+  group('a share that fails to decrypt', () {
+    test('is watched again and never runs the MLS heal ladder', () async {
+      final r = await bothSharing();
+      api.signals.clear();
+
+      r.vc.debugCryptorState('bob', 'screen_video', true,
+          FrameCryptorState.FrameCryptorStateDecryptionFailed);
+      r.vc.debugCryptorState('bob', 'screen_video', true,
+          FrameCryptorState.FrameCryptorStateMissingKey);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      await pumpEventQueue();
+
+      expect(api.heals, isEmpty, reason: 'no leaf repair brings a cryptor back');
+      final watches = [
+        for (final s in api.signals)
+          if (s.type == 'screen_watch') s.payload['want'],
+      ];
+      expect(watches, [false, true]);
+    });
+
+    test('that recovers within the grace is left alone', () async {
+      final r = await bothSharing();
+      api.signals.clear();
+      r.vc.debugCryptorState('bob', 'screen_video', true,
+          FrameCryptorState.FrameCryptorStateDecryptionFailed);
+      r.vc.debugCryptorState(
+          'bob', 'screen_video', true, FrameCryptorState.FrameCryptorStateOk);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      await pumpEventQueue();
+      expect(api.signals.where((s) => s.type == 'screen_watch'), isEmpty);
+    });
+  });
+
+  test('a share ending lets go of the forwarder that served it', () async {
+    final r = await bothSharing(vps: true);
+    await r.vc.handleSignal(
+        'bob',
+        'screen_assign',
+        jsonEncode({
+          'origin': {'peer': 'bob', 'kind': 'screen', 'stream': 's1'},
+          'forwarder': 'fwd-vps',
+        }),
+        'srv',
+        'vc');
+    await pumpEventQueue();
+    expect(r.vc.debugAssignedToForwarder('bob'), isTrue);
+    api.fwdSignals.clear();
+
+    await r.vc.handleSignal('bob', 'screen_state',
+        jsonEncode({'enabled': false}), 'srv', 'vc');
+    await pumpEventQueue();
+
+    expect(r.vc.debugAssignedToForwarder('bob'), isFalse,
+        reason: 'a restart would still count as forwarder-served');
+    expect(api.fwdSignals.where((s) => s.startsWith('fwd_detach:')),
+        hasLength(1));
+
+    // Bob shares again: our watch asks him, and nothing routes it through
+    // the forwarder he no longer feeds.
+    await r.vc.handleSignal('bob', 'screen_state',
+        jsonEncode({'enabled': true}), 'srv', 'vc');
+    await r.vc.watchScreenShare('bob');
+    await pumpEventQueue();
+    expect(r.vc.debugAssignedToForwarder('bob'), isFalse);
+    expect(api.signals.last.type, 'screen_watch');
+    expect(api.signals.last.peer, 'bob');
+  });
+
+  test('a re-watch landing while the old leg closes keeps its decryptor',
+      () async {
+    final r = await bothSharing();
+    final gate = Completer<void>();
+    r.fromBob.closeGate = gate;
+
+    final ending = r.vc.handleSignal('bob', 'screen_state',
+        jsonEncode({'enabled': false}), 'srv', 'vc');
+    await pumpEventQueue();
+    // Bob shares again and our new leg's decryptor is made while the old
+    // leg is still closing.
+    final rx2 = FakeRtpReceiver('share-from-bob-2');
+    await r.sframe.enableForReceiver('screen:bob', rx2, kind: 'screen_video');
+    gate.complete();
+    await ending;
+    await pumpEventQueue();
+
+    expect(r.factory.opens(rx2), isTrue,
+        reason: "the old leg's drop must not take the new decryptor");
+  });
+
   // Our own share never fills the full screen, so it taking focus closed the
   // full screen while another share we watch could have filled it.
   test('a focused share that ends hands focus to another we watch', () async {
@@ -197,9 +379,11 @@ class _TwoWatchedRoom extends VoiceChannelNotifier {
 }
 
 class _Rig {
-  _Rig(this.vc, this.factory, this.toBob, this.fromBob, this.tx, this.rx);
+  _Rig(this.vc, this.factory, this.sframe, this.toBob, this.fromBob, this.tx,
+      this.rx);
   final VoiceChannelNotifier vc;
   final FakeFrameCryptorFactory factory;
+  final FrameCryptorService sframe;
   final _Leg toBob;
   final _Leg fromBob;
   final FakeRtpSender tx;
@@ -234,9 +418,42 @@ class _Vps extends ForwarderInfoNotifier {
   ForwarderInfo build() => const ForwarderInfo(peerId: 'fwd-vps', online: true);
 }
 
+class _Signal {
+  _Signal(this.peer, this.type, this.payload);
+  final String peer;
+  final String type;
+  final Map<String, dynamic> payload;
+}
+
 class _Api implements RustLibApi {
   /// Forwarder signals we sent, as `type:payload`.
   final fwdSignals = <String>[];
+
+  /// Voice room signals we sent, in order.
+  final signals = <_Signal>[];
+
+  /// SFrame heal pings to Rust (the MLS ladder), as `peer:escalate`.
+  final heals = <String>[];
+
+  @override
+  Future<void> crateApiNetworkVoiceChannelSendSignal({
+    required String serverId,
+    required String channelId,
+    required String peerId,
+    required String signalType,
+    required String payload,
+  }) async =>
+      signals.add(_Signal(peerId, signalType,
+          (jsonDecode(payload) as Map).cast<String, dynamic>()));
+
+  @override
+  Future<void> crateApiNetworkVoiceSframeHeal({
+    required String serverId,
+    required String channelId,
+    required String peerId,
+    required bool escalate,
+  }) async =>
+      heals.add('$peerId:$escalate');
 
   /// Bob is a friend (direct legs) unless a test routes him through a
   /// forwarder by its watch.
@@ -301,12 +518,27 @@ class _Mesh extends VoiceChannelService {
 class _Leg extends ScreenShareService {
   _Leg() : super(localPeerId: 'me', iceServers: const {});
   int closes = 0;
+  Completer<void>? closeGate;
 
   @override
   Future<bool> updateResolutionCap(int maxWidth, int maxHeight) async => true;
 
   @override
-  Future<void> close() async => closes++;
+  Future<String> createOfferFromStream(
+    MediaStream stream, {
+    int maxWidth = 1920,
+    int maxHeight = 1080,
+    int fps = 60,
+    ScreenContentProfile profile = ScreenContentProfile.motion,
+    bool simulcast = false,
+  }) async =>
+      'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n';
+
+  @override
+  Future<void> close() async {
+    closes++;
+    await closeGate?.future;
+  }
 }
 
 class _Capture extends MediaStream {
