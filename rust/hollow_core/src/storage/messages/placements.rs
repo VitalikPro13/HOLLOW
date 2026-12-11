@@ -265,6 +265,35 @@ impl MessageStore {
         .is_ok()
     }
 
+    /// `f` under one write transaction on this store's connection.
+    pub(crate) fn placement_tx<T>(&self, f: impl FnOnce(&Self) -> Result<T, String>) -> Result<T, String> {
+        in_write_tx(&self.conn, |_| f(self))
+    }
+
+    /// The card's disk path when `fid` holds a live ref of a post whose DM row is not written
+    /// yet (the send writes its job first); `None` for any other card.
+    pub(crate) fn awaiting_dm_row(&self, fid: &str) -> Option<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT f.disk_path FROM files f WHERE f.file_id = ?1 AND f.context_type = 'dm'
+                   AND f.blob_json IS NOT NULL AND f.blob_dead IS NULL AND f.message_id IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = f.message_id)",
+                params![fid],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// A queued job of this device looks again at `next_at` (its post's DM row is not here yet).
+    pub(crate) fn placement_wait_for_row(&self, device: &str, fid: &str, next_at: i64) {
+        let _ = self.conn.execute(
+            "UPDATE blob_placements SET next_at = ?3 WHERE device = ?1 AND file_id = ?2 AND kind = 'place' AND state = 'queued'",
+            params![device, fid, next_at],
+        );
+    }
+
     /// Whether a blob of `fid` that landed after its post stopped binding is deleted again: only
     /// for a deletion for everyone (its row hidden, or the hide's own tombstone still queued);
     /// a prune, an expiry or a stripped ref leaves it on the node (R-SN-32).

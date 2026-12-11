@@ -51,6 +51,8 @@ struct Fake {
     /// Reports progress once more right after `mid_put` ran, before it looks at cancel (as a
     /// real body's last piece can).
     sent_after_hook: std::sync::atomic::AtomicBool,
+    /// An abort finds no such upload (it committed whole, or the node let it go).
+    abort_gone: std::sync::atomic::AtomicBool,
 }
 
 /// One body on the fake's wire: counted while it streams.
@@ -174,7 +176,8 @@ impl PlaceTransport for Fake {
     }
     fn abort<'a>(&'a self, _t: &'a NodeTarget, _w: &'a Writer, id: &'a BlobId, upload: &'a str) -> BoxFut<'a, Result<bool, HbpError>> {
         self.note(&format!("abort {} {upload}", id.hex()));
-        Box::pin(async { Ok(true) })
+        let held = !self.abort_gone.load(Ordering::SeqCst);
+        Box::pin(async move { Ok(held) })
     }
 }
 
@@ -1310,4 +1313,141 @@ fn e16pr_f_a_prune_an_expiry_or_a_kill_keeps_a_deletions_tombstone() {
     for fid in ["fa", "fk", "fe"] {
         assert!(s.placement_tombstone("dev-me", fid).is_some(), "{fid}'s deletion lost its tombstone");
     }
+}
+
+// e16pr2-fix-round (review F1, F2)
+
+/// F1 (a): the completion answer was lost, so the row waits with its resume point while the
+/// node already committed the blob; a deletion for everyone then aborts "no such upload"
+/// and must still delete the blob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr2_a_a_lost_completion_answer_still_deletes_a_hidden_post_from_the_node() {
+    let f = Fix::new(MIB);
+    *f.fake.multipart.lock().unwrap() = Some("0a".repeat(16));
+    f.fake.put.lock().unwrap().push_back(Err(HbpError::Unreachable("transport")));
+    f.fake.abort_gone.store(true, Ordering::SeqCst);
+    f.start();
+    f.until("waiting with its resume point", |f| f.row(&f.fid).is_some_and(|r| r.state == WAITING && r.mp_json.is_some())).await;
+    f.w.store.set_dm_message_hidden(MID, 9).unwrap();
+    let id = f.sealed.sealed.id.hex();
+    f.until("deleted and forgotten", |f| f.fake.count(&format!("delete {id}")) == 1 && f.row(&f.fid).is_none()).await;
+    assert_eq!(f.fake.count("abort"), 1, "the abort went first");
+}
+
+/// F1 (b): the process stopped between the node's commit and `placed`; the row still says
+/// uploading with its resume point when the post is deleted for everyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr2_b_a_stop_before_placed_still_deletes_a_hidden_post_from_the_node() {
+    let f = Fix::new(MIB);
+    f.fake.abort_gone.store(true, Ordering::SeqCst);
+    let mp = mp_to_json(&Multipart { upload: "0a".repeat(16), part_size: MIB, parts: 1 });
+    let s = &f.w.store;
+    s.placement_set(&f.dev(), &f.fid, &PlacementSet { state: UPLOADING, why: None, next_at: None }, off::now()).unwrap();
+    assert!(s.placement_set_mp(&f.dev(), &f.fid, Some(&mp)).unwrap());
+    s.set_dm_message_hidden(MID, 9).unwrap();
+    assert_eq!(f.row(&f.fid).map(|r| r.kind), Some("abort".into()), "premise: the hide queued an abort");
+    f.start();
+    let id = f.sealed.sealed.id.hex();
+    f.until("deleted and forgotten", |f| f.fake.count(&format!("delete {id}")) == 1 && f.row(&f.fid).is_none()).await;
+    assert_eq!(f.fake.count("put"), 0);
+}
+
+/// An abort the node answers for a live upload ends there: nothing committed, nothing to delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr2_c_an_aborted_live_upload_needs_no_delete() {
+    let f = Fix::new(MIB);
+    let mp = mp_to_json(&Multipart { upload: "0a".repeat(16), part_size: MIB, parts: 1 });
+    let s = &f.w.store;
+    s.placement_set(&f.dev(), &f.fid, &PlacementSet { state: UPLOADING, why: None, next_at: None }, off::now()).unwrap();
+    assert!(s.placement_set_mp(&f.dev(), &f.fid, Some(&mp)).unwrap());
+    s.set_dm_message_hidden(MID, 9).unwrap();
+    f.start();
+    f.until("aborted and forgotten", |f| f.fake.count("abort") == 1 && f.row(&f.fid).is_none()).await;
+    assert_eq!(f.fake.count("delete"), 0);
+}
+
+/// F1 (c): a hide landing right after the placer saw the post bind waits for `placed`, so
+/// it finds a placed row and deletes the blob, never an abort of an upload already whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr2_d_a_hide_racing_placed_deletes_the_whole_blob() {
+    let f = Fix::new(MIB);
+    *f.fake.multipart.lock().unwrap() = Some("0a".repeat(16));
+    let (db, pass) = (f.db.clone(), f.pass.clone());
+    *AFTER_BIND_CHECK.lock().unwrap() = Some(Box::new(move || {
+        std::thread::spawn(move || MessageStore::open(&db, &pass).unwrap().set_dm_message_hidden(MID, 9).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+    }));
+    f.start();
+    let id = f.sealed.sealed.id.hex();
+    f.until("deleted and forgotten", |f| f.fake.count(&format!("delete {id}")) == 1 && f.row(&f.fid).is_none()).await;
+    assert_eq!(f.fake.count("abort"), 0, "an abort of a whole upload deletes nothing: {:?}", f.fake.log.lock().unwrap());
+}
+
+/// F2: the send writes the job before the DM row; a placer run in between waits for the
+/// row instead of dropping the job, and places it once the row is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr2_e_a_job_seen_before_its_dm_row_waits_for_it() {
+    let f = Fix::new(MIB);
+    let (fid, mid) = (format!("{}e", &f.fid[..f.fid.len() - 1]), "fedcba9876543210fedcba9876543210");
+    let s = &f.w.store;
+    let friend = Ident::new(10, 1).master();
+    s.insert_file_metadata(&fid, "a.bin", "bin", "x", f.data.len() as u64, 0, false, None, None, Some(mid), "dm", &friend, &f.master(), true, 1, None, None, None).unwrap();
+    let r = blob_send::blob_ref_for(&f.sealed, &f.node).unwrap();
+    s.set_own_file_blob_job(&NewPlacement {
+        fid: &fid, json: &serde_json::to_string(&r).unwrap(), node_id: &f.node.node_id().unwrap(), idx: f.sealed.sealed.index.as_bytes(),
+        device: &f.dev(), lane: "small", size: f.data.len() as u64, node_only: false, now_ms: off::now(),
+    }).unwrap();
+    let path = super::super::file_transfer::final_file_path(&fid, "bin");
+    super::super::at_rest::write_all(&path, &f.data).unwrap();
+    s.mark_file_complete(&fid, &path.to_string_lossy()).unwrap();
+    f.start();
+    f.until("the job looked and waits", |f| f.row(&fid).is_some_and(|r| r.next_at.is_some())).await;
+    assert_eq!(f.row(&fid).map(|r| r.state), Some("queued".into()), "a job whose row is coming is never dropped");
+    s.insert(&friend, "[file:x]", true, 2, Some("sig"), Some("pk"), Some(mid), None, Some(&fid), Some(2_000), None, RowV4::new(r.pin().as_deref(), None)).unwrap();
+    queued(&f.dev());
+    f.until("placed", |f| f.row(&fid).is_some_and(|r| r.state == PLACED)).await;
+}
+
+/// F2: a small job whose DM row never came is dropped once F13's bound has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr2_f_a_job_whose_dm_row_never_came_is_dropped_after_the_bound() {
+    let f = Fix::new(MIB);
+    let (fid, mid) = (format!("{}e", &f.fid[..f.fid.len() - 1]), "fedcba9876543210fedcba9876543210");
+    let s = &f.w.store;
+    let friend = Ident::new(10, 1).master();
+    s.insert_file_metadata(&fid, "a.bin", "bin", "x", f.data.len() as u64, 0, false, None, None, Some(mid), "dm", &friend, &f.master(), true, 1, None, None, None).unwrap();
+    let r = blob_send::blob_ref_for(&f.sealed, &f.node).unwrap();
+    s.set_own_file_blob_job(&NewPlacement {
+        fid: &fid, json: &serde_json::to_string(&r).unwrap(), node_id: &f.node.node_id().unwrap(), idx: f.sealed.sealed.index.as_bytes(),
+        device: &f.dev(), lane: "small", size: f.data.len() as u64, node_only: false, now_ms: off::now() - UNBOUND_LARGE_MS - 1,
+    }).unwrap();
+    f.start();
+    f.until("dropped", |f| f.row(&fid).is_some_and(|r| r.state == DROPPED)).await;
+    assert_eq!(f.row(&fid).and_then(|r| r.why), Some(WHY_UNBOUND.into()));
+}
+
+/// F2: a large job whose DM row never came, seen by a running placer past F13's bound,
+/// loses its job, files row and copy as F13's start sweep would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr2_g_a_running_placer_drops_a_large_send_whose_row_never_came() {
+    let f = Fix::new(MIB);
+    f.start();
+    f.until("the first post placed", |f| f.state() == Some((PLACED.into(), None))).await;
+    let orphan = "a".repeat(64);
+    let s = &f.w.store;
+    let friend = Ident::new(10, 1).master();
+    s.insert_file_metadata(&orphan, "a.bin", "bin", "x", f.data.len() as u64, 0, false, None, None, Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), "dm", &friend, &f.master(), true, 1, None, None, None).unwrap();
+    // The copy and its path first, as the large send writes them: the placer is already running.
+    let path = super::super::file_transfer::final_file_path(&orphan, "bin");
+    super::super::at_rest::write_all(&path, &f.data).unwrap();
+    s.mark_file_complete(&orphan, &path.to_string_lossy()).unwrap();
+    let r = blob_send::blob_ref_for(&f.sealed, &f.node).unwrap();
+    s.set_own_file_blob_job(&NewPlacement {
+        fid: &orphan, json: &serde_json::to_string(&r).unwrap(), node_id: &f.node.node_id().unwrap(), idx: f.sealed.sealed.index.as_bytes(),
+        device: &f.dev(), lane: "large", size: f.data.len() as u64, node_only: true, now_ms: off::now() - UNBOUND_LARGE_MS - 1,
+    }).unwrap();
+    queued(&f.dev());
+    f.until("dropped", |f| f.row(&orphan).is_some_and(|r| r.state == DROPPED)).await;
+    f.until("copy gone", |_| !path.exists()).await;
+    assert!(f.w.store.get_file_metadata(&orphan).unwrap().is_none(), "its files row went with it");
 }

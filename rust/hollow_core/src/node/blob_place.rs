@@ -66,6 +66,8 @@ const UNBOUND_LARGE_MS: i64 = 10 * 60_000;
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// A job that ended without moving its row waits this long before it is picked again.
 const COOLDOWN_MS: i64 = 5_000;
+/// A job whose post has no DM row yet looks again this soon (the send signs in between).
+const ROW_WAIT_MS: i64 = 2_000;
 /// How long a terminal placement event waits for room in the app's event channel.
 const END_SEND_WAIT: Duration = Duration::from_secs(5);
 /// A body the node cut while a call throttled us is sent again after this; the node is
@@ -354,7 +356,12 @@ pub(crate) fn set_transport(device: &str, t: Option<Arc<dyn PlaceTransport>>) {
 pub(crate) fn reset_for_test() {
     STOPPED.store(false, Ordering::SeqCst);
     devices().lock().unwrap_or_else(|p| p.into_inner()).clear();
+    AFTER_BIND_CHECK.lock().unwrap_or_else(|p| p.into_inner()).take();
 }
+
+/// Runs inside `finish_placed`'s store hop, right after the binding check said yes.
+#[cfg(test)]
+pub(crate) static AFTER_BIND_CHECK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 #[cfg(test)]
 pub(crate) fn park_of_for_test(device: &str, node_id: &str) -> Option<Park> {
@@ -594,13 +601,34 @@ async fn start_cleanup(ctx: &Ctx) {
         if stopped() {
             return;
         }
-        let dev = ctx.device_id.clone();
-        let fid2 = fid.clone();
-        let dropped = ctx.db(move |s| s.drop_unbound_large(&dev, &fid2).is_ok()).await.unwrap_or(false);
-        if dropped && let Some(p) = path {
-            let _ = tokio::task::spawn_blocking(move || super::at_rest::remove(std::path::Path::new(&p))).await;
+        drop_orphan_large(ctx, &fid, path).await;
+    }
+}
+
+/// A large send whose message row never came (F13): its job, files row and copy go.
+async fn drop_orphan_large(ctx: &Ctx, fid: &str, path: Option<String>) {
+    let (dev, fid2) = (ctx.device_id.clone(), fid.to_owned());
+    let dropped = ctx.db(move |s| s.drop_unbound_large(&dev, &fid2).is_ok()).await.unwrap_or(false);
+    if dropped && let Some(p) = path {
+        let _ = tokio::task::spawn_blocking(move || super::at_rest::remove(std::path::Path::new(&p))).await;
+    }
+    hollow_log!("[HOLLOW-NODE] {fid}: a large send that never reached its message was dropped");
+}
+
+/// A job whose post does not bind. The send writes the job before the DM row (signing
+/// comes between), so a post with no row yet waits for it, up to F13's bound; any other
+/// unbound post is dropped for good.
+async fn unbound(ctx: &Ctx, row: &PlacementRow) {
+    let fid = row.fid.clone();
+    let rowless = ctx.db(move |s| s.awaiting_dm_row(&fid)).await.flatten();
+    let now = super::types::now_ms();
+    match rowless {
+        Some(_) if now.saturating_sub(row.queued_at) <= UNBOUND_LARGE_MS => {
+            let (dev, fid) = (ctx.device_id.clone(), row.fid.clone());
+            let _ = ctx.db(move |s| s.placement_wait_for_row(&dev, &fid, now.saturating_add(ROW_WAIT_MS))).await;
         }
-        hollow_log!("[HOLLOW-NODE] {fid}: a large send that never reached its message was dropped");
+        Some(path) if row.lane == "large" => drop_orphan_large(ctx, &row.fid, path).await,
+        _ => ctx.set(row, DROPPED, Some(WHY_UNBOUND), None).await,
     }
 }
 
@@ -839,8 +867,7 @@ async fn place_one(ctx: &Ctx, row: &PlacementRow, lane: &'static str, cancel: Ar
     };
     // The ref names the key; the row names only the index (C1).
     let Some(r) = bound else {
-        ctx.set(row, DROPPED, Some(WHY_UNBOUND), None).await;
-        return;
+        return unbound(ctx, row).await;
     };
     let material = (BlobId::parse(&r.id), BlobKey::parse(&r.key), NoncePrefix::parse(&r.nonce));
     let (Ok(id), Ok(key), Ok(prefix)) = material else {
@@ -945,41 +972,57 @@ async fn place_one(ctx: &Ctx, row: &PlacementRow, lane: &'static str, cancel: Ar
 /// deleted again only for a post deleted for everyone meanwhile; a prune, an expiry or a
 /// stripped ref keeps it there (R-SN-32), and the job ends with no row.
 async fn finish_placed(ctx: &Ctx, row: &PlacementRow, target: &NodeTarget, id: &BlobId) {
-    // The check and the tombstone are one store hop, retried while the store cannot answer:
-    // a hide's own tombstone may only abort an upload that has already landed whole.
-    let mut binds = None;
+    // The check and its outcome are one write transaction, retried while the store cannot
+    // answer: a hide landing between a "binds" and `placed` would find an open upload and
+    // queue an abort for a blob that is already whole.
+    let mut landed = None;
     for attempt in 1..=FINISH_TRIES {
         let (master, dev, fid, node_id, blob) = (ctx.master.clone(), ctx.device_id.clone(), row.fid.clone(), row.node_id.clone(), id.hex());
-        binds = ctx
+        landed = ctx
             .db(move |s| {
-                if super::blob_ref::bound_blob(s, &master, &fid).is_some() {
-                    return Some(true);
-                }
-                match s.landed_blob_goes(&dev, &fid) {
-                    Ok(true) => s.placement_add_tombstone(&dev, &fid, &node_id, &blob, super::types::now_ms()).then_some(false),
-                    Ok(false) => Some(false),
-                    Err(_) => None,
-                }
+                s.placement_tx(|s| {
+                    if super::blob_ref::bound_blob(s, &master, &fid).is_some() {
+                        #[cfg(test)]
+                        if let Some(hook) = AFTER_BIND_CHECK.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                            hook();
+                        }
+                        let set = PlacementSet { state: PLACED, why: None, next_at: None };
+                        return s.placement_set(&dev, &fid, &set, super::types::now_ms()).map(Landed::Placed);
+                    }
+                    if s.landed_blob_goes(&dev, &fid)? && !s.placement_add_tombstone(&dev, &fid, &node_id, &blob, super::types::now_ms()) {
+                        return Err("tombstone".into());
+                    }
+                    Ok(Landed::Unbound)
+                })
+                .ok()
             })
             .await
             .flatten();
-        if binds.is_some() || stopped() {
+        if landed.is_some() || stopped() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
     }
-    if binds == Some(true) {
-        ctx.set(row, PLACED, None, None).await;
-        with(&ctx.device_id, |d| {
-            if let Some(n) = target.addr.node_id() {
-                d.parks.remove(&n);
+    match landed {
+        Some(Landed::Placed(moved)) => {
+            if moved {
+                ctx.emit_end(row, PLACED, None, row.size).await;
             }
-        });
-        return;
+            with(&ctx.device_id, |d| {
+                if let Some(n) = target.addr.node_id() {
+                    d.parks.remove(&n);
+                }
+            });
+        }
+        Some(Landed::Unbound) => {}
+        None => hollow_log!("[HOLLOW-STORAGE] a landed blob's placement could not be settled; its row stays for the next start"),
     }
-    if binds.is_none() {
-        hollow_log!("[HOLLOW-STORAGE] a landed blob's placement could not be settled; its row stays for the next start");
-    }
+}
+
+/// What `finish_placed`'s store hop decided; `Placed` says whether the row moved.
+enum Landed {
+    Placed(bool),
+    Unbound,
 }
 
 /// Store hops `finish_placed` tries before it leaves a landed blob's row as it was.
@@ -1213,7 +1256,12 @@ async fn tombstone_one(ctx: &Ctx, queued: &PlacementRow) {
     };
     let w = ctx.writer(digest);
     let res = match (row.kind.as_str(), row.mp_json.as_deref().and_then(mp_from_json)) {
-        ("abort", Some(mp)) => transport.abort(&target, &w, &id, &mp.upload).await,
+        ("abort", Some(mp)) => match transport.abort(&target, &w, &id, &mp.upload).await {
+            // No such upload: it may have committed whole (a lost completion answer, a stop
+            // before `placed`), so the blob itself goes too before the tombstone is forgotten.
+            Ok(false) => transport.delete(&target, &w, &id).await,
+            other => other,
+        },
         _ => transport.delete(&target, &w, &id).await,
     };
     match res {
