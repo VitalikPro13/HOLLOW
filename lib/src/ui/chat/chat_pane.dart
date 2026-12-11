@@ -563,7 +563,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         current: _staged,
         incoming: incoming,
         dmPeerId: widget.peerId,
-        friendName: displayNameFor(ref.read(profileProvider), widget.peerId));
+        friendName: displayNameFor(ref.read(profileProvider), widget.peerId),
+        offerNode: offerNodeFrom(ref, widget.peerId));
     if (!mounted || accepted.isEmpty) return;
     setState(() => _staged = appendStaged(_staged, accepted));
     _focusNode.requestFocus();

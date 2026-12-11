@@ -238,4 +238,59 @@ void main() {
     final src = File('lib/src/ui/chat/staged_attachments.dart').readAsStringSync();
     expect(src, contains("if (routes[i].friend == 'node') large[i]"));
   });
+
+  // S9 FINDING C: the not-offered toast carries Offer when the composer can
+  // offer; no other reason ever does.
+  group('S9 Offer on the not-offered toast', () {
+    Future<List<StagedAttachment>> admitWith(WidgetTester tester,
+        Future<void> Function()? offerNode) async {
+      final out = await tester.runAsync(() => admitStagedAttachments(host,
+          current: const [],
+          incoming: const [big],
+          dmPeerId: 'friend',
+          friendName: 'Ada',
+          offerNode: offerNode));
+      await tester.pump();
+      return out!;
+    }
+
+    Future<void> clear(WidgetTester tester) async {
+      await tester.pump(const Duration(seconds: 12));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('Offer offers the node and says what happens next',
+        (tester) async {
+      await pumpHost(tester);
+      api.answer = [_route('refused', why: 'not_offered')];
+      var offered = 0;
+      final out = await admitWith(tester, () async => offered++);
+      expect(out, isEmpty, reason: 'the file is still not sent');
+      expect(find.text(kNodeOfferAction), findsOneWidget);
+      await tester.tap(find.text(kNodeOfferAction));
+      await tester.pump();
+      await tester.pump();
+      expect(offered, 1);
+      expect(find.text(nodeOfferedNotice('Ada')), findsOneWidget);
+      await clear(tester);
+    });
+
+    for (final why in ['declined', 'home_only', 'node_down']) {
+      testWidgets('no Offer for $why', (tester) async {
+        await pumpHost(tester);
+        api.answer = [_route('refused', why: why)];
+        await admitWith(tester, () async {});
+        expect(find.text(kNodeOfferAction), findsNothing);
+        await clear(tester);
+      });
+    }
+
+    testWidgets('no Offer when the composer cannot offer', (tester) async {
+      await pumpHost(tester);
+      api.answer = [_route('refused', why: 'not_offered')];
+      await admitWith(tester, null);
+      expect(find.text(kNodeOfferAction), findsNothing);
+      await clear(tester);
+    });
+  });
 }

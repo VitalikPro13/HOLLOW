@@ -1,3 +1,4 @@
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/models/storage_node_view.dart';
 
 /// Every word the storage node screens say, in one place so the surfaces never
@@ -212,6 +213,8 @@ const kNodeForeignDismiss = 'Dismiss';
 const kNodeLinkSection = 'Storage node';
 String nodeTheirNode(String name) => "$name's node";
 const kNodeStopOffering = 'Stop offering';
+const kNodeOffer = kNodeOfferAction;
+String nodeNotOfferedLine(String name) => 'Not offered to $name.';
 const kNodeStopUsing = 'Stop using';
 const kNodeUseIt = 'Use it';
 

@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/models/storage_node_view.dart';
@@ -26,6 +27,7 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
 import 'package:hollow/src/ui/chat/message_text_parser.dart' show debugTouchFormOverride;
+import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart';
@@ -904,4 +906,44 @@ void main() {
     await capture(t, 's9_home_settings_phone320_dark');
     await finish(t);
   }, variant: _phone);
+
+  // -- S9 FINDING C: Offer for a friend our node is not offered to --
+
+  final leftOut = _nodeOverrides(
+      own: _own(OwnNodeHealth.ok),
+      sharing: const NodeSharingView(mode: 'all', leftOut: [_maya]),
+      link: const NodeLinkView(ourHost: 'node.vitalii.example'));
+
+  void toast(WidgetTester t) => HollowToast.show(
+        t.element(find.byType(Scaffold).first),
+        largeFileRefusedNotice(
+            fileName: 'trailer_cut_v4.zip', why: 'not_offered', friendName: 'Maya'),
+        duration: const Duration(seconds: 30),
+        actionLabel: kNodeOfferAction,
+        onAction: () {},
+      );
+
+  for (final light in [false, true]) {
+    testWidgets('s9 offer row and toast desktop, ${theme(light)}', (t) async {
+      await dmDesktop(t, light: light, overrides: leftOut);
+      await capture(t, 's9_offer_row_desktop_${theme(light)}');
+      toast(t);
+      await settle(t);
+      await capture(t, 's9_offer_toast_desktop_${theme(light)}');
+      HollowToast.dismissCurrent();
+      await finish(t);
+    }, variant: _desktop);
+
+    testWidgets('s9 offer row and toast phone, ${theme(light)}', (t) async {
+      await dmPhone(t, light: light, overrides: leftOut);
+      toast(t);
+      await settle(t);
+      await capture(t, 's9_offer_toast_phone_${theme(light)}');
+      HollowToast.dismissCurrent();
+      await t.tap(find.bySemanticsLabel(RegExp('^Profile of Maya')));
+      await settle(t);
+      await capture(t, 's9_offer_row_phone_${theme(light)}');
+      await finish(t);
+    }, variant: _phone);
+  }
 }

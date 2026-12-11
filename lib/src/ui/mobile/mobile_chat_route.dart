@@ -1246,6 +1246,9 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       friendName: widget.isDm && widget.peerId != null
           ? displayNameFor(ref.read(profileProvider), widget.peerId!)
           : '',
+      offerNode: widget.isDm && widget.peerId != null
+          ? offerNodeFrom(ref, widget.peerId!)
+          : null,
     );
     if (!mounted || accepted.isEmpty) return;
     setState(() => _staged = appendStaged(_staged, accepted));

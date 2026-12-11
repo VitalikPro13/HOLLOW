@@ -68,6 +68,16 @@ class NodeLinkWarningDot extends ConsumerWidget {
 String _nameOf(WidgetRef ref, String master) => displayNameForPeer(
     ref.watch(profileProvider.select((p) => p[master])), master);
 
+/// The Offer a DM composer's refused large file carries: null unless our node
+/// may go to the DM's friend ([nodeOfferableProvider]).
+Future<void> Function()? offerNodeFrom(WidgetRef ref, String peerId) {
+  final master = ref.read(deviceLinkProvider).identityOf(peerId);
+  if (!ref.read(nodeOfferableProvider(master))) return null;
+  return () => ref
+      .read(nodeActionsProvider)
+      .offerTo(ref.read(nodeSharingProvider), master);
+}
+
 /// The node-link actions.
 class _LinkActions {
   final WidgetRef ref;
@@ -102,6 +112,11 @@ class _LinkActions {
             leftOut: sharing.leftOut);
       });
 
+  /// Our node goes to this friend too ([NodeActions.offerTo]).
+  Future<void> offer() => _run(() => ref
+      .read(nodeActionsProvider)
+      .offerTo(ref.read(nodeSharingProvider), master));
+
   /// A signed decline (Q9), or the accept that undoes one.
   Future<void> answer(bool accept) =>
       _run(() => ref.read(nodeActionsProvider).answerOffer(master, accept));
@@ -122,6 +137,13 @@ class NodeLinkSummary extends ConsumerWidget {
     final name = _nameOf(ref, master);
     final act = _LinkActions(ref, context, master);
     final rows = <Widget>[
+      if (!v.weOffer && ref.watch(nodeOfferableProvider(master)))
+        _LinkRow(
+          title: kNodeYourNode,
+          line: NodeLine(nodeNotOfferedLine(name), NodeTone.neutral),
+          touch: touch,
+          actions: [(kNodeOffer, act.offer, true)],
+        ),
       if (v.weOffer)
         _LinkRow(
           title: kNodeYourNode,

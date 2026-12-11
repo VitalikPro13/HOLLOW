@@ -4,6 +4,7 @@ import 'package:hollow/src/core/models/call_record.dart';
 import 'package:hollow/src/core/models/storage_node_view.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/call_records_provider.dart';
+import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 
 /// Bumped by every storage node event and action, so each read below runs
@@ -84,10 +85,33 @@ final nodeForeignOfferProvider = Provider.family<bool, String>((ref, master) {
       false;
 });
 
+/// Whether the choice of who may use our node keeps [master] out, so an Offer
+/// would let them in: left out under "All friends", not picked under "Picked
+/// friends". Never under "Nobody": offering one friend there would bring back
+/// every friend that choice keeps picked.
+bool nodeCanOfferTo(NodeSharingView sharing, String master) =>
+    switch (sharing.mode) {
+      'all' => sharing.leftOut.contains(master),
+      'picked' => !sharing.picks.contains(master),
+      _ => false,
+    };
+
+/// We have a node, the friend (MASTER id) is an accepted, unblocked friend we
+/// do not offer it to, and the choice keeps them out ([nodeCanOfferTo]): their
+/// profile and a refused large file offer it.
+final nodeOfferableProvider = Provider.family<bool, String>((ref, master) {
+  if (ref.watch(ownNodeViewProvider) == null) return false;
+  if (ref.watch(friendsProvider)[master]?.status != 'accepted') return false;
+  if (ref.watch(peerBlockedProvider(master))) return false;
+  if (ref.watch(nodeLinkViewProvider(master))?.weOffer ?? true) return false;
+  return nodeCanOfferTo(ref.watch(nodeSharingProvider), master);
+});
+
 /// Whether the DM with a friend (MASTER id) shows its node link: a section in
 /// the profile panel (phone: the profile sheet).
-final nodeLinkShownProvider = Provider.family<bool, String>(
-    (ref, master) => !(ref.watch(nodeLinkViewProvider(master))?.isEmpty ?? true));
+final nodeLinkShownProvider = Provider.family<bool, String>((ref, master) =>
+    !(ref.watch(nodeLinkViewProvider(master))?.isEmpty ?? true) ||
+    ref.watch(nodeOfferableProvider(master)));
 
 /// What the DM with a friend places between its messages by time: the calls,
 /// and that friend's node offer as a Hollow note.
@@ -139,6 +163,17 @@ class NodeActions {
           {required List<String> picks, required List<String> leftOut}) =>
       _then(node_api.storageNodeSetGrants(
           mode: mode, picks: picks, leftOut: leftOut));
+
+  /// Our node goes to [master] too, every other friend's place kept: off the
+  /// left-out list under "All friends", onto the picks under "Picked friends".
+  Future<void> offerTo(NodeSharingView sharing, String master) =>
+      sharing.mode == 'all'
+          ? setGrants('all',
+              picks: sharing.picks,
+              leftOut: [...sharing.leftOut]..remove(master))
+          : setGrants('picked',
+              picks: {...sharing.picks, master}.toList()..sort(),
+              leftOut: sharing.leftOut);
 
   Future<void> setOfferDefault(String value) =>
       _then(node_api.storageNodeSetOfferDefault(value: value));

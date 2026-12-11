@@ -74,6 +74,14 @@ String largeFileRefusedNotice({
   return fileTooLargeNotice(fileName);
 }
 
+/// The action on the `not_offered` refusal: offers our node to that friend.
+const kNodeOfferAction = 'Offer';
+
+/// After that Offer: the file still waits for the friend's accept.
+String nodeOfferedNotice(String friendName) =>
+    'You offered ${friendName.isEmpty ? 'them' : friendName} your storage '
+    'node. Send the file again once they accept.';
+
 /// Why a photo or raw over [limitBytes] (Rust's bound when it names one) is
 /// not sent through the node. It names only those kinds: a video or a movie of
 /// sound of any size is cleaned.

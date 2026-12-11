@@ -67,6 +67,9 @@ class StagedAttachment {
 /// messages ([dmPeerId], never a channel): Rust's route says which large files
 /// it takes, and every other one is left out with the reason ([friendName]
 /// names that peer). With no answer from Rust every large file is left out.
+/// A file left out because that friend was never offered our node gets an
+/// Offer on its toast when [offerNode] is given (the friend's choice lets
+/// them in, `nodeOfferableProvider`).
 Future<List<StagedAttachment>> admitStagedAttachments(
   BuildContext context, {
   required List<StagedAttachment> current,
@@ -74,6 +77,7 @@ Future<List<StagedAttachment>> admitStagedAttachments(
   bool mediaOnly = false,
   String? dmPeerId,
   String friendName = '',
+  Future<void> Function()? offerNode,
 }) async {
   var accepted = incoming;
   if (mediaOnly) {
@@ -114,6 +118,9 @@ Future<List<StagedAttachment>> admitStagedAttachments(
     ];
     if (refused.isNotEmpty && context.mounted) {
       final (file, route) = refused.first;
+      final offer = refused.length == 1 && route?.why == 'not_offered'
+          ? offerNode
+          : null;
       HollowToast.show(
         context,
         refused.length == 1
@@ -127,7 +134,11 @@ Future<List<StagedAttachment>> admitStagedAttachments(
                 ? nodeFilesRefusedNotice(refused.length)
                 : filesTooLargeNotice(refused.length),
         type: HollowToastType.info,
-        duration: const Duration(seconds: 5),
+        duration: Duration(seconds: offer == null ? 5 : 8),
+        actionLabel: kNodeOfferAction,
+        onAction: offer == null
+            ? null
+            : () => _offerNode(context, offer, friendName),
       );
     }
   }
@@ -143,6 +154,21 @@ Future<List<StagedAttachment>> admitStagedAttachments(
     accepted = accepted.take(room < 0 ? 0 : room).toList();
   }
   return accepted;
+}
+
+Future<void> _offerNode(BuildContext context,
+    Future<void> Function() offer, String friendName) async {
+  try {
+    await offer();
+    if (context.mounted) {
+      HollowToast.show(context, nodeOfferedNotice(friendName),
+          type: HollowToastType.success, duration: const Duration(seconds: 5));
+    }
+  } catch (e) {
+    if (context.mounted) {
+      HollowToast.show(context, friendlyError(e), type: HollowToastType.error);
+    }
+  }
 }
 
 /// Whether [routes] show a storage node of ours: then a count of refused files
