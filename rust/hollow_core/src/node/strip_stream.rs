@@ -3601,6 +3601,10 @@ mod tests {
         key_left[blank..blank + model.len()].copy_from_slice(model);
         crate::node::at_rest::write_all(&copy, &key_left).unwrap();
         assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "a capture key left");
+        // Cut short in its samples while it still holds a recorder's key list: the strip
+        // refuses such a source, so such a copy is no clean one.
+        crate::node::at_rest::write_all(&copy, &song[..song.len() - 5]).unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "cut short with a key list");
         crate::node::at_rest::write_all(&copy, b"not a recording at all").unwrap();
         assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "no longer sound");
         let mut broken = song;
