@@ -104,6 +104,16 @@ Gates and tests: `security_write_gates.md` section 104 (the streaming strip it c
 - A dropped row of a node-only post shows string 9 with no action (no Try again: a dropped job never resumes); a placed row stays (its index dropped after 90 days) while its card does, for later deletions, and the health probe samples only placed rows.
 - Harness upload tests are Unix-only (a real in-process `hollow-blobd`, `node/blobd_fixture.rs`); claims need a phrase-rooted roster (`roster_book::recover`, as `s7_pair` does). The placer starts on `storage_nodes::tick` (30 s), so harness waits are long.
 
+## Storage node screens (0.16, track S8)
+
+Gates and tests: `security_write_gates.md` section 100 (connect, health reads), section 99 (the foreign offer alert). Traps:
+- A node key becomes ours ONLY through `NodeConnectDialog` -> `storage_node_probe` -> the compare step -> `storage_node_connect(endpoint, node_id, token)`, with the node id the probe returned and the dialog showed. Never pass an id from anywhere else (the health book, a typed value), never call connect without the compare step on screen, and never follow a changed key on its own: the key-changed status opens the same dialog, which shows both fingerprints. Rust refuses any other id (`node_connect::compared`), so a Dart slip fails closed, but the Dart tests (`storage_node_ui_test` "first trust") pin the UI half too.
+- The fingerprint is Rust's (`OwnNodeFfi.fingerprint`, `NodeProbeFfi.fingerprint`, `hbp_auth::node_fingerprint`), never re-spelled in Dart.
+- Views come only from `storage_node_provider.dart` (sync FFI reads, null on failure); events and actions bump `storageNodeRevisionProvider` and every view re-reads. The settings page re-reads every 30 s while open (a `Timer`, never a ticker).
+- "Can this device reach a friend's node" is what the last real download left in `hbp_client`'s health book. Never add a probe of a friend's node for the UI (R-SN-31: no background contact, no IP exposure).
+- A friend's offer is a `DmTimelineMark` (`NodeOfferView`) placed by `dmTimelineMarksProvider` beside the call lines, drawn by `dmTimelineMarkRow` as a `HollowNoteRow` (Hollow mark, the name Hollow, no profile). A new kind of timeline note implements `DmTimelineMark` and joins that switch; never a floating card or a fake message row. A blocked person's offer is not shown and never notifies.
+- The node link sits FIRST in the DM profile panel and in the phone profile sheet's `aboveAbout` slot, so a long About never buries it; its problem state is the `NodeLinkWarningDot` on the profile button (desktop, panel closed) or the phone header avatar, plus `kNodeLinkProblemLabel` on that control's label.
+
 ## File transfer mechanics
 
 - A pushed SERVER-CHANNEL file registers its stream only for a channel ON SCREEN on this

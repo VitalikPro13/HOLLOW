@@ -6,10 +6,6 @@ import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/call_records_provider.dart';
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 
-/// The storage node screens show only once their wiring lands (S8 phase 2);
-/// until then every surface below draws nothing.
-final storageNodeUiProvider = Provider<bool>((_) => false);
-
 /// Bumped by every storage node event and action, so each read below runs
 /// again: the reads are cheap sync FFI over the store and the client's RAM.
 final storageNodeRevisionProvider = StateProvider<int>((_) => 0);
@@ -76,9 +72,8 @@ final nodeForeignOfferProvider = Provider.family<bool, String>((ref, master) {
 
 /// Whether the DM with a friend (MASTER id) shows its node link: a section in
 /// the profile panel (phone: the profile sheet).
-final nodeLinkShownProvider = Provider.family<bool, String>((ref, master) =>
-    ref.watch(storageNodeUiProvider) &&
-    !(ref.watch(nodeLinkViewProvider(master))?.isEmpty ?? true));
+final nodeLinkShownProvider = Provider.family<bool, String>(
+    (ref, master) => !(ref.watch(nodeLinkViewProvider(master))?.isEmpty ?? true));
 
 /// What the DM with a friend places between its messages by time: the calls,
 /// and that friend's node offer as a Hollow note.
@@ -86,10 +81,9 @@ final dmTimelineMarksProvider =
     Provider.family<List<DmTimelineMark>, String>((ref, master) {
   final calls = ref.watch(dmCallRecordsProvider(master));
   // A blocked person's offer is their words too (Apple 1.2).
-  final offer = ref.watch(storageNodeUiProvider) &&
-          !ref.watch(peerBlockedProvider(master))
-      ? ref.watch(nodeOfferViewProvider(master))
-      : null;
+  final offer = ref.watch(peerBlockedProvider(master))
+      ? null
+      : ref.watch(nodeOfferViewProvider(master));
   if (offer == null) return calls;
   return [...calls, offer]..sort((a, b) => a.placedAt.compareTo(b.placedAt));
 });

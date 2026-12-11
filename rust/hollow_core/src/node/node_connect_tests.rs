@@ -143,3 +143,32 @@ fn s8_the_probe_book_is_bounded() {
     }
     assert!(probes().lock().unwrap().len() <= PROBE_CAP);
 }
+
+/// A node that answers our roster read with another identity's roster is not ours.
+struct ServesOther(FakeNodes, String);
+
+impl NodeTransport for ServesOther {
+    fn send(&self, req: storage_nodes::NodeRequest) -> storage_nodes::NodeFuture<'_> {
+        if req.method == "GET" && req.path == "/admin/roster" {
+            let body = self.1.clone().into_bytes();
+            return Box::pin(async move { Ok(storage_nodes::NodeReply { status: 200, headers: Vec::new(), body }) });
+        }
+        self.0.send(req)
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn s8_a_node_serving_another_identitys_roster_is_not_ours() {
+    let _g = guard();
+    let other = Ident::new(82, 1);
+    let w = world(Ident::new(85, 1), &[&other]);
+    let roster = crate::node::roster_book::load(&w.store, &w.me.master()).unwrap();
+    let fake = FakeNodes::default();
+    let node = fake.add("https://liar.s8.example.com/", 88, 0);
+    crate::node::storage_nodes::claim(&fake, &other.d[0], &node.endpoint, &token(88), &other.roster()).await.unwrap();
+    let nodes = ServesOther(fake, serde_json::to_string(&other.roster()).unwrap());
+    probe(&nodes, &node.endpoint, now()).await.unwrap();
+    let got = connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id_of(&node), "", now()).await;
+    assert_eq!(got, Err(ConnectRefused::NotOurs));
+}

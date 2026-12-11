@@ -258,7 +258,7 @@
               "text": "Drag a file into the chat, or use the attach button, to send it. Images show inline. Other files arrive as attachments the other person can download."
             },
             {
-              "text": "Files transfer peer-to-peer and encrypted, the same as your messages. Hollow sends files up to 34 MB."
+              "text": "Files transfer peer-to-peer and encrypted, the same as your messages. Hollow sends files up to 34 MB. In a direct message a larger file can go through your own storage node (see Your own storage node)."
             }
           ]
         }
@@ -366,6 +366,27 @@
             },
             {
               "text": "The practical upshot: your shared files are spread across the people in a space rather than sitting on a company hard drive. You can see your storage situation in the Storage Dashboard of each server if you're curious about what's being kept."
+            }
+          ]
+        },
+        {
+          "id": "5.5",
+          "title": "Your own storage node",
+          "sections": [
+            {
+              "text": "A storage node is a computer you run, at home or rented, with hollow-blobd on it. It keeps copies of the files you send in direct messages, so your other devices and the friends you choose can get them while your phone or computer is off. It also lets you send direct message files larger than 34 MB."
+            },
+            {
+              "text": "To connect one, open Settings, then Storage node, on a computer. First run hollow-blobd setup-token on the node computer. It prints a setup token and the node's fingerprint. Hollow reads the fingerprint from the node itself and shows it to you. Connect only if the two match."
+            },
+            {
+              "text": "If the node later answers with a different key, Hollow stops using it and says so. Reinstalled it yourself? Compare the new fingerprint with what hollow-blobd node-key prints, then trust the new key. If you didn't, someone else may be answering at that address, so leave it."
+            },
+            {
+              "text": "In Settings, Security, Privacy you choose which friends may use your node: nobody, all friends or the friends you pick. Each of them gets an offer in your conversation and decides. Offers from friends work the same way, and Hollow can ask you each time, accept them all or turn them all down. Whoever runs a node sees the IP address of anyone who downloads from it."
+            },
+            {
+              "text": "A friend's profile shows whether the node link between you works. Hollow learns that only from real downloads and from what your friend's app reports, and never checks a friend's node in the background."
             }
           ]
         },

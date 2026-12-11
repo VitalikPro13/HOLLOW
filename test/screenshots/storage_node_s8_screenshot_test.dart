@@ -267,6 +267,16 @@ const _troubled = NodeLinkView(
   theirHost: 'files.maya.example',
 );
 
+const _offered = NodeLinkView(
+  weOffer: true,
+  theyAccepted: true,
+  theyOffer: true,
+  theirFriendOk: true,
+  ourNodeOk: true,
+  ourHost: 'node.vitalii.example',
+  theirHost: 'files.maya.example',
+);
+
 const _pending = NodeLinkView(
   weOffer: true,
   theyAccepted: null,
@@ -291,7 +301,6 @@ List<Override> _nodeOverrides({
       friendsProvider.overrideWith(_Friends.new),
       chatProvider.overrideWith(() => _Chat(files)),
       fileTransferProvider.overrideWith(_Transfers.new),
-      storageNodeUiProvider.overrideWithValue(true),
       ownNodeViewProvider.overrideWithValue(own),
       nodeSharingProvider.overrideWithValue(sharing),
       nodeLinkViewProvider.overrideWith((_, m) => m == _maya ? link : null),
@@ -661,6 +670,32 @@ void main() {
       await finish(t);
     }, variant: _phone);
   }
+
+  // Before|after pairs: with no node data every new surface draws nothing,
+  // which is the DM as it was before S8.
+  testWidgets('before|after, DM desktop', (t) async {
+    await dmDesktop(t, overrides: _nodeOverrides());
+    await capture(t, 'pair_dm_desktop_before');
+    await finish(t);
+    await dmDesktop(t, overrides: _nodeOverrides(link: _offered, offer: offer));
+    await capture(t, 'pair_dm_desktop_after');
+    await finish(t);
+  }, variant: _desktop);
+
+  testWidgets('before|after, phone header and profile sheet', (t) async {
+    await dmPhone(t, overrides: _nodeOverrides());
+    await capture(t, 'pair_phone_header_before');
+    await t.tap(find.bySemanticsLabel(RegExp('^Profile of Maya')));
+    await settle(t);
+    await capture(t, 'pair_phone_sheet_before');
+    await finish(t);
+    await dmPhone(t, overrides: _nodeOverrides(link: _troubled));
+    await capture(t, 'pair_phone_header_after');
+    await t.tap(find.bySemanticsLabel(RegExp('^Profile of Maya')));
+    await settle(t);
+    await capture(t, 'pair_phone_sheet_after');
+    await finish(t);
+  }, variant: _phone);
 
   testWidgets('foreign offer alert desktop', (t) async {
     await dmDesktop(t, overrides: _nodeOverrides(foreign: true));

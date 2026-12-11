@@ -36,7 +36,6 @@ class StorageNodePrivacyRows extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    if (!ref.watch(storageNodeUiProvider)) return const SizedBox.shrink();
     final sharing = ref.watch(nodeSharingProvider);
     final hasNode = ref.watch(ownNodeViewProvider) != null;
     final actions = ref.read(nodeActionsProvider);

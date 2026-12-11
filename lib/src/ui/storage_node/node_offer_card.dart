@@ -135,7 +135,6 @@ class NodeForeignOfferNotice extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    if (!ref.watch(storageNodeUiProvider)) return const SizedBox.shrink();
     final master = ref.watch(deviceLinkProvider).identityOf(peerId);
     if (!ref.watch(nodeForeignOfferProvider(master))) {
       return const SizedBox.shrink();

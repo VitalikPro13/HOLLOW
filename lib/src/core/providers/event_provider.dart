@@ -2080,9 +2080,7 @@ class EventStreamNotifier extends Notifier<bool> {
   /// mute, App Lock and the OS surfaces included), unless their chat is in
   /// front of the person, where the note itself shows.
   void _notifyNodeOffer(String owner) {
-    if (!ref.read(storageNodeUiProvider) || ref.read(peerBlockedProvider(owner))) {
-      return;
-    }
+    if (ref.read(peerBlockedProvider(owner))) return;
     final windowVisible = ref.read(windowVisibleProvider);
     final appActive = (Platform.isAndroid || Platform.isIOS)
         ? !ref.read(appLifecycleProvider).isBackground

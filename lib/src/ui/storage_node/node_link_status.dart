@@ -172,35 +172,36 @@ class _LinkRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
     final action = this.action;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    // The action sits on the title's line, so the status runs the full width
+    // of a narrow panel.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
+        Row(
+          children: [
+            Expanded(
+              child: Text(
                 title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: (touch ? HollowTypography.bodyTouch : HollowTypography.label)
                     .copyWith(color: hollow.textPrimary),
               ),
-              const SizedBox(height: HollowSpacing.xxs),
-              NodeStatusLine(line.text, line.tone, touch: touch),
+            ),
+            if (action != null) ...[
+              const SizedBox(width: HollowSpacing.sm),
+              HollowButton.ghost(
+                compact: !touch,
+                touch: touch,
+                onPressed: action.$2,
+                child: Text(action.$1),
+              ),
             ],
-          ),
+          ],
         ),
-        if (action != null) ...[
-          const SizedBox(width: HollowSpacing.sm),
-          HollowButton.ghost(
-            compact: !touch,
-            touch: touch,
-            onPressed: action.$2,
-            child: Text(action.$1),
-          ),
-        ],
+        const SizedBox(height: HollowSpacing.xxs),
+        NodeStatusLine(line.text, line.tone, touch: touch),
       ],
     );
   }

@@ -8,11 +8,11 @@ import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
-import 'package:hollow/src/ui/settings/settings_catalog.dart';
+import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/ui/settings/settings_place.dart';
 import 'package:hollow/src/ui/storage_node/node_link_status.dart';
 import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
-import 'package:hollow/src/ui/storage_node/storage_node_privacy.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_settings.dart';
 
 import 'helpers/test_app.dart';
@@ -78,10 +78,7 @@ node_api.OwnNodeHealthFfi _health({
     );
 
 Widget _host(Widget child, List<Override> overrides) => ProviderScope(
-      overrides: hollowTestOverrides(extra: [
-        storageNodeUiProvider.overrideWithValue(true),
-        ...overrides,
-      ]),
+      overrides: hollowTestOverrides(extra: overrides),
       child: MaterialApp(
         theme: HollowThemeData.dark(),
         home: Scaffold(body: child),
@@ -253,13 +250,13 @@ void main() {
     }
   });
 
-  test('the storage node page stays out of Settings until it is wired', () {
+  test('Settings search finds the storage node rows', () {
+    final hits = settingsSearchHits('blobd', AgeGateMode.desktop);
+    expect(hits.map((h) => h.category), contains(SettingsCategory.storageNode));
     expect(
-        settingsCategoryShown(SettingsCategory.storageNode, storageNode: false),
-        isFalse);
-    expect(
-        settingsCategoryShown(SettingsCategory.storageNode, storageNode: true),
-        isTrue);
+        settingsSearchHits('storage node', AgeGateMode.desktop)
+            .map((h) => h.category),
+        containsAll([SettingsCategory.storageNode, SettingsCategory.security]));
   });
 
   group('first trust of a node key (Q12), the Dart half', () {
@@ -390,25 +387,18 @@ void main() {
     expect(find.byKey(const ValueKey('node-link-warning-dot')), findsOneWidget);
   });
 
-  testWidgets('with the switch off, no node surface draws, whatever it holds',
+  testWidgets('no link and no alert: those surfaces draw nothing',
       (tester) async {
-    await tester.pumpWidget(ProviderScope(
-      overrides: [
-        nodeLinkViewProvider.overrideWith((_, _) => const NodeLinkView(
-            weOffer: true, theyAccepted: true, theirFriendOk: false)),
-        nodeForeignOfferProvider.overrideWith((_, _) => true),
-      ],
-      child: MaterialApp(
-        theme: HollowThemeData.dark(),
-        home: const Scaffold(
-          body: Column(children: [
-            NodeForeignOfferNotice(peerId: 'maya'),
-            StorageNodePrivacyRows(),
-            NodeLinkWarningDot(peerId: 'maya', child: SizedBox()),
-          ]),
-        ),
-      ),
-    ));
+    await tester.pumpWidget(_host(
+        const Column(children: [
+          NodeForeignOfferNotice(peerId: 'maya'),
+          NodeLinkWarningDot(peerId: 'maya', child: SizedBox()),
+          NodeLinkSummary(peerId: 'maya'),
+        ]),
+        [
+          nodeLinkViewProvider.overrideWith((_, _) => null),
+          nodeForeignOfferProvider.overrideWith((_, _) => false),
+        ]));
     expect(find.byType(Text), findsNothing);
     expect(find.byKey(const ValueKey('node-link-warning-dot')), findsNothing);
   });
