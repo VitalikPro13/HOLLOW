@@ -47,19 +47,26 @@ fn reached(hole: &DmHole, top: i64) -> Option<f64> {
 /// `fresh` = `holes` was read from the store this tick (only then may a line end).
 pub(crate) fn steps(db_path: &str, holes: &[DmHole], flushed: &[(String, u32)], asked: &[String], fresh: bool, now: Instant) -> Vec<NetworkEvent> {
     let mut all = LINES.lock().unwrap_or_else(|p| p.into_inner());
-    if flushed.is_empty() && asked.is_empty() && !all.get(db_path).is_some_and(|l| !l.is_empty()) {
+    if flushed.is_empty() && asked.is_empty() && all.get(db_path).is_none_or(|l| l.is_empty()) {
         return Vec::new();
     }
     let lines = all.entry(db_path.to_string()).or_default();
     let open: HashMap<&str, &DmHole> = holes.iter().map(|h| (h.convo.as_str(), h)).collect();
     let mut due: HashSet<String> = HashSet::new();
     for (convo, n) in flushed {
+        if *n > 0 && !lines.contains_key(convo) && open.get(convo.as_str()).is_some_and(|h| h.probe) {
+            lines.insert(convo.clone(), Line::default());
+        }
         if let Some(line) = lines.get_mut(convo) {
             line.loaded = line.loaded.saturating_add(*n);
             due.insert(convo.clone());
         }
     }
     for convo in asked {
+        // A probe's ask usually finds nothing: its line starts only once rows land.
+        if !lines.contains_key(convo) && open.get(convo.as_str()).is_some_and(|h| h.probe) {
+            continue;
+        }
         let line = lines.entry(convo.clone()).or_default();
         if line.told_at.is_none_or(|at| now.saturating_duration_since(at) >= RETELL) {
             due.insert(convo.clone());
@@ -96,7 +103,7 @@ mod tests {
     use super::*;
 
     fn hole(convo: &str, below: i64, all_from: i64) -> DmHole {
-        DmHole { convo: convo.into(), below, below_mid: String::new(), all_from, returned: all_from > 0 }
+        DmHole { convo: convo.into(), below, below_mid: String::new(), all_from, returned: all_from > 0, probe: false }
     }
 
     fn told(ev: &[NetworkEvent]) -> Vec<(String, u32, Option<f64>, bool)> {

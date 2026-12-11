@@ -27794,7 +27794,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // owner roster whose point is that nothing follows it (6.5 s).
     // 2026-12-11 (a-dmhist): the DM newest-first tests add seven spawn staggers and one
     // absence proof, a newest-first page nobody asked for landing nothing (9.9 s).
-    const BUDGET_MS: u64 = 1_422_142;
+    // 2026-12-11 (a-dmhist fix round): the review's partial-sibling test adds one spawn
+    // stagger (1.2 s).
+    const BUDGET_MS: u64 = 1_423_342;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -89088,7 +89090,10 @@ async fn dmh_a_new_sibling_takes_the_newest_page_first_then_every_row() {
         dmh_local_id(&n2, &newest) < dmh_local_id(&n2, &oldest),
         "the newest message must land before the oldest: newest-first history"
     );
-    assert!(wait_until(10, async || n2.store().dm_hole(&ids.f_master).is_none()).await, "the hole closed at the conversation's start");
+    // Our own sibling's word alone never says where the conversation starts.
+    assert!(n2.store().dm_hole(&ids.f_master).is_some(), "the sibling's claim closed the hole");
+    relay.set_online(&f.device_id, true);
+    assert!(wait_until(30, async || n2.store().dm_hole(&ids.f_master).is_none()).await, "the friend confirms the start");
     drop((f, n1, n2));
 }
 
@@ -89137,7 +89142,7 @@ async fn dmh_a_0150_friend_still_yields_everything() {
     let all = wait_until(120, async || dmh_count(&n2, &ids.f_master) == N as u32).await;
     super::dm_history::act_as_old_app(&f.device_id, false);
     assert!(all, "an old friend's ascending answers still bring every row: {} of {N}", dmh_count(&n2, &ids.f_master));
-    assert!(n2.store().dm_hole(&ids.f_master).is_none(), "an ascending answer opens no hole");
+    assert!(n2.store().dm_hole(&ids.f_master).is_none_or(|h| h.probe), "an ascending answer opens no hole (a probe of rows no party vouched for may)");
     drop((f, n2));
 }
 
@@ -89262,7 +89267,9 @@ async fn dmh_a_long_absence_turns_newest_first() {
     // The first ascending page (rows OLD..OLD+200) came first; the newest came next.
     let newest = dmh_local_id(&n2, &dmh_row(N - 1, N).1);
     assert!(newest < dmh_local_id(&n2, &dmh_row(OLD + 400, N).1), "after the first page the newest rows must land, not the next oldest");
-    assert!(wait_until(10, async || n2.store().dm_hole(&ids.f_master).is_none()).await);
+    // Ascending chains begun before the turn share F's page window (HOL-SEC-259) with the
+    // fill, whose last page may wait a window for it.
+    assert!(wait_until(75, async || n2.store().dm_hole(&ids.f_master).is_none()).await, "the friend's word closes the return's hole");
     drop((f, n2));
 }
 
@@ -89294,6 +89301,63 @@ async fn dmh_an_unasked_newest_first_page_lands_nothing() {
     }
     sleep_ms(1500).await;
     assert_eq!(dmh_count(&n2, &ids.f_master), 0, "a newest-first page that answers no ask of ours lands nothing");
-    assert!(n2.store().dm_hole(&ids.f_master).is_none(), "and opens no hole");
+    assert!(n2.store().dm_hole(&ids.f_master).is_none_or(|h| h.probe), "and opens no hole (a probe of rows no party vouched for may)");
     drop((f, n2));
+}
+
+// review a-dmhist (hostile review): failing proofs.
+
+/// Row `i` of `n`, one an HOUR (so most of the conversation lies past the 30-day gap
+/// compare), the newest an hour ago; F sends the even ones.
+fn rev_dmh_row(i: usize, n: usize) -> (i64, String) {
+    static BASE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(|| super::types::now_ms() / 60_000 * 60_000 - 3_600_000);
+    (base - (n - 1 - i) as i64 * 3_600_000, format!("rvh{i:05}"))
+}
+
+fn rev_dmh_plant(node: &TestNode, ids: &DmhIds, n: usize, range: std::ops::Range<usize>, friend_side: bool) {
+    let store = node.store();
+    let rows: Vec<(usize, (i64, String))> = range.map(|i| (i, rev_dmh_row(i, n))).collect();
+    let (fs, ms): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(i, _)| i % 2 == 0);
+    let fs: Vec<(i64, String)> = fs.into_iter().map(|(_, r)| r).collect();
+    let ms: Vec<(i64, String)> = ms.into_iter().map(|(_, r)| r).collect();
+    let convo = if friend_side { &ids.m_master } else { &ids.f_master };
+    plant_signed_dm_rows(&store, DMH_F, &ids.m_master, convo, friend_side, &fs);
+    plant_signed_dm_rows(&store, DMH_M, &ids.f_master, convo, !friend_side, &ms);
+}
+
+/// F2: D1 holds only the newest part of the conversation and no hole (a device that
+/// held a row before its first catch-up never tails, so never opens one: it sent a DM
+/// first, or a live DM landed first, or F1). A new device D2 asks its siblings first,
+/// and D1's page reaching D1's own oldest row is taken as the conversation's start
+/// (decision 6), closing D2's hole although the friend, online the whole time, holds
+/// all of it. Everything past the 30-day gap compare is lost to D2 for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn rev_dmh_a_partial_sibling_without_a_hole_never_ends_a_new_devices_fill() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let ids = dmh_ids();
+    const N: usize = 1_500;
+    const HELD: usize = 300;
+
+    let f = spawn_node_with_friends(&relay, DMH_F, DMH_F, &[&ids.m_master]).await;
+    sleep_ms(1200).await;
+    let n1 = spawn_node_full(&relay, DMH_M, DMH_D1, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    expect_dm_pair_ready(&relay, &f, &n1, 15).await;
+    rev_dmh_plant(&f, &ids, N, 0..N, true);
+    rev_dmh_plant(&n1, &ids, N, N - HELD..N, false);
+    assert!(n1.store().dm_hole(&ids.f_master).is_none_or(|h| h.probe), "precondition: D1 holds part with no hole (a probe vouches as before)");
+    let n2 = spawn_node_full(&relay, DMH_M, DMH_D2, &[&ids.f_master], Some(&[DMH_D1, DMH_D2])).await;
+    let all = wait_until(90, async || dmh_count(&n2, &ids.f_master) == N as u32).await;
+    assert!(
+        all,
+        "the friend holds all {N} rows and is online, yet the new device ends with {} (D1 holds {}), hole {:?}",
+        dmh_count(&n2, &ids.f_master),
+        dmh_count(&n1, &ids.f_master),
+        n2.store().dm_hole(&ids.f_master)
+    );
+    drop((f, n1, n2));
 }

@@ -32,6 +32,8 @@ fn clean() -> std::sync::MutexGuard<'static, ()> {
     let g = crate::node::resolver::test_lock();
     crate::node::resolver::clear_all();
     crate::node::blocklist::clear_for_test();
+    // "b-dev" is the friend's device: its word ends a hole of the conversation.
+    crate::node::resolver::update("b-dev", &b());
     g
 }
 fn mid(i: usize) -> String {
@@ -215,8 +217,10 @@ fn a_tail_reaching_the_start_opens_nothing() {
     let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b()).unwrap();
     dm_sync::land_dm_items(&asker, &tail.items, &b(), &a(), true, "b-dev", false);
     let s = dm_history::settle(&asker, &b(), &asked(AskKind::Tail, &b(), -1, None), &tail.items, false, None, T0);
-    assert_eq!(s, dm_history::Settled::default());
+    // The tail's hole opens at the top and closes at once on the friend's word.
+    assert!(s.opened && s.closed && !s.short, "{s:?}");
     assert!(asker.dm_hole(&b()).is_none());
+    assert!(asker.dm_held_whole(&b()));
 }
 
 #[test]
@@ -283,7 +287,7 @@ fn an_old_apps_answer_walks_only_a_fill() {
 fn the_filler_prefers_siblings_skips_short_holders_and_paces() {
     let now = Instant::now();
     let mut h = DmHistory::default();
-    let hole = |c: &str| crate::storage::messages::DmHole { convo: c.into(), below: 100, below_mid: "m".into(), all_from: 0, returned: false };
+    let hole = |c: &str| crate::storage::messages::DmHole { convo: c.into(), below: 100, below_mid: "m".into(), all_from: 0, returned: false, probe: false };
     h.set_holes(vec![hole("c1"), hole("c2")], vec!["c1".into(), "c2".into()], now);
     let holders = |_: &str| vec![("friend-dev".to_string(), false), ("sib-dev".to_string(), true)];
     let mut n = 0u64;
@@ -291,18 +295,18 @@ fn the_filler_prefers_siblings_skips_short_holders_and_paces() {
         n += 1;
         n
     };
-    let plans = h.plan(now, false, &holders, &mut nonce);
+    let plans = h.plan(now, false, &holders, &mut nonce, &mut |_| true);
     assert_eq!(plans.len(), 2, "two conversations at once");
     assert!(plans.iter().all(|p| p.device == "sib-dev" && p.sibling && p.since == -1 && p.cursor == (100, "m".to_string())));
-    assert!(h.plan(now, false, &holders, &mut nonce).is_empty(), "one ask out per conversation");
+    assert!(h.plan(now, false, &holders, &mut nonce, &mut |_| true).is_empty(), "one ask out per conversation");
     // A short sibling hands the conversation to the friend; an answered page waits its gap.
     let p = plans[0].clone();
     assert!(h.take(p.nonce, "sib-dev", &p.convo).is_some());
     h.mark_short("sib-dev", &p.convo, now);
     h.landed(&p.convo, now);
-    assert!(h.plan(now, false, &holders, &mut nonce).is_empty(), "the page gap");
+    assert!(h.plan(now, false, &holders, &mut nonce, &mut |_| true).is_empty(), "the page gap");
     let later = now + Duration::from_millis(50);
-    let next = h.plan(later, false, &holders, &mut nonce);
+    let next = h.plan(later, false, &holders, &mut nonce, &mut |_| true);
     assert_eq!(next.iter().map(|p| (p.convo.as_str(), p.device.as_str())).collect::<Vec<_>>(), [(p.convo.as_str(), "friend-dev")]);
     // An old app is asked only when no new one is online.
     h.note_old("friend-dev", now);
@@ -310,7 +314,7 @@ fn the_filler_prefers_siblings_skips_short_holders_and_paces() {
     let mut h2 = DmHistory::default();
     h2.set_holes(vec![hole("c9")], Vec::new(), now);
     h2.note_old("friend-dev", now);
-    assert_eq!(h2.plan(now, false, &only_old, &mut nonce)[0].device, "other-dev");
+    assert_eq!(h2.plan(now, false, &only_old, &mut nonce, &mut |_| true)[0].device, "other-dev");
 }
 
 #[test]
@@ -318,9 +322,14 @@ fn silent_asks_expire_and_mark_their_holder_short() {
     let now = Instant::now();
     let mut h = DmHistory::default();
     h.record(1, asked(AskKind::Fill, "c1", -1, Some((5, "m"))));
+    h.record(2, asked(AskKind::Tail, "c2", -1, None));
     assert!(h.sweep(now + Duration::from_secs(5)).is_empty());
     assert_eq!(h.sweep(now + Duration::from_secs(25)), vec![("b-dev".to_string(), "c1".to_string())]);
     assert_eq!(h.asks_len(), 0);
+    // A tail lost with its socket never passes its holder over for the fill.
+    h.set_holes(vec![crate::storage::messages::DmHole { convo: "c2".into(), below: 9, below_mid: "m".into(), all_from: 0, returned: false, probe: false }], Vec::new(), now);
+    let only = |_: &str| vec![("b-dev".to_string(), false)];
+    assert_eq!(h.plan(now + Duration::from_secs(25), false, &only, &mut || 3, &mut |_| true).len(), 1);
 }
 
 #[test]
@@ -434,4 +443,277 @@ fn only_a_page_reaching_the_holes_floor_closes_it_and_only_a_tail_opens_one() {
     dm_sync::land_dm_items(&asker, &q.items, &b(), &a(), true, "b-dev", false);
     assert!(!dm_history::settle(&asker, &b(), &f, &q.items, true, None, T0).opened);
     assert!(asker.dm_hole(&b()).is_none());
+}
+
+// ── Fix round (hostile review of a-dmhist) ──────────────────────────────────
+
+/// Alice's copy of rows `range` of the same conversation (`i` at `t0 + i`).
+fn alices_rows(store: &MessageStore, range: std::ops::Range<usize>, t0: i64) {
+    for i in range {
+        let ts = t0 + i as i64;
+        if i % 2 == 0 {
+            dm(store, &bob(), &a(), &b(), false, ts, &mid(i));
+        } else {
+            dm(store, &alice(), &b(), &b(), true, ts, &mid(i));
+        }
+    }
+}
+
+fn sib_asked(kind: AskKind, convo: &str, since: i64, cursor: Option<(i64, &str)>) -> Asked {
+    Asked { device: "a-sib".into(), ..asked(kind, convo, since, cursor) }
+}
+
+/// Our own sibling's page reaching the start never closes a conversation's hole (it may
+/// hold only part of it): the hole moves down to what landed and the sibling is passed
+/// over; the friend's page below it then closes the hole and notes the conversation
+/// whole.
+#[test]
+fn a_siblings_start_claim_waits_for_the_friend() {
+    let _g = clean();
+    crate::node::resolver::seed_self(&a(), &["a-sib".to_string()]);
+    let (sib, asker, friend) = (open(), open(), open());
+    alices_rows(&sib, 150..300, T0);
+    bobs_history(&friend, 300, T0);
+    let page = dm_history::desc_page(&sib, &b(), false, -1, None, Some(200), &a()).unwrap();
+    assert_eq!((page.has_more, page.held_from), (None, None), "precondition: the sibling claims the start");
+    dm_sync::land_dm_items(&asker, &page.items, &b(), &a(), false, "a-sib", false);
+    let s = dm_history::settle(&asker, &b(), &sib_asked(AskKind::TailAll { named: HashSet::new(), seen: HashSet::new() }, &b(), -1, None), &page.items, false, None, T0);
+    assert!(!s.closed && s.short, "a sibling's claim alone ended the fill: {s:?}");
+    let hole = asker.dm_hole(&b()).expect("the hole stays for the friend to confirm");
+    assert!(!asker.dm_held_whole(&b()));
+    let below = dm_history::desc_page(&friend, &a(), false, -1, Some((hole.below, &hole.below_mid)), Some(200), &b()).unwrap();
+    assert_eq!(below.items.len(), 150, "the friend holds what the sibling lacked");
+    dm_sync::land_dm_items(&asker, &below.items, &b(), &a(), true, "b-dev", false);
+    let f = asked(AskKind::Fill, &b(), -1, Some((hole.below, &hole.below_mid)));
+    assert!(dm_history::settle(&asker, &b(), &f, &below.items, false, None, T0).closed);
+    assert!(asker.dm_held_whole(&b()), "closed on the friend's word: held from the start");
+    assert_eq!(asker.dm_rows_from(&b(), 0, None), 300);
+}
+
+/// Saved messages has no friend: our own sibling's word is a party's word there.
+#[test]
+fn saved_messages_closes_on_a_siblings_word() {
+    let _g = clean();
+    crate::node::resolver::seed_self(&a(), &["a-sib".to_string()]);
+    let asker = open();
+    asker.open_dm_hole(&a(), (T0, "x"), 0, false, T0).unwrap();
+    let f = sib_asked(AskKind::Fill, &a(), -1, Some((T0, "x")));
+    assert!(dm_history::settle(&asker, &a(), &f, &[], false, None, T0).closed);
+    assert!(asker.dm_held_whole(&a()));
+}
+
+/// A conversation held with no hole and no party's word gets a probe at its oldest row;
+/// a probe changes nothing we vouch for; a whole or holed conversation gets none; a
+/// return's hole closing notes nothing whole.
+#[test]
+fn unvouched_conversations_are_probed_without_changing_what_we_vouch() {
+    let _g = clean();
+    let s = open();
+    alices_rows(&s, 0..10, T0);
+    dm(&s, &alice(), "c-whole", "c-whole", true, T0, "dmh-whole1");
+    s.close_dm_hole_at_start("c-whole", T0).unwrap();
+    dm(&s, &alice(), "c-holed", "c-holed", true, T0, "dmh-holed1");
+    s.open_dm_hole("c-holed", (T0 + 5, "z"), 0, false, T0).unwrap();
+    assert_eq!(s.open_dm_probes(T0).unwrap(), 1);
+    let probe = s.dm_hole(&b()).expect("probed");
+    assert!(probe.probe && (probe.below, probe.below_mid.as_str(), probe.all_from) == (T0, mid(0).as_str(), 0));
+    assert_eq!(s.dm_held_from(&b()), None, "a probe vouches as before");
+    assert!(!s.dm_hole("c-holed").unwrap().probe && s.dm_hole("c-whole").is_none());
+    assert_eq!(s.open_dm_probes(T0).unwrap(), 0, "one probe per conversation");
+    s.open_dm_hole("c-ret", (T0 + 9, ""), T0, true, T0).unwrap();
+    s.close_dm_hole_at_start("c-ret", T0).unwrap();
+    assert!(!s.dm_held_whole("c-ret"), "a return's hole reaches only its floor");
+}
+
+/// A tail opens its hole at the top before anything settles: a page whose newest row
+/// did not land leaves the hole there (the fill asks again), never no hole.
+#[test]
+fn a_tail_hole_opens_at_the_top_and_moves_only_on_a_landed_chain() {
+    let _g = clean();
+    let (bs, asker) = (open(), open());
+    bobs_history(&bs, 300, T0);
+    let tail = dm_history::desc_page(&bs, &a(), false, -1, None, Some(100), &b()).unwrap();
+    let mut items = tail.items.clone();
+    items.last_mut().unwrap().t.push_str(" (refused)");
+    dm_sync::land_dm_items(&asker, &items, &b(), &a(), true, "b-dev", false);
+    let s = dm_history::settle(&asker, &b(), &asked(AskKind::Tail, &b(), -1, None), &items, true, None, T0);
+    assert!(s.opened && !s.lowered);
+    assert_eq!(asker.dm_hole(&b()).map(|h| h.below), Some(i64::MAX));
+    assert_eq!(asker.dm_held_from(&b()), Some(i64::MAX), "nothing vouched while the top is missing");
+}
+
+/// A tail answered by a device holding nothing (a new friendship) opens no hole: the
+/// rows that arrive later stay vouched, so the two copies never wait on each other.
+#[test]
+fn an_empty_tail_opens_no_hole() {
+    let _g = clean();
+    let (empty, asker) = (open(), open());
+    let tail = dm_history::desc_page(&empty, &a(), false, -1, None, Some(100), &b()).unwrap();
+    assert!(tail.items.is_empty() && tail.held_from == Some(i64::MAX));
+    let s = dm_history::settle(&asker, &b(), &asked(AskKind::Tail, &b(), -1, None), &tail.items, false, tail.held_from, T0);
+    assert!(!s.opened && asker.dm_hole(&b()).is_none(), "{s:?}");
+    alices_rows(&asker, 0..3, T0);
+    assert_eq!(asker.dm_held_from(&b()), None, "rows arriving later are vouched");
+}
+
+/// The filler's asks to one friend identity share its next-page window and leave a
+/// reserve to catch-up pages; asks to our own siblings are not paced.
+#[test]
+fn fill_asks_leave_catch_up_pages_their_reserve() {
+    let _g = clean();
+    let mut book = DmChangeAsks::default();
+    let now = Instant::now();
+    let fits = (0..64).filter(|_| book.fill_ask_fits("b-dev", now)).count();
+    assert_eq!(fits, super::dm_change_asks::DM_PAGES_PER_WINDOW - super::dm_change_asks::DM_FILL_RESERVE);
+    assert!(book.next_page("b-dev", 5, true, now), "a catch-up page still goes");
+    let mut h = DmHistory::default();
+    h.set_holes(vec![crate::storage::messages::DmHole { convo: "c".into(), below: 9, below_mid: "m".into(), all_from: 0, returned: false, probe: false }], Vec::new(), now);
+    let holders = |_: &str| vec![("f-dev".to_string(), false), ("s-dev".to_string(), true)];
+    let mut n = 0;
+    let plans = h.plan(now, false, &holders, &mut || { n += 1; n }, &mut |_| false);
+    assert_eq!(plans.iter().map(|p| p.device.as_str()).collect::<Vec<_>>(), ["s-dev"]);
+    let mut h = DmHistory::default();
+    h.set_holes(vec![crate::storage::messages::DmHole { convo: "c".into(), below: 9, below_mid: "m".into(), all_from: 0, returned: false, probe: false }], Vec::new(), now);
+    let friend_only = |_: &str| vec![("f-dev".to_string(), false)];
+    assert!(h.plan(now, false, &friend_only, &mut || 1, &mut |_| false).is_empty(), "no room: the hole waits");
+}
+
+/// 0.14-interop: a page with no nonce answering a fill ends it and that device is never
+/// asked to fill again this session; a known new app is preferred over an old one.
+#[test]
+fn a_nonceless_answer_to_a_fill_is_not_asked_again() {
+    let now = Instant::now();
+    let mut h = DmHistory::default();
+    assert!(h.record(1, asked(AskKind::Fill, "c", -1, Some((9, "m")))));
+    assert!(!h.take_deaf("b-dev", "other", now), "another conversation's page");
+    assert!(h.take_deaf("b-dev", "c", now));
+    assert!(h.is_deaf("b-dev") && h.asks_len() == 0);
+    h.set_holes(vec![crate::storage::messages::DmHole { convo: "c".into(), below: 9, below_mid: "m".into(), all_from: 0, returned: false, probe: false }], Vec::new(), now);
+    let only = |_: &str| vec![("b-dev".to_string(), false)];
+    assert!(h.plan(now, false, &only, &mut || 2, &mut |_| true).is_empty());
+    // A 0.15.0 sibling yields to a 0.15.1 friend.
+    let mut h = DmHistory::default();
+    h.set_holes(vec![crate::storage::messages::DmHole { convo: "c".into(), below: 9, below_mid: "m".into(), all_from: 0, returned: false, probe: false }], Vec::new(), now);
+    h.note_old("s-old", now);
+    let both = |_: &str| vec![("f-new".to_string(), false), ("s-old".to_string(), true)];
+    assert_eq!(h.plan(now, false, &both, &mut || 3, &mut |_| true)[0].device, "f-new");
+}
+
+/// A sibling known to read fill asks gets no list of every other conversation.
+#[test]
+fn a_new_sibling_gets_no_list_of_every_conversation() {
+    let held = vec!["c1".to_string(), "c2".to_string(), "c3".to_string()];
+    let names = |m: HavenMessage| match m {
+        HavenMessage::DmSiblingSyncRequest { per_convo_since, .. } => per_convo_since.into_iter().map(|(c, _)| c).collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+    assert_eq!(names(dm_history::sibling_fill_ask(&held, "c2", -1, &(9, "m".into()), 1, true)).len(), 3);
+    assert_eq!(names(dm_history::sibling_fill_ask(&held, "c2", -1, &(9, "m".into()), 1, false)), ["c2"]);
+}
+
+/// An old app's ascending walk ends a hole only on a party's word and only when its
+/// holder vouched for the whole stretch (no `held_from`).
+#[test]
+fn an_old_apps_walk_ends_a_hole_only_on_a_whole_partys_word() {
+    let _g = clean();
+    crate::node::resolver::seed_self(&a(), &["a-sib".to_string()]);
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let path = dir.path().join("walk.db").to_string_lossy().to_string();
+    let pass = "cd".repeat(32);
+    let store = MessageStore::open(&path, &pass).unwrap();
+    store.open_dm_hole(&b(), (T0, "m"), 0, false, T0).unwrap();
+    drop(store);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let walk = Asked { kind: AskKind::Walk, ..asked(AskKind::Walk, &b(), -1, None) };
+    let hole = || MessageStore::open(&path, &pass).unwrap().dm_hole(&b());
+    dm_history::walk_on(&tx, &path, &pass, "b-dev", &a(), &b(), &walk, &[], false, Some(T0 - 5), false);
+    assert!(hole().is_some(), "a partial friend ended the hole");
+    dm_history::walk_on(&tx, &path, &pass, "a-sib", &a(), &b(), &walk, &[], false, None, true);
+    assert!(hole().is_some(), "our own sibling's word alone ended the hole");
+    dm_history::walk_on(&tx, &path, &pass, "b-dev", &a(), &b(), &walk, &[], false, None, false);
+    assert!(hole().is_none());
+    assert!(MessageStore::open(&path, &pass).unwrap().dm_held_whole(&b()));
+}
+
+/// 0.15.0-interop: a probe never asks an app known old, and an old app's ascending
+/// answer to a probe is not walked on (it would re-send the whole conversation); a real
+/// hole still walks.
+#[test]
+fn a_probe_never_walks_an_old_app_through_the_whole_conversation() {
+    let _g = clean();
+    let now = Instant::now();
+    let probe = |probe| crate::storage::messages::DmHole { convo: "c".into(), below: 9, below_mid: "m".into(), all_from: 0, returned: false, probe };
+    let only_old = |_: &str| vec![("b-old".to_string(), false)];
+    let mut h = DmHistory::default();
+    h.note_old("b-old", now);
+    h.set_holes(vec![probe(true)], Vec::new(), now);
+    assert!(h.plan(now, false, &only_old, &mut || 1, &mut |_| true).is_empty());
+    h.set_holes(vec![probe(false)], Vec::new(), now);
+    assert_eq!(h.plan(now, false, &only_old, &mut || 2, &mut |_| true).len(), 1, "a real hole still asks an old app");
+
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let path = dir.path().join("probe_walk.db").to_string_lossy().to_string();
+    let pass = "cd".repeat(32);
+    let (bs, store) = (open(), MessageStore::open(&path, &pass).unwrap());
+    bobs_history(&bs, 40, T0);
+    let page = dm_history::desc_page(&bs, &a(), false, -1, None, Some(20), &b()).unwrap().items;
+    alices_rows(&store, 30..31, T0);
+    assert_eq!(store.open_dm_probes(T0).unwrap(), 1);
+    drop(store);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let walk = asked(AskKind::Walk, &b(), -1, None);
+    assert!(!dm_history::walk_on(&tx, &path, &pass, "b-dev", &a(), &b(), &walk, &page, true, None, false), "a probe walked on");
+    let store = MessageStore::open(&path, &pass).unwrap();
+    store.drop_dm_probe(&b()).unwrap();
+    store.open_dm_hole(&b(), (T0 + 30, &mid(30)), 0, false, T0).unwrap();
+    drop(store);
+    assert!(dm_history::walk_on(&tx, &path, &pass, "b-dev", &a(), &b(), &walk, &page, true, None, false), "a real hole's walk goes on");
+}
+
+/// A device that echoed a nonce of ours this session is 0.15.0 or later: a page of its
+/// without one is a routine chain's next page and never ends a fill (it once stalled a
+/// return's fill for the session).
+#[test]
+fn a_next_page_from_an_app_that_echoes_nonces_never_ends_a_fill() {
+    let now = Instant::now();
+    for note in [|h: &mut DmHistory, now| h.note_echo("b-dev", now), |h: &mut DmHistory, now| h.note_new("b-dev", now)] {
+        let mut h = DmHistory::default();
+        assert!(h.record(1, asked(AskKind::Fill, "c", -1, Some((9, "m")))));
+        note(&mut h, now);
+        assert!(!h.take_deaf("b-dev", "c", now));
+        assert!(!h.is_deaf("b-dev") && h.asks_len() == 1, "the fill stands");
+    }
+}
+
+/// Through the landing path: a routine page carrying our nonce notes its device as one
+/// that echoes, so its next page (no nonce) leaves our fill standing; a device that
+/// never echoed is judged deaf by the same page.
+#[test]
+fn a_routine_page_with_our_nonce_keeps_its_devices_next_pages_from_ending_a_fill() {
+    let path = "dmh-echo-book";
+    super::dm_change_asks::with(path, |a| {
+        assert!(a.history.record(1, asked(AskKind::Fill, "c", -1, Some((9, "m")))));
+        assert!(a.history.record(2, Asked { device: "x-dev".into(), ..asked(AskKind::Fill, "c", -1, Some((9, "m"))) }));
+    });
+    dm_sync::legacy_or_counted(path, "b-dev", "c", Some(999), None, None);
+    dm_sync::legacy_or_counted(path, "b-dev", "c", None, None, None);
+    dm_sync::legacy_or_counted(path, "x-dev", "c", None, None, None);
+    super::dm_change_asks::with(path, |a| {
+        assert!(!a.history.is_deaf("b-dev"), "a next page ended the fill");
+        assert!(a.history.is_deaf("x-dev"));
+        assert_eq!(a.history.asks_len(), 1);
+    });
+}
+
+/// A tail's hole never moves where a catch-up starts (only a return's hole, whose top
+/// lies above every row we hold): a top at `+inf` would ask for nothing at all.
+#[test]
+fn a_tail_hole_leaves_the_catch_up_anchor_alone() {
+    let _g = clean();
+    let s = open();
+    let now = crate::node::frame_auth::now_ms();
+    bobs_history_at(&s, now - 3_600_000);
+    let (before, _) = s.dm_sync_anchor(&a(), true);
+    assert!(s.open_dm_hole(&a(), (i64::MAX, ""), 0, false, now).unwrap());
+    assert_eq!(s.dm_sync_anchor(&a(), true).0, before);
 }

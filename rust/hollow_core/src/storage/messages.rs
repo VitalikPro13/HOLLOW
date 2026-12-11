@@ -4032,7 +4032,7 @@ impl MessageStore {
         };
         let since = (latest.unwrap_or(None).unwrap_or(0) - SYNC_LOOKBACK_MS).max(0);
         // A return's hole above every row we hold: catch up from its top, never walk it.
-        let since = self.dm_hole(peer_id).map_or(since, |h| since.max(h.below.saturating_sub(SYNC_LOOKBACK_MS)));
+        let since = self.dm_hole(peer_id).filter(|h| h.returned).map_or(since, |h| since.max(h.below.saturating_sub(SYNC_LOOKBACK_MS)));
         // A hole's lack is the filler's to fetch, never shown as missing days.
         let held = self.dm_held_from(peer_id).unwrap_or(i64::MIN);
         let window = gap_window(since).map(|(from, until)| (from.max(held), until)).filter(|(from, until)| from < until);

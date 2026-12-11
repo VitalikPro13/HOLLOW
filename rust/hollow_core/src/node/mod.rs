@@ -151,6 +151,8 @@ mod e15_sec247_tests;
 #[cfg(test)]
 mod dmh_tests;
 #[cfg(test)]
+mod rev_dmh_tests;
+#[cfg(test)]
 mod e15_sec300_tests;
 #[cfg(test)]
 mod e15_t5_tests;

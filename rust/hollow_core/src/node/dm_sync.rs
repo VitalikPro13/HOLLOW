@@ -992,7 +992,7 @@ pub(crate) async fn receive_friend_batch(
         dm_history::receive_desc_page(event_tx, db_path, db_passphrase, peer_str, local_peer_str, &convo, messages, has_more, meta.held_from, ask, !from_sibling).await;
         return;
     }
-    let (walk, counted) = legacy_or_counted(db_path, peer_str, &convo, ask, meta.total);
+    let (walk, counted) = legacy_or_counted(db_path, peer_str, &convo, ask, meta.total, meta.held_from);
     let cut = cap_dm_page_changes(&mut messages);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
     let landed = land_dm_items(&store, &messages, &convo, local_peer_str, !from_sibling, peer_str, cut);
@@ -1007,7 +1007,7 @@ pub(crate) async fn receive_friend_batch(
         hear_page(asks, peer_str, &convo, ask, gap_seen.as_deref(), changes_seen.as_deref(), landed.heard, Instant::now())
     });
     // 0.15.0-interop: an old app's walk of our hole goes on under its own nonces.
-    let walked = walk.as_ref().is_some_and(|w| dm_history::walk_on(ws_cmd_tx, db_path, db_passphrase, peer_str, local_peer_str, &convo, w, &messages, has_more == Some(true), false));
+    let walked = walk.as_ref().is_some_and(|w| dm_history::walk_on(ws_cmd_tx, db_path, db_passphrase, peer_str, local_peer_str, &convo, w, &messages, has_more == Some(true), meta.held_from, false));
     let turned = has_more == Some(true)
         && counted.as_ref().is_some_and(|(c, total)| dm_history::turn_to_newest(ws_cmd_tx, db_path, db_passphrase, peer_str, &convo, c, &messages, *total));
     // Paging carries the multi-device both-direction mode forward.
@@ -1047,9 +1047,24 @@ pub(crate) struct PageMeta {
 /// For an ascending page naming one of our nonces: the newest-first ask an old app
 /// answered ascending (0.15.0-interop: its walk), else the routine ask a first page
 /// with `total` answers (A2).
-fn legacy_or_counted(db_path: &str, peer: &str, convo: &str, ask: Option<u64>, total: Option<u32>) -> (Option<Asked>, Option<(Counted, u32)>) {
-    let Some(nonce) = ask else { return (None, None) };
+///
+/// Also: a page with NO nonce answering a fill of ours (0.14-interop: an app that reads
+/// no newest-first ask, see `DmHistory::take_deaf`), and a page whose responder holds
+/// the stretch only from X (`held_from`): neither ends anything, and the filler passes
+/// that holder over for the conversation.
+pub(crate) fn legacy_or_counted(db_path: &str, peer: &str, convo: &str, ask: Option<u64>, total: Option<u32>, held_from: Option<i64>) -> (Option<Asked>, Option<(Counted, u32)>) {
+    let now = Instant::now();
+    if held_from.is_some() {
+        super::dm_change_asks::with(db_path, |a| a.history.mark_short(peer, convo, now));
+    }
+    let Some(nonce) = ask else {
+        if super::dm_change_asks::with(db_path, |a| a.history.take_deaf(peer, convo, now)) {
+            hollow_log!("[HOLLOW-SYNC] {peer} answered our older-page ask of {convo} without its nonce: not asked to fill again this session");
+        }
+        return (None, None);
+    };
     super::dm_change_asks::with(db_path, |a| {
+        a.history.note_echo(peer, now);
         let walk = a.history.take_legacy(nonce, peer, convo, Instant::now());
         let counted = total.filter(|_| walk.is_none()).and_then(|t| a.history.take_counted(nonce, peer, convo).map(|c| (c, t)));
         (walk, counted)
@@ -1096,7 +1111,7 @@ pub(crate) async fn receive_sibling_batch(
         dm_history::receive_desc_page(event_tx, db_path, db_passphrase, peer_str, local_peer_str, &convo, messages, has_more, meta.held_from, ask, false).await;
         return;
     }
-    let (walk, counted) = legacy_or_counted(db_path, peer_str, &convo, ask, meta.total);
+    let (walk, counted) = legacy_or_counted(db_path, peer_str, &convo, ask, meta.total, meta.held_from);
     let cut = cap_dm_page_changes(&mut messages);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
     let landed = land_dm_items(&store, &messages, &convo, local_peer_str, false, peer_str, cut);
@@ -1107,7 +1122,7 @@ pub(crate) async fn receive_sibling_batch(
     let continues = super::dm_change_asks::with(db_path, |asks| {
         hear_page(asks, peer_str, &convo, ask, gap_seen.as_deref(), changes_seen.as_deref(), landed.heard, Instant::now())
     });
-    let walked = walk.as_ref().is_some_and(|w| dm_history::walk_on(ws_cmd_tx, db_path, db_passphrase, peer_str, local_peer_str, &convo, w, &messages, has_more == Some(true), true));
+    let walked = walk.as_ref().is_some_and(|w| dm_history::walk_on(ws_cmd_tx, db_path, db_passphrase, peer_str, local_peer_str, &convo, w, &messages, has_more == Some(true), meta.held_from, true));
     let turned = has_more == Some(true)
         && counted.as_ref().is_some_and(|(c, total)| dm_history::turn_to_newest(ws_cmd_tx, db_path, db_passphrase, peer_str, &convo, c, &messages, *total));
     if has_more == Some(true) && walk.is_none() && !walked && !turned {

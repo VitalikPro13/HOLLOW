@@ -24,10 +24,24 @@ pub(super) fn create(conn: &Connection) -> Result<(), String> {
             below_mid TEXT NOT NULL DEFAULT '',
             all_from  INTEGER NOT NULL,
             returned  INTEGER NOT NULL DEFAULT 0,
-            opened_at INTEGER NOT NULL
+            opened_at INTEGER NOT NULL,
+            probe     INTEGER NOT NULL DEFAULT 0
+        )",
+    )?;
+    // Conversations this device holds from their start, by a party's word (a hole a
+    // party's page closed at the start) or as part of a linked copy of a device that did.
+    ddl(
+        conn,
+        "dm_history_whole table",
+        "CREATE TABLE IF NOT EXISTS dm_history_whole (
+            convo TEXT PRIMARY KEY,
+            at    INTEGER NOT NULL
         )",
     )
 }
+
+/// Conversations a rescan gives a probe at once.
+pub(crate) const PROBES_PER_SCAN: usize = 64;
 
 /// One conversation's hole.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +54,11 @@ pub(crate) struct DmHole {
     pub(crate) all_from: i64,
     /// Opened by our own return after a long absence (A2), not by a tail.
     pub(crate) returned: bool,
+    /// A PROBE: we hold rows of the conversation but no party ever said we hold it from
+    /// its start (a live row came first, a crash, an old copy). It asks below our oldest
+    /// row and changes nothing we vouch for: two old copies, each probing, would
+    /// otherwise each wait for the other's word forever.
+    pub(crate) probe: bool,
 }
 
 /// A newest-first page read: rows NEWEST first, and whether more lie below them.
@@ -49,13 +68,13 @@ pub(crate) struct DmDescRows {
 }
 
 fn hole_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DmHole> {
-    Ok(DmHole { convo: r.get(0)?, below: r.get(1)?, below_mid: r.get(2)?, all_from: r.get(3)?, returned: r.get::<_, i64>(4)? != 0 })
+    Ok(DmHole { convo: r.get(0)?, below: r.get(1)?, below_mid: r.get(2)?, all_from: r.get(3)?, returned: r.get::<_, i64>(4)? != 0, probe: r.get::<_, i64>(5)? != 0 })
 }
 
 impl MessageStore {
     pub(crate) fn dm_hole(&self, convo: &str) -> Option<DmHole> {
         self.conn
-            .query_row("SELECT convo, below, below_mid, all_from, returned FROM dm_sync_holes WHERE convo = ?1", [convo], hole_from_row)
+            .query_row("SELECT convo, below, below_mid, all_from, returned, probe FROM dm_sync_holes WHERE convo = ?1", [convo], hole_from_row)
             .optional()
             .ok()
             .flatten()
@@ -63,7 +82,7 @@ impl MessageStore {
 
     /// Every open DM hole, at most `limit`, the oldest opened first.
     pub(crate) fn dm_holes(&self, limit: usize) -> Vec<DmHole> {
-        let Ok(mut stmt) = self.conn.prepare_cached("SELECT convo, below, below_mid, all_from, returned FROM dm_sync_holes ORDER BY opened_at, convo LIMIT ?1") else {
+        let Ok(mut stmt) = self.conn.prepare_cached("SELECT convo, below, below_mid, all_from, returned, probe FROM dm_sync_holes ORDER BY opened_at, convo LIMIT ?1") else {
             return Vec::new();
         };
         stmt.query_map([limit as i64], hole_from_row).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
@@ -76,6 +95,8 @@ impl MessageStore {
         if empty {
             return Ok(false);
         }
+        // A probe gives way to a hole our own asks open.
+        self.drop_dm_probe(convo)?;
         self.conn
             .execute(
                 "INSERT OR IGNORE INTO dm_sync_holes (convo, below, below_mid, all_from, returned, opened_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -97,6 +118,7 @@ impl MessageStore {
             .map_err(|e| format!("Failed to lower a DM hole: {e}"))
     }
 
+    #[cfg(test)]
     pub(crate) fn close_dm_hole(&self, convo: &str) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM dm_sync_holes WHERE convo = ?1", [convo])
@@ -104,12 +126,65 @@ impl MessageStore {
             .map_err(|e| format!("Failed to close a DM hole: {e}"))
     }
 
+    /// Close `convo`'s hole on a party's word that its page reached the conversation's
+    /// start, and note the conversation as held from its start, in one transaction. A
+    /// return's hole reaches only its own floor, so it notes nothing.
+    pub(crate) fn close_dm_hole_at_start(&self, convo: &str, now: i64) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| format!("Failed to begin a DM hole close: {e}"))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO dm_history_whole (convo, at)
+             SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM dm_sync_holes WHERE convo = ?1 AND all_from > 0)",
+            params![convo, now],
+        )
+        .map_err(|e| format!("Failed to note a DM conversation whole: {e}"))?;
+        tx.execute("DELETE FROM dm_sync_holes WHERE convo = ?1", [convo]).map_err(|e| format!("Failed to close a DM hole: {e}"))?;
+        tx.commit().map_err(|e| format!("Failed to close a DM hole: {e}"))
+    }
+
+    /// Whether a party's word says this device holds `convo` from its start.
+    #[cfg(test)]
+    pub(crate) fn dm_held_whole(&self, convo: &str) -> bool {
+        self.conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM dm_history_whole WHERE convo = ?1)", [convo], |r| r.get(0))
+            .unwrap_or(false)
+    }
+
+    /// Give a probe to conversations we hold rows of with no hole and no party's word
+    /// that we hold them from the start: at most [`PROBES_PER_SCAN`] a call, its top our
+    /// oldest row there. How many opened.
+    pub(crate) fn open_dm_probes(&self, now: i64) -> Result<usize, String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO dm_sync_holes (convo, below, below_mid, all_from, returned, opened_at, probe)
+                 SELECT c.peer_id, o.timestamp, o.message_id, 0, 0, ?1, 1
+                 FROM (SELECT DISTINCT peer_id FROM messages
+                       WHERE message_id IS NOT NULL AND message_id <> ''
+                         AND peer_id NOT IN (SELECT convo FROM dm_history_whole)
+                         AND peer_id NOT IN (SELECT convo FROM dm_sync_holes)
+                       LIMIT ?2) c
+                 JOIN messages o ON o.rowid = (
+                     SELECT rowid FROM messages
+                     WHERE peer_id = c.peer_id AND message_id IS NOT NULL AND message_id <> ''
+                     ORDER BY timestamp, message_id LIMIT 1)",
+                params![now, PROBES_PER_SCAN as i64],
+            )
+            .map_err(|e| format!("Failed to open DM probes: {e}"))
+    }
+
+    /// Replace `convo`'s probe (only a probe) with nothing, so a real hole may open.
+    pub(crate) fn drop_dm_probe(&self, convo: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM dm_sync_holes WHERE convo = ?1 AND probe = 1", [convo])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to drop a DM probe: {e}"))
+    }
+
     /// Where this device vouches for `convo` from: `None` = whole (no hole); else its
     /// oldest row above the hole's top millisecond (at or after it when the top names no
     /// row), `i64::MAX` with none. A row sharing the top's millisecond below its id may
     /// be missing, so a composite top vouches from the next millisecond.
     pub(crate) fn dm_held_from(&self, convo: &str) -> Option<i64> {
-        let hole = self.dm_hole(convo)?;
+        let hole = self.dm_hole(convo).filter(|h| !h.probe)?;
         let from = if hole.below_mid.is_empty() { hole.below } else { hole.below.saturating_add(1) };
         let x: Option<i64> = self
             .conn

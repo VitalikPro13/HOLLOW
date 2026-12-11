@@ -140,6 +140,14 @@ pub(crate) struct DmHistory {
     landed_at: HashMap<String, Instant>,
     done: HashMap<String, (u32, Instant)>,
     counted: HashMap<(u64, String), Counted>,
+    /// Devices whose page carried the newest-first echo this session.
+    new_apps: HashMap<String, Instant>,
+    /// 0.14-interop: devices that answered a fill with no nonce; never asked again this
+    /// session (each answer is the conversation from its start).
+    deaf: HashMap<String, Instant>,
+    /// Devices that echoed a nonce of ours this session: 0.15.0 or later, so a page of
+    /// theirs without one is a routine chain's next page, never a 0.14 answer.
+    echoed: HashMap<String, Instant>,
 }
 
 impl DmHistory {
@@ -157,6 +165,11 @@ impl DmHistory {
         }
         self.asks.insert(nonce, asked);
         true
+    }
+
+    /// Drop the ask under `nonce` (it was never sent).
+    pub(crate) fn forget(&mut self, nonce: u64) {
+        self.asks.remove(&nonce);
     }
 
     /// The ask a newest-first page from `device` about `convo` answers, by its nonce. A
@@ -217,6 +230,49 @@ impl DmHistory {
         self.old.contains_key(device)
     }
 
+    pub(crate) fn note_new(&mut self, device: &str, now: Instant) {
+        if self.new_apps.len() >= OLD_MAX && !self.new_apps.contains_key(device) {
+            return;
+        }
+        self.new_apps.insert(device.to_string(), now);
+    }
+
+    pub(crate) fn is_new(&self, device: &str) -> bool {
+        self.new_apps.contains_key(device)
+    }
+
+    pub(crate) fn note_echo(&mut self, device: &str, now: Instant) {
+        if self.echoed.len() < OLD_MAX || self.echoed.contains_key(device) {
+            self.echoed.insert(device.to_string(), now);
+        }
+    }
+
+    /// 0.14-interop: a page with NO nonce from `device` about `convo` while a fill or a
+    /// walk of it to that device is out, from a device that never echoed a nonce of ours
+    /// this session: an app that reads no newest-first ask answered it from the stretch's
+    /// start. The ask ends and the device is never asked to fill again this session.
+    /// Whether it was such an answer. (A device that echoes nonces sends next pages of a
+    /// routine chain without one; with the echo book full nothing is judged deaf.)
+    pub(crate) fn take_deaf(&mut self, device: &str, convo: &str, now: Instant) -> bool {
+        if self.is_new(device) || self.echoed.contains_key(device) || self.echoed.len() >= OLD_MAX {
+            return false;
+        }
+        let before = self.asks.len();
+        self.asks.retain(|_, a| !(a.device == device && a.convo == convo && matches!(a.kind, AskKind::Fill | AskKind::Walk)));
+        if self.asks.len() == before {
+            return false;
+        }
+        if self.deaf.len() < OLD_MAX || self.deaf.contains_key(device) {
+            self.deaf.insert(device.to_string(), now);
+        }
+        self.note_old(device, now);
+        true
+    }
+
+    pub(crate) fn is_deaf(&self, device: &str) -> bool {
+        self.deaf.contains_key(device)
+    }
+
     pub(crate) fn mark_short(&mut self, device: &str, convo: &str, now: Instant) {
         if self.short.len() >= SHORT_MAX
             && let Some(oldest) = self.short.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone())
@@ -240,14 +296,17 @@ impl DmHistory {
         self.asks.values().any(|a| a.device == device && a.convo == convo && a.kind == AskKind::Tail)
     }
 
-    /// Drop asks past their time: a silent tail or fill marks its holder short of that
-    /// conversation. Returns what went silent.
+    /// Drop asks past their time: a silent fill or walk marks its holder short of that
+    /// conversation. A silent tail only expires: it rides a routine catch-up, often sent
+    /// as a socket drops, and passing its holder over would stall that conversation's
+    /// fill for [`SHORT_TTL`]; a holder that is really silent goes short on its fill.
+    /// Returns what went silent.
     pub(crate) fn sweep(&mut self, now: Instant) -> Vec<(String, String)> {
         let mut silent = Vec::new();
         self.asks.retain(|_, a| {
             let ttl = if matches!(a.kind, AskKind::TailAll { .. }) { TAIL_ALL_TTL } else { SILENT };
             let live = now.saturating_duration_since(a.at) < ttl;
-            if !live && !a.convo.is_empty() {
+            if !live && matches!(a.kind, AskKind::Fill | AskKind::Walk) {
                 silent.push((a.device.clone(), a.convo.clone()));
             }
             live
@@ -319,7 +378,14 @@ impl DmHistory {
     /// no ask out, after its page gap, at most [`FILL_CONVOS`] in flight; the holder is
     /// the first of `holders(convo)` (our siblings first) not short of it, an app this
     /// session found new before an old one.
-    pub(crate) fn plan(&mut self, now: Instant, mobile: bool, holders: &dyn Fn(&str) -> Vec<(String, bool)>, nonce: &mut dyn FnMut() -> u64) -> Vec<Plan> {
+    pub(crate) fn plan(
+        &mut self,
+        now: Instant,
+        mobile: bool,
+        holders: &dyn Fn(&str) -> Vec<(String, bool)>,
+        nonce: &mut dyn FnMut() -> u64,
+        friend_room: &mut dyn FnMut(&str) -> bool,
+    ) -> Vec<Plan> {
         let mut flying = self.asks.values().filter(|a| matches!(a.kind, AskKind::Fill | AskKind::Walk)).map(|a| a.convo.clone()).collect::<HashSet<_>>().len();
         let mut out = Vec::new();
         let holes = self.holes.clone();
@@ -330,9 +396,15 @@ impl DmHistory {
             if self.in_flight(&hole.convo) || self.landed_at.get(&hole.convo).is_some_and(|at| now.saturating_duration_since(*at) < fill_gap(mobile)) {
                 continue;
             }
-            let mut candidates: Vec<(String, bool)> = holders(&hole.convo).into_iter().filter(|(d, _)| !self.is_short(d, &hole.convo, now)).collect();
-            candidates.sort_by_key(|(d, sibling)| (!*sibling, self.is_old(d)));
-            let Some((device, sibling)) = candidates.into_iter().next() else { continue };
+            // 0.15.0-interop: an old app answers a probe with the whole conversation from
+            // its start, page after page; a probe only asks apps that read the cursor.
+            let passed_over = |d: &str| self.is_short(d, &hole.convo, now) || self.is_deaf(d) || (hole.probe && self.is_old(d));
+            let mut candidates: Vec<(String, bool)> = holders(&hole.convo).into_iter().filter(|(d, _)| !passed_over(d)).collect();
+            // An app that reads these asks first (plan L2), our own siblings next. A
+            // friend's device takes a fill ask only while its identity's page window has
+            // room (HOL-SEC-259): else the hole waits for the window, never cut.
+            candidates.sort_by_key(|(d, sibling)| (self.is_old(d), !*sibling));
+            let Some((device, sibling)) = candidates.into_iter().find(|(d, sibling)| *sibling || friend_room(d)) else { continue };
             let n = nonce();
             let cursor = (hole.below, hole.below_mid.clone());
             let since = hole.all_from.saturating_sub(1);
@@ -391,10 +463,13 @@ pub(crate) struct Settled {
 }
 
 /// Move `convo`'s hole for a newest-first page that answered `asked`. Only rows that
-/// LANDED in this conversation count, down a contiguous chain from the page's top; a
-/// page that reached the stretch's start from an entitled holder (either party, decision
-/// 6) closes the hole; a tail we sent holding nothing opens one at its landed bottom when
-/// more lies below.
+/// LANDED in this conversation count, down a contiguous chain from the page's top. A
+/// page that reached the stretch's start closes the hole only on a PARTY's word: a
+/// device of the conversation's other identity, or ours in Saved messages. Our own
+/// sibling's claim alone only passes the hole on (the friend confirms with a page
+/// below it), since a sibling may hold part of a conversation with no hole of its own.
+/// A tail opens a hole at the top (`+inf`) before anything else, so a page whose newest
+/// row did not land still leaves what it lacks marked.
 pub(crate) fn settle(store: &MessageStore, convo: &str, asked: &Asked, items: &[DmSyncItem], has_more: bool, held_from: Option<i64>, now_ms: i64) -> Settled {
     let mut bottom: Option<(i64, String)> = None;
     let mut whole = true;
@@ -408,32 +483,62 @@ pub(crate) fn settle(store: &MessageStore, convo: &str, asked: &Asked, items: &[
         }
     }
     let reached_start = whole && !has_more && held_from.is_none();
+    let party = super::resolver::resolve(&asked.device) == convo;
     let mut out = Settled { short: held_from.is_some() || !whole, ..Settled::default() };
-    match store.dm_hole(convo) {
-        Some(hole) => {
-            let top = (hole.below, hole.below_mid.clone());
-            // The page covers the hole's top only if it was asked from at or above it.
-            let covers = asked.cursor.as_ref().is_none_or(|c| *c >= top);
-            if !covers {
-                return out;
-            }
-            if reached_start && asked.since < hole.all_from {
-                out.closed = store.close_dm_hole(convo).is_ok();
-            } else if let Some(b) = bottom.as_ref().filter(|b| **b < top) {
-                out.lowered = store.lower_dm_hole(convo, (b.0, b.1.as_str())).unwrap_or(false);
-            }
-            if asked.kind == AskKind::Fill && !out.closed && !out.lowered {
-                out.short = true;
-            }
+    if tail_marks_a_lack(asked, items) {
+        out.opened = open_tail_hole(store, convo, now_ms);
+    }
+    let Some(hole) = store.dm_hole(convo) else { return out };
+    let top = (hole.below, hole.below_mid.clone());
+    // The page covers the hole's top only if it was asked from at or above it.
+    if asked.cursor.as_ref().is_some_and(|c| *c < top) {
+        return out;
+    }
+    if reached_start && asked.since < hole.all_from && party {
+        match store.close_dm_hole_at_start(convo, now_ms) {
+            Ok(()) => out.closed = true,
+            Err(e) => hollow_log!("[HOLLOW-SYNC] {convo}: {e}"),
         }
-        None => {
-            let held_nothing = matches!(asked.kind, AskKind::Tail | AskKind::TailAll { .. });
-            if held_nothing && !reached_start && let Some(b) = bottom {
-                out.opened = store.open_dm_hole(convo, (b.0, b.1.as_str()), 0, false, now_ms).unwrap_or(false);
+    } else {
+        if reached_start {
+            out.short = true;
+        }
+        if let Some(b) = bottom.as_ref().filter(|b| **b < top) {
+            match store.lower_dm_hole(convo, (b.0, b.1.as_str())) {
+                Ok(moved) => out.lowered = moved,
+                Err(e) => hollow_log!("[HOLLOW-SYNC] {convo}: {e}"),
             }
         }
     }
+    if asked.kind == AskKind::Fill && !out.closed && !out.lowered {
+        out.short = true;
+    }
     out
+}
+
+/// Whether a page answering `asked` opens a tail's hole: a tail whose page carries rows.
+/// An empty page lands nothing, and a device that holds nothing vouches for nothing
+/// anyway; a hole opened on it would leave every row arriving later unvouched, and two
+/// new friends' copies would each wait for the other's word forever.
+fn tail_marks_a_lack(asked: &Asked, items: &[DmSyncItem]) -> bool {
+    matches!(asked.kind, AskKind::Tail | AskKind::TailAll { .. }) && !items.is_empty()
+}
+
+/// A tail's hole: everything of `convo` may be missing until its page lands. Whether
+/// one opened (none when the conversation has a real hole already; a probe gives way).
+pub(crate) fn open_tail_hole(store: &MessageStore, convo: &str, now_ms: i64) -> bool {
+    if store.dm_hole(convo).is_some_and(|h| h.probe)
+        && let Err(e) = store.drop_dm_probe(convo)
+    {
+        hollow_log!("[HOLLOW-SYNC] {convo}: {e}");
+    }
+    match store.open_dm_hole(convo, (i64::MAX, ""), 0, false, now_ms) {
+        Ok(opened) => opened,
+        Err(e) => {
+            hollow_log!("[HOLLOW-SYNC] {convo}: {e}");
+            false
+        }
+    }
 }
 
 /// Whether `peer` may answer a newest-first ask about `convo`: our own unrevoked device,
@@ -472,9 +577,11 @@ pub(crate) fn friend_desc_ask(since: i64, cursor: Option<&(i64, String)>, limit:
 
 /// A sibling FILL ask for one conversation. A 0.15.0 sibling reads only
 /// `per_convo_since`: every other conversation we hold is named past its end, this one
-/// from the stretch's floor, so it walks exactly that stretch ascending.
-pub(crate) fn sibling_fill_ask(held: &[String], convo: &str, since: i64, cursor: &(i64, String), nonce: u64) -> HavenMessage {
-    let mut per_convo_since: Vec<(String, i64)> = held.iter().filter(|c| c.as_str() != convo).map(|c| (c.clone(), i64::MAX)).collect();
+/// from the stretch's floor, so it walks exactly that stretch ascending. `for_old` =
+/// the sibling may be such an app; one whose page showed it reads `desc` gets none of
+/// that list (it can name thousands of conversations).
+pub(crate) fn sibling_fill_ask(held: &[String], convo: &str, since: i64, cursor: &(i64, String), nonce: u64, for_old: bool) -> HavenMessage {
+    let mut per_convo_since: Vec<(String, i64)> = if for_old { held.iter().filter(|c| c.as_str() != convo).map(|c| (c.clone(), i64::MAX)).collect() } else { Vec::new() };
     per_convo_since.push((convo.to_string(), since));
     HavenMessage::DmSiblingSyncRequest {
         per_convo_since,
@@ -563,10 +670,15 @@ pub(crate) async fn receive_desc_page(
         super::dm_change_asks::with(db_path, |a| a.history.mark_short(peer_str, convo, now));
         return;
     }
+    super::dm_change_asks::with(db_path, |a| a.history.note_new(peer_str, now));
     let cut = super::dm_sync::cap_dm_page_changes(&mut items);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return };
+    // Before any row lands: a crash between the landing and `settle` leaves what we
+    // lack marked.
+    let opened = tail_marks_a_lack(&asked, &items) && open_tail_hole(&store, convo, super::types::now_ms());
     let landed = super::dm_sync::land_dm_items(&store, &items, convo, local_master, invert, peer_str, cut);
-    let settled = settle(&store, convo, &asked, &items, has_more == Some(true), held_from, super::types::now_ms());
+    let mut settled = settle(&store, convo, &asked, &items, has_more == Some(true), held_from, super::types::now_ms());
+    settled.opened |= opened;
     drop(store);
     hollow_log!(
         "[HOLLOW-SYNC] Newest-first DM page of {convo} from {peer_str}: {} row(s), {} new ({:?}, more={has_more:?}, held_from={held_from:?}, {settled:?})",
@@ -596,7 +708,8 @@ pub(crate) async fn receive_desc_page(
 
 /// 0.15.0-interop: an old app's ascending answer to our fill (or the next page of its
 /// walk) landed. With more to come the walk goes on under a fresh nonce; at its end the
-/// hole closes on that party's word. Whether the page's next page was asked here.
+/// hole closes only on a party's word ([`settle`]'s rule) from a holder that vouched for
+/// the whole stretch (`held_from` none). Whether the page's next page was asked here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn walk_on(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
@@ -608,18 +721,36 @@ pub(crate) fn walk_on(
     walk: &Asked,
     items: &[DmSyncItem],
     has_more: bool,
+    held_from: Option<i64>,
     sibling: bool,
 ) -> bool {
     let now = Instant::now();
     if !desc_sender_ok(peer_str, convo, local_master) {
         return false;
     }
+    if held_from.is_some() {
+        // A partial holder's walk proves nothing about the stretch below where it holds.
+        super::dm_change_asks::with(db_path, |a| a.history.mark_short(peer_str, convo, now));
+        return false;
+    }
+    if has_more && MessageStore::lease(db_path, db_passphrase).is_ok_and(|s| s.dm_hole(convo).is_some_and(|h| h.probe)) {
+        // A probe never walks an old app through the whole conversation again.
+        return false;
+    }
     if !has_more {
+        let party = super::resolver::resolve(peer_str) == convo;
         if let Ok(store) = MessageStore::lease(db_path, db_passphrase)
             && store.dm_hole(convo).is_some_and(|h| walk.since < h.all_from)
-            && store.close_dm_hole(convo).is_ok()
         {
-            hollow_log!("[HOLLOW-SYNC] An older app's walk of {convo} from {peer_str} reached its end: the hole closed");
+            if !party {
+                hollow_log!("[HOLLOW-SYNC] Our own {peer_str} walked {convo} to its end: the friend confirms the start");
+                super::dm_change_asks::with(db_path, |a| a.history.mark_short(peer_str, convo, now));
+            } else {
+                match store.close_dm_hole_at_start(convo, super::types::now_ms()) {
+                    Ok(()) => hollow_log!("[HOLLOW-SYNC] An older app's walk of {convo} from {peer_str} reached its end: the hole closed"),
+                    Err(e) => hollow_log!("[HOLLOW-SYNC] {convo}: {e}"),
+                }
+            }
         }
         super::dm_change_asks::with(db_path, |a| a.history.mark_dirty());
         return false;
@@ -640,6 +771,12 @@ pub(crate) fn walk_on(
             }
             Some(ask)
         } else {
+            // HOL-SEC-259: paced per friend identity; with no room the walk ends here and
+            // the filler asks again from the hole once the window frees.
+            if !a.fill_ask_fits(peer_str, now) {
+                a.history.forget(nonce);
+                return None;
+            }
             a.grant_pages(peer_str, 1, now);
             let mut ask = super::dm_sync::dm_next_page_request(since, true);
             if let HavenMessage::DmSyncRequest { ask: n, .. } = &mut ask {
@@ -678,8 +815,18 @@ pub(crate) fn turn_to_newest(
     let all_from = if counted.strict { next.saturating_add(1) } else { next }.max(counted.since);
     let Ok(store) = MessageStore::lease(db_path, db_passphrase) else { return false };
     let top = super::types::now_ms();
-    if store.dm_hole(convo).is_some() || !store.open_dm_hole(convo, (top, ""), all_from, true, top).unwrap_or(false) {
-        return false;
+    if store.dm_hole(convo).is_some_and(|h| h.probe)
+        && let Err(e) = store.drop_dm_probe(convo)
+    {
+        hollow_log!("[HOLLOW-SYNC] {convo}: {e}");
+    }
+    match store.open_dm_hole(convo, (top, ""), all_from, true, top) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            hollow_log!("[HOLLOW-SYNC] {convo}: {e}");
+            return false;
+        }
     }
     drop(store);
     let now = Instant::now();
@@ -692,13 +839,17 @@ pub(crate) fn turn_to_newest(
         if !a.history.record(nonce, asked) {
             return None;
         }
-        Some(if counted.sibling {
+        if counted.sibling {
             a.grant_sibling(peer_str, now);
-            sibling_fill_ask(a.history.held_convos(), convo, since, &cursor, nonce)
-        } else {
+            Some(sibling_fill_ask(a.history.held_convos(), convo, since, &cursor, nonce, !a.history.is_new(peer_str)))
+        } else if a.fill_ask_fits(peer_str, now) {
             a.grant_pages(peer_str, 1, now);
-            friend_desc_ask(since, Some(&cursor), TAIL_LIMIT, nonce)
-        })
+            Some(friend_desc_ask(since, Some(&cursor), TAIL_LIMIT, nonce))
+        } else {
+            // HOL-SEC-259: the window is full; the filler asks from the hole once it frees.
+            a.history.forget(nonce);
+            None
+        }
     });
     hollow_log!("[HOLLOW-SYNC] {convo}: {peer_str} offers {total} row(s) past {}, {} held: taking the rest newest first", counted.since, counted.held);
     if let Some(msg) = msg {
@@ -761,6 +912,13 @@ pub(crate) async fn tick(
         let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
         let read = tokio::task::spawn_blocking(move || {
             let store = MessageStore::lease(&path, &pass).ok()?;
+            // Rows no party's word covers (a live row came first, a crash before a page
+            // settled, an older copy) are probed below their oldest row.
+            match store.open_dm_probes(super::types::now_ms()) {
+                Ok(0) => {}
+                Ok(n) => hollow_log!("[HOLLOW-SYNC] Probing below the oldest row of {n} DM conversation(s)"),
+                Err(e) => hollow_log!("[HOLLOW-SYNC] {e}"),
+            }
             let holes = store.dm_holes(HOLES_MAX);
             let held = if holes.is_empty() { Vec::new() } else { store.get_dm_peer_ids() };
             Some((holes, held))
@@ -794,19 +952,19 @@ fn ask_fills(
         let pool: Vec<u64> = (0..FILL_CONVOS).map(|_| a.next_nonce()).collect();
         let mut pool = pool.into_iter();
         let mut next = || pool.next().unwrap_or(0);
-        let plans = a.history.plan(now, mobile, &|convo| holders(convo, &online, local_master, device_peer_id), &mut next);
+        let plans = a.plan_fills(now, mobile, &|convo| holders(convo, &online, local_master, device_peer_id), &mut next);
         let held = a.history.held_convos().to_vec();
-        let mut out = Vec::new();
-        for p in plans {
-            if p.sibling {
-                a.grant_sibling(&p.device, now);
-                out.push((p.device.clone(), p.convo.clone(), sibling_fill_ask(&held, &p.convo, p.since, &p.cursor, p.nonce)));
-            } else {
-                a.grant_pages(&p.device, 1, now);
-                out.push((p.device.clone(), p.convo.clone(), friend_desc_ask(p.since, Some(&p.cursor), FILL_LIMIT, p.nonce)));
-            }
-        }
-        out
+        plans
+            .into_iter()
+            .map(|p| {
+                let msg = if p.sibling {
+                    sibling_fill_ask(&held, &p.convo, p.since, &p.cursor, p.nonce, !a.history.is_new(&p.device))
+                } else {
+                    friend_desc_ask(p.since, Some(&p.cursor), FILL_LIMIT, p.nonce)
+                };
+                (p.device, p.convo, msg)
+            })
+            .collect::<Vec<_>>()
     });
     let mut asked = Vec::with_capacity(plans.len());
     for (device, convo, msg) in plans {

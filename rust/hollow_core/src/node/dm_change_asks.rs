@@ -53,6 +53,8 @@ pub(crate) const DM_PAGE_ASK_TTL: Duration = Duration::from_secs(30 * 60);
 /// longer than this waits for the window, so what its pages cost us to verify is paced by
 /// our own asks (HOL-SEC-259).
 pub(crate) const DM_PAGES_PER_WINDOW: usize = 24;
+/// Of an identity's page window, what history fill asks leave to catch-up pages.
+pub(crate) const DM_FILL_RESERVE: usize = 8;
 pub(crate) const DM_PAGE_WINDOW: Duration = Duration::from_secs(60);
 /// Next-page asks one device may have waiting for the window.
 const DM_HELD_PER_DEVICE: usize = DM_PAGES_PER_ASK as usize;
@@ -573,6 +575,42 @@ impl DmChangeAsks {
         }
         sent.push(now);
         true
+    }
+
+    /// Whether a history FILL ask may go to `device`'s identity now (and counts it): fill
+    /// asks share the identity's next-page window, leaving [`DM_FILL_RESERVE`] of it to
+    /// catch-up pages, so a fill never holds a catch-up back.
+    pub(crate) fn fill_ask_fits(&mut self, device: &str, now: Instant) -> bool {
+        let sent = self.next_asks.get_or_insert_with(key(&super::resolver::resolve(device), ""), Vec::new);
+        sent.retain(|t| now.saturating_duration_since(*t) < DM_PAGE_WINDOW);
+        if sent.len() >= DM_PAGES_PER_WINDOW - DM_FILL_RESERVE {
+            return false;
+        }
+        sent.push(now);
+        true
+    }
+
+    /// The filler's asks due now ([`super::dm_history::DmHistory::plan`]), each credited:
+    /// a sibling's for the time a sibling ask stands, a friend's for one page and only
+    /// while its identity's window has room ([`Self::fill_ask_fits`]).
+    pub(crate) fn plan_fills(
+        &mut self,
+        now: Instant,
+        mobile: bool,
+        holders: &dyn Fn(&str) -> Vec<(String, bool)>,
+        nonce: &mut dyn FnMut() -> u64,
+    ) -> Vec<super::dm_history::Plan> {
+        let mut history = std::mem::take(&mut self.history);
+        let plans = history.plan(now, mobile, holders, nonce, &mut |device| self.fill_ask_fits(device, now));
+        self.history = history;
+        for p in &plans {
+            if p.sibling {
+                self.grant_sibling(&p.device, now);
+            } else {
+                self.grant_pages(&p.device, 1, now);
+            }
+        }
+        plans
     }
 
     /// Our next-page ask to `device` since `since`: true = send it now (its page is
