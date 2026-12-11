@@ -625,6 +625,14 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   their first await, `_shareEnding` refuses watches and empties the audience, a token mutes any
   capture its share no longer owns. Never dial a general data channel to the relay's forwarder
   (Rust's J1 refuses it). #135, `test/vc_forwarder_share_audio_test.dart`.
+- Two people can share to each other at once, so every share rule is per DIRECTION (#194). A
+  peer's `screen_state{enabled:false}` ends only OUR watch of THEIR share (`_endWatchOfShare`),
+  never our leg to them, their place in `_watchers` or on our forwarder branch (they may still
+  watch or forward ours; taking them off the branch froze our share for a relayed watcher); the whole-peer `_cleanupPeerScreenShare` is for a peer that LEFT. Share cryptors are
+  `screen:<peer>` in BOTH directions, so a closing leg drops only its own side
+  (`_dropShareSenders`/`_dropShareReceivers`, `FrameCryptorService.disableSendersFor`/
+  `disableReceiversFor`), never `disableForPeer`: that froze the share we still watched when we
+  stopped ours. `test/vc_share_stop_keeps_watch_test.dart`.
 - A live share changes source without ending (#172, `switchScreenShareSource` in both
   providers, "Change what you share" beside Stop sharing): a new capture opens with the share's
   own settings, the share's stream field moves FIRST (track pollers, new legs and

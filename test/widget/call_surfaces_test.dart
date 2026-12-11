@@ -151,7 +151,8 @@ CallBarModel _bar({bool muted = false, bool cameraOn = false}) =>
 
 class _StageHost extends StatefulWidget {
   final _Model model;
-  const _StageHost(this.model);
+  final bool fullscreen;
+  const _StageHost(this.model, {this.fullscreen = false});
   @override
   State<_StageHost> createState() => _StageHostState();
 }
@@ -163,7 +164,8 @@ class _StageHostState extends State<_StageHost> {
   void rebuild() => setState(() {});
 
   @override
-  Widget build(BuildContext context) => CallStage(source: source);
+  Widget build(BuildContext context) =>
+      CallStage(source: source, fullscreen: widget.fullscreen);
 }
 
 CallShare _share(String owner, {bool watched = true, bool mine = false}) =>
@@ -418,6 +420,50 @@ void main() {
       await tester.pump();
       final show = tester.getCenter(_semantic('Show the people').first);
       expect(show.dx, hide.dx, reason: 'one toggle, one place');
+    });
+
+    // #194: hiding the people held only in the pane; full screen put them
+    // back over the share every time.
+    testWidgets('hidden people stay hidden in full screen, and back',
+        (tester) async {
+      final model = _Model(
+        [_person(_me, self: true), _person(_juno)],
+        [_share(_mira)],
+        const CallSourceId.screen(_mira),
+      );
+      final strip = find.byWidgetPredicate(
+          (w) => w is CallPersonTile && w.size == CallTileSize.strip);
+      final container = await _pump(tester, _StageHost(model));
+      await tester.tap(_semantic('Hide the people').first);
+      await tester.pump();
+      expect(strip, findsNothing);
+
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: HollowThemeData.dark(),
+          home: Scaffold(body: _StageHost(model, fullscreen: true)),
+        ),
+      ));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(strip, findsNothing, reason: 'the choice holds in full screen');
+      expect(_semantic('Show the people'), findsOneWidget,
+          reason: 'and can be undone there');
+
+      final show = tester.getCenter(_semantic('Show the people'));
+      await tester.tap(_semantic('Show the people'));
+      await tester.pump();
+      expect(strip, findsNWidgets(2));
+      expect(container.read(callStripCollapsedProvider), isFalse);
+      expect(tester.getCenter(_semantic('Hide the people')), show,
+          reason: 'one toggle, one place');
+
+      await tester.tap(_semantic('Hide the people'));
+      await tester.pump();
+      expect(strip, findsNothing);
+      expect(container.read(callStripCollapsedProvider), isTrue);
+      // Let the idle chrome timer run out before the stage goes.
+      await tester.pump(const Duration(seconds: 3));
     });
 
     testWidgets('the bar stays put outside fullscreen', (tester) async {

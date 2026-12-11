@@ -1,0 +1,659 @@
+{
+  "_": [
+    "Issue #194. Two Windows peers in a voice room share Screen 1 and watch each other's share.",
+    "A1: b stopping ITS share must not freeze a's share on b (before the fix a tore down its leg to b on",
+    "b's screen_state false, and b dropped the decryptor of a's share). A2: a stopping its WATCH of b must",
+    "not freeze a's share on b (a dropped its own sender cryptor to b). C: Hide the people holds in full",
+    "screen. share_frames reads framesDecoded twice and fails when a watched share did not move.",
+    "No WINDOW share (fleet_probe): Screen 1 only. Needs a test relay, never production.",
+    "run (mini): pwsh -NoProfile -File scripts/fleet.ps1 -Scenario issue194_share_desktop -Peers a=windows:<x>,b=windows:<y> -Relay <test relay>"
+  ],
+  "peers": [
+    "a",
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "b",
+      "op": "capture",
+      "from": "provider",
+      "key": "peerId",
+      "as": "PEER_B"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "hint:My Awesome Server",
+      "value": "s194-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "server:s194-${RUN}",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "open_server",
+      "name": "s194-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "channel:general",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Create channel",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "dialog > text:Create channel",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Voice",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "dialog > type:TextField",
+      "value": "stage-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "channel:stage-${RUN}",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "right_click",
+      "target": "server:s194-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "menu > text:Invite people"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:HollowCopyField",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "target": "type:HollowCopyField",
+      "as": "INVITE"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "dialog",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Invite link",
+      "value": "${INVITE}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Join",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "server:s194-${RUN}",
+      "timeout_ms": 90000
+    },
+    {
+      "peer": "b",
+      "op": "open_server",
+      "name": "s194-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "channel:stage-${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Mute",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Unmute",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Mute",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Unmute",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:_VoiceParticipantRow",
+      "count": 2,
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:_VoiceParticipantRow",
+      "timeout_ms": 60000,
+      "count": 2
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 6000,
+      "why": "Legs connect."
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "#194: a shares, b watches a"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Share",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "type:ScreenShareDialog",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Stop sharing",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-a's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Watch probe-a's screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:RTCVideoView",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 4000,
+      "why": "The watch leg settles."
+    },
+    {
+      "peer": "b",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "a's share plays on b"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "#194: b shares too, a watches b"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Share",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:ScreenShareDialog",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Stop sharing",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-b's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-b's screen",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:RTCVideoView",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 4000,
+      "why": "The watch leg settles."
+    },
+    {
+      "peer": "a",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "b's share plays on a"
+    },
+    {
+      "peer": "b",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "a's share still plays on b"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "PROOF A1: b stops ITS share; a's share must keep playing on b"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "semantics:Stop sharing",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 5000,
+      "why": "Pre-fix, a closed its leg to b here and b dropped the decryptor of a's share."
+    },
+    {
+      "peer": "b",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "a's share still plays on b after b stopped sharing"
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a1_after_b_stops"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "PROOF C: b hides the people; full screen keeps them hidden"
+    },
+    {
+      "peer": "b",
+      "op": "hover",
+      "target": "semantics:Hide the people",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Hide the people",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Show the people",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "c_pane_people_hidden"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Full screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:CallFullscreenRoute",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Show the people",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "b",
+      "op": "expect_count",
+      "target": "semantics:Hide the people",
+      "value": 0
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "c_fullscreen_people_hidden"
+    },
+    {
+      "peer": "b",
+      "op": "hover",
+      "target": "semantics:Show the people",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Show the people",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Hide the people",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "c_fullscreen_people_shown"
+    },
+    {
+      "peer": "b",
+      "op": "hover",
+      "target": "semantics:Hide the people",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Hide the people",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "key",
+      "value": "escape"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:CallFullscreenRoute",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Show the people",
+      "timeout_ms": 5000
+    },
+    {
+      "peer": "b",
+      "op": "hover",
+      "target": "semantics:Show the people",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Show the people",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "PROOF A2: b shares again, a watches it, then a STOPS WATCHING b; a's share must keep playing on b"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Share",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:ScreenShareDialog",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Stop sharing",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-b's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Watch probe-b's screen",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:RTCVideoView",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 4000,
+      "why": "The watch leg settles."
+    },
+    {
+      "peer": "b",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "a's share plays on b before a unwatches"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 5000,
+      "why": "Pre-fix, a dropped the encryptor of its share to b here."
+    },
+    {
+      "peer": "b",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "a's share still plays on b after a stopped watching b"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "#194 done: both stop sharing"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 2000
+    }
+  ]
+}
