@@ -34,4 +34,39 @@ void main() {
       expect(block, contains("'sdp': markShareSframe("), reason: type);
     }
   });
+
+  test('a DM share offer names the kinds it seals in its session name', () {
+    final sealed = markShareSeals(crlf, ['screen_video', 'screen_audio']);
+    expect(sealed,
+        crlf.replaceFirst('s=-', 's=$kShareSframeMark seals=screen_video,screen_audio'));
+    expect(shareSdpSeals(sealed), {'screen_video', 'screen_audio'});
+    expect(shareSdpSeals(markShareSeals(crlf, const [])), isEmpty);
+    expect(shareSdpSeals(crlf), isNull, reason: 'a 0.15.0 offer');
+    expect(shareSdpSeals(markShareSframe(crlf)), isNull,
+        reason: 'the bare mark names nothing');
+    expect(shareSdpSeals(markShareSeals(crlf.replaceAll('\r\n', '\n'),
+        ['screen_video'])), {'screen_video'});
+  });
+
+  test('a seals list keeps only the share kinds, and only the session '
+      'section counts', () {
+    expect(
+        shareSdpSeals(crlf.replaceFirst(
+            's=-', 's=$kShareSframeMark seals=video,screen_video,x,,')),
+        {'screen_video'});
+    const late = 'v=0\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n'
+        's=hollow-share-sframe1 seals=screen_video\r\n';
+    expect(shareSdpSeals(late), isNull);
+  });
+
+  test('every DM share offer names its seals and every answer is marked', () {
+    final src = File('lib/src/core/providers/call_provider.dart')
+        .readAsStringSync()
+        .replaceAll('\r\n', '\n');
+    expect(RegExp(r"'screen_offer',\s*jsonEncode\(\s*\{'call_id': callId, "
+            r"'sdp': markShareSeals\(").hasMatch(src),
+        isTrue);
+    expect(src, contains("'screen_answer',\n        jsonEncode({'call_id': "
+        "callId, 'sdp': markShareSframe(answerSdp)})"));
+  });
 }

@@ -643,6 +643,22 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   decryptor failing past `shareDecryptGrace` (4 s) re-watches its share. A share ending runs the
   same release as an unwatch (forwarder detach, assignment, early ICE), minus the `screen_watch`.
   `test/vc_share_stop_keeps_watch_test.dart`.
+- A DM call's share legs are sealed on EVERY leg (R-ME-01; before, only the first leg of a call
+  and none after a media rebuild: `enableFor*` kept the first `screen:<peer>` cryptor). They use
+  their OWN cryptor service (`CallNotifier._shareCryptor`, never the voice session's, which a
+  rebuild disposes) and a cryptor name PER LEG (`screen:<peer>/<n>`), dropped after that leg
+  closes; never name a share cryptor per peer again, and never bind one through
+  `_service.frameCryptor`. A share offer's session name says what its leg seals
+  (`markShareSeals`, `s=hollow-share-sframe1 seals=...`; the node forwards only `call_id` and
+  `sdp`, so never put it in a JSON key) and the viewer opens exactly that; answers carry the plain
+  mark. A 0.15.0 peer seals and opens only its first leg of each kind per voice session, so
+  toward it a leg is sealed or opened only while its holdings say it will (`_oldViewerHolds`
+  from its answers, late ones too; `_oldSharerHolds` from every offer, watched or not), its legs
+  after that run DTLS-only at both ends (never one end sealed). A rebuild beside a peer not known
+  to mark drops the live share cryptors and offers or watches the shares again once the call
+  reconnects. A leg that must be sealed or opened and cannot be is not offered or answered. A
+  watched decryptor failing past 4 s re-watches (3 per share). `test/dm_share_sframe_test.dart`
+  (two ends plus a 0.15.0 model; its wire forwards share descriptions as the node does).
 - A live share changes source without ending (#172, `switchScreenShareSource` in both
   providers, "Change what you share" beside Stop sharing): a new capture opens with the share's
   own settings, the share's stream field moves FIRST (track pollers, new legs and

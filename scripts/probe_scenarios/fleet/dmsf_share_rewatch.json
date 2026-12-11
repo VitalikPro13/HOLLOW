@@ -1,0 +1,443 @@
+{
+  "_": [
+    "R-ME-01 (DM share SFrame): every leg of a DM call share is sealed at both ends, not only the first.",
+    "a shares Screen 1 to b; b watches (leg 1), stops watching and watches again (leg 2); a stops and",
+    "shares again (leg 3); a rebuilds the media session with the share live (the leg keeps its cryptors);",
+    "b watches again (leg 4). Proof is in each peer's hollow_debug.log: a logs \"Share leg to <b> sealed:",
+    "screen_video\" per leg, b \"Share leg from <a> opened: screen_video\", and the native cryptors report",
+    "\"[HOLLOW-SFRAME] Sender screen:<b>/N\" and \"Receiver screen:<a>/N (screen_video) state:",
+    "FrameCryptorState.FrameCryptorStateOk\" for every leg N (Ok = frames sealed and opened).",
+    "Before the fix only leg 1 printed cryptor lines. Needs FRESH Windows peers (a DM call needs a",
+    "microphone) on a test relay, never production. Screen 1 only.",
+    "run: FLEET_BACKEND=macos pwsh scripts/fleet.ps1 -Scenario dmsf_share_rewatch -Peers a=windows:<x>,b=windows:<y> -Relay <test relay>"
+  ],
+  "peers": [
+    "a",
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "from": "provider",
+      "key": "peerId",
+      "as": "PEER_A"
+    },
+    {
+      "peer": "b",
+      "op": "capture",
+      "from": "provider",
+      "key": "peerId",
+      "as": "PEER_B"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > text:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Paste an ID, or type a nickname",
+      "value": "${PEER_A}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Send request",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Needs Attention",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Accept",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:_FriendsManager",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:probe-a"
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "field",
+      "value": "route check ${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "key",
+      "value": "enter"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:probe-b",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:probe-b"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:route check ${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Start voice call",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Accept",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Accept",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "active",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "leg 1: a shares Screen 1, b watches"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Share",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Watch",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Watch",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:ShareTile",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 5000,
+      "why": "Frames decrypt and the cryptor reports its state."
+    },
+    {
+      "peer": "b",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "dmsf-01-leg1"
+    },
+    {
+      "peer": "b",
+      "op": "log",
+      "message": "leg 2: b stops watching and watches again"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 2000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Watch",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Watch",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:ShareTile",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 5000,
+      "why": "The second leg decrypts."
+    },
+    {
+      "peer": "b",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "dmsf-02-leg2-rewatch"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "leg 3: a stops sharing and shares again"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 2000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Share",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Watch",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Watch",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:ShareTile",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 5000,
+      "why": "The third leg decrypts."
+    },
+    {
+      "peer": "b",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "dmsf-03-leg3-reshare"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "a rebuilds the media session with the share live: the share leg keeps its cryptors"
+    },
+    {
+      "peer": "a",
+      "op": "call_rebuild"
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 10000,
+      "why": "The rebuilt voice connection reconnects."
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "active",
+      "timeout_ms": 45000
+    },
+    {
+      "peer": "b",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "dmsf-04-after-rebuild"
+    },
+    {
+      "peer": "b",
+      "op": "log",
+      "message": "leg 4: b watches again after the rebuild"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 2000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Watch",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Watch",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:ShareTile",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 5000,
+      "why": "The fourth leg decrypts."
+    },
+    {
+      "peer": "b",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "dmsf-05-leg4"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 1500
+    }
+  ]
+}

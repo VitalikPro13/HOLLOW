@@ -540,7 +540,7 @@ Every audio and video track now carries SFrame. A re-offer narrows each video tr
 
 In a voice channel, closing a share connection drops only the cryptors of its own direction, because both directions between two people use one name. Every share description a member sends carries the session name `hollow-share-sframe1`, so a member can tell when a 0.15.0 build has left a connection without a cryptor and rebuild it.
 
-**Known gap in 1:1 calls.** In a DM call, only the first screen-share connection of a call is SFrame-encrypted. When the viewer stops watching and watches again, the sharer stops and starts again, or the share is offered again at a new resolution, the new connection carries the video under DTLS-SRTP alone, peer to peer or through TURN. So does a share connection made after the call's media has been rebuilt. Shares in server voice channels are not affected. This is an open item.
+In a 1:1 call, each screen-share connection gets its own cryptor, made when the connection opens and dropped when it closes, so watching again, stopping and restarting a share, or offering it again at a new resolution never leaves a connection without SFrame. These cryptors live apart from the voice session, so a media rebuild leaves a live share encrypted. Every share offer names in its session name which tracks it encrypts, and the viewer decrypts exactly those. Up to 0.15.0, only the first share connection of a call was encrypted, and none after a media rebuild. With a peer still on 0.15.0, each connection is encrypted at both ends or at neither, as that version does it, and a media rebuild offers the shares again so they are encrypted afresh.
 
 Every SFrame-protected track in a session or epoch uses the same key.
 

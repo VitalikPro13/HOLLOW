@@ -19,6 +19,9 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
   /// Sender cryptors for the senders it names fail to create.
   bool Function(RTCRtpSender sender)? failSender;
 
+  /// Receiver cryptors fail to create.
+  bool failReceivers = false;
+
   /// Whether a live cryptor was made on this very sender object.
   bool seals(RTCRtpSender sender) =>
       made.any((c) => identical(c.sender, sender) && !c.disposed);
@@ -54,9 +57,11 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
     required RTCRtpReceiver receiver,
     required Algorithm algorithm,
     required KeyProvider keyProvider,
-  }) async =>
-      _keep(FakeFrameCryptor('rx${_made++}', participantId, calls)
-        ..receiver = receiver);
+  }) async {
+    if (failReceivers) throw StateError('no receiver cryptor');
+    return _keep(FakeFrameCryptor('rx${_made++}', participantId, calls)
+      ..receiver = receiver);
+  }
 
   FakeFrameCryptor _keep(FakeFrameCryptor c) {
     made.add(c);
@@ -77,8 +82,11 @@ class FakeKeyProvider implements KeyProvider {
     calls.add('setSharedKey:$index');
   }
 
+  /// Whether its owner disposed it (the end of a cryptor service).
+  bool disposed = false;
+
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() async => disposed = true;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

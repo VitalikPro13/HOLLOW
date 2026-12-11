@@ -468,13 +468,13 @@ Two paths, routed by **call identity, NOT status**: `if (_service.hasActiveCall)
 
 **`handlePeerDisconnected(peerId)`** -- auto-ends call if the peer goes offline.
 
-**`_cleanup()`** -- cancels timers, resets `_renegotiationInProgress`, closes both screen share services, resets `focusedDmSourceProvider`, resets state to `CallState.idle`.
+**`_cleanup()`** -- cancels timers, resets `_renegotiationInProgress`, closes both screen share services, disposes the call's share cryptors and forgets the peer's share mark and holdings, resets `focusedDmSourceProvider`, resets state to `CallState.idle`.
 
 **`_generateCallId()`** -- 16-byte random hex string.
 
 **`_generateSframeKey()`** -- 32-byte cryptographically secure random hex string.
 
-**`_enableSframeOnScreenShare(pc, peerId, {isSender})`** -- enables SFrame on screen share PC tracks using the call's `FrameCryptorService`.
+**DM share SFrame (R-ME-01, HOL-SEC-290)** -- share legs have their OWN `FrameCryptorService` (`_shareCryptor()`, keyed with the call key, disposed in `_cleanup`), so a media rebuild (`VoiceService._teardownFrameCryptor`) never touches them; every leg gets its own cryptor name `screen:<peer>/<n>` (`_shareLegName`), dropped by `_closeShareLeg` AFTER the leg's close. `_sealShareLeg` (sharer, before the offer) seals every kind for a marking or not-yet-heard peer, and for a 0.15.0 viewer only the kinds it holds no decryptor for (`_oldViewerHolds`, from its unmarked answers, even late ones); a sender that had to be sealed and was not = no offer (fail closed). The offer's session name says what it sealed (`markShareSeals`: `s=hollow-share-sframe1 seals=screen_video`; the node re-sends only `call_id` + `sdp`, so a JSON key would vanish). `_openShareLeg` (viewer, before the answer) opens exactly those kinds, or for a 0.15.0 sharer the kinds it held no encryptor for before this offer (`_oldSharerHolds`, recorded for EVERY unmarked offer, watched or not); a receiver that must open and cannot = no answer. Answers carry the plain mark; `_peerMarksShares` learns from both. A rebuild beside a peer not known to mark (`_shareLegsFollowRebuild`) drops the live share cryptors (its own died with its voice service), forgets the holdings and, once the rebuilt session connects (`_rebuildStaleShareLegs` from `_restoreAfterMediaRestart`), offers our share and watches theirs again. `_onShareCryptorState`: a watched decryptor failing past `shareDecryptGrace` (4 s) re-watches, 3 per share. `test/dm_share_sframe_test.dart` (pair rig with a 0.15.0 model), `test/dm_share_sframe_rewatch_test.dart`.
 
 **`_hexToBytes(hex)`** -- converts hex string to `Uint8List`.
 
