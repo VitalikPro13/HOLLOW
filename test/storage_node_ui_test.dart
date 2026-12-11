@@ -113,6 +113,16 @@ void main() {
     weReachTheirs: true,
   );
 
+  group('fingerprint layout', () {
+    test('a fingerprint shows as two lines of four groups, never broken inside a group', () {
+      expect(nodeFingerprintLines('4e73-44f8-3931-028c-183c-1c78-062f-8cb4'),
+          '4e73-44f8-3931-028c\n183c-1c78-062f-8cb4');
+    });
+    test('any other shape is shown as Rust spelled it', () {
+      expect(nodeFingerprintLines('ab-cd'), 'ab-cd');
+    });
+  });
+
   group('node link status', () {
     test('healthy both ways reads working for both', () {
       expect(nodeOwnerLine(healthy, 'Maya').tone, NodeTone.good);
@@ -291,7 +301,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(actions.calls, ['probe node.example.org']);
       expect(find.text(kNodeTrustTitle), findsOneWidget);
-      expect(find.text('c41d-09e7-aa3b-5f28-16e0-d7c9-4b3a-1f65'),
+      expect(find.text(nodeFingerprintLines('c41d-09e7-aa3b-5f28-16e0-d7c9-4b3a-1f65')),
           findsOneWidget);
       expect(find.byKey(const ValueKey('node-token')), findsNothing,
           reason: 'a claimed node asks no token');
@@ -340,8 +350,8 @@ void main() {
       expect(actions.calls, ['probe https://node.example.org/'],
           reason: 'it reads the new key at once');
       expect(find.text(kNodeKeyChangedTitle), findsOneWidget);
-      expect(find.text(_trusted.fingerprint), findsOneWidget);
-      expect(find.text(_fresh.fingerprint), findsOneWidget);
+      expect(find.text(nodeFingerprintLines(_trusted.fingerprint)), findsOneWidget);
+      expect(find.text(nodeFingerprintLines(_fresh.fingerprint)), findsOneWidget);
       expect(actions.calls.where((c) => c.startsWith('connect')), isEmpty,
           reason: 'never trusted by itself');
       await tester.enterText(find.byKey(const ValueKey('node-token')), 'ab' * 32);

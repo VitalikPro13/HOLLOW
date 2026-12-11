@@ -106,6 +106,14 @@ const kNodeTrustBody =
 const kNodeTrustConfirm = 'They match';
 const kNodeTrustTokenNote =
     'This node is new, so it also needs the setup token hollow-blobd printed.';
+/// [fp] as two lines of four groups, so a narrow field never wraps inside a
+/// group (a split group reads as a mismatch when comparing); other shapes as is.
+String nodeFingerprintLines(String fp) {
+  final groups = fp.split('-');
+  if (groups.length != 8) return fp;
+  return '${groups.take(4).join('-')}\n${groups.skip(4).join('-')}';
+}
+
 const kNodeFingerprintTrusted = 'Fingerprint you trusted';
 const kNodeFingerprintNew = 'New fingerprint';
 const kNodeKeyReading = 'Reading the key the node answers with...';

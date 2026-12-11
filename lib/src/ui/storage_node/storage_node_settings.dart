@@ -432,11 +432,19 @@ class _NodeConnectDialogState extends ConsumerState<NodeConnectDialog>
         const SizedBox(height: HollowSpacing.lg),
         if (moved) ...[
           HollowCopyField(
-              value: old.fingerprint, label: kNodeFingerprintTrusted),
+              value: nodeFingerprintLines(old.fingerprint),
+              copyValue: old.fingerprint,
+              label: kNodeFingerprintTrusted),
           const SizedBox(height: HollowSpacing.md),
-          HollowCopyField(value: probe.fingerprint, label: kNodeFingerprintNew),
+          HollowCopyField(
+              value: nodeFingerprintLines(probe.fingerprint),
+              copyValue: probe.fingerprint,
+              label: kNodeFingerprintNew),
         ] else
-          HollowCopyField(value: probe.fingerprint, label: kNodeFingerprint),
+          HollowCopyField(
+              value: nodeFingerprintLines(probe.fingerprint),
+              copyValue: probe.fingerprint,
+              label: kNodeFingerprint),
         if (_needsToken) ...[
           const SizedBox(height: HollowSpacing.lg),
           const HollowDialogText(kNodeTrustTokenNote),
