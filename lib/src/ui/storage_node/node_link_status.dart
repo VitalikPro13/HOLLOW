@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
-import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -87,18 +86,18 @@ class _LinkActions {
     }
   }
 
-  /// Our node stops being offered to this friend: they leave the picks, and
-  /// "All friends" becomes every other friend.
+  /// Our node stops being offered to this friend alone: under "All friends"
+  /// they are left out (friends added later still get an offer), under
+  /// "Picked friends" they leave the picks.
   Future<void> stopOffering() => _run(() {
         final sharing = ref.read(nodeSharingProvider);
-        final picks = sharing.mode == 'all'
-            ? [
-                for (final f in ref.read(friendsProvider).values)
-                  if (f.status == 'accepted') f.peerId,
-              ]
-            : [...sharing.picks];
-        picks.remove(master);
-        return ref.read(nodeActionsProvider).setGrants('picked', picks);
+        final actions = ref.read(nodeActionsProvider);
+        if (sharing.mode == 'all') {
+          return actions.setGrants('all',
+              leftOut: {...sharing.leftOut, master}.toList()..sort());
+        }
+        return actions.setGrants('picked',
+            picks: [...sharing.picks]..remove(master));
       });
 
   /// A signed decline (Q9), or the accept that undoes one.
@@ -126,19 +125,25 @@ class NodeLinkSummary extends ConsumerWidget {
           title: kNodeYourNode,
           line: nodeOwnerLine(v, name),
           touch: touch,
-          action: v.theyAccepted == false
-              ? null
-              : (kNodeStopOffering, act.stopOffering),
+          actions: [
+            if (v.theyAccepted != false)
+              (kNodeStopOffering, act.stopOffering, false),
+          ],
         ),
       if (v.theyOffer)
         _LinkRow(
           title: nodeTheirNode(name),
           line: nodeFriendLine(v, name),
           touch: touch,
-          action: switch (v.weAccepted) {
-            true => (kNodeStopUsing, () => act.answer(false)),
-            false => (kNodeUseIt, () => act.answer(true)),
-            null => null,
+          // Unanswered: the note's own pair, so an offer whose note scrolled
+          // out of the loaded chat is still answerable here.
+          actions: switch (v.weAccepted) {
+            true => [(kNodeStopUsing, () => act.answer(false), false)],
+            false => [(kNodeUseIt, () => act.answer(true), false)],
+            null => [
+                (kNodeOfferNotNow, () => act.answer(false), false),
+                (kNodeUseIt, () => act.answer(true), true),
+              ],
           },
         ),
     ];
@@ -155,25 +160,66 @@ class NodeLinkSummary extends ConsumerWidget {
   }
 }
 
-class _LinkRow extends StatelessWidget {
+/// (label, action, outline): ghost unless it is the row's yes.
+typedef _LinkAction = (String, Future<void> Function(), bool);
+
+class _LinkRow extends StatefulWidget {
   final String title;
   final NodeLine line;
-  final (String, Future<void> Function())? action;
+  final List<_LinkAction> actions;
   final bool touch;
 
   const _LinkRow({
     required this.title,
     required this.line,
-    required this.action,
+    required this.actions,
     required this.touch,
   });
 
   @override
+  State<_LinkRow> createState() => _LinkRowState();
+}
+
+class _LinkRowState extends State<_LinkRow> {
+  /// The action whose request runs: it shows busy, the others wait.
+  int? _running;
+
+  Future<void> _press(int i) async {
+    setState(() => _running = i);
+    try {
+      await widget.actions[i].$2();
+    } finally {
+      if (mounted) setState(() => _running = null);
+    }
+  }
+
+  Widget _button(int i) {
+    final (label, _, outline) = widget.actions[i];
+    final touch = widget.touch;
+    final onPressed = _running != null ? null : () => _press(i);
+    final child = Text(label);
+    return outline
+        ? HollowButton.outline(
+            compact: !touch,
+            touch: touch,
+            loading: _running == i,
+            onPressed: onPressed,
+            child: child)
+        : HollowButton.ghost(
+            compact: !touch,
+            touch: touch,
+            loading: _running == i,
+            onPressed: onPressed,
+            child: child);
+  }
+
+  @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
-    final action = this.action;
-    // The action sits on the title's line, so the status runs the full width
-    // of a narrow panel.
+    final touch = widget.touch;
+    final actions = widget.actions;
+    // One action sits on the title's line, so the status runs the full width
+    // of a narrow panel; a pair goes under the status, where both fit.
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -182,26 +228,32 @@ class _LinkRow extends StatelessWidget {
           children: [
             Expanded(
               child: Text(
-                title,
+                widget.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: (touch ? HollowTypography.bodyTouch : HollowTypography.label)
                     .copyWith(color: hollow.textPrimary),
               ),
             ),
-            if (action != null) ...[
+            if (actions.length == 1) ...[
               const SizedBox(width: HollowSpacing.sm),
-              HollowButton.ghost(
-                compact: !touch,
-                touch: touch,
-                onPressed: action.$2,
-                child: Text(action.$1),
-              ),
+              _button(0),
             ],
           ],
         ),
         const SizedBox(height: HollowSpacing.xxs),
-        NodeStatusLine(line.text, line.tone, touch: touch),
+        NodeStatusLine(widget.line.text, widget.line.tone, touch: touch),
+        if (actions.length > 1) ...[
+          const SizedBox(height: HollowSpacing.sm),
+          Row(
+            children: [
+              for (var i = 0; i < actions.length; i++) ...[
+                if (i > 0) const SizedBox(width: HollowSpacing.sm),
+                _button(i),
+              ],
+            ],
+          ),
+        ],
       ],
     );
   }

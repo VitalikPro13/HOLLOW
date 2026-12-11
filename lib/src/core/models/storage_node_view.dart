@@ -136,12 +136,17 @@ class NodeSharingView {
   /// MASTER ids, for "picked".
   final List<String> picks;
 
+  /// MASTER ids "all" leaves out; every other friend, later ones too, gets an
+  /// offer.
+  final List<String> leftOut;
+
   /// "ask" | "always" | "never".
   final String offerDefault;
 
   const NodeSharingView({
     this.mode = 'none',
     this.picks = const [],
+    this.leftOut = const [],
     this.offerDefault = 'ask',
   });
 }

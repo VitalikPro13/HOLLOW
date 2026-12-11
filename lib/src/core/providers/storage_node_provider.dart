@@ -20,7 +20,20 @@ T? _read<T extends Object>(T? Function() f) {
   }
 }
 
-/// Our own node; null while none is set.
+/// Our own node setting could not be read (store locked, node not running):
+/// Settings says so and offers a retry, never "No node connected".
+final ownNodeReadFailedProvider = Provider<bool>((ref) {
+  ref.watch(storageNodeRevisionProvider);
+  try {
+    node_api.storageNodeOwn();
+    return false;
+  } catch (_) {
+    return true;
+  }
+});
+
+/// Our own node; null while none is set or while it cannot be read
+/// ([ownNodeReadFailedProvider] tells the two apart).
 final ownNodeViewProvider = Provider<OwnNodeView?>((ref) {
   ref.watch(storageNodeRevisionProvider);
   final own = _read(node_api.storageNodeOwn);
@@ -38,6 +51,7 @@ final nodeSharingProvider = Provider<NodeSharingView>((ref) {
   return NodeSharingView(
     mode: grants?.mode ?? 'none',
     picks: grants?.picks ?? const [],
+    leftOut: grants?.leftOut ?? const [],
     offerDefault: _read(node_api.storageNodeOfferDefault) ?? 'ask',
   );
 });
@@ -119,8 +133,11 @@ class NodeActions {
 
   Future<void> removeOwn() => _then(node_api.storageNodeRemoveOwn());
 
-  Future<void> setGrants(String mode, List<String> picks) =>
-      _then(node_api.storageNodeSetGrants(mode: mode, picks: picks));
+  /// [picks] count under "picked", [leftOut] under "all".
+  Future<void> setGrants(String mode,
+          {List<String> picks = const [], List<String> leftOut = const []}) =>
+      _then(node_api.storageNodeSetGrants(
+          mode: mode, picks: picks, leftOut: leftOut));
 
   Future<void> setOfferDefault(String value) =>
       _then(node_api.storageNodeSetOfferDefault(value: value));

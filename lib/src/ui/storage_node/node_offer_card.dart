@@ -67,7 +67,7 @@ class _NodeOfferNoteState extends ConsumerState<NodeOfferNote> {
     return HollowNoteRow(
       timestamp: note.at,
       semanticLabel: [
-        nodeOfferTitle(name),
+        '${nodeOfferTitle(name)}.',
         nodeOfferBody(name),
         ?answer,
       ].join(' '),

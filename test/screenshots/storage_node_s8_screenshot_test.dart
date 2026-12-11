@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
@@ -24,6 +25,7 @@ import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
+import 'package:hollow/src/ui/chat/message_text_parser.dart' show debugTouchFormOverride;
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart';
@@ -94,6 +96,11 @@ class _Profiles extends ProfileNotifier {
         _priya: _profile(_priya, 'Priya'),
         kLocalPeerId: _profile(kLocalPeerId, 'Alex'),
       };
+}
+
+class _NoFriends extends FriendsNotifier {
+  @override
+  Map<String, FriendInfo> build() => const {};
 }
 
 class _Friends extends FriendsNotifier {
@@ -211,14 +218,20 @@ String _fp(String id) => [
 
 /// A fresh node at whatever address is typed, unclaimed, under a new key.
 class _Actions extends NodeActions {
-  _Actions() : super(onChanged: _none);
+  _Actions({this.unreachable = false}) : super(onChanged: _none);
   static void _none() {}
 
+  /// The node does not answer its probe.
+  final bool unreachable;
+
   @override
-  Future<NodeProbeView> probe(String endpoint) async => NodeProbeView(
-      endpoint: 'https://node.vitalii.example/',
-      nodeId: _newNodeId,
-      fingerprint: _fp(_newNodeId));
+  Future<NodeProbeView> probe(String endpoint) async {
+    if (unreachable) throw Exception('The storage node did not answer');
+    return NodeProbeView(
+        endpoint: 'https://node.vitalii.example/',
+        nodeId: _newNodeId,
+        fingerprint: _fp(_newNodeId));
+  }
 
   @override
   Future<void> connect(String endpoint, String nodeId, String token) async {}
@@ -277,6 +290,10 @@ const _offered = NodeLinkView(
   theirHost: 'files.maya.example',
 );
 
+/// Maya offers her node and we have not answered: the panel's row answers it.
+const _offerUnanswered =
+    NodeLinkView(theyOffer: true, theirHost: 'files.maya.example');
+
 const _pending = NodeLinkView(
   weOffer: true,
   theyAccepted: null,
@@ -293,20 +310,26 @@ List<Override> _nodeOverrides({
   NodeOfferView? offer,
   bool foreign = false,
   bool files = false,
+  bool readFailed = false,
+  bool unreachable = false,
+  bool noFriends = false,
 }) =>
     hollowTestOverrides(extra: [
       deviceLinkProvider.overrideWith(_Links.new),
       connectionStatusProvider.overrideWith(TestRelayStatus.new),
       profileProvider.overrideWith(_Profiles.new),
-      friendsProvider.overrideWith(_Friends.new),
+      friendsProvider
+          .overrideWith(noFriends ? _NoFriends.new : _Friends.new),
       chatProvider.overrideWith(() => _Chat(files)),
       fileTransferProvider.overrideWith(_Transfers.new),
       ownNodeViewProvider.overrideWithValue(own),
+      ownNodeReadFailedProvider.overrideWithValue(readFailed),
       nodeSharingProvider.overrideWithValue(sharing),
       nodeLinkViewProvider.overrideWith((_, m) => m == _maya ? link : null),
       nodeOfferViewProvider.overrideWith((_, m) => m == _maya ? offer : null),
       nodeForeignOfferProvider.overrideWith((_, m) => m == _maya && foreign),
-      nodeActionsProvider.overrideWithValue(_Actions()),
+      nodeActionsProvider
+          .overrideWithValue(_Actions(unreachable: unreachable)),
     ]);
 
 void main() {
@@ -390,6 +413,11 @@ void main() {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
+    // A phone shot draws what a phone draws: touch text and targets, and no
+    // desktop-only rows (the variant alone cannot reach `Platform`).
+    debugTouchFormOverride = defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+    addTearDown(() => debugTouchFormOverride = null);
     final container = live = ProviderContainer(overrides: overrides);
     await tester.pumpWidget(UncontrolledProviderScope(
       container: container,
@@ -563,7 +591,7 @@ void main() {
           overrides: _nodeOverrides(
               own: _own(OwnNodeHealth.ok),
               sharing: const NodeSharingView(
-                  mode: 'all', offerDefault: 'always')));
+                  mode: 'all', leftOut: [_jonas], offerDefault: 'always')));
       await toPrivacy(t);
       await capture(t, 'privacy_phone_${theme(light)}');
       await finish(t);
@@ -586,6 +614,58 @@ void main() {
     await t.tap(find.text(kNodeChoose));
     await settle(t);
     await capture(t, 'privacy_desktop_pick_dialog_dark');
+    await finish(t);
+  }, variant: _desktop);
+
+  const allButJonas =
+      NodeSharingView(mode: 'all', leftOut: [_jonas], offerDefault: 'ask');
+
+  testWidgets('privacy desktop, all friends but one', (t) async {
+    await desktopSettings(t, SettingsCategory.security,
+        overrides:
+            _nodeOverrides(own: _own(OwnNodeHealth.ok), sharing: allButJonas));
+    await toPrivacy(t);
+    await capture(t, 'privacy_desktop_leftout_dark');
+    await t.tap(find.text(kNodeChoose));
+    await settle(t);
+    await capture(t, 'privacy_desktop_leftout_dialog_dark');
+    await finish(t);
+  }, variant: _desktop);
+
+  testWidgets('privacy desktop, pick dialog, no friends', (t) async {
+    await desktopSettings(t, SettingsCategory.security,
+        overrides: _nodeOverrides(
+            own: _own(OwnNodeHealth.ok), sharing: picked, noFriends: true));
+    await toPrivacy(t);
+    await t.tap(find.text(kNodeChoose));
+    await settle(t);
+    await capture(t, 'privacy_desktop_pick_dialog_empty_dark');
+    await finish(t);
+  }, variant: _desktop);
+
+  testWidgets('settings desktop, read failed', (t) async {
+    await desktopSettings(t, SettingsCategory.storageNode,
+        overrides: _nodeOverrides(readFailed: true));
+    await capture(t, 'settings_desktop_readfailed_dark');
+    await finish(t);
+  }, variant: _desktop);
+
+  testWidgets('settings phone, read failed', (t) async {
+    await pump(t,
+        size: phone,
+        home: phonePage(SettingsCategory.storageNode),
+        overrides: _nodeOverrides(readFailed: true));
+    await capture(t, 'settings_phone_readfailed_dark');
+    await finish(t);
+  }, variant: _phone);
+
+  testWidgets('settings desktop, key changed, node unreachable', (t) async {
+    await desktopSettings(t, SettingsCategory.storageNode,
+        overrides: _nodeOverrides(
+            own: _own(OwnNodeHealth.keyChanged), unreachable: true));
+    await t.tap(find.text(kNodeCheckKey));
+    await settle(t);
+    await capture(t, 'settings_desktop_keychanged_unreachable_dark');
     await finish(t);
   }, variant: _desktop);
 
@@ -631,13 +711,16 @@ void main() {
   for (final light in [false, true]) {
     testWidgets('offer desktop, ${theme(light)}', (t) async {
       await dmDesktop(t,
-          light: light, overrides: _nodeOverrides(offer: offer));
+          light: light,
+          overrides: _nodeOverrides(offer: offer, link: _offerUnanswered));
       await capture(t, 'offer_desktop_${theme(light)}');
       await finish(t);
     }, variant: _desktop);
 
     testWidgets('offer phone, ${theme(light)}', (t) async {
-      await dmPhone(t, light: light, overrides: _nodeOverrides(offer: offer));
+      await dmPhone(t,
+          light: light,
+          overrides: _nodeOverrides(offer: offer, link: _offerUnanswered));
       await capture(t, 'offer_phone_${theme(light)}');
       await finish(t);
     }, variant: _phone);
@@ -650,7 +733,11 @@ void main() {
                 owner: _maya,
                 host: 'files.maya.example',
                 state: 'accepted',
-                at: offer.at)));
+                at: offer.at),
+            link: const NodeLinkView(
+                theyOffer: true,
+                weAccepted: true,
+                theirHost: 'files.maya.example')));
     await capture(t, 'offer_desktop_answered_dark');
     await finish(t);
   }, variant: _desktop);

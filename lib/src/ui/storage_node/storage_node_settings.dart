@@ -59,13 +59,32 @@ class _StorageNodeSettingsPageState
   Widget build(BuildContext context) {
     final now = widget.now;
     final node = ref.watch(ownNodeViewProvider);
+    final failed = ref.watch(ownNodeReadFailedProvider);
     final touch = SettingsDensity.touchOf(context);
     final clock = now ?? DateTime.now();
     return SettingsPage(
       title: kNodePageTitle,
       intro: kNodeIntro,
       children: [
-        if (node == null && touch)
+        // A read that failed is not "none": nothing here offers Connect.
+        if (failed)
+          SettingsSection(
+            title: kNodeYourNode,
+            children: [
+              SettingsRow(
+                title: kNodeReadFailedTitle,
+                subtitle: kNodeReadFailedNote,
+                trailing: HollowButton.outline(
+                  compact: true,
+                  touch: touch,
+                  onPressed: () =>
+                      ref.read(storageNodeRevisionProvider.notifier).state++,
+                  child: const Text(kNodeTryAgain),
+                ),
+              ),
+            ],
+          )
+        else if (node == null && touch)
           const SettingsSection(children: [SettingsNote(kNodePhoneNone)])
         else if (node == null)
           SettingsSection(
@@ -357,6 +376,10 @@ class _NodeConnectDialogState extends ConsumerState<NodeConnectDialog>
   /// and only its node id is ever handed to connect.
   NodeProbeView? _probe;
 
+  /// A key-changed read finished without a key: the dialog says so instead of
+  /// reading forever.
+  bool _readFailed = false;
+
   @override
   void initState() {
     super.initState();
@@ -381,12 +404,14 @@ class _NodeConnectDialogState extends ConsumerState<NodeConnectDialog>
     NodeProbeView? probe;
     final done = await runDialogAction(
         () async => probe = await actions.probe(_address.text.trim()));
-    if (done && mounted) {
-      setState(() {
+    if (!mounted) return;
+    setState(() {
+      _readFailed = !done;
+      if (done) {
         actionRunning = false;
         _probe = probe;
-      });
-    }
+      }
+    });
   }
 
   Future<void> _trust(NodeProbeView probe) async {
@@ -473,7 +498,9 @@ class _NodeConnectDialogState extends ConsumerState<NodeConnectDialog>
       content: probe != null
           ? _compare(probe)
           : widget.keyChanged
-              ? const HollowDialogText(kNodeKeyReading)
+              ? HollowDialogText(_readFailed && !actionRunning
+                  ? kNodeKeyReadFailed
+                  : kNodeKeyReading)
               : _addressStep(),
       actions: [
         HollowButton.ghost(

@@ -49,16 +49,6 @@ void storageNodeDismissForeignOffer({required String friend}) => RustLib
     .api
     .crateApiStorageNodeStorageNodeDismissForeignOffer(friend: friend);
 
-/// Our node's address and key (hex), once the node is claimed. Our own node may be on a
-/// home network; offering it to friends needs a public address.
-Future<void> storageNodeSetOwn({
-  required String endpoint,
-  required String nodeKeyHex,
-}) => RustLib.instance.api.crateApiStorageNodeStorageNodeSetOwn(
-  endpoint: endpoint,
-  nodeKeyHex: nodeKeyHex,
-);
-
 /// Forget our node on every device of ours; friends it was offered to are told.
 Future<void> storageNodeRemoveOwn() =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeRemoveOwn();
@@ -66,12 +56,15 @@ Future<void> storageNodeRemoveOwn() =>
 NodeGrantsFfi storageNodeGrants() =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeGrants();
 
+/// `picks` count under "picked", `left_out` under "all"; the other list is ignored.
 Future<void> storageNodeSetGrants({
   required String mode,
   required List<String> picks,
+  required List<String> leftOut,
 }) => RustLib.instance.api.crateApiStorageNodeStorageNodeSetGrants(
   mode: mode,
   picks: picks,
+  leftOut: leftOut,
 );
 
 /// "ask" | "always" | "never".
@@ -217,12 +210,21 @@ class IncomingOfferFfi {
 class NodeGrantsFfi {
   /// "none" | "all" | "picked".
   final String mode;
+
+  /// "picked": the friends offered.
   final List<String> picks;
 
-  const NodeGrantsFfi({required this.mode, required this.picks});
+  /// "all": the friends left out; everyone else, later friends too, gets an offer.
+  final List<String> leftOut;
+
+  const NodeGrantsFfi({
+    required this.mode,
+    required this.picks,
+    required this.leftOut,
+  });
 
   @override
-  int get hashCode => mode.hashCode ^ picks.hashCode;
+  int get hashCode => mode.hashCode ^ picks.hashCode ^ leftOut.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -230,7 +232,8 @@ class NodeGrantsFfi {
       other is NodeGrantsFfi &&
           runtimeType == other.runtimeType &&
           mode == other.mode &&
-          picks == other.picks;
+          picks == other.picks &&
+          leftOut == other.leftOut;
 }
 
 /// The node link with one friend, both ways.

@@ -11,6 +11,9 @@ const kNodeIntro =
     'Your other devices and the friends you choose can get them from it while '
     'this device is off.';
 const kNodeNotConnected = 'No node connected';
+const kNodeReadFailedTitle = "Couldn't read your node setting";
+const kNodeReadFailedNote =
+    'Hollow may still be starting. Try again in a moment.';
 const kNodeAddressLabel = 'Node address';
 const kNodeAddressHint = 'https://node.example.org';
 const kNodeTokenLabel = 'Setup token';
@@ -106,6 +109,7 @@ const kNodeTrustTokenNote =
 const kNodeFingerprintTrusted = 'Fingerprint you trusted';
 const kNodeFingerprintNew = 'New fingerprint';
 const kNodeKeyReading = 'Reading the key the node answers with...';
+const kNodeKeyReadFailed = "Couldn't read the key the node answers with.";
 const kNodeKeyChangedTitle = 'The node has a new key';
 const kNodeKeyChangedBody =
     'This address answered with a different key than the one you trusted. '
@@ -122,7 +126,9 @@ const kNodeWhoOptions = [
   ('all', 'All friends'),
   ('picked', 'Picked friends'),
 ];
-String nodeWhoSubtitle(String mode) => switch (mode) {
+String nodeWhoSubtitle(String mode, {int leftOut = 0}) => switch (mode) {
+      'all' when leftOut > 0 =>
+        'Every friend except the ones you left out gets an offer.',
       'all' => 'Every friend gets an offer and decides whether to use it.',
       'picked' => 'Only the friends you pick get an offer.',
       _ => 'Only your own devices use it.',
@@ -137,6 +143,20 @@ const kNodePickBody =
     'they accept.';
 const kNodePickSave = 'Save';
 const kNodePickFilter = 'Find a friend';
+const kNodePickNoFriends = 'No friends yet';
+const kNodePickNoFriendsHint = 'Friends you add show up here.';
+const kNodePickNoMatch = 'No one matches';
+const kNodeLeftOutTitle = 'Left out';
+const kNodeLeftOutBody =
+    'Every friend gets an offer, including friends you add later. Turn '
+    'someone off to leave them out.';
+
+String nodeLeftOutText(List<String> names) => switch (names.length) {
+      0 => 'No one. Friends you add later get an offer too.',
+      1 => names[0],
+      2 => '${names[0]} and ${names[1]}',
+      _ => '${names[0]}, ${names[1]} and ${names.length - 2} more',
+    };
 
 String nodePickedText(List<String> names) => switch (names.length) {
       0 => kNodePickedNone,

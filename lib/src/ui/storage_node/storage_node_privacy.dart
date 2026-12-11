@@ -10,6 +10,7 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
+import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -46,14 +47,34 @@ class StorageNodePrivacyRows extends ConsumerWidget {
       children: [
         SettingsChoiceRow<String>(
           title: kNodeWhoTitle,
-          subtitle: hasNode ? nodeWhoSubtitle(sharing.mode) : kNodeWhoNoNode,
+          subtitle: hasNode
+              ? nodeWhoSubtitle(sharing.mode,
+                  leftOut: sharing.mode == 'all' ? sharing.leftOut.length : 0)
+              : kNodeWhoNoNode,
           value: sharing.mode,
           options: kNodeWhoOptions,
+          // Each list belongs to its own choice: switching back finds it.
           onChanged: hasNode
               ? (mode) => _run(
-                  context, () => actions.setGrants(mode, sharing.picks))
+                  context,
+                  () => actions.setGrants(mode,
+                      picks: mode == 'picked' ? sharing.picks : const [],
+                      leftOut: mode == 'all' ? sharing.leftOut : const []))
               : null,
         ),
+        if (hasNode && sharing.mode == 'all')
+          SettingsRow(
+            title: kNodeLeftOutTitle,
+            subtitle: nodeLeftOutText([
+              for (final m in sharing.leftOut) displayNameFor(profiles, m),
+            ]),
+            trailing: HollowButton.outline(
+              compact: true,
+              touch: SettingsDensity.touchOf(context),
+              onPressed: () => showNodePickDialog(context),
+              child: const Text(kNodeChoose),
+            ),
+          ),
         if (hasNode && sharing.mode == 'picked')
           SettingsRow(
             title: kNodePickedTitle,
@@ -79,7 +100,8 @@ class StorageNodePrivacyRows extends ConsumerWidget {
   }
 }
 
-/// The friends our node is offered to, when the choice is "Picked friends".
+/// The friends our node is offered to: under "Picked friends" the ones
+/// switched on, under "All friends" everyone but the ones switched off.
 Future<void> showNodePickDialog(BuildContext context) => showHollowDialog<void>(
       context: context,
       builder: (_) => const _PickDialog(),
@@ -97,7 +119,24 @@ const _kFilterFrom = 8;
 
 class _PickDialogState extends ConsumerState<_PickDialog>
     with HollowDialogAction {
-  late final Set<String> _picks = {...ref.read(nodeSharingProvider).picks};
+  late final bool _all = ref.read(nodeSharingProvider).mode == 'all';
+
+  /// Under "All friends", the friends left out; otherwise the friends picked.
+  late final Set<String> _list = {
+    ...(_all
+        ? ref.read(nodeSharingProvider).leftOut
+        : ref.read(nodeSharingProvider).picks)
+  };
+
+  bool _offered(String m) => _all ? !_list.contains(m) : _list.contains(m);
+
+  void _set(String m, bool offered) => setState(() {
+        if (offered != _all) {
+          _list.add(m);
+        } else {
+          _list.remove(m);
+        }
+      });
   final _filter = TextEditingController();
 
   @override
@@ -108,8 +147,10 @@ class _PickDialogState extends ConsumerState<_PickDialog>
 
   Future<void> _save() async {
     final actions = ref.read(nodeActionsProvider);
-    final picks = _picks.toList()..sort();
-    if (await runDialogAction(() => actions.setGrants('picked', picks)) &&
+    final list = _list.toList()..sort();
+    if (await runDialogAction(() => _all
+            ? actions.setGrants('all', leftOut: list)
+            : actions.setGrants('picked', picks: list)) &&
         mounted) {
       Navigator.of(context).pop();
     }
@@ -141,7 +182,7 @@ class _PickDialogState extends ConsumerState<_PickDialog>
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const HollowDialogText(kNodePickBody),
+          HollowDialogText(_all ? kNodeLeftOutBody : kNodePickBody),
           const SizedBox(height: HollowSpacing.md),
           if (friends.length > _kFilterFrom) ...[
             HollowTextField(
@@ -151,19 +192,24 @@ class _PickDialogState extends ConsumerState<_PickDialog>
             ),
             const SizedBox(height: HollowSpacing.sm),
           ],
+          if (friends.isEmpty)
+            const HollowEmptyState(
+                title: kNodePickNoFriends,
+                description: kNodePickNoFriendsHint,
+                dense: true)
+          else if (shown.isEmpty)
+            const HollowEmptyState(title: kNodePickNoMatch, dense: true),
           for (final m in shown)
             HollowListRow(
               touch: touch,
               leading: HollowAvatar(peerId: m, size: 32),
               title: displayNameFor(profiles, m),
               titlePaint: ref.chosenNamePaintOf(m, HollowTheme.of(context)),
-              onTap: () => setState(
-                  () => _picks.contains(m) ? _picks.remove(m) : _picks.add(m)),
+              onTap: () => _set(m, !_offered(m)),
               trailing: HollowToggle(
-                value: _picks.contains(m),
+                value: _offered(m),
                 semanticLabel: displayNameFor(profiles, m),
-                onChanged: (v) =>
-                    setState(() => v ? _picks.add(m) : _picks.remove(m)),
+                onChanged: (v) => _set(m, v),
               ),
             ),
         ],

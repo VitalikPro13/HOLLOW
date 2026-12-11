@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/call_record.dart';
 import 'package:hollow/src/core/models/storage_node_view.dart';
+import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
@@ -13,6 +16,7 @@ import 'package:hollow/src/ui/settings/settings_place.dart';
 import 'package:hollow/src/ui/storage_node/node_link_status.dart';
 import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_privacy.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_settings.dart';
 
 import 'helpers/test_app.dart';
@@ -35,9 +39,19 @@ class _Calls extends NodeActions {
   Future<void> connect(String endpoint, String nodeId, String token) async =>
       calls.add('connect $endpoint $nodeId "$token"');
 
+  /// While set, an answer waits for it: the busy state shows meanwhile.
+  Completer<void>? hold;
+
   @override
-  Future<void> answerOffer(String owner, bool accept) async =>
-      calls.add('answer $owner $accept');
+  Future<void> answerOffer(String owner, bool accept) async {
+    calls.add('answer $owner $accept');
+    await hold?.future;
+  }
+
+  @override
+  Future<void> setGrants(String mode,
+          {List<String> picks = const [], List<String> leftOut = const []}) async =>
+      calls.add('grants $mode picks=$picks leftOut=$leftOut');
 
   @override
   Future<void> dismissForeignOffer(String friend) async =>
@@ -402,4 +416,168 @@ void main() {
     expect(find.byType(Text), findsNothing);
     expect(find.byKey(const ValueKey('node-link-warning-dot')), findsNothing);
   });
+
+  group('S8 review fixes', () {
+    testWidgets('Stop offering under All friends leaves out only that friend',
+        (tester) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(const NodeLinkSummary(peerId: 'maya'), [
+        nodeActionsProvider.overrideWithValue(actions),
+        nodeLinkViewProvider.overrideWith(
+            (_, _) => const NodeLinkView(weOffer: true, theyAccepted: true)),
+        nodeSharingProvider.overrideWithValue(
+            const NodeSharingView(mode: 'all', leftOut: ['jonas'])),
+      ]));
+      await tester.tap(find.text(kNodeStopOffering));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants all picks=[] leftOut=[jonas, maya]'],
+          reason: 'All friends stays, later friends still get an offer');
+    });
+
+    testWidgets('Stop offering under Picked friends drops that pick',
+        (tester) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(const NodeLinkSummary(peerId: 'maya'), [
+        nodeActionsProvider.overrideWithValue(actions),
+        nodeLinkViewProvider.overrideWith(
+            (_, _) => const NodeLinkView(weOffer: true, theyAccepted: true)),
+        nodeSharingProvider.overrideWithValue(
+            const NodeSharingView(mode: 'picked', picks: ['jonas', 'maya'])),
+      ]));
+      await tester.tap(find.text(kNodeStopOffering));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants picked picks=[jonas] leftOut=[]']);
+    });
+
+    testWidgets('Privacy shows who All friends leaves out', (tester) async {
+      await tester.pumpWidget(_host(
+          const SingleChildScrollView(child: StorageNodePrivacyRows()), [
+        ownNodeViewProvider.overrideWithValue(_trusted),
+        nodeSharingProvider.overrideWithValue(
+            const NodeSharingView(mode: 'all', leftOut: ['jonas'])),
+      ]));
+      expect(find.text(kNodeLeftOutTitle), findsOneWidget);
+      expect(find.text(nodeWhoSubtitle('all', leftOut: 1)), findsOneWidget);
+    });
+
+    testWidgets('the pick dialog under All friends turns friends off',
+        (tester) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(
+          Builder(
+              builder: (c) => TextButton(
+                  onPressed: () => showNodePickDialog(c),
+                  child: const Text('open'))),
+          [
+            nodeActionsProvider.overrideWithValue(actions),
+            nodeSharingProvider
+                .overrideWithValue(const NodeSharingView(mode: 'all')),
+          ]));
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      expect(find.text(kNodeLeftOutBody), findsOneWidget);
+      await tester.tap(find.text(kNodePickSave));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants all picks=[] leftOut=[]']);
+    });
+
+    testWidgets('the pick dialog says when there is nobody to pick',
+        (tester) async {
+      await tester.pumpWidget(ProviderScope(
+        overrides: hollowTestOverrides(extra: [
+          nodeSharingProvider
+              .overrideWithValue(const NodeSharingView(mode: 'picked')),
+        ]),
+        child: ProviderScope(
+          overrides: [friendsProvider.overrideWith(_NoFriends.new)],
+          child: MaterialApp(
+            theme: HollowThemeData.dark(),
+            home: Scaffold(
+              body: Builder(
+                  builder: (c) => TextButton(
+                      onPressed: () => showNodePickDialog(c),
+                      child: const Text('open'))),
+            ),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      expect(find.text(kNodePickNoFriends), findsOneWidget);
+    });
+
+    testWidgets('an unanswered offer is answerable from the profile, with a '
+        'busy state and no double send', (tester) async {
+      final actions = _Calls()..hold = Completer<void>();
+      await tester.pumpWidget(_host(const NodeLinkSummary(peerId: 'maya'), [
+        nodeActionsProvider.overrideWithValue(actions),
+        nodeLinkViewProvider
+            .overrideWith((_, _) => const NodeLinkView(theyOffer: true)),
+      ]));
+      expect(find.text(kNodeOfferNotNow), findsOneWidget);
+      await tester.tap(find.text(kNodeUseIt));
+      await tester.pump();
+      final useIt = find.widgetWithText(HollowButton, kNodeUseIt);
+      expect(tester.widget<HollowButton>(useIt).loading, isTrue);
+      expect(
+          tester
+              .widget<HollowButton>(
+                  find.widgetWithText(HollowButton, kNodeOfferNotNow))
+              .onPressed,
+          isNull,
+          reason: 'one answer at a time');
+      await tester.tap(find.text(kNodeUseIt), warnIfMissed: false);
+      await tester.pump();
+      expect(actions.calls, ['answer maya true'], reason: 'sent once');
+      actions.hold!.complete();
+      await tester.pumpAndSettle();
+      expect(tester.widget<HollowButton>(useIt).loading, isFalse);
+    });
+
+    testWidgets('a failed read is not "No node connected"', (tester) async {
+      await tester.pumpWidget(_host(
+          const SingleChildScrollView(child: StorageNodeSettingsPage()), [
+        ownNodeViewProvider.overrideWithValue(null),
+        ownNodeReadFailedProvider.overrideWithValue(true),
+      ]));
+      expect(find.text(kNodeReadFailedTitle), findsOneWidget);
+      expect(find.text(kNodeTryAgain), findsOneWidget);
+      expect(find.text(kNodeNotConnected), findsNothing);
+      expect(find.text(kNodeConnect), findsNothing);
+    });
+
+    testWidgets('the key-changed dialog says when the key could not be read',
+        (tester) async {
+      await tester.pumpWidget(_host(
+          const NodeConnectDialog(replacing: _trusted, keyChanged: true),
+          [nodeActionsProvider.overrideWithValue(_Failing())]));
+      await tester.pumpAndSettle();
+      expect(find.text(kNodeKeyReadFailed), findsOneWidget);
+      expect(find.text(kNodeKeyReading), findsNothing);
+    });
+
+    testWidgets('the offer note reads as two sentences', (tester) async {
+      final handle = tester.ensureSemantics();
+      await tester.pumpWidget(_host(
+          NodeOfferNote(
+              note: NodeOfferView(
+                  owner: 'maya', host: 'n.example', at: DateTime(2026, 12, 1))),
+          const []));
+      expect(find.bySemanticsLabel(RegExp(r'their storage node\. Files ')),
+          findsOneWidget);
+      handle.dispose();
+    });
+  });
+}
+
+/// A node that never answers its probe.
+class _Failing extends _Calls {
+  @override
+  Future<NodeProbeView> probe(String endpoint) async =>
+      throw Exception('unreachable');
+}
+
+class _NoFriends extends FriendsNotifier {
+  @override
+  Map<String, FriendInfo> build() => const {};
 }
