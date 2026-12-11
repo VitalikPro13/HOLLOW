@@ -6,6 +6,7 @@ import 'package:hollow/src/core/providers/audio_route_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -67,6 +68,7 @@ class _SettingsPlaceState extends ConsumerState<SettingsPlace> {
 
     return SettingsPlaceFrame(
       rail: _Rail(
+        storageNode: ref.watch(storageNodeUiProvider),
         active: searching ? null : category,
         search: _search,
         onQuery: (q) => setState(() => _query = q),
@@ -89,12 +91,14 @@ class _SettingsPlaceState extends ConsumerState<SettingsPlace> {
 }
 
 class _Rail extends StatelessWidget {
+  final bool storageNode;
   final SettingsCategory? active;
   final TextEditingController search;
   final ValueChanged<String> onQuery;
   final ValueChanged<SettingsCategory> onSelect;
 
   const _Rail({
+    required this.storageNode,
     required this.active,
     required this.search,
     required this.onQuery,
@@ -142,7 +146,9 @@ class _Rail extends StatelessWidget {
         for (final g in SettingsGroup.values) ...[
           SettingsRailGroupLabel(g.label),
           for (final c in SettingsCategory.values)
-            if (c.group == g) item(c),
+            if (c.group == g &&
+                settingsCategoryShown(c, storageNode: storageNode))
+              item(c),
         ],
         const Padding(
           padding: EdgeInsets.symmetric(
@@ -159,10 +165,11 @@ class _Rail extends StatelessWidget {
 /// What a settings search for `query` finds on a build in `mode`.
 /// [earpiece] = this device has one, so phone-only rows exist (#154).
 List<SettingsSearchEntry> settingsSearchHits(String query, AgeGateMode mode,
-        {bool earpiece = false}) =>
+        {bool earpiece = false, bool storageNode = false}) =>
     [
       for (final c in SettingsCategory.values)
-        if (c.label.toLowerCase().contains(query.toLowerCase()))
+        if (settingsCategoryShown(c, storageNode: storageNode) &&
+            c.label.toLowerCase().contains(query.toLowerCase()))
           SettingsSearchEntry(c.label, c),
       for (final e in kSettingsSearchIndex)
         if (e.matches(query) &&
@@ -182,7 +189,8 @@ class _SearchResults extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final hollow = HollowTheme.of(context);
     final hits = settingsSearchHits(query, ref.watch(ageGateModeProvider),
-        earpiece: ref.watch(hasEarpieceProvider).valueOrNull ?? false);
+        earpiece: ref.watch(hasEarpieceProvider).valueOrNull ?? false,
+        storageNode: ref.watch(storageNodeUiProvider));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

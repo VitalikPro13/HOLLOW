@@ -45,6 +45,7 @@ import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/ui/chat/blocked_conversation_notice.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
+import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
@@ -1603,6 +1604,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
               // scrollback and restarts, and self-hiding when clear.
               if (widget.isDm) SecurityAlertBanner(peerId: widget.peerId!),
               if (widget.isDm)
+                NodeForeignOfferNotice(peerId: widget.peerId!, touch: true),
+              if (widget.isDm)
                 IdentityDestroyedBanner(peerId: widget.peerId!),
               // The call you are in, from any chat: tap it to open the call.
               const MobileMinimisedCall(),
@@ -1632,6 +1635,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                 _buildNoReadPermission(hollow)
               else
                 _buildMessageArea(),
+              if (widget.isDm)
+                NodeOfferCard(peerId: widget.peerId!, touch: true),
               // Just above the input cluster, where the thumb already rests.
               const SystemStatusBanner(anchor: StatusBannerAnchor.bottom),
               const ClockSkewBanner(anchor: StatusBannerAnchor.bottom),

@@ -50,6 +50,7 @@ import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
+import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -810,6 +811,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           // warning has to survive scrollback and restarts.
           if (!isSavedMessages) SecurityAlertBanner(peerId: widget.peerId),
 
+          if (!isSavedMessages) NodeForeignOfferNotice(peerId: widget.peerId),
+
           if (!isSavedMessages)
             IdentityDestroyedBanner(peerId: widget.peerId),
 
@@ -1201,6 +1204,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           ],
         ),
       ),
+
+      // Above the composer until answered, where the newest things are.
+      NodeOfferCard(peerId: widget.peerId),
 
       TypingIndicatorHost(
         names: _typingNames(typingPeers),

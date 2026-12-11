@@ -1,0 +1,159 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/friendly_error.dart';
+import 'package:hollow/src/core/providers/friends_provider.dart';
+import 'package:hollow/src/core/providers/name_color_provider.dart';
+import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/theme/hollow_spacing.dart';
+import 'package:hollow/src/theme/hollow_theme.dart';
+import 'package:hollow/src/ui/components/hollow_avatar.dart';
+import 'package:hollow/src/ui/components/hollow_button.dart';
+import 'package:hollow/src/ui/components/hollow_dialog.dart';
+import 'package:hollow/src/ui/components/hollow_list_row.dart';
+import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/components/hollow_toggle.dart';
+import 'package:hollow/src/ui/settings/settings_kit.dart';
+import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
+
+/// Settings > Security > Privacy: who our node is offered to (never anyone
+/// automatically; an offer waits for the friend's yes) and what we do with
+/// offers friends make us.
+class StorageNodePrivacyRows extends ConsumerWidget {
+  const StorageNodePrivacyRows({super.key});
+
+  Future<void> _run(BuildContext context, Future<void> Function() f) async {
+    try {
+      await f();
+    } catch (e) {
+      if (context.mounted) {
+        HollowToast.show(context, friendlyError(e),
+            type: HollowToastType.error);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (!ref.watch(storageNodeUiProvider)) return const SizedBox.shrink();
+    final sharing = ref.watch(nodeSharingProvider);
+    final hasNode = ref.watch(ownNodeViewProvider) != null;
+    final actions = ref.read(nodeActionsProvider);
+    final profiles = ref.watch(profileProvider);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SettingsChoiceRow<String>(
+          title: kNodeWhoTitle,
+          subtitle: hasNode ? nodeWhoSubtitle(sharing.mode) : kNodeWhoNoNode,
+          value: sharing.mode,
+          options: kNodeWhoOptions,
+          onChanged: hasNode
+              ? (mode) => _run(
+                  context, () => actions.setGrants(mode, sharing.picks))
+              : null,
+        ),
+        if (hasNode && sharing.mode == 'picked')
+          SettingsRow(
+            title: kNodePickedTitle,
+            subtitle: nodePickedText([
+              for (final m in sharing.picks) displayNameFor(profiles, m),
+            ]),
+            trailing: HollowButton.outline(
+              compact: true,
+              touch: SettingsDensity.touchOf(context),
+              onPressed: () => showNodePickDialog(context),
+              child: const Text(kNodeChoose),
+            ),
+          ),
+        SettingsChoiceRow<String>(
+          title: kNodeOffersTitle,
+          subtitle: nodeOffersSubtitle(sharing.offerDefault),
+          value: sharing.offerDefault,
+          options: kNodeOffersOptions,
+          onChanged: (v) => _run(context, () => actions.setOfferDefault(v)),
+        ),
+      ],
+    );
+  }
+}
+
+/// The friends our node is offered to, when the choice is "Picked friends".
+Future<void> showNodePickDialog(BuildContext context) => showHollowDialog<void>(
+      context: context,
+      builder: (_) => const _PickDialog(),
+    );
+
+class _PickDialog extends ConsumerStatefulWidget {
+  const _PickDialog();
+
+  @override
+  ConsumerState<_PickDialog> createState() => _PickDialogState();
+}
+
+class _PickDialogState extends ConsumerState<_PickDialog>
+    with HollowDialogAction {
+  late final Set<String> _picks = {...ref.read(nodeSharingProvider).picks};
+
+  Future<void> _save() async {
+    final actions = ref.read(nodeActionsProvider);
+    final picks = _picks.toList()..sort();
+    if (await runDialogAction(() => actions.setGrants('picked', picks)) &&
+        mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final profiles = ref.watch(profileProvider);
+    final friends = [
+      for (final f in ref.watch(friendsProvider).values)
+        if (f.status == 'accepted') f.peerId,
+    ]..sort((a, b) => displayNameFor(profiles, a)
+        .toLowerCase()
+        .compareTo(displayNameFor(profiles, b).toLowerCase()));
+    final touch = SettingsDensity.touchOf(context);
+    return HollowDialog(
+      title: kNodePickTitle,
+      width: 420,
+      busy: actionRunning,
+      error: actionError,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const HollowDialogText(kNodePickBody),
+          const SizedBox(height: HollowSpacing.md),
+          for (final m in friends)
+            HollowListRow(
+              touch: touch,
+              leading: HollowAvatar(peerId: m, size: 32),
+              title: displayNameFor(profiles, m),
+              titlePaint: ref.chosenNamePaintOf(m, HollowTheme.of(context)),
+              onTap: () => setState(
+                  () => _picks.contains(m) ? _picks.remove(m) : _picks.add(m)),
+              trailing: HollowToggle(
+                value: _picks.contains(m),
+                semanticLabel: displayNameFor(profiles, m),
+                onChanged: (v) =>
+                    setState(() => v ? _picks.add(m) : _picks.remove(m)),
+              ),
+            ),
+        ],
+      ),
+      actions: [
+        HollowButton.ghost(
+          onPressed: actionRunning ? null : () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        HollowButton.filled(
+          onPressed: _save,
+          loading: actionRunning,
+          child: const Text(kNodePickSave),
+        ),
+      ],
+    );
+  }
+}

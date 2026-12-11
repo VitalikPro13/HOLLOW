@@ -26,6 +26,7 @@ extension SettingsCategoryMeta on SettingsCategory {
         SettingsCategory.shortcuts => 'Shortcuts',
         SettingsCategory.network => 'Network',
         SettingsCategory.storage => 'Files & storage',
+        SettingsCategory.storageNode => 'Storage node',
         SettingsCategory.about => 'About',
         SettingsCategory.help => 'Get help',
       };
@@ -42,6 +43,7 @@ extension SettingsCategoryMeta on SettingsCategory {
         SettingsCategory.shortcuts => LucideIcons.keyboard,
         SettingsCategory.network => LucideIcons.globe,
         SettingsCategory.storage => LucideIcons.hardDrive,
+        SettingsCategory.storageNode => LucideIcons.server,
         SettingsCategory.about => LucideIcons.info,
         SettingsCategory.help => LucideIcons.lifeBuoy,
       };
@@ -60,11 +62,17 @@ extension SettingsCategoryMeta on SettingsCategory {
         SettingsCategory.shortcuts =>
           SettingsGroup.app,
         SettingsCategory.network ||
-        SettingsCategory.storage =>
+        SettingsCategory.storage ||
+        SettingsCategory.storageNode =>
           SettingsGroup.connection,
         SettingsCategory.about || SettingsCategory.help => null,
       };
 }
+
+/// Whether the rail, the phone list and search show [c]: the storage node
+/// page waits for its wiring (`storageNodeUiProvider`).
+bool settingsCategoryShown(SettingsCategory c, {required bool storageNode}) =>
+    c != SettingsCategory.storageNode || storageNode;
 
 /// One findable setting: what the row is called, words people might type for
 /// it, and the page it lives on.

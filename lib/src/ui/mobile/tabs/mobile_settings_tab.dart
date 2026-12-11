@@ -9,6 +9,7 @@ import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -100,7 +101,11 @@ class MobileSettingsTab extends ConsumerWidget {
         for (final g in SettingsGroup.values) ...[
           MobileSettingsGroupCaption(g.label),
           for (final c in SettingsCategory.values)
-            if (c.group == g && _onPhone(c)) row(c),
+            if (c.group == g &&
+                _onPhone(c) &&
+                settingsCategoryShown(c,
+                    storageNode: ref.watch(storageNodeUiProvider)))
+              row(c),
         ],
         const SizedBox(height: HollowSpacing.lg),
         for (final c in SettingsCategory.values)

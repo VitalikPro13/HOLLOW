@@ -14,6 +14,7 @@ enum SettingsCategory {
   shortcuts,
   network,
   storage,
+  storageNode,
   about,
   help,
 }
