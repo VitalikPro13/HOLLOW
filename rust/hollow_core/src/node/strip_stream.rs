@@ -163,11 +163,12 @@ pub(crate) fn large_clean(src: &mut (impl Read + Seek), ext: &str) -> Result<(Ki
     out.map(|clean| (kind, clean))
 }
 
-/// A re-walk of a finished at-rest copy of a streamed movie or movie of sound: `true` when
-/// it holds nothing its strip removes. A copy that no longer reads as the kind planned, or
-/// no longer parses, is refused. A copy cleaned in memory is the strip's own output.
+/// A re-walk of a finished at-rest copy of a streamed file: `true` when it still reads as
+/// the kind planned and holds nothing its strip removes (a plain copy: still plain, from its
+/// header). A copy that no longer parses is refused. A copy cleaned in memory (`Whole`) is
+/// the strip's own output of what it read, so it is not walked again.
 pub(crate) fn rewalk_clean(at_rest_copy: &Path, ext: &str, kind: Kind) -> Result<bool, String> {
-    if !matches!(kind, Kind::Movie | Kind::Sound) {
+    if !matches!(kind, Kind::Movie | Kind::Sound | Kind::Plain) {
         return Ok(true);
     }
     let read_failed = |e: String| format!("Failed to read file: {e}");
@@ -176,6 +177,9 @@ pub(crate) fn rewalk_clean(at_rest_copy: &Path, ext: &str, kind: Kind) -> Result
     let mut src = Windowed::new(&mut file, len);
     if kind_of(&mut Doc::new(&mut src, len), ext)? != kind {
         return Ok(false);
+    }
+    if kind == Kind::Plain {
+        return Ok(true);
     }
     if kind == Kind::Sound {
         // The strip frees a capture key's value under a kind no key names, so stripping
@@ -1947,16 +1951,51 @@ fn sound_left_clean(d: &mut Doc) -> R<bool> {
         if &b.kind != b"meta" {
             return Ok(false);
         }
-        let mut left = false;
-        each_key(d, b, |_, _, captured| {
+        // Keys the strip blanked: their values must be gone too, or a plan made from one
+        // reading streamed over another (review F1).
+        let (mut left, mut blanked) = (false, Vec::new());
+        let (count, ilst) = each_key(d, b, |d, (index, name), captured| {
             left |= captured;
+            if !captured && name.start < name.end && all_zero(d, name)? {
+                if blanked.len() >= MAX_HELD {
+                    return Err(cap("keys"));
+                }
+                blanked.push(index);
+            }
             Ok(())
         })?;
         if left {
             return Ok(false);
         }
+        let Some(ilst) = ilst else { continue };
+        let mut i = ilst.body;
+        while let Some(item) = next_box(d, i, ilst.end, false)? {
+            i = item.end;
+            if &item.kind == b"free" {
+                continue;
+            }
+            let index = u32::from_be_bytes(item.kind);
+            // `blanked` rises with the index.
+            if !(1..=count).contains(&index) || blanked.binary_search(&index).is_ok() {
+                return Ok(false);
+            }
+        }
     }
     Ok(!names_a_place(d)?)
+}
+
+/// Whether every byte in `r` is zero.
+fn all_zero(d: &mut Doc, r: Range<u64>) -> R<bool> {
+    let mut buf = std::mem::take(&mut d.scratch);
+    let mut zero = Ok(true);
+    let mut at = r.start;
+    while at < r.end && zero == Ok(true) {
+        let n = (r.end - at).min(WINDOW as u64) as usize;
+        zero = d.scratch_fill(&mut buf, at, n).map(|c| c.iter().all(|b| *b == 0));
+        at += n as u64;
+    }
+    d.scratch = buf;
+    zero
 }
 
 /// The `©xyz` and `loci` boxes and the `mdta` key lists of a movie of sound (user data at
@@ -2052,13 +2091,13 @@ fn cut_mdat(d: &mut Doc, at: u64) -> R<bool> {
     Ok(d.at(at + 4, b"mdat")? && size.is_some_and(|s| s > d.len - at))
 }
 
-/// The first `hdlr`, `keys` and `ilst` of a `meta` holding QuickTime's key list (`mdta`),
-/// laid out as ISO or as QuickTime writes it; None for iTunes tags (`mdir`). An error when
-/// no layout parses to a handler: what it holds is unknown.
+/// The first `hdlr` and every `keys` and `ilst` of a `meta` holding QuickTime's key list
+/// (`mdta`), laid out as ISO or as QuickTime writes it; None for iTunes tags (`mdir`). An
+/// error when no layout parses to a handler: what it holds is unknown.
 fn recorder_keys(d: &mut Doc, m: &Bx) -> R<Option<Vec<Bx>>> {
     let mut known = false;
     for from in [m.body + 4, m.body] {
-        let Ok(kids) = try_boxes(d, from.min(m.end)..m.end, false, &[], &[b"hdlr", b"keys", b"ilst"])? else { continue };
+        let Ok(kids) = try_boxes(d, from.min(m.end)..m.end, false, &[b"keys", b"ilst"], &[b"hdlr"])? else { continue };
         let Some(hdlr) = find(&kids, b"hdlr").copied() else { continue };
         if d.get::<4>(hdlr.body + 8)? == Some(*b"mdta") {
             return Ok(Some(kids));
@@ -2073,6 +2112,10 @@ fn recorder_keys(d: &mut Doc, m: &Bx) -> R<Option<Vec<Bx>>> {
 fn each_key(d: &mut Doc, m: &Bx, mut each: impl FnMut(&mut Doc, (u32, Range<u64>), bool) -> R<()>) -> R<(u32, Option<Bx>)> {
     let kids = recorder_keys(d, m)?.ok_or("no key list")?;
     let keys = find(&kids, b"keys").copied().ok_or("no keys")?;
+    // A second key or value list would go unread.
+    if [b"keys", b"ilst"].iter().any(|k| kids.iter().filter(|b| &b.kind == *k).count() > 1) {
+        return Err("a key list with two key or value lists".into());
+    }
     let count = d.be32(keys.body + 4)?;
     let mut at = keys.body + 8;
     for index in 1..=count {
@@ -3412,6 +3455,23 @@ mod tests {
         }
     }
 
+    /// A top-level recorder key list (`mdta`) naming `keys`, holding `values` (index, value)
+    /// in `lists` value lists.
+    fn recorder_meta(keys: &[&[u8]], values: &[(u32, &[u8])], lists: usize) -> Vec<u8> {
+        let names: Vec<u8> = keys.iter().flat_map(|k| bx(b"mdta", k)).collect();
+        let keys = full(b"keys", 0, &[&(keys.len() as u32).to_be_bytes()[..], &names].concat());
+        let data = |v: &[u8]| bx(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], v].concat());
+        let ilst = |v: &[(u32, &[u8])]| bx(b"ilst", &v.iter().flat_map(|(k, v)| bx(&k.to_be_bytes(), &data(v))).collect::<Vec<u8>>());
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"mdta", &[0; 13]].concat());
+        let mut kids = vec![hdlr, keys];
+        if lists == 1 {
+            kids.push(ilst(values));
+        } else {
+            kids.extend(values.iter().map(|v| ilst(std::slice::from_ref(v))));
+        }
+        full(b"meta", 0, &kids.concat())
+    }
+
     /// A 3GPP `loci` box naming `LOCATION`.
     fn loci() -> Vec<u8> {
         full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0, 0], &[0; 12], b"earth\0"].concat())
@@ -3607,6 +3667,31 @@ mod tests {
         assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "cut short with a key list");
         crate::node::at_rest::write_all(&copy, b"not a recording at all").unwrap();
         assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "no longer sound");
+        // Review F1: the key names blanked, the values they named left in place (what a plan
+        // made from one reading streams over another).
+        let raw = sound_with_tags(b"M4A ", true);
+        let ilst = song.windows(4).rposition(|w| w == b"ilst").unwrap() - 4;
+        let end = ilst + u32::from_be_bytes(song[ilst..ilst + 4].try_into().unwrap()) as usize;
+        let mut values_left = song.clone();
+        values_left[ilst..end].copy_from_slice(&raw[ilst..end]);
+        assert!(holds(&values_left, LOCATION) && holds(&values_left, b"PHONE-MODEL"), "premise: the values are back");
+        crate::node::at_rest::write_all(&copy, &values_left).unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "a blanked key's value left");
+        // A value naming no key, kept.
+        let mut stray = song.clone();
+        let first = ilst + 8;
+        stray[first + 4..first + 8].copy_from_slice(&9u32.to_be_bytes());
+        crate::node::at_rest::write_all(&copy, &stray).unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "a value naming no key");
+        // Review residual: a second value list in a recorder's key list.
+        let second = [song.clone(), recorder_meta(&[b"title"], &[(1, SONG_TITLE), (1, LOCATION)], 2)].concat();
+        crate::node::at_rest::write_all(&copy, &second).unwrap();
+        assert!(rewalk_clean(&copy, "m4a", Kind::Sound) != Ok(true), "a second value list");
+        // Review F2: a plain copy is judged again: still plain, or refused.
+        crate::node::at_rest::write_all(&copy, &raw).unwrap();
+        assert_eq!(rewalk_clean(&copy, "bin", Kind::Plain), Ok(false), "a recording is no plain copy");
+        crate::node::at_rest::write_all(&copy, b"just some text").unwrap();
+        assert_eq!(rewalk_clean(&copy, "bin", Kind::Plain), Ok(true));
         let mut broken = song;
         let trak = nth(&broken, b"trak", 0) - 4;
         broken[trak..trak + 4].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
@@ -3637,5 +3722,192 @@ mod tests {
         assert_eq!(len, whole.len() as u64);
         assert_eq!(digest, sha(&mut Cursor::new(&whole)).0, "the strip's bytes");
         assert!(!holds(&whole, LOCATION) && !holds(&whole, b"PHONE-MODEL") && holds(&whole, SONG_TITLE));
+    }
+}
+
+#[cfg(test)]
+mod sound_fuzz {
+    //! The hostile review's structured recordings (B/rev-sound, Dec 11): shuffled boxes, both
+    //! key list layouts, 64-bit sizes, window-crossing samples, cut anywhere.
+    use super::*;
+    use crate::node::media_strip::fixtures::*;
+    use std::io::Cursor;
+
+    struct Rng(u64);
+    impl Rng {
+        fn n(&mut self, m: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % m.max(1)
+        }
+        fn b(&mut self) -> bool {
+            self.n(2) == 0
+        }
+    }
+
+    fn bx64(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [&1u32.to_be_bytes()[..], kind, &((body.len() + 16) as u64).to_be_bytes(), body].concat()
+    }
+
+    fn boxed(r: &mut Rng, kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        if r.n(5) == 0 { bx64(kind, body) } else { bx(kind, body) }
+    }
+
+    fn hdlr(h: &[u8; 4]) -> Vec<u8> {
+        full(b"hdlr", 0, &[&[0u8; 4][..], h, &[0; 12], b"H\0"].concat())
+    }
+
+    fn data(v: &[u8]) -> Vec<u8> {
+        bx(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], v].concat())
+    }
+
+    fn recorder(r: &mut Rng) -> Vec<u8> {
+        let names: [&[u8]; 6] = [
+            b"com.apple.quicktime.location.ISO6709",
+            b"com.apple.quicktime.make",
+            b"com.apple.quicktime.model",
+            b"com.apple.quicktime.creationdate",
+            b"com.apple.quicktime.title",
+            b"com.android.capture.fps",
+        ];
+        let n = 1 + r.n(5) as usize;
+        let mut ks = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..n {
+            ks.push(bx(b"mdta", names[r.n(6) as usize]));
+            if r.n(6) != 0 {
+                items.push(bx(&((i + 1) as u32).to_be_bytes(), &data(b"VALUE-SECRET")));
+            }
+        }
+        if r.b() {
+            items.reverse();
+        }
+        let keys = full(b"keys", 0, &[&(n as u32).to_be_bytes()[..], &ks.concat()].concat());
+        let ilst = boxed(r, b"ilst", &items.concat());
+        let mut kids = [hdlr(b"mdta"), keys, ilst];
+        if r.n(4) == 0 {
+            kids.swap(1, 2);
+        }
+        if r.n(3) == 0 {
+            // QuickTime layout: no version/flags.
+            bx(b"meta", &kids.concat())
+        } else {
+            full(b"meta", 0, &kids.concat())
+        }
+    }
+
+    fn place(r: &mut Rng) -> Vec<u8> {
+        match r.n(3) {
+            0 => bx(b"\xA9xyz", &[&[0, LOCATION.len() as u8 + 1, 0x15, 0xC7][..], LOCATION, b"/"].concat()),
+            1 => full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0, 0], &[0; 12], b"earth\0"].concat()),
+            _ => bx(b"\xA9xyz", &[&[0, 200, 0x15, 0xC7][..], &vec![b'9'; 200 + r.n(400) as usize]].concat()),
+        }
+    }
+
+    fn udta(r: &mut Rng) -> Vec<u8> {
+        let mut kids = Vec::new();
+        for _ in 0..r.n(4) {
+            kids.push(match r.n(4) {
+                0 | 1 => place(r),
+                2 => recorder(r),
+                _ => full(b"meta", 0, &[hdlr(b"mdir"), bx(b"ilst", &bx(b"\xA9nam", &data(SONG_TITLE)))].concat()),
+            });
+        }
+        let mut body = kids.concat();
+        if r.b() {
+            body.extend([0, 0, 0, 0]);
+        }
+        boxed(r, b"udta", &body)
+    }
+
+    fn trak(r: &mut Rng) -> Vec<u8> {
+        let mdia = bx(b"mdia", &[full(b"mdhd", 0, &[0; 20]), hdlr(if r.n(5) == 0 { b"text" } else { b"soun" })].concat());
+        let mut kids = vec![full(b"tkhd", 0, &[0; 80]), mdia];
+        if r.b() {
+            kids.push(udta(r));
+        }
+        if r.n(4) == 0 {
+            kids.push(recorder(r));
+        }
+        boxed(r, b"trak", &kids.concat())
+    }
+
+    fn recording(r: &mut Rng) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", &[if r.b() { &b"M4A "[..] } else { b"isom" }, &[0, 0, 2, 0], b"isomM4A "].concat());
+        let mut moov_kids = vec![full(b"mvhd", 0, &[0; 96])];
+        for _ in 0..1 + r.n(3) {
+            moov_kids.push(trak(r));
+        }
+        for _ in 0..r.n(3) {
+            moov_kids.push(if r.b() { udta(r) } else { recorder(r) });
+        }
+        let moov = boxed(r, b"moov", &moov_kids.concat());
+        let pad = [0usize, 100, 65_000, 65_530, 131_000, 200_000][r.n(6) as usize] + r.n(300) as usize;
+        let mdat = boxed(r, b"mdat", &vec![0x21; pad]);
+        let mut top = vec![moov, mdat];
+        for _ in 0..r.n(3) {
+            top.push(match r.n(3) {
+                0 => udta(r),
+                1 => recorder(r),
+                _ => bx(b"free", &vec![0; r.n(70_000) as usize]),
+            });
+        }
+        // Shuffle the boxes after ftyp.
+        for i in (1..top.len()).rev() {
+            let j = r.n(i as u64 + 1) as usize;
+            top.swap(i, j);
+        }
+        let mut out = [vec![ftyp], top].concat().concat();
+        if r.n(8) == 0 {
+            // A last box sized 0 (to the end).
+            let k = out.windows(4).rposition(|w| w == b"mdat").unwrap() - 4;
+            if u32::from_be_bytes(out[k..k + 4].try_into().unwrap()) != 1 && k + u32::from_be_bytes(out[k..k + 4].try_into().unwrap()) as usize == out.len() {
+                out[k..k + 4].copy_from_slice(&0u32.to_be_bytes());
+            }
+        }
+        out
+    }
+
+    fn agree(bytes: &[u8]) -> (bool, bool) {
+        let mut want = bytes.to_vec();
+        let want = crate::node::media_strip::strip_sound(&mut want).map(|()| want);
+        let len = bytes.len() as u64;
+        let walk = |src: &mut dyn Source| plan_sound(src, len).map(|p| p.apply(bytes.to_vec())).map_err(Fault::into_reason);
+        for got in [walk(&mut Mem(bytes)), walk(&mut Windowed::new(Cursor::new(bytes), len))] {
+            match (&want, &got) {
+                (Ok(w), Ok(g)) => assert!(w == g, "differs ({} bytes)", bytes.len()),
+                (Err(_), Err(_)) => {}
+                (Ok(_), Err(e)) => assert!(e.starts_with(CAP), "walker refuses what strip cleans: {e}"),
+                (Err(e), Ok(_)) => panic!("walker cleans what strip refuses: {e}"),
+            }
+        }
+        if let Ok(w) = &want {
+            let c = sound_copy_clean(&mut Mem(w), len).map_err(Fault::into_reason);
+            assert_eq!(c, Ok(true), "a cleaned recording does not re-walk clean");
+            return (true, w.windows(LOCATION.len()).any(|x| x == LOCATION));
+        }
+        (false, false)
+    }
+
+    /// Every structured recording and its cuts: the walker answers as the strip, and every
+    /// recording it cleans re-walks clean.
+    #[test]
+    fn the_sound_walker_matches_on_structured_recordings() {
+        let mut r = Rng(0x1234_5678_9ABC_DEF1);
+        let (mut n, mut ok, mut loc_left) = (0, 0, 0);
+        for _ in 0..1500 {
+            let rec = recording(&mut r);
+            let (cleaned, left) = agree(&rec);
+            n += 1;
+            ok += cleaned as usize;
+            loc_left += left as usize;
+            // Cuts across window edges.
+            for _ in 0..3 {
+                let cut = r.n(rec.len() as u64) as usize;
+                agree(&rec[..cut]);
+            }
+        }
+        assert!(ok > 100, "{n} recordings, {ok} cleaned, {loc_left} with the location's bytes left");
     }
 }

@@ -697,6 +697,10 @@ fn location_key(name: &[u8]) -> bool {
 fn strip_capture_keys(d: &mut [u8], m: &Bx) -> Result<(), String> {
     let kids = recorder_keys(d, m)?.ok_or("no key list")?;
     let keys = find(&kids, b"keys").ok_or("no keys")?;
+    // A second key or value list would go unread (e16-sound review).
+    if [b"keys", b"ilst"].iter().any(|k| kids.iter().filter(|b| &b.kind == *k).count() > 1) {
+        return Err("a key list with two key or value lists".into());
+    }
     let count = be32(d, keys.body + 4)?;
     let mut gone = Vec::new();
     let mut at = keys.body + 8;
@@ -7679,6 +7683,31 @@ mod hol287 {
         // Cut short, it is no `mdat` cut in its samples: refused.
         let d = [song, bx(b"udta", &long_key_meta(false))].concat();
         assert!(strip_for_send("m4a", cut(&d, 5)).is_err());
+    }
+
+    /// A recorder's key list holding a second value list or a second key list:
+    /// only the first of each was read, so what another held or named left with
+    /// the file. Refused (e16-sound review residual).
+    #[test]
+    fn a_key_list_with_a_second_key_or_value_list_is_refused() {
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"mdta", &[0; 13]].concat());
+        let keys = |names: &[&[u8]]| {
+            let list: Vec<u8> = names.iter().flat_map(|n| bx(b"mdta", n)).collect();
+            full(b"keys", 0, &[&(names.len() as u32).to_be_bytes()[..], &list].concat())
+        };
+        let item = |k: u32, v: &[u8]| bx(&k.to_be_bytes(), &bx(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], v].concat()));
+        let long = [&b"com.example.location."[..], &[b'x'; 300]].concat();
+        let iso = &b"com.apple.quicktime.location.ISO6709"[..];
+        let song = |m: Vec<u8>| put_in(&sound_with_tags(b"M4A ", false), &[b"moov"], &m);
+        let two_lists = full(b"meta", 0, &[hdlr.clone(), keys(&[iso]), bx(b"ilst", &item(1, LOCATION)), bx(b"ilst", &item(1, LOCATION))].concat());
+        // The second key list names value 1 a location, under a name the byte scan does not read.
+        let two_keys = full(b"meta", 0, &[hdlr.clone(), keys(&[&b"title"[..]]), keys(&[&long[..]]), bx(b"ilst", &item(1, LOCATION))].concat());
+        for (what, m) in [("two value lists", two_lists), ("two key lists", two_keys)] {
+            let out = strip_for_send("m4a", song(m));
+            assert!(out.is_err(), "{what}: the coordinates leave: {}", out.as_ref().is_ok_and(|b| holds(b, LOCATION)));
+        }
+        let one = full(b"meta", 0, &[hdlr, keys(&[iso]), bx(b"ilst", &item(1, LOCATION))].concat());
+        assert!(strip_for_send("m4a", song(one)).is_ok_and(|b| !holds(&b, LOCATION)), "one of each still cleans");
     }
 
     /// Capture keys whose values cannot be placed refuse the recording: no

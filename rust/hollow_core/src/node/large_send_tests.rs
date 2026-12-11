@@ -734,3 +734,71 @@ fn s7_rev_a_lost_reentry_leaves_no_copy() {
     drop(sealed);
     assert_eq!(f.temps().len(), 1, "a dropped pass after a wipe removes nothing");
 }
+
+/// Review F1 (B/rev-sound): two equal-length recorder values trade places after the plan,
+/// length, time and inode kept. The plan freed the old slots and blanked the key names, so
+/// the location value sits in a slot the plan keeps: the copy's re-walk reads the values
+/// too, and refuses it.
+#[test]
+fn s7_a_recording_whose_values_moved_after_the_plan_is_refused() {
+    use super::super::media_strip::fixtures::{sound_with_tags, LOCATION, SONG_TITLE};
+    let f = Fix::new(1);
+    let data = sound_with_tags(b"M4A ", true);
+    // The recorder's `ilst`: item 1 (the location) and item 3 (the title), equally long.
+    let ilst = data.windows(4).rposition(|w| w == b"ilst").unwrap() - 4;
+    let item = |at: usize| (at, u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize);
+    let (i1, l1) = item(ilst + 8);
+    let (i2, l2) = item(i1 + l1);
+    let (i3, l3) = item(i2 + l2);
+    assert_eq!(l1, l3, "premise: equal lengths");
+    assert!(holds(&data[i1..i1 + l1], LOCATION) && holds(&data[i3..i3 + l3], SONG_TITLE), "premise");
+    let src = f.tmp.path().join("memo.m4a");
+    std::fs::write(&src, &data).unwrap();
+    let s2 = src.clone();
+    set_chunk_hook(Some(Box::new(move |i| {
+        if i != AFTER_PLAN {
+            return;
+        }
+        let mut b = std::fs::read(&s2).unwrap();
+        let (first, third) = (b[i1..i1 + l1].to_vec(), b[i3..i3 + l3].to_vec());
+        b[i1..i1 + l1].copy_from_slice(&third);
+        b[i3..i3 + l3].copy_from_slice(&first);
+        let when = std::fs::metadata(&s2).unwrap().modified().unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&s2).unwrap();
+        std::io::Write::write_all(&mut file, &b).unwrap();
+        file.set_modified(when).unwrap();
+    })));
+    let before = source_id(&src).unwrap();
+    let err = seal_store_rename(&src, data.len() as u64, "m4a", MID, "memo.m4a", AUTHOR, 1, &AtomicBool::new(false), &AtomicU64::new(0), &|_, _| {}).map(|_| ()).unwrap_err();
+    set_chunk_hook(None);
+    assert_eq!(source_id(&src).unwrap(), before, "premise: the change is invisible to the source check");
+    assert_eq!(err, super::super::media_strip::REFUSED);
+    assert!(f.temps().is_empty(), "the refused copy is removed");
+}
+
+/// Review F2: a file read as plain (nothing to clean) that becomes a located recording after
+/// the plan, its length, time and inode kept: the copy is judged again, and refused.
+#[test]
+fn s7_a_plain_file_that_becomes_a_recording_after_the_plan_is_refused() {
+    use super::super::media_strip::fixtures::sound_with_tags;
+    let f = Fix::new(1);
+    let mut rec = sound_with_tags(b"M4A ", true);
+    let n = rec.len() + 64;
+    rec.resize(n, 0);
+    let src = f.tmp.path().join("clip.bin");
+    std::fs::write(&src, vec![b'x'; n]).unwrap();
+    let s2 = src.clone();
+    set_chunk_hook(Some(Box::new(move |i| {
+        if i != AFTER_PLAN {
+            return;
+        }
+        let when = std::fs::metadata(&s2).unwrap().modified().unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&s2).unwrap();
+        std::io::Write::write_all(&mut file, &rec).unwrap();
+        file.set_modified(when).unwrap();
+    })));
+    let err = seal_store_rename(&src, n as u64, "bin", MID, "clip.bin", AUTHOR, 1, &AtomicBool::new(false), &AtomicU64::new(0), &|_, _| {}).map(|_| ()).unwrap_err();
+    set_chunk_hook(None);
+    assert_eq!(err, super::super::media_strip::REFUSED);
+    assert!(f.temps().is_empty(), "the refused copy is removed");
+}
