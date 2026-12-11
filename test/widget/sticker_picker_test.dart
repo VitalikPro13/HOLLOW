@@ -11,6 +11,8 @@ import 'package:hollow/src/rust/api/gifs.dart' as gifs_api;
 import 'package:hollow/src/rust/api/stickers.dart' as stickers_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/emote_image.dart';
+import 'package:hollow/src/ui/chat/gif_picker.dart' show PickerListDropdown;
+import 'package:hollow/src/ui/components/hollow_icon_button.dart';
 import 'package:hollow/src/ui/chat/sticker_picker.dart';
 
 String _h(int i) => i.toRadixString(16) * 64;
@@ -73,6 +75,7 @@ Future<ProviderContainer> _pump(
   StickerCatalog? catalog,
   String? serverId,
   void Function(String token)? onSelect,
+  Future<void> Function(String path, String fileName)? onSharePack,
 }) async {
   final container = ProviderContainer(overrides: [
     // Bytes: every hash resolves, so cells render an Image rather than the
@@ -107,6 +110,7 @@ Future<ProviderContainer> _pump(
               key: UniqueKey(),
               serverId: serverId,
               onSelect: onSelect ?? (_) {},
+              onSharePack: onSharePack,
             ),
           ),
         ),
@@ -310,6 +314,60 @@ void main() {
     expect(find.text('Share to this chat'), findsNothing,
         reason: 'no onSharePack host means nowhere to send it');
     expect(find.text('Save pack to file…'), findsOneWidget);
+  });
+
+  Finder optionsButton(String label) => find.byWidgetPredicate(
+      (w) => w is HollowIconButton && w.label == label);
+
+  testWidgets('a pack is saved or shared from a button you can see (#192)',
+      (tester) async {
+    await _pump(tester,
+        mine: [_mine(1, pack: 'autumn'), _mine(2)],
+        onSharePack: (_, _) async {});
+    await tester.tap(find.text('Mine'));
+    await tester.pump();
+    expect(optionsButton('Pack options'), findsNothing,
+        reason: 'All packs is a view, not a pack to save or share');
+
+    await _choosePack(tester, from: 'All packs', to: 'autumn');
+    await tester.tap(optionsButton('Pack options'));
+    await tester.pumpAndSettle();
+    expect(find.text('Share to this chat'), findsOneWidget);
+    expect(find.text('Save pack to file…'), findsOneWidget);
+    expect(find.text('Rename pack'), findsOneWidget);
+    await tester.tapAt(Offset.zero);
+    await tester.pumpAndSettle();
+
+    // Ungrouped is not a pack with a name, so it has no pack actions either.
+    await _choosePack(tester, from: 'autumn', to: 'Ungrouped');
+    expect(optionsButton('Pack options'), findsNothing);
+  });
+
+  testWidgets('the list dropdown shows its options button only with options',
+      (tester) async {
+    Offset? openedAt;
+    Future<void> pumpDropdown(ValueChanged<Offset>? onOptions) =>
+        tester.pumpWidget(MaterialApp(
+          theme: HollowThemeData.dark(),
+          home: Scaffold(
+            body: Center(
+              child: PickerListDropdown(
+                label: 'cats',
+                semanticLabel: 'Favourites list: cats',
+                optionsLabel: 'List options',
+                onOpen: (_) {},
+                onOptions: onOptions,
+              ),
+            ),
+          ),
+        ));
+
+    await pumpDropdown(null);
+    expect(optionsButton('List options'), findsNothing);
+
+    await pumpDropdown((at) => openedAt = at);
+    await tester.tap(optionsButton('List options'));
+    expect(openedAt, isNotNull);
   });
 
   testWidgets('Add to pack opens a second menu listing the packs it is not in',

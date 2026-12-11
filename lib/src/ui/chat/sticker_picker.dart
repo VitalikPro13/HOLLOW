@@ -700,6 +700,7 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
               child: PickerListDropdown(
                 label: _packLabel(filter),
                 semanticLabel: 'Sticker pack: ${_packLabel(filter)}',
+                optionsLabel: 'Pack options',
                 onOpen: (at) => _openPackPicker(packs, filter, at),
                 onOptions: filter == null || filter.isEmpty
                     ? null

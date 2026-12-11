@@ -20,6 +20,7 @@ import '../../theme/hollow_typography.dart';
 import '../components/animated_gif_image.dart';
 import '../components/hollow_button.dart';
 import '../components/hollow_chip.dart';
+import '../components/hollow_icon_button.dart';
 import '../components/hollow_pressable.dart';
 import '../components/hollow_text_field.dart';
 import '../components/hollow_toast.dart';
@@ -896,12 +897,16 @@ class PickerListDropdown extends StatelessWidget {
   /// Right-click or long-press: actions on the list currently shown.
   final ValueChanged<Offset>? onOptions;
 
+  /// The name of the options button ("Pack options").
+  final String optionsLabel;
+
   const PickerListDropdown({
     super.key,
     required this.label,
     required this.semanticLabel,
     required this.onOpen,
     this.onOptions,
+    this.optionsLabel = 'List options',
   });
 
   @override
@@ -912,7 +917,7 @@ class PickerListDropdown extends StatelessWidget {
     }
 
     final options = onOptions;
-    return GestureDetector(
+    final chip = GestureDetector(
       onSecondaryTapDown:
           options == null ? null : (d) => options(d.globalPosition),
       onLongPressStart:
@@ -922,6 +927,34 @@ class PickerListDropdown extends StatelessWidget {
         trailingIcon: LucideIcons.chevronDown,
         semanticLabel: semanticLabel,
         onTap: () => onOpen(anchor()),
+      ),
+    );
+    final size = HollowChip.onTouchPlatform ? 44.0 : 32.0;
+    // One height with or without the button, so picking a list never moves
+    // the grid under it.
+    if (options == null) return SizedBox(height: size, child: chip);
+    // The hold and the right-click alone hid a pack's Save and Share from
+    // everyone who never tried them (#192), so the options have a button.
+    return SizedBox(
+      height: size,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(child: chip),
+          const SizedBox(width: HollowSpacing.xs),
+          Builder(
+            builder: (buttonContext) => HollowIconButton(
+              icon: LucideIcons.ellipsis,
+              label: optionsLabel,
+              tooltip: 'More',
+              size: size,
+              onPressed: () {
+                final box = buttonContext.findRenderObject() as RenderBox;
+                options(box.localToGlobal(box.size.bottomLeft(Offset.zero)));
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
