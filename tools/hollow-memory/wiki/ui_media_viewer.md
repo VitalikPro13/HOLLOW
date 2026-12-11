@@ -85,6 +85,12 @@ The in-chat bubble's own control bar (`_ControlBar` in `video_message_bubble.dar
 
 ---
 
+## Controls fade
+
+The top bar, the chevrons, the video transport and the strip fade together after `kMediaChromeHideDelay` (2 s) without use; a mouse move anywhere brings them back, a tap on the image toggles them on a phone, and reduce motion or an open info panel keeps them up. **Use restarts the delay, not just movement (#193):** each control group sits in a `_ChromeHold` (`media_viewer_route.dart`): while the mouse rests on one nothing hides (a click does not move the pointer, so no hover event follows it), a press on one (mouse or touch) counts as use, and a handled shortcut in `_onKey` counts as use too. A group removed while hovered (the chevron at the last item, a walked-away video's transport) reports its own exit on dispose, since Flutter sends none, or the controls would stay up for good. Tests: `test/media_viewer_test.dart` "#193".
+
+---
+
 ## The strip
 
 `media_strip.dart::MediaStrip`: a horizontal `ListView.separated` of 56 px thumbnails (`_MediaThumb`), auto-scrolling to keep the current index centred (`_reveal()`, respects `ReduceMotionController`). Video thumbs get a small play-glyph overlay. Thumbnails resolve through `AttachmentImage`/`VideoThumbnailService.cachedThumbFor` the same way bubbles do; a thumbnail with neither a disk path nor decoded header bytes falls back to a bare kind icon.

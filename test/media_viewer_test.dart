@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -309,6 +310,84 @@ void main() {
     final fade = tester.widget<AnimatedOpacity>(
         find.byType(AnimatedOpacity).first);
     expect(fade.opacity, 1.0);
+  });
+
+  /// The top bar's fade: 1 while the controls are up, 0 once they hid.
+  double chromeFade(WidgetTester tester) => tester
+      .widget<AnimatedOpacity>(find
+          .ancestor(of: byLabel('Close'), matching: find.byType(AnimatedOpacity))
+          .first)
+      .opacity;
+
+  testWidgets('the controls stay up while the pointer rests on them (#193)',
+      (tester) async {
+    await open(tester, itemNamed('a', 1000));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    final rotate = tester.getCenter(byLabel('Rotate'));
+    await mouse.addPointer(location: rotate);
+    await tester.pump();
+    // Clicked where it rests: no hover event follows a click.
+    await mouse.down(rotate);
+    await mouse.up();
+    await tester.pump(kMediaChromeHideDelay * 3);
+    expect(chromeFade(tester), 1.0);
+
+    // Moved off the controls and left idle: they still go.
+    await mouse.moveTo(tester.getCenter(find.byType(MediaViewerView)));
+    await tester.pump(kMediaChromeHideDelay + const Duration(milliseconds: 100));
+    expect(chromeFade(tester), 0.0);
+    await drainChrome(tester);
+  });
+
+  testWidgets('a control that goes away under the pointer holds nothing up',
+      (tester) async {
+    final opened = itemNamed('a', 1000);
+    serveLibrary(older: [opened], newer: [itemNamed('b', 2000)]);
+    await open(tester, opened,
+        mediaContext:
+            const MediaContext(contextType: 'dm', contextId: 'peer-a'));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    final next = tester.getCenter(byLabel('Next item'));
+    await mouse.addPointer(location: next);
+    await tester.pump();
+    // The last item has no next: the chevron leaves from under the pointer.
+    await mouse.down(next);
+    await mouse.up();
+    await tester.pumpAndSettle();
+    expect(find.text('2 of 2'), findsOneWidget);
+    expect(byLabel('Next item'), findsNothing);
+
+    await tester.pump(kMediaChromeHideDelay + const Duration(milliseconds: 100));
+    expect(chromeFade(tester), 0.0);
+    await drainChrome(tester);
+  });
+
+  testWidgets('a control press or a shortcut restarts the hide delay (#193)',
+      (tester) async {
+    final opened = itemNamed('a', 1000);
+    serveLibrary(older: [opened], newer: [itemNamed('b', 2000)]);
+    await open(tester, opened,
+        mediaContext:
+            const MediaContext(contextType: 'dm', contextId: 'peer-a'));
+    final most = kMediaChromeHideDelay * 0.75;
+
+    await tester.pump(most);
+    // A touch tap: no hover at all, so only the press can count as use.
+    await tester.tap(byLabel('Rotate'));
+    await tester.pump(most);
+    expect(chromeFade(tester), 1.0, reason: 'the press counted as use');
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.pump(most);
+    expect(find.text('2 of 2'), findsOneWidget);
+    expect(chromeFade(tester), 1.0, reason: 'the shortcut counted as use');
+
+    await tester.pump(kMediaChromeHideDelay);
+    expect(chromeFade(tester), 0.0, reason: 'idle after use still hides');
+    await drainChrome(tester);
   });
 
   testWidgets('crisp pixels turn interpolation off past twice actual size',

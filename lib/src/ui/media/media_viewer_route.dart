@@ -44,6 +44,9 @@ const int _kPrefetchMargin = 3;
 /// Drag distance past which a swipe down dismisses the viewer.
 const double _kDismissDrag = 120;
 
+/// How long the controls stay up after the last use before they fade.
+const Duration kMediaChromeHideDelay = Duration(seconds: 2);
+
 /// Crisp pixels past twice actual size. A viewing preference rather than a
 /// setting, so it lives for the process and never reaches the disk.
 @visibleForTesting
@@ -146,6 +149,9 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
 
   bool _controlsVisible = true;
   Timer? _hideTimer;
+
+  /// Controls the mouse rests on: while any is, nothing hides them (#193).
+  int _chromeHovered = 0;
   bool _infoOpen = false;
   bool _saving = false;
   bool _deleting = false;
@@ -487,8 +493,8 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
 
   void _scheduleHide() {
     _hideTimer?.cancel();
-    if (_reduced || _infoOpen) return;
-    _hideTimer = Timer(const Duration(seconds: 2), () {
+    if (_reduced || _infoOpen || _chromeHovered > 0) return;
+    _hideTimer = Timer(kMediaChromeHideDelay, () {
       if (mounted) setState(() => _controlsVisible = false);
     });
   }
@@ -497,6 +503,20 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     if (!_controlsVisible) setState(() => _controlsVisible = true);
     _scheduleHide();
   }
+
+  void _chromeHover(bool inside) {
+    _chromeHovered += inside ? 1 : -1;
+    if (_chromeHovered < 0) _chromeHovered = 0;
+    _scheduleHide();
+  }
+
+  /// Wraps one control group so resting on it holds the controls up and a
+  /// press on it (a touch tap too) counts as use.
+  Widget _holdsChrome(Widget child) => _ChromeHold(
+        onHover: _chromeHover,
+        onUse: _showControls,
+        child: child,
+      );
 
   void _toggleControls() {
     setState(() => _controlsVisible = !_controlsVisible);
@@ -545,6 +565,13 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
   // --- keyboard -----------------------------------------------------------
 
   bool _onKey(KeyEvent event) {
+    final handled = _handleKey(event);
+    // A shortcut is use, like a mouse move; Escape may have closed us.
+    if (handled && mounted && !_dismissed) _showControls();
+    return handled;
+  }
+
+  bool _handleKey(KeyEvent event) {
     if (event is! KeyDownEvent) return false;
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return false;
     if (ref.read(keybindCaptureActiveProvider)) return false;
@@ -1005,7 +1032,7 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
           ignoring: !visible,
           child: Row(
             children: [
-              MediaControlBar(children: [
+              _holdsChrome(MediaControlBar(children: [
                 MediaControlButton(
                   spec: MediaControlSpec(
                     icon: LucideIcons.x,
@@ -1014,19 +1041,19 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
                   ),
                 ),
                 MediaCounterLabel(index: _index, total: _items.length),
-              ]),
+              ])),
               const Spacer(),
               if (!mobile && _current.kind != MediaKind.video) ...[
-                MediaControlBar(children: [
+                _holdsChrome(MediaControlBar(children: [
                   MediaZoomReadout(
                     transform: _transform,
                     actualScale: _actualScale,
                   ),
-                ]),
+                ])),
                 const SizedBox(width: HollowSpacing.sm),
               ],
               if (mobile)
-                MediaControlBar(children: [
+                _holdsChrome(MediaControlBar(children: [
                   MediaControlButton(
                     spec: MediaControlSpec(
                       icon: LucideIcons.info,
@@ -1039,16 +1066,16 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
                     landscape: forcedLandscape,
                     onTap: toggleForcedLandscape,
                   ),
-                ])
+                ]))
               else
-                MediaControlBar(children: [
+                _holdsChrome(MediaControlBar(children: [
                   for (final spec in specs)
                     Padding(
                       key: spec.label == 'React' ? _reactAnchor : null,
                       padding: const EdgeInsets.symmetric(horizontal: HollowSpacing.xxs),
                       child: MediaControlButton(spec: spec),
                     ),
-                ]),
+                ])),
             ],
           ),
         ),
@@ -1057,7 +1084,12 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
   }
 
   List<Widget> _buildChevrons(double fade) {
-    Widget side({required bool forward}) => Positioned(
+    Widget side({required bool forward}) {
+      final onTap = forward
+          ? (_index < _items.length - 1 ? () => _go(1) : null)
+          : (_index > 0 ? () => _go(-1) : null);
+      final chevron = MediaChevron(forward: forward, onTap: onTap);
+      return Positioned(
           left: forward ? null : HollowSpacing.md,
           right: forward ? HollowSpacing.md : null,
           top: 0,
@@ -1068,16 +1100,15 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
               duration: const Duration(milliseconds: 200),
               child: IgnorePointer(
                 ignoring: fade == 0,
-                child: MediaChevron(
-                  forward: forward,
-                  onTap: forward
-                      ? (_index < _items.length - 1 ? () => _go(1) : null)
-                      : (_index > 0 ? () => _go(-1) : null),
-                ),
+                // An end with nowhere to go is an empty slot, which holds
+                // nothing up.
+                child: onTap == null ? chevron : _holdsChrome(chevron),
               ),
             ),
           ),
         );
+    }
+
     return [side(forward: false), side(forward: true)];
   }
 
@@ -1099,27 +1130,27 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
               if (mobile)
                 Padding(
                   padding: const EdgeInsets.only(bottom: HollowSpacing.sm),
-                  child: MediaControlBar(children: [
+                  child: _holdsChrome(MediaControlBar(children: [
                     for (final spec in specs)
                       Padding(
                         key: spec.label == 'React' ? _reactAnchor : null,
                         padding: const EdgeInsets.symmetric(horizontal: HollowSpacing.xxs),
                         child: MediaControlButton(spec: spec),
                       ),
-                  ]),
+                  ])),
                 ),
               if (video != null)
-                MediaVideoControls(
+                _holdsChrome(MediaVideoControls(
                   controller: video,
                   isFullscreen: ref.watch(fullscreenProvider),
                   onFullscreen: _videoFullscreenAction(),
-                ),
+                )),
               if (_walkable)
-                MediaStrip(
+                _holdsChrome(MediaStrip(
                   items: _items,
                   index: _index,
                   onSelect: (i) => _go(i - _index),
-                ),
+                )),
             ],
           ),
         ),
@@ -1172,4 +1203,53 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     _dragPointer = null;
     if (_dragDy != 0 && mounted) setState(() => _dragDy = 0);
   }
+}
+
+/// One control group's hover and press, reported to the viewer.
+///
+/// A region removed while the pointer is on it (a chevron at the last item, a
+/// video page walked away from) never gets its exit from Flutter, so it
+/// reports one itself, or the count would hold the controls up for good.
+class _ChromeHold extends StatefulWidget {
+  final ValueChanged<bool> onHover;
+  final VoidCallback onUse;
+  final Widget child;
+
+  const _ChromeHold({
+    required this.onHover,
+    required this.onUse,
+    required this.child,
+  });
+
+  @override
+  State<_ChromeHold> createState() => _ChromeHoldState();
+}
+
+class _ChromeHoldState extends State<_ChromeHold> {
+  bool _inside = false;
+
+  void _set(bool inside) {
+    if (_inside == inside) return;
+    _inside = inside;
+    widget.onHover(inside);
+  }
+
+  @override
+  void dispose() {
+    if (_inside) {
+      _inside = false;
+      widget.onHover(false);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => MouseRegion(
+        onEnter: (_) => _set(true),
+        onExit: (_) => _set(false),
+        child: Listener(
+          onPointerDown: (_) => widget.onUse(),
+          child: widget.child,
+        ),
+      );
 }
