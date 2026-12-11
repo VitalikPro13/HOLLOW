@@ -1700,7 +1700,7 @@ The NSE rewrites the generic banner into the sender's real **name + avatar**. It
 - **CRITICAL — writer/reader path must match exactly:** both use `push_hints/hints.json` with NO `hollow/` prefix; a mismatch silently degrades to the generic banner (the NSE fails gracefully so it looks like "no hint"). See `feedback_app_group_path_match.md`.
 - **Message TEXT/IMAGE preview in the banner = Tier B, deferred** — it needs decryption, which means migrating the iOS data dir into the App Group + a Rust C-ABI linked into the NSE. Tier A ships name+avatar only; body stays generic.
 
-iOS build/config: classic non-UIScene AppDelegate + firebase pinned below the iOS-SDK-v12 break (`firebase_core ^3.15.2`, `firebase_messaging ^15.2.10`) keeps the iOS 13 floor. See memory `project_push_notification_implementation.md`, `feedback_ios_xcode26_toolchain.md`.
+iOS build/config: UIScene lifecycle (Dec 11) with plugins registered in didFinishLaunching + firebase pinned below the iOS-SDK-v12 break (`firebase_core ^3.15.2`, `firebase_messaging ^15.2.10`); wiki `rules_mobile_push`. See memory `project_push_notification_implementation.md`, `feedback_ios_xcode26_toolchain.md`.
 
 ---
 

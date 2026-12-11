@@ -504,9 +504,12 @@ and crash log tails (iOS, and Android since 2026-10-07, where the NSE parts are
 skipped).
 
 ### Other iOS facts
-- Classic non-UIScene AppDelegate (`register(with: self)`); firebase pinned below
-  the iOS-SDK-v12 break (`firebase_core ^3.15.2`, `firebase_messaging ^15.2.10`)
-  to keep the iOS 13 floor.
+- UIScene lifecycle since Dec 11 (Xcode 27 needs it), with plugins still registered in
+  didFinishLaunching on the engine AppDelegate owns: firebase_messaging 15 does its
+  APNs setup on `UIApplicationDidFinishLaunchingNotification`, which a
+  `FlutterImplicitEngineDelegate` registration misses. firebase stays pinned below the
+  iOS-SDK-v12 break (`firebase_core ^3.15.2`, `firebase_messaging ^15.2.10`); a bump
+  moves Android, macOS and the Windows C++ SDK too. Wiki `rules_mobile_push`.
 - `aps-environment=production` for TestFlight (release-signed).
 - **Vitalik builds iOS via Xcode Archive himself — NEVER run `flutter build ios`.**
 

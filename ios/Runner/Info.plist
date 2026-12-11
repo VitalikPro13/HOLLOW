@@ -65,6 +65,12 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<!-- Links reach Dart through app_links only. With scenes Flutter's own deep
+	     linking pushed every hollow:// link as a named route the app does not
+	     have (a crash in _onUnknownRoute at each link); Android says the same
+	     in its manifest. -->
+	<key>FlutterDeepLinkingEnabled</key>
+	<false/>
 	<!-- hollow:// deep links (server invites, shares, recovery links). -->
 	<key>CFBundleURLTypes</key>
 	<array>
@@ -93,6 +99,29 @@
 	<string>Hollow uses your local network to reach a relay you run at home and to connect calls with people on the same network.</string>
 	<key>SRResearchDataGeneration</key>
 	<false/>
+	<!-- UIScene lifecycle: an app built with the iOS 27 SDK that has none ends at
+	     launch. One window scene; SceneDelegate (a FlutterSceneDelegate) builds
+	     its window around the engine AppDelegate started and passes scene events
+	     to Flutter and plugins. No storyboard: it would start a second engine. -->
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneClassName</key>
+					<string>UIWindowScene</string>
+					<key>UISceneConfigurationName</key>
+					<string>flutter</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UIBackgroundModes</key>
@@ -103,8 +132,6 @@
 	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
-	<key>UIMainStoryboardFile</key>
-	<string>Main</string>
 	<!-- The whitelist, not the policy: iOS ignores a runtime landscape request
 	     for an orientation missing here, and the fullscreen media surface needs
 	     landscape. The runtime lock in main.dart is what holds portrait

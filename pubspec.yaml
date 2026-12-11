@@ -91,11 +91,11 @@ dependencies:
   flutter_markdown_plus: ^1.0.12
   path_provider: ^2.1.6
   # Pinned BELOW the iOS-SDK-v12 breaking change (firebase_core 4.0 /
-  # firebase_messaging 16.0) to keep the iOS 13 deployment target — core 4.6+
-  # forces an iOS 15 minimum. We use the CLASSIC (non-UIScene) iOS AppDelegate,
-  # so scene-delegate support (added in messaging 16.1) is not needed: APNs binds
-  # via classic plugin registration. Do NOT bump these without also adopting
-  # UIScene + raising the iOS floor to 15. See ios/Runner/AppDelegate.swift.
+  # firebase_messaging 16.0). iOS runs on UIScene, but the AppDelegate still
+  # registers plugins in didFinishLaunching, where messaging 15 sets up APNs
+  # (on UIApplicationDidFinishLaunchingNotification); scene-delegate support
+  # (messaging 16.1+) is not needed. A bump moves Android, macOS and the Windows
+  # C++ SDK too. See ios/Runner/AppDelegate.swift.
   firebase_core: ^3.15.2
   firebase_messaging: ^15.2.10
   # Bumped 18→19 to share flutter_local_notifications_platform_interface ^9 with

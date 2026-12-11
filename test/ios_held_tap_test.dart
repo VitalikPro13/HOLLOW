@@ -150,6 +150,69 @@ void main() {
     expect(opened, ['fay']);
   });
 
+  test(
+    'a tap on a banner the app posted itself opens its chat, no wake opened',
+    () async {
+      // The live node posts its own banner while the app is away (it replaces
+      // the extension's), and only the app's copy can route its tap.
+      held = [
+        {'local': '1', 'payload': 'gus'},
+        {'local': '1', 'payload': 'channel:srv-1:chan-2'},
+        {'local': '1'},
+      ];
+      final channels = <String>[];
+      PushNotificationService.registerOpenChannelHandler(
+        (s, c) => channels.add('$s/$c'),
+      );
+      await PushNotificationService.deliverHeldIosTaps();
+      expect(opened, ['gus']);
+      expect(channels, ['srv-1/chan-2']);
+      expect(api.asked, isEmpty, reason: 'its payload is the route');
+    },
+  );
+
+  // A remote push's custom keys land in userInfo verbatim, so its held copy
+  // may carry the app's own marker; only an exact local tap routes by payload.
+  test('an unsealed remote tap carrying local=1 opens no DM', () async {
+    held = [
+      {'gcm.message_id': 'forged-1', 'local': '1', 'payload': 'mallory-device'},
+    ];
+    await PushNotificationService.deliverHeldIosTaps();
+    expect(opened, isEmpty, reason: 'routed by an unsealed remote payload');
+    expect(api.asked, [true], reason: 'every remote tap opens its wake first');
+  });
+
+  test('an unsealed remote tap carrying local=1 opens no channel', () async {
+    final channels = <String>[];
+    PushNotificationService.registerOpenChannelHandler(
+      (s, c) => channels.add('$s/$c'),
+    );
+    held = [
+      {'gcm.message_id': 'forged-2', 'local': '1', 'payload': 'channel:S1:C1'},
+    ];
+    await PushNotificationService.deliverHeldIosTaps();
+    expect(channels, isEmpty, reason: 'routed by an unsealed remote payload');
+  });
+
+  test('a tap that lands after the return is routed at once', () async {
+    // With scenes iOS reports the tap AFTER the scene is active, so the
+    // resume-time ask finds nothing; the app then says a tap is waiting.
+    PushNotificationService.listenForIosTapNudges();
+    held = [
+      {'gcm.message_id': 'late-1', 'sealed': 'blob-hal'},
+    ];
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+          IosLaunchGate.channelName,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('tapsWaiting'),
+          ),
+          (_) {},
+        );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(opened, ['hal']);
+  });
+
   test('off iOS nothing is asked', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     var asked = 0;
@@ -169,7 +232,7 @@ void main() {
       src,
       matches(
         RegExp(
-          r'didReceive response: UNNotificationResponse[\s\S]{0,900}heldTaps\.append\(fields\)[\s\S]{0,200}completionHandler\(\)',
+          r'didReceive response: UNNotificationResponse[\s\S]{0,1500}heldTaps\.append\(fields\)[\s\S]{0,200}completionHandler\(\)',
         ),
       ),
     );
@@ -177,5 +240,46 @@ void main() {
       src,
       matches(RegExp(r'"takeTaps"[\s\S]{0,80}foregroundBanners\.takeTaps\(\)')),
     );
+  });
+
+  test('push init listens for the nudge before its first ask', () {
+    final src = File(
+      'lib/src/core/services/push_notification_service.dart',
+    ).readAsStringSync();
+    expect(
+      src,
+      matches(
+        RegExp(r'listenForIosTapNudges\(\);\s*await deliverHeldIosTaps\(\);'),
+      ),
+    );
+  });
+
+  test('the app keeps the taps on its own banners and says a tap waits', () {
+    final src = File('ios/Runner/AppDelegate.swift').readAsStringSync();
+    final receive = src.substring(
+      src.indexOf('didReceive response: UNNotificationResponse'),
+      src.indexOf('func takeTaps()'),
+    );
+    // Hollow's own banner (flutter_local_notifications writes NotificationId):
+    // its payload only, which is the route Dart gave it.
+    expect(receive, contains('"local": "1"'));
+    // Local is the trigger's verdict, which a pusher cannot set; a remote
+    // push's own local/payload keys never ride along.
+    expect(receive, contains('is UNPushNotificationTrigger'));
+    expect(receive, contains('heldTapMarkers.contains(key)'));
+    expect(receive, contains('info["payload"]'));
+    expect(receive, contains('onTap?()'));
+    expect(
+      src,
+      matches(
+        RegExp(
+          r'foregroundBanners\.onTap = \{[\s\S]{0,120}invokeMethod\("tapsWaiting"',
+        ),
+      ),
+    );
+    // A weak capture of the local channel object is nil once the setup
+    // returns, and the nudge never leaves (seen on the simulator).
+    final wiring = src.substring(src.indexOf('foregroundBanners.onTap = {'));
+    expect(wiring.substring(0, wiring.indexOf('}')), isNot(contains('weak')));
   });
 }

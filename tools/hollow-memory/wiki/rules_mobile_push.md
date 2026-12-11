@@ -179,15 +179,49 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   `test/ios_push_wake_banner_test.dart`, wiki `push_notifications`. The sidecar sends no
   `content-available`, so iOS has no reason to launch or wake the app for a push.
 - iOS banner taps are kept natively (`ForegroundBannerPresenter`) and taken over
-  `hollow/launch` `takeTaps` at push init and every resume, routed with firebase's own
-  once per FCM message id: firebase's one-slot buffer loses a tap a foreground push
-  displaces while the app is held or booting, and the launching push's tap entirely.
-  Guard `test/ios_held_tap_test.dart`.
-- UIScene migration (Xcode 27, memory `project_ios_uiscene_migration`): the
-  `hollow/launch` channel (gate answer and held taps) must be registered BEFORE Dart's
-  `main()` asks it, and `ForegroundBannerPresenter` must stay the notification center
-  delegate set before launch ends. A missing channel boots ungated and logs
-  `[HOLLOW-LAUNCH] gate channel missing, booting`: treat that line as a bug.
-- iOS foreground presentation = `ForegroundBannerPresenter` (AppDelegate), set before launch
-  finishes so firebase_messaging adopts it as its forward target: pushes stay silent, banners
+  `hollow/launch` `takeTaps` at push init, every resume, and whenever the app says
+  `tapsWaiting` (with scenes iOS reports a tap AFTER the scene is active, past the
+  resume ask); routed with firebase's own once per FCM message id: firebase's one-slot
+  buffer loses a tap a foreground push displaces while the app is held or booting, and
+  the launching push's tap entirely. A banner the app posted itself (the live node's
+  banner while away, which replaces the extension's) reaches nobody else, since nothing
+  forwards a response to flutter_local_notifications: its tap is kept as `local` + its
+  payload and routed by that payload (before Dec 11 such taps opened nothing). "Own banner"
+  is the request's trigger (not a `UNPushNotificationTrigger`) plus NotificationId, NEVER
+  userInfo alone: a push writes any userInfo keys it likes, so a push's own `local`/`payload`
+  keys are dropped natively and Dart routes by payload only a tap of exactly those two keys. The
+  `onTap` closure holds the launch channel STRONGLY (a weak capture is nil once setup
+  returns). Guard `test/ios_held_tap_test.dart`.
+- iOS runs on the UIScene lifecycle (Dec 11; an app built with the iOS 27 SDK and no
+  scene manifest ends at launch, memory `project_ios_uiscene_migration`). AppDelegate
+  OWNS the one `FlutterEngine` (`flutterEngine`, headless allowed): didFinishLaunching
+  sets `ForegroundBannerPresenter` as the notification center delegate, runs the engine,
+  registers the plugins on it, then every app channel (`registerChannels`), all in one
+  turn, so `hollow/launch` answers main()'s first ask. `SceneDelegate` (a
+  `FlutterSceneDelegate`, no storyboard) puts AppDelegate's ONE `flutterController` into each
+  scene's window before `super` connects, and on disconnect only takes it out of the window
+  (`rootViewController = nil`): a scene iOS reconnects never starts a second engine or main(),
+  and Dart keeps its orientation and overlay settings and never sees the `detached` a
+  dealloc sends (the framework turns it into an off-screen `resumed` that spends App Lock's
+  relock; `test/ios_scene_reconnect_lifecycle_test.dart`). AppDelegate's plugin lookups
+  (`registrar(forPlugin:)`, `hasPlugin`, `valuePublished`) go to the engine: Flutter's own
+  answer starts a hidden launch engine, a second ungated main(), so never
+  `register(with: self)`. Three traps: `AppDelegate.window` is nil
+  (anything native that needs a window takes the scene's); plugins must NOT move to
+  `FlutterImplicitEngineDelegate` (it registers at scene connect, after
+  `UIApplicationDidFinishLaunchingNotification`, where firebase_messaging 15 swizzles
+  and registers for APNs: no token, no push); hollow:// links arrive through the scene
+  (app_links 7.2.2's scene delegate), not `application:openURL`, and
+  `FlutterDeepLinkingEnabled` is false (else the scene pushes each link as a route).
+  AppDelegate sets `AppLinks.shared.defaultUrlHandling = .availability` before plugins
+  register: an unclaimed scene link also goes through Flutter's fallback to app_links'
+  app-delegate openURL and reached Dart twice (two join dialogs). DeepLinkService also
+  drops the same OS link repeated within 1 s (`_osRepeat`; replays pass `replay: true`). The switcher cover
+  rises in `sceneWillResignActive` and again in `sceneDidEnterBackground` (a scene a
+  permission sheet held inactive from launch never resigns); a disconnect takes it down, and
+  a cover in another window counts as none. A missing channel boots ungated and logs
+  `[HOLLOW-LAUNCH] gate channel missing, booting`: treat that line as a bug. Guard
+  `test/ios_uiscene_guard_test.dart`.
+- iOS foreground presentation = `ForegroundBannerPresenter` (AppDelegate), set before the
+  engine runs in didFinishLaunching so firebase_messaging adopts it as its forward target: pushes stay silent, banners
   Hollow posts itself show by their flags. With no delegate, firebase shows nothing (#96).

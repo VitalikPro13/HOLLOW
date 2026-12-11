@@ -5,6 +5,7 @@ import Security
 import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
+import app_links
 import flutter_webrtc
 
 /// The bundled UI sound pack (issue #55) on iOS.
@@ -213,12 +214,21 @@ final class ForegroundBannerPresenter: NSObject, UNUserNotificationCenterDelegat
     completionHandler(options)
   }
 
-  /// Taps on remote banners, kept until Dart takes them (hollow/launch
-  /// "takeTaps"). firebase_messaging forwards every response here but hands
-  /// Dart a tap through a one-slot buffer that a foreground push displaces
-  /// while the app is held or booting, and never reports a tap on the push that
-  /// launched the process. Dart routes each FCM message id once.
+  /// Taps on banners, kept until Dart takes them (hollow/launch "takeTaps").
+  /// firebase_messaging forwards every response here but hands Dart a tap
+  /// through a one-slot buffer that a foreground push displaces while the app
+  /// is held or booting, and never reports a tap on the push that launched the
+  /// process. Dart routes each FCM message id once. Taps on banners the app
+  /// posted itself reach no one else: nothing forwards them to
+  /// flutter_local_notifications.
   private var heldTaps: [[String: String]] = []
+
+  /// The keys only an own-banner tap carries; a push's copies are dropped.
+  private static let heldTapMarkers: Set<String> = ["local", "payload"]
+
+  /// Tells Dart a tap waits: with scenes iOS reports it after the scene is
+  /// active, past the ask Dart makes on every return.
+  var onTap: (() -> Void)?
 
   func userNotificationCenter(
     _ center: UNUserNotificationCenter,
@@ -226,16 +236,26 @@ final class ForegroundBannerPresenter: NSObject, UNUserNotificationCenterDelegat
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
     let info = response.notification.request.content.userInfo
-    // flutter_local_notifications' own banners carry NotificationId.
-    if info["NotificationId"] == nil
-      && response.actionIdentifier == UNNotificationDefaultActionIdentifier
-    {
+    if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
       var fields: [String: String] = [:]
-      for (key, value) in info {
-        if let key = key as? String, let value = value as? String { fields[key] = value }
+      // Our own banner (flutter_local_notifications writes NotificationId and
+      // the route Dart gave it as payload) is known by its trigger: a push's
+      // userInfo is whatever the pusher wrote, its trigger is not.
+      let pushed = response.notification.request.trigger is UNPushNotificationTrigger
+      if !pushed && info["NotificationId"] != nil {
+        fields = ["local": "1"]
+        if let payload = info["payload"] as? String { fields["payload"] = payload }
+      } else {
+        for (key, value) in info {
+          guard let key = key as? String, !Self.heldTapMarkers.contains(key),
+            let value = value as? String
+          else { continue }
+          fields[key] = value
+        }
       }
       heldTaps.append(fields)
       if heldTaps.count > 8 { heldTaps.removeFirst(heldTaps.count - 8) }
+      onTap?()
     }
     completionHandler()
   }
@@ -339,18 +359,16 @@ struct TaskHolds {
 }
 // TASK-HOLDS-END
 
-// CLASSIC FlutterAppDelegate lifecycle (NOT the UIScene / FlutterImplicitEngineDelegate
-// template). Plugins register against the AppDelegate via register(with: self), which is
-// what firebase_messaging's APNs swizzling expects on iOS — Messaging.messaging().delegate
-// binds correctly, the APNs device token reaches Firebase, getToken() works, pushes arrive.
-//
-// We deliberately do NOT use UIScene here: it provides no benefit for a single-window app,
-// and adopting it would force firebase_core >= 4.6 / messaging >= 16.1 — a Firebase bump we
-// have no reason to take, and one the classic-mode APNs swizzling above depends on NOT
-// taking. (Flutter 3.47 raised the deployment target to iOS 15 on its own; that does NOT
-// force UIScene or the Firebase bump, so the pins and this delegate stay as they are.)
-// The Info.plist UIApplicationSceneManifest has been removed to match.
-// See flutter/flutter#185048.
+// UIScene lifecycle (Xcode 27 / the iOS 27 SDK end an app at launch without it).
+// The app owns ONE Flutter engine, started here in didFinishLaunching and kept
+// for the process; SceneDelegate attaches a view to it for each scene that
+// connects (iOS may drop a background scene and connect a new one later, and a
+// storyboard would then start a second engine and run main() again). Plugins
+// register here too: firebase_messaging 15 swizzles, adopts the banner delegate
+// and registers for APNs on UIApplicationDidFinishLaunchingNotification, which
+// a FlutterImplicitEngineDelegate registration (at scene connect) comes too
+// late for. Every channel is set in the same turn that starts the engine, so
+// Dart's first call is always answered.
 @main
 @objc class AppDelegate: FlutterAppDelegate {
   // App Group shared with the Notification Service Extension, which reads the
@@ -363,13 +381,27 @@ struct TaskHolds {
   // Set before launch finishes, which is when firebase adopts it.
   private let foregroundBanners = ForegroundBannerPresenter()
 
+  /// The process's one engine; each scene's FlutterViewController shows it.
+  private(set) lazy var flutterEngine = FlutterEngine(
+    name: "hollow", project: nil, allowHeadlessExecution: true)
+
+  /// The engine's one view, moved into each scene's window. A controller per
+  /// scene would forget Dart's orientation and overlay settings, and the old
+  /// one's dealloc tells Dart `detached`, which it turns into a `resumed` that
+  /// spends App Lock's relock while nothing is on screen.
+  private(set) lazy var flutterController: FlutterViewController = {
+    let controller = FlutterViewController(engine: flutterEngine, nibName: nil, bundle: nil)
+    controller.loadDefaultSplashScreenView()
+    return controller
+  }()
+
   private var relayTriggers: RelayTriggers?
   private var osCalls: OsCallController?
   private var relayBackgroundTask: RelayBackgroundTask?
   private var storageBackgroundTask: RelayBackgroundTask?
 
-  /// The hardware key registers before the storyboard starts the Flutter engine,
-  /// so Dart's first unlock can never run without it.
+  /// The hardware key registers before the Flutter engine starts, so Dart's
+  /// first unlock can never run without it.
   override init() {
     super.init()
     HollowHwKey.register()
@@ -383,198 +415,223 @@ struct TaskHolds {
     // Calls run through CallKit (#154): WebRTC on manual audio for the whole
     // process, set before the WebRTC plugin registers and Dart runs.
     HollowCallAudio.enableCallKitMode()
-    GeneratedPluginRegistrant.register(with: self)
+    // app_links claims every link it passes to Dart: unclaimed, the scene hands
+    // the same link to its app-delegate openURL again and Dart gets it twice.
+    AppLinks.shared.defaultUrlHandling = .availability
+    flutterEngine.run()
+    GeneratedPluginRegistrant.register(with: flutterEngine)
     // App sounds play from the loudspeaker (or a headset) until a call starts.
     HollowCallAudio.restoreSoundsCategoryIfIdle()
     excludeDataFromBackup()
-    observeSwitcher()
+    registerChannels(flutterEngine.binaryMessenger)
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
 
+  // With no FlutterViewController in this delegate's (always empty) window,
+  // FlutterAppDelegate answers these by starting a hidden launch engine: a
+  // second main() with no channels, booting ungated behind the screen. Every
+  // plugin lookup goes to the one engine instead.
+  override func registrar(forPlugin pluginKey: String) -> FlutterPluginRegistrar? {
+    flutterEngine.registrar(forPlugin: pluginKey)
+  }
+
+  override func hasPlugin(_ pluginKey: String) -> Bool {
+    flutterEngine.hasPlugin(pluginKey)
+  }
+
+  override func valuePublished(byPlugin pluginKey: String) -> NSObject? {
+    flutterEngine.valuePublished(byPlugin: pluginKey)
+  }
+
+  private func registerChannels(_ messenger: FlutterBinaryMessenger) {
     // hollow/app_group → returns the App Group container path so Dart can write
     // the push-hints cache there (getApplicationDocumentsDirectory is the PRIVATE
     // sandbox, which the extension cannot read — the App Group container can).
-    if let controller = window?.rootViewController as? FlutterViewController {
-      let channel = FlutterMethodChannel(
-        name: "hollow/app_group",
-        binaryMessenger: controller.binaryMessenger)
-      channel.setMethodCallHandler { [weak self] call, result in
-        if call.method == "containerPath" {
-          let url = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: self?.appGroupId ?? "")
-          result(url?.path)
-        } else if call.method == "unregisterForRemoteNotifications" {
-          // A wipe: APNs stops delivering here at once, with no network. Firebase
-          // registers again at the next launch, for whichever identity comes next.
-          UIApplication.shared.unregisterForRemoteNotifications()
-          result(nil)
-        } else if call.method == "removeDeliveredInThreads" {
-          // The extension's banners of these conversations, before Dart posts
-          // the populated one (a sealed wake has no collapse id to cancel by).
-          // flutter_local_notifications' own posts are skipped: Dart replaces
-          // those in place by id, and a removal racing that post would drop it.
-          let threads = Set(call.arguments as? [String] ?? [])
-          let center = UNUserNotificationCenter.current()
-          center.getDeliveredNotifications { notes in
-            let ids = notes
-              .filter {
-                threads.contains($0.request.content.threadIdentifier)
-                  && $0.request.content.userInfo["NotificationId"] == nil
-              }
-              .map { $0.request.identifier }
-            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
-            DispatchQueue.main.async { result(nil) }
-          }
-        } else {
-          result(FlutterMethodNotImplemented)
+    let channel = FlutterMethodChannel(
+      name: "hollow/app_group",
+      binaryMessenger: messenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      if call.method == "containerPath" {
+        let url = FileManager.default.containerURL(
+          forSecurityApplicationGroupIdentifier: self?.appGroupId ?? "")
+        result(url?.path)
+      } else if call.method == "unregisterForRemoteNotifications" {
+        // A wipe: APNs stops delivering here at once, with no network. Firebase
+        // registers again at the next launch, for whichever identity comes next.
+        UIApplication.shared.unregisterForRemoteNotifications()
+        result(nil)
+      } else if call.method == "removeDeliveredInThreads" {
+        // The extension's banners of these conversations, before Dart posts
+        // the populated one (a sealed wake has no collapse id to cancel by).
+        // flutter_local_notifications' own posts are skipped: Dart replaces
+        // those in place by id, and a removal racing that post would drop it.
+        let threads = Set(call.arguments as? [String] ?? [])
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { notes in
+          let ids = notes
+            .filter {
+              threads.contains($0.request.content.threadIdentifier)
+                && $0.request.content.userInfo["NotificationId"] == nil
+            }
+            .map { $0.request.identifier }
+          if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+          DispatchQueue.main.async { result(nil) }
         }
+      } else {
+        result(FlutterMethodNotImplemented)
       }
-
-      // hollow/launch → whether the app runs behind the screen (a push launched
-      // it there); main() boots nothing until it is shown (ios_launch_gate.dart).
-      // Also hands over the banner taps kept since the last ask. A UIScene
-      // migration must register this channel before Dart starts.
-      FlutterMethodChannel(
-        name: "hollow/launch",
-        binaryMessenger: controller.binaryMessenger
-      ).setMethodCallHandler { [weak self] call, result in
-        if call.method == "behindScreen" {
-          result(UIApplication.shared.applicationState == .background)
-        } else if call.method == "takeTaps" {
-          result(self?.foregroundBanners.takeTaps() ?? [])
-        } else {
-          result(FlutterMethodNotImplemented)
-        }
-      }
-
-      // hollow/sfx → the UI sound pack, played through AVAudioPlayer so the
-      // shared AVAudioSession is left exactly as WebRTC configured it. See
-      // HollowSfxPlayer for why audioplayers cannot be used in-call here.
-      let sfx = FlutterMethodChannel(
-        name: "hollow/sfx",
-        binaryMessenger: controller.binaryMessenger)
-      sfx.setMethodCallHandler { call, result in
-        let args = call.arguments as? [String: Any] ?? [:]
-        let asset = args["asset"] as? String ?? ""
-        // NSNumber, not Double: the standard codec bridges a Dart `double`
-        // through NSNumber, and a whole-number volume would arrive as an int.
-        let volume = (args["volume"] as? NSNumber)?.floatValue ?? 1.0
-        let activate = (args["activateSession"] as? NSNumber)?.boolValue ?? false
-        switch call.method {
-        case "play":
-          HollowSfxPlayer.shared.play(
-            asset: asset, volume: volume, activateSession: activate)
-          result(nil)
-        case "startLoop":
-          HollowSfxPlayer.shared.startLoop(
-            asset: asset, volume: volume, activateSession: activate)
-          result(nil)
-        case "stopLoop":
-          HollowSfxPlayer.shared.stopLoop()
-          result(nil)
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
-
-      // hollow/keychain_groups → the two groups App Lock names on every call
-      // (app_lock_service.dart, HOL-SEC-187).
-      let groups = FlutterMethodChannel(
-        name: "hollow/keychain_groups",
-        binaryMessenger: controller.binaryMessenger)
-      groups.setMethodCallHandler { call, result in
-        guard call.method == "groups", let keys = HollowHwKey.keysGroup,
-          let appId = HollowHwKey.appIdGroup
-        else { return result(nil) }
-        result(["keys": keys, "appId": appId])
-      }
-
-      // hollow/audio_hardware → whether calls can start on an earpiece (#154):
-      // an iPad has none, so Settings hides the speaker switch there.
-      FlutterMethodChannel(
-        name: "hollow/audio_hardware",
-        binaryMessenger: controller.binaryMessenger
-      ).setMethodCallHandler { call, result in
-        if call.method == "hasEarpiece" {
-          result(UIDevice.current.userInterfaceIdiom == .phone)
-        } else {
-          result(FlutterMethodNotImplemented)
-        }
-      }
-
-      // hollow/privacy → phrase screens, App Lock and secrets on the clipboard
-      // (privacy_screen.dart, secret_clipboard.dart).
-      let privacy = FlutterMethodChannel(
-        name: "hollow/privacy",
-        binaryMessenger: controller.binaryMessenger)
-      privacy.setMethodCallHandler { [weak self] call, result in
-        switch call.method {
-        case "setSecureScreen":
-          self?.secretScreenOpen = (call.arguments as? Bool) ?? false
-          result(nil)
-        case "setSwitcherCover":
-          let on = (call.arguments as? Bool) ?? false
-          UserDefaults.standard.set(on, forKey: AppDelegate.switcherCoverKey)
-          result(nil)
-        case "copySecret":
-          let args = call.arguments as? [String: Any] ?? [:]
-          let text = args["text"] as? String ?? ""
-          let seconds = (args["seconds"] as? NSNumber)?.doubleValue ?? 60
-          // Never handed to the person's other devices, and gone by itself.
-          UIPasteboard.general.setItems(
-            [[UTType.utf8PlainText.identifier: text]],
-            options: [
-              .localOnly: true,
-              .expirationDate: Date().addingTimeInterval(seconds),
-            ])
-          result(true)
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
-
-      // hollow/video_poster -> poster stills of a picked video (VideoPoster.swift).
-      let poster = FlutterMethodChannel(
-        name: VideoPoster.channelName,
-        binaryMessenger: controller.binaryMessenger)
-      poster.setMethodCallHandler { call, result in
-        VideoPoster.handle(call.method, call.arguments) { answer in
-          switch answer {
-          case .unknownMethod: result(FlutterMethodNotImplemented)
-          case .value(let value): result(value)
-          case .frame(let jpeg, var meta):
-            meta["image"] = FlutterStandardTypedData(bytes: jpeg)
-            result(meta)
-          }
-        }
-      }
-
-      // hollow/os_call -> the call the app is in, mirrored to CallKit (#154).
-      osCalls = OsCallController(messenger: controller.binaryMessenger)
-
-      // hollow/relay_triggers -> network changes for relay_triggers.dart.
-      let relayChannel = FlutterMethodChannel(
-        name: "hollow/relay_triggers",
-        binaryMessenger: controller.binaryMessenger)
-      let triggers = RelayTriggers { event in
-        relayChannel.invokeMethod(event, arguments: nil)
-      }
-      triggers.start()
-      relayTriggers = triggers
-
-      // hollow/relay_background -> the background task of the relay suspend.
-      relayBackgroundTask = RelayBackgroundTask(
-        channel: FlutterMethodChannel(
-          name: "hollow/relay_background",
-          binaryMessenger: controller.binaryMessenger))
-      // hollow/storage_background -> the task held across long database writes.
-      storageBackgroundTask = RelayBackgroundTask(
-        channel: FlutterMethodChannel(
-          name: "hollow/storage_background",
-          binaryMessenger: controller.binaryMessenger),
-        name: "hollow.storage.write",
-        counted: true)
     }
 
-    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+    // hollow/launch → whether the app runs behind the screen (a push launched
+    // it there); main() boots nothing until it is shown (ios_launch_gate.dart).
+    // Also hands over the banner taps kept since the last ask. Set in the turn
+    // that starts the engine, so main()'s first ask always finds it. A push
+    // launch connects no scene, so the app reads background until one shows.
+    let launch = FlutterMethodChannel(
+      name: "hollow/launch",
+      binaryMessenger: messenger)
+    // Held strongly: nothing else keeps this channel object. Before push init
+    // Dart has no handler and the tap waits for its first ask.
+    foregroundBanners.onTap = {
+      launch.invokeMethod("tapsWaiting", arguments: nil)
+    }
+    launch.setMethodCallHandler { [weak self] call, result in
+      if call.method == "behindScreen" {
+        result(UIApplication.shared.applicationState == .background)
+      } else if call.method == "takeTaps" {
+        result(self?.foregroundBanners.takeTaps() ?? [])
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    // hollow/sfx → the UI sound pack, played through AVAudioPlayer so the
+    // shared AVAudioSession is left exactly as WebRTC configured it. See
+    // HollowSfxPlayer for why audioplayers cannot be used in-call here.
+    let sfx = FlutterMethodChannel(
+      name: "hollow/sfx",
+      binaryMessenger: messenger)
+    sfx.setMethodCallHandler { call, result in
+      let args = call.arguments as? [String: Any] ?? [:]
+      let asset = args["asset"] as? String ?? ""
+      // NSNumber, not Double: the standard codec bridges a Dart `double`
+      // through NSNumber, and a whole-number volume would arrive as an int.
+      let volume = (args["volume"] as? NSNumber)?.floatValue ?? 1.0
+      let activate = (args["activateSession"] as? NSNumber)?.boolValue ?? false
+      switch call.method {
+      case "play":
+        HollowSfxPlayer.shared.play(
+          asset: asset, volume: volume, activateSession: activate)
+        result(nil)
+      case "startLoop":
+        HollowSfxPlayer.shared.startLoop(
+          asset: asset, volume: volume, activateSession: activate)
+        result(nil)
+      case "stopLoop":
+        HollowSfxPlayer.shared.stopLoop()
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    // hollow/keychain_groups → the two groups App Lock names on every call
+    // (app_lock_service.dart, HOL-SEC-187).
+    let groups = FlutterMethodChannel(
+      name: "hollow/keychain_groups",
+      binaryMessenger: messenger)
+    groups.setMethodCallHandler { call, result in
+      guard call.method == "groups", let keys = HollowHwKey.keysGroup,
+        let appId = HollowHwKey.appIdGroup
+      else { return result(nil) }
+      result(["keys": keys, "appId": appId])
+    }
+
+    // hollow/audio_hardware → whether calls can start on an earpiece (#154):
+    // an iPad has none, so Settings hides the speaker switch there.
+    FlutterMethodChannel(
+      name: "hollow/audio_hardware",
+      binaryMessenger: messenger
+    ).setMethodCallHandler { call, result in
+      if call.method == "hasEarpiece" {
+        result(UIDevice.current.userInterfaceIdiom == .phone)
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    // hollow/privacy → phrase screens, App Lock and secrets on the clipboard
+    // (privacy_screen.dart, secret_clipboard.dart).
+    let privacy = FlutterMethodChannel(
+      name: "hollow/privacy",
+      binaryMessenger: messenger)
+    privacy.setMethodCallHandler { [weak self] call, result in
+      switch call.method {
+      case "setSecureScreen":
+        self?.secretScreenOpen = (call.arguments as? Bool) ?? false
+        result(nil)
+      case "setSwitcherCover":
+        let on = (call.arguments as? Bool) ?? false
+        UserDefaults.standard.set(on, forKey: AppDelegate.switcherCoverKey)
+        result(nil)
+      case "copySecret":
+        let args = call.arguments as? [String: Any] ?? [:]
+        let text = args["text"] as? String ?? ""
+        let seconds = (args["seconds"] as? NSNumber)?.doubleValue ?? 60
+        // Never handed to the person's other devices, and gone by itself.
+        UIPasteboard.general.setItems(
+          [[UTType.utf8PlainText.identifier: text]],
+          options: [
+            .localOnly: true,
+            .expirationDate: Date().addingTimeInterval(seconds),
+          ])
+        result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    // hollow/video_poster -> poster stills of a picked video (VideoPoster.swift).
+    let poster = FlutterMethodChannel(
+      name: VideoPoster.channelName,
+      binaryMessenger: messenger)
+    poster.setMethodCallHandler { call, result in
+      VideoPoster.handle(call.method, call.arguments) { answer in
+        switch answer {
+        case .unknownMethod: result(FlutterMethodNotImplemented)
+        case .value(let value): result(value)
+        case .frame(let jpeg, var meta):
+          meta["image"] = FlutterStandardTypedData(bytes: jpeg)
+          result(meta)
+        }
+      }
+    }
+
+    // hollow/os_call -> the call the app is in, mirrored to CallKit (#154).
+    osCalls = OsCallController(messenger: messenger)
+
+    // hollow/relay_triggers -> network changes for relay_triggers.dart.
+    let relayChannel = FlutterMethodChannel(
+      name: "hollow/relay_triggers",
+      binaryMessenger: messenger)
+    let triggers = RelayTriggers { event in
+      relayChannel.invokeMethod(event, arguments: nil)
+    }
+    triggers.start()
+    relayTriggers = triggers
+
+    // hollow/relay_background -> the background task of the relay suspend.
+    relayBackgroundTask = RelayBackgroundTask(
+      channel: FlutterMethodChannel(
+        name: "hollow/relay_background",
+        binaryMessenger: messenger))
+    // hollow/storage_background -> the task held across long database writes.
+    storageBackgroundTask = RelayBackgroundTask(
+      channel: FlutterMethodChannel(
+        name: "hollow/storage_background",
+        binaryMessenger: messenger),
+      name: "hollow.storage.write",
+      counted: true)
   }
 
   // MARK: - Backups
@@ -617,30 +674,15 @@ struct TaskHolds {
   private var secretScreenOpen = false
   private var privacyCover: UIView?
 
-  // The switcher's picture is taken as the app resigns, before the lock (which
-  // rises on return) could cover anything; `queue: nil` runs the cover there
-  // and then, on the posting thread, not a turn later.
-  private func observeSwitcher() {
-    let center = NotificationCenter.default
-    center.addObserver(
-      forName: UIApplication.willResignActiveNotification, object: nil, queue: nil
-    ) { [weak self] _ in
-      guard let self = self else { return }
-      if self.secretScreenOpen
-        || UserDefaults.standard.bool(forKey: AppDelegate.switcherCoverKey) {
-        self.showPrivacyCover()
-      }
-    }
-    center.addObserver(
-      forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil
-    ) { [weak self] _ in
-      self?.privacyCover?.removeFromSuperview()
-      self?.privacyCover = nil
-    }
-  }
-
-  private func showPrivacyCover() {
-    guard privacyCover == nil, let window = window else { return }
+  /// Covers [window] as its scene resigns, while App Lock is on or a phrase
+  /// screen is up: the switcher's picture is taken then, before the lock (which
+  /// rises on return) could cover anything.
+  func coverIfAsked(_ window: UIWindow?) {
+    // A cover left in another (a disconnected scene's) window covers nothing.
+    if let cover = privacyCover, cover.window !== window { uncover() }
+    guard secretScreenOpen || UserDefaults.standard.bool(forKey: AppDelegate.switcherCoverKey),
+      privacyCover == nil, let window
+    else { return }
     let cover = UIStoryboard(name: "LaunchScreen", bundle: nil)
       .instantiateInitialViewController()?.view ?? UIView()
     if cover.backgroundColor == nil { cover.backgroundColor = .black }
@@ -648,6 +690,11 @@ struct TaskHolds {
     cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     window.addSubview(cover)
     privacyCover = cover
+  }
+
+  func uncover() {
+    privacyCover?.removeFromSuperview()
+    privacyCover = nil
   }
 }
 

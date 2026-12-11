@@ -290,8 +290,10 @@ release pipeline is the `release` skill.
     taken over like any other);
   - `flutter_deeplinking_enabled` is false: links reach Dart only through app_links. Flutter's own
     handling pushed a link with an empty path (`hollow://open`) as route "/", a second home whose
-    shell started the node again and showed No connection while the node ran (iOS still has
-    Flutter's default, `FlutterDeepLinkingEnabled` unset: unchecked there);
+    shell started the node again and showed No connection while the node ran. iOS sets
+    `FlutterDeepLinkingEnabled` false in Info.plist too (Dec 11): under UIScene the scene
+    pushed every hollow:// link as a named route and crashed in `_onUnknownRoute`; the macOS
+    embedder pushes no route (`application:openURLs:` reaches plugins only);
   - an engine dying with a DM call up hangs it up from Rust: Dart mirrors the live call
     (`mirrorHangUpTarget`, ids in memory only; never a call ringing IN, which rings on our other
     devices too), `onDestroy` passes it to `EngineGone.kt`, whose JNI `nativeHangUp`

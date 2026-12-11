@@ -1869,6 +1869,15 @@ class PushNotificationService {
     }
     for (final tap in taps ?? const <Object?>[]) {
       if (tap is! Map) continue;
+      // A banner the app posted itself carries the route it was given: no
+      // wake to open, nothing firebase saw. AppDelegate sends exactly these
+      // keys for one; anything more is a remote push wearing the marker.
+      if (tap['local'] == '1' &&
+          tap.keys.every((k) => k == 'local' || k == 'payload')) {
+        final payload = tap['payload'];
+        _deliverOpenChat(payload is String ? payload : null);
+        continue;
+      }
       String? id;
       final fields = <String, dynamic>{};
       for (final e in tap.entries) {
@@ -1882,6 +1891,18 @@ class PushNotificationService {
       }
       await _deliverTap(id, fields);
     }
+  }
+
+  /// iOS: AppDelegate says a tap is waiting when it keeps one. With scenes iOS
+  /// reports a tap after the scene is active, past the resume-time ask.
+  @visibleForTesting
+  static void listenForIosTapNudges() {
+    const MethodChannel(IosLaunchGate.channelName).setMethodCallHandler((
+      call,
+    ) async {
+      if (call.method == 'tapsWaiting') await deliverHeldIosTaps();
+      return null;
+    });
   }
 
   static Future<void> _deliverTap(
@@ -1947,6 +1968,7 @@ class PushNotificationService {
     }
     await _deliverColdStartTaps();
     if (Platform.isIOS) {
+      listenForIosTapNudges();
       await deliverHeldIosTaps();
       WidgetsBinding.instance.addObserver(_HeldTapsOnResume());
     }

@@ -1373,6 +1373,18 @@ Traps, each of which cost a rerun:
 - `Reset-PeerMailbox` only AFTER the last command a dying peer is sent; resetting before
   the Destroy tap hid the tap from the peer.
 - `powershell -File x.ps1 -Only a,b` passes "a,b" as one string: split it in the script.
+- Mini with Xcode 27 (Dec 11): `axe` taps and hardware buttons report success but land
+  nowhere (not even Settings rows), so a system sheet ("Open in “Hollow”?" that every
+  `simctl openurl hollow://...` raises, the notification permission ask) cannot be
+  answered, and `simctl privacy grant notifications` fails (TCC). XCUITest still drives
+  SpringBoard: a scratch project made with `xcodegen` (a dummy host app plus a UI-test
+  target, ad-hoc `CODE_SIGN_IDENTITY=-`, `xcodebuild test-without-building`) answers
+  "Allow", presses home and taps banners via `XCUIApplication(bundleIdentifier:
+  "com.apple.springboard")` (a17-uiscene `.team/taptest`, Dec 11). Flutter widgets are not in
+  its tree, so the probe drives the app and XCUITest only the system. A stacked
+  notification in the centre does not open on tap; tap the live banner instead. `xcodebuild -downloadPlatform iOS
+  -buildVersion 27.2` installed an iOS 27.2 runtime that runs ONLY the "iPhone Duo" device
+  type (two displays: `simctl io ... screenshot --display=1`).
 - `simctl push` delivers an alert without running the notification extension, so the
   NSE cannot be proven on a Simulator. The app switcher snapshot can: SplashBoard keeps it
   as KTX under the app's data container, and `sips -s format png` decodes it.

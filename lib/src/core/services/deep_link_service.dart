@@ -96,6 +96,8 @@ class DeepLinkService {
     _sub = null;
     _lockSub?.close();
     _lockSub = null;
+    _lastOsUri = null;
+    _lastOsAt = null;
   }
 
   /// HollowShell calls this once the launch unlock and the app lock are both
@@ -111,7 +113,7 @@ class DeepLinkService {
     final queued = List.of(_pending);
     _pending.clear();
     for (final uri in queued) {
-      _onUri(uri);
+      _onUri(uri, replay: true);
     }
   }
 
@@ -123,10 +125,38 @@ class DeepLinkService {
   /// replays the invite it parked here after the restart.
   void handleUrl(String url) {
     final uri = Uri.tryParse(url);
-    if (uri != null) _onUri(uri);
+    if (uri != null) _onUri(uri, replay: true);
   }
 
-  void _onUri(Uri osUri) {
+  @visibleForTesting
+  static DateTime Function() clock = DateTime.now;
+
+  @visibleForTesting
+  void debugOsLink(Uri uri) => _onUri(uri);
+
+  /// iOS with scenes hands one link over twice (app_links' scene handler,
+  /// then Flutter's fallback to its app-delegate openURL); a second copy this
+  /// close is that, never a new tap.
+  static const _osRepeatWindow = Duration(seconds: 1);
+  Uri? _lastOsUri;
+  DateTime? _lastOsAt;
+
+  bool _osRepeat(Uri osUri) {
+    final now = clock();
+    final last = _lastOsAt;
+    final repeat =
+        osUri == _lastOsUri &&
+        last != null &&
+        now.difference(last) < _osRepeatWindow;
+    _lastOsUri = osUri;
+    _lastOsAt = now;
+    return repeat;
+  }
+
+  /// [replay]: a link fed back in (the pending flush, the relay hand-off),
+  /// never a repeat.
+  void _onUri(Uri osUri, {bool replay = false}) {
+    if (!replay && _osRepeat(osUri)) return;
     final uri = hollowLinkFromOs(osUri);
     if (!_shellReady || hollowNavigatorKey.currentState == null) {
       _pending.add(uri);
