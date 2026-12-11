@@ -772,12 +772,17 @@ void main() {
       });
     }
 
-    for (final (sharing, offers) in [
-      (const NodeSharingView(mode: 'all', leftOut: ['maya']), true),
-      (const NodeSharingView(mode: 'all'), false),
+    for (final (sharing, link, offers) in [
+      (const NodeSharingView(mode: 'all', leftOut: ['maya']),
+          const NodeLinkView(), true),
+      (const NodeSharingView(mode: 'all'), const NodeLinkView(), false),
+      // Our offer is still live (its withdraw on its way): nothing to offer.
+      (const NodeSharingView(mode: 'all', leftOut: ['maya']),
+          const NodeLinkView(weOffer: true), false),
     ]) {
-      testWidgets('the composer gets an Offer only when one applies: $offers',
-          (tester) async {
+      testWidgets(
+          'the composer gets an Offer only when one applies: '
+          '${sharing.leftOut} ${link.weOffer} $offers', (tester) async {
         final actions = _Calls();
         Future<void> Function()? offer;
         await tester.pumpWidget(_host(Consumer(builder: (_, ref, _) {
@@ -785,7 +790,7 @@ void main() {
           return const SizedBox();
         }), [
           nodeActionsProvider.overrideWithValue(actions),
-          nodeLinkViewProvider.overrideWith((_, _) => const NodeLinkView()),
+          nodeLinkViewProvider.overrideWith((_, _) => link),
           nodeSharingProvider.overrideWithValue(sharing),
           ownNodeViewProvider.overrideWithValue(_trusted),
           friendsProvider.overrideWith(_MayaFriend.new),

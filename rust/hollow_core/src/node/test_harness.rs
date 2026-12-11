@@ -27809,7 +27809,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-12-11 (merge of e16/sound into the storage epic): e16-s8b-fix's absence proof that
     // a device that does not lead tells no friend (2.0 s) and e16-sound's 1 s placement poll
     // step, which the scan counts at its literal (1.0 s) (1_435_342 + 3_000).
-    const BUDGET_MS: u64 = 1_438_342;
+    // 2026-12-11 (e16-s9fix, BUG B): one absence proof, no automatic retry of a friend's node
+    // whose name leads into a home network (1.5 s).
+    const BUDGET_MS: u64 = 1_439_842;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
