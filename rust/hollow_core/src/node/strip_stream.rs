@@ -3449,7 +3449,32 @@ mod tests {
             k..k + u32::from_be_bytes(song[k..k + 4].try_into().unwrap()) as usize
         };
         v.push(("m4a", [&song[at(b"ftyp")], &song[at(b"mdat")], &song[at(b"moov")]].concat()));
+        // Places in a track's and the movie's user data, one too long for the byte scan.
+        let plain = sound_with_tags(b"M4A ", false);
+        let big_loci = full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0; 14], &vec![b'n'; 70_000], b"\0"].concat());
+        for place in [loci(), big_loci] {
+            v.push(("m4a", put_in(&plain, &[b"moov", b"trak"], &bx(b"udta", &place))));
+            v.push(("m4a", put_in(&plain, &[b"moov", b"udta"], &place)));
+        }
         v
+    }
+
+    /// `extra` appended inside the box `path` names (outermost first, each the first of
+    /// its kind inside the one before), every size on the way grown to hold it.
+    fn put_in(d: &[u8], path: &[&[u8; 4]], extra: &[u8]) -> Vec<u8> {
+        let mut spans = Vec::new();
+        let mut from = 0;
+        for kind in path {
+            let k = from + d[from..].windows(4).position(|w| w == *kind).expect("box") - 4;
+            spans.push(k..k + u32::from_be_bytes(d[k..k + 4].try_into().unwrap()) as usize);
+            from = k + 8;
+        }
+        let end = spans.last().expect("path").end;
+        let mut out = [&d[..end], extra, &d[end..]].concat();
+        for r in spans {
+            out[r.start..r.start + 4].copy_from_slice(&((r.len() + extra.len()) as u32).to_be_bytes());
+        }
+        out
     }
 
     /// The sound walker, through memory and through windows, cleans `bytes` exactly as
