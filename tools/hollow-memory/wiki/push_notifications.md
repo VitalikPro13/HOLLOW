@@ -106,7 +106,8 @@ ONLY — E2EE preserved).
   buffer back-to-back. This is why one fetch usually returns the whole unread
   burst as an array.
 - `try_push_notify` → `notify_push_sidecar`: fires the push (debounced
-  `PUSH_DEBOUNCE_SECS`). Only has peer IDs — **does NOT include ciphertext** (that
+  `PUSH_DEBOUNCE_SECS`; a wake asked for inside the debounce is held to its end,
+  `wake_pace.h`). Only has peer IDs — **does NOT include ciphertext** (that
   would leak metadata; see iOS section). `push_tokens: peer_id -> {token,platform}`.
 - The buffer is **latency glue, not durability** — DM-sync owns durability.
 
@@ -241,10 +242,28 @@ db_passphrase) -> Vec<FetchedDm>`.
   2 MiB debug worker stack (measured Nov 21: event loop poll frame ~1.05 MiB, the
   handler ~755 KiB, the restore ~200 KiB); harness
   `sec244_a_resumed_app_takes_its_fetchs_copy_before_it_reads_the_ring`.
-- `IDLE_AFTER_FIRST = 1200ms`: after the first message, wait only this between
-  frames to drain the replayed burst, then return PROMPTLY (the banner can't
-  render until this returns). `outstanding_image` holds to the full deadline when
-  a referenced image's bytes haven't arrived yet.
+- **Only a first copy banners (Dec 11, a17-pushpres).** A DM or channel post whose
+  row this device held before that copy (`Persisted::Held`, `ChannelInsert::Duplicate`)
+  is marked `FetchedDm.held` and `merge_fetched_messages` drops it: the app read it
+  live, or an earlier wake showed it (a session's unacked ring moves to the offline
+  buffer when its grace ends, `hand_off`, and the next wake replays it). Two copies
+  inside ONE fetch (an image header and its caption) merge first and banner once.
+  The row work is unchanged (a caption still completes its sentinel). Edits still
+  banner as before. An Olm frame that fails at or before the sender's read mark
+  (`OlmManager::read_past`, or a ciphertext already decrypted) is a replay, nothing new.
+  Everything the fetch could not read is `FetchedDm.unread` (see the NSE step 4), and
+  `fetch::banner_answer` turns "unread and nothing readable" into an error for BOTH
+  push processes: `start_fetch_node` errs (so does a missing identity or Olm account),
+  and Android's DM wake then posts the name-only fallback; an empty `Ok` means nothing
+  new and Android posts nothing. Residual: `held` means "the row existed", not "the
+  person was told" (an app frozen between Rust's insert and Dart's banner). The Android
+  live-node path still posts its fallback after 10 s with no new row. Tests `a17_*`,
+  `rev_a17_*` in `node/fetch.rs`.
+- `IDLE_AFTER_FIRST = 1200ms`: once the relay answered the join (the Pong behind it,
+  which follows the whole replayed burst), wait only this between frames for a sender
+  still online, then return PROMPTLY (the banner can't render until this returns).
+  Until the answer the wait runs to the deadline. `outstanding_image` holds to the
+  full deadline when a referenced image's bytes haven't arrived yet.
 - **Persists the advanced Olm session + inserts message rows after each decrypt**
   (`persist_olm_session` / `persist_crypto_state`). On Android the bg isolate, and
   on iOS the NSE when force-killed, are the SOLE DB writer — single-writer-safe.
@@ -445,12 +464,57 @@ Guards: `test/ios_launch_gate_test.dart`, `test/ios_push_wake_banner_test.dart`,
    the app's first pass, so the old hints still name the old `.img`. A wipe
    (`forget`) drops the queued list, waits for the pass under way, which writes
    nothing more, then deletes; guard `test/nse_hint_picture_guard_test.dart`.
-3. **App-active heartbeat check:** if `<AppGroup>/push_diag/app_active.txt` is
-   fresh (<12s), the live node already has the message → skip fetch, deliver Tier A.
+3. **App-active heartbeat check, FIRST (before App Lock and the hints):** if
+   `<AppGroup>/push_diag/app_active.txt` is younger than 10 s the app is resumed on
+   screen and its live node has the message: no fetch (it would race the live node),
+   a QUIET neutral entry (`deliverQuiet`, below).
+   App Lock on (and off screen): the generic banner, loud, nothing fetched.
+   Hints: name, avatar and "Sent you a message" when the sender is hinted; a sender the
+   hints do not name (our own devices, a friend device not hinted yet) keeps "Hollow /
+   New message" and is STILL fetched (Rust joins only our own room or a friend's).
 4. **Tier B (force-killed):** call
    `hollow_push_fetch_and_decrypt(data_dir, relay, sender, license, timeout)`
    pointing at `<AppGroup>/hollow_data`. Returns JSON
-   `[{text,message_id,timestamp,has_image}]`.
+   `[{text,message_id,timestamp,has_image}]`, or NULL. `"[]"` is the ONE answer for
+   "nothing new" (`fetch::banner_answer`): the join was answered, the socket then went
+   quiet, and every frame was a held copy, a replay at or before the read mark, or no
+   message. **No relay version sends a fetch socket `members`** (it learns nothing about
+   the room, pinned by live `test_fetch`), so the fetch sends a WebSocket Ping right
+   behind its join and the matching Pong is the answer (`JoinAnswer`): uWS handles the
+   join, its replay (offline buffer and grace ring) written, before it reads the Ping,
+   so the Pong comes after every replayed frame (live `fetch: the pong to a ping behind
+   the join ...`, also run against the 0.15.0 relay). A `room_denied` for our room or an
+   `error` frame is no answer. Once answered the fetch waits only the 1.2 s idle window
+   for a sender still online, so a nothing-new fetch ends in about a second, not 18 s.
+   Anything the fetch could not read (no session opens it, a stale or missing MLS group,
+   a DM or post this build opens but cannot parse, a header-only file, a storage-node
+   header, a broken socket, a refused login, no identity or Olm account) is
+   `FetchedDm.unread`; with nothing readable beside it the answer is NULL, and NULL
+   keeps the loud Tier A / generic banner.
+
+**Quiet entries (Dec 11, a17-pushpres).** Without Apple's filtering entitlement
+(requested 09-27, `project_ios_nse_filtering_entitlement`) the extension must
+deliver every push, and empty content shows the original alert. What it can do:
+`deliverQuiet` = `quiet` (`interruptionLevel = .passive`, no sound: into the list, no
+screen light; no entitlement needed) + the neutral "Hollow / New message", through the
+PLAIN handler (never `replacingOlder`, so it never removes an unread banner), after
+removing the conversation's earlier quiet entries (`olderQuiet`: passive AND same
+thread; nothing else Hollow posts is passive), so they never stack. Used for the app
+resumed on screen and for `"[]"` (DM and channel). App Lock on and the app off screen:
+the extension cannot look inside, so every wake there is a loud neutral banner. Guard
+`test/nse_quiet_entry_guard_test.dart`. The relay wakes a device for ANY direct frame
+it deposits while the device is offline or its session in grace (`try_push_notify`),
+whatever the frame is, so wakes with nothing new behind them are normal; a wake asked
+for inside the device's 10 s debounce is HELD and sent when the debounce ends
+(`wake_pace.h`, `send_held_wakes` on a 1 s timer, one per device naming the FIRST sender
+held (a later depositor never renames it), inside the hourly cap, dropped if the device
+came back online or lost its token). A wake sent meanwhile naming that sender covers it;
+one naming another moves it to that wake's debounce end (`wake_pace::woke`), so two never
+land a moment apart. RAM only: a stopping relay sends every held wake before its snapshot
+(`drain::shutdown`) and waits up to 3 s for the push worker (`drain_pushes`). Residual: a
+wake names ONE sender and its fetch joins only that conversation's room, so a second
+sender's DM inside one debounce gets no wake of its own (it waits for the app), and a
+stranger who deposits first names the held wake (its fetch reads as nothing new).
 5. `bannerContent`: render the LAST 3 messages as a multi-line body + "N new
    messages" subtitle. Image/sentinel texts → "📷 Image".
 6. Sample `task_vm_info.phys_footprint`, log to `<AppGroup>/push_diag/nse_metrics.log`
@@ -480,8 +544,16 @@ persistent `-shm` lock in a shared container makes RunningBoard kill the suspend
 app with `EXC_CRASH 0xdead10cc`. `busy_timeout=4000` lets app+NSE coexist. Set in
 `storage/messages.rs` behind `#[cfg(target_os="ios")]`.
 
-Heartbeat: `hollow_shell.dart` lifecycle touches `app_active.txt` on resume /
-clears on pause so the NSE knows whether the live node is handling messages.
+Heartbeat: `IosPushHeartbeat` (`ios_push_heartbeat.dart`, driven by
+`hollow_shell.dart`'s lifecycle and started at bootstrap) rewrites `app_active.txt`
+every 5 s ONLY while the app is `resumed` and clears it on any other state; writes and
+clears run in order on one queue, and a write still queued after the app left does
+nothing. The NSE trusts it for 10 s (two beats). `inactive` does not beat: the app
+switcher is inactive, and a swipe-kill from there leaves no later turn to clear it.
+Trap (fixed Dec 11): it used to be written ONCE per resume, so 12 s into a chat a
+push the app already showed was fetched by the NSE (racing the live node) and
+delivered up to 18 s later, after the person had closed the app, as "Sent you a
+message". Guard `test/ios_push_heartbeat_test.dart`.
 
 ### Build wiring (no manual Build Phases)
 The Rust lib ships as `hollow_core.framework` via CocoaPods. The NSE links it via a

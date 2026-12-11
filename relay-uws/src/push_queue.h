@@ -1,6 +1,7 @@
 #pragma once
 // One persistent worker that drains a bounded job queue off the event loop.
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -29,11 +30,20 @@ public:
         shared_->cv.notify_one();
     }
 
+    // Waits up to `within` until every queued job was delivered: a process about to exit
+    // would otherwise take them down with its detached worker. False when time ran out.
+    bool drain(std::chrono::milliseconds within) {
+        std::unique_lock<std::mutex> lock(shared_->mtx);
+        return shared_->idle.wait_for(lock, within, [this] { return shared_->jobs.empty() && !shared_->busy; });
+    }
+
 private:
     struct Shared {
         std::mutex mtx;
         std::condition_variable cv;
+        std::condition_variable idle;
         std::deque<Job> jobs;
+        bool busy = false;
     };
 
     static void run(Shared* s, Deliver deliver) {
@@ -44,8 +54,14 @@ private:
                 s->cv.wait(lock, [s] { return !s->jobs.empty(); });
                 job = std::move(s->jobs.front());
                 s->jobs.pop_front();
+                s->busy = true;
             }
             deliver(job);
+            {
+                std::lock_guard<std::mutex> lock(s->mtx);
+                s->busy = false;
+            }
+            s->idle.notify_all();
         }
     }
 

@@ -85,6 +85,7 @@ run test_presence_view $LIBS
 run test_push_pref
 run test_snapshot_codec
 run test_turn_uris
+run test_wake_pace
 # The TURN port lock against real packets in a namespace of its own; it needs root and
 # says skip without it.
 timeout 120 bash test_turn_port_lock.sh > "$out/test_turn_port_lock.log" 2>&1 || fail=1

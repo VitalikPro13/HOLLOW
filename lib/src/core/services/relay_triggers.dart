@@ -9,6 +9,7 @@ import '../../rust/api/network.dart' as network_api;
 import '../providers/call_provider.dart';
 import '../providers/conference_provider.dart';
 import '../providers/connection_status_provider.dart';
+import '../providers/device_link_sync_provider.dart';
 import '../providers/member_panel_provider.dart';
 import 'link_keep_alive.dart';
 import 'realtime_session_flag.dart';
@@ -106,23 +107,41 @@ class IosRelayBackgroundTask implements RelayBackgroundTask {
 /// A real-time session is live, a call is ringing in, we wait in a meeting
 /// lobby or show a link code: the relay socket stays up and the phone visible,
 /// in the background too.
-final relayRealtimeProvider = Provider<bool>((ref) {
-  void changed() => ref.invalidateSelf();
-  RealtimeSessionFlag.live.addListener(changed);
-  ref.onDispose(() => RealtimeSessionFlag.live.removeListener(changed));
-  final ringing = ref.watch(callProvider.select((s) =>
-      s.status == CallStatus.ringing && s.direction == CallDirection.incoming));
+final relayRealtimeProvider =
+    NotifierProvider<RelayRealtime, bool>(RelayRealtime.new);
+
+/// Listens to its inputs rather than watching them: a derived provider
+/// recomputes only on a frame, and a phone behind the screen draws none, so a
+/// call ending there never reached [RelayTriggers] and the phone stayed shown.
+class RelayRealtime extends Notifier<bool> {
+  @override
+  bool build() {
+    void changed() => state = _now();
+    RealtimeSessionFlag.live.addListener(changed);
+    ref.onDispose(() => RealtimeSessionFlag.live.removeListener(changed));
+    ref.listen(callProvider.select(_ringingIn), (_, _) => changed());
+    ref.listen(conferenceProvider.select(_inLobby), (_, _) => changed());
+    ref.listen(deviceLinkSyncProvider.select((s) => linkPresenting(s.phase)),
+        (_, _) => changed());
+    return _now();
+  }
+
+  bool _now() =>
+      _ringingIn(ref.read(callProvider)) ||
+      _inLobby(ref.read(conferenceProvider)) ||
+      linkPresenting(ref.read(deviceLinkSyncProvider).phase) ||
+      RealtimeSessionFlag.isActive;
+
+  static bool _ringingIn(CallState s) =>
+      s.status == CallStatus.ringing && s.direction == CallDirection.incoming;
+
   // A hidden phone drops out of the host's waiting list, and a host who stepped
   // out still answers the knocks.
-  final inLobby = ref.watch(conferenceProvider.select((s) =>
+  static bool _inLobby(ConferenceState s) =>
       s.lobbyStatus == ConferenceLobbyStatus.waiting ||
       s.lobbyStatus == ConferenceLobbyStatus.admitted ||
-      s.lobbyStatus == ConferenceLobbyStatus.steppedOut));
-  // A hidden presenter never hears the joiner arrive in the code's room, so it
-  // refuses the handshake.
-  final linking = ref.watch(linkPresentingProvider);
-  return ringing || inLobby || linking || RealtimeSessionFlag.isActive;
-});
+      s.lobbyStatus == ConferenceLobbyStatus.steppedOut;
+}
 
 /// Turns app foreground, window focus, network change and wake into
 /// `relay_nudge`, and on phones closes the relay socket a while after the app

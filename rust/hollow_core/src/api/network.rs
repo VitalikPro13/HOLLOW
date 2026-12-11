@@ -2975,8 +2975,8 @@ pub fn start_fetch_node(
     let id = match identity::load_existing_identity()? {
         Some(id) => id,
         None => {
-            hollow_log!("[HOLLOW-FETCH] No identity file — cannot fetch, returning empty");
-            return Ok(vec![]);
+            hollow_log!("[HOLLOW-FETCH] No identity file — cannot fetch");
+            return Err("No identity to fetch with".to_string());
         }
     };
     // The DB passphrase is MASTER-derived and must NOT change: a device-derived one
@@ -3013,8 +3013,8 @@ pub fn start_fetch_node(
         match OlmManager::load(&store)? {
             Some(olm) => olm,
             None => {
-                hollow_log!("[HOLLOW-FETCH] No Olm account — cannot decrypt, returning empty");
-                return Ok(vec![]);
+                hollow_log!("[HOLLOW-FETCH] No Olm account — cannot decrypt");
+                return Err("No Olm account to decrypt with".to_string());
             }
         }
     };
@@ -3112,7 +3112,9 @@ pub fn start_fetch_node(
 
     hollow_log!("[HOLLOW-FETCH] Fetch complete, {} messages", results.len());
 
-    Ok(results
+    // An empty answer means nothing new; anything unread is an error, so the caller's
+    // fallback banner stays.
+    Ok(node::fetch::banner_answer(results)?
         .into_iter()
         .map(|dm| FetchedMessage {
             from_peer: dm.from_peer,

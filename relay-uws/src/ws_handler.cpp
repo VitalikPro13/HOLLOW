@@ -1563,6 +1563,8 @@ PushQueue<PushJob> g_push_queue(PUSH_QUEUE_MAX, deliver_push);
 
 } // namespace
 
+bool drain_pushes(std::chrono::milliseconds within) { return g_push_queue.drain(within); }
+
 // Enqueue a push for the persistent worker (fire-and-forget, off the event loop).
 static void notify_push_sidecar(PushJob job) {
     g_push_queue.enqueue(std::move(job));
@@ -1858,6 +1860,10 @@ static bool dm_push_muted(const std::string& target_peer_id,
     return sit != dit->second.channels.end() && sit->second == "nothing";
 }
 
+static void send_wake(const std::string& target_peer_id, const std::string& sender_peer_id,
+                      std::chrono::steady_clock::time_point now, const RelayState::PushToken& token,
+                      RelayState& state);
+
 static void try_push_notify(const std::string& target_peer_id,
                             const std::string& sender_peer_id, RelayState& state) {
     auto tok_it = state.push_tokens.find(target_peer_id);
@@ -1869,10 +1875,20 @@ static void try_push_notify(const std::string& target_peer_id,
 
     auto now = std::chrono::steady_clock::now();
     auto& last = state.last_push_sent[target_peer_id];
-    if ((now - last) < std::chrono::seconds(PUSH_DEBOUNCE_SECS)) {
+    if (wake_pace::inside(last, now, std::chrono::seconds(PUSH_DEBOUNCE_SECS))) {
+        // Held to the debounce's end, never dropped: the wake that spent it may have had
+        // nothing new behind it, and this one may be a real message.
+        wake_pace::hold(state.held_wakes, target_peer_id, sender_peer_id,
+                        last + std::chrono::seconds(PUSH_DEBOUNCE_SECS));
         return;
     }
+    send_wake(target_peer_id, sender_peer_id, now, tok_it->second, state);
+}
 
+// Wakes the device unless its hourly budget is spent, and starts its debounce.
+static void send_wake(const std::string& target_peer_id, const std::string& sender_peer_id,
+                      std::chrono::steady_clock::time_point now, const RelayState::PushToken& token,
+                      RelayState& state) {
     // Rolling hourly ceiling (RELAY-7). The debounce bounds the rate but not
     // the total, so a sender pacing itself at one frame every ten seconds could
     // keep a phone awake all night. 30 wake-ups an hour is generous for what a
@@ -1892,10 +1908,24 @@ static void try_push_notify(const std::string& target_peer_id,
     if (budget.count >= MAX_PUSH_WAKEUPS_PER_HOUR) return;
     budget.count++;
 
-    last = now;
+    state.last_push_sent[target_peer_id] = now;
 
     // No logging of push routing — target/sender peer_ids are social-graph metadata.
-    notify_push_sidecar(tok_it->second.token, tok_it->second.platform, sender_peer_id);
+    notify_push_sidecar(token.token, token.platform, sender_peer_id);
+    wake_pace::woke(state.held_wakes, target_peer_id, sender_peer_id, now + std::chrono::seconds(PUSH_DEBOUNCE_SECS));
+}
+
+void send_held_wakes(RelayState& state, bool all) {
+    const auto now = std::chrono::steady_clock::now();
+    auto held = all ? wake_pace::take_all(state.held_wakes) : wake_pace::take_due(state.held_wakes, now);
+    for (const auto& [device, sender] : held) {
+        // Back online, it reads what waits for it; a token since dropped wakes nothing.
+        if (state.peer_sockets.count(device) != 0) continue;
+        auto tok = state.push_tokens.find(device);
+        if (tok == state.push_tokens.end()) continue;
+        if (dm_push_muted(device, sender, state)) continue;
+        send_wake(device, sender, now, tok->second, state);
+    }
 }
 
 static void shed_registrations(RelayState& state);

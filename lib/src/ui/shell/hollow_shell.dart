@@ -23,6 +23,7 @@ import 'package:hollow/src/core/services/app_lock_service.dart';
 import 'package:hollow/src/core/services/channel_topic_service.dart';
 import 'package:hollow/src/core/services/deep_link_service.dart';
 import 'package:hollow/src/core/services/ios_data_dir_migration.dart';
+import 'package:hollow/src/core/services/ios_push_heartbeat.dart';
 import 'package:hollow/src/core/services/privacy_screen.dart';
 import 'package:hollow/src/core/services/push_hints_cache.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart';
@@ -199,6 +200,17 @@ class HollowShell extends ConsumerStatefulWidget {
 class _HollowShellState extends ConsumerState<HollowShell>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   bool _initialized = false;
+
+  /// iOS only: the extension's "app on screen" mark, in the App Group
+  /// container, the PARENT of the data dir.
+  late final IosPushHeartbeat? _pushHeartbeat = Platform.isIOS
+      ? IosPushHeartbeat(
+          touch: () => IosDataDirMigration.touchHeartbeat(
+              Directory(hollowDataDir).parent.path),
+          clear: () => IosDataDirMigration.clearHeartbeat(
+              Directory(hollowDataDir).parent.path),
+        )
+      : null;
 
   // True while the identity unlocks and the DB loads. Argon2id is deliberately
   // slow (~1.5-3s on a phone, that is the at-rest protection), so the shell
@@ -1160,6 +1172,8 @@ class _HollowShellState extends ConsumerState<HollowShell>
   Future<void> _bootstrap() async {
     if (_initialized) return;
     _initialized = true;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null) _pushHeartbeat?.onLifecycle(lifecycle);
 
     // Before every boot gate: an earlier Android engine's node and store are
     // still open in this process, and the gates spare an open identity.
@@ -1675,28 +1689,13 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (!_initialized) return;
     // The relay socket follows the lifecycle in RelayTriggers: closed a few
     // seconds into the background, resumed by its foreground probe.
+    // Off screen the live node lets go of the relay soon after, so the NSE
+    // runs its own fetch while we are gone.
+    _pushHeartbeat?.onLifecycle(state);
     if (state == AppLifecycleState.resumed) {
       _lockAfterBackground();
-      _updateIosPushHeartbeat(active: true);
     } else if (state == AppLifecycleState.paused) {
       _pausedAt ??= DateTime.now();
-      // The live node lets go of the relay soon after, so the NSE runs its own
-      // fetch while we are gone.
-      _updateIosPushHeartbeat(active: false);
-    }
-  }
-
-  /// iOS push heartbeat: the NSE skips its own fetch while the app has reported
-  /// itself active recently, because the live node already has the message. The
-  /// file lives in the App Group container, the PARENT of the data dir.
-  void _updateIosPushHeartbeat({required bool active}) {
-    if (!Platform.isIOS) return;
-    final dataDir = hollowDataDir; // <AppGroupContainer>/hollow_data
-    final container = Directory(dataDir).parent.path;
-    if (active) {
-      IosDataDirMigration.touchHeartbeat(container);
-    } else {
-      IosDataDirMigration.clearHeartbeat(container);
     }
   }
 
@@ -1705,6 +1704,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (Platform.isAndroid || Platform.isIOS) {
       WidgetsBinding.instance.removeObserver(this);
     }
+    _pushHeartbeat?.stop();
     HardwareKeyboard.instance.removeHandler(_handleGlobalKey);
     _idleTimer?.cancel();
     _shellFadeCurve.dispose();

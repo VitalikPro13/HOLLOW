@@ -81,6 +81,17 @@ int main() {
     check("a full queue drops its oldest job, never the newest",
           wait_until(7) && delivered() == std::vector<int>({1, 2, 3, 4, 6, 7, 8}));
 
+    // A stopping relay waits for the wakes it just queued, but never on a stuck sidecar.
+    hold = true;
+    queue.enqueue(Job{9});
+    for (int i = 0; i < 2000 && !holding.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    queue.enqueue(Job{10});
+    check("a stop gives up on a job that does not finish in time", !queue.drain(std::chrono::milliseconds(50)));
+    hold = false;
+    check("a stop waits until every queued job was delivered",
+          queue.drain(std::chrono::seconds(2)) && delivered().size() == 9 && delivered().back() == 10);
+    check("an idle queue drains at once", queue.drain(std::chrono::milliseconds(0)));
+
     // Returning with the worker parked on the queue is the exit test itself.
     printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

@@ -54,13 +54,17 @@ class NotificationService: UNNotificationServiceExtension {
     }
 
     // From here on each banner replaces the older ones of its conversation.
-    // The expiry path keeps the plain handler: it must deliver at once.
+    // The expiry path keeps the plain handler: it must deliver at once, and so
+    // does a quiet entry, which must never take an unread banner's place.
+    let plainHandler = contentHandler
     let contentHandler = replacingOlder(request.identifier, contentHandler)
 
     // Channel pushes (type=channel_wake) take a separate path: server-room
     // fetch + MLS decrypt, "Server • #channel" banner.
     if wake["type"] == "channel_wake" {
-      handleChannelWake(request, wake: wake, content: content, contentHandler: contentHandler)
+      handleChannelWake(
+        request, wake: wake, content: content, contentHandler: contentHandler,
+        plainHandler: plainHandler)
       return
     }
 
@@ -83,35 +87,39 @@ class NotificationService: UNNotificationServiceExtension {
       return
     }
 
+    // On screen, the live app already has whatever this wake is for: no fetch
+    // (it would race the live node), and nothing named.
+    if appIsActive(container) {
+      log(container, "app active: quiet neutral entry")
+      deliverQuiet(content, plainHandler)
+      return
+    }
+
     if appLockOn(container) {
       deliverHidden(content, contentHandler)
       return
     }
 
     // Must match the writer in PushHintsCache (Dart), which writes to
-    // <AppGroupRoot>/push_hints/ — NOT under a "hollow/" subdir.
+    // <AppGroupRoot>/push_hints/ — NOT under a "hollow/" subdir. The hints hold
+    // friends only: anyone else (our own devices, a friend's device not hinted
+    // yet) keeps the generic title and is still fetched, since Rust joins only
+    // our own room or an accepted friend's.
     let hintsURL = container
       .appendingPathComponent("push_hints/hints.json")
+    if let data = try? Data(contentsOf: hintsURL),
+       let map = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       let entry = map[sender] as? [String: Any] {
+      if let name = entry["name"] as? String, !name.isEmpty {
+        content.title = name
+      }
+      // Tier A baseline body — replaced by real text below if the fetch succeeds.
+      content.body = "Sent you a message"
 
-    guard
-      let data = try? Data(contentsOf: hintsURL),
-      let map = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-      let entry = map[sender] as? [String: Any]
-    else {
-      // No hint for this sender — keep the generic banner.
-      contentHandler(content)
-      return
-    }
-
-    if let name = entry["name"] as? String, !name.isEmpty {
-      content.title = name
-    }
-    // Tier A baseline body — replaced by real text below if the fetch succeeds.
-    content.body = "Sent you a message"
-
-    if let bytes = Self.hintPicture(entry, in: container),
-       let attachment = makeAvatarAttachment(bytes) {
-      content.attachments = [attachment]
+      if let bytes = Self.hintPicture(entry, in: container),
+         let attachment = makeAvatarAttachment(bytes) {
+        content.attachments = [attachment]
+      }
     }
 
     // ── Tier B: fetch + decrypt the real message text on-device ──────────────
@@ -122,12 +130,6 @@ class NotificationService: UNNotificationServiceExtension {
     // fetch from the NSE would be redundant and could race the canonical ratchet.
     // When the app is force-killed (the case that matters) the NSE is the SOLE
     // writer, so run_fetch's persist-to-DB is single-writer-safe.
-    if appIsActive(container) {
-      log(container, "app active — skip fetch, deliver Tier A")
-      contentHandler(content)
-      return
-    }
-
     let dataDir = container.appendingPathComponent("hollow_data").path
     let started = Date()
     // ~25s of the ~30s budget; leaves headroom for delivery. No relay named: Rust
@@ -139,6 +141,13 @@ class NotificationService: UNNotificationServiceExtension {
       let footMB = currentFootprintMB()
       // PRIVACY: never log the decrypted JSON — it contains message plaintext.
       log(container, "fetch ok in \(elapsed)ms, footprint=\(footMB)MB, jsonLen=\(json.count)")
+      if Self.nothingNew(json) {
+        // The relay held nothing this phone has not already got: no banner
+        // claims a message, and the extension cannot drop the push.
+        log(container, "fetch found nothing new: quiet neutral entry")
+        deliverQuiet(content, plainHandler)
+        return
+      }
       if let banner = bannerContent(fromJSON: json) {
         content.body = banner.body
         if let subtitle = banner.subtitle {
@@ -243,7 +252,8 @@ class NotificationService: UNNotificationServiceExtension {
     _ request: UNNotificationRequest,
     wake: [String: String],
     content: UNMutableNotificationContent,
-    contentHandler: @escaping (UNNotificationContent) -> Void
+    contentHandler: @escaping (UNNotificationContent) -> Void,
+    plainHandler: @escaping (UNNotificationContent) -> Void
   ) {
     let server = wake["server"] ?? ""
     let channel = wake["channel"] ?? ""
@@ -268,6 +278,21 @@ class NotificationService: UNNotificationServiceExtension {
       return
     }
 
+    let dataDirPath = container.appendingPathComponent("hollow_data").path
+
+    // App alive → its live node already shows in-app notifications; nothing
+    // fetched, so the MLS state is never raced.
+    if appIsActive(container) {
+      log(container, "channel wake: app active: quiet neutral entry")
+      // A server this phone hides: nothing a tap could open it with.
+      if identityPresent() && hollow_push_server_hidden(dataDirPath, server) != 0 {
+        content.threadIdentifier = "hollow"
+        content.userInfo = [:]
+      }
+      deliverQuiet(content, plainHandler)
+      return
+    }
+
     if appLockOn(container) {
       deliverHidden(content, contentHandler)
       return
@@ -275,20 +300,11 @@ class NotificationService: UNNotificationServiceExtension {
 
     // A server this phone hides as age-restricted: a neutral banner, and nothing a
     // tap could open it with.
-    let dataDirPath = container.appendingPathComponent("hollow_data").path
     if identityPresent() && hollow_push_server_hidden(dataDirPath, server) != 0 {
       log(container, "channel wake: server hidden on this device, neutral banner")
       content.threadIdentifier = "hollow"
       content.userInfo = [:]
       deliverHidden(content, contentHandler)
-      return
-    }
-
-    // App alive → its live node already shows in-app notifications; deliver
-    // the generic banner without racing the canonical MLS state.
-    if appIsActive(container) {
-      log(container, "channel wake: app active — deliver generic")
-      contentHandler(content)
       return
     }
 
@@ -303,6 +319,16 @@ class NotificationService: UNNotificationServiceExtension {
       let elapsed = Int(Date().timeIntervalSince(started) * 1000)
       // PRIVACY: never log the decrypted JSON — it contains message plaintext.
       log(container, "channel fetch ok in \(elapsed)ms, footprint=\(currentFootprintMB())MB, jsonLen=\(json.count)")
+      if Self.nothingNew(json) {
+        // Nothing new, or nothing this channel's setting shows: no banner.
+        log(container, "channel fetch found nothing new: quiet neutral entry")
+        if identityPresent() && hollow_push_server_age_restricted(dataDir, server) != 0 {
+          content.threadIdentifier = "hollow"
+          content.userInfo = [:]
+        }
+        deliverQuiet(content, plainHandler)
+        return
+      }
       if let banner = channelBannerContent(fromJSON: json, channel: channel) {
         content.title = banner.title
         content.body = banner.body
@@ -389,6 +415,52 @@ class NotificationService: UNNotificationServiceExtension {
     contentHandler(content)
   }
 
+  /// Into the notification list without lighting the screen or a sound: the
+  /// most an extension without Apple's filtering entitlement may withhold.
+  static func quiet(_ content: UNMutableNotificationContent) {
+    content.interruptionLevel = .passive
+    content.sound = nil
+  }
+
+  /// A wake with nothing new behind it: the neutral text, quiet, in place of the
+  /// conversation's earlier quiet entry so they never stack. Only quiet entries
+  /// go (nothing else is passive), never a banner someone has not read.
+  private func deliverQuiet(
+    _ content: UNMutableNotificationContent,
+    _ handler: @escaping (UNNotificationContent) -> Void
+  ) {
+    Self.quiet(content)
+    deliverHidden(content) { quiet in
+      let center = UNUserNotificationCenter.current()
+      center.getDeliveredNotifications { notes in
+        let ids = Self.olderQuiet(
+          notes.map {
+            (id: $0.request.identifier, thread: $0.request.content.threadIdentifier,
+             quiet: $0.request.content.interruptionLevel == .passive)
+          },
+          thread: quiet.threadIdentifier)
+        if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+        handler(quiet)
+      }
+    }
+  }
+
+  /// The delivered quiet entries a new one in `thread` replaces.
+  static func olderQuiet(
+    _ delivered: [(id: String, thread: String, quiet: Bool)], thread: String
+  ) -> [String] {
+    return delivered.filter { $0.quiet && $0.thread == thread }.map { $0.id }
+  }
+
+  /// The fetch reached the relay and read nothing this phone does not already
+  /// have: an empty array, never a failure (nil) or anything unreadable.
+  static func nothingNew(_ json: String) -> Bool {
+    guard let data = json.data(using: .utf8),
+          let arr = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
+    else { return false }
+    return arr.isEmpty
+  }
+
   // MARK: - Tier B helpers
 
   /// An identity lives in the App Group data root and no wipe waits on it.
@@ -402,14 +474,16 @@ class NotificationService: UNNotificationServiceExtension {
       && !fm.fileExists(atPath: root.appendingPathComponent("pending_wipe.marker").path)
   }
 
-  /// True if the app reported itself active within the last ~12s (heartbeat file
-  /// the app touches on resume; cleared/aged-out on pause/kill).
+  /// True if the app reported itself on screen within the last 10 s (a heartbeat
+  /// the app rewrites while resumed and clears when it leaves the screen).
   private func appIsActive(_ container: URL) -> Bool {
     let url = container.appendingPathComponent("push_diag/app_active.txt")
     guard let s = try? String(contentsOf: url, encoding: .utf8),
           let ts = Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
     else { return false }
-    return (Date().timeIntervalSince1970 - ts) < 12.0
+    // Two of the app's 5 s beats (IosPushHeartbeat): a swipe-kill leaves it at most
+    // this stale.
+    return (Date().timeIntervalSince1970 - ts) < 10.0
   }
 
   /// Rendered banner content from the fetch JSON.

@@ -44,6 +44,15 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   push wake) closes again 10 s later; a session going live while away nudges `call`. No
   battery-exemption prompt, no `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, no Wi-Fi lock (guard:
   `test/relay_triggers_native_test.dart`).
+- Anything that must act while the phone is AWAY listens to SOURCE providers (Notifier
+  state, a `ValueNotifier`), never a derived `Provider` that watches others: under the
+  app's `ProviderScope` a derived provider recomputes only on a frame, and a phone behind
+  the screen draws none. `relayRealtimeProvider` is a `Notifier` that listens to its
+  inputs for that reason (a call ended behind the screen never told the relay the phone
+  was away, so it stayed online until it came back, Dec 11); the link keep-alive listens
+  to `deviceLinkSyncProvider` itself. Prove such wiring under `UncontrolledProviderScope`
+  with the lifecycle paused (`relay_triggers_test.dart` "behind the screen, with no
+  frames"): a bare `ProviderContainer` flushes on a timer and hides the bug.
 - A relay switch never ends an iOS app (no sanctioned quit: `SystemNavigator.pop` does nothing
   there, `exit` reads as a crash): `switchRelay` saves the relay for the next launch
   (`relay_domain_next`, `pendingRelayProvider`), this process stays on its relay, calls stay
@@ -143,6 +152,21 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   controller heals itself (start, resume `_recheck`, `RelayTriggers.networkChanges`, backoff)
   and shows a Home Needs Attention item after 20 s; `UnregisterPushToken` also clears the
   node's held token, else a fresh session re-sends it.
+- A wake with nothing new behind it never alerts, and anything new or unreadable still
+  does: the push fetch drops a message the phone already holds (`FetchedDm.held`) and
+  marks what it could not read (`FetchedDm.unread`); only an empty answer means nothing
+  new (`fetch::banner_answer`). Android then posts nothing; the iOS NSE, which must
+  deliver every push without the filtering entitlement, files one QUIET (passive,
+  silent) neutral entry per conversation, as it does while the app is resumed on screen
+  (heartbeat every 5 s only while resumed, trusted 10 s, `IosPushHeartbeat`). A quiet
+  entry goes through the plain handler and replaces only an earlier quiet entry. The
+  relay holds a wake asked for inside the debounce to its end (`wake_pace.h`). Wiki
+  `push_notifications` "Quiet entries".
+- A fetch socket is told NOTHING about the room it joins: no relay version sends it
+  `members`. Never wait for a join answer by JSON; the push fetch's answer is the Pong to
+  the Ping it sends right behind the join (`fetch::JoinAnswer`), which the relay writes
+  after everything the join replayed. A test that feeds a fetch a `members` frame tests a
+  relay that does not exist (review R2-1).
 - App Lock on: every notification (desktop toast, phone banner live or push, iOS NSE) is
   ONE neutral "Hollow / New message" with no avatar and no reply action; replies are
   refused while locked, earlier toasts withdrawn when the lock rises; the iOS hints hold

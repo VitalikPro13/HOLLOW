@@ -262,6 +262,14 @@ int main(int argc, char** argv) {
             }, 5000, 5000);
             g_shutdown.timers.push_back(door_timer);
 
+            // DM wakes held inside a debounce go when it ends (1s).
+            auto* wake_timer = us_create_timer(loop, 0, sizeof(RelayState*));
+            *reinterpret_cast<RelayState**>(us_timer_ext(wake_timer)) = &state;
+            us_timer_set(wake_timer, [](struct us_timer_t* t) {
+                send_held_wakes(**reinterpret_cast<RelayState**>(us_timer_ext(t)));
+            }, 1000, 1000);
+            g_shutdown.timers.push_back(wake_timer);
+
             // Shutdown check timer (1s). Every session's device is told to come
             // back after a spread wait, then the snapshot goes out while every
             // buffer is still intact; then the timers and app.close() (listen
@@ -283,6 +291,7 @@ int main(int argc, char** argv) {
                     },
                     [](SSLWebSocket* ws, const std::string& hint) { ws->send(hint, uWS::OpCode::TEXT); },
                     [](uint32_t n) { return randombytes_uniform(n); },
+                    [] { send_held_wakes(*g_shutdown.state, true); },
                     [] { snapshot_to_fdstore(*g_shutdown.state); },
                     [t] {
                         for (auto* pt : g_shutdown.timers) us_timer_close(pt);
@@ -299,6 +308,8 @@ int main(int argc, char** argv) {
 
     app.run();
 
+    // The wakes the stop sent go out before the worker dies with the process.
+    if (!drain_pushes(std::chrono::seconds(3))) fprintf(stderr, "[main] Some push wakes were not sent before the stop\n");
     state.reports.save_if_dirty();
     fprintf(stderr, "[main] Hollow relay shut down\n");
     return 0;

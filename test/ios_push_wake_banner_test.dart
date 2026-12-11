@@ -195,6 +195,17 @@ void main() {
     });
   });
 
+  // The relay wakes a phone for any frame it holds for it, and Rust drops a
+  // message the phone already has: an empty answer is nothing new, never a
+  // "Sent you a message" for a message already read.
+  test('a DM wake whose fetch answers nothing new posts nothing', () async {
+    onPlatform(TargetPlatform.android);
+    api.fetchFails = false;
+    await handlePushWake(const {'type': 'wake', 'sender': 'dev1'});
+    expect(api.reads, contains('startFetchNode'));
+    expect(shows, isEmpty);
+  });
+
   test(
     'a wake in a process that resolved its data folder keeps it',
     () async {

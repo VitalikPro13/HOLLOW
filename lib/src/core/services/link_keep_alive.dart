@@ -8,14 +8,19 @@ import '../providers/device_link_sync_provider.dart';
 /// This device shows a link code, asks to add a device or sends it: the other
 /// device's ask and the transfer need the network while the person looks at it.
 final linkPresentingProvider = Provider<bool>((ref) =>
-    ref.watch(deviceLinkSyncProvider.select((s) => switch (s.phase) {
-          LinkPhase.showingCode ||
-          LinkPhase.renewingCode ||
-          LinkPhase.confirmPush ||
-          LinkPhase.sending =>
-            true,
-          _ => false,
-        })));
+    ref.watch(deviceLinkSyncProvider.select((s) => linkPresenting(s.phase))));
+
+/// What [linkPresentingProvider] says for [phase]; a phone presenting a link
+/// keeps its relay socket and stays visible (a hidden presenter never hears
+/// the joiner arrive in the code's room, so it refuses the handshake).
+bool linkPresenting(LinkPhase phase) => switch (phase) {
+      LinkPhase.showingCode ||
+      LinkPhase.renewingCode ||
+      LinkPhase.confirmPush ||
+      LinkPhase.sending =>
+        true,
+      _ => false,
+    };
 
 /// Android cuts a backgrounded app's network within seconds unless it runs a
 /// foreground service, so a presenting phone holds a short one until the link
@@ -44,7 +49,10 @@ final linkKeepAliveSupportedProvider = Provider<bool>((_) => Platform.isAndroid)
 /// The app's one [LinkKeepAlive], following [linkPresentingProvider].
 final linkKeepAliveProvider = Provider<LinkKeepAlive>((ref) {
   final keepAlive = LinkKeepAlive(enabled: ref.watch(linkKeepAliveSupportedProvider));
-  ref.listen<bool>(linkPresentingProvider, (_, presenting) => keepAlive.hold(presenting),
+  // The source itself, not the derived provider: that one recomputes only on a
+  // frame, and a link that ends behind the screen draws none.
+  ref.listen<bool>(deviceLinkSyncProvider.select((s) => linkPresenting(s.phase)),
+      (_, presenting) => keepAlive.hold(presenting),
       fireImmediately: true);
   ref.onDispose(() => keepAlive.hold(false));
   return keepAlive;

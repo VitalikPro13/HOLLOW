@@ -39,7 +39,7 @@ class _FakeTask implements RelayBackgroundTask {
 /// A triggers service with a fake FFI: nudges land in [sent], every call to the
 /// relay client in [control], in order; the clock is [now].
 class _Rig {
-  _Rig({required bool phone, this.realtime = false}) {
+  _Rig({required bool phone, this.realtime = false, bool Function()? inCall}) {
     triggers = RelayTriggers(
       phone: phone,
       nudge: (reason) {
@@ -53,7 +53,7 @@ class _Rig {
       },
       backgroundTask: task,
       now: () => now,
-      inCall: () => realtime,
+      inCall: inCall ?? () => realtime,
       log: (_) {},
     );
     // A failed expect must not leave this observer on the shared binding.
@@ -806,7 +806,7 @@ void main() {
         (tester) async {
       final rig = _Rig(phone: false);
       final container = ProviderContainer(overrides: [
-        relayRealtimeProvider.overrideWithValue(false),
+        relayRealtimeProvider.overrideWith(() => _Realtime(StateProvider((_) => false))),
         relayTriggersProvider
             .overrideWith((ref) => wireRelayTriggers(ref, rig.triggers)),
       ]);
@@ -831,7 +831,7 @@ void main() {
       final rig = _Rig(phone: true);
       final live = StateProvider<bool>((_) => false);
       final container = ProviderContainer(overrides: [
-        relayRealtimeProvider.overrideWith((ref) => ref.watch(live)),
+        relayRealtimeProvider.overrideWith(() => _Realtime(live)),
         relayTriggersProvider
             .overrideWith((ref) => wireRelayTriggers(ref, rig.triggers)),
       ]);
@@ -853,6 +853,92 @@ void main() {
       await rig.wait(tester, kSuspendAfterBackground);
       expect(rig.suspends, 2);
       container.dispose();
+    });
+  });
+
+  // The app's container sits under a ProviderScope, whose derived providers
+  // recompute on a frame; a phone behind the screen draws none.
+  group('behind the screen, with no frames', () {
+    late ProviderContainer container;
+    late _Rig rig;
+
+    Future<void> mount(WidgetTester tester,
+        {ConferenceLobbyStatus lobby = ConferenceLobbyStatus.none,
+        LinkPhase link = LinkPhase.idle}) async {
+      RealtimeSessionFlag.sink = (_) {};
+      addTearDown(() {
+        RealtimeSessionFlag.reset();
+        RealtimeSessionFlag.sink = null;
+      });
+      rig = _Rig(phone: true, inCall: () => container.read(relayRealtimeProvider));
+      container = ProviderContainer(overrides: [
+        callProvider.overrideWith(_SettableCall.new),
+        conferenceProvider.overrideWith(() => _Lobby(lobby)),
+        overallConnectionProvider.overrideWithValue(OverallConnection.connected),
+        deviceLinkSyncProvider.overrideWith(() => _SeededLink(link)),
+        relayTriggersProvider
+            .overrideWith((ref) => wireRelayTriggers(ref, rig.triggers)),
+      ]);
+      addTearDown(container.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+          container: container, child: const SizedBox()));
+      container.read(relayTriggersProvider);
+    }
+
+    testWidgets('a call ended in the background hides the phone',
+        (tester) async {
+      await mount(tester);
+      RealtimeSessionFlag.acquire('dm-call');
+      // On screen: the frame that follows reports it.
+      await tester.pump();
+      await tester.pump();
+      _lifecycle(tester, _toBackground);
+      await rig.wait(tester, const Duration(seconds: 30));
+      expect(rig.control, isEmpty);
+
+      RealtimeSessionFlag.release('dm-call');
+      await rig.wait(tester, _tick);
+      expect(rig.control, ['background:true']);
+      await rig.wait(tester, kSuspendAfterBackground);
+      expect(rig.control, ['background:true', 'suspend']);
+    });
+
+    testWidgets('a meeting lobby left in the background hides the phone',
+        (tester) async {
+      await mount(tester, lobby: ConferenceLobbyStatus.waiting);
+      _lifecycle(tester, _toBackground);
+      await rig.wait(tester, const Duration(seconds: 30));
+      expect(rig.control, isEmpty);
+
+      (container.read(conferenceProvider.notifier) as _Lobby).leaveLobby();
+      await rig.wait(tester, _tick);
+      expect(rig.control, ['background:true']);
+      await rig.wait(tester, kSuspendAfterBackground);
+      expect(rig.suspends, 1);
+    });
+
+    testWidgets('a link code ended in the background hides the phone',
+        (tester) async {
+      await mount(tester, link: LinkPhase.showingCode);
+      _lifecycle(tester, _toBackground);
+      await rig.wait(tester, const Duration(seconds: 30));
+      expect(rig.control, isEmpty);
+
+      (container.read(deviceLinkSyncProvider.notifier) as _SeededLink).finish();
+      await rig.wait(tester, _tick);
+      expect(rig.control, ['background:true']);
+      await rig.wait(tester, kSuspendAfterBackground);
+      expect(rig.suspends, 1);
+    });
+
+    testWidgets('a call ringing in while away nudges call', (tester) async {
+      await mount(tester);
+      _lifecycle(tester, _toBackground);
+      expect(rig.control, ['background:true']);
+
+      (container.read(callProvider.notifier) as _SettableCall).ring();
+      await rig.wait(tester, _tick);
+      expect(rig.control, ['background:true', 'nudge:$kCallNudge']);
     });
   });
 
@@ -949,6 +1035,8 @@ class _Lobby extends ConferenceNotifier {
 
   @override
   ConferenceState build() => ConferenceState(lobbyStatus: status);
+
+  void leaveLobby() => state = const ConferenceState();
 }
 
 class _SeededLink extends DeviceLinkSyncNotifier {
@@ -960,4 +1048,23 @@ class _SeededLink extends DeviceLinkSyncNotifier {
     super.build();
     return DeviceLinkState(phase: phase);
   }
+
+  void finish() => state = const DeviceLinkState(phase: LinkPhase.idle);
+}
+
+class _SettableCall extends CallNotifier {
+  @override
+  CallState build() => const CallState();
+
+  void ring() => state = const CallState(
+      status: CallStatus.ringing, direction: CallDirection.incoming);
+}
+
+/// Follows [source], a test's own switch.
+class _Realtime extends RelayRealtime {
+  _Realtime(this.source);
+  final StateProvider<bool> source;
+
+  @override
+  bool build() => ref.watch(source);
 }

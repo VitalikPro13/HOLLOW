@@ -200,8 +200,9 @@ fn fetch_and_decrypt(
         let _ = std::fs::remove_file(base.join("hollow").join("hollow_debug.log"));
     }
     crate::identity::set_data_dir(data_dir.to_string())?;
+    // "[]" means nothing new: every answer that read nothing is an error (NULL).
     if !crate::log::holds_identity(std::path::Path::new(data_dir)) {
-        return Ok("[]".to_string());
+        return Err("no identity".to_string());
     }
     crate::log::init();
 
@@ -209,7 +210,7 @@ fn fetch_and_decrypt(
     // DB passphrase would yield an empty DB / undecryptable session).
     let id = match crate::identity::load_existing_identity()? {
         Some(id) => id,
-        None => return Ok("[]".to_string()),
+        None => return Err("no identity".to_string()),
     };
     // DB passphrase is MASTER-derived (a device-derived one opens an empty DB) while
     // WS auth is the DEVICE key, because the relay keyed this device's push token
@@ -234,7 +235,7 @@ fn fetch_and_decrypt(
         let store = crate::storage::MessageStore::open(&db_path, &passphrase)?;
         match OlmManager::load(&store)? {
             Some(olm) => olm,
-            None => return Ok("[]".to_string()),
+            None => return Err("no Olm account".to_string()),
         }
     };
 
@@ -292,10 +293,11 @@ fn fetch_and_decrypt(
         &passphrase,
     ))?;
 
-    // Persist final account state (consumed one-time keys).
+    // Persist final account state (consumed one-time keys), whatever the answer.
     if let Ok(account_json) = olm.account_pickle_json() {
         crypto_store.save_account(account_json);
     }
+    let results = crate::node::fetch::banner_answer(results)?;
 
     // Channel wakes render "Server • #channel" and "Name: text", so resolve those
     // names on-device rather than paying extra round-trips.
@@ -378,6 +380,17 @@ pub(crate) fn fuzz_open_wake(data_dir: &str, fields_json: &str) -> Option<String
 #[cfg(test)]
 mod tests {
     use std::ffi::{CStr, CString};
+
+    /// The extension saves the Olm account a fetch moved on before an answer that read
+    /// nothing returns early (consumed one-time keys must never be minted again).
+    #[test]
+    fn a17r3_the_extension_saves_the_account_before_any_early_answer() {
+        let code = include_str!("push_enrich.rs").replace("\r\n", "\n");
+        let body = &code[code.find("fn fetch_and_decrypt(").unwrap()..];
+        let save = body.find("crypto_store.save_account(").expect("the account is saved");
+        let answer = body.find("banner_answer(results)?").expect("the answer is judged");
+        assert!(save < answer, "an unread answer returns before the account is saved");
+    }
 
     /// The extension's entry point opens the sidecar's sealed wake and refuses a plain
     /// one once the install holds its key set.

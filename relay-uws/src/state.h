@@ -34,6 +34,7 @@
 #include "breaker.h"
 #include "old_clients.h"
 #include "send_budget.h"
+#include "wake_pace.h"
 
 // No soft backpressure — let uWebSockets buffer handle delivery.
 // Hard limit (.maxBackpressure = 64MB) catches truly dead connections.
@@ -429,6 +430,9 @@ struct RelayState {
         uint32_t count = 0;
     };
     std::unordered_map<std::string, PushBudget> push_budget;
+    // A DM wake asked for inside a device's debounce, sent when it ends (wake_pace.h).
+    // RAM only and never snapshotted: an entry lives at most one debounce.
+    wake_pace::Table held_wakes;
 
     // Offline message buffer (RAM only). Key = target peer_id.
     // Each entry is the fully-formed 0x06 direct-message frame to replay when

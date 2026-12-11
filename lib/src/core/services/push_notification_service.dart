@@ -691,7 +691,8 @@ Future<void> _cancelIosDmApnsBanner(String sender, String personKey) async {
 }
 
 /// Tier 2 DM path: fetch, decrypt and post the ONE populated notification.
-/// True when real content was shown.
+/// True when real content was shown, or the relay answered with nothing this
+/// device does not already have (Rust drops what it held): no banner then.
 Future<bool> _fetchAndShowDmContent(String sender, String personKey,
     String displayName, Uint8List? avatarBytes) async {
   try {
@@ -704,46 +705,48 @@ Future<bool> _fetchAndShowDmContent(String sender, String personKey,
       timeoutSecs: 12,
     );
     await _pushLog('Fetch returned ${messages.length} messages');
-    if (messages.isNotEmpty) {
-      // FIFO, oldest first. Truncate each, then merge with the cached lines
-      // keyed by message_id so an edit replaces rather than stacks.
-      final batch = messages
-          .map((m) => MapEntry(m.messageId, _dmPreviewText(m)))
-          .toList();
-      final texts = await _accumulateLines(personKey, batch);
-
-      // iOS: swap the NSE banner for the populated one (see helper). The
-      // picture is written first, so the gap with no banner stays short.
-      final iosReplace = Platform.isIOS;
-      final picture = (path: await _prepareBannerPicture(avatarBytes));
-      if (iosReplace) {
-        await _cancelIosDmApnsBanner(sender, personKey);
-      }
-
-      // First and only post on the happy path, already populated. No
-      // imagePath: BigPicture is omitted for speed (see _dmPreviewText).
-      await _showNotification(
-        sender: personKey,
-        title: displayName,
-        body: texts.last,
-        lines: texts,
-        avatarBytes: avatarBytes,
-        // iOS content banner is silent (alert already sounded); Android alerts.
-        silent: iosReplace,
-        prepared: picture,
-      );
-      await _pushLog(
-          'Populated notification shown with ${texts.length} line(s)');
+    if (messages.isEmpty) {
+      await _pushLog('Nothing new behind the wake, no banner');
       return true;
     }
+    // FIFO, oldest first. Truncate each, then merge with the cached lines
+    // keyed by message_id so an edit replaces rather than stacks.
+    final batch = messages
+        .map((m) => MapEntry(m.messageId, _dmPreviewText(m)))
+        .toList();
+    final texts = await _accumulateLines(personKey, batch);
+
+    // iOS: swap the NSE banner for the populated one (see helper). The
+    // picture is written first, so the gap with no banner stays short.
+    final iosReplace = Platform.isIOS;
+    final picture = (path: await _prepareBannerPicture(avatarBytes));
+    if (iosReplace) {
+      await _cancelIosDmApnsBanner(sender, personKey);
+    }
+
+    // First and only post on the happy path, already populated. No
+    // imagePath: BigPicture is omitted for speed (see _dmPreviewText).
+    await _showNotification(
+      sender: personKey,
+      title: displayName,
+      body: texts.last,
+      lines: texts,
+      avatarBytes: avatarBytes,
+      // iOS content banner is silent (alert already sounded); Android alerts.
+      silent: iosReplace,
+      prepared: picture,
+    );
+    await _pushLog(
+        'Populated notification shown with ${texts.length} line(s)');
+    return true;
   } catch (e) {
     await _pushLog('Fetch FAILED: $e');
   }
   return false;
 }
 
-/// Fallback for when no real content could be shown: the fetch failed, was
-/// empty, timed out, or Rust never initialized.
+/// Fallback for when no real content could be shown: the fetch failed or
+/// Rust never initialized.
 ///
 /// iOS posts NOTHING. The NSE has already shown a name+avatar banner from the
 /// same push, and a second entry would break the single-banner guarantee; the

@@ -17,8 +17,12 @@ Binary name: `hollow-relay`
   (`full`/`fetch`/`guest`) and SHA-256 of the license key. One attempt per nonce. A frame
   without `v` (the 0.11 v1 frame) does not parse: refused since 0.12, the code gone in 0.13.
 - **Fetch sockets**: rooms in `PerSocketData::fetch_rooms`, never over a full socket's
-  slot, no roster/presence, never in `discover_peers`; `leave` passes the socket as
-  `expected_ws`; close leaves only its own slots.
+  slot, no roster/presence (no `members` answer to a join), never in `discover_peers`;
+  `leave` passes the socket as `expected_ws`; close leaves only its own slots. The push
+  fetch learns its join was handled from the Pong to a Ping it sends behind the join:
+  uWS answers pings itself, after the join's replay (live `test_fetch_pong_after_replay`).
+  Keep it that way: a replay moved to a timer or a deferred queue would let the Pong
+  overtake it and phones would read unread DMs as nothing new.
 - **Inbox rooms**: `WsRoom::owners` = sockets whose device the held roster counts a
   member; `receives_in_room` limits every fan-out, roster, presence, discovery and
   check_peers co-membership to owners; a deposit for the master also goes live to the
@@ -400,8 +404,8 @@ and `test_auth_frame.cpp` to the Rust client's `relay_session.rs` tests.
   `reprove: true`, its locked rooms come back unproved), its rooms `held` with their owner flags.
 - **Drain** (`drain.h`, main.cpp's shutdown tick): on SIGTERM, in one loop tick, every live
   session's socket gets `{"type":"reconnect","after_ms":N}` (uncounted, N uniform in 2000..10000 via
-  `randombytes_uniform`), then the snapshot, then `app.close()`. Nothing counted is written after
-  the snapshot.
+  `randombytes_uniform`), then every held DM wake (`send_held_wakes(state, true)`: no snapshot keeps
+  them), then the snapshot, then `app.close()`. Nothing counted is written after the snapshot.
 - **Close reasons**: the relay closes 1000 `moved` (the session moved to a newer socket),
   `superseded` (another login of the device), `end` (after the client's `end`), `session_lost` (a
   live session evicted by the table cap); a 1008 close (`license_revoked`, `license_required` and
@@ -695,10 +699,11 @@ Iterates all `signaling_rooms`, removes `PeerEntry` records where `now - last_se
 
 When `should_shutdown` is true (from SIGINT/SIGTERM), the 1 s shutdown tick, on the loop thread with every buffer intact (`drain::shutdown`):
 0. The drain hint `{"type":"reconnect","after_ms":N}` to every live session's socket (see Resumable sessions).
+0b. Every DM wake held inside a debounce goes to the push worker (`send_held_wakes(state, true)`, `wake_pace::take_all`): the table is not snapshotted, so the next process would never send them.
 1. `snapshot_to_fdstore(state)` (see `snapshot.cpp` below).
-2. Closes the three periodic timers and itself.
+2. Closes the periodic timers and itself.
 3. `app.close()`: the listen socket plus every connection (`us_socket_context_close` on the HTTP and WS contexts). Close handlers run `cleanup_peer` as usual; the snapshot was taken first because they mutate state.
-4. `app.run()` returns, reports are saved, the process exits. Measured 0.6 to 1.8 s.
+4. `app.run()` returns, the push worker gets up to 3 s to post what is queued (`drain_pushes`, `PushQueue::drain`; the detached worker dies with the process), reports are saved, the process exits. Measured 0.6 to 1.8 s. Restart case `push: a wake held when the relay stops goes out as it stops`.
 
 Until 2026-09-30 step 4 hung whenever the push worker had started (any push since boot): the detached worker waits on a condition variable, `exit()` runs the static destructors, and glibc blocks forever destroying a condition variable that has a waiter. So every production restart after the first push was again a 90 s outage ending in SIGKILL (the snapshot, written first, survived). `push_queue.h` now never frees the worker's shared state; `test/test_push_queue.cpp` exits with the worker parked and `run_tests.sh` runs every test under `timeout 120`, so a hang fails. The fleet restart test missed it because the fleet has no phones, so nothing ever pushed.
 
@@ -710,7 +715,7 @@ Fatal: if the port bind fails, the process calls `exit(1)` immediately.
 
 Everything the relay holds is RAM. A service restart used to empty it: three days of offline DM frames, the topic rings, and every offline phone's push token (RAM-only, never erased on disconnect, re-sent only on app launch). Now the state that an OFFLINE peer cannot re-send rides systemd's file descriptor store across the restart. Memory `project_relay_restart_persistence` has the decisions; this is the shape.
 
-**What is in the snapshot:** `offline_buffer` (room, frame, sender, age, is_image, is_channel, seq), `offline_optin`, `topic_buffers` (key, accepting, retention_secs, registered age, frames), `push_tokens`, `push_prefs`. Not: rooms and sockets, nickname and link-code claims (relay-scoped by design), push debounce counters, the two files. Since VERSION 9 also every resumable session, which carries its own rooms, subscriptions, nickname and link code (see Resumable sessions).
+**What is in the snapshot:** `offline_buffer` (room, frame, sender, age, is_image, is_channel, seq), `offline_optin`, `topic_buffers` (key, accepting, retention_secs, registered age, frames), `push_tokens`, `push_prefs`. Not: rooms and sockets, nickname and link-code claims (relay-scoped by design), push debounce counters, held DM wakes (sent at the stop instead, see Graceful shutdown), the two files. Since VERSION 9 also every resumable session, which carries its own rooms, subscriptions, nickname and link code (see Resumable sessions).
 
 **`snapshot_codec.h`** (header-only, no uWS, unit test `test/test_snapshot_codec.cpp`): `snapshot::Data` plus `encode`/`decode`. Magic `HRSN`, `VERSION` (13 since 0.15, a15-relay: one presence byte per session record after the denylist, so a refusing relay resumes no 0.13 session; 12 since 0.14, t14-deny; the header comment lists what each version added), six counted sections (the sixth is the kill list, read only at version 2 or later; a version 1 snapshot decodes with an empty kill list, so a deploy keeps the live buffers), trailer `HRSE`; little-endian fixed-width ints, u32-length strings capped at 64 MB, flags must be 0/1, a count larger than the remaining bytes is refused. `decode` is all-or-nothing: any truncation, bad byte or a version outside the accepted range returns false and leaves the output untouched. Timestamps travel as AGES in seconds; the reader rebuilds `at = now - age`.
 
@@ -1642,7 +1647,7 @@ The relay is normally a dumb pipe, but to make FCM push notifications deliver re
 
 **State (`RelayState`, state.h):**
 - `push_tokens`: `peer_id -> {token, platform}`. Registered via `register_push_token` WS message (`handle_register_push_token`). RAM only, re-registered each app launch.
-- `last_push_sent`: `peer_id -> time_point`. Debounce, `PUSH_DEBOUNCE_SECS = 10` (was 30). Throttles FCM call rate only — does NOT drop messages (the buffer keeps them). NOTE: rapid-fire sends within the debounce window suppress later FCM wakes, so some Tier-2 previews won't run until the next un-debounced send — looks flaky under burst testing, fine under normal use.
+- `last_push_sent`: `peer_id -> time_point`. Debounce, `PUSH_DEBOUNCE_SECS = 10` (was 30). Throttles FCM call rate only — does NOT drop messages (the buffer keeps them). Since Dec 11 (a17-pushpres) a DM wake asked for inside the debounce is HELD, not skipped (`held_wakes`, `wake_pace.h`): one per device naming the newest sender, sent by `send_held_wakes` (1 s timer) when the debounce ends, inside the hourly cap, dropped if the device is back online or lost its token. Why: a phone files a wake with nothing new behind it quietly, so a skipped wake right after it would hide a real message. RAM only, not in the snapshot (an entry lives one debounce). Relay test `test_wake_pace`, live `push: a wake inside the debounce is held to its end, once`.
 - `offline_buffer`: `peer_id -> deque<BufferedMsg{room, frame, sender, at, is_image, is_channel}>`. **FAIR-SHARE eviction since 2026-08** (issue #46): when a per-peer cap is hit, `drop_oldest_kind` drops the oldest frame belonging to whichever sender currently occupies the MOST slots of that kind — not the globally oldest. With one sender this is byte-for-byte the old behaviour; under contention a flooder can only evict ITSELF. Without it the per-peer caps bounded RAM but not WHO filled it, so one authenticated peer could buffer 100 frames at any peer_id it knew and evict every genuine message waiting there. **Deliberately NOT a flat per-sender cap and NOT rate limited** — the per-peer caps are legitimately reachable by one sender (500 opted-in), and a per-minute limit would silently drop reconnection bursts and large-server `0x09` fan-out. Both are the message-loss class `feedback_relay_rules` forbids. Each `frame` is a ready-to-send `0x06` direct frame (ciphertext only). **Independent per-peer caps**: baseline `MAX_BUFFERED_MSGS_PER_PEER = 100` (text) and `MAX_BUFFERED_IMAGES_PER_PEER = 1`; **opted-in peers** (message-availability cache, `set_offline_buffer {enabled, retention_secs}` JSON, registry `offline_optin: peer -> retention_secs` clamped 1h..7d, re-sent by ws_client on every reconnect) get `MAX_OPTIN_MSGS_PER_PEER = 500` and `MAX_OPTIN_IMAGES_PER_PEER = 8` with THEIR retention at sweep (images always ≤24h — inlined bytes never ride extended retention). Baseline `OFFLINE_BUFFER_TTL_SECS = 86400` (24h). All buffered bytes count into `buffer_total_bytes` against `MAX_BUFFER_TOTAL_BYTES = 512MB` (oldest-front global eviction, `evict_over_budget`).
 
 **Flow (ws_handler.cpp):**
