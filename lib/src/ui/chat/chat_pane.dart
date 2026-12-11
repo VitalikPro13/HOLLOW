@@ -26,6 +26,10 @@ import 'package:hollow/src/core/providers/call_records_provider.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
+import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
+import 'package:hollow/src/ui/chat/channel_paging.dart' show frozenLenAfterBy;
+import 'package:hollow/src/ui/chat/dm_paging.dart';
+import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/core/providers/composer_focus_provider.dart';
 import 'package:hollow/src/core/providers/composer_insert_provider.dart';
 import 'package:hollow/src/core/providers/event_provider.dart';
@@ -204,13 +208,24 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) ref.read(chatSearchOpenProvider.notifier).state = false;
     });
+    _pager = DmPager(
+      peerId: widget.peerId,
+      notifier: () => ref.read(chatProvider.notifier),
+      raw: () => ref.read(chatProvider)[widget.peerId] ?? const [],
+      positions: _itemPositionsListener,
+      alive: () => mounted,
+    );
     _loadHistory();
     _itemPositionsListener.itemPositions.addListener(_onScrollPositionChanged);
   }
 
+  /// Scroll-up paging from this device's rows.
+  late final DmPager _pager;
+
   bool _wasNearBottom = false;
 
   void _onScrollPositionChanged() {
+    _pager.onPositions();
     final nearBottom = _isNearBottom;
     if (_showScrollPill == nearBottom) {
       setState(() => _showScrollPill = !nearBottom);
@@ -269,6 +284,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     _latePreview.disarm();
     _emoteAutocomplete.dismiss();
     _itemPositionsListener.itemPositions.removeListener(_onScrollPositionChanged);
+    _pager.dispose();
     _controller.dispose();
     _focusNode.dispose();
     _searchController.dispose();
@@ -910,17 +926,37 @@ class _ChatPaneState extends ConsumerState<ChatPane>
 
   void _onMessageListGrowth(Map<String, List<ChatMessage>>? prev,
       Map<String, List<ChatMessage>> next) {
-    final prevLen = (prev?[widget.peerId] ?? const []).length;
-    final nextLen = (next[widget.peerId] ?? const []).length;
-    if (nextLen <= prevLen) return;
-    if (_frozenLen != null) return;
+    final before = prev?[widget.peerId] ?? const <ChatMessage>[];
+    final after = next[widget.peerId] ?? const <ChatMessage>[];
+    if (identical(before, after)) return;
+    // A reader at the top may read again: rows can land below the oldest one.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _pager.onPositions();
+    });
+    if (_frozenLen != null) {
+      // Older rows on top, the far ones let go, or a row deleted: the freeze
+      // keeps ending at the same row.
+      _frozenLen = frozenLenAfterBy(before, after, _frozenLen, _idOf);
+      return;
+    }
+    if (after.length <= before.length) return;
     if (!_isNearBottom) {
-      // Scroll-away raced the freeze, so freeze at the pre-growth length and
-      // hold this arrival back too.
-      _frozenLen = prevLen;
+      // Scroll-away raced the freeze, so freeze at the newest row shown before
+      // the growth and hold this arrival back too.
+      _frozenLen = frozenLenAfterBy(before, after, before.length, _idOf);
       return;
     }
     _jumpToBottom();
+  }
+
+  static String? _idOf(ChatMessage m) => m.messageId;
+
+  /// The header's line while this conversation's older history arrives.
+  Widget? _olderLine() {
+    final all = ref.watch(dmOlderProgressProvider);
+    final p = all[widget.peerId] ??
+        all[ref.watch(deviceLinkProvider).identityOf(widget.peerId)];
+    return p == null ? null : OlderHistoryLine(progress: p);
   }
 
   void _onWindowFocusChanged(bool? prev, bool focused) {
@@ -979,7 +1015,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         if (stageShown) const _InCallMark(),
       ],
       // Our own link, or a dead link reads as the friend being offline.
-      status: ownLinkOfflineStatus(ref),
+      status: ownLinkOfflineStatus(ref) ?? _olderLine(),
       actions: [
         // Hidden for Saved messages (you cannot call yourself), for someone
         // we blocked, and during a call with this person, which has its own
@@ -1187,6 +1223,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     // Frozen while reading history, so `allMessages` keeps the true list for
     // mark-seen.
     final messages = _displayMessages(allMessages);
+    _pager.shown = messages;
     return [
       Expanded(
         child: Stack(
@@ -1341,6 +1378,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       mediaContext:
           MediaContext(contextType: 'dm', contextId: widget.peerId),
       actions: _mediaActions(),
+      child: NotificationListener<ScrollNotification>(
+      onNotification: _pager.onScrollNotification,
       child: reversedChatList(
       context: context,
       listKey: ValueKey('dm-list-${widget.peerId}'),
@@ -1364,6 +1403,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         localPeerId,
         unreadIndex,
         calls,
+      ),
       ),
       ),
     );
@@ -1426,7 +1466,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       isNewest: index == messages.length - 1,
       historyComplete:
           (ref.read(chatProvider)[widget.peerId]?.length ?? 0) <
-              kCallRecordWindow,
+                  kCallRecordWindow ||
+              ref.read(chatProvider.notifier).olderDone(widget.peerId),
     );
     // A call line between two messages breaks the run, like a new sender.
     final showHeader = index == 0 ||

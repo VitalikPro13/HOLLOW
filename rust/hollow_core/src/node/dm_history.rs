@@ -283,6 +283,11 @@ impl DmHistory {
         &self.held_convos
     }
 
+    /// The holes as last read.
+    pub(crate) fn holes(&self) -> &[DmHole] {
+        &self.holes
+    }
+
     pub(crate) fn landed(&mut self, convo: &str, now: Instant) {
         self.landed_at.insert(convo.to_string(), now);
         if self.landed_at.len() > HOLES_MAX {
@@ -749,8 +754,8 @@ pub(crate) async fn tick(
         }
         (h.due_done(now, mobile), h.rescan_due(now))
     });
-    for (convo, n) in done {
-        let _ = event_tx.send(NetworkEvent::DmSyncCompleted { peer_id: convo, new_message_count: n }).await;
+    for (convo, n) in &done {
+        let _ = event_tx.send(NetworkEvent::DmSyncCompleted { peer_id: convo.clone(), new_message_count: *n }).await;
     }
     if rescan {
         let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
@@ -766,9 +771,23 @@ pub(crate) async fn tick(
         let Some((holes, held)) = read else { return };
         super::dm_change_asks::with(db_path, |a| a.history.set_holes(holes, held, now));
     }
-    if mobile && super::ws_client::backgrounded() {
-        return;
+    let asked = if mobile && super::ws_client::backgrounded() { Vec::new() } else { ask_fills(ws_cmd_tx, ws_room_peers, local_master, device_peer_id, db_path, now, mobile) };
+    let lines = super::dm_change_asks::with(db_path, |a| super::dm_fill_progress::steps(db_path, a.history.holes(), &done, &asked, rescan, now));
+    for ev in lines {
+        let _ = event_tx.send(ev).await;
     }
+}
+
+/// Send the fill asks due now; the conversations they ask about.
+fn ask_fills(
+    ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
+    ws_room_peers: &HashMap<String, HashSet<String>>,
+    local_master: &str,
+    device_peer_id: &str,
+    db_path: &str,
+    now: Instant,
+    mobile: bool,
+) -> Vec<String> {
     let online = online(ws_room_peers);
     let plans = super::dm_change_asks::with(db_path, |a| {
         // At most FILL_CONVOS plans: their nonces are minted before the book is lent out.
@@ -781,18 +800,21 @@ pub(crate) async fn tick(
         for p in plans {
             if p.sibling {
                 a.grant_sibling(&p.device, now);
-                out.push((p.device.clone(), sibling_fill_ask(&held, &p.convo, p.since, &p.cursor, p.nonce)));
+                out.push((p.device.clone(), p.convo.clone(), sibling_fill_ask(&held, &p.convo, p.since, &p.cursor, p.nonce)));
             } else {
                 a.grant_pages(&p.device, 1, now);
-                out.push((p.device.clone(), friend_desc_ask(p.since, Some(&p.cursor), FILL_LIMIT, p.nonce)));
+                out.push((p.device.clone(), p.convo.clone(), friend_desc_ask(p.since, Some(&p.cursor), FILL_LIMIT, p.nonce)));
             }
         }
         out
     });
-    for (device, msg) in plans {
+    let mut asked = Vec::with_capacity(plans.len());
+    for (device, convo, msg) in plans {
         hollow_log!("[HOLLOW-SYNC] Asking {device} for an older DM page");
         super::olm_lane::carry(ws_cmd_tx, &device, None, &msg, super::olm_lane::NoSession::Queue);
+        asked.push(convo);
     }
+    asked
 }
 
 /// Test only: devices that answer DM sync asks as a 0.15.0 app does (no newest-first,

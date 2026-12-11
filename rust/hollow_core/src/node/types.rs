@@ -387,6 +387,10 @@ pub(crate) enum NetworkEvent {
     MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
+    /// A conversation's newest-first fill (`dm_fill_progress`): `loaded` = rows its fill
+    /// pages took in so far, `reached` = how far down its span (0..1, `None` = unknown),
+    /// `done` = it ended.
+    DmHistoryProgress { peer_id: String, loaded: u32, reached: Option<f64>, done: bool },
     // -- Profile events --
     ProfileUpdated { peer_id: String },
     /// A device list was ingested for `master_peer_id`; Dart invalidates its

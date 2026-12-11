@@ -14,6 +14,19 @@ class StorageService {
     required int limit,
   }) => ffi.loadMessages(peerId: peerId, limit: limit);
 
+  /// The page of this device's DM rows just older than the cursor row, oldest-first.
+  Future<List<ffi.StoredMessage>> loadMessagesBefore({
+    required String peerId,
+    required int beforeTs,
+    String? beforeMid,
+    required int limit,
+  }) => ffi.loadMessagesBefore(
+    peerId: peerId,
+    beforeTs: beforeTs,
+    beforeMid: beforeMid,
+    limit: limit,
+  );
+
   Future<List<ffi.StoredChannelMessage>> loadChannelMessages({
     required String serverId,
     required String channelId,

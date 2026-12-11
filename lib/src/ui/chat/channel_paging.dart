@@ -11,16 +11,21 @@ import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 /// newest row [prev] showed under [frozen], after the list became [next]: older rows
 /// put on top or let go, or a row deleted, never move what is on screen.
 int? frozenLenAfter(List<ChannelChatMessage> prev,
-    List<ChannelChatMessage> next, int? frozen) {
+        List<ChannelChatMessage> next, int? frozen) =>
+    frozenLenAfterBy(prev, next, frozen, (m) => m.messageId);
+
+/// [frozenLenAfter] for any row type, a DM pane's too.
+int? frozenLenAfterBy<M>(
+    List<M> prev, List<M> next, int? frozen, String? Function(M) idOf) {
   if (frozen == null) return null;
   final shown = frozen.clamp(0, prev.length);
   if (shown == 0) return 0;
   final at = <String, int>{
     for (var i = 0; i < next.length; i++)
-      if (next[i].messageId != null) next[i].messageId!: i,
+      if (idOf(next[i]) != null) idOf(next[i])!: i,
   };
   for (var i = shown - 1; i >= 0; i--) {
-    final id = prev[i].messageId;
+    final id = idOf(prev[i]);
     final j = id == null ? next.indexOf(prev[i]) : at[id];
     if (j != null && j >= 0) return j + 1;
   }

@@ -335,6 +335,7 @@ mod dm_change_keys;
 pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
 mod dm_holes;
 pub(crate) use dm_holes::DmHole;
+mod dm_pane_page;
 mod keep_window;
 pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
 mod mid_sweep;

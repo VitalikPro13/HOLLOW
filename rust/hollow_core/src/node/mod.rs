@@ -143,6 +143,7 @@ mod e15_release_steps_tests;
 #[cfg(test)]
 mod rev_t9t4_tests;
 pub(crate) mod dm_change_asks;
+pub(crate) mod dm_fill_progress;
 pub(crate) mod dm_history;
 pub(crate) mod dm_sync;
 #[cfg(test)]

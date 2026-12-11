@@ -49,6 +49,7 @@ Emitted via `StreamSink` from the Rust event loop to Dart. Consumed by `EventStr
 - **`DmMessageEdited { peer_id, message_id, new_text, edited_at, signature, public_key }`** — a DM was edited by the sender.
 - **`DmMessageDeleted { peer_id, message_id, deleted_at }`** — a DM was soft-deleted (hidden).
 - **`DmSyncCompleted { peer_id, new_message_count }`** — DM sync batch from a peer finished processing.
+- **`DmHistoryProgress { peer_id, loaded, reached, done }`** — a conversation's newest-first fill, for the DM pane's "Loading older messages" line (`node/dm_fill_progress.rs`): `loaded` = rows its fill pages took in, `reached` 0..1 (`None` = unknown floor), `done` = the fill ended; a stalled fill sends nothing more.
 
 ### Channel Messages
 
