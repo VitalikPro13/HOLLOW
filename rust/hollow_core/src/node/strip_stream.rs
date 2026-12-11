@@ -973,12 +973,18 @@ fn to_free(d: &mut Doc, b: &Bx) -> R<()> {
 
 /// Zeroes the creation and modification times of an `mvhd`, `tkhd` or `mdhd`.
 fn zero_times(d: &mut Doc, b: &Bx) -> R<()> {
+    let span = time_span(d, b)?;
+    d.zero(span)
+}
+
+/// Where an `mvhd`, `tkhd` or `mdhd` keeps its creation and modification times.
+fn time_span(d: &mut Doc, b: &Bx) -> R<Range<u64>> {
     let version = d.byte(b.body).map_err(|_| "empty header box")?;
     let span = if version == 1 { 16 } else { 8 };
     if b.body + 4 + span > b.end {
         return Err("header box too short".into());
     }
-    d.zero(b.body + 4..b.body + 4 + span)
+    Ok(b.body + 4..b.body + 4 + span)
 }
 
 /// How an Insta360 file ends: a trailer of records (GPS, serial number,
@@ -1918,11 +1924,11 @@ fn strip_riff_chunks(d: &mut Doc, from: u64, to: u64, depth: u32) -> R<()> {
 
 /// Strips a movie of sound of where and when it was recorded and on what, as
 /// `media_strip::strip_sound` does: `©xyz` and `loci` freed, the `mdta` capture keys
-/// blanked and their values freed, its tags kept. A walk that fails refuses the file
-/// (HOL-SEC-287); a recording cut short in its `mdat` keeps its bytes only while it names
-/// no place.
+/// blanked and their values freed, the movie, track and media header times zeroed, its
+/// tags kept. A walk that fails refuses the file (HOL-SEC-287); a recording cut short in
+/// its `mdat` keeps its bytes but its times only while it names no place.
 fn strip_sound(d: &mut Doc) -> R<()> {
-    let (found, cut_short) = sound_places(d)?;
+    let (found, dated, cut_short) = sound_places(d)?;
     if cut_short && !found.is_empty() {
         return Err("a recording cut short names a place".into());
     }
@@ -1933,6 +1939,9 @@ fn strip_sound(d: &mut Doc) -> R<()> {
             to_free(d, b)?;
         }
     }
+    for b in &dated {
+        zero_times(d, b)?;
+    }
     if names_a_place(d)? {
         return Err("a location where the sound clean does not look".into());
     }
@@ -1940,12 +1949,18 @@ fn strip_sound(d: &mut Doc) -> R<()> {
 }
 
 /// Whether a cleaned movie of sound holds nothing [`strip_sound`] removes: no `©xyz` or
-/// `loci` where its walk looks, no capture key left in a recorder's key list, and no place
-/// where it does not look. A copy whose walk fails errs.
+/// `loci` where its walk looks, no capture key left in a recorder's key list, no header
+/// time, and no place where it does not look. A copy whose walk fails errs.
 fn sound_left_clean(d: &mut Doc) -> R<bool> {
-    let (found, cut_short) = sound_places(d)?;
+    let (found, dated, cut_short) = sound_places(d)?;
     if cut_short && !found.is_empty() {
         return Ok(false);
+    }
+    for b in &dated {
+        let span = time_span(d, b)?;
+        if !all_zero(d, span)? {
+            return Ok(false);
+        }
     }
     for b in &found {
         if &b.kind != b"meta" {
@@ -1999,11 +2014,12 @@ fn all_zero(d: &mut Doc, r: Range<u64>) -> R<bool> {
 }
 
 /// The `©xyz` and `loci` boxes and the `mdta` key lists of a movie of sound (user data at
-/// the top level, in a `moov` and in its tracks), read before any is changed, and whether
-/// its last box is an `mdat` cut short: the walk never reads a sound's samples, so it is
-/// still whole. Every box the strip lists must parse; which fails first does not matter,
-/// as any refuses the file.
-fn sound_places(d: &mut Doc) -> R<(Vec<Bx>, bool)> {
+/// the top level, in a `moov` and in its tracks), its `mvhd`, `tkhd` and `mdhd` headers
+/// where `strip_moov` zeroes a video's times, read before any is changed, and whether its
+/// last box is an `mdat` cut short: the walk never reads a sound's samples, so it is still
+/// whole. Every box the strip lists must parse; which fails first does not matter, as any
+/// refuses the file.
+fn sound_places(d: &mut Doc) -> R<(Vec<Bx>, Vec<Bx>, bool)> {
     let len = d.len;
     let mut walked = 0;
     let failed = loop {
@@ -2022,7 +2038,14 @@ fn sound_places(d: &mut Doc) -> R<(Vec<Bx>, bool)> {
             (walked, true)
         }
     };
-    let mut found = Vec::new();
+    let (mut found, mut dated) = (Vec::new(), Vec::new());
+    let mut date = |b: Bx| {
+        if dated.len() >= MAX_HELD {
+            return Err(cap("headers"));
+        }
+        dated.push(b);
+        Ok(())
+    };
     let mut saw_moov = false;
     let mut i = 0;
     while let Some(b) = next_box(d, i, end, true)? {
@@ -2036,12 +2059,30 @@ fn sound_places(d: &mut Doc) -> R<(Vec<Bx>, bool)> {
                 j = k.end;
                 if user_data(&k.kind) {
                     sound_holder(d, &k, &mut found)?;
+                } else if &k.kind == b"mvhd" {
+                    date(k)?;
                 } else if &k.kind == b"trak" {
+                    // As `strip_trak`: every `tkhd`, the first `mdia`'s first `mdhd`.
+                    let mut saw_mdia = false;
                     let mut t = k.body;
                     while let Some(u) = next_box(d, t, k.end, false)? {
                         t = u.end;
                         if user_data(&u.kind) {
                             sound_holder(d, &u, &mut found)?;
+                        } else if &u.kind == b"tkhd" {
+                            date(u)?;
+                        } else if &u.kind == b"mdia" && !saw_mdia {
+                            saw_mdia = true;
+                            let (mut m, mut mdhd) = (u.body, None);
+                            while let Some(x) = next_box(d, m, u.end, false)? {
+                                m = x.end;
+                                if &x.kind == b"mdhd" {
+                                    mdhd.get_or_insert(x);
+                                }
+                            }
+                            if let Some(x) = mdhd {
+                                date(x)?;
+                            }
                         }
                     }
                 }
@@ -2052,7 +2093,7 @@ fn sound_places(d: &mut Doc) -> R<(Vec<Bx>, bool)> {
     if cut_short && !saw_moov {
         return Err("a recording cut short before its movie".into());
     }
-    Ok((found, cut_short))
+    Ok((found, dated, cut_short))
 }
 
 /// Adds the places a user data box `h` names to `found`: itself when it is a recorder's
@@ -3722,6 +3763,69 @@ mod tests {
         assert_eq!(len, whole.len() as u64);
         assert_eq!(digest, sha(&mut Cursor::new(&whole)).0, "the strip's bytes");
         assert!(!holds(&whole, LOCATION) && !holds(&whole, b"PHONE-MODEL") && holds(&whole, SONG_TITLE));
+    }
+
+    /// The sound walker zeroes a recording's header times exactly where the strip does,
+    /// through memory and through windows: a version 1 header's 64-bit times and a real
+    /// ffmpeg recording's included, its title and samples kept.
+    #[test]
+    fn the_sound_walker_zeroes_a_recordings_header_times() {
+        for (ext, raw) in [("m4a", sound_with_tags(b"M4A ", false)), ("m4b", sound_with_tags(b"M4B ", true)), ("m4a", real("sound_dated.m4a"))] {
+            assert!(header_times(&raw).iter().all(|r| raw[r.clone()].iter().any(|b| *b != 0)), "premise: dated");
+            let len = raw.len() as u64;
+            for got in [plan_sound(&mut Mem(&raw), len), plan_sound(&mut Windowed::new(Cursor::new(&raw), len), len)] {
+                let got = got.map_err(Fault::into_reason).expect("plans").apply(raw.clone());
+                assert!(header_times(&got).iter().all(|r| got[r.clone()].iter().all(|b| *b == 0)), "{ext}: every time zeroed");
+                assert!(holds(&got, SONG_TITLE) && got.len() == raw.len(), "{ext}");
+            }
+            let (kind, sent) = large_output(&raw, ext).expect("cleans");
+            assert_eq!(kind, Kind::Sound);
+            assert_eq!(sent, strip_for_send(ext, raw.clone()).unwrap(), "{ext}: the large pass sends the strip's bytes");
+        }
+        let plain = sound_with_tags(b"M4A ", false);
+        let got = plan_sound(&mut Mem(&plain), plain.len() as u64).map_err(Fault::into_reason).unwrap().apply(plain.clone());
+        assert_eq!(got, undated(&plain), "nothing but the times changes");
+        // A second media box in a track, a second media header in one: as a video's walk,
+        // only the first media box's first header is zeroed.
+        let mdhd = full(b"mdhd", 0, &[&[0x44; 8][..], &[0, 0, 0x03, 0xE8, 0, 0, 0x03, 0xE8, 0x55, 0xC4, 0, 0]].concat());
+        for extra in [put_in(&plain, &[b"moov", b"trak"], &bx(b"mdia", &mdhd)), put_in(&plain, &[b"moov", b"trak", b"mdia"], &mdhd)] {
+            assert!(agree_sound(&extra), "cleans");
+            let got = plan_sound(&mut Mem(&extra), extra.len() as u64).map_err(Fault::into_reason).unwrap().apply(extra.clone());
+            assert!(holds(&got, &[0x44; 8]) && !holds(&got, &STAMP), "only the first header of the first media box");
+        }
+    }
+
+    /// A recording's copy re-walks with its header times zeroed, as a movie's copy does:
+    /// one time byte left in any header is caught, and a header too short for its times
+    /// refuses the copy.
+    #[test]
+    fn rewalk_refuses_a_recording_with_a_date_left() {
+        let (dir, _g) = at_rest_root();
+        let copy = dir.path().join("copy.m4a");
+        for raw in [sound_with_tags(b"M4A ", true), real("sound_dated.m4a")] {
+            let clean = strip_for_send("m4a", raw.clone()).unwrap();
+            crate::node::at_rest::write_all(&copy, &clean).unwrap();
+            assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(true), "a cleaned recording walks clean");
+            for r in header_times(&clean) {
+                for at in [r.start, r.end - 1] {
+                    let mut dated = clean.clone();
+                    dated[at] = 0x55;
+                    crate::node::at_rest::write_all(&copy, &dated).unwrap();
+                    assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "a time byte left at {at}");
+                }
+            }
+        }
+        // An `mdhd` cut to 7 bytes after its version, a `free` box filling the rest.
+        let clean = strip_for_send("m4a", sound_with_tags(b"M4A ", false)).unwrap();
+        let at = nth(&clean, b"mdhd", 0) - 4;
+        let len = u32::from_be_bytes(clean[at..at + 4].try_into().unwrap()) as usize;
+        let short = full(b"mdhd", 0, &[0; 7]);
+        let pad = len - short.len();
+        let free = [&(pad as u32).to_be_bytes()[..], b"free", &vec![0; pad - 8]].concat();
+        let bad = [&clean[..at], &short, &free, &clean[at + len..]].concat();
+        crate::node::at_rest::write_all(&copy, &bad).unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Err(REFUSED.to_string()), "no whole time to judge");
+        crate::node::at_rest::reset_for_test();
     }
 }
 

@@ -445,10 +445,10 @@ fn s7_the_large_pass_holds_a_large_recording_in_bounded_memory() {
 /// its length, time and inode kept (only the re-walk can tell), is removed and refused.
 #[test]
 fn s7_a_recording_copy_that_does_not_rewalk_clean_is_removed_and_refused() {
-    use super::super::media_strip::fixtures::{bx, sound_with_tags, LOCATION};
+    use super::super::media_strip::fixtures::{bx, sound_with_tags, undated, LOCATION};
     let f = Fix::new(1);
     let data = [sound_with_tags(b"M4A ", false), bx(b"udta", &bx(b"\xA9abc", &[&[0, 17, 0x15, 0xC7][..], LOCATION].concat()))].concat();
-    assert!(super::super::media_strip::strip_for_send("m4a", data.clone()).is_ok_and(|b| b == data), "premise: nothing to strip");
+    assert!(super::super::media_strip::strip_for_send("m4a", data.clone()).is_ok_and(|b| b == undated(&data)), "premise: only its times to strip");
     let src = f.tmp.path().join("song.m4a");
     std::fs::write(&src, &data).unwrap();
     let s2 = src.clone();
