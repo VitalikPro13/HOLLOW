@@ -1093,7 +1093,10 @@ run whenever it is not 0) and behind the `client_floor` string every `auth_ok` a
 carries (`say_client_floor`; absent at floor 0). A login with no mark counts as 0.14 (0.14 and
 0.15.0 are identical on the wire), so at the default floor 0.15.0 is refused with the 0.14 apps.
 Unmarked refusals are worded as the breaker's day-long pause (`auth_failed cooldown`), which
-0.14 and 0.15.0 wait out; marked ones say `client_outdated` and the floor. The client reads the
+0.14 and 0.15.0 wait out; a frame with any string `app` (misshapen too, `app_named`) hears
+`client_outdated` and the floor, which a 0.16+ client turns into one update prompt and the 6 h
+denial retry. A device the kill list holds a PROVEN destroy order for is let in below the floor
+(`floor_refuses`), since a refused login never hears its kill signals. The client reads the
 floor strictly (`relay_session::version_rank`) and storage-node sends need >= 0.15
 (`blob_send::sends_allowed`). Vectors `test/client_floor_vectors.json` (both languages). Live:
 the `floor` variant runs the default; the `refuse` variant holds CLIENT_FLOOR=0.14 because its

@@ -50,9 +50,17 @@ inline bool login_below_floor(uint32_t floor, bool guest, std::string_view peer,
     return app.value_or(client_version::UNNAMED) < floor;
 }
 
-// The answer to a login below the floor. An app that named its version is told the floor;
-// one that named none (0.14, 0.15.0) understands only the breaker's pause, and waits a day
-// before it tries again.
+// Whether a login is refused below the floor: a device a phrase-signed destroy order waits
+// for (kill_list.h's proven slot, which junk deposits never fill) is let in to hear it,
+// since a refused login is never handed its kill signals.
+inline bool floor_refuses(uint32_t floor, bool guest, std::string_view peer, std::string_view forwarder,
+                          std::optional<uint32_t> app, bool proven_kill_waiting) {
+    return !proven_kill_waiting && login_below_floor(floor, guest, peer, forwarder, app);
+}
+
+// The answer to a login below the floor. An app that marked its frame is told the floor, a
+// mark not shaped like a version included (only apps since 0.15.1 mark one); one that marked
+// none (0.14, 0.15.0) understands only the breaker's pause, and waits a day.
 inline std::string floor_refusal(uint32_t floor, bool named) {
     if (!named) return R"({"type":"auth_failed","error":"cooldown","after_ms":)" + std::to_string(WAIT_MS) + "}";
     return R"({"type":"auth_failed","error":"client_outdated","client_floor":")" + client_version::render(floor) +

@@ -282,6 +282,9 @@ pub(crate) enum AuthReply {
     AuthFailed {
         #[serde(default)]
         error: String,
+        /// With `error: "client_outdated"`: the floor this build is below, any shape.
+        #[serde(default)]
+        client_floor: Option<serde_json::Value>,
         /// With `error: "cooldown"`: how long the breaker's pause still runs.
         #[serde(default)]
         after_ms: Option<u64>,
@@ -334,6 +337,21 @@ pub(crate) fn version_rank(text: &str) -> Option<u64> {
     Some(number(major, 2)? * 1000 + number(minor, 3)?)
 }
 
+/// An app's own version mark as the relay reads it (relay `client_version.h` `parse_app`): a
+/// [`version_rank`] version, or one with a patch (`0.15.1`) that never moves the rank. Only
+/// tests read it, to pin this build's `APP_VERSION` and the shared vectors.
+#[cfg(test)]
+pub(crate) fn app_rank(text: &str) -> Option<u64> {
+    let (major, rest) = text.split_once('.')?;
+    match rest.split_once('.') {
+        None => version_rank(text),
+        Some((minor, patch)) => {
+            version_rank(&format!("0.{patch}"))?;
+            version_rank(&format!("{major}.{minor}"))
+        }
+    }
+}
+
 /// What a socket came up as.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Established {
@@ -369,7 +387,7 @@ pub(crate) fn judge(ask: &Ask, held: bool, reply: AuthReply) -> Result<Establish
 /// never longer than the ladder's top rung.
 pub(crate) fn cooldown(reply: &AuthReply) -> Option<Duration> {
     match reply {
-        AuthReply::AuthFailed { error, after_ms } if error == "cooldown" => {
+        AuthReply::AuthFailed { error, after_ms, .. } if error == "cooldown" => {
             Some(Duration::from_millis(after_ms.unwrap_or(MAX_DRAIN_WAIT.as_millis() as u64)).min(MAX_BREAKER_WAIT))
         }
         _ => None,
@@ -961,6 +979,38 @@ mod tests {
             let text = c["text"].as_str().unwrap();
             assert_eq!(version_rank(text), c["rank"].as_u64(), "{text:?}");
         }
+    }
+
+    /// e16-a9 review 2: an app's own mark reads as the relay's `parse_app` does (a patch
+    /// never moves the rank), and the relay admits by it as the vectors say.
+    #[test]
+    fn a9_app_marks_and_admission_read_as_the_relay_reads_them() {
+        let v = floor_vectors();
+        let apps = v["apps"].as_array().expect("apps");
+        assert!(apps.len() >= 10);
+        for c in apps {
+            let text = c["text"].as_str().unwrap();
+            assert_eq!(app_rank(text), c["rank"].as_u64(), "{text:?}");
+        }
+        for c in v["versions"].as_array().unwrap().iter().filter(|c| !c["rank"].is_null()) {
+            let text = c["text"].as_str().unwrap();
+            assert_eq!(app_rank(text), version_rank(text), "{text:?}");
+        }
+        // The relay's rule (old_clients.h login_below_floor): no mark counts as 0.14.
+        let admitted = |floor: u64, app: Option<&str>| floor == 0 || app.and_then(app_rank).unwrap_or(14) >= floor;
+        let cases = v["admission"].as_array().expect("admission");
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let floor = c["floor"].as_u64().unwrap();
+            assert_eq!(admitted(floor, c["app"].as_str()), c["admitted"].as_bool().unwrap(), "{c}");
+        }
+    }
+
+    /// e16-a9 review 2: this build's own mark passes a relay at the default floor (0.15).
+    #[test]
+    fn a9_this_builds_mark_ranks_at_or_above_the_default_floor() {
+        let version = crate::api::updater::APP_VERSION;
+        assert!(app_rank(version).is_some_and(|r| r >= 15), "APP_VERSION {version:?}");
     }
 
     /// e16-a9: the floor a login or resume is told, only as the relay writes it; a wrong shape

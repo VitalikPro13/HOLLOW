@@ -1488,8 +1488,9 @@ newer get in.
 
 An app that is turned away gets no connection. Apps from 0.13 to 0.15.0 try again about
 once a day, and an app from 0.12 about every 30 seconds for as long as it runs. Its user
-needs to update the app. The media forwarder and the public channel viewer on the website
-are not judged by version.
+needs to update the app. The media forwarder is not judged by version, and neither is a
+device that a destroy order signed with its owner's recovery phrase is waiting for: it gets
+in so the order can reach it.
 
 A phone that was turned away while it ran 0.13 and then updated itself to 0.14 may get no
 notifications until its user opens the app once.

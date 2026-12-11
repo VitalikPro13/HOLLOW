@@ -47,6 +47,8 @@ struct AuthFrame {
     // like one. Unsigned: the nonce is one-use and TLS carries the frame, so only the app
     // itself names it, and a claim moves nothing but its own admission.
     std::optional<uint32_t> app;
+    // Whether the frame carried a string `app` at all, shaped or not: an app since 0.15.1.
+    bool app_named = false;
 };
 
 // Two orders of magnitude above any real auth frame (a peer id, a key, a
@@ -137,6 +139,7 @@ inline std::optional<AuthFrame> parse_auth_frame(std::string_view message) {
     auto app = j.find("app");
     if (app != j.end()) {
         if (!app->is_string()) return std::nullopt;
+        f.app_named = true;
         f.app = client_version::parse_app(app->get_ref<const std::string&>());
     }
 

@@ -155,6 +155,8 @@ struct Relay {
     deny_hello: Option<&'static str>,
     /// Refuse every login with this `auth_failed` code, as the relay does a listed account.
     deny_auth: Option<&'static str>,
+    /// Refuse every login as below this client floor, as a relay at a higher floor does.
+    outdated: Option<&'static str>,
 }
 
 /// The operator's refusal: its code, then the 1008 close.
@@ -374,6 +376,15 @@ async fn serve(state: Arc<Mutex<Relay>>, tcp: TcpStream) {
     };
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
+    }
+    let below = state.lock().unwrap().outdated;
+    if let Some(floor) = below {
+        let refusal = json!({ "type": "auth_failed", "error": "client_outdated", "client_floor": floor });
+        let _ = w.send(Message::Text(refusal.to_string().into())).await;
+        let close = tokio_tungstenite::tungstenite::protocol::CloseFrame { code: 1008.into(), reason: "client_outdated".into() };
+        let _ = w.send(Message::Close(Some(close))).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        return;
     }
     let refused = state.lock().unwrap().deny_auth;
     if let Some(code) = refused {
@@ -2823,4 +2834,20 @@ async fn a9_no_floor_or_a_misshapen_one_is_unknown_and_the_login_stands() {
         c.wait_kind("Connected", T).await;
         assert_eq!(c.seq, [want, "Connected"], "{floor:?}, sessions {sessions}");
     }
+}
+
+/// e16-a9 review 3: a relay whose floor is above this build says so once, with its floor,
+/// and the client waits it out as an operator refusal (hours, or the app's next start)
+/// instead of signing in again every 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a9_a_relay_above_our_version_is_told_once_and_not_asked_again() {
+    let relay = FakeRelay::start(true).await;
+    relay.with(|r| r.outdated = Some("0.17"));
+    let mut c = spawn_client(&relay.url(), quick());
+    let told = c.wait_kind("RelayDenied", T).await;
+    assert!(matches!(told, WsEvent::RelayDenied { kind: RelayDenial::Outdated { floor: Some(17) } }), "{told:?}");
+    assert_eq!(RelayDenial::Outdated { floor: Some(17) }.code(), "client_outdated");
+    let seen = relay.with(|r| r.auths_seen);
+    c.settle(Duration::from_millis(1500)).await;
+    assert_eq!(relay.with(|r| r.auths_seen), seen, "no login again while the relay refuses this version");
 }

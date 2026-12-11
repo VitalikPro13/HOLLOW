@@ -104,6 +104,12 @@ static void test_floor(const std::string& app, const std::string& fwd) {
     check("a floor of 0 admits every app and every old shape",
           old_clients::admits_every_app(0) && !old_clients::admits_every_app(14) &&
               !old_clients::login_below_floor(0, false, app, fwd, std::nullopt));
+    check("a device a phrase-signed destroy order waits for is let in to hear it",
+          !old_clients::floor_refuses(15, false, app, fwd, std::nullopt, true) &&
+              !old_clients::floor_refuses(15, false, app, fwd, client_version::parse_app("0.14"), true));
+    check("any other below the floor is refused",
+          old_clients::floor_refuses(15, false, app, fwd, std::nullopt, false) &&
+              !old_clients::floor_refuses(15, false, app, fwd, client_version::parse_app("0.15.1"), false));
     check("the unnamed refusal waits as long as the join hint",
           old_clients::floor_refusal(15, false).find(std::to_string(old_clients::WAIT_MS)) != std::string::npos);
 }

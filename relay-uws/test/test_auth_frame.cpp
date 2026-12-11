@@ -143,6 +143,12 @@ int main() {
     check("a patch version names its minor", patch && patch->app == std::optional<uint32_t>(15));
     auto odd = parse_auth_frame(v3_frame("full", "new", 0, {{"app", "0.16-beta"}}));
     check("an app not shaped like a version names none, the frame stands", odd && !odd->app.has_value());
+    check("but the frame still says it was marked", odd && odd->app_named && named && named->app_named);
+    check("a frame without app was not marked", bare && !bare->app_named);
+    for (const char* misshapen : {"0.16.0-rc1", "0.16.0+1", "0.16.00", "0.16.0.1", ""}) {
+        auto m = parse_auth_frame(v3_frame("full", "new", 0, {{"app", misshapen}}));
+        check(std::string("a marked frame stays marked: ") + misshapen, m && m->app_named && !m->app.has_value());
+    }
     check("an app that is no string refuses the frame", !accepted(v3_frame("full", "new", 0, {{"app", 16}})) &&
                                                          !accepted(v3_frame("full", "new", 0, {{"app", nlohmann::json::array()}})));
 

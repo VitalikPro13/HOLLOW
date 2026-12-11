@@ -136,7 +136,7 @@ void main() {
         (t) => shoot(t, 'phone_320_$tag', phone: true, denied: denied, width: 320));
   }
 
-  for (final kind in ['account_denied', 'network_denied']) {
+  for (final kind in ['account_denied', 'network_denied', 'client_outdated']) {
     testWidgets('dialog $kind', (tester) async {
       tester.view.physicalSize = const Size(900, 500);
       tester.view.devicePixelRatio = 1.0;

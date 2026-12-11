@@ -20,6 +20,7 @@
 #include "presence_batch.h"
 #include "presence_view.h"
 #include "join_lock.h"
+#include "kill_order.h"
 #include "json.hpp"
 #include "ring_auth.h"
 #include "roster.h"

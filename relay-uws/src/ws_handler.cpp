@@ -673,10 +673,10 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
 
     // An app older than the relay's client floor, a resume included, is told at the login
     // too, before it takes a seat or a session. Its fetch socket names its version itself.
-    if (old_clients::login_below_floor(state.limits.client_floor, guest, peer_id, config.forwarder_peer_id,
-                                       frame->app)) {
+    if (old_clients::floor_refuses(state.limits.client_floor, guest, peer_id, config.forwarder_peer_id, frame->app,
+                                   state.kill_list.find_proven(peer_id) != nullptr)) {
         close_once(ws, 1008, "client_outdated",
-                   old_clients::floor_refusal(state.limits.client_floor, frame->app.has_value()));
+                   old_clients::floor_refusal(state.limits.client_floor, frame->app_named));
         return false;
     }
 
