@@ -436,6 +436,12 @@ enum ClientMsg {
         session: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         in_h: Option<u64>,
+        /// The app's version (`APP_VERSION`), which a relay since 0.16 holds against its
+        /// client floor; older relays ignore it. Outside the signed bytes: the nonce is one-use
+        /// and TLS carries the frame, so only this app names it, and a false claim moves
+        /// nothing but its own admission.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
     },
     Join {
         room: String,
@@ -3255,6 +3261,7 @@ async fn sign_in(
         fetch: dial.fetch,
         in_h: session.as_ref().map(|(_, in_h)| *in_h),
         session: session.map(|(field, _)| field),
+        app: Some(crate::api::updater::APP_VERSION.to_string()),
     };
     let auth_json = serde_json::to_string(&auth).map_err(|e| format!("JSON error: {e}"))?;
     bounded_send(&mut write, Message::Text(auth_json.into()))
@@ -4393,6 +4400,7 @@ mod tests {
             fetch: false,
             session: None,
             in_h: None,
+            app: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"auth\""));
@@ -4402,6 +4410,7 @@ mod tests {
         assert!(json.contains("\"domain\":\"relay.example.com\""));
         assert!(!json.contains("\"fetch\""));
         assert!(!json.contains("license_key"));
+        assert!(!json.contains("\"app\""));
 
         let msg_fetch = ClientMsg::Auth {
             v: 2,
@@ -4415,9 +4424,11 @@ mod tests {
             fetch: true,
             session: None,
             in_h: None,
+            app: Some("0.15.1".into()),
         };
         let json_fetch = serde_json::to_string(&msg_fetch).unwrap();
         assert!(json_fetch.contains("\"fetch\":true"));
+        assert!(json_fetch.contains("\"app\":\"0.15.1\""));
         assert!(json_fetch.contains("\"license_key\":\"L\""));
     }
 
@@ -4685,6 +4696,7 @@ mod tests {
                 fetch: false,
                 session: session.map(str::to_string),
                 in_h,
+                app: None,
             })
             .unwrap()
         };

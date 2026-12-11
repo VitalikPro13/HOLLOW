@@ -146,6 +146,8 @@ struct Relay {
     got_at: Vec<Instant>,
     /// Every auth frame's timestamp.
     auth_stamps: Vec<u64>,
+    /// The `app` each auth frame named (null when none).
+    auth_apps: Vec<Value>,
     /// Refuse every socket before its challenge with this `auth_failed` code, as the relay
     /// does a network on its denylist.
     deny_hello: Option<&'static str>,
@@ -365,6 +367,7 @@ async fn serve(state: Arc<Mutex<Relay>>, tcp: TcpStream) {
         let mut s = state.lock().unwrap();
         s.auths_seen += 1;
         s.auth_stamps.push(auth["timestamp"].as_u64().unwrap_or_default());
+        s.auth_apps.push(auth["app"].clone());
         s.auth_delay
     };
     if let Some(d) = delay {
@@ -2735,4 +2738,25 @@ async fn w4_iospush_a_flush_ends_only_on_the_relays_answer_in_queue_order() {
     c.ctl.send(Control::Background(false)).unwrap();
     c.wait_kind("Flushed", T).await;
     assert!(c.flushed > back, "coming back to the screen asks for a flush");
+}
+
+/// Every login names the app's version for the relay's client floor (relay `old_clients.h`),
+/// v3, v2 and the push fetch's alike, outside the signed bytes: the relay here verifies the
+/// signature over the unchanged message, and the login stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_login_names_the_app_version_unsigned() {
+    let version = json!(crate::api::updater::APP_VERSION);
+    for sessions in [true, false] {
+        let relay = FakeRelay::start(sessions).await;
+        let mut c = spawn_client(&relay.url(), quick());
+        c.wait_kind("Connected", T).await;
+        assert_eq!(relay.with(|r| r.auth_apps.clone()), vec![version.clone()], "sessions offered: {sessions}");
+    }
+    let relay = FakeRelay::start(true).await;
+    let kp = keypair();
+    let public = base64::engine::general_purpose::STANDARD.encode(kp.public_key_protobuf());
+    connect_and_auth(&relay.url(), &kp.peer_id(), &kp.to_protobuf_encoding().unwrap(), &public, None, true)
+        .await
+        .expect("the fetch login stands");
+    assert_eq!(relay.with(|r| r.auth_apps.clone()), vec![version]);
 }
