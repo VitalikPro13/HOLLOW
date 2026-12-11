@@ -937,7 +937,7 @@ pub(crate) async fn tick(
 }
 
 /// Send the fill asks due now; the conversations they ask about.
-fn ask_fills(
+pub(crate) fn ask_fills(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, HashSet<String>>,
     local_master: &str,

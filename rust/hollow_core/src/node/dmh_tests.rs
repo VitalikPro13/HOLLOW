@@ -717,3 +717,69 @@ fn a_tail_hole_leaves_the_catch_up_anchor_alone() {
     assert!(s.open_dm_hole(&a(), (i64::MAX, ""), 0, false, now).unwrap());
     assert_eq!(s.dm_sync_anchor(&a(), true).0, before);
 }
+
+// Mutation survivors (F12, F13, F15)
+
+/// The filler's own ask to a sibling known to read fill asks names only the
+/// conversation it fills; an unknown sibling still gets every conversation's since.
+#[test]
+fn the_fillers_ask_to_a_new_sibling_lists_no_other_conversation() {
+    let _g = clean();
+    crate::node::resolver::seed_self(&a(), &["a-dev".to_string(), "a-sib".to_string()]);
+    let peers = HashMap::from([("room".to_string(), HashSet::from(["a-sib".to_string()]))]);
+    let held = vec![b(), "c-other-1".to_string(), "c-other-2".to_string()];
+    let listed = |path: &str, new: bool| {
+        let now = Instant::now();
+        super::dm_change_asks::with(path, |a| {
+            a.history.set_holes(vec![crate::storage::messages::DmHole { convo: b(), below: T0, below_mid: "m".into(), all_from: 0, returned: false, probe: false }], held.clone(), now);
+            if new {
+                a.history.note_new("a-sib", now);
+            }
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(dm_history::ask_fills(&tx, &peers, &a(), "a-dev", path, now, false), [b()]);
+        let Ok(super::ws_client::WsCommand::Carry { device, json, .. }) = rx.try_recv() else { panic!("no ask carried") };
+        assert_eq!(device, "a-sib");
+        match serde_json::from_str::<MessageEnvelope>(&json).unwrap() {
+            MessageEnvelope::Carried { msg, .. } => match *msg {
+                HavenMessage::DmSiblingSyncRequest { per_convo_since, .. } => per_convo_since.into_iter().map(|(c, _)| c).collect::<Vec<_>>(),
+                other => panic!("not a sibling ask: {other:?}"),
+            },
+            other => panic!("not carried: {other:?}"),
+        }
+    };
+    assert_eq!(listed("dmh-fill-old-sib", false).len(), 3);
+    assert_eq!(listed("dmh-fill-new-sib", true), [b()]);
+}
+
+/// An ascending page saying `held_from` passes its holder over for that conversation's
+/// fill; one without it leaves the holder asked.
+#[test]
+fn an_ascending_page_with_held_from_passes_its_holder_over() {
+    let _g = clean();
+    let hole = || vec![crate::storage::messages::DmHole { convo: "c".into(), below: 9, below_mid: "m".into(), all_from: 0, returned: false, probe: false }];
+    let only = |_: &str| vec![("b-dev".to_string(), false)];
+    for (path, held_from, asks) in [("dmh-asc-whole", None, 1), ("dmh-asc-partial", Some(T0), 0)] {
+        dm_sync::legacy_or_counted(path, "b-dev", "c", Some(7), None, held_from);
+        super::dm_change_asks::with(path, |a| {
+            let now = Instant::now();
+            a.history.set_holes(hole(), Vec::new(), now);
+            assert_eq!(a.history.plan(now, false, &only, &mut || 1, &mut |_| true).len(), asks, "held_from {held_from:?}");
+        });
+    }
+}
+
+/// A probe gives way to a hole our own asks open: the real hole takes its place and
+/// changes what we vouch for.
+#[test]
+fn a_real_hole_replaces_a_probe() {
+    let _g = clean();
+    let s = open();
+    alices_rows(&s, 0..10, T0);
+    assert_eq!(s.open_dm_probes(T0).unwrap(), 1);
+    assert!(s.dm_hole(&b()).unwrap().probe);
+    assert!(s.open_dm_hole(&b(), (T0 + 5, &mid(5)), 0, false, T0).unwrap(), "the probe kept the hole out");
+    let hole = s.dm_hole(&b()).unwrap();
+    assert!(!hole.probe && (hole.below, hole.below_mid.as_str()) == (T0 + 5, mid(5).as_str()));
+    assert_eq!(s.dm_held_from(&b()), Some(T0 + 6));
+}
