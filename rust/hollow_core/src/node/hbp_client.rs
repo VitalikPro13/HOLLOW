@@ -143,6 +143,22 @@ impl std::fmt::Display for HbpError {
 }
 
 impl HbpError {
+    /// The kind alone, for a log line: never an endpoint, key or error text.
+    pub(crate) fn kind(&self) -> String {
+        match self {
+            HbpError::Refused(why) => format!("refused ({why})"),
+            HbpError::Unreachable(why) => format!("unreachable ({why})"),
+            HbpError::Gone => "gone".into(),
+            HbpError::WrongBytes(_) => "wrong bytes".into(),
+            HbpError::BadRef(_) => "bad ref".into(),
+            HbpError::BadStatus => "bad status".into(),
+            HbpError::KeyChanged => "key changed".into(),
+            HbpError::Denied { status, .. } => format!("denied {status}"),
+            HbpError::BadAnswer(why) => format!("bad answer ({why})"),
+            HbpError::Local(_) => "local".into(),
+        }
+    }
+
     /// Whether a read should go on to the next source.
     pub(crate) fn next_source(&self) -> bool {
         !matches!(self, HbpError::BadRef(_) | HbpError::Local(_))
@@ -161,6 +177,12 @@ impl HbpError {
             Fault::Local => HbpError::Local(format!("{e:?}")),
         }
     }
+}
+
+/// Why a node read as not answering, for the log (S9 ISSUE A had no trace of it).
+fn status_failed(e: &HbpError) {
+    let why = e.kind();
+    hollow_log!("[HOLLOW-NODE] A storage node status failed: {why}");
 }
 
 fn transport_err(e: reqwest::Error) -> HbpError {
@@ -431,12 +453,16 @@ pub(crate) fn key_changed(target: &NodeTarget) -> bool {
 }
 
 /// The person compared `target`'s key again and re-trusted it (Settings connect): the
-/// mark goes for exactly this (endpoint, key); any other key there stays refused.
+/// mark goes for exactly this (endpoint, key); any other key there stays refused. Its old
+/// reading goes too, so Settings reads "Checking" until a status lands, never a "not
+/// answering" stamped now with nothing seen (S9 ISSUE A).
 pub(crate) fn forget_key_changed(target: &NodeTarget) {
     if let Ok(mut b) = changed_keys().lock() {
         b.remove(&target.book_key());
     }
-    note_health(target, |h| h.key_changed = false);
+    if let Ok(mut b) = health_book().lock() {
+        b.remove(&target.book_key());
+    }
 }
 
 #[cfg(test)]
@@ -593,6 +619,13 @@ impl HbpClient {
         HbpClient::build(lookup, timeouts, test)
     }
 
+    /// The person compared `target`'s key and connected (Settings): its changed mark
+    /// goes and a status it signs for us gives Settings a real reading at once.
+    pub(crate) async fn trust_again(&self, target: &NodeTarget) {
+        forget_key_changed(target);
+        let _ = self.status(target).await;
+    }
+
     /// Drops every pinned lookup, so the next request looks names up again.
     #[cfg(test)]
     pub(crate) fn forget_pins(&self) {
@@ -663,13 +696,6 @@ impl HbpClient {
         Ok(client)
     }
 
-    #[cfg(test)]
-    pub(crate) fn forget_pins_for_test(&self) {
-        if let Ok(mut pins) = self.inner.pins.lock() {
-            pins.clear();
-        }
-    }
-
     /// Sends one request. A redirect is refused, never followed.
     async fn send(&self, endpoint: &str, own: bool, req: Req<'_>) -> Result<reqwest::Response, HbpError> {
         let client = self.client_for(endpoint, own).await?;
@@ -735,6 +761,7 @@ impl HbpClient {
                     h.answers = false;
                     h.reachable = false;
                 });
+                status_failed(&e);
                 return Err(e);
             }
         };
@@ -757,10 +784,13 @@ impl HbpClient {
             }
             Err(StatusFault::NotOk(code)) => {
                 note_health(target, |h| h.answers = false);
-                Err(HbpError::Denied { status: code, code: error_code(&reply.body) })
+                let e = HbpError::Denied { status: code, code: error_code(&reply.body) };
+                status_failed(&e);
+                Err(e)
             }
             Err(_) => {
                 note_health(target, |h| h.answers = false);
+                status_failed(&HbpError::BadStatus);
                 Err(HbpError::BadStatus)
             }
         }

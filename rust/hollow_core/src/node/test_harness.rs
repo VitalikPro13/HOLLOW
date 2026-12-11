@@ -92089,6 +92089,8 @@ async fn s8_settings_connect_sets_only_the_compared_node_as_ours() {
     assert_eq!(super::node_offer::own_node(&o.store(), &master), Some(probed.addr), "the compared node is ours");
     assert!(claimed().await, "and claimed");
     assert!(!super::hbp_client::key_changed(&target), "the key the person compared again is trusted again");
+    let h = super::hbp_client::health(&target);
+    assert!(h.as_ref().is_some_and(|h| h.answers && !h.key_changed), "Settings reads Working at once (S9 ISSUE A): {h:?}");
     super::node_offer_wire::set_connect_client(&o.device_id, None);
 }
 

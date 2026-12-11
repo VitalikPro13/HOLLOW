@@ -519,9 +519,10 @@ fn spawn_connect(
                     Err(_) => Err("The node stopped before answering".into()),
                 };
                 // The person compared this very key again: a flap of the address that
-                // marked it as changed no longer refuses it (F2).
+                // marked it as changed no longer refuses it (F2), and Settings reads the
+                // node's own answer at once, never a stale "not answering" (S9 ISSUE A).
                 if set.is_ok() {
-                    super::hbp_client::forget_key_changed(&target);
+                    client.trust_again(&target).await;
                 }
                 let _ = reply.send(set);
             }

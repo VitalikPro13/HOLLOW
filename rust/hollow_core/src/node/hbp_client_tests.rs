@@ -1242,8 +1242,29 @@ async fn s9_a_home_network_answer_is_noted_for_our_own_node() {
     lookup.set("s9home.test", &["192.168.1.4"]);
     let _ = c.status(&own(endpoint)).await;
     assert_eq!(resolves_home(endpoint), Some(true), "a home address answered for our own node");
-    c.forget_pins_for_test();
+    c.forget_pins();
     lookup.set("s9home.test", &[PUBLIC]);
     let _ = c.status(&own(endpoint)).await;
     assert_eq!(resolves_home(endpoint), Some(false), "a public answer clears it");
+}
+
+/// S9 ISSUE A: right after a connect Settings read "Not answering. Checked just now.":
+/// clearing a changed-key mark wrote a fresh health entry with nothing seen, stamped now.
+/// Re-trusting a key leaves no reading at all ("Checking"), and the judged status the
+/// connect reads at once makes it Working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s9_a_fresh_connect_reads_working_never_not_answering() {
+    let t = tls();
+    let lookup = Arc::new(MapLookup::default());
+    let c = client(&t, &lookup, quick());
+    let s = seal(10, 6);
+    let (_node, target) = honest(&t, &s).await;
+    forget_key_changed(&target);
+    assert_eq!(health(&target), None, "nothing seen yet: no reading, never a fabricated one");
+    mark_key_changed(&target);
+    forget_key_changed(&target);
+    assert_eq!(health(&target), None, "the old key's reading goes with its mark");
+    c.trust_again(&target).await;
+    let h = health(&target).expect("a reading");
+    assert!(h.answers && h.reachable && !h.key_changed && h.at_ms > 0, "{h:?}");
 }
