@@ -25,17 +25,22 @@ class AudioSampleUploader {
 
     private let connection: BroadcastSocketConnection
     private let serialQueue: DispatchQueue
+    private let monitor: BroadcastMonitor
+    private let log: BroadcastLog
 
     // All mutable state below is touched ONLY on serialQueue.
     private var streamOpened = false
     private var pending: [Data] = []
     private var dataToSend: Data?
     private var byteIndex = 0
+    private var writeFailures = 0
 
     var paused = false
 
-    init(connection: BroadcastSocketConnection) {
+    init(connection: BroadcastSocketConnection, monitor: BroadcastMonitor, log: BroadcastLog) {
         self.connection = connection
+        self.monitor = monitor
+        self.log = log
         self.serialQueue = DispatchQueue(label: "com.anonlisten.hollow.broadcast.audioUploader")
         setupConnection()
     }
@@ -53,6 +58,7 @@ class AudioSampleUploader {
             guard let self = self else { return }
             if self.pending.count >= Constants.maxQueuedFrames {
                 self.pending.removeFirst()
+                self.monitor.update { $0.audioDropped += 1 }
             }
             self.pending.append(frame)
             self.pump()
@@ -85,8 +91,11 @@ class AudioSampleUploader {
         sendDataChunk()
     }
 
+    // Only while the socket has space: a write into a full socket waits for
+    // the app, and every PCM chunk ReplayKit hands over meanwhile would queue
+    // up on serialQueue past the drop-oldest bound.
     private func sendDataChunk() {
-        guard let data = dataToSend else { return }
+        guard let data = dataToSend, connection.hasSpaceAvailable else { return }
 
         var bytesLeft = data.count - byteIndex
         var length = bytesLeft > Constants.bufferMaxLength
@@ -100,14 +109,21 @@ class AudioSampleUploader {
             byteIndex += length
             bytesLeft -= length
             if bytesLeft == 0 {
+                let sent = data.count
+                monitor.update { $0.audioBytes += sent }
                 dataToSend = nil
                 byteIndex = 0
-                // Drain any backlog immediately; a failed/blocked write ends
-                // the cascade and the next hasSpaceAvailable resumes it.
+                // Drain any backlog while there is space; the next
+                // hasSpaceAvailable resumes it.
                 pump()
+            } else {
+                sendDataChunk()
             }
         } else {
-            NSLog("[HollowBroadcastAudio] writeToStream failure")
+            writeFailures += 1
+            if writeFailures <= 3 || writeFailures % 100 == 0 {
+                log.write("audio write failed (\(length), \(writeFailures) so far)")
+            }
         }
     }
 }

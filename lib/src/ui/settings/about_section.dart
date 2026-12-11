@@ -272,10 +272,13 @@ Future<String> _collectDiagnostics() async {
     buf.writeln();
   }
 
-  // The notification service extension and its heartbeat exist on iOS only.
+  // The notification and screen share extensions and the heartbeat exist on
+  // iOS only.
   if (Platform.isIOS) {
     appendFile('NSE metrics', '$container/push_diag/nse_metrics.log');
     appendFile('App active heartbeat', '$container/push_diag/app_active.txt');
+    appendFile('Screen share extension', '$container/push_diag/broadcast.log',
+        tailBytes: 128 * 1024);
   }
   appendFile('Dart push log', await pushDebugLogPath());
   appendFile('Hollow debug log', '$hollowDataDir/hollow_debug.log',

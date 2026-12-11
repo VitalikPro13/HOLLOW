@@ -501,7 +501,10 @@ HOLLOW_PLAN 1976) — the NSE still writes `push_diag/nse_metrics.log` (now
 content-free, lengths only) and the Dart side writes `push_debug.log`. Settings >
 About > Diagnostics > "Debug logs" exports them in one redacted file, with the debug
 and crash log tails (iOS, and Android since 2026-10-07, where the NSE parts are
-skipped).
+skipped), plus the screen share extension's `push_diag/broadcast.log` on iOS. Both
+extensions append with the THROWING FileHandle calls (`seekToEnd`,
+`write(contentsOf:)`) and drop a line that fails: the legacy calls raise an exception
+Swift cannot catch, so a full disk aborted the extension (Dec 11, a17-share2).
 
 ### Other iOS facts
 - UIScene lifecycle since Dec 11 (Xcode 27 needs it), with plugins still registered in

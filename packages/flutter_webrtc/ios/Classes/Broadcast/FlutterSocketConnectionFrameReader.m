@@ -8,7 +8,10 @@
 //  CFHTTPMessage parse wedged once a read held two frames) and decode on the
 //  CPU through ImageIO. The app is in the background for most of an iPhone
 //  share, and iOS refuses GPU work from background apps, which the stock
-//  CIContext decode depended on.
+//  CIContext decode depended on. Frames are stamped with their capture time
+//  (Hollow-Capture-Us, the extension's host clock, which is this process's
+//  too), so the encoder sees the capture's spacing rather than the jitter of
+//  the JPEG, socket and decode steps in between.
 //
 
 #include <mach/mach_time.h>
@@ -22,9 +25,12 @@
 #import "FlutterSocketConnection.h"
 #import "FlutterSocketConnectionFrameReader.h"
 #import "HollowBroadcastFrameParser.h"
+#import "HollowBroadcastGaps.h"
 
 static const NSUInteger kReadChunk = 256 * 1024;
 static const double kStatsEverySeconds = 5.0;
+// A capture time older than this, or ahead of now, is not trusted.
+static const int64_t kMaxCaptureAgeNs = 1000000000LL;
 
 @interface FlutterSocketConnectionFrameReader () <NSStreamDelegate>
 
@@ -35,6 +41,8 @@ static const double kStatsEverySeconds = 5.0;
 @implementation FlutterSocketConnectionFrameReader {
   mach_timebase_info_data_t _timebaseInfo;
   int64_t _startTimeStampNs;
+  int64_t _lastTimeStampNs;
+  int64_t _recentLagNs;  // capture to here, smoothed; -1 = none yet
   HollowFrameParser _parser;
   uint8_t* _readBuffer;
   CVPixelBufferPoolRef _pool;
@@ -50,6 +58,12 @@ static const double kStatsEverySeconds = 5.0;
   int _lastWidth;
   int _lastHeight;
   NSString* _extensionStats;
+  NSUInteger _windowCaptureClock;
+  double _windowLagSeconds;
+  double _windowLagMax;
+  NSUInteger _windowLagCount;
+  HollowGaps _arrivalGaps;
+  HollowGaps _stampGaps;
 }
 
 - (instancetype)initWithDelegate:(__weak id<RTCVideoCapturerDelegate>)delegate {
@@ -72,7 +86,11 @@ static const double kStatsEverySeconds = 5.0;
 
 - (void)startCaptureWithConnection:(FlutterSocketConnection*)connection {
   _startTimeStampNs = -1;
+  _lastTimeStampNs = -1;
+  _recentLagNs = -1;
   _windowStartNs = -1;
+  memset(&_arrivalGaps, 0, sizeof(_arrivalGaps));
+  memset(&_stampGaps, 0, sizeof(_stampGaps));
   hfp_free(&_parser);
   hfp_init(&_parser);
 
@@ -123,6 +141,7 @@ static const double kStatsEverySeconds = 5.0;
   if (frame->stats[0]) {
     _extensionStats = [NSString stringWithUTF8String:frame->stats];
   }
+  hg_note(&_arrivalGaps, start / 1e6);
 
   CVPixelBufferRef pixelBuffer = [self newPixelBufferFromJpeg:frame->body
                                                        length:frame->body_len
@@ -135,7 +154,8 @@ static const double kStatsEverySeconds = 5.0;
     _lastWidth = frame->width;
     _lastHeight = frame->height;
     [self didCaptureVideoFrame:pixelBuffer
-               withOrientation:(CGImagePropertyOrientation)frame->orientation];
+               withOrientation:(CGImagePropertyOrientation)frame->orientation
+                   timeStampNs:[self timeStampForCaptureUs:frame->capture_us]];
     CVPixelBufferRelease(pixelBuffer);
   } else {
     _windowFailed++;
@@ -144,22 +164,68 @@ static const double kStatsEverySeconds = 5.0;
   [self logStatsIfDue];
 }
 
+/// The frame's timestamp: its capture time when the extension sent a
+/// plausible one, else now less the usual lag (a plain "now" after a stall
+/// would run ahead of the capture clock, and the next frames would crowd at
+/// 1 ms steps behind it); never at or before the last one.
+- (int64_t)timeStampForCaptureUs:(long long)captureUs {
+  int64_t now = [self nowNs];
+  int64_t stamp = _recentLagNs >= 0 ? now - _recentLagNs : now;
+  if (captureUs >= 0) {
+    // The parser caps the value at INT64_MAX / 1000.
+    int64_t capture = (int64_t)captureUs * 1000;
+    int64_t age = now - capture;
+    if (age >= 0 && age <= kMaxCaptureAgeNs) {
+      stamp = capture;
+      _recentLagNs = _recentLagNs < 0 ? age : (_recentLagNs * 7 + age) / 8;
+      _windowCaptureClock++;
+      _windowLagSeconds += age / 1e9;
+      _windowLagMax = MAX(_windowLagMax, age / 1e9);
+      _windowLagCount++;
+    }
+  }
+  if (_lastTimeStampNs >= 0 && stamp <= _lastTimeStampNs) {
+    stamp = _lastTimeStampNs + 1000000;
+  }
+  _lastTimeStampNs = stamp;
+  hg_note(&_stampGaps, stamp / 1e6);
+  return stamp;
+}
+
 - (void)logStatsIfDue {
   int64_t now = [self nowNs];
   double span = (double)(now - _windowStartNs) / 1e9;
   if (span < kStatsEverySeconds) return;
+  [self logStatsOver:span];
+  _windowStartNs = now;
+}
+
+- (void)logStatsOver:(double)span {
+  char arrival[64], stamps[64];
+  hg_take(&_arrivalGaps, arrival, sizeof(arrival));
+  hg_take(&_stampGaps, stamps, sizeof(stamps));
   // Warning level: the app's native log sink forwards warnings and up only.
+  // gapMs = arrival here, tsGapMs = the timestamps the encoder gets, lagMs =
+  // capture to decoded (avg/max).
   RTCLogWarning(@"[HOLLOW-SCREEN] broadcast in: %.1f fps %dx%d decodeMs=%.1f kb=%lu "
-                @"failed=%lu resyncs=%lu | extension: %@",
+                @"failed=%lu resyncs=%lu capture=%lu/%lu lagMs=%.0f/%.0f gapMs=%s "
+                @"tsGapMs=%s | extension: %@",
                 _windowFrames / span, _lastWidth, _lastHeight,
                 _windowFrames ? _windowDecodeSeconds * 1000 / _windowFrames : 0.0,
                 (unsigned long)(_windowFrames ? _windowBytes / _windowFrames / 1024 : 0),
-                (unsigned long)_windowFailed, _parser.resyncs, _extensionStats ?: @"-");
-  _windowStartNs = now;
+                (unsigned long)_windowFailed, _parser.resyncs,
+                (unsigned long)_windowCaptureClock, (unsigned long)_windowFrames,
+                _windowLagCount ? _windowLagSeconds * 1000 / _windowLagCount : 0.0,
+                _windowLagMax * 1000, arrival, stamps, _extensionStats ?: @"-");
+  _extensionStats = nil;
   _windowFrames = 0;
   _windowFailed = 0;
   _windowDecodeSeconds = 0;
   _windowBytes = 0;
+  _windowCaptureClock = 0;
+  _windowLagSeconds = 0;
+  _windowLagMax = 0;
+  _windowLagCount = 0;
 }
 
 - (CVPixelBufferRef)pooledBufferWithWidth:(int)width height:(int)height CF_RETURNS_RETAINED {
@@ -235,15 +301,14 @@ static const double kStatsEverySeconds = 5.0;
 }
 
 - (void)didCaptureVideoFrame:(CVPixelBufferRef)pixelBuffer
-             withOrientation:(CGImagePropertyOrientation)orientation {
-  int64_t currentTimeStampNs = [self nowNs];
-
+             withOrientation:(CGImagePropertyOrientation)orientation
+                 timeStampNs:(int64_t)timeStampNs {
   if (_startTimeStampNs < 0) {
-    _startTimeStampNs = currentTimeStampNs;
+    _startTimeStampNs = timeStampNs;
   }
 
   RTCCVPixelBuffer* rtcPixelBuffer = [[RTCCVPixelBuffer alloc] initWithPixelBuffer:pixelBuffer];
-  int64_t frameTimeStampNs = currentTimeStampNs - _startTimeStampNs;
+  int64_t frameTimeStampNs = timeStampNs - _startTimeStampNs;
 
   RTCVideoRotation rotation;
   switch (orientation) {
@@ -275,17 +340,24 @@ static const double kStatsEverySeconds = 5.0;
 - (void)stream:(NSStream*)aStream handleEvent:(NSStreamEvent)eventCode {
   switch (eventCode) {
     case NSStreamEventOpenCompleted:
-      NSLog(@"server stream open completed");
+      RTCLogWarning(@"[HOLLOW-SCREEN] broadcast video socket open");
       break;
     case NSStreamEventHasBytesAvailable:
       [self readBytesFromStream:(NSInputStream*)aStream];
       break;
     case NSStreamEventEndEncountered:
-      NSLog(@"server stream end encountered");
+      // The extension closed its end: the broadcast ended (stopped from the
+      // status bar or Control Center) or the extension process died.
+      if (_windowStartNs >= 0) {
+        [self logStatsOver:MAX((double)([self nowNs] - _windowStartNs) / 1e9, 0.001)];
+      }
+      RTCLogWarning(@"[HOLLOW-SCREEN] broadcast video socket ended by the extension");
       [self stopCapture];
+      if (self.onEnded) self.onEnded();
       break;
     case NSStreamEventErrorOccurred:
-      NSLog(@"server stream error encountered: %@", aStream.streamError.localizedDescription);
+      RTCLogError(@"[HOLLOW-SCREEN] broadcast video socket error: %@",
+                  aStream.streamError.localizedDescription);
       break;
 
     default:

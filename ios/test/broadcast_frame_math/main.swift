@@ -1,4 +1,5 @@
-// BroadcastFrameMath.swift (the extension's pacer, output size and stats):
+// BroadcastFrameMath.swift (the extension's pacer, writer slot, output size,
+// capture time and stats):
 // mode broadcast-math-darwin of packages/flutter_webrtc/linux/test/run_native_tests.sh.
 import Foundation
 
@@ -69,13 +70,6 @@ do {
     check(gate.trailingDue(busy: false), "the re-armed timer sends it")
     check(!gate.trailingDue(busy: false), "and only once")
 }
-do {
-    var st = BroadcastStats(now: 0)
-    var asked = 0
-    _ = st.takeSummary(now: 1, every: 5, memoryMB: { asked += 1; return 1 })
-    check(asked == 0, "memory is not read before the window is due")
-}
-
 // Output size
 let mini = BroadcastFrameMath.outputSize(width: 1080, height: 2340, maxLongEdge: 1280)
 check(mini == (590, 1280), "iPhone 13 mini 1080x2340 -> \(mini)")
@@ -89,21 +83,89 @@ let odd = BroadcastFrameMath.outputSize(width: 887, height: 1921, maxLongEdge: 1
 check(odd.0 % 2 == 0 && odd.1 % 2 == 0, "sides are even -> \(odd)")
 check(BroadcastFrameMath.outputSize(width: 0, height: 10, maxLongEdge: 1280) == (0, 0), "empty input")
 
-// Stats
+// Capture time (the app stamps frames with it)
+check(BroadcastFrameMath.captureNs(ptsNs: 9_000_000_000, receivedNs: 9_020_000_000) == 9_000_000_000,
+      "a host-clock PTS 20 ms old is the capture time")
+check(BroadcastFrameMath.captureNs(ptsNs: nil, receivedNs: 7) == 7, "no PTS = the hand-over time")
+check(BroadcastFrameMath.captureNs(ptsNs: 1_000, receivedNs: 9_000_000_000) == 9_000_000_000,
+      "a PTS on another clock (seconds old) is not trusted")
+check(BroadcastFrameMath.captureNs(ptsNs: 9_100_000_000, receivedNs: 9_000_000_000) == 9_000_000_000,
+      "a PTS in the future is not trusted")
+
+// Busy: prepare stops while a message already waits (a stalled app holds
+// two messages and one frame, never a growing queue).
+check(!BroadcastFrameMath.busy(preparing: false, ready: true, queuedMessages: 0), "idle = not busy")
+check(!BroadcastFrameMath.busy(preparing: false, ready: true, queuedMessages: 1),
+      "one being written = prepare the next")
+check(BroadcastFrameMath.busy(preparing: false, ready: true, queuedMessages: 2),
+      "one written and one waiting = busy")
+check(BroadcastFrameMath.busy(preparing: true, ready: true, queuedMessages: 0), "preparing = busy")
+check(BroadcastFrameMath.busy(preparing: false, ready: false, queuedMessages: 0), "socket not open = busy")
+
+// Writer: one in flight, at most the newest waiting.
+do {
+    var w = WriterSlot<Int>()
+    let a = w.submit(1)
+    check(a.start == 1 && !a.superseded, "a free socket writes at once")
+    let b = w.submit(2)
+    check(b.start == nil && !b.superseded, "a busy socket keeps one waiting")
+    let c = w.submit(3)
+    check(c.start == nil && c.superseded && w.waiting == 3, "a newer message replaces the waiting one")
+    check(w.finish() == 3, "the waiting message is written next")
+    check(w.finish() == nil && w.current == nil, "then the socket is free")
+    check(w.submit(4).start == 4, "and writes the next at once")
+}
+
+// Gaps
+do {
+    var g = GapStats()
+    check(g.take() == "-", "no frames, no gaps")
+    for i in 0..<31 { g.note(Double(i) / 30.0) }
+    check(g.take() == "33/33/33", "steady 30 fps")
+    g.note(31.0 / 30.0)
+    check(g.take() == "33/33/33", "the series continues across windows")
+    g.note(31.0 / 30.0 + 0.1)
+    check(g.take() == "100/100/100", "a new window holds only its own gaps")
+    var q = GapStats()
+    for t in [0.0, 0.01, 0.03, 0.06, 0.1] { q.note(t) }
+    check(q.take() == "30/40/40", "percentiles round to the nearest rank")
+    var s = GapStats()
+    var t = 0.0
+    for i in 0..<20 {
+        s.note(t)
+        t += (i == 10) ? 0.1 : 1.0 / 30.0
+    }
+    let line = s.take()
+    check(line == "33/33/100", "one 100 ms stutter shows as the max: \(line)")
+}
+
+// Stats: the watchdog line
 do {
     var st = BroadcastStats(now: 0)
-    for _ in 0..<60 { st.noteReceived() }
-    for _ in 0..<25 { st.noteSent(prepareSeconds: 0.008, bytes: 100 * 1024) }
-    for _ in 0..<30 { st.notePaced() }
-    for _ in 0..<5 { st.noteBusy() }
-    st.noteTrailing(2)
+    st.videoIn = 300
+    st.audioIn = 235
+    st.audioBytes = 900 * 1024
+    for _ in 0..<150 { st.sent += 1; st.bytes += 100 * 1024; st.prepare.note(0.008) }
+    st.prepare.note(0.020)
+    st.paced = 140
+    st.busy = 5
+    st.trailing = 2
+    st.superseded = 1
+    st.write.note(0.004)
+    st.callback.note(0.0002)
+    for i in 0..<151 { st.sendGaps.note(Double(i) / 30.0) }
     st.inputSize = (1080, 2340)
     st.outputSize = (590, 1280)
-    check(st.takeSummary(now: 4.9, every: 5, memoryMB: { 20 }) == nil, "no summary before the window ends")
-    let line = st.takeSummary(now: 5, every: 5, memoryMB: { 20 }) ?? ""
-    check(line == "rk=12.0 sent=5.0 trail=2 paced=30 busy=5 failed=0 encMs=8.0 kb=100 in=1080x2340 out=590x1280 memMB=20", "summary: \(line)")
+    let line = st.takeSummary(now: 5, prepareAgeSeconds: 0.003, writeAgeSeconds: 0.012,
+                              memoryMB: { 20 })
+    check(line == "rk=60.0 au=47.0 sent=30.0 trail=2 paced=140 busy=5 sup=1 failed=0 "
+        + "prepMs=8.1/20.0 writeMs=4.0/4.0 cbMs=0.2/0.2 gapMs=33/33/33 kb=100 in=1080x2340 "
+        + "out=590x1280 pAge=3 wAge=12 auKB=900 auDrop=0 auFail=0 memMB=20", "summary: \(line)")
     check(st.windowStart == 5, "a summary starts a new window")
-    check(st.takeSummary(now: 9, every: 5, memoryMB: { 20 }) == nil, "new window waits again")
+    let idle = st.takeSummary(now: 10, prepareAgeSeconds: 0, writeAgeSeconds: 0,
+                              memoryMB: { 20 })
+    check(idle.hasPrefix("rk=0.0 au=0.0 sent=0.0 ") && idle.contains("prepMs=- ")
+        && idle.contains("in=1080x2340"), "a stalled window still reports, sizes kept: \(idle)")
 }
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")

@@ -486,12 +486,18 @@ class NotificationService: UNNotificationServiceExtension {
       }
     }
 
+    // The throwing FileHandle calls: the legacy seekToEndOfFile/write raise
+    // an exception Swift cannot catch on a write error (a full disk), which
+    // would abort the push. A failed line is dropped.
+    guard let data = line.data(using: .utf8) else { return }
     if let h = try? FileHandle(forWritingTo: url) {
-      h.seekToEndOfFile()
-      h.write(line.data(using: .utf8)!)
-      try? h.close()
+      defer { try? h.close() }
+      do {
+        try h.seekToEnd()
+        try h.write(contentsOf: data)
+      } catch {}
     } else {
-      try? line.data(using: .utf8)?.write(to: url)
+      try? data.write(to: url)
     }
   }
 

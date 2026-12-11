@@ -14,6 +14,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface FlutterSocketConnectionFrameReader : RTCVideoCapturer
 
+// Hollow fork: the extension closed its end (network thread).
+@property(nonatomic, copy, nullable) void (^onEnded)(void);
+
 - (instancetype)initWithDelegate:(__weak id<RTCVideoCapturerDelegate>)delegate;
 - (void)startCaptureWithConnection:(nonnull FlutterSocketConnection*)connection;
 - (void)stopCapture;

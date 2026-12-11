@@ -61,8 +61,6 @@ class BroadcastSocketConnection: NSObject {
         guard connectSocket() else { return false }
 
         setupStreams()
-        inputStream?.open()
-        outputStream?.open()
         return true
     }
 
@@ -77,6 +75,14 @@ class BroadcastSocketConnection: NSObject {
 
         inputStream = nil
         outputStream = nil
+    }
+
+    /// Whether a write would go through now. A write into a full socket
+    /// does not come back short: it waits for the reader, so the caller
+    /// writes only while this holds and otherwise waits for
+    /// streamHasSpaceAvailable.
+    var hasSpaceAvailable: Bool {
+        return outputStream?.hasSpaceAvailable ?? false
     }
 
     func writeToStream(buffer: UnsafePointer<UInt8>, maxLength length: Int) -> Int {
@@ -170,8 +176,14 @@ private extension BroadcastSocketConnection {
         shouldKeepRunning = true
         networkQueue = DispatchQueue.global(qos: .userInitiated)
         networkQueue?.async { [weak self] in
+            // Open only once scheduled, on this thread: opened from the
+            // caller's thread while this block was still scheduling them, a
+            // stream's .openCompleted was lost now and then, and its
+            // uploader never wrote a byte (a whole share without audio).
             self?.inputStream?.schedule(in: .current, forMode: .common)
             self?.outputStream?.schedule(in: .current, forMode: .common)
+            self?.inputStream?.open()
+            self?.outputStream?.open()
             var isRunning = false
             repeat {
                 isRunning = self?.shouldKeepRunning ?? false

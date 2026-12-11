@@ -5,6 +5,11 @@
 // body, extracted from FlutterWebRTCPlugin.m by run_native_tests.sh
 // (log-sink-severity-darwin), into a stub with the plugin's field and
 // postEvent. Links the WebRTC-SDK pod's macOS slice; iOS runs the same body.
+// Also the initialize handler's severity step (initializeLogSeverity: and
+// str2LogSeverity:): Dart's WebRTC.invokeMethod sends initialize with the
+// listener's severity, "none" unless someone set a logger, ahead of the first
+// call, and it must not silence the sink setLogSeverity started (a17-share2:
+// no native line reached an iPhone's log since the F1 fix).
 #import <Foundation/Foundation.h>
 #import <WebRTC/RTCCallbackLogger.h>
 #import <WebRTC/RTCLogging.h>
@@ -23,12 +28,16 @@ static void postEvent(id sink, NSDictionary* event) {
 @interface LogSinkStub : NSObject
 @property(nonatomic, strong) id eventSink;
 - (void)initLoggerCallback:(RTCLoggingSeverity)severity;
+- (void)initializeLogSeverity:(NSString*)severityStr;
+- (RTCLoggingSeverity)str2LogSeverity:(NSString*)str;
 @end
 
 @implementation LogSinkStub {
   RTC_OBJC_TYPE(RTCCallbackLogger) * loggerCallback;
 }
 #include "init_logger_callback.inc"
+#include "initialize_log_severity.inc"
+#include "str2_log_severity.inc"
 @end
 
 static int failures = 0;
@@ -68,6 +77,18 @@ int main(void) {
     [plugin initLoggerCallback:RTCLoggingSeverityNone];
     probe();
     check(infoSeen == 0 && warningSeen == 0, @"none forwards nothing");
+
+    LogSinkStub* app = [LogSinkStub new];
+    [app initLoggerCallback:RTCLoggingSeverityWarning];
+    [app initializeLogSeverity:@"none"];
+    probe();
+    check(warningSeen == 1, @"initialize with none keeps the warning sink");
+    [app initializeLogSeverity:nil];
+    probe();
+    check(warningSeen == 1, @"initialize without a severity keeps it");
+    [app initializeLogSeverity:@"info"];
+    probe();
+    check(infoSeen == 1 && warningSeen == 1, @"initialize with a real severity applies it");
   }
   printf(failures ? "%d FAILED\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;

@@ -8,7 +8,8 @@
 //
 //  Wire format (unchanged from the stock extension): a serialized HTTP/1.1
 //  200 response per frame, Content-Length + Buffer-Width/Height/Orientation
-//  headers, JPEG body; Hollow adds an optional Hollow-Stats header.
+//  headers, JPEG body; Hollow adds optional Hollow-Stats and Hollow-Capture-Us
+//  (the capture time on the host clock, microseconds) headers.
 //
 //  The stock reader parsed through CFHTTPMessage, which wedges for good once
 //  one read carries bytes of the next message (its first read was 10 KB, so a
@@ -27,7 +28,8 @@
 #define HFP_MAX_HEADER 16384
 #define HFP_MAX_BODY (32u * 1024u * 1024u)
 #define HFP_MAX_SIDE 8192
-#define HFP_STATS_LEN 256
+#define HFP_STATS_LEN 512
+#define HFP_MAX_CAPTURE_US 9223372036854775LL  // INT64_MAX / 1000
 
 typedef struct {
   uint8_t* buf;
@@ -44,6 +46,7 @@ typedef struct {
   int height;
   int orientation;
   char stats[HFP_STATS_LEN];  // Hollow-Stats value, "" when absent
+  long long capture_us;       // Hollow-Capture-Us, -1 when absent or malformed
 } HollowFrame;
 
 static inline void hfp_init(HollowFrameParser* p) {
@@ -109,15 +112,21 @@ static inline int hfp_name_is(const uint8_t* line, size_t name_len, const char* 
   return 1;
 }
 
-/// Strict decimal in [lo, hi]; -1 when it is anything else.
-static inline long long hfp_number(const uint8_t* v, size_t n, long long lo, long long hi) {
-  if (n == 0 || n > 10) return -1;
+/// Strict decimal of at most [digits] digits in [lo, hi]; -1 when it is
+/// anything else.
+static inline long long hfp_number_n(const uint8_t* v, size_t n, size_t digits, long long lo,
+                                     long long hi) {
+  if (n == 0 || n > digits) return -1;
   long long x = 0;
   for (size_t i = 0; i < n; i++) {
     if (v[i] < '0' || v[i] > '9') return -1;
     x = x * 10 + (v[i] - '0');
   }
   return (x < lo || x > hi) ? -1 : x;
+}
+
+static inline long long hfp_number(const uint8_t* v, size_t n, long long lo, long long hi) {
+  return hfp_number_n(v, n, 10, lo, hi);
 }
 
 /// 1 = a whole frame is in [out]; 0 = more bytes needed. A malformed header
@@ -153,6 +162,7 @@ static inline int hfp_next(HollowFrameParser* p, HollowFrame* out) {
 
     long long content_length = -1, width = -1, height = -1, orientation = 0;
     memset(out, 0, sizeof(*out));
+    out->capture_us = -1;
     size_t pos = 0;
     while (pos < header_end - 2 && p->buf[pos] != '\n') pos++;
     pos++;  // past the status line
@@ -176,6 +186,9 @@ static inline int hfp_next(HollowFrameParser* p, HollowFrame* out) {
           height = hfp_number(v, vn, 1, HFP_MAX_SIDE);
         } else if (hfp_name_is(line, colon, "Buffer-Orientation")) {
           orientation = hfp_number(v, vn, 0, 8);
+        } else if (hfp_name_is(line, colon, "Hollow-Capture-Us")) {
+          // At most INT64_MAX / 1000: the reader turns it into nanoseconds.
+          out->capture_us = hfp_number_n(v, vn, 18, 0, HFP_MAX_CAPTURE_US);
         } else if (hfp_name_is(line, colon, "Hollow-Stats")) {
           size_t c = vn < HFP_STATS_LEN - 1 ? vn : HFP_STATS_LEN - 1;
           for (size_t i = 0; i < c; i++) {

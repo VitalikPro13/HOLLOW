@@ -613,6 +613,15 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
   }];
 }
 
+// Hollow fork: every Dart call runs initialize first with the listener's
+// severity, "none" unless someone set a logger; "none" there must not stop
+// the sink setLogSeverity started, or no native line reaches the log after
+// the first call (as common/cpp does). Pinned by log-sink-severity-darwin.
+-(void) initializeLogSeverity:(NSString*)severityStr {
+  if (severityStr.length == 0 || [@"none" isEqualToString:severityStr]) return;
+  [self initLoggerCallback:[self str2LogSeverity:severityStr]];
+}
+
 -(RTCLoggingSeverity)str2LogSeverity:(NSString*)str {
   if ([@"verbose" isEqualToString:str]) {
     return RTCLoggingSeverityVerbose;
@@ -630,10 +639,7 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 }
 
 - (void)initialize:(NSArray*)networkIgnoreMask
-    bypassVoiceProcessing:(BOOL)bypassVoiceProcessing
-                 severity:(RTCLoggingSeverity)severity {
-    // RTCSetMinDebugLogLevel(severity);
-    [self initLoggerCallback:severity];
+    bypassVoiceProcessing:(BOOL)bypassVoiceProcessing {
 
     if (!_peerConnectionFactory) {
         VideoDecoderFactory* decoderFactory = [[VideoDecoderFactory alloc] init];
@@ -738,14 +744,10 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     if (options[@"networkIgnoreMask"] != nil) {
       networkIgnoreMask = ((NSArray*)options[@"networkIgnoreMask"]);
     }
-    RTCLoggingSeverity severity = RTCLoggingSeverityNone;
-    if (options[@"logSeverity"] != nil) {
-      NSString* severityStr = ((NSString*)options[@"logSeverity"]);
-      severity = [self str2LogSeverity:severityStr];
-    }
+    id severityStr = options[@"logSeverity"];
+    [self initializeLogSeverity:[severityStr isKindOfClass:[NSString class]] ? severityStr : nil];
 
-    [self initialize:networkIgnoreMask bypassVoiceProcessing:enableBypassVoiceProcessing
-                     severity:severity];
+    [self initialize:networkIgnoreMask bypassVoiceProcessing:enableBypassVoiceProcessing];
     result(@"");
   } else if ([@"createPeerConnection" isEqualToString:call.method]) {
     NSDictionary* argsMap = call.arguments;

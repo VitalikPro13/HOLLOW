@@ -55,6 +55,16 @@ NSArray<RTCDesktopSource*>* _captureSources;
     broadcastCapturer.onAudioData = ^(NSData* pcm) {
       [weakSelf hollowForwardScreenShareAudioPcm:pcm];
     };
+    // A broadcast that ends outside Hollow (the status bar, Control Center,
+    // the extension dying) ends the share like the Stop button: Dart marks
+    // the track ended and the share pollers stop it, as for a closed window
+    // on desktop. Without it watchers kept the last frame for good.
+    broadcastCapturer.onEnded = ^{
+      FlutterWebRTCPlugin* plugin = weakSelf;
+      if (plugin.eventSink) {
+        postEvent(plugin.eventSink, @{@"event" : @"desktopCaptureEnded", @"trackId" : trackUUID});
+      }
+    };
     screenCapturer = broadcastCapturer;
   } else {
     screenCapturer = [[FlutterRPScreenRecorder alloc] initWithDelegate:[videoProcessingAdapter source]];

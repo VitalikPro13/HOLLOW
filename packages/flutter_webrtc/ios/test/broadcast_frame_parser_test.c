@@ -4,6 +4,7 @@
 // packages/flutter_webrtc/linux/test/run_native_tests.sh (ASan + UBSan).
 #include <stdio.h>
 #include "HollowBroadcastFrameParser.h"
+#include "HollowBroadcastGaps.h"
 
 static int failures = 0;
 #define CHECK(c, what)                                   \
@@ -133,7 +134,76 @@ int main(void) {
     CHECK(hfp_next(&p, &f) == 0, "partial body waits");
     hfp_append(&p, (const uint8_t*)a + al - 3, 3);
     CHECK(hfp_next(&p, &f) == 1, "completed body parses");
+    CHECK(f.capture_us == -1, "no capture header = -1");
     hfp_free(&p);
+  }
+
+  // Capture time: a host-clock value past 10 digits reads whole; a broken
+  // one is ignored without dropping the frame; a long stats line survives.
+  {
+    char long_stats[400];
+    memset(long_stats, 'x', sizeof(long_stats) - 1);
+    long_stats[sizeof(long_stats) - 1] = 0;
+    const char* heads[] = {"Hollow-Capture-Us: 123456789012345\r\n", "Hollow-Capture-Us: 12a\r\n",
+                           "Hollow-Capture-Us: 1234567890123456789\r\n",
+                           "Hollow-Capture-Us: 9223372036854775\r\n",
+                           "Hollow-Capture-Us: 9223372036854776\r\n"};
+    const long long want[] = {123456789012345LL, -1, -1, 9223372036854775LL, -1};
+    const char* what[] = {"capture time read whole", "malformed capture time = -1",
+                          "19 digits refused (= -1)", "INT64_MAX / 1000 accepted",
+                          "one past INT64_MAX / 1000 refused (the reader's * 1000 would overflow)"};
+    for (int i = 0; i < 5; i++) {
+      char m[1024];
+      int n = snprintf(m, sizeof(m),
+                       "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nBuffer-Width: 2\r\n"
+                       "Buffer-Height: 2\r\n%sHollow-Stats: %s\r\n\r\nZ",
+                       heads[i], long_stats);
+      HollowFrameParser p;
+      hfp_init(&p);
+      hfp_append(&p, (const uint8_t*)m, (size_t)n);
+      HollowFrame f;
+      CHECK(hfp_next(&p, &f) == 1, "a frame with a capture header parses");
+      CHECK(f.capture_us == want[i], what[i]);
+      if (f.capture_us >= 0) {
+        int64_t ns = (int64_t)f.capture_us * 1000;  // the reader's conversion, under UBSan
+        CHECK(ns / 1000 == f.capture_us, "nanoseconds fit int64");
+      }
+      CHECK(strlen(f.stats) == sizeof(long_stats) - 1, "a 399-byte stats line is kept whole");
+      hfp_free(&p);
+    }
+  }
+
+  // Gaps (HollowBroadcastGaps.h): the app's twin of the extension's GapStats.
+  {
+    HollowGaps g = {0};
+    char out[64];
+    hg_take(&g, out, sizeof(out));
+    CHECK(strcmp(out, "-") == 0, "gaps: none = -");
+    for (int i = 0; i < 31; i++) hg_note(&g, i * 1000.0 / 30.0);
+    hg_take(&g, out, sizeof(out));
+    CHECK(strcmp(out, "33/33/33") == 0, "gaps: steady 30 fps");
+    hg_note(&g, 31 * 1000.0 / 30.0);
+    hg_take(&g, out, sizeof(out));
+    CHECK(strcmp(out, "33/33/33") == 0, "gaps: the series continues across windows");
+    hg_note(&g, 31 * 1000.0 / 30.0 + 100.0);
+    hg_take(&g, out, sizeof(out));
+    CHECK(strcmp(out, "100/100/100") == 0, "gaps: a new window holds only its own gaps");
+    HollowGaps q = {0};
+    const double at[] = {0, 10, 30, 60, 100};
+    for (int i = 0; i < 5; i++) hg_note(&q, at[i]);
+    hg_take(&q, out, sizeof(out));
+    CHECK(strcmp(out, "30/40/40") == 0, "gaps: percentiles round to the nearest rank");
+    HollowGaps s = {0};
+    double t = 0;
+    for (int i = 0; i < 20; i++) {
+      hg_note(&s, t);
+      t += (i == 10) ? 100.0 : 1000.0 / 30.0;
+    }
+    hg_take(&s, out, sizeof(out));
+    CHECK(strcmp(out, "33/33/100") == 0, "gaps: one 100 ms stutter shows as the max");
+    HollowGaps full = {0};
+    for (int i = 0; i < HG_CAPACITY + 50; i++) hg_note(&full, i * 10.0);
+    CHECK(full.count == HG_CAPACITY, "gaps: bounded per window");
   }
 
   printf(failures ? "%d FAILED\n" : "ALL PASS\n", failures);

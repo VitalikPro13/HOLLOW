@@ -49,6 +49,10 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var uploader: SampleUploader?
     private var audioUploader: AudioSampleUploader?
     private let audioConverter = BroadcastAudioConverter()
+    private let log = BroadcastLog(appGroup: Constants.appGroupIdentifier)
+    private lazy var monitor = BroadcastMonitor(log: log)
+    // ReplayKit's audio callback only.
+    private var loggedAudioQueue = false
 
     private func socketFilePath(_ name: String) -> String {
         let sharedContainer = FileManager.default.containerURL(
@@ -63,35 +67,42 @@ class SampleHandler: RPBroadcastSampleHandler {
             sendBufferBytes: Constants.videoSendBuffer) {
             videoConnection = connection
             setupVideoConnection()
-            uploader = SampleUploader(connection: connection)
+            uploader = SampleUploader(connection: connection, monitor: monitor, log: log)
         }
         if let connection = BroadcastSocketConnection(
             filePath: socketFilePath(Constants.audioSocketFileName)) {
             audioConnection = connection
-            audioUploader = AudioSampleUploader(connection: connection)
+            connection.didClose = { [weak self] error in
+                self?.log.write("audio socket closed (\(String(describing: error)))")
+            }
+            audioUploader = AudioSampleUploader(connection: connection, monitor: monitor, log: log)
         }
-        NSLog("[HollowBroadcast] SampleHandler init")
+        log.write("init video=\(videoConnection != nil) audio=\(audioConnection != nil)")
     }
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        NSLog("[HollowBroadcast] broadcast started")
+        log.write("broadcast started")
+        monitor.start()
         openConnection(videoConnection, label: "video")
         openConnection(audioConnection, label: "audio")
     }
 
     override func broadcastPaused() {
         // Screen locked or user paused: keep the sockets, just stop sending.
+        log.write("broadcast paused")
         uploader?.paused = true
         audioUploader?.paused = true
     }
 
     override func broadcastResumed() {
+        log.write("broadcast resumed")
         uploader?.paused = false
         audioUploader?.paused = false
     }
 
     override func broadcastFinished() {
-        NSLog("[HollowBroadcast] broadcast finished")
+        log.write("broadcast finished")
+        monitor.stop()
         videoConnection?.close()
         audioConnection?.close()
     }
@@ -102,9 +113,16 @@ class SampleHandler: RPBroadcastSampleHandler {
         case .video:
             uploader?.send(videoSample: sampleBuffer)
         case .audioApp:
-            if let audioUploader = audioUploader,
-               let pcm = audioConverter.convertTo48kStereoS16(sampleBuffer) {
+            if !loggedAudioQueue {
+                loggedAudioQueue = true
+                log.write("first app audio sample on \(BroadcastQueues.current())")
+            }
+            guard let audioUploader = audioUploader else { return }
+            if let pcm = audioConverter.convertTo48kStereoS16(sampleBuffer) {
+                monitor.update { $0.audioIn += 1 }
                 audioUploader.send(audioPcm: pcm)
+            } else {
+                monitor.update { $0.audioIn += 1; $0.audioFailed += 1 }
             }
         case .audioMic:
             // Mic rides the voice call, never the share (talk over the audio).
@@ -116,7 +134,7 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     private func setupVideoConnection() {
         videoConnection?.didClose = { [weak self] error in
-            NSLog("[HollowBroadcast] video connection closed (\(String(describing: error)))")
+            self?.log.write("video socket closed (\(String(describing: error)))")
             if let error = error {
                 self?.finishBroadcastWithError(error)
             } else {
@@ -140,9 +158,11 @@ class SampleHandler: RPBroadcastSampleHandler {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(100),
                        leeway: .milliseconds(500))
-        timer.setEventHandler { [weak connection] in
+        var attempts = 0
+        timer.setEventHandler { [weak connection, weak self] in
+            attempts += 1
             guard connection?.open() == true else { return }
-            NSLog("[HollowBroadcast] \(label) socket connected")
+            self?.log.write("\(label) socket connected after \(attempts) attempt(s)")
             timer.cancel()
         }
         timer.resume()

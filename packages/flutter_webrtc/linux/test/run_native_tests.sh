@@ -69,11 +69,21 @@
 #                (ios/Classes/Broadcast/HollowBroadcastFrameParser.h) keeps a
 #                second frame that shares a read, skips junk, refuses bounds.
 #   broadcast-math-darwin  the iPhone broadcast extension's frame pacer (30 fps
-#                by presentation time), output size and stats header
-#                (ios/BroadcastExtension/BroadcastFrameMath.swift in the app).
+#                by presentation time), writer slot, output size, capture
+#                time and stats line (ios/BroadcastExtension/
+#                BroadcastFrameMath.swift in the app).
+#   broadcast-socket-darwin  the extension's socket client reports every
+#                connection open (streams opened only once scheduled;
+#                SOCKET_SRC points at another copy), and never writes into
+#                a full socket (a blocked write froze the write queue).
+#   broadcast-log-darwin  the extension's diagnostics file: a refused write
+#                (full disk) drops the line, never aborts; no identity or a
+#                wipe pending = nothing written (LOG_SRC = another copy).
 #   log-sink-severity-darwin  the darwin plugin's native log sink forwards
-#                only the severity Dart asked for (the real initLoggerCallback
-#                body from FlutterWebRTCPlugin.m in a stub; WebRTC pod, macOS).
+#                only the severity Dart asked for, and initialize's default
+#                "none" never silences it (the real initLoggerCallback,
+#                initializeLogSeverity and str2LogSeverity bodies from
+#                FlutterWebRTCPlugin.m in a stub; WebRTC pod, macOS).
 # No argument runs MODES, or every mode. Extra compiler flags (e.g.
 # -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR, LINUX_DIR
 # and LIBWEBRTC_INCLUDE point at another copy of the sources under test. ASan
@@ -90,7 +100,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux dfn-swap dfn-swap-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin log-sink-severity-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux dfn-swap dfn-swap-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -338,8 +348,14 @@ log_sink_severity_darwin() {
   dir="$(mktemp -d)"
   awk '/^-\(void\) initLoggerCallback:/{on=1} on{print} on&&/^}/{exit}' \
     "${PLUGIN_SRC:-$plugin/common/darwin/Classes/FlutterWebRTCPlugin.m}" > "$dir/init_logger_callback.inc"
-  if ! grep -q 'start:' "$dir/init_logger_callback.inc"; then
-    echo "  FAIL initLoggerCallback not found in the plugin"; return 1
+  awk '/^-\(void\) initializeLogSeverity:/{on=1} on{print} on&&/^}/{exit}' \
+    "${PLUGIN_SRC:-$plugin/common/darwin/Classes/FlutterWebRTCPlugin.m}" > "$dir/initialize_log_severity.inc"
+  awk '/^-\(RTCLoggingSeverity\)str2LogSeverity:/{on=1} on{print} on&&/^}/{exit}' \
+    "${PLUGIN_SRC:-$plugin/common/darwin/Classes/FlutterWebRTCPlugin.m}" > "$dir/str2_log_severity.inc"
+  if ! grep -q 'start:' "$dir/init_logger_callback.inc" ||
+     ! grep -q 'initLoggerCallback' "$dir/initialize_log_severity.inc" ||
+     ! grep -q 'RTCLoggingSeverityNone' "$dir/str2_log_severity.inc"; then
+    echo "  FAIL initLoggerCallback, initializeLogSeverity or str2LogSeverity not found in the plugin"; return 1
   fi
   clang -fobjc-arc -g -F"$fw" -I"$dir" -framework WebRTC -framework Foundation -Wl,-rpath,"$fw" \
     "$plugin/macos/test/log_sink_severity_test.m" -o "$dir/log_sink_severity" &&
@@ -353,6 +369,25 @@ broadcast_parser_darwin() {
   clang -Wall -Wextra -g -fsanitize=address,undefined -I"$plugin/ios/Classes/Broadcast" \
     "$plugin/ios/test/broadcast_frame_parser_test.c" -o "$dir/broadcast_parser" &&
     "$dir/broadcast_parser"
+}
+
+broadcast_socket_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local dir
+  dir="$(mktemp -d)"
+  swiftc "${SOCKET_SRC:-$repo/ios/BroadcastExtension/BroadcastSocketConnection.swift}" \
+    "$repo/ios/test/broadcast_socket/main.swift" -o "$dir/broadcast_socket" &&
+    "$dir/broadcast_socket" 2>/dev/null
+}
+
+broadcast_log_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local dir
+  dir="$(mktemp -d)"
+  swiftc "${LOG_SRC:-$repo/ios/BroadcastExtension/BroadcastLog.swift}" \
+    "$repo/ios/BroadcastExtension/BroadcastFrameMath.swift" \
+    "$repo/ios/test/broadcast_log/main.swift" -o "$dir/broadcast_log" &&
+    "$dir/broadcast_log" 2>/dev/null
 }
 
 broadcast_math_darwin() {
@@ -460,6 +495,14 @@ for mode in $modes; do
       ;;
     broadcast-math-darwin)
       if ! broadcast_math_darwin; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    broadcast-socket-darwin)
+      if ! broadcast_socket_darwin; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    broadcast-log-darwin)
+      if ! broadcast_log_darwin; then echo "FAILED: $mode"; status=1; fi
       continue
       ;;
     lifetime|renderer|firstframe|vector|string) binary=registrar_asan ;;
