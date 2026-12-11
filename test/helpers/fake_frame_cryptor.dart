@@ -5,6 +5,20 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 /// The native side of SFrame, recording every call in order.
 class FakeFrameCryptorFactory implements FrameCryptorFactory {
+  /// Made inside a test, it fails that test if native would have crashed.
+  FakeFrameCryptorFactory() {
+    try {
+      addTearDown(() {
+        if (nativeTrackRule) {
+          expect(nativeCrashes, isEmpty,
+              reason: 'native crashes on a cryptor without a track');
+        }
+      });
+    } on StateError {
+      // Made outside a test body (setUpAll, a helper at load).
+    }
+  }
+
   final calls = <String>[];
   final keys = FakeKeyProvider();
   KeyProviderOptions? options;
@@ -24,10 +38,10 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
 
   /// Native reads the track's kind to make a cryptor and crashes the app on
   /// a sender or receiver without a track (`rtc_frame_cryptor_impl.cc`). With
-  /// [nativeTrackRule] (for rigs whose fakes carry tracks) the fake records
-  /// each such attempt in [nativeCrashes] and throws; a test must find it
-  /// empty, since the real app does not survive one.
-  bool nativeTrackRule = false;
+  /// [nativeTrackRule] (on unless a rig turns it off) the fake records each
+  /// such attempt in [nativeCrashes] and throws, and the test fails at its
+  /// end, since the real app does not survive one.
+  bool nativeTrackRule = true;
   final nativeCrashes = <String>[];
 
   /// Whether a live cryptor was made on this very sender object.
@@ -156,14 +170,38 @@ class FakeFrameCryptor extends FrameCryptor {
   }
 }
 
+/// A sender carrying a [kind] track, as one native makes cryptors on.
 class FakeRtpSender extends Fake implements RTCRtpSender {
-  FakeRtpSender([this.senderId = 'tx']);
+  FakeRtpSender([this.senderId = 'tx', String kind = 'video'])
+      : track = FakeMediaTrack('t-$senderId', kind);
+
+  /// One listed with no track, as Windows lists beside a share's own sender.
+  FakeRtpSender.trackless([this.senderId = 'tx']) : track = null;
+
   @override
   final String senderId;
+  @override
+  final MediaStreamTrack? track;
 }
 
+/// A receiver carrying a [kind] track.
 class FakeRtpReceiver extends Fake implements RTCRtpReceiver {
-  FakeRtpReceiver([this.receiverId = 'rx']);
+  FakeRtpReceiver([this.receiverId = 'rx', String kind = 'video'])
+      : track = FakeMediaTrack('t-$receiverId', kind);
+
+  /// One listed with no track.
+  FakeRtpReceiver.trackless([this.receiverId = 'rx']) : track = null;
+
   @override
   final String receiverId;
+  @override
+  final MediaStreamTrack? track;
+}
+
+class FakeMediaTrack extends Fake implements MediaStreamTrack {
+  FakeMediaTrack(this.id, this.kind);
+  @override
+  final String id;
+  @override
+  final String kind;
 }

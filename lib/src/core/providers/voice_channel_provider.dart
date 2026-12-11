@@ -5372,14 +5372,16 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
     try {
       if (isSender) {
-        final senders = await pc.getSenders();
+        final senders = cryptorTargets(await pc.getSenders(),
+            (RTCRtpSender s) => s.senderId, (RTCRtpSender s) => s.track);
         for (final sender in senders) {
           final kind = sender.track?.kind ?? 'video';
           await frameCryptor.enableForSender(
               'screen:$peerId', sender, kind: 'screen_$kind');
         }
       } else {
-        final receivers = await pc.getReceivers();
+        final receivers = cryptorTargets(await pc.getReceivers(),
+            (RTCRtpReceiver r) => r.receiverId, (RTCRtpReceiver r) => r.track);
         for (final receiver in receivers) {
           final kind = receiver.track?.kind ?? 'video';
           await frameCryptor.enableForReceiver(

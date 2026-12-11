@@ -499,6 +499,30 @@ void main() {
       _expectSealed(a, o, sealed: true);
     });
 
+    test('a media rebuild we start while its first offer is on its way: '
+        'the share is watched again, opened at both ends', () async {
+      final (a, o) = _oldPair(wire);
+      await o.share();
+      await wire.flush();
+      await a.call.watchRemoteScreenShare();
+      final held = await _holdNext(wire, to: 'alice', type: 'screen_offer');
+      await a.call.debugRebuildMediaSession();
+      // It sealed that leg before our media_restart reached it: that
+      // encryptor died with its voice session.
+      wire.queue.insert(0, held);
+      await wire.flush();
+      a.connected();
+      await wire.flush();
+      _expectSealed(o, a, sealed: true);
+      // It holds the encryptor of that fresh leg, so its next leg goes
+      // unsealed, and ours follows.
+      await a.call.stopWatchingRemoteScreenShare();
+      await wire.flush();
+      await a.call.watchRemoteScreenShare();
+      await wire.flush();
+      _expectSealed(o, a, sealed: false);
+    });
+
     test('a media rebuild that drops the decryptor of the share we watch '
         'also drops its pending re-watch', () async {
       CallNotifier.shareDecryptGrace = const Duration(milliseconds: 20);
@@ -742,7 +766,7 @@ class _NewSide extends _Peer {
   final String id;
   final _Wire wire;
   @override
-  final factory = FakeFrameCryptorFactory()..nativeTrackRule = true;
+  final factory = FakeFrameCryptorFactory();
   @override
   final legs = <_Leg>[];
   late final _Voice voice;
@@ -794,7 +818,7 @@ class _OldSide extends _Peer {
   final String peer;
   final _Wire wire;
   @override
-  final factory = FakeFrameCryptorFactory()..nativeTrackRule = true;
+  final factory = FakeFrameCryptorFactory();
   @override
   final legs = <_Leg>[];
   late Future<FrameCryptorService> fc;

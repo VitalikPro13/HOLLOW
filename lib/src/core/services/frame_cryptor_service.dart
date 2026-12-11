@@ -29,6 +29,20 @@ enum SframeBind {
   failed,
 }
 
+/// The senders or receivers in [listed] a cryptor may be made on: those with
+/// a track, one per native id. A connection may list one more than once (a
+/// cryptor sits on the object it was made on), and Windows lists a trackless
+/// sender beside a share's own. A trackless one sends nothing, and native
+/// crashes making a cryptor on it (it reads the track's kind).
+List<T> cryptorTargets<T>(List<T> listed, String Function(T) id,
+    MediaStreamTrack? Function(T) track) {
+  final seen = <String>{};
+  return [
+    for (final x in listed)
+      if (track(x) != null && seen.add(id(x))) x
+  ];
+}
+
 /// Reusable service managing SFrame encryption for WebRTC audio and video,
 /// wrapping flutter_webrtc's FrameCryptor and KeyProvider. One instance per
 /// call session or voice channel session.
