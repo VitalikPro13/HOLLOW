@@ -49,6 +49,7 @@ import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/core/providers/webrtc_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
+import 'package:hollow/src/core/services/share_sframe.dart';
 import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/dialogs/no_turn_dialog.dart';
@@ -461,6 +462,29 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// `unknown_stream` (the local attach can race the sharer's register).
   final Set<String> _selfAttachRetried = {};
 
+  /// Per peer, whether its direct share descriptions name [kShareSframeMark]:
+  /// false = a 0.15.0 build, which drops both directions of `screen:<peer>`
+  /// when it closes either leg, so we rebuild the leg it left keyless (#194).
+  final Map<String, bool> _shareMarks = {};
+
+  /// Share decryptors that started failing, by origin: one that still fails
+  /// after [shareDecryptGrace] re-watches its share.
+  final Map<String, Timer> _shareDecryptGrace = {};
+
+  /// Re-watches spent per share (at most 3 until it ends), so a share that
+  /// never opens cannot loop.
+  final Map<String, int> _shareRewatches = {};
+
+  /// How long a 0.15.0 peer gets to finish its own drop before we rebuild:
+  /// its signal handlers run un-awaited, so an offer landing first would be
+  /// keyed and then dropped again.
+  @visibleForTesting
+  static Duration oldPeerDropSettle = const Duration(seconds: 2);
+
+  /// How long a share decryptor may fail before its share is watched again.
+  @visibleForTesting
+  static Duration shareDecryptGrace = const Duration(seconds: 4);
+
   /// Cached SFrame keys from MLS epoch changes, applied when the service is
   /// (re)created. channelId == null is the server-wide group key; a non-null one
   /// is a restricted channel's MLS SUBGROUP key and applies ONLY to that voice
@@ -697,6 +721,23 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   RTCVideoRenderer? getScreenShareRenderer(String peerId) =>
       _incomingScreenShares[peerId]?.remoteRenderer;
+
+  /// Video frames decoded so far on the leg bringing [originPeer]'s share,
+  /// null without one. The fleet probe reads it twice to tell a live share
+  /// from a frozen one, which no screenshot shows (#194).
+  Future<int?> incomingShareFramesDecoded(String originPeer) async {
+    final pc = _incomingScreenShares[originPeer]?.pc;
+    if (pc == null) return null;
+    try {
+      for (final r in await pc.getStats()) {
+        final kind = r.values['kind'] ?? r.values['mediaType'];
+        if (r.type == 'inbound-rtp' && kind == 'video') {
+          return (r.values['framesDecoded'] as num?)?.toInt();
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
 
   /// The local screen share self-preview renderer, tied to the capture stream
   /// so it works even when alone in the channel.
@@ -1990,7 +2031,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         }
         branch.ingest = null;
         await svc?.close();
-        await _dropShareCryptors(branch.forwarderId);
+        await _dropShareSenders(branch.forwarderId);
         await _ensureIngestLeg(branch);
       }
       if (_screenShareAudio && !_shareSuperseded(session)) {
@@ -2311,7 +2352,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
       _outgoingScreenShares.clear();
       for (final peerId in sharePeers) {
-        await _dropShareCryptors(peerId);
+        await _dropShareSenders(peerId);
       }
 
       await _disarmVoiceRedirect();
@@ -2350,6 +2391,13 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         focusedScreenSharePeerId: clearFocus ? null : newFocus,
         clearFocusedSharer: clearFocus,
       );
+      // A 0.15.0 sharer reads our share ending as us leaving and tears down
+      // its leg to us: watch it again now, not once that leg times out.
+      for (final origin in state.watchingScreenShares.toList()) {
+        if (_shareMarks[origin] == false && _watchesDirect(origin)) {
+          _rewatchShare(origin);
+        }
+      }
     } finally {
       _stoppingScreenShare = false;
     }
@@ -2491,7 +2539,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           'slot (its re-watch will re-offer)');
       _outgoingScreenShares.remove(peerId);
       unawaited(service.close());
-      unawaited(_dropShareCryptors(peerId));
+      unawaited(_dropShareSenders(peerId));
     };
 
     // Close any prior outgoing service before overwriting the map entry, or
@@ -2499,7 +2547,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     final priorOutgoing = _outgoingScreenShares.remove(peerId);
     if (priorOutgoing != null) {
       await priorOutgoing.close();
-      await _dropShareCryptors(peerId);
+      await _dropShareSenders(peerId);
     }
     _outgoingScreenShares[peerId] = service;
 
@@ -2547,7 +2595,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         peerId: peerId,
         signalType: 'screen_offer',
         payload: jsonEncode({
-          'sdp': sdp,
+          'sdp': markShareSframe(sdp),
           'origin': ?origin,
         }),
       );
@@ -2556,7 +2604,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       // A half-built service left in the map leaks its thread-set.
       debugPrint('[HOLLOW-VC] _sendScreenShareToPeer($peerId) failed: $e');
       await _outgoingScreenShares.remove(peerId)?.close();
-      await _dropShareCryptors(peerId);
+      await _dropShareSenders(peerId);
       rethrow;
     }
   }
@@ -2588,6 +2636,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       return;
     }
 
+    if (peerId == originPeer) _shareMarks[peerId] = sdpMarksShareSframe(sdp);
+
     // A direct offer supersedes any forwarder assignment for this origin.
     final staleAssignment = _screenAssignments.remove(originPeer);
     if (staleAssignment != null) {
@@ -2611,7 +2661,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       peerId: peerId,
       signalType: 'screen_answer',
       payload: jsonEncode({
-        'sdp': answerSdp,
+        'sdp': markShareSframe(answerSdp),
         'origin': ?rawOrigin,
       }),
     );
@@ -2656,7 +2706,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     final priorIncoming = _incomingScreenShares.remove(originPeer);
     if (priorIncoming != null) {
       await priorIncoming.close();
-      await _dropShareCryptors(originPeer);
+      await _dropShareReceivers(originPeer);
     }
 
     final service = ScreenShareService(
@@ -2758,6 +2808,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     debugPrint('[HOLLOW-VC] Received screen answer from $peerId');
     final service = _outgoingScreenShares[peerId];
     if (service != null) {
+      _shareMarks[peerId] = sdpMarksShareSframe(sdp);
       await service.handleAnswer(sdp);
     }
   }
@@ -2821,16 +2872,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       final watching = state.watchingScreenShares.contains(peerId)
           ? ({...state.watchingScreenShares}..remove(peerId))
           : state.watchingScreenShares;
-      _cleanupPeerScreenShare(peerId);
+      unawaited(_endWatchOfShare(peerId));
       // If the leaving sharer was focused, switch to another WATCHED share.
       if (state.focusedScreenSharePeerId == peerId) {
-        final localPeerId = ref.read(identityProvider).peerId ?? '';
-        final nextFocus = state.isScreenSharing
-            ? localPeerId
-            : sharing.entries
-                .where((e) => e.value && watching.contains(e.key))
-                .map((e) => e.key)
-                .firstOrNull;
+        final nextFocus = _nextShareFocus(sharing, watching);
         state = state.copyWith(
           peerScreenSharing: sharing,
           peerScreenShareLabels: labels,
@@ -3007,8 +3052,13 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       final outgoing = _outgoingScreenShares.remove(peerId);
       if (outgoing != null) {
         await outgoing.close();
-        await _dropShareCryptors(peerId);
+        await _dropShareSenders(peerId);
         debugPrint('[HOLLOW-VC] Stopped sending share to $peerId (viewer opted out)');
+      }
+      // A 0.15.0 viewer drops `screen:<us>` both ways as it unwatches, the
+      // encryptor of ITS share to us included: watch that share again.
+      if (_shareMarks[peerId] == false && _watchesDirect(peerId)) {
+        _rewatchShare(peerId);
       }
     }
   }
@@ -3378,7 +3428,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           'there (sharer down to one upload copy)');
       fed.ingest = null;
       await ours.close();
-      await _dropShareCryptors(forwarderId);
+      await _dropShareSenders(forwarderId);
     }
   }
 
@@ -3446,7 +3496,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       final direct = _outgoingScreenShares.remove(forwarderPeerId);
       if (direct != null) {
         await direct.close();
-        await _dropShareCryptors(forwarderPeerId);
+        await _dropShareSenders(forwarderPeerId);
         // CRYPTOR COLLISION: the ingest leg's sender cryptor is keyed
         // 'screen:<forwarderId>', the SAME (participant, kind) as the direct PC
         // just closed. enableForSender is idempotent per key, so re-enable NOW,
@@ -3628,7 +3678,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       _vcLog('[HOLLOW-VC] Ingest leg setup failed: $e');
       branch.ingest = null;
       await service.close();
-      await _dropShareCryptors(branch.forwarderId);
+      await _dropShareSenders(branch.forwarderId);
     }
   }
 
@@ -3645,7 +3695,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           '${capW}x$capH');
       branch.ingest = null;
       await svc.close();
-      await _dropShareCryptors(branch.forwarderId);
+      await _dropShareSenders(branch.forwarderId);
     }
     await _ensureIngestLeg(branch);
   }
@@ -3734,7 +3784,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         debugPrint('[HOLLOW-VC] ingest leg to ${branch.forwarderId} '
             'failed to close: $e');
       }
-      await _dropShareCryptors(branch.forwarderId);
+      await _dropShareSenders(branch.forwarderId);
     }
     final origin = _myShareOrigin();
     if (unregister && origin != null) {
@@ -3938,7 +3988,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     ref.read(vcShareRouteProvider.notifier).setFor(originPeer, null);
     if (prevService != null) {
       await prevService.close();
-      await _dropShareCryptors(originPeer);
+      await _dropShareReceivers(originPeer);
     }
     if (!isSelf) {
       // Our OWN fwd room is joined by the embedded engine's bridge.
@@ -4465,10 +4515,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// share (the badge stays — the peer is still sharing to others).
   Future<void> stopWatchingScreenShare(String peerId) async {
     if (!state.watchingScreenShares.contains(peerId)) return;
+    // A 0.15.0 sharer drops `screen:<us>` both ways on our unwatch, its
+    // decryptor of OUR share included.
+    final keyless = _shareMarks[peerId] == false && _watchesDirect(peerId);
     _watchConnectTimers.remove(peerId)?.cancel();
     _routeReprobeTimers.remove(peerId)?.cancel();
     _lastRouteHintSent.remove(peerId);
-    _earlyScreenIce.remove('incoming:$peerId');
 
     final watching = {...state.watchingScreenShares}..remove(peerId);
 
@@ -4496,40 +4548,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       );
     }
 
-    final incoming = _incomingScreenShares.remove(peerId);
-    _incomingShareOrigins.remove(peerId);
-    ref.read(vcShareRouteProvider.notifier).setFor(peerId, null);
-    if (incoming != null) {
-      await incoming.close();
-      await _dropShareCryptors(peerId);
-    }
-
-    // Detach from the forwarder if this origin was served through it; the watch
-    // ending also withdraws our forwarding offer for that origin.
-    network_api
-        .setForwarderExpectation(
-            originPeer: peerId, kind: 'screen', active: false)
-        .catchError((_) {});
-    _fwdFallbackCount.remove(peerId);
-    _directRerequestCount.remove(peerId);
-    _selfAttachRetried.remove(peerId);
-    final assignment = _screenAssignments.remove(peerId);
-    if (assignment != null) {
-      network_api
-          .forwarderSendSignal(
-            forwarderPeerId: assignment.forwarder,
-            signalType: 'fwd_detach',
-            payload: jsonEncode({
-              'origin': {
-                'peer': peerId,
-                'kind': assignment.kind,
-                'stream': assignment.stream,
-              },
-            }),
-          )
-          .catchError((_) {});
-      _maybeLeaveFwdRoom(assignment.forwarder);
-    }
+    // Detaches from a forwarder that served it and withdraws our forwarding
+    // offer for that origin.
+    await _releaseWatch(peerId);
 
     if (state.isInVoiceChannel) {
       network_api
@@ -4542,6 +4563,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           )
           .catchError((_) {});
     }
+    if (keyless) _reofferAfterOldDrop(peerId);
   }
 
   void _toast(String message, HollowToastType type) {
@@ -4577,32 +4599,185 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
   }
 
-  /// Drop the SFrame cryptors bound to a (now closing) screen share PC for
-  /// [peerId]. enableFor* is idempotent per (participant, kind), so without this
-  /// a RESTARTED share keeps cryptors bound to the dead PC and goes untransformed.
+  /// Drop the SFrame cryptors bound to (now closing) screen share PCs for
+  /// [peerId], both directions. enableFor* is idempotent per (participant,
+  /// kind), so without this a RESTARTED share keeps cryptors bound to the dead
+  /// PC and goes untransformed.
   Future<void> _dropShareCryptors(String peerId) async {
+    await _dropShareSenders(peerId);
+    await _dropShareReceivers(peerId);
+  }
+
+  /// Drops only the cryptors of a share leg WE send to [peerId]. The leg that
+  /// brings [peerId]'s own share to us has the same name (`screen:<peer>`),
+  /// and a drop of both froze that share for us (#194).
+  Future<void> _dropShareSenders(String peerId) async {
     try {
-      await _service?.frameCryptor?.disableForPeer('screen:$peerId');
+      await _service?.frameCryptor?.disableSendersFor('screen:$peerId');
     } catch (e) {
-      debugPrint('[HOLLOW-VC] dropShareCryptors($peerId) failed: $e');
+      debugPrint('[HOLLOW-VC] dropShareSenders($peerId) failed: $e');
     }
   }
 
+  /// Drops only the decryptors of a share leg [peerId] originated to us.
+  Future<void> _dropShareReceivers(String peerId) async {
+    try {
+      await _service?.frameCryptor?.disableReceiversFor('screen:$peerId');
+    } catch (e) {
+      debugPrint('[HOLLOW-VC] dropShareReceivers($peerId) failed: $e');
+    }
+  }
+
+  /// Where focus goes when the focused share ends: the next share we watch,
+  /// else our own, else everyone. Our own first would close a full screen
+  /// while another share we watch could fill it (#194).
+  String? _nextShareFocus(
+      Map<String, bool> sharing, Set<String> watching) {
+    final watched = sharing.entries
+        .where((e) => e.value && watching.contains(e.key))
+        .map((e) => e.key)
+        .firstOrNull;
+    if (watched != null) return watched;
+    return state.isScreenSharing ? ref.read(identityProvider).peerId ?? '' : null;
+  }
+
+  /// [originPeer]'s own share ended: our watch of it goes, and nothing of
+  /// what they do with OUR share (they may still watch it, or forward it).
+  /// Handling a share's end like the person leaving tore down our leg to them
+  /// and froze our share on their screen (#194).
+  Future<void> _endWatchOfShare(String originPeer) async {
+    // A 0.15.0 sharer that served us directly dropped `screen:<us>` both ways
+    // as it stopped: its watch of OUR share has no decryptor any more.
+    final keyless = _shareMarks[originPeer] == false && _watchesDirect(originPeer);
+    _shareRewatches.remove(originPeer);
+    _shareDecryptGrace.remove(originPeer)?.cancel();
+    await _releaseWatch(originPeer);
+    if (keyless) _reofferAfterOldDrop(originPeer);
+  }
+
+  /// Whether [originPeer]'s share reaches us on its own direct leg.
+  bool _watchesDirect(String originPeer) =>
+      _incomingScreenShares.containsKey(originPeer) &&
+      !_screenAssignments.containsKey(originPeer);
+
+  /// Lets go of our watch of [originPeer]'s share: the incoming leg, its
+  /// decryptors, the forwarder we were attached to, and the bookkeeping.
+  /// Sends nothing to the sharer.
+  Future<void> _releaseWatch(String originPeer) async {
+    _forgetWatchOf(originPeer);
+    _earlyScreenIce.remove('incoming:$originPeer');
+    _selfAttachRetried.remove(originPeer);
+    final incoming = _incomingScreenShares.remove(originPeer);
+    _incomingShareOrigins.remove(originPeer);
+    ref.read(vcShareRouteProvider.notifier).setFor(originPeer, null);
+    // Queued before the first await: a re-watch landing during the close
+    // makes its decryptor after this drop, never before it.
+    final dropped = incoming == null ? null : _dropShareReceivers(originPeer);
+    final assignment = _screenAssignments.remove(originPeer);
+    if (assignment != null) {
+      network_api
+          .forwarderSendSignal(
+            forwarderPeerId: assignment.forwarder,
+            signalType: 'fwd_detach',
+            payload: jsonEncode({
+              'origin': {
+                'peer': originPeer,
+                'kind': assignment.kind,
+                'stream': assignment.stream,
+              },
+            }),
+          )
+          .catchError((_) {});
+      _maybeLeaveFwdRoom(assignment.forwarder);
+    }
+    await incoming?.close();
+    await dropped;
+  }
+
+  /// [viewer], a 0.15.0 build, dropped its decryptor of our share (#194):
+  /// once its drop has settled, a direct leg is offered afresh (its attach
+  /// makes a new one); on a branch it is taken off, as 0.15.0 itself does, so
+  /// its leg ends and its own ladder watches again.
+  void _reofferAfterOldDrop(String viewer) {
+    final session = _shareSessionId;
+    if (session == null) return;
+    unawaited(Future<void>.delayed(oldPeerDropSettle, () async {
+      if (_shareSessionId != session || _shareEnding) return;
+      if (!_watchers.contains(viewer)) return;
+      if (_outgoingScreenShares.containsKey(viewer)) {
+        _vcLog('[HOLLOW-VC] $viewer runs the old share rule and dropped its '
+            'decryptor of our share; offering its leg again');
+        await _sendScreenShareToPeer(viewer);
+        return;
+      }
+      final branch = _branchOf(viewer);
+      if (branch == null) return;
+      _vcLog('[HOLLOW-VC] $viewer runs the old share rule and dropped its '
+          'decryptor of our share; taking it off the branch to re-watch');
+      _watchers.remove(viewer);
+      _syncWatchers();
+      _watcherDisplays.remove(viewer);
+      _watcherRoutes.remove(viewer);
+      await _removeViewerFromBranch(branch, viewer);
+    }));
+  }
+
+  /// Watches [originPeer]'s share again from scratch: the sharer closes its
+  /// leg and offers a new one, with fresh cryptors at both ends. Focus stays
+  /// where it was (a rebuild is no click).
+  void _rewatchShare(String originPeer) {
+    if (!state.watchingScreenShares.contains(originPeer)) return;
+    final spent = _shareRewatches[originPeer] ?? 0;
+    if (spent >= 3) return;
+    _shareRewatches[originPeer] = spent + 1;
+    final focus = state.focusedScreenSharePeerId;
+    final focusType = state.focusedSourceType;
+    _vcLog('[HOLLOW-VC] Watching $originPeer\'s share again '
+        '(rebuild ${spent + 1} of 3)');
+    unawaited(() async {
+      await stopWatchingScreenShare(originPeer);
+      await Future<void>.delayed(oldPeerDropSettle);
+      if (!state.isInVoiceChannel ||
+          state.peerScreenSharing[originPeer] != true ||
+          state.watchingScreenShares.contains(originPeer)) {
+        return;
+      }
+      await watchScreenShare(originPeer);
+      if (focus != originPeer &&
+          state.focusedScreenSharePeerId == originPeer) {
+        state = focus == null
+            ? state.copyWith(clearFocusedSharer: true)
+            : state.copyWith(
+                focusedScreenSharePeerId: focus, focusedSourceType: focusType);
+      }
+    }());
+  }
+
+  /// Viewer-side bookkeeping for [originPeer]'s share: timers, route hints,
+  /// the forwarding offer and the ladder counters.
+  void _forgetWatchOf(String originPeer) {
+    _watchConnectTimers.remove(originPeer)?.cancel();
+    _routeReprobeTimers.remove(originPeer)?.cancel();
+    _lastRouteHintSent.remove(originPeer);
+    network_api
+        .setForwarderExpectation(
+            originPeer: originPeer, kind: 'screen', active: false)
+        .catchError((_) {});
+    _fwdFallbackCount.remove(originPeer);
+    _directRerequestCount.remove(originPeer);
+  }
+
+  /// [peerId] left the call: their share, their watch of ours, the legs and
+  /// branches they were part of.
   Future<void> _cleanupPeerScreenShare(String peerId) async {
-    _watchConnectTimers.remove(peerId)?.cancel();
-    _routeReprobeTimers.remove(peerId)?.cancel();
-    _lastRouteHintSent.remove(peerId);
+    _forgetWatchOf(peerId);
+    _shareMarks.remove(peerId);
+    _shareRewatches.remove(peerId);
+    _shareDecryptGrace.remove(peerId)?.cancel();
     _watchers.remove(peerId);
     _syncWatchers();
     _watcherDisplays.remove(peerId);
     _watcherRoutes.remove(peerId);
-    // Their share ending ends our watch, the forwarding offer and the counter.
-    network_api
-        .setForwarderExpectation(
-            originPeer: peerId, kind: 'screen', active: false)
-        .catchError((_) {});
-    _fwdFallbackCount.remove(peerId);
-    _directRerequestCount.remove(peerId);
     // A vanished PEER FORWARDER takes its whole branch down, but PRESENCE CAN
     // FLAP: the relay's ghost-socket eviction broadcasts PeerLeft while the
     // same peer's live socket is still in the room. When the branch has a live
@@ -4644,7 +4819,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       ref.read(vcShareRouteProvider.notifier).setFor(origin, null);
       if (incoming != null) {
         await incoming.close();
-        await _dropShareCryptors(origin);
+        await _dropShareReceivers(origin);
       }
       // [peerId] was only the DELIVERER: the originator is still sharing, so
       // losing the deliverer must never strand the watch. The re-watch rides the
@@ -4656,11 +4831,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
     }
     // Close outgoing screen share to this peer (viewer-keyed transport leg).
-    // _dropShareCryptors is idempotent, so a double drop is harmless.
+    // The drop is idempotent, so a double drop is harmless.
     final outgoing = _outgoingScreenShares.remove(peerId);
     if (outgoing != null) {
       await outgoing.close();
-      await _dropShareCryptors(peerId);
+      await _dropShareSenders(peerId);
     }
     final watching = state.watchingScreenShares.contains(peerId)
         ? ({...state.watchingScreenShares}..remove(peerId))
@@ -4669,13 +4844,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       final sharing = Map.of(state.peerScreenSharing)..remove(peerId);
       // If the removed peer was focused, switch to another WATCHED sharer.
       if (state.focusedScreenSharePeerId == peerId) {
-        final localPeerId = ref.read(identityProvider).peerId ?? '';
-        final nextFocus = state.isScreenSharing
-            ? localPeerId
-            : sharing.entries
-                .where((e) => e.value && watching.contains(e.key))
-                .map((e) => e.key)
-                .firstOrNull;
+        final nextFocus = _nextShareFocus(sharing, watching);
         state = state.copyWith(
           peerScreenSharing: sharing,
           watchingScreenShares: watching,
@@ -4884,6 +5053,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// timer; recovery states clear the tracking.
   void _onSframeCryptorState(
       String peerId, String kind, bool isReceiver, FrameCryptorState st) {
+    if (kind.startsWith('screen_')) {
+      _onShareCryptorState(peerId, isReceiver, st);
+      return;
+    }
     final key = '$peerId|$kind|${isReceiver ? 'rx' : 'tx'}';
     if (FrameCryptorService.isFailureState(st)) {
       _sframeFailures.putIfAbsent(key, () => DateTime.now());
@@ -4914,8 +5087,43 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
   }
 
+  /// A share's cryptor never runs the MLS heal ladder: when only a share
+  /// fails to open, the group key is fine and its LEG lost a cryptor (a
+  /// 0.15.0 peer drops both directions), which no leaf repair brings back. A
+  /// decryptor still failing after [shareDecryptGrace] watches its share again.
+  void _onShareCryptorState(
+      String originPeer, bool isReceiver, FrameCryptorState st) {
+    if (!isReceiver) return;
+    if (!FrameCryptorService.isFailureState(st)) {
+      _shareDecryptGrace.remove(originPeer)?.cancel();
+      return;
+    }
+    _shareDecryptGrace[originPeer] ??= Timer(shareDecryptGrace, () {
+      _shareDecryptGrace.remove(originPeer);
+      _vcLog('[HOLLOW-VC] Share from $originPeer still fails to decrypt');
+      _rewatchShare(originPeer);
+    });
+  }
+
+  @visibleForTesting
+  void debugCryptorState(
+          String peerId, String kind, bool isReceiver, FrameCryptorState st) =>
+      _onSframeCryptorState(peerId, kind, isReceiver, st);
+
+  @visibleForTesting
+  void debugHeardShareSdp(String peerId, String sdp) =>
+      _shareMarks[peerId] = sdpMarksShareSframe(sdp);
+
+  @visibleForTesting
+  bool debugAssignedToForwarder(String originPeer) =>
+      _screenAssignments.containsKey(originPeer);
+
   /// Drop all heal tracking (channel leave / service teardown).
   void _resetSframeHeal() {
+    for (final t in _shareDecryptGrace.values) {
+      t.cancel();
+    }
+    _shareDecryptGrace.clear();
     _sframeHealTimer?.cancel();
     _sframeHealTimer = null;
     _sframeKeylessTimer?.cancel();

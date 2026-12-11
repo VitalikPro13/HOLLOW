@@ -230,8 +230,8 @@ void main() {
 
         final strip = _shareTile(mine: true, size: CallTileSize.strip);
         expect(strip, findsOneWidget, reason: 'our share sits in the strip');
-        expect(tester.widget<ShareTile>(strip).onTap, isNull,
-            reason: 'clicking it would fill the full screen with itself');
+        expect(_video(strip), findsNothing,
+            reason: 'a live preview here films the full screen showing it');
 
         // However the focus lands on it (the Layout control, a share that
         // ended), full screen gives way to the pane.
@@ -242,6 +242,39 @@ void main() {
             findsOneWidget);
         expect(_fullscreenButton(), findsNothing);
       });
+    });
+  }
+
+  // Vitalik, Dec 11 (#194): our own tile in the full screen takes us to it,
+  // in the window: full screen closes and the pane shows our preview.
+  for (final host in _hosts) {
+    testWidgets('${host.name}: clicking our own tile in full screen shows it '
+        'in the window', (tester) async {
+      await _pumpStage(tester, host, _mira);
+      await tester.tap(_fullscreenButton());
+      await _settle(tester);
+      expect(find.byType(CallFullscreenRoute), findsOneWidget);
+
+      final strip = _shareTile(mine: true, size: CallTileSize.strip);
+      expect(tester.widget<ShareTile>(strip).onTap, isNotNull);
+      final node = tester.getSemantics(strip);
+      expect(node.label, startsWith('Your screen'));
+      expect(node.hint, 'Leaves full screen to show it');
+      expect(node, isSemantics(isButton: true, hasTapAction: true));
+      expect(
+          find.descendant(
+              of: strip,
+              matching: find.byWidgetPredicate((w) =>
+                  w is MouseRegion && w.cursor == SystemMouseCursors.click)),
+          findsOneWidget,
+          reason: 'it points like the other tiles');
+      await tester.tap(strip);
+      await _settle(tester);
+
+      expect(find.byType(CallFullscreenRoute), findsNothing);
+      final mine = _shareTile(mine: true, size: CallTileSize.large);
+      expect(mine, findsOneWidget, reason: 'our preview takes the pane');
+      expect(_fullscreenButton(), findsNothing);
     });
   }
 

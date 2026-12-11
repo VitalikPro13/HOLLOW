@@ -295,7 +295,11 @@ class _CallStageState extends ConsumerState<CallStage> {
       main = _focusedTile(data, focus, fullscreen: true, chrome: visible);
     }
 
-    final strip = focus == null ? null : _stripTiles(data, focus);
+    final strip = focus == null ? const <Widget>[] : _stripTiles(data, focus);
+    // The pane's Hide the people holds here too, for the whole session (#194).
+    final collapsed = ref.watch(callStripCollapsedProvider);
+    const stripHeight =
+        CallMetrics.stripTileHeight + CallMetrics.ringOutset * 2;
     return ColoredBox(
       color: HollowColors.mediaBlack,
       child: MouseRegion(
@@ -307,20 +311,40 @@ class _CallStageState extends ConsumerState<CallStage> {
               Positioned.fill(
                 child: DoubleClickListener(onDoubleClick: _close, child: main),
               ),
-              if (strip != null && strip.isNotEmpty)
+              if (strip.isNotEmpty && !collapsed)
                 Positioned(
                   left: HollowSpacing.xl,
                   right: HollowSpacing.xl,
                   top: HollowSpacing.lg,
                   child: fade(SizedBox(
-                    height: CallMetrics.stripTileHeight +
-                        CallMetrics.ringOutset * 2,
-                    child: EdgeScrollRow(
-                      center: true,
-                      semanticLabel: 'people',
-                      fadeColor: HollowColors.mediaBlack,
-                      padding: const EdgeInsets.all(CallMetrics.ringOutset),
-                      children: _spaced(strip),
+                    height: stripHeight,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: EdgeScrollRow(
+                            center: true,
+                            semanticLabel: 'people',
+                            fadeColor: HollowColors.mediaBlack,
+                            padding:
+                                const EdgeInsets.all(CallMetrics.ringOutset),
+                            children: _spaced(strip),
+                          ),
+                        ),
+                        const SizedBox(width: HollowSpacing.xs),
+                        _stripToggle(collapsed: false, onMedia: true),
+                      ],
+                    ),
+                  )),
+                )
+              else if (strip.isNotEmpty)
+                // Only the toggle, on the spot it holds beside the strip.
+                Positioned(
+                  right: HollowSpacing.xl,
+                  top: HollowSpacing.lg,
+                  child: fade(SizedBox(
+                    height: stripHeight,
+                    child: Center(
+                      child: _stripToggle(collapsed: true, onMedia: true),
                     ),
                   )),
                 ),
@@ -349,11 +373,10 @@ class _CallStageState extends ConsumerState<CallStage> {
     return focus != null && (data.shareFor(focus)?.isMine ?? false);
   }
 
-  /// Clicking a share focuses it, except our own inside the full screen.
-  VoidCallback? _focusTap(CallStageData data, CallShare share) =>
-      widget.fullscreen && share.isMine
-          ? null
-          : () => data.onFocus(share.source);
+  /// Clicking a share focuses it. Focus on our own share closes the full
+  /// screen (see build), so from there a click shows it in the window (#194).
+  VoidCallback _focusTap(CallStageData data, CallShare share) =>
+      () => data.onFocus(share.source);
 
   /// Our own share inside the full screen draws its placeholder: a live
   /// preview there films the full screen showing it.
@@ -388,6 +411,9 @@ class _CallStageState extends ConsumerState<CallStage> {
       size: size,
       chromeVisible: chrome,
       onTap: onTap,
+      tapHint: widget.fullscreen && share.isMine
+          ? 'Leaves full screen to show it'
+          : null,
       onWatch: () => data.onWatch(share.owner),
       onStopWatching: () => data.onStopWatching(share.owner),
       onRetryWatch: data.onRetryWatch == null
@@ -457,6 +483,17 @@ class _CallStageState extends ConsumerState<CallStage> {
     );
   }
 
+  /// Hide or Show the people, by what the strip is now. [onMedia] over the
+  /// full screen's video.
+  Widget _stripToggle({required bool collapsed, bool onMedia = false}) =>
+      HollowIconButton(
+        icon: collapsed ? LucideIcons.chevronDown : LucideIcons.chevronUp,
+        label: collapsed ? 'Show the people' : 'Hide the people',
+        onMedia: onMedia,
+        onPressed: () =>
+            ref.read(callStripCollapsedProvider.notifier).state = !collapsed,
+      );
+
   Widget _focusLayout(
       HollowTheme hollow, CallStageData data, CallSourceId focus) {
     final collapsed = ref.watch(callStripCollapsedProvider);
@@ -478,13 +515,7 @@ class _CallStageState extends ConsumerState<CallStage> {
                   ),
                 ),
                 const SizedBox(width: HollowSpacing.xs),
-                HollowIconButton(
-                  icon: LucideIcons.chevronUp,
-                  label: 'Hide the people',
-                  onPressed: () => ref
-                      .read(callStripCollapsedProvider.notifier)
-                      .state = true,
-                ),
+                _stripToggle(collapsed: false),
               ],
             ),
           )
@@ -495,13 +526,7 @@ class _CallStageState extends ConsumerState<CallStage> {
             children: [
               Expanded(child: _SpeakingLine(people: data.people)),
               const SizedBox(width: HollowSpacing.xs),
-              HollowIconButton(
-                icon: LucideIcons.chevronDown,
-                label: 'Show the people',
-                onPressed: () => ref
-                    .read(callStripCollapsedProvider.notifier)
-                    .state = false,
-              ),
+              _stripToggle(collapsed: true),
             ],
           ),
         if (strip.isNotEmpty) const SizedBox(height: HollowSpacing.md),

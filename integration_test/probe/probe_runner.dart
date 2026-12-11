@@ -111,6 +111,7 @@ import 'probe_targets.dart';
 /// | `overlay_server` | `value` (`on`, `off`) | the OBS overlay server; links in the dump |
 /// | `overlay_look` | `value` (`set`, `clear`), `images`, `effects` | our own look from fixture files |
 /// | `overlay_person` | `value` (`add`, `remove`), `master` | a person on our overlay |
+/// | `share_frames` | `advancing_ms` | frames decoded per watched room share; with a window, fails unless each moved |
 /// | `log` | `message` | a note in the results |
 /// | `quit` | | ends a live session |
 ///
@@ -417,6 +418,7 @@ class ProbeRunner {
         'capture',
         'look',
         'video_state',
+        'share_frames',
         'audio_state',
         'window_state',
         'expect_window_same',
@@ -1027,6 +1029,9 @@ class ProbeRunner {
       case 'audio_state':
         return _audioState(step);
 
+      case 'share_frames':
+        return _shareFrames(step);
+
       case 'mem':
         return _mem(step);
 
@@ -1298,6 +1303,43 @@ class ProbeRunner {
         '($textures texture(s), $inline inline player(s), $bubbles video '
         'bubble(s) on screen). The texture only exists while something is '
         'playing, so tap the play control first.');
+  }
+
+  /// Frames decoded on every share we watch in a voice room. With
+  /// `advancing_ms` it reads again after that long and fails unless every one
+  /// moved: a frozen share keeps its last picture, so a screenshot (which
+  /// leaves video out anyway) cannot tell (#194).
+  Future<String> _shareFrames(Map<String, dynamic> step) async {
+    final c = container;
+    if (c == null) {
+      throw _ProbeFailure('share_frames needs the provider container');
+    }
+    final vc = c.read(voiceChannelProvider.notifier);
+    final watched =
+        c.read(voiceChannelProvider).watchingScreenShares.toList()..sort();
+    if (watched.isEmpty) throw _ProbeFailure('no share is being watched');
+    Future<Map<String, int?>> read() async => {
+          for (final origin in watched)
+            origin: await vc.incomingShareFramesDecoded(origin),
+        };
+    final first = await read();
+    final ms = step['advancing_ms'] as int? ?? 0;
+    if (ms <= 0) return 'share frames ${jsonEncode(first)}';
+    await settle(frames: ms ~/ 100, step: const Duration(milliseconds: 100));
+    final second = await read();
+    final stalled = [
+      for (final origin in watched)
+        if (first[origin] == null ||
+            second[origin] == null ||
+            second[origin]! <= first[origin]!)
+          origin,
+    ];
+    final report = 'share frames before=${jsonEncode(first)} '
+        'after=${jsonEncode(second)} over ${ms}ms';
+    if (stalled.isNotEmpty) {
+      throw _ProbeFailure('$report: stalled ${stalled.join(', ')}');
+    }
+    return report;
   }
 
   /// Whether a voice note is actually moving, read off the playing row itself:

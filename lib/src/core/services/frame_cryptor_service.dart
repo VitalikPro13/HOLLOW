@@ -449,14 +449,38 @@ class FrameCryptorService {
   /// Disables and cleans up every cryptor for one peer: audio, video, screen
   /// share and the audio it forwards for others.
   Future<void> disableForPeer(String peerId) => _serialize(() async {
-        bool mine(String key) => key.startsWith('$peerId:');
-        for (final key in _senderCryptors.keys.where(mine).toList()) {
-          await _disableSenderUnlocked(peerId, kind: key.substring(peerId.length + 1));
-        }
-        for (final key in _receiverCryptors.keys.where(mine).toList()) {
-          await _disableReceiverUnlocked(peerId, kind: key.substring(peerId.length + 1));
-        }
+        await _disableSendersUnlocked(peerId);
+        await _disableReceiversUnlocked(peerId);
       });
+
+  /// Disables every SENDER cryptor for [peerId], any kind; its receivers stay.
+  /// A share leg going one way names the peer the same as one coming back
+  /// (`screen:<peer>`), so closing one must never touch the other (#194).
+  Future<void> disableSendersFor(String peerId) =>
+      _serialize(() => _disableSendersUnlocked(peerId));
+
+  /// The receiving mirror of [disableSendersFor].
+  Future<void> disableReceiversFor(String peerId) =>
+      _serialize(() => _disableReceiversUnlocked(peerId));
+
+  Future<void> _disableSendersUnlocked(String peerId) async {
+    final prefix = '$peerId:';
+    for (final key in _senderCryptors.keys
+        .where((k) => k.startsWith(prefix))
+        .toList()) {
+      await _disableSenderUnlocked(peerId, kind: key.substring(prefix.length));
+    }
+  }
+
+  Future<void> _disableReceiversUnlocked(String peerId) async {
+    final prefix = '$peerId:';
+    for (final key in _receiverCryptors.keys
+        .where((k) => k.startsWith(prefix))
+        .toList()) {
+      await _disableReceiverUnlocked(peerId,
+          kind: key.substring(prefix.length));
+    }
+  }
 
   /// Drops the (peerId, kind) cryptors in both directions.
   Future<void> disableKind(String peerId, String kind) => _serialize(() async {
