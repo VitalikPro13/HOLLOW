@@ -202,19 +202,33 @@ class _Transfers extends FileTransferNotifier {
       };
 }
 
+const _newNodeId = 'c41d09e7aa3b5f2816e0d7c94b3a1f65';
+
+/// The node id in groups of four, as Rust spells it.
+String _fp(String id) => [
+      for (var i = 0; i < id.length; i += 4) id.substring(i, i + 4),
+    ].join('-');
+
+/// A fresh node at whatever address is typed, unclaimed, under a new key.
 class _Actions extends NodeActions {
-  const _Actions();
+  _Actions() : super(onChanged: _none);
+  static void _none() {}
+
   @override
-  Future<String> fetchNodeId(String endpoint) async => _nodeId;
+  Future<NodeProbeView> probe(String endpoint) async => NodeProbeView(
+      endpoint: 'https://node.vitalii.example/',
+      nodeId: _newNodeId,
+      fingerprint: _fp(_newNodeId));
+
+  @override
+  Future<void> connect(String endpoint, String nodeId, String token) async {}
 }
 
 OwnNodeView _own(OwnNodeHealth health) => OwnNodeView(
       endpoint: 'https://node.vitalii.example',
       nodeId: _nodeId,
+      fingerprint: _fp(_nodeId),
       health: health,
-      newNodeId: health == OwnNodeHealth.keyChanged
-          ? 'c41d09e7aa3b5f2816e0d7c94b3a1f65'
-          : null,
       // The page reads the real clock.
       checkedAt: health == OwnNodeHealth.notAnswering
           ? DateTime.now().subtract(const Duration(minutes: 25))
@@ -283,7 +297,7 @@ List<Override> _nodeOverrides({
       nodeLinkViewProvider.overrideWith((_, m) => m == _maya ? link : null),
       nodeOfferViewProvider.overrideWith((_, m) => m == _maya ? offer : null),
       nodeForeignOfferProvider.overrideWith((_, m) => m == _maya && foreign),
-      nodeActionsProvider.overrideWithValue(const _Actions()),
+      nodeActionsProvider.overrideWithValue(_Actions()),
     ]);
 
 void main() {
@@ -445,11 +459,12 @@ void main() {
           overrides: _nodeOverrides(), light: light);
       await t.tap(find.text(kNodeConnect));
       await settle(t);
-      await t.enterText(find.byType(TextField).at(1), 'https://node.vitalii.example');
-      await t.enterText(find.byType(TextField).at(2), '9c41e7d2b8a0f356');
+      await t.enterText(find.byType(TextField).at(1), 'node.vitalii.example');
       await settle(t);
       if (!light) await capture(t, 'settings_desktop_connect_dialog_dark');
-      await t.tap(find.text(kNodeConnect).last);
+      await t.tap(find.text(kNodeNext));
+      await settle(t);
+      await t.enterText(find.byType(TextField).at(1), '9c41e7d2' * 8);
       await settle(t);
       await capture(t, 'settings_desktop_fingerprint_${theme(light)}');
       await finish(t);
@@ -599,7 +614,10 @@ void main() {
     return nav;
   }
 
-  const offer = NodeOfferView(owner: _maya, host: 'files.maya.example');
+  final offer = NodeOfferView(
+      owner: _maya,
+      host: 'files.maya.example',
+      at: _now.subtract(const Duration(minutes: 20)));
 
   for (final light in [false, true]) {
     testWidgets('offer desktop, ${theme(light)}', (t) async {
@@ -612,6 +630,34 @@ void main() {
     testWidgets('offer phone, ${theme(light)}', (t) async {
       await dmPhone(t, light: light, overrides: _nodeOverrides(offer: offer));
       await capture(t, 'offer_phone_${theme(light)}');
+      await finish(t);
+    }, variant: _phone);
+  }
+
+  testWidgets('offer desktop, answered', (t) async {
+    await dmDesktop(t,
+        overrides: _nodeOverrides(
+            offer: NodeOfferView(
+                owner: _maya,
+                host: 'files.maya.example',
+                state: 'accepted',
+                at: offer.at)));
+    await capture(t, 'offer_desktop_answered_dark');
+    await finish(t);
+  }, variant: _desktop);
+
+  for (final light in [false, true]) {
+    testWidgets('warning dot desktop, panel closed, ${theme(light)}',
+        (t) async {
+      await dmDesktop(t,
+          light: light, panel: false, overrides: _nodeOverrides(link: _troubled));
+      await capture(t, 'dot_desktop_${theme(light)}');
+      await finish(t);
+    }, variant: _desktop);
+
+    testWidgets('warning dot phone header, ${theme(light)}', (t) async {
+      await dmPhone(t, light: light, overrides: _nodeOverrides(link: _troubled));
+      await capture(t, 'dot_phone_${theme(light)}');
       await finish(t);
     }, variant: _phone);
   }
@@ -639,7 +685,7 @@ void main() {
 
     testWidgets('link A phone, ${theme(light)}', (t) async {
       await dmPhone(t, light: light, overrides: _nodeOverrides(link: _troubled));
-      await t.tap(find.bySemanticsLabel('Profile of Maya'));
+      await t.tap(find.bySemanticsLabel(RegExp('^Profile of Maya')));
       await settle(t);
       await capture(t, 'linkA_phone_${theme(light)}');
       await finish(t);

@@ -129,25 +129,17 @@ class MobileProfileSheet extends ConsumerWidget {
                       onEditProfile: () => _editProfile(context),
                       onEditShowcase: () =>
                           showShowcaseEditorDialog(context),
+                      aboveAbout: showNode
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                const HollowSectionHeader(kNodeLinkSection,
+                                    dense: true),
+                                NodeLinkSummary(peerId: peerId, touch: true),
+                              ],
+                            )
+                          : null,
                     ),
-                    if (showNode)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(
-                          HollowSpacing.lg,
-                          HollowSpacing.sm,
-                          HollowSpacing.lg,
-                          HollowSpacing.lg,
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            const HollowDivider(),
-                            const SizedBox(height: HollowSpacing.xl),
-                            const HollowSectionHeader(kNodeLinkSection),
-                            NodeLinkSummary(peerId: peerId, touch: true),
-                          ],
-                        ),
-                      ),
                     if (!board.isEmpty)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(

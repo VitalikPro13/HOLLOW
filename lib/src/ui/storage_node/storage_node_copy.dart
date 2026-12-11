@@ -19,6 +19,13 @@ const kNodeSetupNote =
     'Run hollow-blobd setup-token on the node. It prints the token and the '
     "node's fingerprint, which Hollow asks you to compare next.";
 const kNodeConnect = 'Connect';
+const kNodeConnectTitle = 'Connect a storage node';
+const kNodeChangeTitle = 'Change the node address';
+const kNodeNext = 'Next';
+const kNodeTryAgain = 'Try again';
+const kNodeAddressNote =
+    'Enter the address your node answers at. Hollow reads its fingerprint '
+    'next, before anything is trusted.';
 const kNodePhoneNone = 'No storage node yet. Set one up in Hollow on a computer.';
 const kNodePhoneManage = 'Change or remove your node in Hollow on a computer.';
 
@@ -43,6 +50,9 @@ String nodeStatusText(OwnNodeView n, DateTime now) => switch (n.health) {
       OwnNodeHealth.notAnswering =>
         'Not answering. ${_checked(n.checkedAt, now)}',
       OwnNodeHealth.full => "Full, so new files aren't stored on it.",
+      OwnNodeHealth.missing =>
+        'It answers, but some files Hollow put on it are gone. '
+            '${_checked(n.checkedAt, now)}',
       OwnNodeHealth.keyChanged =>
         'This address now answers with a different key, so Hollow stopped '
             'using it. Check the fingerprint on the node computer.',
@@ -91,6 +101,11 @@ const kNodeTrustBody =
     'Compare this with the fingerprint hollow-blobd printed on the node '
     "computer. If they don't match, don't connect.";
 const kNodeTrustConfirm = 'They match';
+const kNodeTrustTokenNote =
+    'This node is new, so it also needs the setup token hollow-blobd printed.';
+const kNodeFingerprintTrusted = 'Fingerprint you trusted';
+const kNodeFingerprintNew = 'New fingerprint';
+const kNodeKeyReading = 'Reading the key the node answers with...';
 const kNodeKeyChangedTitle = 'The node has a new key';
 const kNodeKeyChangedBody =
     'This address answered with a different key than the one you trusted. '
@@ -121,6 +136,7 @@ const kNodePickBody =
     'Each friend you pick gets an offer. Nothing of yours changes until '
     'they accept.';
 const kNodePickSave = 'Save';
+const kNodePickFilter = 'Find a friend';
 
 String nodePickedText(List<String> names) => switch (names.length) {
       0 => kNodePickedNone,
@@ -149,6 +165,8 @@ String nodeOfferBody(String name) =>
     "Files $name sends you stay available from it while $name is offline. "
     'Its host sees your IP address when you download.';
 const kNodeOfferAccept = 'Accept';
+const kNodeOfferAccepted = 'You accepted. Change this in their profile.';
+const kNodeOfferDeclined = 'You said not now. Change this in their profile.';
 const kNodeOfferNotNow = 'Not now';
 const kNodeOfferNotificationBody = 'Offers you their storage node';
 
@@ -215,6 +233,10 @@ NodeLine nodeFriendLine(NodeLinkView v, String name) {
   }
   return const NodeLine('You use it.', NodeTone.neutral);
 }
+
+/// What a screen reader hears after the profile button's own label while the
+/// link has a problem: the warning dot says it to the eye.
+const kNodeLinkProblemLabel = 'storage node not working';
 
 /// Whether the profile button carries its warning dot.
 bool nodeLinkHasProblem(NodeLinkView v) =>

@@ -11,11 +11,60 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
+import 'package:hollow/src/ui/components/status_dot.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_settings.dart';
 
 /// The node link with one friend, both ways: is it working for both of you,
 /// and the way out. It lives in the friend's profile panel (phone: the
 /// profile sheet).
+
+/// The friend's (MASTER id) node link has a problem: the profile button wears
+/// a warning dot.
+final nodeLinkProblemProvider = Provider.family<bool, String>((ref, master) {
+  if (!ref.watch(nodeLinkShownProvider(master))) return false;
+  final v = ref.watch(nodeLinkViewProvider(master));
+  return v != null && nodeLinkHasProblem(v);
+});
+
+/// A warning dot on the corner of the control that opens [peerId]'s profile,
+/// while their node link has a problem; nothing otherwise (status by
+/// exception). The control's own label says it too ([kNodeLinkProblemLabel]).
+class NodeLinkWarningDot extends ConsumerWidget {
+  final String peerId;
+  final Widget child;
+
+  /// From the child's top right corner to the dot's.
+  final double inset;
+
+  const NodeLinkWarningDot(
+      {super.key, required this.peerId, required this.child, this.inset = 0});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final master = ref.watch(deviceLinkProvider).identityOf(peerId);
+    if (!ref.watch(nodeLinkProblemProvider(master))) return child;
+    final hollow = HollowTheme.of(context);
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        child,
+        Positioned(
+          top: inset,
+          right: inset,
+          child: IgnorePointer(
+            child: Container(
+              key: const ValueKey('node-link-warning-dot'),
+              padding: const EdgeInsets.all(HollowSpacing.xxs),
+              decoration:
+                  BoxDecoration(color: hollow.surface, shape: BoxShape.circle),
+              child: StatusDot(color: hollow.warning, size: 8),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
 
 String _nameOf(WidgetRef ref, String master) => displayNameForPeer(
     ref.watch(profileProvider.select((p) => p[master])), master);

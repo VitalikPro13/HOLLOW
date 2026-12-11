@@ -8,6 +8,8 @@ import 'package:hollow/src/core/message_limits.dart';
 import 'package:hollow/src/core/message_tokens.dart'
     show assetTokenRegex, emoteTokenRegex;
 import 'package:hollow/src/core/models/call_record.dart';
+import 'package:hollow/src/core/models/storage_node_view.dart';
+import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/models/history_statement.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
@@ -1437,22 +1439,23 @@ Widget dateSeparatedChatRow({
   // The first row that arrived while the reader was away, so the "new
   // messages" line goes above it (issue #54).
   bool unreadDivider = false,
-  // DM calls placed by time: those since the previous row sit above this one,
-  // those after the newest row below it (see [callRecordsAround]).
-  List<DmCallRecord> callsBefore = const [],
-  List<DmCallRecord> callsAfter = const [],
+  // DM calls and Hollow notes placed by time: those since the previous row sit
+  // above this one, those after the newest row below it (see
+  // [callRecordsAround]).
+  List<DmTimelineMark> callsBefore = const [],
+  List<DmTimelineMark> callsAfter = const [],
 }) {
   final endInset =
       railGutter && !_isTouchForm ? kChatRuleEndInset : HollowSpacing.lg;
   final lines = <Widget>[];
   var last = prevTimestamp;
-  void addCalls(List<DmCallRecord> calls) {
-    for (final call in calls) {
-      if (shouldShowDateSeparator(call.startedAt, last)) {
-        lines.add(DateSeparator(date: call.startedAt, endInset: endInset));
+  void addCalls(List<DmTimelineMark> marks) {
+    for (final mark in marks) {
+      if (shouldShowDateSeparator(mark.placedAt, last)) {
+        lines.add(DateSeparator(date: mark.placedAt, endInset: endInset));
       }
-      lines.add(CallRecordRow(record: call));
-      last = call.startedAt;
+      lines.add(dmTimelineMarkRow(mark));
+      last = mark.placedAt;
     }
   }
 
@@ -1492,22 +1495,29 @@ Widget dateSeparatedChatRow({
   );
 }
 
-/// A conversation with calls but no messages yet: the calls alone, pinned to
-/// the bottom the way a message list is.
+/// The row a timeline mark draws as.
+Widget dmTimelineMarkRow(DmTimelineMark mark) => switch (mark) {
+      DmCallRecord call => CallRecordRow(record: call),
+      NodeOfferView offer => NodeOfferNote(note: offer),
+      _ => const SizedBox.shrink(),
+    };
+
+/// A conversation with calls or notes but no messages yet: those alone,
+/// pinned to the bottom the way a message list is.
 class CallRecordsOnly extends StatelessWidget {
-  final List<DmCallRecord> records;
+  final List<DmTimelineMark> records;
   const CallRecordsOnly({super.key, required this.records});
 
   @override
   Widget build(BuildContext context) {
     final lines = <Widget>[];
     DateTime? last;
-    for (final call in records) {
-      if (shouldShowDateSeparator(call.startedAt, last)) {
-        lines.add(DateSeparator(date: call.startedAt));
+    for (final mark in records) {
+      if (shouldShowDateSeparator(mark.placedAt, last)) {
+        lines.add(DateSeparator(date: mark.placedAt));
       }
-      lines.add(CallRecordRow(record: call));
-      last = call.startedAt;
+      lines.add(dmTimelineMarkRow(mark));
+      last = mark.placedAt;
     }
     return SingleChildScrollView(
       reverse: true,
@@ -1545,9 +1555,10 @@ Widget chatHistoryPlaceholder({
   return start();
 }
 
-/// The start of a DM with no messages: its calls alone when there are any.
+/// The start of a DM with no messages: its calls and notes alone when there
+/// are any.
 Widget dmConversationStart({
-  required List<DmCallRecord> calls,
+  required List<DmTimelineMark> calls,
   required bool isSavedMessages,
   required String name,
 }) {

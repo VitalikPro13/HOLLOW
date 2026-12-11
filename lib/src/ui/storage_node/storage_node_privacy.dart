@@ -11,6 +11,7 @@ import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_list_row.dart';
+import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
@@ -92,9 +93,19 @@ class _PickDialog extends ConsumerStatefulWidget {
   ConsumerState<_PickDialog> createState() => _PickDialogState();
 }
 
+/// Past this many friends the pick list gets a filter.
+const _kFilterFrom = 8;
+
 class _PickDialogState extends ConsumerState<_PickDialog>
     with HollowDialogAction {
   late final Set<String> _picks = {...ref.read(nodeSharingProvider).picks};
+  final _filter = TextEditingController();
+
+  @override
+  void dispose() {
+    _filter.dispose();
+    super.dispose();
+  }
 
   Future<void> _save() async {
     final actions = ref.read(nodeActionsProvider);
@@ -115,6 +126,13 @@ class _PickDialogState extends ConsumerState<_PickDialog>
         .toLowerCase()
         .compareTo(displayNameFor(profiles, b).toLowerCase()));
     final touch = SettingsDensity.touchOf(context);
+    final query = _filter.text.trim().toLowerCase();
+    final shown = query.isEmpty
+        ? friends
+        : [
+            for (final m in friends)
+              if (displayNameFor(profiles, m).toLowerCase().contains(query)) m,
+          ];
     return HollowDialog(
       title: kNodePickTitle,
       width: 420,
@@ -126,7 +144,15 @@ class _PickDialogState extends ConsumerState<_PickDialog>
         children: [
           const HollowDialogText(kNodePickBody),
           const SizedBox(height: HollowSpacing.md),
-          for (final m in friends)
+          if (friends.length > _kFilterFrom) ...[
+            HollowTextField(
+              controller: _filter,
+              hintText: kNodePickFilter,
+              onChanged: (_) => setState(() {}),
+            ),
+            const SizedBox(height: HollowSpacing.sm),
+          ],
+          for (final m in shown)
             HollowListRow(
               touch: touch,
               leading: HollowAvatar(peerId: m, size: 32),

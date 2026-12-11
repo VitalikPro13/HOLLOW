@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -20,14 +22,42 @@ import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 
 /// Settings > Storage node. A computer sets the node up and changes it; a
 /// phone (touch density) shows how it is doing and can test it.
-class StorageNodeSettingsPage extends ConsumerWidget {
+class StorageNodeSettingsPage extends ConsumerStatefulWidget {
   /// The clock the "Checked ... ago" line reads; tests pin it.
   final DateTime? now;
 
   const StorageNodeSettingsPage({super.key, this.now});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<StorageNodeSettingsPage> createState() =>
+      _StorageNodeSettingsPageState();
+}
+
+/// How often an open page reads the node's state again: the hourly look and
+/// downloads move it without an event, and "Checked ... ago" ages.
+const _kRefresh = Duration(seconds: 30);
+
+class _StorageNodeSettingsPageState
+    extends ConsumerState<StorageNodeSettingsPage> {
+  Timer? _refresh;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh = Timer.periodic(_kRefresh, (_) {
+      if (mounted) ref.read(storageNodeRevisionProvider.notifier).state++;
+    });
+  }
+
+  @override
+  void dispose() {
+    _refresh?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final now = widget.now;
     final node = ref.watch(ownNodeViewProvider);
     final touch = SettingsDensity.touchOf(context);
     final clock = now ?? DateTime.now();
@@ -64,8 +94,8 @@ class StorageNodeSettingsPage extends ConsumerWidget {
                     ? null
                     : HollowButton.ghost(
                         compact: true,
-                        onPressed: () => showNodeConnectDialog(context,
-                            endpoint: node.endpoint),
+                        onPressed: () =>
+                            showNodeConnectDialog(context, replacing: node),
                         child: const Text(kNodeChange),
                       ),
               ),
@@ -215,7 +245,10 @@ class _StatusRowState extends ConsumerState<_StatusRow> {
       subtitleWidget: NodeStatusLine(
         _testing
             ? nodeStatusText(
-                OwnNodeView(endpoint: node.endpoint, nodeId: node.nodeId),
+                OwnNodeView(
+                    endpoint: node.endpoint,
+                    nodeId: node.nodeId,
+                    fingerprint: node.fingerprint),
                 widget.now)
             : nodeStatusText(node, widget.now),
         _testing ? NodeTone.neutral : _ownTone(node.health),
@@ -224,7 +257,8 @@ class _StatusRowState extends ConsumerState<_StatusRow> {
       trailing: keyChanged && !touch
           ? HollowButton.outline(
               compact: true,
-              onPressed: () => showNodeKeyChangedDialog(context, node),
+              onPressed: () => showNodeConnectDialog(context,
+                  replacing: node, keyChanged: true),
               child: const Text(kNodeCheckKey),
             )
           : HollowButton.outline(
@@ -292,29 +326,42 @@ class _SpaceRow extends StatelessWidget {
 
 // -- Connecting a node, and first trust (TOFU, Q12) --
 
-/// Address and setup token, then the fingerprint to compare before anything
-/// is trusted. [endpoint] prefills a change of address.
-Future<void> showNodeConnectDialog(BuildContext context, {String? endpoint}) =>
+/// The address, then the fingerprint of the key the node proved, to compare
+/// with what hollow-blobd printed, before anything is trusted. [replacing] is
+/// our node when its address changes or its key did ([keyChanged]: the
+/// dialog reads the new key at once and shows both fingerprints).
+Future<void> showNodeConnectDialog(BuildContext context,
+        {OwnNodeView? replacing, bool keyChanged = false}) =>
     showHollowDialog<void>(
       context: context,
-      builder: (_) => _NodeConnectDialog(endpoint: endpoint),
+      builder: (_) =>
+          NodeConnectDialog(replacing: replacing, keyChanged: keyChanged),
     );
 
-class _NodeConnectDialog extends ConsumerStatefulWidget {
-  final String? endpoint;
-  const _NodeConnectDialog({this.endpoint});
+class NodeConnectDialog extends ConsumerStatefulWidget {
+  final OwnNodeView? replacing;
+  final bool keyChanged;
+  const NodeConnectDialog({super.key, this.replacing, this.keyChanged = false});
 
   @override
-  ConsumerState<_NodeConnectDialog> createState() => _NodeConnectDialogState();
+  ConsumerState<NodeConnectDialog> createState() => _NodeConnectDialogState();
 }
 
-class _NodeConnectDialogState extends ConsumerState<_NodeConnectDialog>
+class _NodeConnectDialogState extends ConsumerState<NodeConnectDialog>
     with HollowDialogAction {
-  late final _address = TextEditingController(text: widget.endpoint ?? '');
+  late final _address =
+      TextEditingController(text: widget.replacing?.endpoint ?? '');
   final _token = TextEditingController();
 
-  /// Set once the node named its id: the compare step.
-  String? _nodeId;
+  /// Set once the node proved a key: the compare step shows its fingerprint,
+  /// and only its node id is ever handed to connect.
+  NodeProbeView? _probe;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.keyChanged) WidgetsBinding.instance.addPostFrameCallback((_) => _read());
+  }
 
   @override
   void dispose() {
@@ -323,160 +370,128 @@ class _NodeConnectDialogState extends ConsumerState<_NodeConnectDialog>
     super.dispose();
   }
 
-  bool get _filled =>
-      _address.text.trim().isNotEmpty && _token.text.trim().isNotEmpty;
+  bool get _needsToken => _probe != null && !_probe!.claimed;
 
-  Future<void> _fetch() async {
+  bool get _ready => _probe == null
+      ? _address.text.trim().isNotEmpty
+      : (!_needsToken || _token.text.trim().isNotEmpty);
+
+  Future<void> _read() async {
     final actions = ref.read(nodeActionsProvider);
-    String? id;
+    NodeProbeView? probe;
     final done = await runDialogAction(
-        () async => id = await actions.fetchNodeId(_address.text.trim()));
+        () async => probe = await actions.probe(_address.text.trim()));
     if (done && mounted) {
       setState(() {
         actionRunning = false;
-        _nodeId = id;
+        _probe = probe;
       });
     }
   }
 
-  Future<void> _trust() async {
+  Future<void> _trust(NodeProbeView probe) async {
     final actions = ref.read(nodeActionsProvider);
-    final done = await runDialogAction(
-        () => actions.claim(_address.text.trim(), _token.text.trim()));
+    final done = await runDialogAction(() => actions.connect(
+        probe.endpoint, probe.nodeId, _needsToken ? _token.text.trim() : ''));
     if (done && mounted) Navigator.of(context).pop();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final id = _nodeId;
-    return HollowDialog(
-      title: id == null ? 'Connect a storage node' : kNodeTrustTitle,
-      width: 420,
-      busy: actionRunning,
-      error: actionError,
-      content: id == null
-          ? Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const HollowDialogText(kNodeSetupNote),
-                const SizedBox(height: HollowSpacing.lg),
-                const SettingsFieldLabel(label: kNodeAddressLabel),
-                const SizedBox(height: HollowSpacing.xs),
-                HollowTextField(
-                  controller: _address,
-                  hintText: kNodeAddressHint,
-                  autofocus: true,
-                  keyboardType: TextInputType.url,
-                  onChanged: (_) => setState(() {}),
-                ),
-                const SizedBox(height: HollowSpacing.md),
-                const SettingsFieldLabel(label: kNodeTokenLabel),
-                const SizedBox(height: HollowSpacing.xs),
-                HollowTextField(
-                  controller: _token,
-                  hintText: kNodeTokenHint,
-                  onChanged: (_) => setState(() {}),
-                  onSubmitted: (_) => _filled ? _fetch() : null,
-                ),
-              ],
-            )
-          : Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const HollowDialogText(kNodeTrustBody),
-                const SizedBox(height: HollowSpacing.lg),
-                HollowCopyField(
-                  value: nodeFingerprint(id),
-                  label: kNodeFingerprint,
-                ),
-              ],
-            ),
-      actions: [
-        HollowButton.ghost(
-          onPressed: actionRunning ? null : () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        if (id == null)
-          HollowButton.filled(
-            onPressed: _filled ? _fetch : null,
-            loading: actionRunning,
-            child: const Text(kNodeConnect),
-          )
-        else
-          HollowButton.filled(
-            onPressed: _trust,
-            loading: actionRunning,
-            child: const Text(kNodeTrustConfirm),
+  Widget _compare(NodeProbeView probe) {
+    final old = widget.replacing;
+    final moved = old != null && old.nodeId != probe.nodeId;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        HollowDialogText(moved ? kNodeKeyChangedBody : kNodeTrustBody),
+        const SizedBox(height: HollowSpacing.lg),
+        if (moved) ...[
+          HollowCopyField(
+              value: old.fingerprint, label: kNodeFingerprintTrusted),
+          const SizedBox(height: HollowSpacing.md),
+          HollowCopyField(value: probe.fingerprint, label: kNodeFingerprintNew),
+        ] else
+          HollowCopyField(value: probe.fingerprint, label: kNodeFingerprint),
+        if (_needsToken) ...[
+          const SizedBox(height: HollowSpacing.lg),
+          const HollowDialogText(kNodeTrustTokenNote),
+          const SizedBox(height: HollowSpacing.sm),
+          const SettingsFieldLabel(label: kNodeTokenLabel),
+          const SizedBox(height: HollowSpacing.xs),
+          HollowTextField(
+            key: const ValueKey('node-token'),
+            controller: _token,
+            hintText: kNodeTokenHint,
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _ready ? _trust(probe) : null,
           ),
+        ],
       ],
     );
   }
-}
 
-/// The trusted key no longer answers at the address: compare the new one, or
-/// leave the node unused.
-Future<void> showNodeKeyChangedDialog(BuildContext context, OwnNodeView node) =>
-    showHollowDialog<void>(
-      context: context,
-      builder: (_) => _KeyChangedDialog(node: node),
-    );
-
-class _KeyChangedDialog extends ConsumerStatefulWidget {
-  final OwnNodeView node;
-  const _KeyChangedDialog({required this.node});
-
-  @override
-  ConsumerState<_KeyChangedDialog> createState() => _KeyChangedDialogState();
-}
-
-class _KeyChangedDialogState extends ConsumerState<_KeyChangedDialog>
-    with HollowDialogAction {
-  Future<void> _trust() async {
-    final actions = ref.read(nodeActionsProvider);
-    if (await runDialogAction(actions.trustNewKey) && mounted) {
-      Navigator.of(context).pop();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final newId = widget.node.newNodeId;
-    return HollowDialog(
-      title: kNodeKeyChangedTitle,
-      width: 420,
-      busy: actionRunning,
-      error: actionError,
-      content: Column(
+  Widget _addressStep() => Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const HollowDialogText(kNodeKeyChangedBody),
+          HollowDialogText(
+              widget.replacing == null ? kNodeSetupNote : kNodeAddressNote),
           const SizedBox(height: HollowSpacing.lg),
-          HollowCopyField(
-            value: widget.node.fingerprint,
-            label: 'Fingerprint you trusted',
+          const SettingsFieldLabel(label: kNodeAddressLabel),
+          const SizedBox(height: HollowSpacing.xs),
+          HollowTextField(
+            key: const ValueKey('node-address'),
+            controller: _address,
+            hintText: kNodeAddressHint,
+            autofocus: true,
+            keyboardType: TextInputType.url,
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _ready ? _read() : null,
           ),
-          if (newId != null) ...[
-            const SizedBox(height: HollowSpacing.md),
-            HollowCopyField(
-              value: nodeFingerprint(newId),
-              label: 'New fingerprint',
-            ),
-          ],
         ],
-      ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final probe = _probe;
+    final moved = probe != null &&
+        widget.replacing != null &&
+        widget.replacing!.nodeId != probe.nodeId;
+    final String title;
+    if (probe != null) {
+      title = moved ? kNodeKeyChangedTitle : kNodeTrustTitle;
+    } else if (widget.keyChanged) {
+      title = kNodeKeyChangedTitle;
+    } else {
+      title = widget.replacing == null ? kNodeConnectTitle : kNodeChangeTitle;
+    }
+    return HollowDialog(
+      title: title,
+      width: 420,
+      busy: actionRunning,
+      error: actionError,
+      content: probe != null
+          ? _compare(probe)
+          : widget.keyChanged
+              ? const HollowDialogText(kNodeKeyReading)
+              : _addressStep(),
       actions: [
         HollowButton.ghost(
           onPressed: actionRunning ? null : () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
-        HollowButton.filled(
-          onPressed: newId == null ? null : _trust,
-          loading: actionRunning,
-          child: const Text(kNodeKeyChangedConfirm),
-        ),
+        if (probe == null)
+          HollowButton.filled(
+            onPressed: _ready ? _read : null,
+            loading: actionRunning,
+            child: Text(widget.keyChanged ? kNodeTryAgain : kNodeNext),
+          )
+        else
+          HollowButton.filled(
+            onPressed: _ready ? () => _trust(probe) : null,
+            loading: actionRunning,
+            child: Text(moved ? kNodeKeyChangedConfirm : kNodeTrustConfirm),
+          ),
       ],
     );
   }

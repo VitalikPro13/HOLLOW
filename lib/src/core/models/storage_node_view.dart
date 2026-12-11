@@ -1,8 +1,9 @@
-/// What the storage node screens draw (storage nodes phase 1, S8). Plain data:
-/// the fields Rust already hands Dart (`api/storage_node.rs`) sit beside the
-/// ones that have no FFI yet, which the wiring fills from the node's health
-/// book and signed `/status`.
+/// What the storage node screens draw (storage nodes S8): plain data built
+/// from `api/storage_node.rs`, so the widgets never read the FFI themselves.
 library;
+
+import 'package:hollow/src/core/models/call_record.dart';
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 
 /// How our own node looks from this device, worst first where several apply.
 enum OwnNodeHealth {
@@ -18,6 +19,9 @@ enum OwnNodeHealth {
   /// It answers but takes no more writes (its quota is reserved).
   full,
 
+  /// It answers, but files Hollow put on it are not there.
+  missing,
+
   /// The address answers for another key than the one trusted on first use.
   keyChanged,
 }
@@ -29,31 +33,28 @@ class OwnNodeView {
   /// `OwnNodeFfi.node_id`: 32 hex characters.
   final String nodeId;
 
-  /// FFI gap: `hbp_client::health` (answers, accepting, holds, key_changed).
+  /// The node id in eight groups of four, as `hollow-blobd` prints it; Rust
+  /// spells it (`hbp_auth::node_fingerprint`).
+  final String fingerprint;
+
   final OwnNodeHealth health;
 
-  /// FFI gap: with [OwnNodeHealth.keyChanged], the node id the address now
-  /// answers for (`hbp_client::key_changed` keeps only a flag today).
-  final String? newNodeId;
-
-  /// FFI gap: `NodeHealth.at_ms`, the last change this device saw.
+  /// When this device last saw the node change.
   final DateTime? checkedAt;
 
-  /// FFI gap: the signed `/status` (`used_bytes`, `quota_bytes`,
-  /// `max_file_bytes`), all set by the node's operator.
+  /// From the node's newest signed status; its operator sets them.
   final int? usedBytes;
   final int? quotaBytes;
   final int? maxFileBytes;
 
-  /// The MASTER ids of friends who accepted our offer (`node_out` rows whose
-  /// current choice accepts). No list FFI yet: `storage_node_link` per friend.
+  /// The MASTER ids of friends who accepted our offer of this node.
   final List<String> friendsUsing;
 
   const OwnNodeView({
     required this.endpoint,
     required this.nodeId,
+    required this.fingerprint,
     this.health = OwnNodeHealth.checking,
-    this.newNodeId,
     this.checkedAt,
     this.usedBytes,
     this.quotaBytes,
@@ -61,23 +62,69 @@ class OwnNodeView {
     this.friendsUsing = const [],
   });
 
-  /// The node id in eight groups of four, as `hollow-blobd setup-token`
-  /// prints it (`hbp_auth::node_fingerprint`).
-  String get fingerprint => nodeFingerprint(nodeId);
-
   /// The address without its scheme, for a sentence.
   String get host => Uri.tryParse(endpoint)?.host.isNotEmpty == true
       ? Uri.parse(endpoint).host
       : endpoint;
 }
 
-/// `hbp_auth::node_fingerprint`, from the node id.
-String nodeFingerprint(String nodeId) {
-  final groups = <String>[];
-  for (var i = 0; i < nodeId.length; i += 4) {
-    groups.add(nodeId.substring(i, i + 4 > nodeId.length ? nodeId.length : i + 4));
-  }
-  return groups.join('-');
+/// How this device sees our node, worst first: a key we never trusted, then
+/// silence, missing files, no room.
+OwnNodeHealth ownNodeHealthFrom(node_api.OwnNodeHealthFfi? h) {
+  if (h == null) return OwnNodeHealth.checking;
+  if (h.keyChanged) return OwnNodeHealth.keyChanged;
+  if (h.atMs == 0) return OwnNodeHealth.checking;
+  if (!h.answers) return OwnNodeHealth.notAnswering;
+  if (h.holds == false) return OwnNodeHealth.missing;
+  if (!h.accepting) return OwnNodeHealth.full;
+  return OwnNodeHealth.ok;
+}
+
+OwnNodeView ownNodeViewFrom(node_api.OwnNodeFfi own,
+        node_api.OwnNodeHealthFfi? health, List<String> friendsUsing) =>
+    OwnNodeView(
+      endpoint: own.endpoint,
+      nodeId: own.nodeId,
+      fingerprint: own.fingerprint,
+      health: ownNodeHealthFrom(health),
+      checkedAt: health == null || health.atMs == 0
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(health.atMs),
+      usedBytes: health?.usedBytes?.toInt(),
+      quotaBytes: health?.quotaBytes?.toInt(),
+      maxFileBytes: health?.maxFileBytes?.toInt(),
+      friendsUsing: friendsUsing,
+    );
+
+/// What a node at a typed address says it is, before anything is trusted.
+class NodeProbeView {
+  /// The address as it is kept.
+  final String endpoint;
+  final String nodeId;
+  final String fingerprint;
+
+  /// Someone holds it already: no setup token, and it connects only if it is
+  /// ours.
+  final bool claimed;
+
+  /// The key our node already has (a new address for it).
+  final bool sameAsOurs;
+
+  const NodeProbeView({
+    required this.endpoint,
+    required this.nodeId,
+    required this.fingerprint,
+    this.claimed = false,
+    this.sameAsOurs = false,
+  });
+
+  factory NodeProbeView.from(node_api.NodeProbeFfi p) => NodeProbeView(
+        endpoint: p.endpoint,
+        nodeId: p.nodeId,
+        fingerprint: p.fingerprint,
+        claimed: p.claimed,
+        sameAsOurs: p.sameAsOurs,
+      );
 }
 
 /// Who our node is offered to, and what we do with offers made to us.
@@ -99,15 +146,38 @@ class NodeSharingView {
   });
 }
 
-/// A friend's offer we have not answered: `IncomingOfferFfi` in state "ask".
-class NodeOfferView {
+/// A friend's offer of their node, as the DM's Hollow note shows it.
+class NodeOfferView implements DmTimelineMark {
   /// The friend's MASTER id.
   final String owner;
 
   /// The node's host, for display only.
   final String host;
 
-  const NodeOfferView({required this.owner, required this.host});
+  /// "ask" | "accepted" | "declined": our identity's answer on this device.
+  final String state;
+
+  /// When the friend signed the offer: where the chat places the note.
+  final DateTime at;
+
+  const NodeOfferView({
+    required this.owner,
+    required this.host,
+    this.state = 'ask',
+    required this.at,
+  });
+
+  factory NodeOfferView.from(node_api.IncomingOfferFfi o) => NodeOfferView(
+        owner: o.owner,
+        host: o.host,
+        state: o.state,
+        at: DateTime.fromMillisecondsSinceEpoch(o.atMs),
+      );
+
+  bool get unanswered => state == 'ask';
+
+  @override
+  DateTime get placedAt => at;
 }
 
 /// The node link with one friend, both ways (`NodeLinkFfi` plus our own view).
@@ -122,10 +192,10 @@ class NodeLinkView {
   final bool? theirOwnerOk;
   final bool? theirFriendOk;
 
-  /// FFI gap: our own node answers and holds our files (`hbp_client::health`).
+  /// Our own node answers and holds what was probed, as this device last saw.
   final bool? ourNodeOk;
 
-  /// FFI gap: this device reaches their node (`NodeHealth.reachable` for it).
+  /// This device reached their node on its last real download; never probed.
   final bool? weReachTheirs;
 
   /// Our node's host and theirs, for display.
@@ -144,6 +214,19 @@ class NodeLinkView {
     this.ourHost = '',
     this.theirHost = '',
   });
+
+  factory NodeLinkView.from(node_api.NodeLinkFfi f) => NodeLinkView(
+        weOffer: f.weOffer,
+        theyAccepted: f.theyAccepted,
+        theyOffer: f.theyOffer,
+        weAccepted: f.weAccepted,
+        theirOwnerOk: f.theirOwnerOk,
+        theirFriendOk: f.theirFriendOk,
+        ourNodeOk: f.ourNodeOk,
+        weReachTheirs: f.weReachTheirs,
+        ourHost: f.ourHost,
+        theirHost: f.theirHost,
+      );
 
   /// Nothing to show: neither of us offers a node to the other.
   bool get isEmpty => !weOffer && !theyOffer;

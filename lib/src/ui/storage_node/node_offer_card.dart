@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
+import 'package:hollow/src/core/models/storage_node_view.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
@@ -9,34 +10,34 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/chat/message_row.dart';
+import 'package:hollow/src/ui/chat/message_text_parser.dart' show isTouchForm;
 import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
-/// The widest the offer card grows in a wide chat, like a message card.
-const double _kCardMaxWidth = 520;
+/// The widest the note's text runs in a wide chat, like a message.
+const double _kNoteMaxWidth = 520;
 
-/// A friend's storage node offer, in the DM above the composer until it is
-/// answered (shown once: the answer, ours or a sibling's, takes it away).
-/// Until Accept nothing of theirs is fetched from the node.
-class NodeOfferCard extends ConsumerStatefulWidget {
-  /// The DM's peer, device or master.
-  final String peerId;
-  final bool touch;
+/// A friend's storage node offer as Hollow's note in the DM timeline, placed
+/// at the offer's time. Until Accept nothing of theirs is fetched from the
+/// node; once answered, it says so and the profile is where it changes.
+class NodeOfferNote extends ConsumerStatefulWidget {
+  final NodeOfferView note;
 
-  const NodeOfferCard({super.key, required this.peerId, this.touch = false});
+  const NodeOfferNote({super.key, required this.note});
 
   @override
-  ConsumerState<NodeOfferCard> createState() => _NodeOfferCardState();
+  ConsumerState<NodeOfferNote> createState() => _NodeOfferNoteState();
 }
 
-class _NodeOfferCardState extends ConsumerState<NodeOfferCard> {
+class _NodeOfferNoteState extends ConsumerState<NodeOfferNote> {
   /// The answer being sent: true = accept, false = not now.
   bool? _sending;
 
-  Future<void> _answer(String owner, bool accept) async {
+  Future<void> _answer(bool accept) async {
     setState(() => _sending = accept);
     try {
-      await ref.read(nodeActionsProvider).answerOffer(owner, accept);
+      await ref.read(nodeActionsProvider).answerOffer(widget.note.owner, accept);
     } catch (e) {
       if (mounted) {
         HollowToast.show(context, friendlyError(e),
@@ -49,87 +50,73 @@ class _NodeOfferCardState extends ConsumerState<NodeOfferCard> {
 
   @override
   Widget build(BuildContext context) {
-    if (!ref.watch(storageNodeUiProvider)) return const SizedBox.shrink();
-    final master = ref.watch(deviceLinkProvider).identityOf(widget.peerId);
-    final offer = ref.watch(nodeOfferViewProvider(master));
-    if (offer == null) return const SizedBox.shrink();
+    final note = widget.note;
     final hollow = HollowTheme.of(context);
     final name = displayNameForPeer(
-        ref.watch(profileProvider.select((p) => p[master])), master);
-    final touch = widget.touch;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-          HollowSpacing.lg, HollowSpacing.sm, HollowSpacing.lg, HollowSpacing.sm),
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: _kCardMaxWidth),
-          child: Semantics(
-            container: true,
-            liveRegion: true,
-            child: Container(
-              key: const ValueKey('node-offer-card'),
-              padding: const EdgeInsets.all(HollowSpacing.lg),
-              decoration: BoxDecoration(
-                color: hollow.elevated,
-                borderRadius: BorderRadius.circular(hollow.radiusLg),
+        ref.watch(profileProvider.select((p) => p[note.owner])), note.owner);
+    final touch = isTouchForm;
+    final text = (touch ? HollowTypography.bodyTouch : HollowTypography.body)
+        .copyWith(color: hollow.textPrimary);
+    final quiet = (touch ? HollowTypography.body : HollowTypography.bodySmall)
+        .copyWith(color: hollow.textSecondary);
+    final answer = switch (note.state) {
+      'accepted' => kNodeOfferAccepted,
+      'declined' => kNodeOfferDeclined,
+      _ => null,
+    };
+    return HollowNoteRow(
+      timestamp: note.at,
+      semanticLabel: [
+        nodeOfferTitle(name),
+        nodeOfferBody(name),
+        ?answer,
+      ].join(' '),
+      body: ConstrainedBox(
+        key: const ValueKey('node-offer-note'),
+        constraints: const BoxConstraints(maxWidth: _kNoteMaxWidth),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ExcludeSemantics(
+              child: Text('${nodeOfferTitle(name)}. ${nodeOfferBody(name)}',
+                  style: text),
+            ),
+            const SizedBox(height: HollowSpacing.xs),
+            ExcludeSemantics(
+              child: Text(
+                note.host,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: HollowTypography.monoSmall
+                    .copyWith(color: hollow.textTertiary),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+            ),
+            const SizedBox(height: HollowSpacing.sm),
+            if (answer != null)
+              ExcludeSemantics(child: Text(answer, style: quiet))
+            else
+              Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
-                    nodeOfferTitle(name),
-                    style: (touch
-                            ? HollowTypography.subheading
-                            : HollowTypography.label)
-                        .copyWith(color: hollow.textPrimary),
+                  HollowButton.ghost(
+                    compact: !touch,
+                    touch: touch,
+                    loading: _sending == false,
+                    onPressed: _sending != null ? null : () => _answer(false),
+                    child: const Text(kNodeOfferNotNow),
                   ),
-                  const SizedBox(height: HollowSpacing.xs),
-                  Text(
-                    nodeOfferBody(name),
-                    style: (touch
-                            ? HollowTypography.body
-                            : HollowTypography.bodySmall)
-                        .copyWith(color: hollow.textSecondary),
-                  ),
-                  const SizedBox(height: HollowSpacing.sm),
-                  Text(
-                    offer.host,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: HollowTypography.monoSmall
-                        .copyWith(color: hollow.textTertiary),
-                  ),
-                  const SizedBox(height: HollowSpacing.md),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      HollowButton.ghost(
-                        compact: !touch,
-                        touch: touch,
-                        loading: _sending == false,
-                        onPressed: _sending != null
-                            ? null
-                            : () => _answer(offer.owner, false),
-                        child: const Text(kNodeOfferNotNow),
-                      ),
-                      const SizedBox(width: HollowSpacing.sm),
-                      HollowButton.filled(
-                        compact: !touch,
-                        touch: touch,
-                        loading: _sending == true,
-                        onPressed: _sending != null
-                            ? null
-                            : () => _answer(offer.owner, true),
-                        child: const Text(kNodeOfferAccept),
-                      ),
-                    ],
+                  const SizedBox(width: HollowSpacing.sm),
+                  HollowButton.outline(
+                    compact: !touch,
+                    touch: touch,
+                    loading: _sending == true,
+                    onPressed: _sending != null ? null : () => _answer(true),
+                    child: const Text(kNodeOfferAccept),
                   ),
                 ],
               ),
-            ),
-          ),
+          ],
         ),
       ),
     );
