@@ -3,12 +3,13 @@
 # `apksigner verify --print-certs` prints it.
 #
 # old: the v2 signer of every APK up to 0.15 (the "Android Debug" key in
-# D:\dev\Android\.android\debug.keystore on the PC). It signs v2 forever after the
-# rotation too, so Android 7 to 8.1 keep accepting updates.
+# D:\dev\Android\.android\debug.keystore on the PC). Until the key ceremony it signs
+# release APKs v2; at the ceremony it signs the rotation lineage once and is then retired.
 old b18fce373d9dabc8b8fbb08286baa87b262295be738471e22321854b1c5a2ff8
 #
 # new: the release key's certificate, added at the key ceremony
-# (the release skill). Once this line exists every release APK
-# must carry the v3 rotation old -> new, and an APK the old key alone signs is refused.
+# (the release skill). Once this line exists every release APK is
+# minSdk 28 and signed v3 ONLY by this key with the lineage old -> new (one signer), and
+# an APK the old key signed is refused.
 # Never remove it again after a rotated APK shipped: Android 9+ installs would refuse
 # every later old-key-only update.

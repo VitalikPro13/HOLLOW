@@ -26,7 +26,9 @@ android {
         applicationId = "com.anonlisten.hollow"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        // Android 9: release APKs are signed APK Signature Scheme v3 only (one signer for
+        // every channel, the release skill), which Android 7 to 8.1 cannot read.
+        minSdk = 28
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -35,9 +37,9 @@ android {
     buildTypes {
         release {
             // Unsigned on purpose: scripts/android_signing.ps1 signs release APKs (the
-            // old key's v2 plus the release key's v3 rotation, which Gradle cannot do) and
-            // checks them against android/signing_pins.txt. Debug and profile builds keep
-            // the machine's debug key; a local release-mode run is `flutter run --profile`.
+            // release key's v3 with the lineage from the old key, which Gradle cannot do)
+            // and checks them against android/signing_pins.txt. Debug and profile builds keep
+            // the machine's debug key and are debuggable: no stand-in for a release APK.
             signingConfig = null
         }
     }

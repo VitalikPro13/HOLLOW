@@ -17,7 +17,7 @@ Items marked UNVERIFIED could not be confirmed from a primary source.
   3. **Prebuilt OpenSSL.** The Android SQLCipher build links four committed static libraries, `rust/hollow_core/.cargo/android-openssl-headers/lib/*/libcrypto.a`. The scanner fails `.a` files, and a recipe that deletes them breaks our build.
   4. **Other committed binaries** (desktop `libwebrtc.so` and `.dll`, relay fuzz corpus `.tar.gz`, test fixtures). These are trivial to handle with `rm:` in the recipe.
 - **Anti-features we would get without changes:** NonFreeNet (the shop, Klipy GIF search, IGDB, FFZ), possibly NonFreeAdd (the shop), possibly Tracking (Android fetches the update manifest at startup without asking), and possibly NonFreeAssets (sounds with no written license, and branding the README excludes from the open-source license). Each one can be avoided with a `HOLLOW_FDROID` compile-time gate, most of which mirror gates we already have for store builds.
-- **Recommended path:** an `fdroid` build variant driven by one script in our repo (`scripts/fdroid/prepare.sh`), a `--dart-define=HOLLOW_FDROID=true` gate and a Gradle property, built per ABI, **signed by F-Droid** at first. Submit as a merge request to fdroiddata, modelled on FluffyChat (Flutter + Rust through cargokit + flutter_webrtc + UnifiedPush) and Obtainium (Flutter `fdroid` flavor + per-ABI splits).
+- **Recommended path:** an `fdroid` build variant driven by one script in our repo (`scripts/fdroid/prepare.sh`), a `--dart-define=HOLLOW_FDROID=true` gate and a Gradle property, built per ABI, **developer-signed** with our release key as a reproducible build (decided Dec 11 2026, section 7), so every source carries one signer. Submit as a merge request to fdroiddata, modelled on FluffyChat (Flutter + Rust through cargokit + flutter_webrtc + UnifiedPush) and Obtainium (Flutter `fdroid` flavor + per-ABI splits).
 
 ---
 
@@ -115,7 +115,7 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 - **Per-ABI version codes.** F-Droid wants one build block per ABI, each with its own versionCode, the ABI digit lowest, ordered armeabi-v7a < arm64-v8a < x86 < x86_64 (Quick Start Guide). Flutter's `--split-per-abi` default (ABI×1000 + code) does not fit that rule. Copy Obtainium's `versionCodeOverride = versionCode * 10 + abi` in `android/app/build.gradle.kts`, active only under `hollow.fdroid`.
 - **APK size.** The 0.14.3 universal APK is 370 MB. Native libraries are stored uncompressed. `libhollow_core.so` alone is 60 MB for arm64 and carries `debug = "line-tables-only"` symbols. MDK adds about 10 MB per ABI. `NotoColorEmoji.ttf` (10 MB) is only used on Windows and Linux. Splits bring one ABI to roughly 100 MB. Stripping Rust symbols for Android (`strip = "debuginfo"` in an Android-only profile or cargokit flags) and compressing native libraries (`packaging.jniLibs.useLegacyPackaging = true` for the F-Droid build) should cut that a lot. F-Droid has no hard size limit, but reviewers and users notice; IzzyOnDroid's rule of thumb is 30 MB.
 - **Gradle heap.** `android/gradle.properties` asks for `-Xmx8G`. The F-Droid build VM's RAM is UNVERIFIED. If the first CI build runs out of memory, the recipe can lower it with sed.
-- **Signing config.** `release { signingConfig = signingConfigs.getByName("debug") }` signs release builds with whatever debug keystore exists. Under `hollow.fdroid`, set no signing config so Gradle writes an unsigned APK (Obtainium's recipe deletes the `buildTypes` block for the same reason).
+- **Signing config.** Done on `feat/android-key-rotation`: the release build type has no signing config, so Gradle writes an unsigned APK (Obtainium's recipe deletes the `buildTypes` block for the same reason); our releases are signed afterwards by `scripts/android_signing.ps1`.
 
 ---
 
@@ -335,30 +335,30 @@ What each file needs:
 
 ## 7. Signing and reproducible builds
 
-**Where we stand.** Every website APK is signed with a machine-local Android **debug** keystore (cert SHA-256 `b18fce37...`, see `reference_android_debug_keystore_signing`; audit finding C-DIST-03). It is a universal 370 MB APK with versionCode equal to the pubspec build number (64).
+**Where we stand.** Every website APK up to 0.15 is signed with a machine-local Android **debug** keystore (cert SHA-256 `b18fce37...`, see `reference_android_debug_keystore_signing`; audit finding C-DIST-03), v2 only, minSdk 24. From 0.15.1 (the key ceremony, the release skill) every release APK is minSdk 28 and signed with APK Signature Scheme **v3 only** by a real release key, carrying a signed lineage from the debug key, so existing installs on Android 9+ update in place. Android 7 to 8.1 get no further update.
 
-**Two F-Droid modes:**
+**Decision (Vitalik, Dec 11 2026): developer-signed, one signer everywhere.** Our download, IzzyOnDroid and F-Droid's reproducible developer-signed build all carry the release key, so users can move between the three sources without an uninstall (which on Hollow wipes the device identity and local DB).
 
-| | F-Droid-signed (default) | Developer-signed reproducible |
+Why v3 only: fdroidserver's `get_first_signer_certificate` (common.py) collects the v3 and the v2 certificate and refuses the APK ("APK signatures have different certificates") when they differ. A rotation that kept Android 7 to 8.1 would need v2 by the old key next to v3 by the new one, which both IzzyOnDroid and F-Droid refuse. Checked with fdroidserver 2.4.6 on test APKs: the v3-only rotated APK yields exactly one certificate, the release key's; the v2-old + v3-new layout yields none.
+
+**The two F-Droid modes, for the record:**
+
+| | F-Droid-signed (not chosen) | Developer-signed reproducible (chosen) |
 |---|---|---|
-| How | F-Droid builds, signs with its own per-app key | F-Droid builds, compares with our APK (`Binaries:`/`binary:`), publishes **ours** if identical apart from the signature; `AllowedAPKSigningKeys: <our cert sha256>` |
-| Our work | None beyond the recipe | Per-ABI F-Droid-variant APKs built in an environment that matches F-Droid byte for byte: same Flutter commit, NDK r28c, Rust 1.99.1 with `--remap-path-prefix`, same `CARGO_HOME` and build path, `codegen-units = 1`, `--build-id=none`, apksigner from build-tools 34, zipalign page-size 16 (Obtainium uses `reproducible-apk-tools`). Everything Rust and C in a 100 MB native payload has to be deterministic. |
+| How | F-Droid builds, signs with its own per-app key | F-Droid builds, compares with our APK (`Binaries:`/`binary:`), publishes **ours** if identical apart from the signature; `AllowedAPKSigningKeys: <release cert sha256>` |
+| Our work | None beyond the recipe | Per-ABI F-Droid-variant APKs built in an environment that matches F-Droid byte for byte: same Flutter commit, NDK r28c, Rust 1.99.1 with `--remap-path-prefix`, same `CARGO_HOME` and build path, `codegen-units = 1`, `--build-id=none`, zipalign page-size 16 (Obtainium uses `reproducible-apk-tools`). Everything Rust and C in a 100 MB native payload has to be deterministic. |
 | On a mismatch | n/a | "F-Droid will skip publishing this version" |
-| Switching source | Our APK and F-Droid's have different signers. Moving between them means uninstall + reinstall, which on Hollow wipes the device identity and local DB (recovery: device link from another device, phrase restore, or `.hollow` backup). | Same key everywhere, so users can move freely between GitHub, website and F-Droid |
+| Switching source | Different signers: moving means uninstall + reinstall | Same key everywhere, so users move freely between GitHub, website, IzzyOnDroid and F-Droid |
 | Google developer verification (enforcement began Sep 30, 2026 in BR/ID/SG/TH; wider in 2027) | F-Droid's open letter names its own signing of apps as a key problem; how F-Droid-signed apps fare is unresolved (UNVERIFIED for late 2026) | Our registered key covers the F-Droid copy too |
 | versionCodes | Independent of ours | Our website APKs must adopt the same `10 * c + abi` per-ABI scheme, or users bounce between codes (a website 66 after an F-Droid 652 is a downgrade) |
 
-**Recommendation.** Launch **F-Droid-signed**. This is FluffyChat's exact path and needs no change to our release pipeline. Reproducible Flutter + Rust + cargokit with a 60 MB Rust library is a long tail. A single non-deterministic byte silently skips a release, which hurts at our weekly cadence, especially across protocol breaks.
-
-Revisit developer-signed builds as a later, deliberate step, bundled with the release-key migration C-DIST-03 already calls for. That migration is itself a breaking change for sideload users ("treat any key change as a breaking migration"), so doing both at once costs users one reinstall instead of two. F-Droid's docs warn that switching an app to developer signatures later forces its F-Droid users to reinstall. Accept that, or decide now to do the key migration first and go reproducible from day one. This is the one real fork in the plan, and it is Vitalik's call.
-
-Either way, move Android release signing off the debug keystore before any second channel (IzzyOnDroid outright requires a release key) and back the new key up the way `reference_signing_backup_mini` describes.
+**What is left for the F-Droid listing.** The reproducible build is the long tail: Flutter + Rust + cargokit with a 60 MB Rust library, where one non-deterministic byte silently skips a release (painful at a weekly cadence, especially across protocol breaks). Open items: the per-ABI versionCode scheme on our side; whether F-Droid's signature copy (apksigcopier) carries a v3 block with a lineage intact is UNVERIFIED until the first recipe build, so test it then. Signing no longer blocks IzzyOnDroid either; what it still needs is in step 15 of section 8 (the F-Droid variant, per-ABI APKs, size).
 
 ---
 
 ## 8. Step-by-step plan, now to listed
 
-1. **Decide** the two open choices: (a) gate the shop, Klipy, IGDB and FFZ out of the F-Droid build (recommended) or accept NonFreeNet; (b) F-Droid-signed (recommended) or release key + reproducible first.
+1. **Decide** the two open choices: (a) gate the shop, Klipy, IGDB and FFZ out of the F-Droid build (recommended) or accept NonFreeNet; (b) signing: DECIDED Dec 11 2026, developer-signed reproducible with the release key (section 7).
 2. **Licensing hygiene:** written CC0/CC-BY for the sounds from Rong-Yao plus `assets/sounds/LICENSE`; branding license wording; SPDX id for the app.
 3. **OpenSSL from source** (2.4 A) and deletion of the committed `libcrypto.a`. Prove it in a normal Android release first.
 4. **Firebase isolation:** `FcmLink` + stub, Gradle split into `play-services.gradle.kts`, UI and fallback gates. Prove the Play/website APK still gets FCM pushes on a phone and the stub build still gets UnifiedPush pushes (ntfy) on a phone, both ways (smoke both directions after a fresh join).
@@ -374,7 +374,7 @@ Either way, move Android release signing off the debug keystore before any secon
 14. **Operations:** F-Droid users get each release days after our tag (UNVERIFIED lag: build cycle plus signing). Relay deploys that break the wire format (like 0.14) need a compatibility window at least that long, or F-Droid users get cut off. Note this in the `release` skill.
 15. **Optional, in parallel:**
     - Our own F-Droid repo on anonlisten.com (`fdroid update` with our key), carrying the same F-Droid-variant APKs. Listed in a day, no review, users add the repo URL. This mirrors what we already do for Flatpak.
-    - **IzzyOnDroid** as an interim. It needs per-ABI APKs on GitHub releases, a release key (debug keys are refused), "no proprietary components" (so the F-Droid variant, not today's APK), and fits under its 30 MB-per-app rule of thumb only with an exception (we are at about 100 MB per ABI). It scans for trackers and runs its own reproducible-build checks. Not easier than F-Droid for us until size and signing are fixed.
+    - **IzzyOnDroid** as an interim. It needs per-ABI APKs on GitHub releases, a release key (done with 0.15.1: v3 only, one signer), "no proprietary components" (so the F-Droid variant, not today's APK), and fits under its 30 MB-per-app rule of thumb only with an exception (we are at about 100 MB per ABI). It scans for trackers and runs its own reproducible-build checks. Not easier than F-Droid for us until the size is fixed.
 
 ---
 

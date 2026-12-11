@@ -219,21 +219,34 @@ release pipeline is the `release` skill.
   Rust build does NOT fail `flutter build apk`: Gradle packages the STALE `.so`**;
   `build_release.ps1` scans the log for it. Rust TLS uses `webpki-roots`, NEVER
   `native-roots`. `feedback_android_platform`.
-- **Release APK signing** (`scripts/android_signing.ps1`, run by `build_release.ps1` step 6;
-  runbook the release skill): Gradle leaves the release APK UNSIGNED
-  (`signingConfig = null`; debug and profile keep the machine's debug key, a local
-  release-mode run is `--profile`). The script signs with apksigner and refuses any APK
-  whose certificates differ from `android/signing_pins.txt`: with only an `old` pin, v2 by
-  the PC's debug key (b18fce37, the key of every APK to 0.15); with a `new` pin, APK
-  Signature Scheme v3 rotation: v2 STILL by the old key (Android 7 to 8.1 read nothing
-  else, and apksigner signs v1/v2 with the lineage's OLDEST signer, so both keys sign every
-  release), v3 by the release key with `--rotation-min-sdk-version 28` (the default 33
-  puts the rotation in v3.1 and leaves Android 9 to 12 on the old key) and the lineage
-  old -> new, old signer with installed data and WITHOUT rollback (Android 9+ then refuse
-  old-key-only APKs). The pin file picks the mode, never the machine; the `new` pin is
-  never removed; release keys never go to CI. fdroidserver refuses an APK whose v2 and v3
-  certificates differ, so F-Droid developer-signed builds and IzzyOnDroid cannot take a
-  rotated APK (runbook §6). Self-test `pwsh scripts/android_signing_selftest.ps1`.
+- **Release APK signing** (`scripts/android_signing.ps1`; runbook
+  the release skill): minSdk is 28 (Android 7 to 8.1 dropped, Dec 11
+  2026) and Gradle leaves the release APK UNSIGNED (`signingConfig = null`; debug and profile
+  keep the machine's debug key and are debuggable, never a stand-in for a release APK). Every
+  APK is checked against `android/signing_pins.txt` AS COMMITTED (an edited or staged pin
+  file stops the run): with only an `old` pin, v2 by the PC's debug key (b18fce37, the key
+  of every APK to 0.15), which `build_release.ps1` step 6 signs itself; with a `new` pin,
+  APK Signature Scheme v3 ONLY by the release key with the lineage old -> new and
+  `--rotation-min-sdk-version 28` (the default 33 makes a v3.1 block), so the APK has ONE
+  signer (fdroidserver refuses an APK whose v2 and v3 certificates differ; one signer lets
+  IzzyOnDroid and F-Droid's developer-signed build take our APK). Traps: apksigner's
+  default verify of a minSdk-28 APK does NOT report a v2 block or JAR files that are there
+  (check with `--min-sdk-version 24` plus a zip scan), and it verifies a v3-only APK whose
+  minSdk is 24 (check minSdk yourself). The lineage's old signer holds installed data AND
+  permission (no permission = every upgrade fails with INSTALL_FAILED_DUPLICATE_PERMISSION:
+  Hollow declares AndroidX's DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION, and 9+ lets the
+  rotated APK redeclare it only through that capability; proven API 28/31/37) and NOT
+  rollback (9+ then refuse old-key-only APKs), shared-uid or auth. Then step 6 leaves
+  `hollow-<tag>-android-unsigned.apk` and Vitalik signs it in HIS OWN terminal with
+  `scripts/android_sign_release.ps1`, which asks for the password: the release agent runs
+  build_release in the background (no prompt possible) and an env password would reach every
+  child (Gradle daemon, cargo, Inno, signtool); build_release drops
+  `HOLLOW_ANDROID_RELEASE_KS_PASS` at start. Signing preserves Gradle's alignment and must pass
+  `zipalign -c -P 16 4`; it writes `<out>.partial` and moves only a verified APK; both
+  release names die before the Gradle build, so no failed step leaves a stale APK. The pin
+  file picks the mode, never the machine; the `new` pin is never removed; release keys never
+  go to CI. Self-test `pwsh scripts/android_signing_selftest.ps1` (also Windows PowerShell
+  5.1; needs git).
 - Kotlin incremental compilation is OFF (`android/gradle.properties`, `kotlin.incremental=false`).
   Plugin sources live in version-named pub-cache dirs, so a package bump moves every file, and
   incremental Kotlin then emitted NO class for a moved file whose class kept its name: desktop_drop

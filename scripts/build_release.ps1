@@ -15,8 +15,12 @@
       3. Inno Setup compile installer\hollow.iss into setup.exe
       4. scripts\sign_file.ps1      (sign the setup.exe)
       5. Compress the Release folder into hollow-<ver>-win64.zip (portable)
-      6. flutter build apk --release (unsigned) -> android_signing.ps1 signs and
-         verifies it against android\signing_pins.txt -> installer\Output\
+      6. flutter build apk --release (unsigned). With only the old pin in the
+         committed android\signing_pins.txt, android_signing.ps1 signs it with the
+         old key and verifies it -> installer\Output\hollow-<tag>-android.apk.
+         Once a release key is pinned it leaves hollow-<tag>-android-unsigned.apk:
+         Vitalik signs it in his own terminal with scripts\android_sign_release.ps1
+         (the release keystore password is never typed into this script).
       7. scp-pull macOS dmg + zip from the Mac     (MAC_SSH)
       8. scp-pull Linux flatpak + tarball from VM  (LINUX_SSH)
 
@@ -148,6 +152,10 @@ Write-Host "Hollow release pipeline - version $Version$(if ($AppBuild -gt 0) { "
 
 # Release builds never use the shared debug Rust build (cargokit ignores it too).
 Remove-Item Env:HOLLOW_CARGOKIT_SHARED_DIR -ErrorAction SilentlyContinue
+# The Android release key's password belongs to android_sign_release.ps1 alone: from here
+# it would reach every child (flutter, the Gradle daemon that outlives the run, cargo,
+# Inno, signtool, scp).
+Remove-Item Env:HOLLOW_ANDROID_RELEASE_KS_PASS -ErrorAction SilentlyContinue
 
 # --- 1. Build ---
 if (-not $SkipBuild) {
@@ -279,6 +287,11 @@ if (-not $SkipZip) {
 $apkPath = $null
 if (-not $SkipAndroid) {
     Step 6 'flutter build apk --release'
+    # Before the build: a failed or interrupted run never leaves an earlier APK under this
+    # release's name, and an edited pin file stops the run before 20 minutes of Gradle.
+    . (Join-Path $PSScriptRoot 'android_signing.ps1')
+    $null = Remove-AndroidReleaseOutputs $outDir $Tag
+    $androidPins = Read-CommittedAndroidPins $repo
     Push-Location $repo
     try {
         # Run through cmd so the native tools' stderr merges into stdout: under
@@ -300,30 +313,19 @@ if (-not $SkipAndroid) {
             throw "flutter build apk reported native (cargokit) build errors; the APK may carry a STALE libhollow_core.so. Full log: $apkLog"
         }
     } finally { Pop-Location }
-    # Gradle leaves the release APK unsigned; it is signed here and refused unless its
-    # certificates match android\signing_pins.txt (android_signing.ps1).
-    $builtApk = Join-Path $repo 'build\app\outputs\flutter-apk\app-release.apk'
-    if (Test-Path $builtApk) {
-        if ($SkipSign) {
-            $apkPath = Join-Path $outDir "hollow-$Tag-android-unsigned.apk"
-            Copy-Item $builtApk $apkPath -Force
-        } else {
-            . (Join-Path $PSScriptRoot 'android_signing.ps1')
-            $oldKs = $cfg['ANDROID_OLD_KEYSTORE']
-            if (-not $oldKs -and $env:ANDROID_USER_HOME) { $oldKs = Join-Path $env:ANDROID_USER_HOME 'debug.keystore' }
-            if (-not $oldKs) { throw 'no ANDROID_OLD_KEYSTORE in release.local.env and no ANDROID_USER_HOME' }
-            $oldAlias = $cfg['ANDROID_OLD_KEY_ALIAS']
-            if (-not $oldAlias) { $oldAlias = 'androiddebugkey' }
-            $apkPath = Join-Path $outDir "hollow-$Tag-android.apk"
-            $signMode = Invoke-AndroidReleaseSign -Repo $repo -InApk $builtApk -OutApk $apkPath `
-                -PinFile (Join-Path $repo 'android\signing_pins.txt') `
-                -OldKeystore $oldKs -OldKeyAlias $oldAlias `
-                -ReleaseKeystore $cfg['ANDROID_RELEASE_KEYSTORE'] -ReleaseKeyAlias $cfg['ANDROID_RELEASE_KEY_ALIAS'] `
-                -Lineage $cfg['ANDROID_LINEAGE']
-            Write-Host "  APK signed and verified ($signMode)" -ForegroundColor Green
+    # Gradle leaves the release APK unsigned; the committed pins decide what happens to it.
+    $android = Invoke-AndroidReleaseStep -Repo $repo -OutDir $outDir -Tag $Tag `
+        -BuiltApk (Join-Path $repo 'build\app\outputs\flutter-apk\app-release.apk') `
+        -Pins $androidPins -Config $cfg -SkipSign:$SkipSign
+    $apkPath = $android.Apk
+    switch ($android.Mode) {
+        'awaiting-release-key' {
+            Write-Host "  APK built UNSIGNED: $apkPath" -ForegroundColor Yellow
+            Write-Host "  Vitalik signs it in his own terminal (it asks for the release keystore password):" -ForegroundColor Yellow
+            Write-Host "    .\scripts\android_sign_release.ps1 $apkPath" -ForegroundColor Yellow
         }
-    } else {
-        Write-Host "[WARN] APK not found at $builtApk (skipped)" -ForegroundColor Yellow
+        'unsigned' { Write-Host "  APK left unsigned (-SkipSign): $apkPath" -ForegroundColor Yellow }
+        default { Write-Host "  APK signed and verified ($($android.Mode))" -ForegroundColor Green }
     }
 } else { Step 6 'Android (SKIPPED)' }
 
