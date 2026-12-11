@@ -248,6 +248,167 @@ void main() {
           reason: 'the first leg\'s close dropped the second leg\'s decryptor');
     });
 
+    test('a media rebuild before the viewer\'s answer arrives keeps sealed '
+        'the leg it is waiting to decrypt', () async {
+      final (a, b) = _newPair(wire);
+      await a.share();
+      await wire.flush();
+      await b.call.watchRemoteScreenShare();
+      final held = await _holdNext(wire, to: 'alice', type: 'screen_answer');
+      // The call link fails while bob's answer is still on its way.
+      await a.call.debugRebuildMediaSession();
+      wire.queue.insert(0, held);
+      await wire.flush();
+      // Before the rebuilt voice session connects (it may never).
+      _expectSealed(a, b, sealed: true);
+      final legsBefore = a.legs.length + b.legs.length;
+      a.connected();
+      b.connected();
+      await wire.flush();
+      expect(a.legs.length + b.legs.length, legsBefore,
+          reason: 'its answer said it marks: nothing to offer again');
+      _expectSealed(a, b, sealed: true);
+    });
+
+    test('a late answer for an earlier leg never lands on the leg that '
+        'replaced it', () async {
+      final (a, b) = _newPair(wire);
+      await a.share();
+      await wire.flush();
+      await b.call.watchRemoteScreenShare();
+      final held = await _holdNext(wire, to: 'alice', type: 'screen_answer');
+      // A new size the live sender refuses: offered again on a second leg.
+      a.capRejects = true;
+      await b.send('screen_watch', _watch(true, width: 1280, height: 720));
+      await wire.flush();
+      wire.queue.add(held);
+      await wire.flush();
+      final out = a.currentOut!;
+      expect(a.legs.first.closed, isTrue);
+      expect(out.answers, hasLength(1),
+          reason: 'the first leg\'s answer landed on the second');
+      expect(shareSdpAnsweredLeg(out.answers.single), out.offerId);
+      _expectSealed(a, b, sealed: true);
+    });
+
+    test('a leg still sealing as the call ends makes no share cryptors that '
+        'outlive it', () async {
+      final (a, b) = _newPair(wire);
+      await a.share();
+      await wire.flush();
+      await b.call.watchRemoteScreenShare();
+      await wire.flush();
+      int keyed() =>
+          a.factory.calls.where((c) => c == 'setSharedKey:0').length;
+      final before = keyed();
+      a.capRejects = true;
+      final gate = sendersGate = Completer<void>();
+      final pending = a.receive(
+          'bob', 'screen_watch', _watch(true, width: 1280, height: 720));
+      await pumpEventQueue();
+      sendersGate = null;
+      // The leg resumes while the call's end disposes its share cryptors.
+      a.factory.keys.onDispose = () {
+        if (!gate.isCompleted) gate.complete();
+      };
+      await a.call.endCall();
+      await pending;
+      await pumpEventQueue();
+      a.factory.keys.onDispose = null;
+      expect(a.call.state.status, CallStatus.idle);
+      expect(keyed() - before, 0,
+          reason: 'a share cryptor service was keyed after the call ended');
+      // The next call, under another key.
+      // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+      a.call.state = CallState(
+          status: CallStatus.active,
+          peerId: 'bob',
+          callId: 'c2',
+          direction: CallDirection.outgoing,
+          sframeKey: 'bb' * 32);
+      await a.share();
+      await a.receive('bob', 'screen_watch', jsonEncode({
+        'call_id': 'c2',
+        'want': true,
+        'viewer_width': 1920,
+        'viewer_height': 1080,
+      }));
+      await pumpEventQueue();
+      expect(
+          wire.sent.where((m) =>
+              m.type == 'screen_offer' &&
+              (jsonDecode(m.payload) as Map)['call_id'] == 'c2'),
+          isNotEmpty);
+      expect(a.factory.keys.slots[0]!.first, 0xbb,
+          reason: 'the next call\'s share is sealed under the ended call\'s '
+              'key');
+    });
+
+    test('a connection listing a sender twice, a second sender of a kind, or '
+        'one without a track, still has every sending sender sealed',
+        () async {
+      final (a, b) = _newPair(wire);
+      await a.share();
+      await wire.flush();
+      a.extraFor = (leg) => [
+            _Sender(trackless: true),
+            _Sender(id: leg.sender.senderId),
+            _Sender(),
+          ];
+      await b.call.watchRemoteScreenShare();
+      await wire.flush();
+      expect(wire.sent.where((m) => m.type == 'screen_offer'), hasLength(1));
+      _expectSealed(a, b, sealed: true);
+      final out = a.currentOut!;
+      expect(a.factory.seals(out.extraSenders.last), isTrue,
+          reason: 'the second sender of the kind goes out unsealed');
+      expect(out.extraSenders.where(a.factory.seals), hasLength(1),
+          reason: 'one native sender, one cryptor; none without a track');
+    });
+
+    test('a connection listing a receiver twice, a second receiver of a '
+        'kind, or one without a track, still has every receiver with a track '
+        'opened', () async {
+      final (a, b) = _newPair(wire);
+      await a.share();
+      await wire.flush();
+      b.extraReceiversFor = (leg) => [
+            _Receiver(trackless: true),
+            _Receiver(id: leg.receiver.receiverId),
+            _Receiver(),
+          ];
+      await b.call.watchRemoteScreenShare();
+      await wire.flush();
+      expect(wire.sent.where((m) => m.type == 'screen_answer'), hasLength(1));
+      _expectSealed(a, b, sealed: true);
+      final inc = b.currentIn!;
+      expect(b.factory.opens(inc.extraReceivers.last), isTrue);
+      expect(inc.extraReceivers.where(b.factory.opens), hasLength(1),
+          reason: 'one native receiver, one decryptor');
+    });
+
+    test('a share in another call is never sealed under the earlier call\'s '
+        'key', () async {
+      final (a, b) = _newPair(wire);
+      await a.share();
+      await wire.flush();
+      await b.call.watchRemoteScreenShare();
+      await wire.flush();
+      // A new call id with no end seen for the first (state moved on).
+      // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+      a.call.state = a.call.state.copyWith(callId: 'c2', sframeKey: 'bb' * 32);
+      a.capRejects = true;
+      await a.receive('bob', 'screen_watch', jsonEncode({
+        'call_id': 'c2',
+        'want': true,
+        'viewer_width': 1280,
+        'viewer_height': 720,
+      }));
+      await pumpEventQueue();
+      expect(a.factory.keys.slots[0]!.first, 0xbb,
+          reason: 'the leg is sealed by the earlier call\'s service');
+    });
+
     test('a viewer that cannot open a sealed leg does not answer it',
         () async {
       final (a, b) = _newPair(wire);
@@ -310,6 +471,60 @@ void main() {
       }
     });
 
+    test('its answers, which name no leg, still land', () async {
+      final (a, o) = _oldPair(wire);
+      await a.share();
+      await wire.flush();
+      await o.watch();
+      await wire.flush();
+      expect(a.currentOut!.answers, hasLength(1));
+      expect(shareSdpAnsweredLeg(a.currentOut!.answers.single), isNull);
+    });
+
+    test('a media rebuild we start while its first answer is on its way: '
+        'the share is offered again, sealed at both ends', () async {
+      final (a, o) = _oldPair(wire);
+      await a.share();
+      await wire.flush();
+      await o.watch();
+      final held = await _holdNext(wire, to: 'alice', type: 'screen_answer');
+      await a.call.debugRebuildMediaSession();
+      // It answered before our media_restart reached it: that decryptor died
+      // with its voice session.
+      wire.queue.insert(0, held);
+      await wire.flush();
+      a.connected();
+      await wire.flush();
+      expect(a.legs.where((l) => l.role == 'out'), hasLength(2));
+      _expectSealed(a, o, sealed: true);
+    });
+
+    test('a media rebuild that drops the decryptor of the share we watch '
+        'also drops its pending re-watch', () async {
+      CallNotifier.shareDecryptGrace = const Duration(milliseconds: 20);
+      final (a, o) = _oldPair(wire);
+      await o.share();
+      await wire.flush();
+      await a.call.watchRemoteScreenShare();
+      await wire.flush();
+      final first = a.currentIn!;
+      final rx = a.factory.made
+          .lastWhere((c) => identical(c.receiver, first.receiver));
+      rx.onFrameCryptorStateChanged
+          ?.call('x', FrameCryptorState.FrameCryptorStateDecryptionFailed);
+      await a.call.debugRebuildMediaSession();
+      await wire.flush();
+      int watches() => wire.sent
+          .where((m) => m.from == 'alice' && m.type == 'screen_watch')
+          .length;
+      final before = watches();
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await wire.flush();
+      expect(watches(), before,
+          reason: 'a re-watch fired for a decryptor the rebuild dropped');
+      expect(a.currentIn, same(first));
+    });
+
     test('an offer it sealed reaches us after we stopped watching: the next '
         'leg still matches', () async {
       final (a, o) = _oldPair(wire);
@@ -349,6 +564,13 @@ void main() {
         await wire.flush();
         _expectSealed(a, o, sealed: true);
         _expectSealed(o, a, sealed: true);
+        // It holds the decryptor of that fresh leg again, so the next leg
+        // goes unsealed, as it does.
+        await o.unwatch();
+        await wire.flush();
+        await o.watch();
+        await wire.flush();
+        _expectSealed(a, o, sealed: false);
       });
     }
   });
@@ -394,6 +616,20 @@ String _watch(bool want, {int width = 1920, int height = 1080}) => jsonEncode({
       'viewer_height': height,
     });
 
+/// Delivers the wire's messages until the next [type] to [to], which it takes
+/// off the wire undelivered.
+Future<_Msg> _holdNext(_Wire wire,
+    {required String to, required String type}) async {
+  for (var i = 0; i < 200; i++) {
+    await pumpEventQueue();
+    if (wire.queue.isEmpty) continue;
+    final m = wire.queue.removeAt(0);
+    if (m.to == to && m.type == type) return m;
+    await wire.peers[m.to]!.receive(m.from, m.type, m.payload);
+  }
+  throw StateError('no $type to $to');
+}
+
 /// The sharer's live leg and the viewer's are one leg, and both ends agree.
 void _expectSealed(_Peer sharer, _Peer viewer, {required bool sealed}) {
   final out = sharer.currentOut;
@@ -408,11 +644,19 @@ void _expectSealed(_Peer sharer, _Peer viewer, {required bool sealed}) {
       reason: '${viewer.id} ${sealed ? 'cannot open' : 'opens'} the leg');
 }
 
+void _expectNoNativeCrash(List<_Peer> peers) {
+  for (final p in peers) {
+    expect(p.factory.nativeCrashes, isEmpty,
+        reason: '${p.id} made a cryptor native cannot make (the app crashes)');
+  }
+}
+
 (_NewSide, _NewSide) _newPair(_Wire wire) {
   final a = _NewSide('alice', 'bob', wire);
   final b = _NewSide('bob', 'alice', wire);
   addTearDown(a.dispose);
   addTearDown(b.dispose);
+  addTearDown(() => _expectNoNativeCrash([a, b]));
   return (a, b);
 }
 
@@ -420,6 +664,7 @@ void _expectSealed(_Peer sharer, _Peer viewer, {required bool sealed}) {
   final a = _NewSide('alice', 'bob', wire);
   final o = _OldSide('bob', 'alice', wire);
   addTearDown(a.dispose);
+  addTearDown(() => _expectNoNativeCrash([a, o]));
   return (a, o);
 }
 
@@ -497,7 +742,7 @@ class _NewSide extends _Peer {
   final String id;
   final _Wire wire;
   @override
-  final factory = FakeFrameCryptorFactory();
+  final factory = FakeFrameCryptorFactory()..nativeTrackRule = true;
   @override
   final legs = <_Leg>[];
   late final _Voice voice;
@@ -508,8 +753,14 @@ class _NewSide extends _Peer {
   /// Set: the next leg's offer waits for it.
   Completer<void>? offerGate;
 
+  /// Set: what each new leg's connection lists after its sender.
+  List<RTCRtpSender> Function(_Leg leg)? extraFor;
+  List<RTCRtpReceiver> Function(_Leg leg)? extraReceiversFor;
+
   ScreenShareService _newLeg() {
     final leg = _Leg(id, legs.length, () => !capRejects)..gate = offerGate;
+    leg.extraSenders.addAll(extraFor?.call(leg) ?? const []);
+    leg.extraReceivers.addAll(extraReceiversFor?.call(leg) ?? const []);
     legs.add(leg);
     return leg;
   }
@@ -543,7 +794,7 @@ class _OldSide extends _Peer {
   final String peer;
   final _Wire wire;
   @override
-  final factory = FakeFrameCryptorFactory();
+  final factory = FakeFrameCryptorFactory()..nativeTrackRule = true;
   @override
   final legs = <_Leg>[];
   late Future<FrameCryptorService> fc;
@@ -662,7 +913,12 @@ class _Leg extends ScreenShareService {
   final bool Function() capOk;
   final sender = _Sender();
   final receiver = _Receiver();
-  late final _Pc fakePc = _Pc(sender, receiver);
+  late final _Pc fakePc =
+      _Pc(sender, receiver, extraSenders, extraReceivers);
+
+  /// More senders and receivers the connection lists after its own.
+  final extraSenders = <RTCRtpSender>[];
+  final extraReceivers = <RTCRtpReceiver>[];
   @override
   RTCPeerConnection? get pc => fakePc;
   String? role;
@@ -693,8 +949,11 @@ class _Leg extends ScreenShareService {
     return _sdp('answer-$owner-$n');
   }
 
+  /// Every answer applied to this leg.
+  final answers = <String>[];
+
   @override
-  Future<void> handleAnswer(String sdp) async {}
+  Future<void> handleAnswer(String sdp) async => answers.add(sdp);
 
   @override
   Future<bool> updateResolutionCap(int maxWidth, int maxHeight) async =>
@@ -711,30 +970,47 @@ class _Leg extends ScreenShareService {
   }
 }
 
+/// A share leg's sender; [trackless] = one listed with no track, as Windows
+/// libwebrtc lists beside the screen's own.
 class _Sender extends Fake implements RTCRtpSender {
+  _Sender({String? id, bool trackless = false})
+      : senderId = id ?? 'share-tx-${n++}',
+        track = trackless ? null : _Track('screen');
   static int n = 0;
   @override
-  final String senderId = 'share-tx-${n++}';
+  final String senderId;
   @override
-  MediaStreamTrack? get track => null;
+  final MediaStreamTrack? track;
 }
 
 class _Receiver extends Fake implements RTCRtpReceiver {
+  _Receiver({String? id, bool trackless = false})
+      : receiverId = id ?? 'share-rx-${n++}',
+        track = trackless ? null : _Track('screen');
   static int n = 0;
   @override
-  final String receiverId = 'share-rx-${n++}';
+  final String receiverId;
   @override
-  MediaStreamTrack? get track => null;
+  final MediaStreamTrack? track;
 }
 
+/// Set: every share leg's sender lookup waits for it.
+Completer<void>? sendersGate;
+
 class _Pc extends Fake implements RTCPeerConnection {
-  _Pc(this.s, this.r);
+  _Pc(this.s, this.r, this.extra, this.extraR);
   final RTCRtpSender s;
   final RTCRtpReceiver r;
+  final List<RTCRtpSender> extra;
+  final List<RTCRtpReceiver> extraR;
   @override
-  Future<List<RTCRtpSender>> getSenders() async => [s];
+  Future<List<RTCRtpSender>> getSenders() async {
+    final g = sendersGate;
+    if (g != null) await g.future;
+    return [s, ...extra];
+  }
   @override
-  Future<List<RTCRtpReceiver>> getReceivers() async => [r];
+  Future<List<RTCRtpReceiver>> getReceivers() async => [r, ...extraR];
   @override
   Future<void> close() async {}
   @override

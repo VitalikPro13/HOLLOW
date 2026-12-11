@@ -10,8 +10,9 @@
 /// (offers and answers, rooms now and DM calls later), so the far side knows
 /// when it must rebuild a leg after the old build's drop. libwebrtc ignores
 /// the value. A DM call's share offer adds the kinds its leg seals to that
-/// name ([markShareSeals]): the node re-sends only `call_id` and `sdp`, so the
-/// SDP carries it. A 0.15.0 peer, which seals only its first leg of each kind
+/// name ([markShareSeals]), and its answer the leg it answers
+/// ([markShareAnswer]): the node re-sends only `call_id` and `sdp`, so the
+/// SDP carries both. A 0.15.0 peer, which seals only its first leg of each kind
 /// per voice session, is matched leg by leg.
 library;
 
@@ -33,14 +34,22 @@ String _setSessionName(String sdp, String name) {
   return lines.join(crlf ? '\r\n' : '\n');
 }
 
-/// Whether a remote share [sdp] names [kShareSframeMark] as its session name.
+/// Whether a remote share [sdp] names [kShareSframeMark] as its session name,
+/// alone or followed by what the leg states.
 bool sdpMarksShareSframe(String sdp) {
+  final name = _sessionName(sdp);
+  return name == kShareSframeMark ||
+      (name != null && name.startsWith('$kShareSframeMark '));
+}
+
+/// The session name of [sdp]'s session section; null without one.
+String? _sessionName(String sdp) {
   for (final raw in sdp.split('\n')) {
     final line = raw.trimRight();
-    if (line.startsWith('m=')) return false;
-    if (line.startsWith('s=')) return line == 's=$kShareSframeMark';
+    if (line.startsWith('m=')) return null;
+    if (line.startsWith('s=')) return line.substring(2);
   }
-  return false;
+  return null;
 }
 
 /// [sdp] (a DM share offer) with its session name saying it seals [kinds].
@@ -75,4 +84,40 @@ Set<String> shareSdpKinds(String sdp) {
     if (raw.startsWith('m=audio')) kinds.add('screen_audio');
   }
   return kinds;
+}
+
+/// The session id of [sdp]'s origin line (`o=<user> <id> ...`), which names
+/// one share leg: each leg is its own peer connection with its own id.
+String? shareSdpSessionId(String sdp) {
+  for (final raw in sdp.split('\n')) {
+    final line = raw.trimRight();
+    if (line.startsWith('m=')) return null;
+    if (line.startsWith('o=')) {
+      final parts = line.substring(2).split(' ');
+      return parts.length > 1 && parts[1].isNotEmpty ? parts[1] : null;
+    }
+  }
+  return null;
+}
+
+/// [answer] (a DM share answer) marked, its session name naming the leg of
+/// [offer] it answers, so a late answer for an earlier leg never lands on
+/// the next one.
+String markShareAnswer(String answer, String offer) {
+  final leg = shareSdpSessionId(offer);
+  return _setSessionName(
+    answer,
+    leg == null ? kShareSframeMark : '$kShareSframeMark leg=$leg',
+  );
+}
+
+/// The leg a DM share answer [sdp] names (the offer's session id); null when
+/// it names none (a 0.15.0 build).
+String? shareSdpAnsweredLeg(String sdp) {
+  final name = _sessionName(sdp);
+  if (name == null || !name.startsWith('$kShareSframeMark ')) return null;
+  for (final field in name.substring(kShareSframeMark.length + 1).split(' ')) {
+    if (field.startsWith('leg=') && field.length > 4) return field.substring(4);
+  }
+  return null;
 }

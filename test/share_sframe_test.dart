@@ -66,7 +66,29 @@ void main() {
     expect(RegExp(r"'screen_offer',\s*jsonEncode\(\s*\{'call_id': callId, "
             r"'sdp': markShareSeals\(").hasMatch(src),
         isTrue);
-    expect(src, contains("'screen_answer',\n        jsonEncode({'call_id': "
-        "callId, 'sdp': markShareSframe(answerSdp)})"));
+    expect(RegExp(r"'screen_answer',\s*jsonEncode\(\s*\{'call_id': callId, "
+            r"'sdp': markShareAnswer\(answerSdp, sdp\)").hasMatch(src),
+        isTrue);
+  });
+
+  test('a DM share answer names the leg it answers, and stays marked', () {
+    const offer = 'v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n'
+        's=hollow-share-sframe1 seals=screen_video\r\nt=0 0\r\n'
+        'm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    final answer = markShareAnswer(crlf, offer);
+    expect(answer,
+        crlf.replaceFirst('s=-', 's=$kShareSframeMark leg=4611731400430051336'));
+    expect(shareSdpSessionId(offer), '4611731400430051336');
+    expect(shareSdpAnsweredLeg(answer), '4611731400430051336');
+    expect(sdpMarksShareSframe(answer), isTrue);
+    expect(shareSdpSeals(answer), isNull, reason: 'an answer seals nothing');
+    expect(shareSdpAnsweredLeg(markShareSframe(crlf)), isNull);
+    expect(shareSdpAnsweredLeg(crlf), isNull, reason: 'a 0.15.0 answer');
+    expect(markShareAnswer(crlf, 'v=0\r\ns=-\r\n'), markShareSframe(crlf),
+        reason: 'an offer without an origin');
+    expect(
+        sdpMarksShareSframe(
+            crlf.replaceFirst('s=-', 's=${kShareSframeMark}x')),
+        isFalse);
   });
 }

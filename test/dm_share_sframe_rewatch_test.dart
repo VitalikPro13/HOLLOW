@@ -48,7 +48,7 @@ void main() {
   test('a DM share leg offered again after an unwatch is SFrame-sealed',
       () async {
     final rig = _Rig([]);
-    final factory = FakeFrameCryptorFactory();
+    final factory = FakeFrameCryptorFactory()..nativeTrackRule = true;
     final fc = FrameCryptorService(factory: factory);
     await fc.init();
     await fc.rotateKey(0, Uint8List(32));
@@ -380,7 +380,7 @@ class _Sender extends Fake implements RTCRtpSender {
   @override
   final String senderId = 'share-tx-${n++}';
   @override
-  MediaStreamTrack? get track => null;
+  final MediaStreamTrack? track = _Track('screen');
 }
 
 class _Pc extends Fake implements RTCPeerConnection {

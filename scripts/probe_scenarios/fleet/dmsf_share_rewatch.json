@@ -3,7 +3,7 @@
     "R-ME-01 (DM share SFrame): every leg of a DM call share is sealed at both ends, not only the first.",
     "a shares Screen 1 to b; b watches (leg 1), stops watching and watches again (leg 2); a stops and",
     "shares again (leg 3); a rebuilds the media session with the share live (the leg keeps its cryptors);",
-    "b watches again (leg 4). Proof is in each peer's hollow_debug.log: a logs \"Share leg to <b> sealed:",
+    "b watches again (leg 4). Each leg is asserted through the probe key dmShareSeal (cryptor name, sealed/opened kinds, last cryptor state Ok both ways); the log carries the same: a logs \"Share leg to <b> sealed:",
     "screen_video\" per leg, b \"Share leg from <a> opened: screen_video\", and the native cryptors report",
     "\"[HOLLOW-SFRAME] Sender screen:<b>/N\" and \"Receiver screen:<a>/N (screen_video) state:",
     "FrameCryptorState.FrameCryptorStateOk\" for every leg N (Ok = frames sealed and opened).",
@@ -209,6 +209,22 @@
     },
     {
       "peer": "b",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "in=screen:\\S+/\\d+:screen_video tx=\\S+ rx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "This leg is opened with SFrame and its frames decrypt."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "out=screen:\\S+/\\d+:screen_video in=\\S+ tx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "This leg is sealed with SFrame and its frames encrypt."
+    },
+    {
+      "peer": "b",
       "op": "hover_at",
       "x": 5,
       "y": 400
@@ -226,13 +242,21 @@
     {
       "peer": "b",
       "op": "tap",
-      "target": "semantics:Stop watching",
+      "target": "text:Stop watching",
       "index": 0
     },
     {
       "peer": "b",
       "op": "wait",
       "ms": 2000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "in=- ",
+      "timeout_ms": 15000,
+      "why": "The watched leg closed, so the next one is new."
     },
     {
       "peer": "b",
@@ -257,6 +281,22 @@
       "op": "wait",
       "ms": 5000,
       "why": "The second leg decrypts."
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "in=screen:\\S+/\\d+:screen_video tx=\\S+ rx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "This leg is opened with SFrame and its frames decrypt."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "out=screen:\\S+/\\d+:screen_video in=\\S+ tx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "This leg is sealed with SFrame and its frames encrypt."
     },
     {
       "peer": "b",
@@ -335,6 +375,22 @@
     },
     {
       "peer": "b",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "in=screen:\\S+/\\d+:screen_video tx=\\S+ rx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "This leg is opened with SFrame and its frames decrypt."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "out=screen:\\S+/\\d+:screen_video in=\\S+ tx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "This leg is sealed with SFrame and its frames encrypt."
+    },
+    {
+      "peer": "b",
       "op": "hover_at",
       "x": 5,
       "y": 400
@@ -368,6 +424,22 @@
     },
     {
       "peer": "b",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "in=screen:\\S+/\\d+:screen_video tx=\\S+ rx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "The live leg kept its decryptor through the rebuild."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "out=screen:\\S+/\\d+:screen_video in=\\S+ tx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "The live leg kept its encryptor through the rebuild."
+    },
+    {
+      "peer": "b",
       "op": "hover_at",
       "x": 5,
       "y": 400
@@ -385,13 +457,21 @@
     {
       "peer": "b",
       "op": "tap",
-      "target": "semantics:Stop watching",
+      "target": "text:Stop watching",
       "index": 0
     },
     {
       "peer": "b",
       "op": "wait",
       "ms": 2000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "in=- ",
+      "timeout_ms": 15000,
+      "why": "The watched leg closed, so the next one is new."
     },
     {
       "peer": "b",
@@ -416,6 +496,22 @@
       "op": "wait",
       "ms": 5000,
       "why": "The fourth leg decrypts."
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "in=screen:\\S+/\\d+:screen_video tx=\\S+ rx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "This leg is opened with SFrame and its frames decrypt."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "out=screen:\\S+/\\d+:screen_video in=\\S+ tx=FrameCryptorStateOk",
+      "timeout_ms": 20000,
+      "why": "This leg is sealed with SFrame and its frames encrypt."
     },
     {
       "peer": "b",

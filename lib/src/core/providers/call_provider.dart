@@ -339,6 +339,11 @@ class CallNotifier extends Notifier<CallState> {
   /// media rebuild leaves a live share sealed (R-ME-01).
   Future<FrameCryptorService?>? _shareCryptors;
 
+  /// The call [_shareCryptors] was keyed for, and the call whose end began:
+  /// a leg resuming during that end makes none under its key (R-ME-01).
+  String? _shareCryptorsCall;
+  String? _shareCryptorsEnded;
+
   /// Test seam: the native side of the share cryptors.
   @visibleForTesting
   FrameCryptorFactory? debugShareCryptorFactory;
@@ -360,6 +365,37 @@ class CallNotifier extends Notifier<CallState> {
   /// and a new leg never finds an earlier leg's.
   final Expando<String> _shareLegNames = Expando<String>();
   int _shareLegSeq = 0;
+
+  /// Each outgoing leg's offer session id, which a marking viewer's answer
+  /// names; an answer naming another leg is dropped.
+  final Expando<String> _shareLegOffers = Expando<String>();
+
+  /// A media rebuild we started beside a peer not known to mark: until our
+  /// next share offer, an unmarked answer answers an offer from before our
+  /// `media_restart`, and the decryptor it implies died with that peer's
+  /// voice session, so it says nothing about what the peer holds.
+  bool _answersPredateOurRebuild = false;
+
+  /// What each leg sealed or opened, and the watched leg's last decryptor
+  /// state, for the fleet probe ([shareSealProbe]).
+  final Expando<List<String>> _shareLegKinds = Expando<List<String>>();
+  FrameCryptorState? _shareTxState;
+  FrameCryptorState? _shareRxState;
+
+  /// The live share legs as the fleet probe reads them: each leg's cryptor
+  /// name and what it sealed or opened, and the last cryptor state each way.
+  @visibleForTesting
+  String get shareSealProbe {
+    String side(ScreenShareService? leg) {
+      if (leg == null) return '-';
+      final kinds = _shareLegKinds[leg];
+      return '${_shareLegNames[leg] ?? '?'}:'
+          '${kinds == null ? '?' : kinds.isEmpty ? 'none' : kinds.join('+')}';
+    }
+
+    return 'out=${side(_outgoingScreenShare)} in=${side(_incomingScreenShare)} '
+        'tx=${_shareTxState?.name ?? '-'} rx=${_shareRxState?.name ?? '-'}';
+  }
 
   /// A media rebuild beside a peer not known to mark its shares: its share
   /// cryptors died with its voice session, so ours went too, and the legs are
@@ -1046,7 +1082,7 @@ class CallNotifier extends Notifier<CallState> {
       // Tell the peer FIRST: it tears its own connection down, so the offer below
       // lands on its initial-offer path.
       _sendSignal(peerId, 'media_restart', callId);
-      _shareLegsFollowRebuild();
+      _shareLegsFollowRebuild(ours: true);
 
       _claimVideoRestore();
       state = state.copyWith(isVideoEnabled: false, remoteVideoEnabled: false);
@@ -1117,7 +1153,7 @@ class CallNotifier extends Notifier<CallState> {
     _claimVideoRestore();
     state = state.copyWith(isVideoEnabled: false, remoteVideoEnabled: false);
     _linkWatch?.noteConnectionRebuilt();
-    _shareLegsFollowRebuild();
+    _shareLegsFollowRebuild(ours: false);
     // Assigned BEFORE the await so a fast-following offer can see it.
     _pendingMediaRestart = _service.endCall();
     await _pendingMediaRestart;
@@ -1918,6 +1954,8 @@ class CallNotifier extends Notifier<CallState> {
 
       // The offer names what this leg seals, so a marking viewer opens exactly
       // that; a 0.15.0 viewer ignores the session name and opens as it did.
+      _shareLegOffers[leg] = shareSdpSessionId(offerSdp);
+      _answersPredateOurRebuild = false;
       _sendSignal(
           peerId,
           'screen_offer',
@@ -1941,6 +1979,7 @@ class CallNotifier extends Notifier<CallState> {
   ScreenShareService? _takeOutgoingScreenShare() {
     final leg = _outgoingScreenShare;
     _outgoingScreenShare = null;
+    _shareTxState = null;
     return leg;
   }
 
@@ -1948,6 +1987,7 @@ class CallNotifier extends Notifier<CallState> {
   ScreenShareService? _takeIncomingScreenShare() {
     final leg = _incomingScreenShare;
     _incomingScreenShare = null;
+    _shareRxState = null;
     _shareDecryptTimer?.cancel();
     _shareDecryptTimer = null;
     return leg;
@@ -3154,8 +3194,12 @@ class CallNotifier extends Notifier<CallState> {
       return;
     }
 
-    _sendSignal(peerId, 'screen_answer',
-        jsonEncode({'call_id': callId, 'sdp': markShareSframe(answerSdp)}));
+    // The answer names the leg it answers.
+    _sendSignal(
+        peerId,
+        'screen_answer',
+        jsonEncode(
+            {'call_id': callId, 'sdp': markShareAnswer(answerSdp, sdp)}));
   }
 
   Future<void> _handleScreenAnswer(String peerId, String payload) async {
@@ -3169,14 +3213,22 @@ class CallNotifier extends Notifier<CallState> {
     // and keeps that decryptor.
     final marked = sdpMarksShareSframe(sdp);
     _peerMarksShares = marked;
-    if (!marked && state.sframeKey.isNotEmpty) {
+    if (!marked && state.sframeKey.isNotEmpty && !_answersPredateOurRebuild) {
       _oldViewerHolds.addAll(shareSdpKinds(sdp));
     }
 
-    if (_outgoingScreenShare == null) return;
+    final leg = _outgoingScreenShare;
+    if (leg == null) return;
+    // A 0.15.0 answer names no leg and lands on the live one, as it did.
+    final named = shareSdpAnsweredLeg(sdp);
+    if (named != null && named != _shareLegOffers[leg]) {
+      _callLog('[HOLLOW-CALL] Screen answer from $peerId for an earlier leg '
+          'dropped');
+      return;
+    }
 
     debugPrint('[HOLLOW-CALL] Screen answer from $peerId');
-    await _outgoingScreenShare!.handleAnswer(sdp);
+    await leg.handleAnswer(sdp);
   }
 
   Future<void> _handleScreenIce(String peerId, String payload) async {
@@ -3267,6 +3319,9 @@ class CallNotifier extends Notifier<CallState> {
   }
 
   Future<void> _cleanup() async {
+    // Before the first await: a share leg resuming during this end must not
+    // key a new share cryptor service with the ending call's key.
+    _shareCryptorsEnded = state.callId;
     _legDevice = null;
     _legTrustPending = false;
     _endingUntrusted = false;
@@ -3346,8 +3401,11 @@ class CallNotifier extends Notifier<CallState> {
     _oldViewerHolds.clear();
     _oldSharerHolds.clear();
     _shareLegsStale = false;
+    _answersPredateOurRebuild = false;
     _shareDecryptTimer?.cancel();
     _shareDecryptTimer = null;
+    _shareTxState = null;
+    _shareRxState = null;
     _shareRewatches = 0;
     try {
       await (await shareCryptors)?.dispose();
@@ -3408,8 +3466,31 @@ class CallNotifier extends Notifier<CallState> {
   /// without a key or when they cannot start (the next leg tries again).
   Future<FrameCryptorService?> _shareCryptor() {
     final keyHex = state.sframeKey;
-    if (keyHex.isEmpty) return Future.value(null);
-    return _shareCryptors ??= _startShareCryptors(keyHex);
+    final callId = state.callId;
+    if (keyHex.isEmpty || callId == null || callId == _shareCryptorsEnded) {
+      return Future.value(null);
+    }
+    if (_shareCryptorsCall != callId) {
+      // Another call's service, keyed with its key: never sealed under here.
+      final stale = _shareCryptors;
+      _shareCryptors = null;
+      if (stale != null) {
+        unawaited(
+            stale.then((fc) => fc?.dispose()).catchError((Object _) {}));
+      }
+      _shareCryptorsCall = callId;
+    }
+    final held = _shareCryptors;
+    if (held != null) return held;
+    final started = _startShareCryptors(keyHex);
+    _shareCryptors = started;
+    // A service that could not start is tried again by the next leg.
+    unawaited(started.then((fc) {
+      if (fc == null && identical(_shareCryptors, started)) {
+        _shareCryptors = null;
+      }
+    }));
+    return started;
   }
 
   Future<FrameCryptorService?> _startShareCryptors(String keyHex) async {
@@ -3425,7 +3506,6 @@ class CallNotifier extends Notifier<CallState> {
       return fc;
     } catch (e) {
       _callLog('[HOLLOW-CALL] Share cryptors could not start: $e');
-      _shareCryptors = null;
       try {
         await fc.dispose();
       } catch (_) {}
@@ -3439,6 +3519,25 @@ class CallNotifier extends Notifier<CallState> {
   String _shareLegName(ScreenShareService leg, String peerId) =>
       _shareLegNames[leg] ??= 'screen:$peerId/${++_shareLegSeq}';
 
+  /// One entry per native sender or receiver that carries a track: a
+  /// connection may list one more than once (a cryptor sits on the object it
+  /// was made on), and Windows lists a trackless sender beside the screen's.
+  /// A trackless one sends nothing, and native crashes making a cryptor on it
+  /// (it reads the track's kind).
+  static List<T> _onePerId<T>(List<T> listed, String Function(T) id,
+      MediaStreamTrack? Function(T) track) {
+    final seen = <String>{};
+    return [
+      for (final x in listed)
+        if (track(x) != null && seen.add(id(x))) x
+    ];
+  }
+
+  /// The cryptor name part for the [n]th sender or receiver of [kind] in one
+  /// leg: every one of them gets its own cryptor, and a kind's first keeps the
+  /// plain name.
+  static String _cryptorKind(String kind, int n) => n == 0 ? kind : '$kind#$n';
+
   /// Seals [leg]'s senders as its viewer will open them and returns the kinds
   /// sealed. A viewer that marks its shares, or one not heard from yet, gets
   /// every kind sealed; a 0.15.0 viewer only the kinds it holds no decryptor
@@ -3447,7 +3546,9 @@ class CallNotifier extends Notifier<CallState> {
   Future<List<String>?> _sealShareLeg(
       ScreenShareService leg, String peerId) async {
     final pc = leg.pc;
-    final senders = pc == null ? const <RTCRtpSender>[] : await pc.getSenders();
+    final listed = pc == null ? const <RTCRtpSender>[] : await pc.getSenders();
+    final senders = _onePerId(listed, (RTCRtpSender s) => s.senderId,
+        (RTCRtpSender s) => s.track);
     final kinds = {for (final s in senders) _shareKind(s.track)};
     final Set<String> want;
     final String why;
@@ -3463,6 +3564,7 @@ class CallNotifier extends Notifier<CallState> {
     }
     if (want.isEmpty) {
       _callLog('[HOLLOW-CALL] Share leg to $peerId unsealed: $why');
+      _shareLegKinds[leg] = const [];
       return const [];
     }
     final fc = await _shareCryptor();
@@ -3475,19 +3577,23 @@ class CallNotifier extends Notifier<CallState> {
     for (final sender in senders) {
       final kind = _shareKind(sender.track);
       if (!want.contains(kind)) continue;
-      await fc.enableForSender(name, sender, kind: kind);
-      if (!fc.encrypts(name, sender, kind: kind)) {
-        _callLog('[HOLLOW-CALL] Share leg to $peerId not sealed: the $kind '
-            'cryptor could not be made');
+      final as = _cryptorKind(kind, sealed.where((k) => k == kind).length);
+      await fc.enableForSender(name, sender, kind: as);
+      if (!fc.encrypts(name, sender, kind: as)) {
+        _callLog('[HOLLOW-CALL] Share leg to $peerId not sealed: the $as '
+            'cryptor could not be made (senders: '
+            '${senders.map((s) => '${s.senderId}/${s.track?.kind}').join(', ')})');
         return null;
       }
-      if (!sealed.contains(kind)) sealed.add(kind);
+      sealed.add(kind);
     }
     await fc.setKeyIndexForPeer(name, 0);
-    _callLog('[HOLLOW-CALL] Share leg to $peerId sealed: ${sealed.join(', ')}'
-        '${sealed.length < kinds.length ? ' (unsealed: '
-            '${kinds.difference(sealed.toSet()).join(', ')}, $why)' : ''}');
-    return sealed;
+    final sealedKinds = sealed.toSet();
+    _callLog('[HOLLOW-CALL] Share leg to $peerId sealed: '
+        '${sealedKinds.join(', ')} (${sealed.length} of ${listed.length} '
+        'listed senders)${sealedKinds.length < kinds.length ? ' (unsealed: '
+            '${kinds.difference(sealedKinds).join(', ')}, $why)' : ''}');
+    return _shareLegKinds[leg] = sealedKinds.toList();
   }
 
   /// Opens [leg]'s receivers as its sharer sealed them: the kinds a marking
@@ -3498,8 +3604,10 @@ class CallNotifier extends Notifier<CallState> {
       ScreenShareService leg, String peerId, Set<String>? named,
       {required Set<String> oldSharerHeld}) async {
     final pc = leg.pc;
-    final receivers =
-        pc == null ? const <RTCRtpReceiver>[] : await pc.getReceivers();
+    final receivers = _onePerId(
+        pc == null ? const <RTCRtpReceiver>[] : await pc.getReceivers(),
+        (RTCRtpReceiver r) => r.receiverId,
+        (RTCRtpReceiver r) => r.track);
     final kinds = {for (final r in receivers) _shareKind(r.track)};
     final Set<String> want;
     if (named != null) {
@@ -3510,6 +3618,7 @@ class CallNotifier extends Notifier<CallState> {
       want = kinds.difference(oldSharerHeld);
     }
     if (want.isEmpty) {
+      _shareLegKinds[leg] = const [];
       _callLog('[HOLLOW-CALL] Share leg from $peerId unsealed: '
           '${named != null ? 'its sharer sealed nothing' : 'a 0.15.0 sharer '
               'seals only its first leg'}');
@@ -3518,13 +3627,22 @@ class CallNotifier extends Notifier<CallState> {
     final fc = await _shareCryptor();
     if (fc == null) return false;
     final name = _shareLegName(leg, peerId);
+    final opened = <String>[];
     for (final receiver in receivers) {
       final kind = _shareKind(receiver.track);
       if (!want.contains(kind)) continue;
-      await fc.enableForReceiver(name, receiver, kind: kind);
-      if (!fc.decrypts(name, receiver, kind: kind)) return false;
+      final as = _cryptorKind(kind, opened.where((k) => k == kind).length);
+      await fc.enableForReceiver(name, receiver, kind: as);
+      if (!fc.decrypts(name, receiver, kind: as)) {
+        _callLog('[HOLLOW-CALL] Share leg from $peerId not opened: the $as '
+            'decryptor could not be made (receivers: '
+            '${receivers.map((r) => '${r.receiverId}/${r.track?.kind}').join(', ')})');
+        return false;
+      }
+      opened.add(kind);
     }
     await fc.setKeyIndexForPeer(name, 0);
+    _shareLegKinds[leg] = opened.toSet().toList();
     _callLog('[HOLLOW-CALL] Share leg from $peerId opened: ${want.join(', ')}');
     return true;
   }
@@ -3550,12 +3668,21 @@ class CallNotifier extends Notifier<CallState> {
   /// keeps its share cryptors in that same service, so its share legs go
   /// unsealed and it seals afresh after: ours follow, and the legs are offered
   /// or watched again once the rebuilt session connects. A marking peer keeps
-  /// its share cryptors apart, as we do, and nothing moves.
-  void _shareLegsFollowRebuild() {
+  /// its share cryptors apart, as we do, and nothing moves. [ours]: we sent
+  /// the `media_restart`, so answers already on their way predate it.
+  void _shareLegsFollowRebuild({required bool ours}) {
     if (_peerMarksShares == true) return;
     _oldViewerHolds.clear();
     _oldSharerHolds.clear();
     _shareLegsStale = true;
+    if (ours) _answersPredateOurRebuild = true;
+    // Not heard from yet (our first offer unanswered): a marking viewer keeps
+    // waiting to decrypt, so the seals stay. A 0.15.0 one sees the leg frozen
+    // until it is offered again: never plaintext into a decryptor.
+    if (_peerMarksShares == null) return;
+    // The watched leg's decryptor goes: its failures no longer count.
+    _shareDecryptTimer?.cancel();
+    _shareDecryptTimer = null;
     final cryptors = _shareCryptors;
     if (cryptors == null) return;
     for (final leg in [_outgoingScreenShare, _incomingScreenShare]) {
@@ -3569,9 +3696,12 @@ class CallNotifier extends Notifier<CallState> {
 
   /// Once a rebuilt session connects: the share legs a rebuild beside a
   /// 0.15.0 peer left unsealed are offered or watched again, sealed afresh.
+  /// A peer that has since shown it marks kept its share cryptors, and so did
+  /// we: its legs stay.
   void _rebuildStaleShareLegs() {
     if (!_shareLegsStale) return;
     _shareLegsStale = false;
+    if (_peerMarksShares == true) return;
     if (state.isScreenSharing && _dmPeerWantsShare) {
       _callLog('[HOLLOW-CALL] Offering our share again after the media rebuild');
       unawaited(_sendDmScreenOffer().catchError((Object _) {}));
@@ -3592,9 +3722,14 @@ class CallNotifier extends Notifier<CallState> {
   /// (fresh legs both ends), at most three times a share.
   void _onShareCryptorState(
       String name, String kind, bool isReceiver, FrameCryptorState st) {
-    if (!isReceiver) return;
+    if (!isReceiver) {
+      final out = _outgoingScreenShare;
+      if (out != null && _shareLegNames[out] == name) _shareTxState = st;
+      return;
+    }
     final leg = _incomingScreenShare;
     if (leg == null || _shareLegNames[leg] != name) return;
+    _shareRxState = st;
     if (!FrameCryptorService.isFailureState(st)) {
       _shareDecryptTimer?.cancel();
       _shareDecryptTimer = null;
