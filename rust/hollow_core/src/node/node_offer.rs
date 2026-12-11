@@ -199,7 +199,8 @@ pub(crate) enum OwnBody {
         #[serde(default)]
         removed: bool,
     },
-    /// Who may use our node: `none`, `all` (every accepted friend) or `picked`.
+    /// Who may use our node: `none`, `all` (every accepted friend but those `picks`
+    /// leaves out, so a friend added later still gets an offer) or `picked` (only `picks`).
     Grants {
         #[serde(default)]
         mode: String,
@@ -697,7 +698,8 @@ pub(crate) fn grants(store: &MessageStore, local_master: &str) -> (String, Vec<S
     }
 }
 
-/// The friends our node is offered to now: accepted, unblocked, granted.
+/// The friends our node is offered to now: accepted, unblocked, granted (under `all`,
+/// `picks` are the friends left out).
 pub(crate) fn grantees(store: &MessageStore, local_master: &str) -> BTreeSet<String> {
     let (mode, picks) = grants(store, local_master);
     let picks: BTreeSet<String> = picks.into_iter().collect();
@@ -707,7 +709,11 @@ pub(crate) fn grantees(store: &MessageStore, local_master: &str) -> BTreeSet<Str
         .into_iter()
         .map(|row| row.0)
         .filter(|f| f != local_master && !super::blocklist::is_blocked(f))
-        .filter(|f| mode == "all" || (mode == "picked" && picks.contains(f)))
+        .filter(|f| match mode.as_str() {
+            "all" => !picks.contains(f),
+            "picked" => picks.contains(f),
+            _ => false,
+        })
         .collect()
 }
 

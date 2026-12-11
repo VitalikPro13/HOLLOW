@@ -21,7 +21,10 @@ pub struct OwnNodeFfi {
 pub struct NodeGrantsFfi {
     /// "none" | "all" | "picked".
     pub mode: String,
+    /// "picked": the friends offered.
     pub picks: Vec<String>,
+    /// "all": the friends left out; everyone else, later friends too, gets an offer.
+    pub left_out: Vec<String>,
 }
 
 pub struct IncomingOfferFfi {
@@ -176,14 +179,6 @@ pub fn storage_node_dismiss_foreign_offer(friend: String) -> Result<(), String> 
     })
 }
 
-/// Our node's address and key (hex), once the node is claimed. Our own node may be on a
-/// home network; offering it to friends needs a public address.
-#[frb]
-pub fn storage_node_set_own(endpoint: String, node_key_hex: String) -> Result<(), String> {
-    let endpoint = node::node_addr::normalize_typed(&endpoint, false).map_err(|_| "That is not a storage node address".to_string())?;
-    set_own(OwnBody::Node { endpoint, key: node_key_hex.to_ascii_lowercase(), removed: false })
-}
-
 /// Forget our node on every device of ours; friends it was offered to are told.
 #[frb]
 pub fn storage_node_remove_own() -> Result<(), String> {
@@ -194,17 +189,27 @@ pub fn storage_node_remove_own() -> Result<(), String> {
 pub fn storage_node_grants() -> Result<NodeGrantsFfi, String> {
     let me = local_master()?;
     with_store(|s| {
-        let (mode, picks) = no::grants(s, &me);
-        Ok(NodeGrantsFfi { mode, picks })
+        let (mode, list) = no::grants(s, &me);
+        let (picks, left_out) = match mode.as_str() {
+            "picked" => (list, Vec::new()),
+            "all" => (Vec::new(), list),
+            _ => (Vec::new(), Vec::new()),
+        };
+        Ok(NodeGrantsFfi { mode, picks, left_out })
     })
 }
 
+/// `picks` count under "picked", `left_out` under "all"; the other list is ignored.
 #[frb]
-pub fn storage_node_set_grants(mode: String, picks: Vec<String>) -> Result<(), String> {
-    let mut picks = picks;
-    picks.sort();
-    picks.dedup();
-    set_own(OwnBody::Grants { mode, picks })
+pub fn storage_node_set_grants(mode: String, picks: Vec<String>, left_out: Vec<String>) -> Result<(), String> {
+    let mut list = match mode.as_str() {
+        "picked" => picks,
+        "all" => left_out,
+        _ => Vec::new(),
+    };
+    list.sort();
+    list.dedup();
+    set_own(OwnBody::Grants { mode, picks: list })
 }
 
 /// "ask" | "always" | "never".

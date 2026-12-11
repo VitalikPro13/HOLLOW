@@ -112,8 +112,8 @@ pub(crate) async fn probe(t: &dyn NodeTransport, typed: &str, now_ms: i64) -> Re
 }
 
 /// A setup token as hollow-blobd prints it: 64 hex characters.
-fn token_shape(token: &str) -> Result<String, ConnectRefused> {
-    let t = token.trim().to_ascii_lowercase();
+fn token_shape(token: &str) -> Result<zeroize::Zeroizing<String>, ConnectRefused> {
+    let t = zeroize::Zeroizing::new(token.trim().to_ascii_lowercase());
     if t.is_empty() {
         return Err(ConnectRefused::NeedsToken);
     }

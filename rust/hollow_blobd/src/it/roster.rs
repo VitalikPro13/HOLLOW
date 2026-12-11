@@ -21,8 +21,16 @@ async fn s3_claim_consumes_the_setup_token_once() {
     assert_eq!(n.claim(&kp(200), &token, &roster).await.error(), "not_counted");
     let legacy = Roster::legacy_for_test(&master(), &[&kp(3)]);
     assert_eq!(n.claim(&kp(3), &token, &legacy).await.error(), "bad_pass");
+    // The raw token is no claim (S8 F4): only a proof of it is read.
+    let raw = serde_json::to_vec(&serde_json::json!({ "token": token, "roster": roster })).unwrap();
+    let h = n.signed_body(&kp(3), &n.pass(&kp(3)), "POST", "/admin/claim", &raw);
+    assert_eq!(n.req("POST", "/admin/claim", &h, &raw).await.error(), "body");
+    // A proof another device made does not claim for this one.
+    let theirs = n.claim_body(&kp(200), &token, &roster);
+    let h = n.signed_body(&kp(3), &n.pass(&kp(3)), "POST", "/admin/claim", &theirs);
+    assert_eq!(n.req("POST", "/admin/claim", &h, &theirs).await.error(), "bad_token");
     // A body that does not hash to its binding.
-    let body = serde_json::to_vec(&serde_json::json!({ "token": token, "roster": roster })).unwrap();
+    let body = n.claim_body(&kp(3), &token, &roster);
     let mut h = n.signed_body(&kp(3), &n.pass(&kp(3)), "POST", "/admin/claim", &body);
     h.retain(|(k, _)| k != "Hbp-Body");
     h.push(("Hbp-Body".into(), "00".repeat(32)));

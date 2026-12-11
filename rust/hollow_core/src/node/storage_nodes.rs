@@ -440,10 +440,15 @@ pub(crate) async fn named_key(t: &dyn NodeTransport, endpoint: &str) -> Result<N
 }
 
 /// Claim `node` with its setup token, under exactly the key the person compared: a status
-/// that key signs over our challenge first, then the claim.
+/// that key signs over our challenge first, then the claim, which carries only a proof
+/// of the token bound to this node key and this device (F4).
 pub(crate) async fn claim_key(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, token_hex: &str, roster: &Roster) -> Result<(), String> {
+    let mut token = zeroize::Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(token_hex, &mut token[..]).map_err(|_| "That setup token isn't valid")?;
+    let key = node.key_bytes().ok_or("The storage node key is not valid")?;
     fresh_status(t, node, true).await?;
-    let body = serde_json::to_vec(&serde_json::json!({ "token": token_hex, "roster": roster })).map_err(|e| e.to_string())?;
+    let proof = hbp_auth::claim_proof(&token, &key, &device.peer_id(), &roster.master);
+    let body = serde_json::to_vec(&serde_json::json!({ "proof": hex::encode(proof), "roster": roster })).map_err(|e| e.to_string())?;
     let reply = admin_request(t, device, &hbp_auth::personal_scope(&roster.master), node, "POST", "/admin/claim", body).await?;
     if reply.status != 200 {
         return Err(refused(&reply));
