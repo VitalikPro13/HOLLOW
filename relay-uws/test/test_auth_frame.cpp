@@ -133,6 +133,19 @@ int main() {
     check("absent optional fields default", bare && bare->timestamp == 0 && !bare->guest &&
                                                 bare->license_key.empty());
 
+    // The app's version (since 0.16): unsigned, read strictly, absent from older apps.
+    check("a frame without app names no version", bare && !bare->app.has_value());
+    auto named = parse_auth_frame(v3_frame("full", "new", 0, {{"app", "0.16"}}));
+    check("app names the version", named && named->app == std::optional<uint32_t>(16));
+    auto fetch_named = parse_auth_frame(v3_frame("fetch", "none", 0, {{"app", "1.2"}}));
+    check("on a fetch frame too", fetch_named && fetch_named->app == std::optional<uint32_t>(1002));
+    auto patch = parse_auth_frame(v3_frame("full", "new", 0, {{"app", "0.15.1"}}));
+    check("a patch version names its minor", patch && patch->app == std::optional<uint32_t>(15));
+    auto odd = parse_auth_frame(v3_frame("full", "new", 0, {{"app", "0.16-beta"}}));
+    check("an app not shaped like a version names none, the frame stands", odd && !odd->app.has_value());
+    check("an app that is no string refuses the frame", !accepted(v3_frame("full", "new", 0, {{"app", 16}})) &&
+                                                         !accepted(v3_frame("full", "new", 0, {{"app", nlohmann::json::array()}})));
+
     // I1: each of these crashed the relay before auth (value() throws on a type it
     // did not expect).
     check("a numeric peer id is refused", !accepted(R"({"type":"auth","v":2,"peer_id":1})"));

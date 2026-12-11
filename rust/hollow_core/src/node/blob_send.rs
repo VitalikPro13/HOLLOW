@@ -23,12 +23,12 @@ fn floors() -> &'static Mutex<HashMap<String, u64>> {
 }
 
 /// What the relay `device` is logged in to stated on this session: the oldest build it lets in
-/// (`floor`, a 0.x minor), or `None` (an older relay, `OLD_CLIENTS=admit`, or no session).
-/// Called on every login and resume, and with `None` whenever the session ends. Only the main
-/// node's own session writes it: the push fetch logs in as the SAME device, so a call from the
-/// shared login (`ws_client::connect_and_auth`) or the fetch would flip the main node's switch
-/// (source guard `s5_only_the_main_nodes_session_writes_the_relay_floor`).
-#[allow(dead_code)] // the relay half (A9) calls it from ws_client
+/// (`floor`, a `relay_session::version_rank`), or `None` (an older relay, `OLD_CLIENTS=admit`,
+/// or no session). The node loop writes it from `WsEvent::RelayFloor` on every login and
+/// resume, and `None` on `SessionLost` and at its start. Only the main node's loop writes it:
+/// the push fetch logs in as the SAME device, so a call from the shared login
+/// (`ws_client::connect_and_auth`) or the fetch would flip the main node's switch (source
+/// guard `s5_only_the_main_nodes_session_writes_the_relay_floor`).
 pub(crate) fn note_relay_floor(device: &str, floor: Option<u64>) {
     let mut f = floors().lock().unwrap_or_else(|e| e.into_inner());
     match floor {
@@ -37,28 +37,36 @@ pub(crate) fn note_relay_floor(device: &str, floor: Option<u64>) {
     };
 }
 
+/// The floor `device`'s relay last told it, for tests.
+#[cfg(test)]
+pub(crate) fn relay_floor_of(device: &str) -> Option<u64> {
+    floors().lock().unwrap_or_else(|e| e.into_inner()).get(device).copied()
+}
+
 /// Whether a new post of `device` may sign v4: false until its relay says it keeps pre-0.15
-/// builds out (fail closed).
+/// builds out (fail closed). Any task reads it, the staging FFI included.
 pub(crate) fn sends_allowed(device: &str) -> bool {
-    #[cfg(feature = "test-relay-floor")]
-    floor_override(device);
     floors().lock().unwrap_or_else(|e| e.into_inner()).get(device).is_some_and(|f| *f >= V4_FLOOR)
+}
+
+/// The floor a login told, as the node loop notes it.
+pub(crate) fn told_floor(floor: Option<u64>) -> Option<u64> {
+    #[cfg(feature = "test-relay-floor")]
+    let floor = floor.or_else(floor_override);
+    floor
 }
 
 #[cfg(all(feature = "test-relay-floor", not(debug_assertions)))]
 compile_error!("test-relay-floor is a local test override and never builds into a release");
 
-/// QL1 (local and harness work only, until the relay half A9 ships): with the
-/// `test-relay-floor` feature, `HOLLOW_TEST_RELAY_FLOOR` stands in for the relay's answer,
-/// never on the official relay, and only from the event loop that knows its relay.
+/// QL1 (local and fleet work on a relay that tells no floor): with the `test-relay-floor`
+/// feature, `HOLLOW_TEST_RELAY_FLOOR` stands in for the relay's answer at login, never on the
+/// official relay. Read in the node loop, which knows its relay.
 #[cfg(feature = "test-relay-floor")]
-fn floor_override(device: &str) {
-    let Some(floor) = std::env::var("HOLLOW_TEST_RELAY_FLOOR").ok().and_then(|v| v.trim().parse::<u64>().ok()) else { return };
-    let Some(relay) = super::ws_client::relay_domain() else { return };
-    if super::fleet_relay_guard::production_reason(&relay).is_some() {
-        return;
-    }
-    floors().lock().unwrap_or_else(|e| e.into_inner()).entry(device.to_owned()).or_insert(floor);
+fn floor_override() -> Option<u64> {
+    let floor = std::env::var("HOLLOW_TEST_RELAY_FLOOR").ok().and_then(|v| v.trim().parse::<u64>().ok())?;
+    let relay = super::ws_client::relay_domain()?;
+    super::fleet_relay_guard::production_reason(&relay).is_none().then_some(floor)
 }
 
 /// The node a DM file post is sealed for, `None` when the post stays v2/v3: a DM (Saved

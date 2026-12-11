@@ -19,8 +19,8 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # is additionally cfg-gated on not(android/ios) in lib.rs).
 [features]
 forwarder = ["dep:str0m", "dep:toml"]
-# S7 (QL1): HOLLOW_TEST_RELAY_FLOOR stands in for the relay's client floor in local and
-# harness builds until the relay half ships. Debug builds only (compile_error! otherwise);
+# S7 (QL1): HOLLOW_TEST_RELAY_FLOOR stands in for the client floor of a relay that tells
+# none (one older than 0.16), at login. Debug builds only (compile_error! otherwise);
 # no release path may name it (guard s7_no_release_path_enables_the_floor_override).
 test-relay-floor = []
 # The artist shop's `hollowpack` CLI is NOT a bin of this crate any more: it

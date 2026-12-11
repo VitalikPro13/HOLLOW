@@ -12,11 +12,21 @@
 // is never an old app's. A session back from a restart resumes only if the presence
 // version it fixed before is 2, which a 0.13 session's never is.
 //
+//
+// Since 0.16 an app names its version in every auth frame (`app`, client_version.h), and the
+// relay's client floor (CLIENT_FLOOR, conn_limits.h) is the oldest it admits: one value
+// decides every refusal here and what `auth_ok` and `resumed` tell apps (`client_floor`), so
+// an app never hears a floor the relay does not hold. A floor of 0 (OLD_CLIENTS=admit) admits
+// every app and tells none.
+//
 // Header-only so test/test_old_clients.cpp drives it without a relay.
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
 
+#include "client_version.h"
 #include "fair_share.h"
 #include "fwd_room.h"
 
@@ -28,6 +38,26 @@ inline constexpr int64_t WAIT_MS = 86'400'000;
 inline constexpr std::string_view HINT = R"({"type":"reconnect","after_ms":86400000,"breaker":true})";
 // Devices marked as old: one entry each, the heaviest address share's oldest out first.
 inline constexpr size_t MAX_MARKED = 65'536;
+
+// Whether `floor` lets every app in, the old checks below included.
+inline bool admits_every_app(uint32_t floor) { return floor == 0; }
+
+// Whether a login is below the floor. `app` is the version its frame names; none counts as
+// client_version::UNNAMED. Guests and the configured forwarder run no app and are never judged.
+inline bool login_below_floor(uint32_t floor, bool guest, std::string_view peer, std::string_view forwarder,
+                              std::optional<uint32_t> app) {
+    if (admits_every_app(floor) || guest || (!forwarder.empty() && peer == forwarder)) return false;
+    return app.value_or(client_version::UNNAMED) < floor;
+}
+
+// The answer to a login below the floor. An app that named its version is told the floor;
+// one that named none (0.14, 0.15.0) understands only the breaker's pause, and waits a day
+// before it tries again.
+inline std::string floor_refusal(uint32_t floor, bool named) {
+    if (!named) return R"({"type":"auth_failed","error":"cooldown","after_ms":)" + std::to_string(WAIT_MS) + "}";
+    return R"({"type":"auth_failed","error":"client_outdated","client_floor":")" + client_version::render(floor) +
+           R"("})";
+}
 
 // A full login without a session from anyone but the configured forwarder.
 inline bool login_is_old(bool admit, bool full, bool asks_session, std::string_view peer,

@@ -398,6 +398,11 @@ struct RelayInner {
     withhold_catchup_end: bool,
     /// A relay without `roster_check` (design ROSTER-CHECK): says so, answers nothing.
     roster_check_off: bool,
+    /// The client floor every login hears (`WsEvent::RelayFloor`, relay `old_clients.h`):
+    /// none by default, as a relay that tells none.
+    client_floor: Option<u64>,
+    /// Logins that never get as far as the floor: no `RelayFloor` at all.
+    floor_untold: bool,
     /// A relay that says it answers `roster_check` and never does.
     roster_check_silent: bool,
     /// Every `roster_check` asked: (asker, master).
@@ -850,8 +855,14 @@ impl MockRelay {
             }
         });
         // Tell the node it's connected (mirrors WsEvent::Connected on real auth).
-        let answers = !self.inner.lock().unwrap().roster_check_off;
+        let (answers, floor, untold) = {
+            let inner = self.inner.lock().unwrap();
+            (!inner.roster_check_off, inner.client_floor, inner.floor_untold)
+        };
         let _ = event_tx.send(WsEvent::RelayRosterCheck { answers });
+        if !untold {
+            let _ = event_tx.send(WsEvent::RelayFloor { floor });
+        }
         let _ = event_tx.send(WsEvent::Connected);
         self.deliver_kill_signal(&peer_id);
     }
@@ -1307,6 +1318,9 @@ impl MockRelay {
             // join flow (inbox + friend DM rooms) from scratch.
             if let Some(conn) = inner.conns.get(peer_id) {
                 let _ = conn.event_tx.send(WsEvent::RelayRosterCheck { answers: !inner.roster_check_off });
+                if !inner.floor_untold {
+                    let _ = conn.event_tx.send(WsEvent::RelayFloor { floor: inner.client_floor });
+                }
                 let _ = conn.event_tx.send(WsEvent::Connected);
             }
             inner.deliver_kill_signals(peer_id);
@@ -1383,6 +1397,16 @@ impl MockRelay {
     /// subscribes to (the join ring).
     pub(crate) fn set_unsubscribed_topic(&self, topic: &str) {
         self.inner.lock().unwrap().unsubscribed_topics.insert(topic.to_string());
+    }
+
+    /// The client floor logins after this hear (none: a relay that tells none).
+    pub(crate) fn set_client_floor(&self, floor: Option<u64>) {
+        self.inner.lock().unwrap().client_floor = floor;
+    }
+
+    /// Logins after this tell no floor at all, as one that never completes.
+    pub(crate) fn untell_floor(&self) {
+        self.inner.lock().unwrap().floor_untold = true;
     }
 
     /// A relay without `roster_check`: nodes that connect after this hear it lacks one.
@@ -92229,4 +92253,92 @@ async fn s7_a_large_recording_goes_through_our_node_stripped() {
 #[ignore = "a 256 MiB round trip; a runner"]
 async fn s7_big_a_recording_past_the_clean_bound_goes_through_our_node_stripped() {
     s7_recording_round_trip([128, 129, 130, 131], super::strip_stream::WHOLE_MAX + 7).await;
+}
+
+// e16-a9: the relay's client floor at login
+
+/// Clears the floor a test's device was told, also when the test fails.
+struct A9Reset(String);
+
+impl Drop for A9Reset {
+    fn drop(&mut self) {
+        super::blob_send::note_relay_floor(&self.0, None);
+    }
+}
+
+/// The floor the relay tells at login is what `sends_allowed` and the staging route read, from
+/// any task at once (no send first, no task-local); a lost session makes it unknown before
+/// the next login tells it again, and a node on another relay hears only that relay's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a9_the_relays_floor_reaches_sends_and_staging_at_login_and_goes_with_the_session() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.set_client_floor(Some(15));
+    let a = spawn_node_on(&relay, 0xA9, 0xAA).await;
+    let dev = a.device_id.clone();
+    let _reset = A9Reset(dev.clone());
+    let floor = || super::blob_send::relay_floor_of(&dev);
+    assert!(wait_until(10, async || floor() == Some(15)).await, "the login's floor, got {:?}", floor());
+    // Read here, outside the node's loop, as the staging FFI reads it.
+    assert!(super::blob_send::sends_allowed(&dev));
+    let facts = super::blob_send::route_facts(&a.store(), &a.master_id, &dev, "12D3KooWa9Friend", true, 10, None);
+    assert!(facts.floor, "the staging route sees the floor right after login");
+
+    relay.set_online(&dev, false);
+    assert!(wait_until(10, async || floor().is_none()).await, "a lost session leaves the floor unknown");
+    assert!(!super::blob_send::sends_allowed(&dev));
+
+    for (told, allowed) in [(Some(14), false), (None, false), (Some(16), true)] {
+        relay.set_client_floor(told);
+        relay.set_online(&dev, true);
+        assert!(wait_until(10, async || floor() == told).await, "told {told:?}, got {:?}", floor());
+        assert_eq!(super::blob_send::sends_allowed(&dev), allowed, "told {told:?}");
+        relay.set_online(&dev, false);
+        assert!(wait_until(10, async || floor().is_none()).await);
+    }
+
+    // The person switches relays: the new one tells none, so nothing of the old one's stays.
+    relay.set_client_floor(Some(15));
+    relay.set_online(&dev, true);
+    assert!(wait_until(10, async || floor() == Some(15)).await);
+    let other = MockRelay::new();
+    let a = move_node(&relay, &other, a, 0xA9, 0xAA).await;
+    assert!(wait_until(10, async || other.online_devices().contains(&dev)).await);
+    assert!(wait_until(10, async || floor().is_none()).await, "the old relay's floor is gone");
+    assert!(!super::blob_send::sends_allowed(&dev));
+    other.set_online(&dev, false);
+    other.set_client_floor(Some(16));
+    other.set_online(&dev, true);
+    assert!(wait_until(10, async || floor() == Some(16)).await, "the new relay's own floor");
+    drop(a);
+}
+
+/// A node starts with no floor: a loop that ended without `SessionLost` (killed, or the app
+/// moved to another relay) leaves nothing a new relay's staging would read before its login.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a9_a_node_starts_with_no_floor_whatever_an_earlier_loop_left() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    relay.set_client_floor(Some(15));
+    let a = spawn_node_on(&relay, 0xAB, 0xAC).await;
+    let dev = a.device_id.clone();
+    let _reset = A9Reset(dev.clone());
+    assert!(wait_until(10, async || super::blob_send::relay_floor_of(&dev) == Some(15)).await);
+    let other = MockRelay::new();
+    other.untell_floor();
+    let stale = dev.clone();
+    let a = restart_node_across(&relay, &other, a, 0xAB, 0xAC, move |_, _| {
+        super::blob_send::note_relay_floor(&stale, Some(15));
+    })
+    .await;
+    assert!(
+        wait_until(10, async || super::blob_send::relay_floor_of(&dev).is_none()).await,
+        "the new loop starts with the floor unknown",
+    );
+    assert!(!super::blob_send::sends_allowed(&dev));
+    drop(a);
 }

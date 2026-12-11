@@ -56,8 +56,9 @@ def main():
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("LISTEN_") and k not in ("NOTIFY_SOCKET", "HOLLOW_PUSH_TOKEN")}
     env["TURN_SECRET"] = "live-test"
-    # hs_restart's clients join the way apps before 0.14 did (old_clients.h).
+    # hs_restart's clients join the way apps before 0.14 did and name no version (old_clients.h).
     env["OLD_CLIENTS"] = "admit"
+    env.pop("CLIENT_FLOOR", None)
     # Wakes go to a loopback port of this run's own, which the client holds: never 3001,
     # where a real push sidecar may listen.
     with socket.socket() as s:
@@ -80,7 +81,9 @@ def main():
                     "--denylist-file", denylist]
             child_env = dict(env)
             if case == "old_clients" and stored is not None:
+                # Refusing apps before 0.14 only: old_clients_restart's apps name no version.
                 child_env["OLD_CLIENTS"] = "refuse"
+                child_env["CLIENT_FLOOR"] = "0.14"
             pass_fds = ()
             if stored is not None:
                 child_env["LISTEN_FDS"] = "1"
@@ -182,7 +185,7 @@ def main():
         if "[snapshot] restored" not in logs[name]:
             fail(f"{name} restored nothing", work)
     if case == "old_clients":
-        if "apps before 0.14 admitted" not in logs[relay_logs[0]] or any(
+        if "apps of every version admitted" not in logs[relay_logs[0]] or any(
                 "apps before 0.14 refused" not in logs[n] for n in relay_logs[1:]):
             fail("the relays did not start admitting, then refusing, apps before 0.14", work)
     if any(m in "".join(logs[n] for n in relay_logs) for m in SANITIZER_MARKS):

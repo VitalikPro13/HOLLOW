@@ -262,6 +262,9 @@ pub(crate) enum AuthReply {
         /// The relay answers `roster_check` (design ROSTER-CHECK).
         #[serde(default)]
         roster_check: bool,
+        /// The oldest app the relay admits ([`client_floor`]); any shape, read strictly.
+        #[serde(default)]
+        client_floor: Option<serde_json::Value>,
     },
     Resumed {
         h: u64,
@@ -273,6 +276,8 @@ pub(crate) enum AuthReply {
         enforced: bool,
         #[serde(default)]
         roster_check: bool,
+        #[serde(default)]
+        client_floor: Option<serde_json::Value>,
     },
     AuthFailed {
         #[serde(default)]
@@ -295,6 +300,17 @@ impl AuthReply {
         matches!(self, Self::AuthOk { roster_check: true, .. } | Self::Resumed { roster_check: true, .. })
     }
 
+    /// The relay's client floor this login or resume was told, as a [`version_rank`]: `None`
+    /// from a relay without one (older, or admitting every app) or in any other shape.
+    pub(crate) fn client_floor(&self) -> Option<u64> {
+        match self {
+            Self::AuthOk { client_floor: Some(v), .. } | Self::Resumed { client_floor: Some(v), .. } => {
+                v.as_str().and_then(version_rank)
+            }
+            _ => None,
+        }
+    }
+
     /// The relay's clock a challenge carries, absent from a relay older than 0.12.1.
     pub(crate) fn relay_now(&self) -> Option<u64> {
         match self {
@@ -302,6 +318,20 @@ impl AuthReply {
             _ => None,
         }
     }
+}
+
+/// A `<major>.<minor>` version (relay `client_version.h`) as major * 1000 + minor, so 0.x ranks
+/// as its minor; anything else names no version. Pinned by client_floor_vectors.json.
+pub(crate) fn version_rank(text: &str) -> Option<u64> {
+    let number = |digits: &str, max: usize| -> Option<u64> {
+        let plain = !digits.is_empty()
+            && digits.len() <= max
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !(digits.len() > 1 && digits.starts_with('0'));
+        plain.then(|| digits.parse().ok()).flatten()
+    };
+    let (major, minor) = text.split_once('.')?;
+    Some(number(major, 2)? * 1000 + number(minor, 3)?)
 }
 
 /// What a socket came up as.
@@ -914,6 +944,54 @@ mod tests {
     fn vectors() -> serde_json::Value {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../relay-uws/test/session_vectors.json");
         serde_json::from_str(&std::fs::read_to_string(path).expect("session_vectors.json")).expect("the vectors parse")
+    }
+
+    fn floor_vectors() -> serde_json::Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../relay-uws/test/client_floor_vectors.json");
+        serde_json::from_str(&std::fs::read_to_string(path).expect("client_floor_vectors.json")).expect("the vectors parse")
+    }
+
+    /// e16-a9: versions read exactly as the relay reads them (client_version.h).
+    #[test]
+    fn a9_versions_read_as_the_relay_reads_them() {
+        let v = floor_vectors();
+        let cases = v["versions"].as_array().expect("versions");
+        assert!(cases.len() >= 20);
+        for c in cases {
+            let text = c["text"].as_str().unwrap();
+            assert_eq!(version_rank(text), c["rank"].as_u64(), "{text:?}");
+        }
+    }
+
+    /// e16-a9: the floor a login or resume is told, only as the relay writes it; a wrong shape
+    /// is no floor and never fails the answer it rides on.
+    #[test]
+    fn a9_the_floor_is_read_from_auth_ok_and_resumed_only() {
+        let v = floor_vectors();
+        let cases = v["announce"].as_array().expect("announce");
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let text = c["text"].as_str().unwrap();
+            let reply: AuthReply = serde_json::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(reply.client_floor(), c["floor"].as_u64(), "{text}");
+        }
+    }
+
+    /// e16-a9: what a relay below whose floor we are answers. An app that named its version
+    /// hears `client_outdated` (a refusal); the answer to one that named none (0.14, 0.15.0)
+    /// reads as the breaker's pause of a day, which those apps wait out.
+    #[test]
+    fn a9_the_floor_refusals_read_as_the_relay_means_them() {
+        let v = floor_vectors();
+        for c in v["refusal"].as_array().expect("refusal") {
+            let reply: AuthReply = serde_json::from_str(c["text"].as_str().unwrap()).unwrap();
+            if c["named"] == true {
+                assert_eq!(cooldown(&reply), None);
+                assert_eq!(judge(&Ask::New, false, reply), Err("client_outdated".to_string()));
+            } else {
+                assert_eq!(cooldown(&reply), Some(MAX_BREAKER_WAIT));
+            }
+        }
     }
 
     /// Section 9.1: the bytes a v3 auth signature covers, pinned with the relay.
