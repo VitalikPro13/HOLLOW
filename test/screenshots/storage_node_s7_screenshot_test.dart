@@ -317,7 +317,7 @@ void main() {
           limitBytes: 100 << 20,
           friendName: 'Ada Lovelace'),
     'refused_too_big_to_clean': largeFileRefusedNotice(
-        fileName: 'Field recording, all day.m4a',
+        fileName: 'Panorama, full size.tif',
         why: 'too_big_to_clean',
         limitBytes: 256 << 20,
         friendName: 'Ada Lovelace'),
