@@ -158,6 +158,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   OwnNodeFfi dco_decode_box_autoadd_own_node_ffi(dynamic raw);
 
   @protected
+  OwnNodeHealthFfi dco_decode_box_autoadd_own_node_health_ffi(dynamic raw);
+
+  @protected
   PeekFileFfi dco_decode_box_autoadd_peek_file_ffi(dynamic raw);
 
   @protected
@@ -206,6 +209,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   WelcomeRestoreState dco_decode_box_autoadd_welcome_restore_state(dynamic raw);
+
+  @protected
+  BusyFfi dco_decode_busy_ffi(dynamic raw);
 
   @protected
   CallRecord dco_decode_call_record(dynamic raw);
@@ -431,6 +437,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<PersonalSticker> dco_decode_list_personal_sticker(dynamic raw);
 
   @protected
+  List<PlacementFfi> dco_decode_list_placement_ffi(dynamic raw);
+
+  @protected
   Float32List dco_decode_list_prim_f_32_strict(dynamic raw);
 
   @protected
@@ -480,6 +489,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<SecurityAlertFfi> dco_decode_list_security_alert_ffi(dynamic raw);
+
+  @protected
+  List<SendRouteAsk> dco_decode_list_send_route_ask(dynamic raw);
+
+  @protected
+  List<SendRouteFfi> dco_decode_list_send_route_ffi(dynamic raw);
 
   @protected
   List<ServerEmote> dco_decode_list_server_emote(dynamic raw);
@@ -600,6 +615,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   OwnNodeFfi? dco_decode_opt_box_autoadd_own_node_ffi(dynamic raw);
 
   @protected
+  OwnNodeHealthFfi? dco_decode_opt_box_autoadd_own_node_health_ffi(dynamic raw);
+
+  @protected
   PeekFileFfi? dco_decode_opt_box_autoadd_peek_file_ffi(dynamic raw);
 
   @protected
@@ -675,6 +693,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   OwnNodeFfi dco_decode_own_node_ffi(dynamic raw);
 
   @protected
+  OwnNodeHealthFfi dco_decode_own_node_health_ffi(dynamic raw);
+
+  @protected
   OwnSupportCred dco_decode_own_support_cred(dynamic raw);
 
   @protected
@@ -703,6 +724,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PinnedHeld dco_decode_pinned_held(dynamic raw);
+
+  @protected
+  PlacementFfi dco_decode_placement_ffi(dynamic raw);
 
   @protected
   ProcessedEmote dco_decode_processed_emote(dynamic raw);
@@ -799,6 +823,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SecurityAlertFfi dco_decode_security_alert_ffi(dynamic raw);
+
+  @protected
+  SendRouteAsk dco_decode_send_route_ask(dynamic raw);
+
+  @protected
+  SendRouteFfi dco_decode_send_route_ffi(dynamic raw);
 
   @protected
   ServerAvatarAnimData dco_decode_server_avatar_anim_data(dynamic raw);
@@ -1065,6 +1095,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   OwnNodeFfi sse_decode_box_autoadd_own_node_ffi(SseDeserializer deserializer);
 
   @protected
+  OwnNodeHealthFfi sse_decode_box_autoadd_own_node_health_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PeekFileFfi sse_decode_box_autoadd_peek_file_ffi(
     SseDeserializer deserializer,
   );
@@ -1135,6 +1170,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   WelcomeRestoreState sse_decode_box_autoadd_welcome_restore_state(
     SseDeserializer deserializer,
   );
+
+  @protected
+  BusyFfi sse_decode_busy_ffi(SseDeserializer deserializer);
 
   @protected
   CallRecord sse_decode_call_record(SseDeserializer deserializer);
@@ -1412,6 +1450,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<PlacementFfi> sse_decode_list_placement_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Float32List sse_decode_list_prim_f_32_strict(SseDeserializer deserializer);
 
   @protected
@@ -1481,6 +1524,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<SecurityAlertFfi> sse_decode_list_security_alert_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<SendRouteAsk> sse_decode_list_send_route_ask(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<SendRouteFfi> sse_decode_list_send_route_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1639,6 +1692,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  OwnNodeHealthFfi? sse_decode_opt_box_autoadd_own_node_health_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PeekFileFfi? sse_decode_opt_box_autoadd_peek_file_ffi(
     SseDeserializer deserializer,
   );
@@ -1740,6 +1798,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   OwnNodeFfi sse_decode_own_node_ffi(SseDeserializer deserializer);
 
   @protected
+  OwnNodeHealthFfi sse_decode_own_node_health_ffi(SseDeserializer deserializer);
+
+  @protected
   OwnSupportCred sse_decode_own_support_cred(SseDeserializer deserializer);
 
   @protected
@@ -1768,6 +1829,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PinnedHeld sse_decode_pinned_held(SseDeserializer deserializer);
+
+  @protected
+  PlacementFfi sse_decode_placement_ffi(SseDeserializer deserializer);
 
   @protected
   ProcessedEmote sse_decode_processed_emote(SseDeserializer deserializer);
@@ -1872,6 +1936,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SecurityAlertFfi sse_decode_security_alert_ffi(SseDeserializer deserializer);
+
+  @protected
+  SendRouteAsk sse_decode_send_route_ask(SseDeserializer deserializer);
+
+  @protected
+  SendRouteFfi sse_decode_send_route_ffi(SseDeserializer deserializer);
 
   @protected
   ServerAvatarAnimData sse_decode_server_avatar_anim_data(
@@ -2207,6 +2277,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_own_node_health_ffi(
+    OwnNodeHealthFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_peek_file_ffi(
     PeekFileFfi self,
     SseSerializer serializer,
@@ -2295,6 +2371,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     WelcomeRestoreState self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_busy_ffi(BusyFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_call_record(CallRecord self, SseSerializer serializer);
@@ -2663,6 +2742,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_placement_ffi(
+    List<PlacementFfi> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_prim_f_32_strict(
     Float32List self,
     SseSerializer serializer,
@@ -2758,6 +2843,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_security_alert_ffi(
     List<SecurityAlertFfi> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_send_route_ask(
+    List<SendRouteAsk> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_send_route_ffi(
+    List<SendRouteFfi> self,
     SseSerializer serializer,
   );
 
@@ -2957,6 +3054,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_own_node_health_ffi(
+    OwnNodeHealthFfi? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_peek_file_ffi(
     PeekFileFfi? self,
     SseSerializer serializer,
@@ -3086,6 +3189,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_own_node_ffi(OwnNodeFfi self, SseSerializer serializer);
 
   @protected
+  void sse_encode_own_node_health_ffi(
+    OwnNodeHealthFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_own_support_cred(
     OwnSupportCred self,
     SseSerializer serializer,
@@ -3126,6 +3235,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_pinned_held(PinnedHeld self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_placement_ffi(PlacementFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_processed_emote(
@@ -3273,6 +3385,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     SecurityAlertFfi self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_send_route_ask(SendRouteAsk self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_send_route_ffi(SendRouteFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_server_avatar_anim_data(

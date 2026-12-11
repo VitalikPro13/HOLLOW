@@ -625,19 +625,27 @@ fn seal_chunks<R: Read>(
         let len = geo.plain_len(i).ok_or(BlobError::BadChunkIndex)? as usize;
         let real = geo.true_len(i).ok_or(BlobError::BadChunkIndex)? as usize;
         let piece = buf.get_mut(..len).ok_or(BlobError::BadChunkLen)?;
-        let (body, pad) = piece.split_at_mut(real.min(len));
+        let (body, _) = piece.split_at_mut(real.min(len));
         read_full(&mut reader, body)?;
         plain.update(&*body);
-        pad.iter_mut().for_each(|b| *b = 0);
-        let aad = chunk_aad(i, geo.is_last(i), geo.size);
-        let ct = cipher
-            .encrypt(Nonce::from_slice(&chunk_nonce(prefix, i)), Payload { msg: piece, aad: &aad })
-            .map_err(|_| BlobError::Seal)?;
+        let ct = seal_one(cipher, prefix, geo, i, piece, real)?;
         judge(i, &sha256(&ct))?;
         sink(i, &ct).map_err(BlobError::Sink)?;
     }
     expect_end(&mut reader)?;
     Ok(plain.finalize().into())
+}
+
+/// Seals chunk `i` from `piece` (its stored length; the first `real` bytes are the true
+/// plaintext, the rest is zeroed here). The one place a chunk's nonce and AD are chosen.
+fn seal_one(cipher: &Aes256Gcm, prefix: &NoncePrefix, geo: Geometry, i: u32, piece: &mut [u8], real: usize) -> Result<Vec<u8>, BlobError> {
+    if let Some(pad) = piece.get_mut(real..) {
+        pad.iter_mut().for_each(|b| *b = 0);
+    }
+    let aad = chunk_aad(i, geo.is_last(i), geo.size);
+    cipher
+        .encrypt(Nonce::from_slice(&chunk_nonce(prefix, i)), Payload { msg: piece, aad: &aad })
+        .map_err(|_| BlobError::Seal)
 }
 
 fn read_full<R: Read>(reader: &mut R, mut out: &mut [u8]) -> Result<(), BlobError> {
@@ -818,6 +826,28 @@ impl BlobOpener {
                 _ => Err(BlobError::ResealMismatch),
             }
         })
+    }
+
+    /// [`BlobOpener::reseal`] for one chunk: `plain` is chunk `i`'s TRUE plaintext (no
+    /// padding); its ciphertext is returned only when its hash is index entry `i`.
+    pub(crate) fn reseal_chunk(&self, i: u32, plain: &[u8]) -> Result<Vec<u8>, BlobError> {
+        let len = self.geometry.plain_len(i).ok_or(BlobError::BadChunkIndex)? as usize;
+        let real = self.geometry.true_len(i).ok_or(BlobError::BadChunkIndex)? as usize;
+        if plain.len() != real {
+            return Err(BlobError::ResealMismatch);
+        }
+        let mut piece = Zeroizing::new(vec![0u8; len]);
+        piece.get_mut(..real).ok_or(BlobError::BadChunkLen)?.copy_from_slice(plain);
+        let ct = seal_one(&self.cipher, &self.prefix, self.geometry, i, &mut piece, real)?;
+        match self.index.chunk_hash(i) {
+            Some(listed) if ct_same(listed, &sha256(&ct)) => Ok(ct),
+            _ => Err(BlobError::ResealMismatch),
+        }
+    }
+
+    /// True plaintext bytes in chunk `i` (what [`BlobOpener::reseal_chunk`] takes).
+    pub(crate) fn true_len(&self, i: u32) -> Option<u64> {
+        self.geometry.true_len(i)
     }
 
     /// Whether `reader` holds exactly the plaintext this blob seals.

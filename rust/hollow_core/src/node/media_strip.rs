@@ -21,10 +21,10 @@ pub(crate) const REFUSED: &str =
 
 /// Names a video goes by: they decide only for bytes no format claims, where
 /// a damaged video is refused rather than sent (HOL-SEC-283).
-const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "3g2"];
+pub(crate) const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp", "3g2"];
 /// Photos, including the ones Hollow shows as a file card: the HEIF family,
 /// TIFF, DNG (and GoPro's raw, a DNG), JPEG XL and Photoshop (PSD, PSB).
-const IMAGE_EXTS: &[&str] = &[
+pub(crate) const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "heif", "hif", "avif", "tif", "tiff", "dng", "gpr", "jxl", "psd", "psb",
 ];
 
@@ -51,7 +51,7 @@ enum Content {
 
 /// ISO media brands that only ever hold sound: they decide for a movie whose
 /// tracks cannot be read.
-const AUDIO_BRANDS: &[&[u8; 4]] = &[b"M4A ", b"M4B ", b"M4P ", b"F4A ", b"F4B "];
+pub(crate) const AUDIO_BRANDS: &[&[u8; 4]] = &[b"M4A ", b"M4B ", b"M4P ", b"F4A ", b"F4B "];
 
 /// What a QuickTime movie written without `ftyp` starts with.
 const QUICKTIME_FIRST: &[&[u8; 4]] = &[b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"];
@@ -63,10 +63,12 @@ const AFTER_FTYP: &[&[u8; 4]] = &[
 ];
 
 /// Names a movie of sound goes by: they tell a damaged one from a video.
-const SOUND_EXTS: &[&str] = &["m4a", "m4b", "m4p", "m4r", "f4a", "f4b", "aac", "3ga"];
+pub(crate) const SOUND_EXTS: &[&str] = &["m4a", "m4b", "m4p", "m4r", "f4a", "f4b", "aac", "3ga"];
 
 /// Track handlers a movie of sound may hold: its sound and chapter titles.
 const SOUND_TRACKS: &[&[u8; 4]] = &[b"soun", b"text"];
+#[cfg(test)]
+pub(crate) const CONTENT_LISTS: [&[&[u8; 4]]; 3] = [QUICKTIME_FIRST, AFTER_FTYP, SOUND_TRACKS];
 
 /// The photo, video or raw format `d` holds, from its signature and enough of
 /// the header after it to be that format; None for anything else, which the
@@ -303,6 +305,8 @@ fn handlers_left(d: &[u8]) -> Vec<[u8; 4]> {
 /// how it is cleaned; the name decides only for bytes no format claims, and
 /// picks the maker's clean a camera raw needs.
 pub(crate) fn strip_for_send(ext: &str, mut data: Vec<u8>) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    let _took = super::strip_stream::parity::Dispatch::begin(ext, &data);
     let ext = ext.to_ascii_lowercase();
     if RAW_EXTS.contains(&ext.as_str()) {
         return strip_raw(&ext, data);
@@ -339,7 +343,11 @@ pub(crate) fn strip_for_send(ext: &str, mut data: Vec<u8>) -> Result<Vec<u8>, St
         // other photo's name those bytes are damage, and refused.
         None if ext == "jxl" && data.starts_with(&[0xFF, 0x0A]) => Ok(data),
         None if IMAGE_EXTS.contains(&ext.as_str()) => strip_image(data),
-        None => Ok(data),
+        None => {
+            #[cfg(test)]
+            super::strip_stream::parity::took(super::strip_stream::Kind::Plain);
+            Ok(data)
+        }
     }
 }
 
@@ -356,6 +364,8 @@ pub(crate) fn read_for_send(path: &Path) -> Result<Vec<u8>, String> {
 
 /// A video, told apart by its bytes: the name is only the sender's label.
 pub(crate) fn strip_video(d: &mut [u8]) -> Result<(), String> {
+    #[cfg(test)]
+    super::strip_stream::parity::movie(d);
     if d.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         strip_matroska(d)
     } else if d.len() >= 12 && &d[0..4] == b"RIFF" && &d[8..12] == b"AVI " {
@@ -2246,7 +2256,7 @@ fn strip_tiff(d: &mut [u8]) -> Result<(), String> {
 
 /// Camera raw files other than DNG. Those whose layout a location-only clean
 /// can vouch for are cleaned; every other one is refused (HOL-SEC-278).
-const RAW_EXTS: &[&str] = &[
+pub(crate) const RAW_EXTS: &[&str] = &[
     "3fr", "ari", "arq", "arw", "bay", "braw", "cap", "cr2", "cr3", "crm", "crw", "cs1", "dc2", "dcr", "dcs", "drf", "eip",
     "erf", "fff", "iiq", "k25", "kc2", "kdc", "mdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "ori", "pef", "ptx",
     "pxn", "qtk", "r3d", "raf", "raw", "rdc", "rw2", "rwl", "rwz", "sr2", "srf", "srw", "sti", "x3f",
@@ -2634,7 +2644,7 @@ fn empty_gps(t: &mut [u8]) -> Result<(), String> {
 
 // ── JPEG XL ─────────────────────────────────────────────────────────────────
 
-const JXL_SIGNATURE: &[u8] = b"\0\0\0\x0CJXL \r\n\x87\n";
+pub(crate) const JXL_SIGNATURE: &[u8] = b"\0\0\0\x0CJXL \r\n\x87\n";
 /// Boxes a JPEG XL keeps: the codestream, its index, level and gain map. Exif,
 /// XMP, JUMBF, compressed boxes and JPEG reconstruction data go.
 const JXL_KEEP: &[&[u8; 4]] = &[b"JXL ", b"ftyp", b"jxll", b"jxlc", b"jxlp", b"jxli", b"jhgm"];
@@ -2767,6 +2777,12 @@ pub(crate) mod fixtures {
     /// An mp4 the way a phone writes one: a video track, a timed GPS track,
     /// Android's `©xyz` in `udta` and Apple's ISO 6709 key in `meta`.
     pub(crate) fn mp4_with_location() -> Vec<u8> {
+        mp4_with_location_padded(0)
+    }
+
+    /// [`mp4_with_location`] whose `mdat` claims `pad` more zero bytes at its
+    /// end; the bytes returned stop before them (the large send pass's videos).
+    pub(crate) fn mp4_with_location_padded(pad: u32) -> Vec<u8> {
         let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isommp41");
         let video = b"VIDEO-SAMPLE-BYTES".to_vec();
         let gps = [b"GPS ".as_slice(), LOCATION].concat();
@@ -2784,7 +2800,9 @@ pub(crate) mod fixtures {
             )
         };
         let head = ftyp.len() + moov(0, 0).len() + 8;
-        let mdat = bx(b"mdat", &[video.as_slice(), &gps].concat());
+        let mut mdat = bx(b"mdat", &[video.as_slice(), &gps].concat());
+        let size = mdat.len() as u32 + pad;
+        mdat[..4].copy_from_slice(&size.to_be_bytes());
         [ftyp, moov(head as u32, (head + video.len()) as u32), mdat].concat()
     }
 

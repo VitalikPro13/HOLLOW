@@ -315,6 +315,8 @@ mod change_keys;
 mod dm_change_keys;
 pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
 mod keep_window;
+mod placements;
+pub(crate) use placements::{NewPlacement, PlacementRow, PlacementSet};
 pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
 mod mid_sweep;
 #[cfg(test)]
@@ -939,13 +941,22 @@ fn note_share_path(conn: &Connection, path: &str, partial: bool) -> Result<(), S
     .map_err(|e| format!("note a share download: {e}"))
 }
 
-/// A hidden message's files keep no blob ref and no placement job.
+/// The files our own node still needs from this device (S7, F6): for a node-only post their
+/// bytes are the only copy anywhere.
+macro_rules! copying_ids {
+    () => {
+        "SELECT file_id FROM blob_placements WHERE device IS NOT NULL
+    AND kind = 'place' AND state IN ('queued', 'uploading', 'waiting')"
+    };
+}
+
+/// Clear downloads keeps what [`copying_ids`] names.
+const NOT_COPYING: &str = concat!("AND file_id NOT IN (", copying_ids!(), ")");
+
+/// A hidden message's files keep no blob ref and no placement job; what our node already
+/// holds (or may be taking) is kept as a tombstone the uploader deletes it by (S7, F7).
 fn drop_blobs_of_message(conn: &Connection, message_id: &str) -> Result<(), String> {
-    conn.execute(
-        "DELETE FROM blob_placements WHERE file_id IN (SELECT file_id FROM files WHERE message_id = ?1)",
-        params![message_id],
-    )
-    .map_err(|e| format!("Failed to drop placements: {e}"))?;
+    placements::tombstone_hidden(conn, message_id, crate::node::types::now_ms())?;
     conn.execute("UPDATE files SET blob_json = NULL WHERE message_id = ?1", params![message_id])
         .map(|_| ())
         .map_err(|e| format!("Failed to drop blob refs: {e}"))
@@ -966,6 +977,7 @@ fn drop_blobs_after_hide(conn: &Connection, message_id: &str) {
     }
     for fid in &fids {
         crate::node::blob_fill::forget_partials(fid);
+        crate::node::blob_place::cancel(fid);
     }
 }
 
@@ -2250,6 +2262,7 @@ impl MessageStore {
         migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_on_hide;");
         migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_with_row;");
         migrate(conn, "DROP TRIGGER IF EXISTS held_ref_dies_on_expiry;");
+        placements::migrate_columns(conn)?;
 
         // updated_at tracks the last edit or delete, so sync queries catch changes to old
         // messages they would otherwise miss.
@@ -10923,25 +10936,6 @@ impl MessageStore {
         Ok(n > 0)
     }
 
-    /// Our own sent file's ref and its placement job, in ONE transaction, before the DM row is
-    /// written: a crash after it leaves a ref no row pins, which binds nothing.
-    pub(crate) fn set_own_file_blob(&self, fid: &str, json: &str, node_id: &str, idx: &[u8]) -> Result<bool, String> {
-        in_write_tx(&self.conn, |conn| {
-            let n = conn.execute(
-                "UPDATE files SET blob_json = ?2 WHERE file_id = ?1 AND context_type = 'dm'
-                   AND blob_json IS NULL AND blob_dead IS NULL",
-                params![fid, json],
-            ).map_err(|e| e.to_string())?;
-            if n > 0 {
-                conn.execute(
-                    "INSERT OR REPLACE INTO blob_placements (file_id, node_id, idx, state) VALUES (?1, ?2, ?3, 'queued')",
-                    params![fid, node_id, idx],
-                ).map_err(|e| e.to_string())?;
-            }
-            Ok(n > 0)
-        })
-    }
-
     /// The held ref of `fid` with what it must bind to, unless it is dead or the file expired.
     pub(crate) fn blob_candidate(&self, fid: &str) -> Option<BlobCandidate> {
         self.conn.query_row(
@@ -11033,16 +11027,6 @@ impl MessageStore {
         ).ok()
     }
 
-    /// Record a placement outcome; a job a hide removed stays removed.
-    pub(crate) fn blob_placed(&self, fid: &str, state: &str, now_ms: i64) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE blob_placements SET state = ?2, tries = tries + 1,
-                    placed_at = CASE WHEN ?2 = 'placed' THEN ?3 ELSE placed_at END
-              WHERE file_id = ?1",
-            params![fid, state, now_ms],
-        ).map(|_| ()).map_err(|e| format!("Failed to record placement: {e}"))
-    }
-
     /// Mark a file as fully received.
     pub fn mark_file_complete(
         &self,
@@ -11056,6 +11040,10 @@ impl MessageStore {
         // Bytes that landed again are no longer the budget's; their length on disk is
         // what the budget counts (S10).
         let disk_bytes = std::fs::metadata(disk_path).ok().map(|m| m.len() as i64);
+        // Our own file's bytes are back: a job that failed for want of them goes again (F6).
+        if self.placement_rearm_local(file_id) {
+            crate::node::blob_place::wake_all();
+        }
         self.conn
             .execute(
                 "UPDATE files SET completed_at = ?1, disk_path = ?2, evicted_at = NULL, disk_bytes = ?4
@@ -11641,9 +11629,9 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT disk_path FROM files
+                &format!("SELECT disk_path FROM files
                  WHERE context_type = ?1 AND context_id = ?2
-                   AND completed_at IS NOT NULL AND disk_path IS NOT NULL",
+                   AND completed_at IS NOT NULL AND disk_path IS NOT NULL {NOT_COPYING}"),
             )
             .map_err(|e| format!("Failed to prepare disk_paths_for_context: {e}"))?;
         let rows = stmt
@@ -11659,14 +11647,32 @@ impl MessageStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT disk_path FROM files
-                 WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL",
+                &format!("SELECT disk_path FROM files
+                 WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL {NOT_COPYING}"),
             )
             .map_err(|e| format!("Failed to prepare all_on_disk_paths: {e}"))?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| format!("Failed to query all_on_disk_paths: {e}"))?;
         Ok(rows.flatten().collect())
+    }
+
+    /// How many downloaded files Clear downloads keeps because our node still needs them,
+    /// in one context or everywhere (the Storage Manager says why they stayed).
+    pub fn files_kept_for_node(&self, context: Option<(&str, &str)>) -> Result<u32, String> {
+        let (ty, id) = context.unwrap_or(("", ""));
+        self.conn
+            .query_row(
+                concat!(
+                    "SELECT COUNT(*) FROM files WHERE completed_at IS NOT NULL AND disk_path IS NOT NULL
+                       AND (?1 = '' OR (context_type = ?1 AND context_id = ?2)) AND file_id IN (",
+                    copying_ids!(),
+                    ")"
+                ),
+                rusqlite::params![ty, id],
+                |r| r.get::<_, u32>(0),
+            )
+            .map_err(|e| format!("Failed to count files kept for the node: {e}"))
     }
 
     /// Null disk_path and completed_at for one context's files, so the message renders
@@ -11679,9 +11685,9 @@ impl MessageStore {
         let n = self
             .conn
             .execute(
-                "UPDATE files SET disk_path = NULL, completed_at = NULL, evicted_at = NULL
+                &format!("UPDATE files SET disk_path = NULL, completed_at = NULL, evicted_at = NULL
                  WHERE context_type = ?1 AND context_id = ?2
-                   AND (completed_at IS NOT NULL OR evicted_at IS NOT NULL)",
+                   AND (completed_at IS NOT NULL OR evicted_at IS NOT NULL) {NOT_COPYING}"),
                 rusqlite::params![context_type, context_id],
             )
             .map_err(|e| format!("Failed to null disk paths for context: {e}"))?;
@@ -11694,8 +11700,8 @@ impl MessageStore {
         let n = self
             .conn
             .execute(
-                "UPDATE files SET disk_path = NULL, completed_at = NULL, evicted_at = NULL
-                 WHERE completed_at IS NOT NULL OR evicted_at IS NOT NULL",
+                &format!("UPDATE files SET disk_path = NULL, completed_at = NULL, evicted_at = NULL
+                 WHERE (completed_at IS NOT NULL OR evicted_at IS NOT NULL) {NOT_COPYING}"),
                 [],
             )
             .map_err(|e| format!("Failed to null all disk paths: {e}"))?;

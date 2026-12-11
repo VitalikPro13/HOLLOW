@@ -479,6 +479,38 @@ async fn s6_a_window_stops_when_space_runs_out() {
     assert!(f.partial().exists(), "the partial stays for later");
 }
 
+/// Fix round 2 (F1): a full disk while a chunk is written ends the fill as no space, in the
+/// at-rest writer's words as in the OS's: the card keeps its no-space state and the author's
+/// node is not backed off for our own disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s7c_f1_a_full_disk_mid_fill_is_no_space_and_never_backs_off_the_node() {
+    let mut f = Fix::new(Opts::default()).await;
+    fail_fill_write_for_test(Some((1, std::io::ErrorKind::StorageFull)));
+    let o = f.fill().await;
+    fail_fill_write_for_test(None);
+    assert_eq!(o, Outcome::NoSpace, "a full disk reads as no space");
+    assert!(f.partial().exists(), "the partial stays for later");
+    let target = f.plan().expect("plan").target;
+    mark_down(&target, &f.author, Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(5));
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    t.ask(&f, NodeLeg::Ready, true);
+    t.fill_ended(&f, o).await;
+    assert!(matches!(t.leg(&f), NodeLeg::Failed { no_space: true, .. }), "{:?}", t.leg(&f));
+    assert!(author_down(&f.author).is_none(), "our own disk backed off the author's node");
+}
+
+/// F1: the OS's disk-full text from any other source still reads as no space.
+#[test]
+fn s7c_f1_every_disk_full_wording_reads_as_full() {
+    let writer = super::super::at_rest::write_error("Failed to write chunk", std::io::Error::from(std::io::ErrorKind::StorageFull));
+    assert!(disk_full(&writer), "{writer}");
+    assert!(disk_full("Failed to write chunk: No space left on device (os error 28)"));
+    assert!(disk_full("Failed to size file: There is not enough space on the disk. (os error 112)"));
+    assert!(!disk_full("Failed to write chunk: Permission denied (os error 13)"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s6_a_withdrawn_offer_stops_at_the_next_window() {
     let mut f = Fix::new(Opts::default()).await;
@@ -697,7 +729,7 @@ impl Table {
                 negatives: Vec::new(),
                 first_asked_at: now,
                 last_asked_at: Since::At(now),
-                node: NodeAsk { leg, node_only, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0 },
+                node: NodeAsk { leg, node_only, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: 0 },
                 tapped: false,
             },
         );
@@ -712,7 +744,7 @@ impl Table {
     }
 
     async fn upsert(&mut self, f: &Fix, explicit: bool) {
-        let pull = file_asks::NodePull { leg: true, node_only: false, explicit, own: false, fill: f.ctx.clone() };
+        let pull = file_asks::NodePull { leg: true, node_only: false, explicit, own: false, fill: f.ctx.clone(), young_until: 0 };
         file_asks::upsert_and_advance(
             &self.ws_tx, &self.peers, &self.servers, &f.ctx.event_tx, &mut self.pending, &mut self.receipts, &mut self.declined,
             &f.fid, FileAskContext::Dm { peer: f.friend.master() }, f.author.clone(), None, &f.ctx.local_master, &f.ctx.device, Some(pull), explicit,
@@ -1320,4 +1352,76 @@ async fn a_wipe_returns_at_once_while_a_fill_is_mid_chunk() {
     assert_eq!(s.state(), super::super::blob_stream::State::Revoked, "nothing serves after the wipe");
     let _ = f.ended().await;
     reset_for_test();
+}
+
+// ── S7 (D10): a young post's 404 is "not there yet" ─────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s7_young_404_is_pending_old_404_is_gone() {
+    let f = Fix::new(Opts::default()).await;
+    file_asks::forget_pending_for_test();
+    let now = crate::node::types::now_ms();
+    let mut t = Table::new(&f);
+    t.ask(&f, NodeLeg::Ready, true);
+    t.pending.get_mut(&f.fid).unwrap().node.young_until = now + 60_000;
+    t.fill_ended(&f, Outcome::Gone).await;
+    assert_eq!(t.leg(&f), NodeLeg::Pending, "a 404 on a young post waits");
+    assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "node_pending");
+    t.pending.get_mut(&f.fid).unwrap().node.own = true;
+    assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "own_node_pending");
+    t.pending.get_mut(&f.fid).unwrap().node.own = false;
+    // Past seven days a 404 is gone, as before.
+    t.pending.get_mut(&f.fid).unwrap().node.young_until = now - 1;
+    t.fill_ended(&f, Outcome::Gone).await;
+    assert_eq!(t.leg(&f), NodeLeg::Gone);
+    assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "node_gone");
+    file_asks::forget_pending_for_test();
+}
+
+#[test]
+fn s7_an_old_post_stored_today_reads_gone_not_pending() {
+    let now = 1_800_000_000_000i64;
+    let day = 86_400_000;
+    assert!(file_asks::young_until(now, Some(now - 30 * day), now) < now, "a month-old post stored today is not young");
+    assert!(file_asks::young_until(now - 30 * day, Some(now), now) < now, "nor a card stored a month ago with a fresh stamp");
+    assert_eq!(file_asks::young_until(now, Some(now + 5 * day), now), now + file_asks::YOUNG_MS, "a stamp in the future never extends the wait");
+    assert_eq!(file_asks::young_until(now - day, None, now), now - day + file_asks::YOUNG_MS);
+    assert!(file_asks::young_until((now - day) / 1000, Some(now), now) > now, "a seconds stamp is read as seconds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s7_pending_retries_to_one_node_are_coalesced() {
+    let f = Fix::new(Opts::default()).await;
+    file_asks::forget_pending_for_test();
+    let now = crate::node::types::now_ms();
+    let mut t = Table::new(&f);
+    t.ask(&f, NodeLeg::Ready, true);
+    t.pending.get_mut(&f.fid).unwrap().node.young_until = now + 60_000;
+    t.fill_ended(&f, Outcome::Gone).await;
+    // Seven more young asks of the same author, all waiting.
+    for i in 0..7u64 {
+        let later = Instant::now() + Duration::from_millis(10 + i);
+        t.pending.insert(
+            format!("{:0>64}", i),
+            PendingFileAsk {
+                context: FileAskContext::Dm { peer: f.friend.master() },
+                sender: f.author.clone(),
+                asked: HashSet::new(),
+                in_flight: None,
+                negatives: Vec::new(),
+                first_asked_at: later,
+                last_asked_at: Since::At(later),
+                node: NodeAsk { leg: NodeLeg::Pending, node_only: true, explicit: true, own: false, waits_slot: false, fill: Some(f.ctx.clone()), tries: 0, fill_gen: 0, young_until: now + 60_000 },
+                tapped: false,
+            },
+        );
+    }
+    file_asks::pending_due_now_for_test(&f.author);
+    t.retries(&f).await;
+    let probed = t.pending.values().filter(|a| a.node.leg != NodeLeg::Pending).count();
+    assert_eq!(probed, 1, "one probe of the node for every young ask of its author");
+    assert!(t.pending[&f.fid].node.leg != NodeLeg::Pending, "the oldest ask is the probe");
+    t.retries(&f).await;
+    assert_eq!(t.pending.values().filter(|a| a.node.leg != NodeLeg::Pending).count(), 1, "no second probe while one runs");
+    file_asks::forget_pending_for_test();
 }

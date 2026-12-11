@@ -16,9 +16,17 @@ import 'video_quality_ladder.dart';
 /// opinion" and never zero: a probe that invented a zero would report a
 /// perfect link as catastrophic loss, or a dying one as fine.
 class MediaQualityProbe {
+  MediaQualityProbe({DateTime Function()? now}) : _now = now ?? DateTime.now;
+
+  final DateTime Function() _now;
+
   /// Cumulative counters from the previous sample, for the inbound rate.
   int? _prevPacketsLost;
   int? _prevPacketsReceived;
+
+  /// Bytes sent so far and when, for the outgoing rate (S7's call load).
+  int? _prevBytesSent;
+  DateTime? _prevSentAt;
 
   /// Forgets the previous sample, for a rebuilt peer connection: its counters
   /// restart at zero, and subtracting the old ones yields a negative rate that
@@ -26,6 +34,8 @@ class MediaQualityProbe {
   void reset() {
     _prevPacketsLost = null;
     _prevPacketsReceived = null;
+    _prevBytesSent = null;
+    _prevSentAt = null;
   }
 
   /// Takes one sample. Null when the connection is gone or stats are
@@ -45,6 +55,7 @@ class MediaQualityProbe {
     int? packetsLost;
     int? packetsReceived;
     var sendingVideo = false;
+    int? bytesSent;
 
     for (final report in stats) {
       final v = report.values;
@@ -68,6 +79,8 @@ class MediaQualityProbe {
 
         case 'outbound-rtp':
           if (_kindOf(v) == 'video') sendingVideo = true;
+          final sent = _asInt(v['bytesSent']);
+          if (sent != null) bytesSent = (bytesSent ?? 0) + sent;
 
         case 'candidate-pair':
           if (v['state'] != 'succeeded') continue;
@@ -88,7 +101,22 @@ class MediaQualityProbe {
       availableOutgoingBps: availableOut,
       isSendingVideo: sendingVideo,
       route: iceRouteFromStats(stats),
+      outBps: _outgoingRate(bytesSent, _now()),
     );
+  }
+
+  /// Outgoing bits per second since the previous sample, from the summed
+  /// `bytesSent` counters.
+  int? _outgoingRate(int? sent, DateTime at) {
+    final prev = _prevBytesSent;
+    final prevAt = _prevSentAt;
+    _prevBytesSent = sent;
+    _prevSentAt = sent == null ? null : at;
+    if (sent == null || prev == null || prevAt == null) return null;
+    final ms = at.difference(prevAt).inMilliseconds;
+    // A counter that went backwards is a rebuilt connection.
+    if (ms <= 0 || sent < prev) return null;
+    return ((sent - prev) * 8 * 1000 / ms).round();
   }
 
   /// Inbound loss as a rate over the interval, from two cumulative counters.
@@ -154,6 +182,10 @@ class MediaQualitySample {
   /// costs no extra native round trip.
   final IceRoute? route;
 
+  /// Outgoing media bits per second over the last interval (every
+  /// outbound-rtp stream); null until two samples exist.
+  final int? outBps;
+
   const MediaQualitySample({
     this.audioLossOut,
     this.audioLossIn,
@@ -162,6 +194,7 @@ class MediaQualitySample {
     this.availableOutgoingBps,
     this.isSendingVideo = false,
     this.route,
+    this.outBps,
   });
 
   /// The worst loss figure in either direction. What the flair keys on: the

@@ -411,6 +411,9 @@ fn destroy_with(root: &Path, outside: &Outside) -> Result<(), String> {
     crate::node::blob_fill::stop_for_wipe();
     // No media budget pass or view flush may write into the erased root (S10).
     crate::node::media_budget::forget_all();
+    // Nor may uploads to our own node go on, or a large send write its copy (S7).
+    crate::node::blob_place::stop_for_wipe();
+    crate::node::large_send::stop_for_wipe();
     // The log goes with the identity, before anything else can add a line to it.
     crate::log::erase();
 

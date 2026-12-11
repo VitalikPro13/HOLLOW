@@ -556,7 +556,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   Future<void> _stageFiles(List<StagedAttachment> incoming) async {
     if (!mounted || incoming.isEmpty) return;
     final accepted = await admitStagedAttachments(context,
-        current: _staged, incoming: incoming);
+        current: _staged,
+        incoming: incoming,
+        dmPeerId: widget.peerId,
+        friendName: displayNameFor(ref.read(profileProvider), widget.peerId));
     if (!mounted || accepted.isEmpty) return;
     setState(() => _staged = appendStaged(_staged, accepted));
     _focusNode.requestFocus();
@@ -652,6 +655,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               // dedicated flag (auto-download gate exemption, issue #41).
               isVoice: item.name == 'Voice message.ogg',
               album: albumId,
+              viaNode: item.viaNode,
             );
         // Only once the node has read it: a recording deleted first never
         // sends (#181).

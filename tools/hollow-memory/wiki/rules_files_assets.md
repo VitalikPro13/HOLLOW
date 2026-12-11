@@ -84,6 +84,26 @@ Gates and tests: `security_write_gates.md` section 102. Traps:
 - Play hands the player the loopback URL only once the first and last chunks are here (`node_stream_url`, `READY_WAIT`); the loopback's waits (`FILL_HEAD_WAIT`, `FILL_CHUNK_WAIT`, 19 s, then a CUT, never a 503) come from the player measurements (Nov 23: AVPlayer, ExoPlayer, and fvp on macOS and Windows all hold 20 s and reconnect after a cut, mid-body and after a seek; only AVPlayer fails a 503 on its first request).
 - Under `cfg(test)` a device with no `blob_fill::set_client` gets no node leg, so harness nodes never reach a node.
 
+## Storage node placement (0.16, track S7)
+
+Gates and tests: `security_write_gates.md` section 104 (the streaming strip it calls: section 105). Traps:
+- ONE uploader: only `blob_place` uploads to or aborts on our node (`s7_only_the_placer_uploads_or_aborts`), and only the device that sent the post (rows are device-scoped; a row with no device is dropped, never adopted).
+- Never a key from the placement row: every start reads key and nonce prefix through `bound_blob`; the row holds the index only, and the source checks it against the ref's id (`ResealSource`).
+- Over 34 MB a file goes ONLY through our node (Hollow Share is gone): a DM or Saved messages file whose route is not Node (`FriendPath::Refused(RefuseWhy)`) is NOT sent, at staging (one toast naming why; no route answer = every large file left out), at the send site (`file_over_limit` from the at-rest header, then the large branch only with a node of ours, `has_own_node`, else 0.14.4's refusal: MR-2) and at the last judge. Never add a fallback lane: a refusal is a `FileFailed`/toast. Our own large post is served to no peer, our siblings included (`file_unservable` = `too_large`, MR-4): they fill from the node.
+- The route lives ONLY in `blob_send::send_route` (and its friend half `friend_takes_node`, which `ref_targets` calls): never decide own upload or friend delivery anywhere else, in Rust or Dart. The node's limit is compared to the PADDED size and the quota and budgets to what the node RESERVES (`reservation`).
+- The large path never reads a file whole (source guard): one pass through one `at_rest::Reader` handle feeds the sealer, the hash and `at_rest::Writer`; its temp `files/.send_*.tmp` must stay an `in_flight_name` shape (loopback and Clear downloads skip it), so the node start's sweep removes one an earlier process left (`sweep_orphan_temps_at_boot`, only temps older than this process's first node start: a swarm restarted in-process keeps a live pass's temp). Every file is cleaned in that pass by its bytes (`strip_stream::large_clean`: a movie streamed, a photo, raw or sound file through the send strip in memory up to 256 MiB and refused above it as `storage_node:too_big_to_clean` at staging and in the pass, a file the strip cannot clean refused): everything downstream (Writer length, blob size, file id) uses `out_len()`, never the source length (a GIF shrinks), and `finish()` runs after the pass (the Tee reads exactly the length, so nothing else sees a source that grew).
+- Size a send's source with `large_send::source_len` (plaintext), never the file's length on disk: a source sealed at rest is larger.
+- A pass's disk reservation (`Pass.need`) is `disk_space::may_grow` of its copy once the copy exists, never `total - sent` (NTFS allocates the whole length at `set_len`, so free space already lacks it). Never read the store under the `passes()` lock: the event loop, the wipe and the quit guard take it.
+- A full disk reads in the at-rest writer's own words (`at_rest::write_error`/`is_disk_full`); every matcher of disk-full text (`blob_fill::disk_full`, Dart `friendly_error`) asks for those words as well as the OS's.
+- The send call answers "kept, not read" at once for a large file (`SendRead::keep`): never make it wait on the pass (the composer sends an album one file at a time).
+- The large copy keeps its temp name until `finish_large_send` has written its rows (`PassCopy::keep`); a `LargeSealed` dropped before that removes its copy, so never hold one past a refusal expecting the file to stay.
+- The large pass reports `NetworkEvent::LargePass` (start, once a second, done) for the keep-alive (`KeepAliveController.onLargePassEvent`).
+- Both `stop_for_wipe` only SIGNAL. In the large pass check STOPPED before anything names the files folder (`files_dir()` creates it).
+- Clear downloads keeps what our placement still needs (`NOT_COPYING`, built from the one `copying_ids!` query); a new disk-path helper there must keep the clause. The Storage Manager names what it kept from `storage_node_kept_files` (the same query, read after the clear). A node-only post's line reads the friend's answer from `blob_send::friend_answer_of` (declined = string 18 with no action: nothing can bring it to them; unanswered = waits for their accept, string 16).
+- Calls THROTTLE uploads (`blob_pace`), never pause them; the cap reads call STATE only, and Dart's call-load report is fire-and-forget on samples the stats loops already take. While throttled ONE body runs per device (`body_turn`): a new upload path must call the observer's `before_body` before each body request and `between_bodies` after each body that lands, or two bodies split the bucket under the node's floor and both get cut.
+- A dropped row of a node-only post shows string 9 with no action (no Try again: a dropped job never resumes); a placed row stays (its index dropped after 90 days) while its card does, for later deletions, and the health probe samples only placed rows.
+- Harness upload tests are Unix-only (a real in-process `hollow-blobd`, `node/blobd_fixture.rs`); claims need a phrase-rooted roster (`roster_book::recover`, as `s7_pair` does). The placer starts on `storage_nodes::tick` (30 s), so harness waits are long.
+
 ## File transfer mechanics
 
 - A pushed SERVER-CHANNEL file registers its stream only for a channel ON SCREEN on this
@@ -167,7 +187,15 @@ Gates and tests: `security_write_gates.md` section 102. Traps:
 - A photo or video leaves WITHOUT its location (C-FILES-03): every read of a file being
   sent goes through `media_strip::read_for_send` (`handle_send_file` for EVERY file the image
   path does not convert, `converts_as_image`; `vault_upload_file`); the image conversion's
-  fallback arms strip the container too. The strip is chosen by the file's BYTES
+  fallback arms strip the container too. A DM or Saved messages file over 34 MB that our
+  storage node takes (the large send pass, `node/strip_stream.rs`) is judged by its bytes the
+  same way (`kind_of`): a movie goes through the streaming walker (`large_clean` then
+  `ZeroingReader` over ONE open handle, then `rewalk_clean` of the finished temp), whose edits
+  must EQUAL `media_strip::strip_video` (a test-build parity hook checks it on every strip
+  test, so a change to the movie strip lands in BOTH or the strip tests fail); a photo, raw or
+  sound file goes through `strip_for_send` itself in memory up to `WHOLE_MAX` (256 MiB,
+  refused above with its OWN code `storage_node:too_big_to_clean`, at staging too: the route
+  reads the staged file, `staged_route`); wiki `security_write_gates` §105. The strip is chosen by the file's BYTES
   (`content_of`), never its name (HOL-SEC-283): `.heics`, `.jfif`, `.mpo`, `.qt`, no
   extension or a wrong one all clean. A signature alone claims NOTHING: each format also
   checks its header (a text starting "MMORPG", "GIF89a" or "8BPS" stays a text, swept with

@@ -40,7 +40,25 @@ pub(crate) fn note_relay_floor(device: &str, floor: Option<u64>) {
 /// Whether a new post of `device` may sign v4: false until its relay says it keeps pre-0.15
 /// builds out (fail closed).
 pub(crate) fn sends_allowed(device: &str) -> bool {
+    #[cfg(feature = "test-relay-floor")]
+    floor_override(device);
     floors().lock().unwrap_or_else(|e| e.into_inner()).get(device).is_some_and(|f| *f >= V4_FLOOR)
+}
+
+#[cfg(all(feature = "test-relay-floor", not(debug_assertions)))]
+compile_error!("test-relay-floor is a local test override and never builds into a release");
+
+/// QL1 (local and harness work only, until the relay half A9 ships): with the
+/// `test-relay-floor` feature, `HOLLOW_TEST_RELAY_FLOOR` stands in for the relay's answer,
+/// never on the official relay, and only from the event loop that knows its relay.
+#[cfg(feature = "test-relay-floor")]
+fn floor_override(device: &str) {
+    let Some(floor) = std::env::var("HOLLOW_TEST_RELAY_FLOOR").ok().and_then(|v| v.trim().parse::<u64>().ok()) else { return };
+    let Some(relay) = super::ws_client::relay_domain() else { return };
+    if super::fleet_relay_guard::production_reason(&relay).is_some() {
+        return;
+    }
+    floors().lock().unwrap_or_else(|e| e.into_inner()).entry(device.to_owned()).or_insert(floor);
 }
 
 /// The node a DM file post is sealed for, `None` when the post stays v2/v3: a DM (Saved
@@ -58,6 +76,390 @@ pub(crate) fn wants_blob(
     }
     let node = super::node_offer::own_node(store, local_master)?;
     node.node_id().is_some().then_some(node)
+}
+
+// -- The route (S7, D7): the one place that decides where a DM file goes --
+
+/// Which upload lane a file takes on our node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// Up to the direct cap: sealed in RAM (S5).
+    Small,
+    /// Over it: the large send path's one bounded pass.
+    Large,
+}
+
+impl Lane {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Lane::Small => "small",
+            Lane::Large => "large",
+        }
+    }
+}
+
+/// Why our own node does not get a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnWhy {
+    /// A channel post (never on a personal node).
+    NotDm,
+    Empty,
+    /// The relay has not said it keeps pre-0.15 builds out (fail closed, D13).
+    NoFloor,
+    NoNode,
+    /// No status verified within ten minutes.
+    NodeDown,
+    NodeFull,
+    /// Over the node's file size limit (padded plaintext).
+    OverLimit(u64),
+    /// Over what the node can ever reserve (quota, a daily byte budget) or the blob cap.
+    TooBig,
+    NoSpace,
+    /// A photo, raw or sound file over the direct cap past the in-memory clean
+    /// (`strip_stream::WHOLE_MAX`): the pass would refuse it.
+    TooBigToClean,
+}
+
+/// Why a file over the direct cap is not sent (nothing else carries it since Hollow Share
+/// went): the line the person reads names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RefuseWhy {
+    OverLimit(u64),
+    NodeDown,
+    NodeFull,
+    TooBig,
+    NoSpace,
+    /// No node of ours, or nothing that may sign a node post yet (D13).
+    NoNode,
+    /// The friend declined our node.
+    Declined,
+    /// We never offered our node to the friend (or they are blocked: they see nothing).
+    NotOffered,
+    /// Our node answers only on our own network (Q7): never offered to a friend.
+    HomeOnly,
+    /// A photo, raw or sound file past the in-memory clean.
+    TooBigToClean,
+}
+
+impl RefuseWhy {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            RefuseWhy::OverLimit(_) => "over_limit",
+            RefuseWhy::NodeDown => "node_down",
+            RefuseWhy::NodeFull => "node_full",
+            RefuseWhy::TooBig => "too_big",
+            RefuseWhy::NoSpace => "no_space",
+            RefuseWhy::NoNode => "no_node",
+            RefuseWhy::Declined => "declined",
+            RefuseWhy::NotOffered => "not_offered",
+            RefuseWhy::HomeOnly => "home_only",
+            RefuseWhy::TooBigToClean => "too_big_to_clean",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FriendPath {
+    /// Bytes to the friend's devices (up to the direct cap).
+    Direct,
+    /// The friend's devices get the ref; over the direct cap, only the ref (node-only).
+    Node,
+    /// Over the direct cap and not through our node: not sent at all.
+    Refused(RefuseWhy),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub own: Result<Lane, OwnWhy>,
+    pub friend: FriendPath,
+}
+
+/// The friend's answer to our live offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Accepted,
+    /// No answer yet: 0.15 lands a placeholder card, 0.16 asks them (Vitalik, Q1).
+    Unanswered,
+    Declined,
+}
+
+/// What a fresh status says of room (the numbers blobd reserves against).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatusFacts {
+    pub accepting: bool,
+    pub quota_bytes: u64,
+    pub max_file_bytes: Option<u64>,
+    /// Every daily byte budget (device, lineage, scope) the node states.
+    pub byte_caps: Vec<u64>,
+}
+
+impl StatusFacts {
+    pub(crate) fn from_body(v: &serde_json::Value) -> StatusFacts {
+        let caps = v.get("budgets");
+        let byte_caps = ["device_bytes", "lineage_bytes", "scope_bytes"]
+            .iter()
+            .filter_map(|k| caps.and_then(|c| c.get(*k)).and_then(|n| n.as_u64()))
+            .collect();
+        StatusFacts {
+            accepting: v.get("accepting").and_then(|a| a.as_bool()).unwrap_or(false),
+            quota_bytes: v.get("quota_bytes").and_then(|q| q.as_u64()).unwrap_or(0),
+            max_file_bytes: v.get("max_file_bytes").and_then(|m| m.as_u64()),
+            byte_caps,
+        }
+    }
+}
+
+/// Our own node as the route sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeFacts {
+    /// Its endpoint passes `endpoint_canonical(friend = true)`: the only kind ever offered (Q7).
+    pub public: bool,
+    /// A status verified within [`STATUS_FRESH_MS`].
+    pub status: Option<StatusFacts>,
+}
+
+/// The friend side of a DM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FriendFacts {
+    /// Granted, and our held statement to them is a live offer, signed by a device we count
+    /// now, naming our CURRENT node.
+    pub live_offer: bool,
+    pub answer: Answer,
+    pub blocked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RouteFacts {
+    pub dm: bool,
+    /// Saved messages: our own devices only.
+    pub saved: bool,
+    pub size: u64,
+    pub floor: bool,
+    pub node: Option<NodeFacts>,
+    pub free_disk: Option<u64>,
+    /// `None` for Saved messages.
+    pub friend: Option<FriendFacts>,
+    /// The file is a photo, raw or sound file the pass could not clean in memory
+    /// (`strip_stream::too_big_to_clean`); false where nobody read it.
+    pub too_big_to_clean: bool,
+}
+
+/// A status older than this is refreshed before a send judges by it.
+pub(crate) const STATUS_FRESH_MS: i64 = 10 * 60 * 1000;
+/// The disk a large send's copy needs beyond its own size.
+pub(crate) const LARGE_COPY_SLACK: u64 = 256 * 1024 * 1024;
+
+/// The largest file a DM sends straight to devices (the send limit).
+pub(crate) fn direct_max() -> u64 {
+    super::file_transfer::DEFAULT_MAX_FILE_SIZE
+}
+
+/// What the node reserves for a blob of `size` plaintext bytes (blobd: ciphertext, index,
+/// and the uploader entry), judged against its quota and each day's byte budget.
+pub(crate) fn reservation(size: u64) -> Option<u64> {
+    let g = blob::Geometry::for_size(size).ok()?;
+    g.cipher_len().checked_add(g.index_len() as u64)?.checked_add(64)
+}
+
+/// The rule (D7), pure: whether our node takes the file and how the friend gets it.
+pub(crate) fn send_route(f: &RouteFacts) -> Route {
+    let over = f.size > direct_max();
+    let own = own_lane(f, over);
+    let friend = match (&f.friend, f.saved) {
+        (_, true) | (None, _) => match (&own, over) {
+            (_, false) => FriendPath::Direct,
+            (Ok(_), true) => FriendPath::Node,
+            (Err(e), true) => FriendPath::Refused(refuse_why(e)),
+        },
+        (Some(fr), false) => {
+            let public = f.node.as_ref().is_some_and(|n| n.public);
+            if own.is_ok() && friend_takes_node(fr, public) {
+                FriendPath::Node
+            } else if !over {
+                FriendPath::Direct
+            } else {
+                FriendPath::Refused(match &own {
+                    Err(e) => refuse_why(e),
+                    Ok(_) if !public => RefuseWhy::HomeOnly,
+                    Ok(_) if fr.answer == Answer::Declined && !fr.blocked && fr.live_offer => RefuseWhy::Declined,
+                    Ok(_) => RefuseWhy::NotOffered,
+                })
+            }
+        }
+    };
+    Route { own, friend }
+}
+
+fn own_lane(f: &RouteFacts, over: bool) -> Result<Lane, OwnWhy> {
+    if !f.dm {
+        return Err(OwnWhy::NotDm);
+    }
+    if f.size == 0 {
+        return Err(OwnWhy::Empty);
+    }
+    if f.size > blob::MAX_SIZE {
+        return Err(OwnWhy::TooBig);
+    }
+    if !f.floor {
+        return Err(OwnWhy::NoFloor);
+    }
+    let node = f.node.as_ref().ok_or(OwnWhy::NoNode)?;
+    // Before the node's state: no answer of the node's can make such a file go.
+    if over && f.too_big_to_clean {
+        return Err(OwnWhy::TooBigToClean);
+    }
+    let status = node.status.as_ref().ok_or(OwnWhy::NodeDown)?;
+    if let Some(limit) = status.max_file_bytes
+        && blob::padded_len(f.size) > limit
+    {
+        return Err(OwnWhy::OverLimit(limit));
+    }
+    let reserve = reservation(f.size).ok_or(OwnWhy::TooBig)?;
+    if reserve > status.quota_bytes || status.byte_caps.iter().any(|cap| reserve > *cap) {
+        return Err(OwnWhy::TooBig);
+    }
+    if !status.accepting {
+        return Err(OwnWhy::NodeFull);
+    }
+    if over && f.free_disk.is_some_and(|free| free < f.size.saturating_add(LARGE_COPY_SLACK)) {
+        return Err(OwnWhy::NoSpace);
+    }
+    Ok(if over { Lane::Large } else { Lane::Small })
+}
+
+/// The friend half of the rule, shared with [`ref_targets`]: our node is public, we hold a
+/// live offer for it to them, they did not decline, and they are not blocked.
+fn friend_takes_node(fr: &FriendFacts, public: bool) -> bool {
+    public && fr.live_offer && !fr.blocked && fr.answer != Answer::Declined
+}
+
+fn refuse_why(e: &OwnWhy) -> RefuseWhy {
+    match e {
+        OwnWhy::NodeDown => RefuseWhy::NodeDown,
+        OwnWhy::NodeFull => RefuseWhy::NodeFull,
+        OwnWhy::OverLimit(l) => RefuseWhy::OverLimit(*l),
+        OwnWhy::TooBig => RefuseWhy::TooBig,
+        OwnWhy::NoSpace => RefuseWhy::NoSpace,
+        OwnWhy::TooBigToClean => RefuseWhy::TooBigToClean,
+        OwnWhy::NotDm | OwnWhy::Empty | OwnWhy::NoFloor | OwnWhy::NoNode => RefuseWhy::NoNode,
+    }
+}
+
+/// The friend side from the store: granted, our live offer for our current node, and the
+/// answer our identity holds from them (counted signers only).
+pub(crate) fn friend_facts(store: &crate::storage::MessageStore, local_master: &str, friend: &str) -> FriendFacts {
+    use super::node_offer as no;
+    let blocked = super::blocklist::is_blocked(friend);
+    let current = no::own_node(store, local_master).and_then(|n| n.node_id());
+    let row = store.node_out_get(friend);
+    let offer = row.as_ref().and_then(|r| r.offer());
+    let live_offer = no::grantees(store, local_master).contains(friend)
+        && offer.as_ref().is_some_and(|o| {
+            current.is_some()
+                && o.node.as_ref().and_then(|n| n.node_id()) == current
+                && no::counted_for(store, local_master, &o.by)
+        });
+    let answer = match row.as_ref().and_then(no::current_choice) {
+        Some(c) if no::counted_for(store, friend, &c.by) => {
+            if c.accept { Answer::Accepted } else { Answer::Declined }
+        }
+        _ => Answer::Unanswered,
+    };
+    FriendFacts { live_offer, answer: answer_for_build(answer), blocked }
+}
+
+/// Until W2 (the 0.15 placeholder card) is in this branch's base, an unanswered friend may
+/// run 0.15 and drop a node-only header; S7 merges only on a base holding W2, and its
+/// tests reach the pre-W2 rule through this seam alone.
+#[cfg(not(test))]
+fn answer_for_build(a: Answer) -> Answer {
+    a
+}
+
+#[cfg(test)]
+fn answer_for_build(a: Answer) -> Answer {
+    if a == Answer::Unanswered && PRE_W2.with(|p| p.get()) { Answer::Declined } else { a }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PRE_W2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test seam: judge as a base without W2 would (an unanswered friend gets no node-only file).
+#[cfg(test)]
+pub(crate) fn set_pre_w2_for_test(on: bool) {
+    PRE_W2.with(|p| p.set(on));
+}
+
+/// [`friend_takes_node`] from the store, for the fan-out: whether `friend`'s devices get our
+/// ref. Status and room are the own half's business; a ref exists only if that half said yes.
+pub(crate) fn friend_via_node(store: &crate::storage::MessageStore, local_master: &str, friend: &str) -> bool {
+    let public = super::node_offer::own_node(store, local_master).is_some_and(|n| endpoint_public(&n));
+    friend_takes_node(&friend_facts(store, local_master, friend), public)
+}
+
+/// How the friend of our post `fid` answers our node today, None outside a friend DM: a
+/// decliner can no longer get a node-only post (its card says so), an unanswered one waits
+/// for their accept (string 16).
+pub(crate) fn friend_answer_of(store: &crate::storage::MessageStore, local_master: &str, fid: &str) -> Option<Answer> {
+    let file = store.get_file_metadata(fid).ok().flatten()?;
+    let friend = super::resolver::resolve(&file.context_id);
+    (file.context_type == "dm" && friend != local_master).then(|| friend_facts(store, local_master, &friend).answer)
+}
+
+pub(crate) fn endpoint_public(n: &NodeAddr) -> bool {
+    super::node_addr::endpoint_canonical(&n.endpoint, true).as_deref() == Ok(n.endpoint.as_str())
+}
+
+/// Every fact the route needs, from the store and the RAM status book (no network).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_facts(
+    store: &crate::storage::MessageStore,
+    local_master: &str,
+    device: &str,
+    peer_master: &str,
+    dm: bool,
+    size: u64,
+    free_disk: Option<u64>,
+) -> RouteFacts {
+    #[cfg(test)]
+    assert!(!super::large_send::passes_held_here(), "route facts read the store under the passes lock");
+    let saved = peer_master == local_master;
+    let node = super::node_offer::own_node(store, local_master).filter(|n| n.node_id().is_some()).map(|n| {
+        let target = super::hbp_client::NodeTarget { addr: n.clone(), own: true };
+        NodeFacts {
+            public: endpoint_public(&n),
+            status: super::hbp_client::fresh_status_body(&target, STATUS_FRESH_MS).as_ref().map(StatusFacts::from_body),
+        }
+    });
+    RouteFacts {
+        dm,
+        saved,
+        size,
+        floor: sends_allowed(device),
+        node,
+        free_disk,
+        friend: (dm && !saved).then(|| friend_facts(store, local_master, peer_master)),
+        too_big_to_clean: false,
+    }
+}
+
+/// The route of a file the person staged at `path` (staging, M1): [`route_facts`] plus what
+/// the pass would make of the file itself, read only when it is over the direct cap.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn staged_route(
+    store: &crate::storage::MessageStore,
+    local_master: &str,
+    device: &str,
+    peer_master: &str,
+    path: &std::path::Path,
+    size: u64,
+    free_disk: Option<u64>,
+) -> Route {
+    let mut f = route_facts(store, local_master, device, peer_master, true, size, free_disk);
+    f.too_big_to_clean = size > direct_max() && super::strip_stream::too_big_to_clean(path);
+    send_route(&f)
 }
 
 /// A sealed post's blob and the salt its pin hides the id under.
@@ -97,15 +499,16 @@ pub(crate) fn blob_ref_for(s: &SealedSend, node: &NodeAddr) -> Option<BlobRef> {
 }
 
 /// The devices of a DM fan-out that get the ref: our own counted siblings, and the counted
-/// devices of the recipient when we grant them our node. Everyone else gets the v4 post alone
-/// (the pin hides the blob). Never a bare master id.
+/// devices of the recipient when the route delivers to them through our node
+/// ([`friend_via_node`], the same predicate [`send_route`] uses). Everyone else gets the v4
+/// post alone (the pin hides the blob). Never a bare master id.
 pub(crate) fn ref_targets<'a>(
     store: &crate::storage::MessageStore,
     local_master: &str,
     recipient_master: &str,
     targets: impl IntoIterator<Item = &'a String>,
 ) -> std::collections::HashSet<String> {
-    let granted = super::node_offer::grantees(store, local_master).contains(recipient_master);
+    let granted = recipient_master != local_master && friend_via_node(store, local_master, recipient_master);
     let mut out = std::collections::HashSet::new();
     for t in targets {
         let identity = super::resolver::resolve(t);

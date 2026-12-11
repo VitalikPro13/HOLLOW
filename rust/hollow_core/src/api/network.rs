@@ -596,6 +596,13 @@ pub enum NetworkEvent {
         end: PeekEndFfi,
         retry_ms: u32,
     },
+    // -- Storage node placement (S7) --
+    /// One of this device's own files moved on its way to our storage node. `state`:
+    /// queued, uploading, waiting, placed, failed or dropped; `why` names the reason.
+    FilePlacement { file_id: String, state: String, why: Option<String>, sent: u64, total: u64, node_only: bool },
+    /// A large send's one pass runs (`done` false; progress at most once a second) or
+    /// ended. Quitting meanwhile loses the send.
+    LargePass { message_id: String, name: String, sent: u64, total: u64, done: bool },
 }
 
 /// One channel a prune took rows from, all dated in `[from_ms, to_ms]`. `whole` = no row
@@ -1453,6 +1460,12 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::OwnNodeChanged { by_device } => NetworkEvent::OwnNodeChanged { by_device },
         node::NetworkEvent::NodeForeignOffer { friend } => NetworkEvent::NodeForeignOffer { friend },
         node::NetworkEvent::MediaEvicted { file_ids } => NetworkEvent::MediaEvicted { file_ids },
+        node::NetworkEvent::FilePlacement { file_id, state, why, sent, total, node_only } => {
+            NetworkEvent::FilePlacement { file_id, state, why, sent, total, node_only }
+        }
+        node::NetworkEvent::LargePass { message_id, name, sent, total, done } => {
+            NetworkEvent::LargePass { message_id, name, sent, total, done }
+        }
     }
 }
 

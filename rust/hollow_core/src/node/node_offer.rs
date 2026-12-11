@@ -625,7 +625,10 @@ pub(crate) fn ingest_own(store: &MessageStore, local_master: &str, sender: &str,
         return Ingested::Held { reanswer: None };
     }
     match store.node_own_add(kind, &s.by, s.at, &json) {
-        Ok(true) => super::storage_nodes::nodes_moved(),
+        Ok(true) => {
+            super::storage_nodes::nodes_moved();
+            super::blob_place::note_node_changed();
+        }
         // Its signer's newer setting of this kind is held: an old replay takes nothing.
         Ok(false) => return Ingested::Held { reanswer: None },
         Err(_) => return Ingested::Refused("store"),

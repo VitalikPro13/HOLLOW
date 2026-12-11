@@ -61,8 +61,21 @@ fn os_available(_dir: &Path) -> Option<u64> {
     None
 }
 
+/// Pretend every file's length is allocated, as NTFS does at `set_len` (false = ask the OS).
+#[cfg(test)]
+pub(crate) fn allocate_whole_for_test(on: bool) {
+    WHOLE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+static WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Bytes the file's blocks take on disk now (Windows allocates the whole length at `set_len`).
 pub(crate) fn allocated(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(test)]
+    if WHOLE.load(std::sync::atomic::Ordering::SeqCst) {
+        return meta.len();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

@@ -10,6 +10,7 @@ import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart'
     show holdingStorageTask;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 
 /// Live storage-usage breakdown for the Storage Manager UI (Settings → Storage).
 ///
@@ -132,6 +133,17 @@ class StorageActions {
       return 0;
     } finally {
       _refresh();
+    }
+  }
+
+  /// Downloaded files a clear left in place because our storage node still
+  /// needs them (one conversation, or everywhere). 0 when it cannot tell.
+  int keptForNode({String? contextType, String? contextId}) {
+    try {
+      return node_api.storageNodeKeptFiles(
+          contextType: contextType, contextId: contextId);
+    } catch (_) {
+      return 0;
     }
   }
 

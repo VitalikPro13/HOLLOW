@@ -1762,6 +1762,15 @@ pub fn clear_unreferenced_asset_blobs() -> Result<u64, String> {
     ms.clear_asset_blobs_except(&keep)
 }
 
+/// The bytes of files this database's own sends still owe our storage node.
+fn copying_paths(ms: &crate::storage::MessageStore) -> std::collections::HashSet<std::path::PathBuf> {
+    ms.placements_needing_bytes_any()
+        .into_iter()
+        .filter_map(|fid| ms.get_file_metadata(&fid).ok().flatten())
+        .filter_map(|f| f.disk_path.map(std::path::PathBuf::from))
+        .collect()
+}
+
 /// A cleared file's pending ask ends first (peer and node legs), else a retry brings it back.
 /// No node running = no ask to end.
 fn forget_file_asks(file_ids: Option<Vec<String>>) {
@@ -1821,12 +1830,19 @@ pub fn clear_all_file_bytes() -> Result<u64, String> {
             }
         }
     }
-    // Also sweep any orphan files in files/ not tracked by a row.
+    // Also sweep any orphan files in files/ not tracked by a row, except a send or a
+    // download in flight and what our own node still needs from us (S7, F6).
+    let keep = copying_paths(ms);
     let files_dir = crate::vault::pipeline::files_dir();
     if let Ok(entries) = std::fs::read_dir(&files_dir) {
         for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if crate::node::at_rest_server::in_flight_name(&name) || keep.contains(&path) {
+                continue;
+            }
             if let Ok(meta) = entry.metadata() {
-                if meta.is_file() && crate::node::at_rest::remove(&entry.path()).is_ok() {
+                if meta.is_file() && crate::node::at_rest::remove(&path).is_ok() {
                     freed += meta.len();
                 }
             }

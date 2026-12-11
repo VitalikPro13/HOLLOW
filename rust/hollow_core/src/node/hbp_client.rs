@@ -271,6 +271,49 @@ impl std::fmt::Debug for Multipart {
     }
 }
 
+type ObsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// What an upload tells its owner and asks of it (S7's placer; [`NoObserver`] elsewhere).
+pub(crate) trait UploadObserver: Send + Sync {
+    /// A multipart upload was opened: awaited before its first part, so the resume point
+    /// is saved first. An error aborts the upload on the node.
+    fn started<'a>(&'a self, _mp: &'a Multipart) -> ObsFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Part `n` (`bytes` long) was verified by the node.
+    fn part_done(&self, _n: u64, _bytes: u64) {}
+    /// Body bytes handed to the network so far in this request.
+    fn sent(&self, _bytes: u64) {}
+    /// Asked before every piece of a body and before every internal retry (C4).
+    fn cancelled(&self) -> bool {
+        false
+    }
+    /// Awaited before `n` body bytes go out (the call throttle).
+    fn pace(&self, _n: u64) -> ObsFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    /// Awaited before a body's request opens (a part, or a single PUT's every try).
+    fn before_body(&self) -> ObsFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    /// Awaited after a body of `bytes` landed (a part, or a single PUT), before anything
+    /// else is sent.
+    fn between_bodies(&self, _bytes: u64) -> ObsFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    /// Bytes a body is read and paced in.
+    fn piece_size(&self) -> u64 {
+        PIECE
+    }
+}
+
+/// Nothing watches: every write before S7, and the tests.
+pub(crate) struct NoObserver;
+
+impl UploadObserver for NoObserver {}
+
+const CANCELLED: &str = "cancelled";
+
 /// What a read that found no good source tried.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReadFailure {
@@ -339,6 +382,27 @@ fn note_health(target: &NodeTarget, f: impl FnOnce(&mut NodeHealth)) {
 /// What this client last saw of `target`.
 pub(crate) fn health(target: &NodeTarget) -> Option<NodeHealth> {
     health_book().lock().ok()?.get(&target.book_key()).map(|(h, _)| h.clone())
+}
+
+fn status_book() -> &'static Mutex<HashMap<String, (serde_json::Value, i64)>> {
+    static BOOK: OnceLock<Mutex<HashMap<String, (serde_json::Value, i64)>>> = OnceLock::new();
+    BOOK.get_or_init(Default::default)
+}
+
+/// The body of the newest status `target`'s key signed for us, if it came within `max_age_ms`
+/// (local clock): what S7's route reads of quota, limits and budgets.
+pub(crate) fn fresh_status_body(target: &NodeTarget, max_age_ms: i64) -> Option<serde_json::Value> {
+    let now = super::types::now_ms();
+    let book = status_book().lock().ok()?;
+    let (body, at) = book.get(&target.book_key())?;
+    (now >= *at && now - at < max_age_ms && !key_changed(target)).then(|| body.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn note_status_for_test(target: &NodeTarget, body: serde_json::Value, at_ms: i64) {
+    if let Ok(mut b) = status_book().lock() {
+        book_insert(&mut b, target.book_key(), body, at_ms);
+    }
 }
 
 fn changed_keys() -> &'static Mutex<HashMap<String, ((), i64)>> {
@@ -635,6 +699,9 @@ impl HbpClient {
         match storage_nodes::judge_status(&target.addr, &challenge, sent, super::types::now_ms(), &reply) {
             Ok(fresh) => {
                 let accepting = fresh.body.get("accepting").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Ok(mut b) = status_book().lock() {
+                    book_insert(&mut b, target.book_key(), fresh.body.clone(), super::types::now_ms());
+                }
                 note_health(target, |h| {
                     h.answers = true;
                     h.reachable = true;
@@ -946,6 +1013,7 @@ impl HbpClient {
         extra: &[(String, String)],
         body: &(dyn Fn() -> Option<reqwest::Body> + Send + Sync),
         timeout: Duration,
+        obs: &dyn UploadObserver,
     ) -> Result<(u16, Vec<u8>), HbpError> {
         // Phase 1 writes go to our own node only: a pass is never shown to a friend's.
         if !target.own {
@@ -953,6 +1021,9 @@ impl HbpClient {
         }
         let scope = hbp_auth::personal_scope(&w.master);
         for attempt in 0..2 {
+            if obs.cancelled() {
+                return Err(HbpError::Local(CANCELLED.into()));
+            }
             self.ensure_fresh(target).await?;
             let mut headers = storage_nodes::write_headers(self, &w.device, &scope, &target.addr, target.own, method.as_str(), path, query, len)
                 .await
@@ -990,6 +1061,19 @@ impl HbpClient {
         src: Arc<dyn CipherSource>,
         resume: &mut Option<Multipart>,
     ) -> Result<Stored, HbpError> {
+        self.put_observed(target, w, index, src, resume, Arc::new(NoObserver)).await
+    }
+
+    /// [`HbpClient::put`] watched and paced by `obs` (S7's placer).
+    pub(crate) async fn put_observed(
+        &self,
+        target: &NodeTarget,
+        w: &Writer,
+        index: &BlobIndex,
+        src: Arc<dyn CipherSource>,
+        resume: &mut Option<Multipart>,
+        obs: Arc<dyn UploadObserver>,
+    ) -> Result<Stored, HbpError> {
         let shape = blob::cipher_shape(src.len()).map_err(|_| HbpError::Local("not a blob".into()))?;
         if shape.chunks != index.chunks() {
             return Err(HbpError::Local("index and ciphertext differ".into()));
@@ -1001,12 +1085,12 @@ impl HbpClient {
         }
         let single_max = fresh.body.get("single_put_max").and_then(|v| v.as_u64()).unwrap_or(SINGLE_PUT_MAX).min(SINGLE_PUT_MAX);
         if resume.is_none() && src.len() <= single_max {
-            match self.put_single(target, w, index, src.clone()).await {
+            match self.put_single_observed(target, w, index, src.clone(), obs.clone()).await {
                 Err(HbpError::Denied { status: 413, code }) if code == "use_multipart" => {}
                 other => return other,
             }
         }
-        self.put_multipart(target, w, index, src, resume).await
+        self.put_multipart_observed(target, w, index, src, resume, obs).await
     }
 
     /// The send side's seam (S5/S7): place a sealed blob on `node`; the id is the index's.
@@ -1026,18 +1110,30 @@ impl HbpClient {
 
     /// PUT /b/<id> with the index in `Hbp-Index`. A blob that left the node while the body
     /// streamed (409 `gone`) is sent once more as a fresh upload.
-    pub(crate) async fn put_single(&self, target: &NodeTarget, w: &Writer, index: &BlobIndex, src: Arc<dyn CipherSource>) -> Result<Stored, HbpError> {
+    async fn put_single_observed(
+        &self,
+        target: &NodeTarget,
+        w: &Writer,
+        index: &BlobIndex,
+        src: Arc<dyn CipherSource>,
+        obs: Arc<dyn UploadObserver>,
+    ) -> Result<Stored, HbpError> {
         let id = index.id();
         let len = src.len();
         let path = format!("/b/{}", id.hex());
         let extra = vec![("Hbp-Index".to_string(), base64::engine::general_purpose::STANDARD.encode(index.as_bytes()))];
-        let body = || Some(stream_body(src.clone(), 0, len));
+        let body = || Some(stream_body(src.clone(), 0, len, obs.clone()));
         for attempt in 0..2 {
-            let (status, answer) =
-                self.signed(target, w, reqwest::Method::PUT, &path, "", len, &extra, &body, self.timeouts().bulk(len)).await?;
+            obs.before_body().await;
+            let (status, answer) = self
+                .signed(target, w, reqwest::Method::PUT, &path, "", len, &extra, &body, self.timeouts().bulk(len), &*obs)
+                .await
+                .map_err(|e| cancel_wins(e, &*obs))?;
             match status {
-                201 => return Ok(Stored::New),
-                200 => return Ok(Stored::Held),
+                201 | 200 => {
+                    obs.between_bodies(len).await;
+                    return Ok(if status == 201 { Stored::New } else { Stored::Held });
+                }
                 409 if attempt == 0 && error_code(&answer) == "gone" => continue,
                 s => return Err(HbpError::Denied { status: s, code: error_code(&answer) }),
             }
@@ -1056,6 +1152,18 @@ impl HbpClient {
         src: Arc<dyn CipherSource>,
         resume: &mut Option<Multipart>,
     ) -> Result<Stored, HbpError> {
+        self.put_multipart_observed(target, w, index, src, resume, Arc::new(NoObserver)).await
+    }
+
+    async fn put_multipart_observed(
+        &self,
+        target: &NodeTarget,
+        w: &Writer,
+        index: &BlobIndex,
+        src: Arc<dyn CipherSource>,
+        resume: &mut Option<Multipart>,
+        obs: Arc<dyn UploadObserver>,
+    ) -> Result<Stored, HbpError> {
         let id = index.id();
         let len = src.len();
         let mut restarted = false;
@@ -1064,10 +1172,16 @@ impl HbpClient {
                 let mp = match resume.clone() {
                     Some(mp) => mp,
                     None => {
-                        let mp = self.start_multipart(target, w, index, len).await?;
+                        let mp = self.start_multipart(target, w, index, len, &*obs).await?;
+                        // The resume point is saved before any part goes (F12b); if it
+                        // cannot be, the node lets the upload go now, not after six hours.
+                        if let Err(why) = obs.started(&mp).await {
+                            let _ = self.abort_multipart(target, w, &id, &mp.upload).await;
+                            return Err(HbpError::Local(why));
+                        }
                         *resume = Some(mp.clone());
                         for n in 0..mp.parts {
-                            self.put_part(target, w, &id, &mp, n, src.clone()).await?;
+                            self.put_part(target, w, &id, &mp, n, src.clone(), &obs).await?;
                         }
                         mp
                     }
@@ -1075,12 +1189,12 @@ impl HbpClient {
                 // The node names at most 64 missing parts a round; the rounds are bounded.
                 let mut rounds = mp.parts / 64 + 3;
                 loop {
-                    match self.finish_multipart(target, w, &id, &mp).await? {
+                    match self.finish_multipart(target, w, &id, &mp, &*obs).await? {
                         Finish::Stored => return Ok(()),
                         Finish::Missing(missing) if rounds > 0 => {
                             rounds -= 1;
                             for n in missing {
-                                self.put_part(target, w, &id, &mp, n, src.clone()).await?;
+                                self.put_part(target, w, &id, &mp, n, src.clone(), &obs).await?;
                             }
                         }
                         Finish::Missing(_) => return Err(HbpError::BadAnswer("parts")),
@@ -1089,13 +1203,13 @@ impl HbpClient {
                 }
             }
             .await;
-            match outcome {
+            match outcome.map_err(|e| cancel_wins(e, &*obs)) {
                 Ok(()) => {
                     *resume = None;
                     return Ok(Stored::New);
                 }
                 // The node let the upload go: start over, once.
-                Err(HbpError::Gone) if !restarted => {
+                Err(HbpError::Gone) if !restarted && !obs.cancelled() => {
                     restarted = true;
                     *resume = None;
                 }
@@ -1104,14 +1218,14 @@ impl HbpClient {
         }
     }
 
-    async fn start_multipart(&self, target: &NodeTarget, w: &Writer, index: &BlobIndex, len: u64) -> Result<Multipart, HbpError> {
+    async fn start_multipart(&self, target: &NodeTarget, w: &Writer, index: &BlobIndex, len: u64, obs: &dyn UploadObserver) -> Result<Multipart, HbpError> {
         let path = format!("/m/{}", index.id().hex());
         let query = format!("size={len}");
         let idx = index.as_bytes().to_vec();
         let ilen = idx.len() as u64;
         let body = move || Some(reqwest::Body::from(idx.clone()));
         let (status, answer) =
-            self.signed(target, w, reqwest::Method::POST, &path, &query, ilen, &[], &body, self.timeouts().bulk(ilen)).await?;
+            self.signed(target, w, reqwest::Method::POST, &path, &query, ilen, &[], &body, self.timeouts().bulk(ilen), obs).await?;
         if status != 201 {
             return Err(HbpError::Denied { status, code: error_code(&answer) });
         }
@@ -1126,24 +1240,39 @@ impl HbpClient {
         Ok(Multipart { upload: upload.to_string(), part_size, parts })
     }
 
-    async fn put_part(&self, target: &NodeTarget, w: &Writer, id: &BlobId, mp: &Multipart, n: u64, src: Arc<dyn CipherSource>) -> Result<(), HbpError> {
+    #[allow(clippy::too_many_arguments)]
+    async fn put_part(
+        &self,
+        target: &NodeTarget,
+        w: &Writer,
+        id: &BlobId,
+        mp: &Multipart,
+        n: u64,
+        src: Arc<dyn CipherSource>,
+        obs: &Arc<dyn UploadObserver>,
+    ) -> Result<(), HbpError> {
         let offset = n.checked_mul(mp.part_size).filter(|o| *o < src.len()).ok_or(HbpError::BadAnswer("part"))?;
         let plen = mp.part_size.min(src.len() - offset);
         let path = format!("/m/{}/{}/{n}", id.hex(), mp.upload);
-        let body = || Some(stream_body(src.clone(), offset, plen));
+        let body = || Some(stream_body(src.clone(), offset, plen, obs.clone()));
+        obs.before_body().await;
         let (status, answer) =
-            self.signed(target, w, reqwest::Method::PUT, &path, "", plen, &[], &body, self.timeouts().bulk(plen)).await?;
+            self.signed(target, w, reqwest::Method::PUT, &path, "", plen, &[], &body, self.timeouts().bulk(plen), &**obs).await?;
         match status {
-            200 => Ok(()),
+            200 => {
+                obs.part_done(n, plen);
+                obs.between_bodies(plen).await;
+                Ok(())
+            }
             404 | 410 if matches!(error_code(&answer).as_str(), "no_upload" | "upload_expired") => Err(HbpError::Gone),
             s => Err(HbpError::Denied { status: s, code: error_code(&answer) }),
         }
     }
 
-    async fn finish_multipart(&self, target: &NodeTarget, w: &Writer, id: &BlobId, mp: &Multipart) -> Result<Finish, HbpError> {
+    async fn finish_multipart(&self, target: &NodeTarget, w: &Writer, id: &BlobId, mp: &Multipart, obs: &dyn UploadObserver) -> Result<Finish, HbpError> {
         let path = format!("/m/{}/{}/done", id.hex(), mp.upload);
         let body = || -> Option<reqwest::Body> { None };
-        let (status, answer) = self.signed(target, w, reqwest::Method::POST, &path, "", 0, &[], &body, self.timeouts().small).await?;
+        let (status, answer) = self.signed(target, w, reqwest::Method::POST, &path, "", 0, &[], &body, self.timeouts().small, obs).await?;
         match status {
             201 => Ok(Finish::Stored),
             409 if error_code(&answer) == "parts_missing" => {
@@ -1171,7 +1300,7 @@ impl HbpClient {
     pub(crate) async fn delete(&self, target: &NodeTarget, w: &Writer, id: &BlobId) -> Result<bool, HbpError> {
         let path = format!("/b/{}", id.hex());
         let body = || -> Option<reqwest::Body> { None };
-        let (status, answer) = self.signed(target, w, reqwest::Method::DELETE, &path, "", 0, &[], &body, self.timeouts().small).await?;
+        let (status, answer) = self.signed(target, w, reqwest::Method::DELETE, &path, "", 0, &[], &body, self.timeouts().small, &NoObserver).await?;
         match status {
             200 => serde_json::from_slice::<serde_json::Value>(&answer)
                 .ok()
@@ -1181,6 +1310,30 @@ impl HbpClient {
             s => Err(HbpError::Denied { status: s, code: error_code(&answer) }),
         }
     }
+}
+
+impl HbpClient {
+    /// DELETE /m/<id>/<upload>: give up a multipart upload this device opened, so the node
+    /// frees what it reserved now. `false`: the node holds no such upload (already gone).
+    pub(crate) async fn abort_multipart(&self, target: &NodeTarget, w: &Writer, id: &BlobId, upload: &str) -> Result<bool, HbpError> {
+        if !is_lower_hex(upload, 32) {
+            return Err(HbpError::Local("upload".into()));
+        }
+        let path = format!("/m/{}/{upload}", id.hex());
+        let body = || -> Option<reqwest::Body> { None };
+        let (status, answer) = self.signed(target, w, reqwest::Method::DELETE, &path, "", 0, &[], &body, self.timeouts().small, &NoObserver).await?;
+        match status {
+            200 => Ok(true),
+            404 => Ok(false),
+            s => Err(HbpError::Denied { status: s, code: error_code(&answer) }),
+        }
+    }
+}
+
+/// A transfer that failed because its owner cancelled it reports that, whatever the
+/// network said when the body stopped.
+fn cancel_wins(e: HbpError, obs: &dyn UploadObserver) -> HbpError {
+    if obs.cancelled() { HbpError::Local(CANCELLED.into()) } else { e }
 }
 
 enum Finish {
@@ -1211,14 +1364,19 @@ fn url_prefix(endpoint: &str) -> String {
     reqwest::Url::parse(endpoint).map(|u| u.path().trim_end_matches('/').to_string()).unwrap_or_default()
 }
 
-/// A body of `len` bytes from `src` at `offset`, read in pieces off the async runtime.
-fn stream_body(src: Arc<dyn CipherSource>, offset: u64, len: u64) -> reqwest::Body {
+/// A body of `len` bytes from `src` at `offset`, read in pieces off the async runtime,
+/// each piece paced by `obs` and refused once it cancels.
+fn stream_body(src: Arc<dyn CipherSource>, offset: u64, len: u64, obs: Arc<dyn UploadObserver>) -> reqwest::Body {
     let end = offset.saturating_add(len);
-    let stream = futures_util::stream::unfold((src, offset), move |(src, at)| async move {
+    let stream = futures_util::stream::unfold((src, offset, obs), move |(src, at, obs)| async move {
         if at >= end {
             return None;
         }
-        let n = PIECE.min(end - at);
+        if obs.cancelled() {
+            return Some((Err(std::io::Error::other(CANCELLED)), (src, end, obs)));
+        }
+        let n = obs.piece_size().clamp(1, PIECE).min(end - at);
+        obs.pace(n).await;
         let s = src.clone();
         let piece = tokio::task::spawn_blocking(move || {
             let mut buf = vec![0u8; n as usize];
@@ -1227,7 +1385,11 @@ fn stream_body(src: Arc<dyn CipherSource>, offset: u64, len: u64) -> reqwest::Bo
         .await
         .map_err(|_| "source task".to_string())
         .and_then(|r| r);
-        Some((piece.map_err(std::io::Error::other), (src, at + n)))
+        if piece.is_ok() {
+            obs.sent(at + n - offset);
+        }
+        let next = if piece.is_ok() { at + n } else { end };
+        Some((piece.map_err(std::io::Error::other), (src, next, obs)))
     });
     reqwest::Body::wrap_stream(stream)
 }

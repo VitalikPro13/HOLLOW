@@ -99,6 +99,8 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   phone); banners name no hidden server, nor does the Android voice room notification (title
   and server picture, blanked for good if the server is hidden mid-room). Wiki `security_write_gates` §68, §71.
 
+- Storage node uploads (S7, D15): on Android a node-only upload (a DM file over 34 MB that reaches its friend only through our node) or a large pass should keep the process alive with a user-initiated data transfer job (API 34+, `RUN_USER_INITIATED_JOBS`, scheduled at send while visible; a Play Console declaration) or a `dataSync` foreground service below 34, with the progress notification "Copying to your storage node" fed by `FilePlacement` events; small files and own-only copies get none. PENDING (A-S7-9, after session C's Android work lands): Dart has the `keepAliveController` interface with a no-op Android binding. iOS uploads only while Hollow is open plus the OS grace (a background URLSession cannot stream the re-seal source); the card says keep Hollow open.
+
 ## Notifications
 
 - The relay buffers offline DMs in RAM and replays them on the DM-room join (moved from

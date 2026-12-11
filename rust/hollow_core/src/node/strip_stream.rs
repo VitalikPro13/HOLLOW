@@ -1,0 +1,3101 @@
+//! The large send pass's metadata strip (S7, S7b): a file over the send limit that our
+//! own storage node takes is cleaned on its way to the node, never read whole when it is
+//! a video. [`super::media_strip`] stays THE strip (every send up to the limit); this
+//! module only decides how a large file meets it:
+//!
+//! - a movie (ISO/QuickTime, Matroska, AVI) is planned by a walker that reads it through
+//!   bounded windows ([`Doc`]) and streamed through [`ZeroingReader`]: the same in-place
+//!   edits as `media_strip::strip_video`, never more than a few windows in memory;
+//! - any other photo, raw or sound file goes through `media_strip::strip_for_send` itself,
+//!   in memory, up to [`WHOLE_MAX`]; past that it is refused;
+//! - bytes no format claims, under a name no strip lists, keep their bytes.
+//!
+//! The walker must answer exactly as `media_strip::strip_video` does; the test build
+//! checks that on every input the strip's own tests feed it (`parity`).
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::path::Path;
+
+use super::media_strip::{AUDIO_BRANDS, IMAGE_EXTS, JXL_SIGNATURE, RAW_EXTS, REFUSED, SOUND_EXTS, VIDEO_EXTS};
+
+/// The largest photo, raw or sound file the pass cleans in memory (it holds the file and
+/// its cleaned copy at once). Larger is refused with its own code, at staging and by the
+/// pass: no strip of those formats streams yet (a movie of sound will, after HOL-SEC-287).
+pub(crate) const WHOLE_MAX: u64 = 256 * 1024 * 1024;
+
+/// The most structure one strip holds at once (boxes listed, edits, ranges,
+/// output pieces). No camera writes a file near it; one that needs more is
+/// refused, so a crafted file cannot grow the plan without bound.
+const MAX_HELD: usize = 1 << 18;
+/// The deepest AVI header list walked; deeper is refused rather than recursed.
+const MAX_RIFF_DEPTH: u32 = 16;
+/// How much of a seekable source one read pulls in.
+const WINDOW: usize = 64 * 1024;
+/// The first read of a run scanned for a marker. Runs double each read up to a
+/// window: a crafted file of millions of tiny scans then costs its bytes, as
+/// in 0.14, not a window each.
+const FIRST_READ: usize = 64;
+/// How a refusal at one of the walk's own caps starts: the strip itself has none, so
+/// only these may refuse a movie it cleans.
+const CAP: &str = "over the walk's cap: ";
+
+fn cap(what: &str) -> String {
+    format!("{CAP}{what}")
+}
+
+type R<T> = Result<T, String>;
+
+/// How the large pass cleans one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A movie: the walker's plan, streamed.
+    Movie,
+    /// A photo, raw or sound file: `media_strip::strip_for_send`, in memory.
+    Whole,
+    /// Nothing to clean.
+    Plain,
+}
+
+/// A large file's cleaning, planned before anything is written.
+pub(crate) enum LargeClean {
+    Stream(StripPlan),
+    Whole(Vec<u8>),
+}
+
+impl LargeClean {
+    /// Length of the cleaned file.
+    pub(crate) fn out_len(&self) -> u64 {
+        match self {
+            LargeClean::Stream(p) => p.out_len(),
+            LargeClean::Whole(v) => v.len() as u64,
+        }
+    }
+
+    /// The cleaned bytes; `src` must stand at its start (as [`large_clean`] leaves it).
+    pub(crate) fn into_reader<S: Read>(self, src: S) -> CleanReader<S> {
+        match self {
+            LargeClean::Stream(p) => CleanReader::Stream(ZeroingReader::new(src, &p)),
+            LargeClean::Whole(v) => CleanReader::Whole(io::Cursor::new(v)),
+        }
+    }
+}
+
+/// Reads a [`LargeClean`]'s output.
+pub(crate) enum CleanReader<S> {
+    Stream(ZeroingReader<S>),
+    Whole(io::Cursor<Vec<u8>>),
+}
+
+impl<S: Read> CleanReader<S> {
+    /// A streamed source must have ended exactly where its plan said.
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        match self {
+            CleanReader::Stream(z) => z.finish(),
+            CleanReader::Whole(_) => Ok(()),
+        }
+    }
+}
+
+impl<S: Read> Read for CleanReader<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            CleanReader::Stream(z) => z.read(buf),
+            CleanReader::Whole(c) => c.read(buf),
+        }
+    }
+}
+
+/// Plans the clean of a large file read through `src` (one handle: the plan and the pass
+/// read the same file), refusing where the strip refuses, and leaves `src` at its start.
+pub(crate) fn large_clean(src: &mut (impl Read + Seek), ext: &str) -> Result<LargeClean, String> {
+    let read_failed = |e: io::Error| format!("Failed to read file: {e}");
+    let len = src.seek(SeekFrom::End(0)).map_err(read_failed)?;
+    let kind = {
+        let mut w = Windowed::new(&mut *src, len);
+        kind_of(&mut Doc::new(&mut w, len), ext)?
+    };
+    let out = match kind {
+        Kind::Movie => {
+            let planned = plan(&mut Windowed::new(&mut *src, len), len);
+            planned.map_err(Fault::for_sender).map(LargeClean::Stream)
+        }
+        Kind::Plain => Ok(LargeClean::Stream(StripPlan::new(whole(len), len)?)),
+        Kind::Whole if len > WHOLE_MAX => {
+            hollow_log!("[HOLLOW-FILE] metadata strip refused a {len}-byte file: over the in-memory clean");
+            Err(super::large_send::ERR_TOO_BIG_TO_CLEAN.to_string())
+        }
+        Kind::Whole => {
+            src.seek(SeekFrom::Start(0)).map_err(read_failed)?;
+            let mut data = Vec::with_capacity(len as usize);
+            src.by_ref().take(len).read_to_end(&mut data).map_err(read_failed)?;
+            if data.len() as u64 != len {
+                return Err(super::large_send::ERR_SOURCE_CHANGED.into());
+            }
+            super::media_strip::strip_for_send(ext, data).map(LargeClean::Whole).map_err(|e| {
+                hollow_log!("[HOLLOW-FILE] metadata strip refused: {e}");
+                REFUSED.to_string()
+            })
+        }
+    };
+    src.seek(SeekFrom::Start(0)).map_err(read_failed)?;
+    out
+}
+
+/// A headers-only re-walk of a finished at-rest copy of a movie: `true` when stripping
+/// it again would change nothing. A copy that no longer reads as a movie, or no longer
+/// parses, is refused. A copy cleaned in memory is the strip's own output.
+pub(crate) fn rewalk_clean(at_rest_copy: &Path, ext: &str, kind: Kind) -> Result<bool, String> {
+    if kind != Kind::Movie {
+        return Ok(true);
+    }
+    let read_failed = |e: String| format!("Failed to read file: {e}");
+    let mut file = super::at_rest::Reader::open(at_rest_copy).map_err(read_failed)?;
+    let len = file.plain_len();
+    let mut src = Windowed::new(&mut file, len);
+    if kind_of(&mut Doc::new(&mut src, len), ext)? != Kind::Movie {
+        return Ok(false);
+    }
+    let plan = plan(&mut src, len).map_err(Fault::for_sender)?;
+    plan.changes_nothing(&mut src).map_err(|e| read_failed(e.to_string()))
+}
+
+/// Whether the large pass would refuse the file at `path` as past [`WHOLE_MAX`] (staging
+/// asks before anything is admitted). A file it cannot read says no: the pass refuses that
+/// on its own.
+pub(crate) fn too_big_to_clean(path: &Path) -> bool {
+    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let Ok(mut file) = super::at_rest::Reader::open(path) else { return false };
+    file.plain_len() > WHOLE_MAX && kind_of_file(&mut file, &ext) == Ok(Kind::Whole)
+}
+
+/// How the large pass cleans a file named with `ext`: by its bytes first, as
+/// `media_strip::strip_for_send` decides, its name only for bytes no format claims.
+/// Errs only on a failed read.
+pub(crate) fn kind_of_file(src: &mut (impl Read + Seek), ext: &str) -> Result<Kind, String> {
+    let len = src.seek(SeekFrom::End(0)).map_err(|e| format!("Failed to read file: {e}"))?;
+    let kind = kind_of(&mut Doc::new(&mut Windowed::new(&mut *src, len), len), ext);
+    src.seek(SeekFrom::Start(0)).map_err(|e| format!("Failed to read file: {e}"))?;
+    kind
+}
+
+/// How `media_strip::strip_for_send` would clean the file, read as it reads it: its bytes
+/// first, its name for bytes no format claims. Errs only on a failed read.
+fn kind_of(d: &mut Doc, ext: &str) -> R<Kind> {
+    let ext = ext.to_ascii_lowercase();
+    let named = |list: &[&str]| list.contains(&ext.as_str());
+    if named(RAW_EXTS) {
+        return Ok(Kind::Whole);
+    }
+    let content = content_of(d);
+    if let Some(e) = d.io.take() {
+        return Err(format!("Failed to read file: {e}"));
+    }
+    Ok(match content? {
+        Some(Content::Video) => Kind::Movie,
+        // Under a video's name a movie of sound is cleaned as one.
+        Some(Content::Sound) if named(VIDEO_EXTS) => Kind::Movie,
+        Some(Content::Movie) if !named(SOUND_EXTS) => Kind::Movie,
+        Some(_) => Kind::Whole,
+        None if named(VIDEO_EXTS) => Kind::Movie,
+        // The strip refuses these, or keeps a bare JPEG XL codestream as it is.
+        None if named(IMAGE_EXTS) => Kind::Whole,
+        None => Kind::Plain,
+    })
+}
+
+// ── the plan ────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq)]
+enum Piece {
+    /// Source bytes, kept as they are.
+    Copy(Range<u64>),
+    Zero(u64),
+    Lit(Vec<u8>),
+}
+
+impl Piece {
+    fn len(&self) -> u64 {
+        match self {
+            Piece::Copy(r) => r.end - r.start,
+            Piece::Zero(n) => *n,
+            Piece::Lit(v) => v.len() as u64,
+        }
+    }
+}
+
+/// What a strip sends: source ranges kept in rising order, and what goes
+/// between them.
+#[derive(Clone, Debug)]
+pub(crate) struct StripPlan {
+    pieces: Vec<Piece>,
+    src_len: u64,
+    out_len: u64,
+}
+
+impl StripPlan {
+    fn new(pieces: Vec<Piece>, src_len: u64) -> R<StripPlan> {
+        let mut at = 0;
+        for p in &pieces {
+            if let Piece::Copy(r) = p {
+                // ZeroingReader reads the source once, front to back.
+                if r.start < at || r.end < r.start || r.end > src_len {
+                    return Err("plan reads the source out of order".into());
+                }
+                at = r.end;
+            }
+        }
+        let out_len = pieces.iter().map(Piece::len).sum();
+        Ok(StripPlan { pieces, src_len, out_len })
+    }
+
+    /// Length of the cleaned file.
+    pub(crate) fn out_len(&self) -> u64 {
+        self.out_len
+    }
+
+    /// The cleaned bytes of `data`, the source this plan was made from.
+    #[cfg(test)]
+    fn apply(&self, mut data: Vec<u8>) -> Vec<u8> {
+        if self.in_place() {
+            let mut at = 0usize;
+            for p in &self.pieces {
+                let n = p.len() as usize;
+                match p {
+                    Piece::Copy(_) => {}
+                    Piece::Zero(_) => data[at..at + n].fill(0),
+                    Piece::Lit(v) => data[at..at + n].copy_from_slice(v),
+                }
+                at += n;
+            }
+            return data;
+        }
+        let mut out = Vec::with_capacity(self.out_len as usize);
+        for p in &self.pieces {
+            match p {
+                Piece::Copy(r) => out.extend_from_slice(&data[r.start as usize..r.end as usize]),
+                Piece::Zero(n) => out.resize(out.len() + *n as usize, 0),
+                Piece::Lit(v) => out.extend_from_slice(v),
+            }
+        }
+        out
+    }
+
+    /// Every kept byte stays where it was.
+    fn in_place(&self) -> bool {
+        let mut at = 0;
+        for p in &self.pieces {
+            if let Piece::Copy(r) = p
+                && r.start != at
+            {
+                return false;
+            }
+            at += p.len();
+        }
+        at == self.src_len
+    }
+
+    /// True when the plan's output is its source, byte for byte.
+    fn changes_nothing(&self, src: &mut dyn Source) -> io::Result<bool> {
+        if !self.in_place() {
+            return Ok(false);
+        }
+        let mut at = 0u64;
+        let mut buf = Vec::new();
+        for p in &self.pieces {
+            let n = p.len();
+            match p {
+                Piece::Copy(_) => {}
+                Piece::Zero(_) | Piece::Lit(_) => {
+                    let mut k = 0u64;
+                    while k < n {
+                        let take = (n - k).min(WINDOW as u64) as usize;
+                        buf.resize(take, 0);
+                        src.read_at(at + k, &mut buf)?;
+                        let same = match p {
+                            Piece::Lit(v) => buf[..] == v[k as usize..k as usize + take],
+                            _ => buf.iter().all(|b| *b == 0),
+                        };
+                        if !same {
+                            return Ok(false);
+                        }
+                        k += take as u64;
+                    }
+                }
+            }
+            at += n;
+        }
+        Ok(true)
+    }
+}
+
+/// Reads the cleaned file: `src` read once from its start, the plan's edits
+/// applied on the way, one caller's buffer at a time.
+pub(crate) struct ZeroingReader<R> {
+    src: R,
+    pieces: Vec<Piece>,
+    next: usize,
+    within: u64,
+    pos: u64,
+    src_len: u64,
+    ended: bool,
+}
+
+impl<S: Read> ZeroingReader<S> {
+    /// `src` must stand at the start of the file the plan was made from, as
+    /// [`large_clean`] leaves it.
+    pub(crate) fn new(src: S, plan: &StripPlan) -> Self {
+        ZeroingReader { src, pieces: plan.pieces.clone(), next: 0, within: 0, pos: 0, src_len: plan.src_len, ended: false }
+    }
+
+    /// Checks the source ended exactly where the plan said: a file that grew
+    /// or shrank while it was read is an error, never a quiet send.
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        self.skip_to(self.src_len)?;
+        let mut probe = [0u8; 1];
+        loop {
+            match self.src.read(&mut probe) {
+                Ok(0) => break,
+                Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "the file grew while it was read")),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.ended = true;
+        Ok(())
+    }
+
+    fn skip_to(&mut self, to: u64) -> io::Result<()> {
+        if to < self.pos {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "plan reads the source out of order"));
+        }
+        let mut scratch = [0u8; 8192];
+        while self.pos < to {
+            let take = (to - self.pos).min(scratch.len() as u64) as usize;
+            match self.src.read(&mut scratch[..take]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.pos += n as u64,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: Read> Read for ZeroingReader<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let Some(piece) = self.pieces.get(self.next) else {
+                self.finish()?;
+                return Ok(0);
+            };
+            let left = piece.len() - self.within;
+            if left == 0 {
+                self.next += 1;
+                self.within = 0;
+                continue;
+            }
+            let n = (buf.len() as u64).min(left) as usize;
+            let copy_from = match piece {
+                Piece::Copy(r) => Some(r.start + self.within),
+                Piece::Zero(_) => {
+                    buf[..n].fill(0);
+                    None
+                }
+                Piece::Lit(v) => {
+                    let w = self.within as usize;
+                    buf[..n].copy_from_slice(&v[w..w + n]);
+                    None
+                }
+            };
+            let n = match copy_from {
+                Some(from) => {
+                    self.skip_to(from)?;
+                    let got = self.src.read(&mut buf[..n])?;
+                    if got == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    self.pos += got as u64;
+                    got
+                }
+                None => n,
+            };
+            self.within += n as u64;
+            return Ok(n);
+        }
+    }
+}
+
+// ── reading the source ──────────────────────────────────────────────────────
+
+trait Source {
+    /// Fills `buf` from `at`; the caller keeps the read inside the file.
+    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> io::Result<()>;
+}
+
+#[cfg(test)]
+struct Mem<'a>(&'a [u8]);
+
+#[cfg(test)]
+impl Source for Mem<'_> {
+    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        let at = at as usize;
+        buf.copy_from_slice(&self.0[at..at + buf.len()]);
+        Ok(())
+    }
+}
+
+/// A seekable source read through a few aligned windows, the least recently
+/// used one replaced. A walk that takes turns between places (a track's three
+/// sample tables, a box and the table it names) keeps a window at each, so a
+/// sealed source decrypts each chunk about once.
+struct Windowed<S> {
+    src: S,
+    len: u64,
+    /// (window number, its bytes), the most recently used last.
+    slots: Vec<(u64, Vec<u8>)>,
+}
+
+/// Windows one source keeps.
+const WINDOWS: usize = 8;
+
+impl<S: Read + Seek> Windowed<S> {
+    fn new(src: S, len: u64) -> Self {
+        Windowed { src, len, slots: Vec::with_capacity(WINDOWS) }
+    }
+
+    fn window(&mut self, n: u64) -> io::Result<&[u8]> {
+        if let Some(p) = self.slots.iter().position(|s| s.0 == n) {
+            let hit = self.slots.remove(p);
+            self.slots.push(hit);
+        } else {
+            let at = n * WINDOW as u64;
+            let take = self.len.saturating_sub(at).min(WINDOW as u64) as usize;
+            let mut win = if self.slots.len() >= WINDOWS { self.slots.remove(0).1 } else { Vec::new() };
+            win.resize(take, 0);
+            self.src.seek(SeekFrom::Start(at))?;
+            self.src.read_exact(&mut win)?;
+            self.slots.push((n, win));
+        }
+        Ok(self.slots.last().map(|s| s.1.as_slice()).unwrap_or_default())
+    }
+}
+
+impl<S: Read + Seek> Source for Windowed<S> {
+    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut done = 0;
+        while done < buf.len() {
+            let p = at + done as u64;
+            let o = (p % WINDOW as u64) as usize;
+            let win = self.window(p / WINDOW as u64)?;
+            let n = win.len().saturating_sub(o).min(buf.len() - done);
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            buf[done..done + n].copy_from_slice(&win[o..o + n]);
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum Fill {
+    Zero,
+    Bytes(Vec<u8>),
+}
+
+struct Edit {
+    end: u64,
+    fill: Fill,
+}
+
+/// The file as the walker sees it: the source with the edits planned so far
+/// laid over it, which is what the in-place strip always read.
+struct Doc<'a> {
+    src: &'a mut dyn Source,
+    len: u64,
+    edits: BTreeMap<u64, Edit>,
+    /// The first read error: the outcome is then a failed read, not a refusal.
+    io: Option<String>,
+    /// One buffer for every scan of a run of bytes.
+    scratch: Vec<u8>,
+    /// Bytes of GPS samples, runs or metadata extents this strip may still zero.
+    budget: u64,
+}
+
+enum Fault {
+    Read(String),
+    Parse(String),
+}
+
+impl Fault {
+    #[cfg(test)]
+    fn into_reason(self) -> String {
+        match self {
+            Fault::Read(e) | Fault::Parse(e) => e,
+        }
+    }
+
+    fn for_sender(self) -> String {
+        match self {
+            Fault::Read(e) => format!("Failed to read file: {e}"),
+            Fault::Parse(e) => {
+                hollow_log!("[HOLLOW-FILE] metadata strip refused a large movie: {e}");
+                REFUSED.to_string()
+            }
+        }
+    }
+}
+
+/// The walker's plan of a movie: `media_strip::strip_video`'s edits, in place.
+fn plan(src: &mut dyn Source, len: u64) -> Result<StripPlan, Fault> {
+    let mut d = Doc::new(src, len);
+    let walked = strip_video(&mut d).and_then(|()| d.in_place());
+    if let Some(e) = d.io.take() {
+        return Err(Fault::Read(e));
+    }
+    StripPlan::new(walked.map_err(Fault::Parse)?, len).map_err(Fault::Parse)
+}
+
+fn whole(len: u64) -> Vec<Piece> {
+    if len == 0 { Vec::new() } else { vec![Piece::Copy(0..len)] }
+}
+
+impl<'a> Doc<'a> {
+    fn new(src: &'a mut dyn Source, len: u64) -> Self {
+        let budget = len.saturating_mul(2).saturating_add(4096);
+        Doc { src, len, edits: BTreeMap::new(), io: None, scratch: Vec::new(), budget }
+    }
+
+    fn fill(&mut self, at: u64, buf: &mut [u8]) -> R<()> {
+        let end = at.checked_add(buf.len() as u64).filter(|e| *e <= self.len).ok_or("truncated")?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.src.read_at(at, buf) {
+            self.io.get_or_insert_with(|| e.to_string());
+            return Err("read failed".into());
+        }
+        for (&s, e) in self.edits.range(..end).rev() {
+            if e.end <= at {
+                break;
+            }
+            let (lo, hi) = (s.max(at), e.end.min(end));
+            let dst = &mut buf[(lo - at) as usize..(hi - at) as usize];
+            match &e.fill {
+                Fill::Zero => dst.fill(0),
+                Fill::Bytes(b) => dst.copy_from_slice(&b[(lo - s) as usize..(hi - s) as usize]),
+            }
+        }
+        Ok(())
+    }
+
+    fn arr<const N: usize>(&mut self, at: u64) -> R<[u8; N]> {
+        let mut b = [0u8; N];
+        self.fill(at, &mut b)?;
+        Ok(b)
+    }
+
+    /// `N` bytes at `at`, or None past the end of the file.
+    fn get<const N: usize>(&mut self, at: u64) -> R<Option<[u8; N]>> {
+        if at.checked_add(N as u64).is_none_or(|e| e > self.len) {
+            return Ok(None);
+        }
+        self.arr(at).map(Some)
+    }
+
+    fn byte(&mut self, at: u64) -> R<u8> {
+        Ok(self.arr::<1>(at)?[0])
+    }
+
+    fn be16(&mut self, at: u64) -> R<u16> {
+        Ok(u16::from_be_bytes(self.arr(at)?))
+    }
+
+    fn be32(&mut self, at: u64) -> R<u32> {
+        Ok(u32::from_be_bytes(self.arr(at)?))
+    }
+
+    fn le32(&mut self, at: u64) -> R<u32> {
+        Ok(u32::from_le_bytes(self.arr(at)?))
+    }
+
+    /// A big-endian unsigned field of 0, 4 or 8 bytes, as `iloc` sizes them.
+    fn be_sized(&mut self, at: u64, n: u64) -> R<u64> {
+        let mut b = [0u8; 8];
+        let b = b.get_mut(..n as usize).ok_or("field too wide")?;
+        self.fill(at, b)?;
+        Ok(b.iter().fold(0u64, |v, x| (v << 8) | *x as u64))
+    }
+
+    /// Whether the file holds `m` at `i`.
+    fn at(&mut self, i: u64, m: &[u8]) -> R<bool> {
+        if i.checked_add(m.len() as u64).is_none_or(|e| e > self.len) {
+            return Ok(false);
+        }
+        let mut b = [0u8; 64];
+        let b = &mut b[..m.len()];
+        self.fill(i, b)?;
+        Ok(b == m)
+    }
+
+    /// How many times `pat` starts in `range`.
+    fn count(&mut self, range: Range<u64>, pat: &[u8]) -> R<u64> {
+        let mut buf = std::mem::take(&mut self.scratch);
+        let n = self.count_with(range, pat, &mut buf);
+        self.scratch = buf;
+        n
+    }
+
+    fn count_with(&mut self, range: Range<u64>, pat: &[u8], buf: &mut Vec<u8>) -> R<u64> {
+        let k = pat.len() as u64;
+        let (mut at, mut want, mut n) = (range.start, FIRST_READ.max(pat.len()), 0);
+        while at + k <= range.end {
+            let take = (range.end - at).min(want as u64) as usize;
+            let chunk = self.scratch_fill(buf, at, take)?;
+            n += chunk.windows(pat.len()).filter(|w| *w == pat).count() as u64;
+            // The next read starts where the next uncounted match could.
+            at += take as u64 + 1 - k;
+            want = (want * 2).min(WINDOW);
+        }
+        Ok(n)
+    }
+
+    /// Whether `pat` occurs in `range`, ASCII case ignored.
+    fn holds_ci(&mut self, range: Range<u64>, pat: &[u8]) -> R<bool> {
+        let mut buf = std::mem::take(&mut self.scratch);
+        let found = self.holds_ci_with(range, pat, &mut buf);
+        self.scratch = buf;
+        found
+    }
+
+    fn holds_ci_with(&mut self, range: Range<u64>, pat: &[u8], buf: &mut Vec<u8>) -> R<bool> {
+        let k = pat.len() as u64;
+        let mut want = FIRST_READ.max(pat.len());
+        let mut at = range.start;
+        while at + k <= range.end {
+            let take = (range.end - at).min(want as u64) as usize;
+            let buf = self.scratch_fill(buf, at, take)?;
+            if buf.windows(pat.len()).any(|w| w.eq_ignore_ascii_case(pat)) {
+                return Ok(true);
+            }
+            // The next read starts where a match could still begin.
+            at += (take as u64 + 1).saturating_sub(k).max(1);
+            want = (want * 2).min(WINDOW);
+        }
+        Ok(false)
+    }
+
+    /// `n` bytes from `at` in `buf`, grown only as far as a read has needed.
+    fn scratch_fill<'b>(&mut self, buf: &'b mut Vec<u8>, at: u64, n: usize) -> R<&'b [u8]> {
+        if buf.len() < n {
+            buf.resize(n, 0);
+        }
+        self.fill(at, &mut buf[..n])?;
+        Ok(&buf[..n])
+    }
+
+    fn put(&mut self, start: u64, end: u64, fill: Fill) -> R<()> {
+        if start >= end {
+            return Ok(());
+        }
+        let hit: Vec<u64> =
+            self.edits.range(..end).rev().take_while(|(_, e)| e.end > start).map(|(k, _)| *k).collect();
+        for k in hit {
+            let Some(e) = self.edits.remove(&k) else { continue };
+            let part = |a: u64, b: u64| match &e.fill {
+                Fill::Zero => Fill::Zero,
+                Fill::Bytes(v) => Fill::Bytes(v[(a - k) as usize..(b - k) as usize].to_vec()),
+            };
+            if k < start {
+                self.edits.insert(k, Edit { end: start, fill: part(k, start) });
+            }
+            if e.end > end {
+                self.edits.insert(end, Edit { end: e.end, fill: part(end, e.end) });
+            }
+        }
+        let (mut s, mut t) = (start, end);
+        if matches!(fill, Fill::Zero) {
+            if let Some((&k, e)) = self.edits.range(..s).next_back()
+                && e.end == s
+                && matches!(e.fill, Fill::Zero)
+            {
+                self.edits.remove(&k);
+                s = k;
+            }
+            if let Some(e) = self.edits.get(&t)
+                && matches!(e.fill, Fill::Zero)
+            {
+                let after = e.end;
+                self.edits.remove(&t);
+                t = after;
+            }
+        }
+        self.edits.insert(s, Edit { end: t, fill });
+        if self.edits.len() > MAX_HELD {
+            return Err(cap("edits"));
+        }
+        Ok(())
+    }
+
+    /// Charges `n` bytes of samples or extents to zero against the file's
+    /// budget. Honest ones never overlap, so they cover the file at most once;
+    /// ones laid over each other could ask for terabytes (HOL-SEC-269). Twice
+    /// the file is an odd but honest file's slack, as the strip allows.
+    fn charge(&mut self, n: u64) -> R<()> {
+        self.budget = self.budget.checked_sub(n).ok_or("the metadata to remove overlaps itself")?;
+        Ok(())
+    }
+
+    fn zero(&mut self, r: Range<u64>) -> R<()> {
+        if r.start > r.end || r.end > self.len {
+            return Err("range outside the file".into());
+        }
+        self.put(r.start, r.end, Fill::Zero)
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8]) -> R<()> {
+        let end = at + bytes.len() as u64;
+        if end > self.len {
+            return Err("range outside the file".into());
+        }
+        self.put(at, end, Fill::Bytes(bytes.to_vec()))
+    }
+
+    /// The planned edits as a plan that keeps every byte's position.
+    fn in_place(&mut self) -> R<Vec<Piece>> {
+        let mut out = Vec::with_capacity(2 * self.edits.len() + 1);
+        let mut at = 0;
+        for (s, e) in std::mem::take(&mut self.edits) {
+            if s > at {
+                out.push(Piece::Copy(at..s));
+            }
+            out.push(match e.fill {
+                Fill::Zero => Piece::Zero(e.end - s),
+                Fill::Bytes(b) => Piece::Lit(b),
+            });
+            at = e.end;
+        }
+        if at < self.len {
+            out.push(Piece::Copy(at..self.len));
+        }
+        Ok(out)
+    }
+
+    /// The first bytes of the file, up to 12, and how many there are.
+    fn head(&mut self) -> R<([u8; 12], usize)> {
+        let n = self.len.min(12) as usize;
+        let mut b = [0u8; 12];
+        self.fill(0, &mut b[..n])?;
+        Ok((b, n))
+    }
+}
+
+// ── dispatch ────────────────────────────────────────────────────────────────
+
+/// A video, told apart by its bytes: the name is only the sender's label.
+fn strip_video(d: &mut Doc) -> R<()> {
+    let (head, n) = d.head()?;
+    if n >= 4 && head[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        strip_matroska(d)
+    } else if n >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"AVI " {
+        strip_avi(d)
+    } else {
+        strip_isobmff_video(d)
+    }
+}
+
+// ── ISO base media (mp4, mov, m4v) ──────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+struct Bx {
+    start: u64,
+    /// End of the size, type and large-size fields.
+    fields: u64,
+    /// Start of the payload, past a `uuid` box's user type.
+    body: u64,
+    end: u64,
+    kind: [u8; 4],
+}
+
+/// The boxes in `range`, every one checked; only those of the `all` kinds are
+/// listed, and only the first of the `once` kinds (all a caller finds). The inner
+/// error is a box that does not parse; the outer one the list's cap.
+fn try_boxes(d: &mut Doc, range: Range<u64>, top: bool, all: &[&[u8; 4]], once: &[&[u8; 4]]) -> R<R<Vec<Bx>>> {
+    let mut out: Vec<Bx> = Vec::new();
+    let mut seen = 0u32;
+    let mut i = range.start;
+    loop {
+        let b = match next_box(d, i, range.end, top) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(Ok(out)),
+            Err(e) => return Ok(Err(e)),
+        };
+        let first_of = once.iter().position(|k| **k == b.kind).map(|p| 1u32 << p).filter(|bit| seen & bit == 0);
+        if all.contains(&&b.kind) || first_of.is_some() {
+            seen |= first_of.unwrap_or(0);
+            if out.len() >= MAX_HELD {
+                return Err(cap("boxes"));
+            }
+            out.push(b);
+        }
+        i = b.end;
+    }
+}
+
+/// [`try_boxes`] where a box that does not parse refuses the file.
+fn boxes(d: &mut Doc, range: Range<u64>, top: bool, all: &[&[u8; 4]], once: &[&[u8; 4]]) -> R<Vec<Bx>> {
+    try_boxes(d, range, top, all, once)?
+}
+
+/// The box at `i` in a range ending at `end`, checked; None at the end.
+fn next_box(d: &mut Doc, i: u64, end: u64, top: bool) -> R<Option<Bx>> {
+    if i >= end {
+        return Ok(None);
+    }
+    let left = end - i;
+    if left < 8 {
+        // Some writers pad the file's tail with a few zero bytes.
+        let mut tail = [0u8; 8];
+        if top {
+            d.fill(i, &mut tail[..left as usize])?;
+            if tail[..left as usize].iter().all(|b| *b == 0) {
+                return Ok(None);
+            }
+        }
+        return Err("truncated box header".into());
+    }
+    let kind: [u8; 4] = d.arr(i + 4)?;
+    let (size, fields) = match d.be32(i)? {
+        0 => (left, 8),
+        1 => (d.be_sized(i + 8, 8)?, 16),
+        s => (s as u64, 8),
+    };
+    let body = fields + if &kind == b"uuid" { 16 } else { 0 };
+    if size < body || size > left {
+        return Err(format!("box {} overruns its parent", String::from_utf8_lossy(&kind)));
+    }
+    Ok(Some(Bx { start: i, fields: i + fields, body: i + body, end: i + size, kind }))
+}
+
+/// The top-level box at `i` as the source holds it: the strip lists those boxes
+/// before it changes a byte and walks them where that list put them, and a list of
+/// every one would cap files it cleans.
+fn raw_box(d: &mut Doc, i: u64) -> R<Option<Bx>> {
+    let len = d.len;
+    let mut raw = Doc::new(&mut *d.src, len);
+    let b = next_box(&mut raw, i, len, true);
+    if let Some(e) = raw.io.take() {
+        d.io.get_or_insert(e);
+    }
+    b
+}
+
+fn find<'a>(list: &'a [Bx], kind: &[u8; 4]) -> Option<&'a Bx> {
+    list.iter().find(|b| &b.kind == kind)
+}
+
+/// Turns a box into `free` padding of the same size.
+fn to_free(d: &mut Doc, b: &Bx) -> R<()> {
+    d.write(b.start + 4, b"free")?;
+    d.zero(b.fields..b.end)
+}
+
+/// Zeroes the creation and modification times of an `mvhd`, `tkhd` or `mdhd`.
+fn zero_times(d: &mut Doc, b: &Bx) -> R<()> {
+    let version = d.byte(b.body).map_err(|_| "empty header box")?;
+    let span = if version == 1 { 16 } else { 8 };
+    if b.body + 4 + span > b.end {
+        return Err("header box too short".into());
+    }
+    d.zero(b.body + 4..b.body + 4 + span)
+}
+
+/// How an Insta360 file ends: a trailer of records (GPS, serial number,
+/// firmware) after the last box, which no walk here reads.
+const INSTA360_TRAILER: &[u8] = b"8db42d694ccc418790edff439fe026bf";
+
+fn strip_isobmff_video(d: &mut Doc) -> R<()> {
+    let n = INSTA360_TRAILER.len() as u64;
+    if d.len >= n && d.at(d.len - n, INSTA360_TRAILER)? {
+        return Err("an Insta360 trailer this cannot clean".into());
+    }
+    strip_movie(d)
+}
+
+/// Strips a movie laid out from the start of the file, charging what it zeroes to
+/// the file's budget.
+fn strip_movie(d: &mut Doc) -> R<()> {
+    // Every top-level box parses before any byte changes.
+    let top = boxes(d, 0..d.len, true, &[], &[b"moov", b"moof"])?;
+    // A fragmented file keeps most samples in `moof` runs, which
+    // `strip_fragments` walks for the timed-metadata tracks.
+    let fragmented = find(&top, b"moof").is_some();
+    let fragments = fragment_tracks(d, find(&top, b"moov").copied(), fragmented)?;
+    let mut saw_moov = false;
+    let mut i = 0;
+    while let Some(b) = raw_box(d, i)? {
+        i = b.end;
+        match &b.kind {
+            b"moov" => {
+                saw_moov = true;
+                strip_moov(d, &b, fragmented)?;
+            }
+            // Samsung's `sefd` holds the capture time and more (HOL-SEC-309); a
+            // clip in a movie plays nowhere (HOL-SEC-310).
+            b"uuid" | b"gps " | b"sefd" | b"mpvd" => to_free(d, &b)?,
+            k if user_data(k) => free_meta(d, &b)?,
+            _ => {}
+        }
+    }
+    strip_fragments(d, &fragments)?;
+    if saw_moov { Ok(()) } else { Err("no movie box".into()) }
+}
+
+/// Whether a track's handler marks timed metadata, where cameras keep a GPS
+/// trace: `meta`, or Google's camera motion `camm` (HOL-SEC-306).
+fn gps_track(handler: Option<[u8; 4]>) -> bool {
+    matches!(handler, Some(h) if &h == b"meta" || &h == b"camm")
+}
+
+/// The tracks a fragmented movie's `moof` runs name, by id: (`trex` default
+/// sample size, timed metadata). One lookup per track fragment, where a scan
+/// of every track cost tracks times fragments.
+type FragmentTracks = BTreeMap<u32, (Option<u32>, bool)>;
+
+/// Reads, before anything is zeroed, which tracks of a fragmented movie are
+/// timed metadata and the `trex` defaults that place their `moof` runs
+/// (HOL-SEC-305). A movie without fragments, or without such a track, reads
+/// nothing more.
+fn fragment_tracks(d: &mut Doc, moov: Option<Bx>, fragmented: bool) -> R<FragmentTracks> {
+    let mut tracks = FragmentTracks::new();
+    let (Some(moov), true) = (moov, fragmented) else { return Ok(tracks) };
+    // Every child parses before a track is read.
+    let kids = boxes(d, moov.body..moov.end, false, &[], &[b"mvex"])?;
+    let mut i = moov.body;
+    while let Some(trak) = next_box(d, i, moov.end, false)? {
+        i = trak.end;
+        if &trak.kind != b"trak" {
+            continue;
+        }
+        let tk = boxes(d, trak.body..trak.end, false, &[], &[b"tkhd", b"mdia"])?;
+        let meta = match find(&tk, b"mdia").copied() {
+            Some(mdia) => {
+                let mk = boxes(d, mdia.body..mdia.end, false, &[], &[b"hdlr"])?;
+                match find(&mk, b"hdlr") {
+                    Some(h) => gps_track(d.get::<4>(h.body + 8)?),
+                    None => false,
+                }
+            }
+            None => false,
+        };
+        let id = match find(&tk, b"tkhd").copied() {
+            Some(t) => match d.get::<1>(t.body)? {
+                Some([v]) => {
+                    let at = t.body + if v == 1 { 20 } else { 12 };
+                    if at + 4 > t.end { None } else { d.get::<4>(at)?.map(u32::from_be_bytes) }
+                }
+                None => None,
+            },
+            None => None,
+        };
+        match id {
+            // Two tracks giving one id: its runs are timed metadata if either is.
+            Some(id) => tracks.entry(id).or_insert((None, false)).1 |= meta,
+            // Its runs could not be told from another track's.
+            None if meta => return Err("timed metadata track without an id".into()),
+            None => {}
+        }
+        if tracks.len() > MAX_HELD {
+            return Err(cap("tracks"));
+        }
+    }
+    if !tracks.values().any(|t| t.1) {
+        return Ok(FragmentTracks::new());
+    }
+    // A `trex` cut short, or an `mvex` that does not parse, gives no default:
+    // only a run that needs one refuses the file.
+    if let Some(mvex) = find(&kids, b"mvex").copied()
+        && try_boxes(d, mvex.body..mvex.end, false, &[], &[])?.is_ok()
+    {
+        let mut i = mvex.body;
+        while let Some(trex) = next_box(d, i, mvex.end, false)? {
+            i = trex.end;
+            if &trex.kind != b"trex" || trex.body + 24 > trex.end {
+                continue;
+            }
+            let id = d.be32(trex.body + 4)?;
+            if tracks.contains_key(&id) {
+                let size = d.be32(trex.body + 16)?;
+                tracks.entry(id).and_modify(|t| t.0 = Some(size));
+            }
+        }
+    }
+    Ok(tracks)
+}
+
+/// Zeroes the data every `moof` gives a timed-metadata track (HOL-SEC-305).
+/// Each `moof`'s runs are all read before any of them is zeroed, as the strip
+/// reads them from a copy.
+fn strip_fragments(d: &mut Doc, tracks: &FragmentTracks) -> R<()> {
+    if !tracks.values().any(|t| t.1) {
+        return Ok(());
+    }
+    let mut i = 0;
+    while let Some(b) = raw_box(d, i)? {
+        i = b.end;
+        if &b.kind == b"moof" {
+            for r in fragment_runs(d, &b, tracks)? {
+                d.charge(r.end - r.start)?;
+                d.zero(r)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The file range of every run a timed-metadata track has in one `moof`. A
+/// run's samples lie end to end, so a run is one range.
+fn fragment_runs(d: &mut Doc, moof: &Bx, tracks: &FragmentTracks) -> R<Vec<Range<u64>>> {
+    let mut out: Vec<Range<u64>> = Vec::new();
+    // Where the previous track fragment's data ended, if it can be known.
+    let mut prev_end = Some(moof.start);
+    // Boxes are walked one at a time, never listed: a `moof` may hold as many
+    // fragments and runs as its bytes allow.
+    let mut t = moof.body;
+    while let Some(traf) = next_box(d, t, moof.end, false)? {
+        t = traf.end;
+        if &traf.kind != b"traf" {
+            continue;
+        }
+        // Its first `tfhd`; every child must parse.
+        let mut tfhd = None;
+        let mut k = traf.body;
+        while let Some(b) = next_box(d, k, traf.end, false)? {
+            k = b.end;
+            if tfhd.is_none() && &b.kind == b"tfhd" {
+                tfhd = Some(b);
+            }
+        }
+        let tfhd = tfhd.ok_or("track fragment without tfhd")?;
+        if tfhd.body + 8 > tfhd.end {
+            return Err("tfhd too short".into());
+        }
+        let flags = d.be32(tfhd.body)? & 0x00FF_FFFF;
+        let id = d.be32(tfhd.body + 4)?;
+        let mut p = tfhd.body + 8;
+        let mut field = |d: &mut Doc, n: u64| -> R<u64> {
+            if p + n > tfhd.end {
+                return Err("tfhd too short".into());
+            }
+            p += n;
+            d.be_sized(p - n, n)
+        };
+        let base_offset = if flags & 0x01 != 0 { Some(field(d, 8)?) } else { None };
+        if flags & 0x02 != 0 {
+            field(d, 4)?;
+        }
+        if flags & 0x08 != 0 {
+            field(d, 4)?;
+        }
+        let tfhd_size = if flags & 0x10 != 0 { Some(field(d, 4)?) } else { None };
+        let (trex_size, meta) = tracks.get(&id).copied().unwrap_or((None, false));
+        let base = match base_offset {
+            Some(b) => Some(b),
+            None if flags & 0x02_0000 != 0 => Some(moof.start),
+            None => prev_end,
+        };
+        let mut next = base;
+        let mut k = traf.body;
+        while let Some(trun) = next_box(d, k, traf.end, false)? {
+            k = trun.end;
+            if &trun.kind != b"trun" {
+                continue;
+            }
+            if trun.body + 8 > trun.end {
+                return Err("trun too short".into());
+            }
+            let tflags = d.be32(trun.body)? & 0x00FF_FFFF;
+            let count = d.be32(trun.body + 4)? as u64;
+            let mut q = trun.body + 8;
+            let offset = if tflags & 0x001 != 0 { Some(i64::from(d.be32(q)? as i32)) } else { None };
+            q += 4 * (tflags & 0x001) as u64 + if tflags & 0x004 != 0 { 4 } else { 0 };
+            let record = 4 * (tflags & 0xF00).count_ones() as u64;
+            if q > trun.end || (record > 0 && count > (trun.end - q) / record) {
+                return Err("trun longer than its box".into());
+            }
+            let start = match offset {
+                Some(off) => base.and_then(|b| b.checked_add_signed(off)),
+                None => next,
+            };
+            let total = if tflags & 0x200 != 0 {
+                // The size follows the duration when a record has both.
+                let size_at = q + if tflags & 0x100 != 0 { 4 } else { 0 };
+                let mut sum = 0u64;
+                for k in 0..count {
+                    sum += d.be32(size_at + k * record)? as u64;
+                }
+                Some(sum)
+            } else {
+                tfhd_size.or(trex_size.map(u64::from)).map(|s| count.saturating_mul(s))
+            };
+            next = start.zip(total).and_then(|(s, t)| s.checked_add(t));
+            if meta {
+                let (s, e) = start.zip(next).ok_or("timed metadata run whose place is unknown")?;
+                match out.last_mut() {
+                    Some(last) if last.end == s => last.end = e,
+                    _ => {
+                        if out.len() >= MAX_HELD {
+                            return Err(cap("runs"));
+                        }
+                        out.push(s..e);
+                    }
+                }
+            }
+        }
+        prev_end = next;
+    }
+    Ok(out)
+}
+
+fn strip_moov(d: &mut Doc, moov: &Bx, fragmented: bool) -> R<()> {
+    let kinds: &[&[u8; 4]] = &[b"mvhd", b"trak", b"udta", b"meta", b"meco", b"uuid", b"gps ", b"sefd"];
+    for b in boxes(d, moov.body..moov.end, false, kinds, &[])? {
+        match &b.kind {
+            b"mvhd" => zero_times(d, &b)?,
+            b"trak" => strip_trak(d, &b, fragmented)?,
+            // A dashcam's `gps ` box holds its GPS log or an index to it
+            // (HOL-SEC-306).
+            b"uuid" | b"gps " | b"sefd" => to_free(d, &b)?,
+            k if user_data(k) => free_meta(d, &b)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A movie's user data (`udta`), item list (`meta`) or additional item lists
+/// (`meco`): what a video plays never reads them.
+fn user_data(kind: &[u8; 4]) -> bool {
+    matches!(kind, b"udta" | b"meta" | b"meco")
+}
+
+/// Frees a movie's `udta`, `meta` or `meco` box, first zeroing the Exif and XMP
+/// items that it, or a `meta` directly inside it, names (HOL-SEC-310). A box
+/// naming an item list (`iinf`) this does not read refuses the file.
+fn free_meta(d: &mut Doc, b: &Bx) -> R<()> {
+    let lists = d.count(b.start..b.end, b"iinf")?;
+    let mut read = 0;
+    if &b.kind == b"meta" {
+        read += strip_meta_items(d, b)?;
+    } else if let Ok(kids) = try_boxes(d, b.body..b.end, true, &[b"meta"], &[])? {
+        // `top`: QuickTime ends a `udta` with a 32-bit zero.
+        for m in &kids {
+            read += strip_meta_items(d, m)?;
+        }
+    }
+    if lists > read {
+        return Err("an item list the movie walk does not read".into());
+    }
+    to_free(d, b)
+}
+
+/// Zeroes the items of a `meta` read as ISO writes it (version and flags first)
+/// or as QuickTime does (boxes at once), and counts the item lists it read: 0
+/// when neither layout parses to one.
+fn strip_meta_items(d: &mut Doc, m: &Bx) -> R<u64> {
+    for from in [m.body + 4, m.body] {
+        if let Ok(items) = item_boxes(d, from.min(m.end)..m.end)?
+            && let Some(iinf) = items.iinf
+        {
+            strip_items(d, &items, &iinf)?;
+            return Ok(1);
+        }
+    }
+    Ok(0)
+}
+
+/// What a `meta` box's children hold for its items: the first item list, table and
+/// data box, and whether a second list or table follows.
+#[derive(Default)]
+struct ItemBoxes {
+    iinf: Option<Bx>,
+    iloc: Option<Bx>,
+    idat: Option<Bx>,
+    second: bool,
+}
+
+/// The item boxes among the boxes in `range`; the inner error is one that does not
+/// parse.
+fn item_boxes(d: &mut Doc, range: Range<u64>) -> R<R<ItemBoxes>> {
+    let mut out = ItemBoxes::default();
+    let mut i = range.start;
+    loop {
+        let b = match next_box(d, i, range.end, false) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(Ok(out)),
+            Err(e) => return Ok(Err(e)),
+        };
+        i = b.end;
+        let slot = match &b.kind {
+            b"iinf" => &mut out.iinf,
+            b"iloc" => &mut out.iloc,
+            b"idat" => {
+                out.idat.get_or_insert(b);
+                continue;
+            }
+            _ => continue,
+        };
+        if slot.is_some() {
+            out.second = true;
+        } else {
+            *slot = Some(b);
+        }
+    }
+}
+
+/// Zeroes the Exif and XMP items an item list names, wherever their extents
+/// lie. Its table is read only inside its `iloc`.
+fn strip_items(d: &mut Doc, items: &ItemBoxes, iinf: &Bx) -> R<()> {
+    // A second list or table is read by no one here: its items would leave.
+    if items.second {
+        return Err("a second item table".into());
+    }
+    let targets = metadata_items(d, iinf)?;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let iloc = items.iloc.ok_or("metadata items without locations")?;
+    // Every extent is charged and placed before any is zeroed: the zeroing may
+    // reach the table itself (HOL-SEC-269).
+    for r in item_extents(d, &iloc, items.idat.map(|b| b.body), &targets)? {
+        d.zero(r)?;
+    }
+    Ok(())
+}
+
+/// Ids of the items holding Exif or XMP, sorted, each once. A version 0 or 1
+/// entry names only a content type, so XMP there is told by it alone.
+fn metadata_items(d: &mut Doc, iinf: &Bx) -> R<Vec<u32>> {
+    let version = d.byte(iinf.body).map_err(|_| "empty iinf")?;
+    let first = iinf.body + 4 + if version == 0 { 2 } else { 4 };
+    let mut out = Vec::new();
+    let mut i = first;
+    while let Some(infe) = next_box(d, i, iinf.end, false)? {
+        i = infe.end;
+        if &infe.kind != b"infe" {
+            continue;
+        }
+        let v = d.byte(infe.body).map_err(|_| "empty infe")?;
+        let (id, item_type, rest) = if v < 2 {
+            (d.be16(infe.body + 4)? as u32, *b"mime", (infe.body + 8).min(infe.end))
+        } else {
+            let (id, after_id) =
+                if v == 2 { (d.be16(infe.body + 4)? as u32, infe.body + 6) } else { (d.be32(infe.body + 4)?, infe.body + 8) };
+            let item_type = d.get::<4>(after_id + 2)?.ok_or("truncated infe")?;
+            (id, item_type, (after_id + 6).min(infe.end))
+        };
+        let is_xmp = &item_type == b"mime" && d.holds_ci(rest..infe.end, b"rdf+xml")?;
+        if &item_type == b"Exif" || is_xmp {
+            if out.len() >= MAX_HELD {
+                return Err(cap("items"));
+            }
+            out.push(id);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// File ranges of the given items' data, from an `iloc` read only inside its
+/// own box: a movie may hold many lists, and each read on to the file's end.
+/// `ids` is sorted; `idat` is where an `idat` box's payload starts.
+fn item_extents(d: &mut Doc, iloc: &Bx, idat: Option<u64>, ids: &[u32]) -> R<Vec<Range<u64>>> {
+    let lim = iloc.end;
+    let field = |d: &mut Doc, at: u64, n: u64| -> R<u64> {
+        if at.checked_add(n).is_none_or(|e| e > lim) {
+            return Err("truncated".into());
+        }
+        d.be_sized(at, n)
+    };
+    let at = iloc.body;
+    let version = field(d, at, 1).map_err(|_| "empty iloc")?;
+    let sizes = field(d, at + 4, 1).map_err(|_| "truncated iloc")?;
+    let more = field(d, at + 5, 1).map_err(|_| "truncated iloc")?;
+    let (offset_size, length_size) = (sizes >> 4, sizes & 0x0F);
+    let base_size = more >> 4;
+    let index_size = if version >= 1 { more & 0x0F } else { 0 };
+    if [offset_size, length_size, base_size, index_size].iter().any(|s| ![0, 4, 8].contains(s)) {
+        return Err("iloc field size".into());
+    }
+    let mut i = at + 6;
+    let count = if version < 2 {
+        i += 2;
+        field(d, i - 2, 2)?
+    } else {
+        i += 4;
+        field(d, i - 4, 4)?
+    };
+    let mut located = vec![false; ids.len()];
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for _ in 0..count {
+        let id = if version < 2 {
+            i += 2;
+            field(d, i - 2, 2)? as u32
+        } else {
+            i += 4;
+            field(d, i - 4, 4)? as u32
+        };
+        let method = if version >= 1 {
+            i += 2;
+            field(d, i - 2, 2)? & 0x0F
+        } else {
+            0
+        };
+        i += 2; // data_reference_index
+        let base = field(d, i, base_size)?;
+        i += base_size;
+        let extents = field(d, i, 2)?;
+        i += 2;
+        let wanted = ids.binary_search(&id).ok();
+        if let Some(k) = wanted {
+            located[k] = true;
+        }
+        // An extent with no fields takes no bytes, so an item may list 65535 of
+        // them for free; each reads as offset 0, length 0 (HOL-SEC-269).
+        if index_size + offset_size + length_size == 0 {
+            if wanted.is_some() && extents > 0 {
+                return Err("metadata item runs to the end of the file".into());
+            }
+            continue;
+        }
+        for _ in 0..extents {
+            i += index_size;
+            let off = field(d, i, offset_size)?;
+            i += offset_size;
+            let len = field(d, i, length_size)?;
+            i += length_size;
+            if wanted.is_none() {
+                continue;
+            }
+            if len == 0 {
+                return Err("metadata item runs to the end of the file".into());
+            }
+            let origin = match method {
+                0 => 0u64,
+                1 => idat.ok_or("idat item without idat")?,
+                _ => return Err("metadata item built from other items".into()),
+            };
+            let start = origin.checked_add(base).and_then(|s| s.checked_add(off)).ok_or("extent overflow")?;
+            let end = start.checked_add(len).filter(|e| *e <= d.len).ok_or("extent past the file")?;
+            d.charge(len)?;
+            match out.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => {
+                    if out.len() >= MAX_HELD {
+                        return Err(cap("extents"));
+                    }
+                    out.push(start..end);
+                }
+            }
+        }
+    }
+    // An item no entry places keeps its bytes wherever they are.
+    if located.contains(&false) {
+        return Err("a metadata item without a location".into());
+    }
+    Ok(out)
+}
+
+fn strip_trak(d: &mut Doc, trak: &Bx, fragmented: bool) -> R<()> {
+    let kids = boxes(d, trak.body..trak.end, false, &[b"tkhd", b"uuid", b"udta", b"meta", b"meco"], &[b"mdia"])?;
+    if let Some(mdia) = find(&kids, b"mdia").copied() {
+        let mkids = boxes(d, mdia.body..mdia.end, false, &[b"udta", b"meta", b"meco"], &[b"hdlr", b"mdhd", b"minf"])?;
+        let handler = match find(&mkids, b"hdlr") {
+            Some(h) => d.get::<4>(h.body + 8)?,
+            None => None,
+        };
+        // A timed-metadata track is where action cameras and phones keep a GPS
+        // trace: its samples go, and the whole track unless `moof` runs name
+        // it. A fragmented file may still list samples in the track's own
+        // tables, as ffmpeg's first fragment does (HOL-SEC-305).
+        if gps_track(handler) {
+            if !fragmented || lists_samples(d, &mkids)? {
+                for r in sample_ranges(d, &mkids)? {
+                    d.zero(r)?;
+                }
+            }
+            if !fragmented {
+                for b in kids.iter().chain(&mkids).filter(|b| user_data(&b.kind)) {
+                    free_meta(d, b)?;
+                }
+                return to_free(d, trak);
+            }
+        }
+        if let Some(mdhd) = find(&mkids, b"mdhd") {
+            zero_times(d, mdhd)?;
+        }
+        for b in mkids.iter().filter(|b| user_data(&b.kind)) {
+            free_meta(d, b)?;
+        }
+    }
+    for b in &kids {
+        match &b.kind {
+            b"tkhd" => zero_times(d, b)?,
+            b"uuid" => to_free(d, b)?,
+            k if user_data(k) => free_meta(d, b)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether a track's `mdia` holds a `minf` with an `stbl`.
+fn lists_samples(d: &mut Doc, mdia_kids: &[Bx]) -> R<bool> {
+    let Some(minf) = find(mdia_kids, b"minf").copied() else { return Ok(false) };
+    Ok(find(&boxes(d, minf.body..minf.end, false, &[], &[b"stbl"])?, b"stbl").is_some())
+}
+
+/// Where a track's samples sit in the file, from its sample tables; touching
+/// ranges come back merged. Tables are read where they lie, never copied.
+fn sample_ranges(d: &mut Doc, mdia_kids: &[Bx]) -> R<Vec<Range<u64>>> {
+    let len = d.len;
+    let minf = *find(mdia_kids, b"minf").ok_or("track without minf")?;
+    let minf_kids = boxes(d, minf.body..minf.end, false, &[], &[b"stbl"])?;
+    let stbl = *find(&minf_kids, b"stbl").ok_or("track without stbl")?;
+    let st = boxes(d, stbl.body..stbl.end, false, &[], &[b"stsz", b"stsc", b"stco", b"co64"])?;
+
+    // Each table must lie whole inside its own box before any sample is placed.
+    let stsz = *find(&st, b"stsz").ok_or("track without stsz")?;
+    let fixed = d.be32(stsz.body + 4)?;
+    let count = d.be32(stsz.body + 8)? as u64;
+    if count > len {
+        return Err("sample count past the file".into());
+    }
+    if fixed == 0 {
+        table_fits(&stsz, stsz.body + 12, 4, count)?;
+    }
+
+    let stsc = *find(&st, b"stsc").ok_or("track without stsc")?;
+    let runs = d.be32(stsc.body + 4)? as u64;
+    if runs > len {
+        return Err("chunk runs past the file".into());
+    }
+    table_fits(&stsc, stsc.body + 8, 12, runs)?;
+
+    let (co, wide) = match find(&st, b"stco") {
+        Some(co) => (*co, false),
+        None => (*find(&st, b"co64").ok_or("track without chunk offsets")?, true),
+    };
+    let chunks = d.be32(co.body + 4)? as u64;
+    if chunks > len {
+        return Err("chunk count past the file".into());
+    }
+    let width = if wide { 8 } else { 4 };
+    table_fits(&co, co.body + 8, width, chunks)?;
+
+    let mut out: Vec<Range<u64>> = Vec::new();
+    let mut sample = 0u64;
+    for k in 0..runs {
+        let first = d.be32(stsc.body + 8 + 12 * k)?;
+        let per_chunk = d.be32(stsc.body + 12 + 12 * k)?;
+        if first == 0 {
+            return Err("chunk numbers start at one".into());
+        }
+        let last = if k + 1 < runs { d.be32(stsc.body + 8 + 12 * (k + 1))?.saturating_sub(1) } else { chunks as u32 };
+        if per_chunk == 0 {
+            // Runs may name the same chunks again, so walking an empty one
+            // would cost runs times chunks; it only has to name chunks the
+            // offset table holds (HOL-SEC-269).
+            if first <= last && last as u64 > chunks {
+                return Err("chunk past the offset table".into());
+            }
+            continue;
+        }
+        for chunk in first..=last {
+            if chunk as u64 > chunks {
+                return Err("chunk past the offset table".into());
+            }
+            let slot = co.body + 8 + width * (chunk as u64 - 1);
+            let mut at = if wide { d.be_sized(slot, 8)? } else { d.be32(slot)? as u64 };
+            for _ in 0..per_chunk {
+                if sample >= count {
+                    return Ok(out);
+                }
+                let n = if fixed != 0 { fixed as u64 } else { d.be32(stsz.body + 12 + 4 * sample)? as u64 };
+                sample += 1;
+                let end = at.checked_add(n).filter(|e| *e <= len).ok_or("sample past the file")?;
+                d.charge(n)?;
+                match out.last_mut() {
+                    Some(last) if last.end == at => last.end = end,
+                    _ if at == end => {}
+                    _ => {
+                        if out.len() >= MAX_HELD {
+                            return Err(cap("sample ranges"));
+                        }
+                        out.push(at..end);
+                    }
+                }
+                at = end;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `n` entries of `width` bytes from `from` lie inside the table's own box: a
+/// count reaching further read other boxes' bytes again for every track
+/// (HOL-SEC-302).
+fn table_fits(b: &Bx, from: u64, width: u64, n: u64) -> R<()> {
+    if n > b.end.saturating_sub(from) / width {
+        return Err(format!("{} table runs past its box", String::from_utf8_lossy(&b.kind)));
+    }
+    Ok(())
+}
+
+// ── Matroska and WebM ───────────────────────────────────────────────────────
+
+const EBML_HEADER: u32 = 0x1A45_DFA3;
+const SEGMENT: u32 = 0x1853_8067;
+const CLUSTER: u32 = 0x1F43_B675;
+const INFO: u32 = 0x1549_A966;
+const TAGS: u32 = 0x1254_C367;
+const DATE_UTC: u32 = 0x4461;
+const TITLE: u32 = 0x7BA9;
+const ATTACHMENTS: u32 = 0x1941_A469;
+const CHAPTERS: u32 = 0x1043_A770;
+const ATTACHED_FILE: u32 = 0x61A7;
+const FILE_NAME: u32 = 0x466E;
+const FILE_MEDIA_TYPE: u32 = 0x4660;
+const CRC_32: u32 = 0xBF;
+/// Elements that sit directly in a Segment, so one of them ends an
+/// unknown-size Cluster.
+const SEGMENT_LEVEL: &[u32] =
+    &[0x114D_9B74, INFO, 0x1654_AE6B, CLUSTER, 0x1C53_BB6B, ATTACHMENTS, CHAPTERS, TAGS];
+
+fn element_id(d: &mut Doc, i: u64) -> R<(u32, u64)> {
+    let b = d.byte(i).map_err(|_| "truncated element")?;
+    let len = b.leading_zeros() as u64 + 1;
+    if len > 4 {
+        return Err("element id too long".into());
+    }
+    let mut raw = [0u8; 4];
+    d.fill(i, &mut raw[..len as usize]).map_err(|_| "truncated element id")?;
+    Ok((raw[..len as usize].iter().fold(0u32, |v, x| (v << 8) | *x as u32), len))
+}
+
+/// An element size: its value, its width, and whether it is the "unknown" marker.
+fn element_size(d: &mut Doc, i: u64) -> R<(u64, u64, bool)> {
+    let b = d.byte(i).map_err(|_| "truncated size")?;
+    let len = b.leading_zeros() as u64 + 1;
+    if len > 8 {
+        return Err("element size too long".into());
+    }
+    let mut raw = [0u8; 8];
+    let raw = &mut raw[..len as usize];
+    d.fill(i, raw).map_err(|_| "truncated size")?;
+    let first = if len == 8 { 0 } else { (raw[0] as u64) & ((1u64 << (8 - len)) - 1) };
+    let v = raw[1..].iter().fold(first, |v, x| (v << 8) | *x as u64);
+    Ok((v, len, v == (1u64 << (7 * len)) - 1))
+}
+
+/// Header of the element at `i`: id, payload start, and payload end (None for
+/// an unknown size).
+fn element(d: &mut Doc, i: u64, limit: u64) -> R<(u32, u64, Option<u64>)> {
+    let (id, il) = element_id(d, i)?;
+    let (size, sl, unknown) = element_size(d, i + il)?;
+    let body = i + il + sl;
+    if unknown {
+        return Ok((id, body, None));
+    }
+    let end = body.checked_add(size).filter(|e| *e <= limit).ok_or("element overruns its parent")?;
+    Ok((id, body, Some(end)))
+}
+
+/// Overwrites an element with a Void element of the same length.
+fn void(d: &mut Doc, start: u64, end: u64) -> R<()> {
+    let width = (end - start - 1).min(8);
+    let payload = end - start - 1 - width;
+    let mut head = vec![0xEC];
+    for k in 0..width {
+        head.push((payload >> (8 * (width - 1 - k))) as u8);
+    }
+    head[1] |= 1u8 << (8 - width);
+    d.write(start, &head)?;
+    d.zero(start + 1 + width..end)
+}
+
+fn strip_matroska(d: &mut Doc) -> R<()> {
+    let (id, _, end) = element(d, 0, d.len)?;
+    if id != EBML_HEADER {
+        return Err("no EBML header".into());
+    }
+    let mut i = end.ok_or("EBML header of unknown size")?;
+    let mut saw_segment = false;
+    while i < d.len {
+        let (id, body, end) = element(d, i, d.len)?;
+        let end = end.unwrap_or(d.len);
+        if id == SEGMENT {
+            saw_segment = true;
+            strip_segment(d, body, end)?;
+        }
+        i = end;
+    }
+    if saw_segment { Ok(()) } else { Err("no segment".into()) }
+}
+
+fn strip_segment(d: &mut Doc, from: u64, to: u64) -> R<()> {
+    let mut i = from;
+    while i < to {
+        let (id, body, end) = element(d, i, to)?;
+        let end = match end {
+            Some(e) => e,
+            None if id == CLUSTER => cluster_end(d, body, to)?,
+            None => return Err("element of unknown size".into()),
+        };
+        match id {
+            TAGS => void(d, i, end)?,
+            ATTACHMENTS => strip_attachments(d, body, end)?,
+            INFO => {
+                let mut k = body;
+                while k < end {
+                    let (child, _, child_end) = element(d, k, end)?;
+                    let child_end = child_end.ok_or("info child of unknown size")?;
+                    if child == DATE_UTC || child == TITLE {
+                        void(d, k, child_end)?;
+                    }
+                    k = child_end;
+                }
+            }
+            _ => {}
+        }
+        i = end;
+    }
+    Ok(())
+}
+
+/// Voids every attached file but a font: a picture keeps its own Exif
+/// (HOL-SEC-306), and subtitles need their fonts, which hold no capture
+/// details. Chapters stay too (Vitalik's call), titles and all. A CRC-32 of
+/// the list goes once it no longer matches.
+fn strip_attachments(d: &mut Doc, from: u64, to: u64) -> R<()> {
+    let mut voided = false;
+    let mut k = from;
+    while k < to {
+        let (id, body, end) = element(d, k, to)?;
+        let end = end.ok_or("attachment of unknown size")?;
+        if id == ATTACHED_FILE && !is_font(d, body, end)? {
+            void(d, k, end)?;
+            voided = true;
+        }
+        k = end;
+    }
+    let mut k = from;
+    while voided && k < to {
+        let (id, _, end) = element(d, k, to)?;
+        let end = end.ok_or("attachment of unknown size")?;
+        if id == CRC_32 {
+            void(d, k, end)?;
+        }
+        k = end;
+    }
+    Ok(())
+}
+
+/// Media types Matroska and players take for a font, besides `font/*`.
+const FONT_TYPES: &[&[u8]] = &[
+    b"application/x-truetype-font",
+    b"application/x-font-ttf",
+    b"application/x-font-otf",
+    b"application/x-font-opentype",
+    b"application/x-font",
+    b"application/vnd.ms-opentype",
+    b"application/font-sfnt",
+    b"application/font-woff",
+];
+const FONT_NAMES: &[&[u8]] = &[b".ttf", b".otf", b".ttc", b".otc", b".woff", b".woff2"];
+
+/// Whether an attached file is a font: by its media type, or by its name
+/// when the type says nothing (none, or `application/octet-stream`). A file
+/// typed as anything else is not one, whatever its name.
+fn is_font(d: &mut Doc, from: u64, to: u64) -> R<bool> {
+    let (mut name, mut mime) = (None, None);
+    let mut k = from;
+    while k < to {
+        let (id, body, end) = element(d, k, to)?;
+        let end = end.ok_or("attached file part of unknown size")?;
+        match id {
+            // An EBML string may be padded with zero bytes.
+            FILE_NAME if name.is_none() => name = Some(ends(d, body, end, b"\0")?),
+            FILE_MEDIA_TYPE if mime.is_none() => mime = Some(ends(d, body, end, b"\0;")?),
+            _ => {}
+        }
+        k = end;
+    }
+    let (head, _, len) = mime.unwrap_or_default();
+    let is = |t: &[u8]| len == t.len() as u64 && head.eq_ignore_ascii_case(t);
+    if head.get(..5).is_some_and(|t| t.eq_ignore_ascii_case(b"font/")) || FONT_TYPES.iter().any(|t| is(t)) {
+        return Ok(true);
+    }
+    let says_nothing = len == 0 || is(b"application/octet-stream");
+    let (_, tail, len) = name.unwrap_or_default();
+    Ok(says_nothing
+        && FONT_NAMES.iter().any(|x| len >= x.len() as u64 && tail[tail.len() - x.len()..].eq_ignore_ascii_case(x)))
+}
+
+/// The string in `body..end` cut at the first of the `stop` bytes and
+/// trimmed of ASCII whitespace: its first 64 bytes, its last 8 and its
+/// length. Scanned, never copied whole: a crafted name may be huge.
+fn ends(d: &mut Doc, body: u64, end: u64, stop: &[u8]) -> R<(Vec<u8>, Vec<u8>, u64)> {
+    let mut buf = std::mem::take(&mut d.scratch);
+    let found = ends_with(d, body, end, stop, &mut buf);
+    d.scratch = buf;
+    found
+}
+
+fn ends_with(d: &mut Doc, body: u64, end: u64, stop: &[u8], buf: &mut Vec<u8>) -> R<(Vec<u8>, Vec<u8>, u64)> {
+    let (mut cut, mut want) = (body, FIRST_READ);
+    while cut < end {
+        let n = (end - cut).min(want as u64) as usize;
+        let chunk = d.scratch_fill(buf, cut, n)?;
+        if let Some(p) = chunk.iter().position(|b| stop.contains(b)) {
+            cut += p as u64;
+            break;
+        }
+        cut += n as u64;
+        want = (want * 2).min(WINDOW);
+    }
+    let (mut s, mut want) = (body, FIRST_READ);
+    while s < cut {
+        let n = (cut - s).min(want as u64) as usize;
+        let chunk = d.scratch_fill(buf, s, n)?;
+        match chunk.iter().position(|b| !b.is_ascii_whitespace()) {
+            Some(p) => {
+                s += p as u64;
+                break;
+            }
+            None => s += n as u64,
+        }
+        want = (want * 2).min(WINDOW);
+    }
+    let (mut e, mut want) = (cut, FIRST_READ);
+    while e > s {
+        let n = (e - s).min(want as u64) as usize;
+        let chunk = d.scratch_fill(buf, e - n as u64, n)?;
+        match chunk.iter().rposition(|b| !b.is_ascii_whitespace()) {
+            Some(p) => {
+                e = e - n as u64 + p as u64 + 1;
+                break;
+            }
+            None => e -= n as u64,
+        }
+        want = (want * 2).min(WINDOW);
+    }
+    let mut head = vec![0u8; (e - s).min(64) as usize];
+    d.fill(s, &mut head)?;
+    let mut tail = vec![0u8; (e - s).min(8) as usize];
+    d.fill(e - tail.len() as u64, &mut tail)?;
+    Ok((head, tail, e - s))
+}
+
+/// Where a Cluster written without a size ends: at the next Segment-level
+/// element, or at the end of the Segment.
+fn cluster_end(d: &mut Doc, from: u64, to: u64) -> R<u64> {
+    let mut i = from;
+    while i < to {
+        let (id, _) = element_id(d, i)?;
+        if SEGMENT_LEVEL.contains(&id) {
+            return Ok(i);
+        }
+        let (_, _, end) = element(d, i, to)?;
+        i = end.ok_or("cluster child of unknown size")?;
+    }
+    Ok(to)
+}
+
+// ── AVI ─────────────────────────────────────────────────────────────────────
+
+fn strip_avi(d: &mut Doc) -> R<()> {
+    let end = 8u64.checked_add(d.le32(4)? as u64).filter(|e| *e <= d.len).ok_or("truncated RIFF")?;
+    strip_riff_chunks(d, 12, end, 0)
+}
+
+/// Turns the INFO list and the capture date into JUNK chunks of the same size.
+fn strip_riff_chunks(d: &mut Doc, from: u64, to: u64, depth: u32) -> R<()> {
+    if depth > MAX_RIFF_DEPTH {
+        return Err("header lists nested too deep".into());
+    }
+    let mut i = from;
+    while i + 8 <= to {
+        let len = d.le32(i + 4)? as u64;
+        let end = (i + 8).checked_add(len).filter(|e| *e <= to).ok_or("chunk overruns its list")?;
+        let tag: [u8; 4] = d.arr(i)?;
+        let list = if &tag == b"LIST" { d.get::<4>(i + 8)? } else { None };
+        if list == Some(*b"INFO") || &tag == b"IDIT" {
+            d.write(i, b"JUNK")?;
+            d.zero(i + 8..end)?;
+        } else if list == Some(*b"hdrl") {
+            strip_riff_chunks(d, i + 12, end, depth + 1)?;
+        }
+        i = (end + (len & 1)).min(to);
+    }
+    Ok(())
+}
+
+
+// ── what a file is (`media_strip::content_of`, read through windows) ────────
+
+#[derive(Clone, Copy, PartialEq)]
+enum Content {
+    Video,
+    Sound,
+    /// A damaged movie whose bytes show no track.
+    Movie,
+    Image,
+    Raw,
+}
+
+/// What a QuickTime movie written without `ftyp` starts with.
+const QUICKTIME_FIRST: &[&[u8; 4]] = &[b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"];
+
+/// Boxes that follow an ISO file's `ftyp`.
+const AFTER_FTYP: &[&[u8; 4]] = &[
+    b"moov", b"mdat", b"meta", b"free", b"skip", b"wide", b"uuid", b"moof", b"mfra", b"pdin", b"sidx", b"styp", b"prft",
+    b"emsg", b"meco", b"mpvd", b"udta", b"pnot", b"jumb", b"bloc", b"junk", b"sefd", b"gps ", b"etyp", b"mini",
+];
+
+/// Track handlers a movie of sound may hold.
+const SOUND_TRACKS: &[&[u8; 4]] = &[b"soun", b"text"];
+
+/// The photo, video or raw format the file holds; None for anything else, which
+/// the name then decides. Every check is `media_strip::content_of`'s, and only a
+/// failed read errs.
+fn content_of(d: &mut Doc) -> R<Option<Content>> {
+    if d.at(0, &[0x1A, 0x45, 0xDF, 0xA3])? {
+        return Ok(matroska_header(d)?.then_some(Content::Video));
+    }
+    if d.at(0, b"RIFF")? {
+        return Ok(if d.at(8, b"AVI ")? && d.at(12, b"LIST")? && d.at(20, b"hdrl")? {
+            Some(Content::Video)
+        } else if d.at(8, b"WEBP")? && (d.at(12, b"VP8 ")? || d.at(12, b"VP8L")? || d.at(12, b"VP8X")?) {
+            Some(Content::Image)
+        } else {
+            None
+        });
+    }
+    let image = if d.at(0, &[0xFF, 0xD8, 0xFF])? {
+        jpeg_header(d)?
+    } else if d.at(0, b"\x89PNG\r\n\x1a\n")? {
+        d.get::<4>(8)?.map(u32::from_be_bytes) == Some(13) && d.at(12, b"IHDR")?
+    } else if d.at(0, b"GIF87a")? || d.at(0, b"GIF89a")? {
+        gif_header(d)?
+    } else if d.at(0, b"II*\0")? || d.at(0, b"MM\0*")? {
+        tiff_ifd_in_file(d)?
+    } else if d.at(0, b"II+\0")? || d.at(0, b"MM\0+")? {
+        bigtiff_ifd_in_file(d)?
+    } else if d.at(0, JXL_SIGNATURE)? {
+        d.at(16, b"ftyp")? && d.at(20, b"jxl ")?
+    } else if d.at(0, b"8BPS")? {
+        psd_header(d)?
+    } else {
+        false
+    };
+    if image {
+        return Ok(Some(Content::Image));
+    }
+    if d.at(4, b"ftyp")? {
+        // A whole `ftyp` (its brands in fours) and a known box after it.
+        let size = d.get::<4>(0)?.map_or(0, u32::from_be_bytes) as u64;
+        if size < 16 || !size.is_multiple_of(4) || !known_box(d, size, AFTER_FTYP)? {
+            return Ok(None);
+        }
+        let brand = d.get::<4>(8)?;
+        return Ok(Some(if brand == Some(*b"crx ") {
+            Content::Raw
+        } else if is_heif(d)? {
+            Content::Image
+        } else {
+            movie_kind(d, AUDIO_BRANDS.iter().any(|b| Some(**b) == brand))?
+        }));
+    }
+    let mut quicktime = false;
+    for k in QUICKTIME_FIRST {
+        quicktime |= d.at(4, &k[..])?;
+    }
+    if quicktime {
+        // A first box that fits the file, then the file's end or a known box.
+        let fits = match d.get::<4>(0)?.map(u32::from_be_bytes) {
+            Some(1) => d.get::<8>(8)?.map(u64::from_be_bytes).filter(|n| *n >= 16),
+            Some(n) if n >= 8 => Some(n as u64),
+            _ => None,
+        };
+        let Some(n) = fits.filter(|n| *n <= d.len) else { return Ok(None) };
+        let known = n == d.len || known_box(d, n, QUICKTIME_FIRST)? || known_box(d, n, AFTER_FTYP)?;
+        return Ok(if known { Some(movie_kind(d, false)?) } else { None });
+    }
+    // Olympus and Panasonic raws are TIFFs under their own magic.
+    if (d.at(0, b"IIRO")? || d.at(0, b"IIRS")? || d.at(0, b"MMOR")?) && tiff_ifd_in_file(d)? {
+        return Ok(Some(Content::Raw));
+    }
+    let maker_raw = (d.at(0, b"IIU\0")? && tiff_ifd_in_file(d)?)
+        || (d.at(0, b"FUJIFILMCCD-RAW ")? && raf_preview(d)?)
+        || (d.at(0, b"FOVb")? && x3f_version(d)?)
+        || (d.at(0, b"\0MRM")? && d.at(8, b"\0PRD")?)
+        || (d.at(0, b"II\x1a\0\0\0HEAPCCDR")? && crw_directory(d)?);
+    Ok(maker_raw.then_some(Content::Raw))
+}
+
+fn is_heif(d: &mut Doc) -> R<bool> {
+    const BRANDS: [&[u8; 4]; 9] = [b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1", b"avif", b"avis"];
+    if !d.at(4, b"ftyp")? {
+        return Ok(false);
+    }
+    let brand = d.get::<4>(8)?;
+    Ok(BRANDS.iter().any(|b| Some(**b) == brand))
+}
+
+/// A JPEG's first segment: a marker, then a length the file holds and the next
+/// marker after it, or a payload a cut file still shows.
+fn jpeg_header(d: &mut Doc) -> R<bool> {
+    let (Some([marker]), Some(len)) = (d.get::<1>(3)?, d.get::<2>(4)?.map(u16::from_be_bytes)) else { return Ok(false) };
+    if !(0xC0..=0xFE).contains(&marker) || (0xD0..=0xD9).contains(&marker) || len < 2 {
+        return Ok(false);
+    }
+    if d.get::<1>(4 + len as u64)? == Some([0xFF]) {
+        return Ok(true);
+    }
+    for m in [&b"Exif\0"[..], b"JFIF\0", b"JFXX\0", b"http://ns.adobe.com/xap/1.0/\0", b"ICC_PROFILE\0", b"MPF\0"] {
+        if d.at(6, m)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A GIF's screen descriptor and colour table, then a whole first block.
+fn gif_header(d: &mut Doc) -> R<bool> {
+    let table = |p: u8| if p & 0x80 != 0 { 3u64 << ((p & 0x07) + 1) } else { 0 };
+    let byte = |d: &mut Doc, at: u64| -> R<Option<u8>> { Ok(d.get::<1>(at)?.map(|[b]| b)) };
+    let Some(packed) = byte(d, 10)? else { return Ok(false) };
+    let i = 13 + table(packed);
+    Ok(match (byte(d, i)?, byte(d, i + 1)?, byte(d, i + 2)?) {
+        (Some(0x2C), ..) => {
+            let Some(flags) = byte(d, i + 9)? else { return Ok(false) };
+            byte(d, i + 10 + table(flags))?.is_some_and(|c| (2..=8).contains(&c))
+        }
+        (Some(0x21), Some(0xF9), Some(4)) | (Some(0x21), Some(0xFF), Some(11)) | (Some(0x21), Some(0x01), Some(12)) => true,
+        (Some(0x21), Some(0xFE), Some(_)) => true,
+        _ => false,
+    })
+}
+
+/// A TIFF-shaped header whose first IFD lies in the file.
+fn tiff_ifd_in_file(d: &mut Doc) -> R<bool> {
+    let le = d.get::<1>(0)? == Some(*b"I");
+    let off = d.get::<4>(4)?.map(|b| if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) });
+    Ok(off.is_some_and(|o| (8..d.len).contains(&(o as u64))))
+}
+
+/// A BigTIFF header: 8-byte offsets, and a first IFD past the header in the file.
+fn bigtiff_ifd_in_file(d: &mut Doc) -> R<bool> {
+    let le = d.get::<1>(0)? == Some(*b"I");
+    let half = |b: [u8; 2]| if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
+    let (h4, h6) = (d.get::<2>(4)?.map(half), d.get::<2>(6)?.map(half));
+    let first = d.get::<8>(8)?.map(|b| if le { u64::from_le_bytes(b) } else { u64::from_be_bytes(b) });
+    Ok(h4 == Some(8) && h6 == Some(0) && first.is_some_and(|o| (16..d.len).contains(&o)))
+}
+
+/// A Photoshop header: version 1 (PSD) or 2 (PSB) and values Photoshop writes.
+fn psd_header(d: &mut Doc) -> R<bool> {
+    let be16 = |d: &mut Doc, at: u64| -> R<Option<u16>> { Ok(d.get::<2>(at)?.map(u16::from_be_bytes)) };
+    let be32 = |d: &mut Doc, at: u64| -> R<Option<u32>> { Ok(d.get::<4>(at)?.map(u32::from_be_bytes)) };
+    let (Some(version), Some(channels), Some(h), Some(w), Some(depth), Some(mode)) =
+        (be16(d, 4)?, be16(d, 12)?, be32(d, 14)?, be32(d, 18)?, be16(d, 22)?, be16(d, 24)?)
+    else {
+        return Ok(false);
+    };
+    let side = if version == 1 { 30_000 } else { 300_000 };
+    Ok(matches!(version, 1 | 2)
+        && d.get::<6>(6)? == Some([0; 6])
+        && (1..=56).contains(&channels)
+        && (1..=side).contains(&h)
+        && (1..=side).contains(&w)
+        && matches!(depth, 1 | 8 | 16 | 32)
+        && matches!(mode, 0..=4 | 7..=9))
+}
+
+/// A Fujifilm RAF header whose preview pointer names a JPEG in the file.
+fn raf_preview(d: &mut Doc) -> R<bool> {
+    let (Some(at), Some(len)) = (d.get::<4>(84)?, d.get::<4>(88)?) else { return Ok(false) };
+    let (at, len) = (u32::from_be_bytes(at) as u64, u32::from_be_bytes(len) as u64);
+    Ok(at >= 92 && at + len <= d.len && d.at(at, &[0xFF, 0xD8, 0xFF])?)
+}
+
+/// A Canon CRW heap whose last word places its directory inside it.
+fn crw_directory(d: &mut Doc) -> R<bool> {
+    let Some(last) = d.len.checked_sub(4) else { return Ok(false) };
+    let off = u32::from_le_bytes(d.arr(last)?) as u64;
+    Ok(26 + off + 2 <= last)
+}
+
+/// A Sigma X3F version: major 2 to 5, minor under 10.
+fn x3f_version(d: &mut Doc) -> R<bool> {
+    Ok(d.get::<4>(4)?.is_some_and(|v| (2..=5).contains(&u16::from_le_bytes([v[2], v[3]])) && u16::from_le_bytes([v[0], v[1]]) < 10))
+}
+
+/// A box header at `i` of one of `kinds` whose size fits the file; a movie's `mdat`
+/// may run past a cut file's end.
+// keep in step with media_strip::known_box
+fn known_box(d: &mut Doc, i: u64, kinds: &[&[u8; 4]]) -> R<bool> {
+    let Some(kind) = d.get::<4>(i + 4)? else { return Ok(false) };
+    if !kinds.iter().any(|k| **k == kind) {
+        return Ok(false);
+    }
+    let mdat = &kind == b"mdat";
+    Ok(match d.get::<4>(i)?.map(u32::from_be_bytes) {
+        Some(0) => true,
+        // Wrapping as the strip's sum does in a release build (it overflows there).
+        Some(1) => d.get::<8>(i + 8)?.map(u64::from_be_bytes).is_some_and(|n| n >= 16 && (mdat || i.wrapping_add(n) <= d.len)),
+        Some(n) => n >= 8 && (mdat || i + n as u64 <= d.len),
+        None => false,
+    })
+}
+
+/// An EBML header naming its document type, then the Segment.
+fn matroska_header(d: &mut Doc) -> R<bool> {
+    let len = d.len;
+    let Ok((EBML_HEADER, body, Some(end))) = element(d, 0, len) else { return Ok(false) };
+    let (mut i, mut typed) = (body, false);
+    while i < end {
+        let Ok((id, _, Some(next))) = element(d, i, end) else { return Ok(false) };
+        typed |= id == 0x4282;
+        i = next;
+    }
+    Ok(typed && element_id(d, end).is_ok_and(|(id, _)| id == SEGMENT))
+}
+
+/// A movie's tracks decide whether it is sound or a video: the handlers its `moov`
+/// names, or in a damaged file whatever handler boxes its bytes still show; with
+/// none, a sound brand, else the file's name.
+fn movie_kind(d: &mut Doc, sound_brand: bool) -> R<Content> {
+    let (any, sound) = match movie_handlers(d)? {
+        Some((n, sound)) if n > 0 => (true, sound),
+        _ => handlers_left(d)?,
+    };
+    Ok(match (any, sound) {
+        (true, true) => Content::Sound,
+        (true, false) => Content::Video,
+        (false, _) if sound_brand => Content::Sound,
+        (false, _) => Content::Movie,
+    })
+}
+
+/// How many tracks the first `moov` among the top-level boxes that parse names,
+/// and whether all of them are sound; None when it does not name them all.
+fn movie_handlers(d: &mut Doc) -> R<Option<(u64, bool)>> {
+    let len = d.len;
+    let mut i = 0;
+    let moov = loop {
+        match next_box(d, i, len, true) {
+            Ok(Some(b)) if &b.kind == b"moov" => break b,
+            Ok(Some(b)) => i = b.end,
+            _ => return Ok(None),
+        }
+    };
+    if try_boxes(d, moov.body..moov.end, false, &[], &[])?.is_err() {
+        return Ok(None);
+    }
+    let (mut n, mut sound) = (0u64, true);
+    let mut i = moov.body;
+    while let Some(trak) = next_box(d, i, moov.end, false)? {
+        i = trak.end;
+        if &trak.kind != b"trak" {
+            continue;
+        }
+        let Ok(tk) = try_boxes(d, trak.body..trak.end, false, &[], &[b"mdia"])? else { return Ok(None) };
+        let Some(mdia) = find(&tk, b"mdia").copied() else { return Ok(None) };
+        let Ok(mk) = try_boxes(d, mdia.body..mdia.end, false, &[], &[b"hdlr"])? else { return Ok(None) };
+        let Some(hdlr) = find(&mk, b"hdlr").copied() else { return Ok(None) };
+        let Some(handler) = d.get::<4>(hdlr.body + 8)? else { return Ok(None) };
+        n += 1;
+        sound &= SOUND_TRACKS.iter().any(|k| **k == handler);
+    }
+    Ok(Some((n, sound)))
+}
+
+/// Whether the file's bytes hold any track handler box (tag lists' aside), and
+/// whether every one is sound. Scans the whole file, a window at a time.
+fn handlers_left(d: &mut Doc) -> R<(bool, bool)> {
+    let mut buf = std::mem::take(&mut d.scratch);
+    let found = handlers_left_with(d, &mut buf);
+    d.scratch = buf;
+    found
+}
+
+fn handlers_left_with(d: &mut Doc, buf: &mut Vec<u8>) -> R<(bool, bool)> {
+    let (mut any, mut sound) = (false, true);
+    let (mut at, mut want) = (0u64, FIRST_READ);
+    while at + 4 <= d.len {
+        let take = (d.len - at).min(want as u64) as usize;
+        let chunk = d.scratch_fill(buf, at, take)?;
+        for (k, w) in chunk.windows(4).enumerate() {
+            if w != b"hdlr" {
+                continue;
+            }
+            if let Some(h) = d.get::<4>(at + k as u64 + 12)?
+                && !matches!(&h, b"mdir" | b"mdta" | b"ID32")
+            {
+                any = true;
+                sound &= SOUND_TRACKS.iter().any(|t| **t == h);
+            }
+        }
+        at += take as u64 - 3;
+        want = (want * 2).min(WINDOW);
+    }
+    Ok((any, sound))
+}
+
+#[cfg(test)]
+pub(crate) mod parity {
+    //! Test builds only: every movie `media_strip::strip_video` strips is walked here too,
+    //! and every `media_strip::strip_for_send` checks that [`super::kind_of`] names the
+    //! strip it took. The base strip is the reference; the hooks only assert.
+
+    use super::{kind_of, plan, Doc, Kind, Mem, CAP};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Set on a thread that re-runs the base strip for a check, so it is not checked again.
+        static CHECKING: Cell<bool> = const { Cell::new(false) };
+        /// The strip `strip_for_send` took on this thread: None is one in memory.
+        static TOOK: Cell<Option<Kind>> = const { Cell::new(None) };
+    }
+
+    /// Runs `f` on a thread of its own: tests that bound the strip's heap count their
+    /// own thread only, and a check must not show up in them.
+    fn aside<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| {
+            let joined = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, f).expect("spawn").join();
+            joined.unwrap_or_else(|p| std::panic::resume_unwind(p))
+        })
+    }
+
+    /// `media_strip::strip_video`'s hook: the walker's plan of `input` must clean exactly
+    /// as the strip does, or refuse where it refuses; past a cap it may refuse alone.
+    pub(crate) fn movie(input: &[u8]) {
+        TOOK.set(Some(Kind::Movie));
+        if CHECKING.get() {
+            return;
+        }
+        aside(|| {
+            CHECKING.set(true);
+            let mut want = input.to_vec();
+            let base = super::super::media_strip::strip_video(&mut want);
+            let walked = plan(&mut Mem(input), input.len() as u64);
+            match (base, walked) {
+                (Ok(()), Ok(p)) => {
+                    let got = p.apply(input.to_vec());
+                    if got != want {
+                        let at = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
+                        panic!("the walker's clean differs from the strip's at byte {at} of {} ({} out)", input.len(), got.len());
+                    }
+                }
+                (Err(_), Err(_)) => {}
+                (Ok(()), Err(f)) => {
+                    let e = f.into_reason();
+                    assert!(e.starts_with(CAP), "the walker refuses a {}-byte movie the strip cleans: {e}", input.len());
+                }
+                (Err(e), Ok(_)) => panic!("the walker cleans a {}-byte movie the strip refuses: {e}", input.len()),
+            }
+        })
+    }
+
+    /// `media_strip::strip_for_send` keeps the bytes as they are, cleaning nothing.
+    pub(crate) fn took(kind: Kind) {
+        TOOK.set(Some(kind));
+    }
+
+    /// Held over one `media_strip::strip_for_send`: on drop, the strip it took must be
+    /// the one `kind_of` named. Movie and plain must match exactly; in memory is also
+    /// right for bytes the strip keeps.
+    pub(crate) struct Dispatch {
+        kind: Kind,
+        before: Option<Kind>,
+        ext: String,
+        len: usize,
+    }
+
+    impl Dispatch {
+        pub(crate) fn begin(ext: &str, data: &[u8]) -> Dispatch {
+            let kind = aside(|| kind_of(&mut Doc::new(&mut Mem(data), data.len() as u64), ext).expect("an in-memory read"));
+            Dispatch { kind, before: TOOK.replace(None), ext: ext.to_string(), len: data.len() }
+        }
+    }
+
+    impl Drop for Dispatch {
+        fn drop(&mut self) {
+            let took = TOOK.replace(self.before).unwrap_or(Kind::Whole);
+            if std::thread::panicking() {
+                return;
+            }
+            let right = match took {
+                Kind::Movie => self.kind == Kind::Movie,
+                Kind::Plain => self.kind != Kind::Movie,
+                Kind::Whole => self.kind == Kind::Whole,
+            };
+            assert!(right, "kind_of names {:?} for a {}-byte .{} file the strip cleans as {took:?}", self.kind, self.len, self.ext);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::media_strip::fixtures::*;
+    use crate::node::media_strip::{hol277, hol278, strip_for_send};
+    use std::io::Cursor;
+
+    fn holds(d: &[u8], needle: &[u8]) -> bool {
+        d.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The base strip of `bytes` read as a movie.
+    fn base(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let mut v = bytes.to_vec();
+        crate::node::media_strip::strip_video(&mut v).map(|()| v)
+    }
+
+    /// The walker's clean of `bytes` read through `src`.
+    fn walked(src: &mut dyn Source, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        plan(src, bytes.len() as u64).map(|p| p.apply(bytes.to_vec())).map_err(Fault::into_reason)
+    }
+
+    /// The walker, through memory and through windows, cleans `bytes` exactly as the
+    /// base strip does, refuses where it refuses, and refuses alone only at a cap.
+    /// True when the strip cleans it.
+    fn agree(bytes: &[u8]) -> bool {
+        let want = base(bytes);
+        let len = bytes.len() as u64;
+        for got in [walked(&mut Mem(bytes), bytes), walked(&mut Windowed::new(Cursor::new(bytes), len), bytes)] {
+            match (&want, &got) {
+                (Ok(w), Ok(g)) => assert!(w == g, "the walker's clean differs ({} bytes)", bytes.len()),
+                (Err(_), Err(_)) => {}
+                (Ok(_), Err(e)) => assert!(e.starts_with(CAP), "the walker refuses what the strip cleans: {e}"),
+                (Err(e), Ok(_)) => panic!("the walker cleans what the strip refuses: {e}"),
+            }
+        }
+        want.is_ok()
+    }
+
+    const STAMP: [u8; 4] = [0xE1, 0x23, 0x45, 0x67];
+
+    fn track(id: u8, handler: &[u8; 4], sample_offset: u32, sample_len: u32) -> Vec<u8> {
+        let tkhd = full(b"tkhd", 0, &[&STAMP[..], &STAMP, &[0, 0, 0, id], &[0; 68]].concat());
+        let mdhd = full(b"mdhd", 0, &[&STAMP[..], &STAMP, &[0, 0, 0x03, 0xE8, 0, 0, 0x03, 0xE8, 0x55, 0xC4, 0, 0]].concat());
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], handler, &[0; 12], b"Handler\0"].concat());
+        let stsc = full(b"stsc", 0, &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+        let stsz = full(b"stsz", 0, &[&[0u8; 4][..], &[0, 0, 0, 1], &sample_len.to_be_bytes()].concat());
+        let stco = full(b"stco", 0, &[&[0, 0, 0, 1][..], &sample_offset.to_be_bytes()].concat());
+        let stbl = bx(b"stbl", &[full(b"stsd", 0, &[0, 0, 0, 0]), stsc, stsz, stco].concat());
+        bx(b"trak", &[tkhd, bx(b"mdia", &[mdhd, hdlr, bx(b"minf", &stbl)].concat())].concat())
+    }
+
+    fn meta_trak(stbl: Vec<u8>) -> Vec<u8> {
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"meta", &[0; 12]].concat());
+        bx(b"trak", &bx(b"mdia", &[hdlr, bx(b"minf", &bx(b"stbl", &stbl))].concat()))
+    }
+
+    /// A fragmented mp4 the way a phone writes one: a video track and a timed GPS
+    /// track in `moov` with empty tables, the GPS samples in a `moof` run.
+    fn fragmented_mp4_with_gps() -> Vec<u8> {
+        let be = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let gps = [b"GPS ".as_slice(), LOCATION].concat();
+        let ftyp = bx(b"ftyp", b"iso6\0\0\x02\0iso6mp41");
+        let mvex = bx(b"mvex", &[full(b"trex", 0, &be(&[1, 1, 0, 0, 0])), full(b"trex", 0, &be(&[2, 1, 0, 0, 0]))].concat());
+        let moov = bx(b"moov", &[full(b"mvhd", 0, &[0u8; 96]), track(1, b"vide", 0, 0), track(2, b"meta", 0, 0), mvex].concat());
+        let traf = |id: u32, data_offset: u32, size: u32| {
+            let tfhd = bx(b"tfhd", &[&[0, 2, 0, 0][..], &id.to_be_bytes()].concat());
+            bx(b"traf", &[tfhd, bx(b"trun", &[&[0, 0, 2, 1][..], &be(&[1, data_offset, size])].concat())].concat())
+        };
+        let video = b"VIDEO-SAMPLE-BYTES";
+        let moof = |a: u32, b: u32| {
+            bx(b"moof", &[full(b"mfhd", 0, &be(&[1])), traf(1, a, video.len() as u32), traf(2, b, gps.len() as u32)].concat())
+        };
+        let base = moof(0, 0).len() as u32 + 8;
+        [ftyp, moov, moof(base, base + video.len() as u32), bx(b"mdat", &[video.as_slice(), &gps].concat())].concat()
+    }
+
+    /// A WebM whose one SimpleBlock is `block` bytes long, its Info holding a date
+    /// and title and its Tags after the block: the head before the block's bytes
+    /// and the tail after them.
+    fn webm_with_big_block(block: u64) -> (Vec<u8>, Vec<u8>) {
+        let header = ebml(&[0x1A, 0x45, 0xDF, 0xA3], &ebml(&[0x42, 0x82], b"webm"));
+        let info = ebml(&[0x15, 0x49, 0xA9, 0x66], &[ebml(&[0x44, 0x61], &[1, 2, 3, 4, 5, 6, 7, 8]), ebml(&[0x7B, 0xA9], b"Holiday")].concat());
+        let tracks = ebml(&[0x16, 0x54, 0xAE, 0x6B], &ebml(&[0xAE], &ebml(&[0xD7], &[1])));
+        let unknown = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let mut size = block.to_be_bytes();
+        size[0] = 0x01;
+        let head = [&header[..], &[0x18, 0x53, 0x80, 0x67], &unknown, &info, &tracks, &[0x1F, 0x43, 0xB6, 0x75], &unknown, &ebml(&[0xE7], &[0]), &[0xA3], &size]
+            .concat();
+        let tag = ebml(&[0x73, 0x73], &ebml(&[0x67, 0xC8], &[ebml(&[0x45, 0xA3], b"LOCATION"), ebml(&[0x44, 0x87], LOCATION)].concat()));
+        (head, ebml(&[0x12, 0x54, 0xC3, 0x67], &tag))
+    }
+
+    /// A plain mp4 carrying an item list where `at` says.
+    fn video_with_items(at: ItemsIn) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", b"isom\0\0\0\0isommp41");
+        let rest = movie_with_items(ftyp.len(), at);
+        [ftyp, rest].concat()
+    }
+
+    fn real(name: &str) -> Vec<u8> {
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/image_check_fixtures").join(name)).expect("fixture")
+    }
+
+    /// Every movie the strip's own tests build or carry, as (extension, file).
+    fn movies() -> Vec<(&'static str, Vec<u8>)> {
+        let mut quicktime = mp4_with_location();
+        quicktime[4..8].copy_from_slice(b"free");
+        let mut padded = mp4_with_location_padded(70_000);
+        padded.resize(padded.len() + 70_000, 0);
+        let (head, tail) = webm_with_big_block(70_000);
+        let mut v = vec![
+            ("mp4", mp4_with_location()),
+            ("mp4", padded),
+            ("mov", quicktime),
+            ("mp4", samsung_mp4()),
+            ("mp4", fragmented_mp4_with_gps()),
+            ("mp4", mp4_with_empty_chunk_runs(16, 16)),
+            ("mp4", mp4_with_one_byte_samples(4096)),
+            ("mp4", sound_with_tags(b"M4A ", true)),
+            ("mp4", sound_with_tags(b"mp42", false)),
+            ("webm", webm_with_location()),
+            ("webm", [head, vec![0u8; 70_000], tail].concat()),
+            ("avi", avi_with_location()),
+            ("avi", avi_nested(3)),
+            ("avi", avi_nested(17)),
+        ];
+        for at in [
+            ItemsIn::Top,
+            ItemsIn::QuickTimeTop,
+            ItemsIn::Moov,
+            ItemsIn::Trak,
+            ItemsIn::Mdia,
+            ItemsIn::GpsTrak,
+            ItemsIn::Udta,
+            ItemsIn::UdtaTop,
+            ItemsIn::Meco,
+        ] {
+            v.push(("mp4", video_with_items(at)));
+        }
+        for name in ["font_and_cover.mkv", "fonts_chapters.mkv", "frag_keyframe_gps.mov", "frag_keyframe.mp4", "sound_located_qt.mov", "video_isom_keys.mp4"]
+        {
+            v.push((name.rsplit('.').next().unwrap_or_default(), real(name)));
+        }
+        v
+    }
+
+    /// Every other file the strip's tests build: none of them a movie, each a
+    /// strip_video refusal or a clean the walker must match.
+    fn others() -> Vec<(&'static str, Vec<u8>)> {
+        let mut v = vec![
+            ("jpg", jpeg_with_gps(6)),
+            ("png", png_with_gps()),
+            ("webp", webp_with_gps(1)),
+            ("heic", heic_with_gps()),
+            ("heic", heif_sequence(ItemsIn::Moov)),
+            ("gif", gif_with_location()),
+            ("m4a", sound_with_tags(b"M4A ", true)),
+            ("tif", hol277::tiff_photo_with_gps()),
+            ("dng", hol277::dng_with_gps()),
+            ("cr3", hol278::cr3_with_location()),
+            ("orf", hol278::orf(true)),
+        ];
+        v.extend(hol278::cameras().into_iter().map(|(ext, file, _)| (ext, file)));
+        for name in ["androidx_sample_MP.heic", "motion_photo.heic", "motion_photo.jpg", "sound_isom_cover.m4a", "sound_mdta_keys.m4a", "sound_mp42_cover.m4a"] {
+            v.push((name.rsplit('.').next().unwrap_or_default(), real(name)));
+        }
+        v.push(("txt", b"just some text".to_vec()));
+        v
+    }
+
+    /// The walker answers as the base strip on every movie and every other file
+    /// the strip's tests build, through memory and through windows.
+    #[test]
+    fn the_walker_cleans_every_fixture_as_the_strip_does() {
+        let movies = movies();
+        let cleaned = movies.iter().filter(|(_, bytes)| agree(bytes)).count();
+        for (_, bytes) in others() {
+            agree(&bytes);
+        }
+        // Too deep a header list is the one movie fixture the strip refuses.
+        assert_eq!(cleaned, movies.len() - 1);
+    }
+
+    /// A deterministic stream of numbers for the mutations below.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// One to three edits of the kinds that break containers: a byte, a size
+    /// field, a cut, a lost or doubled slice.
+    fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
+        let mut v = base.to_vec();
+        for _ in 0..1 + rng.below(3) {
+            if v.is_empty() {
+                break;
+            }
+            let at = rng.below(v.len());
+            match rng.below(6) {
+                0 => v[at] = rng.next() as u8,
+                1 => v[at] ^= 1 << rng.below(8),
+                2 => {
+                    let n = v.len() as u32;
+                    let pick = [0, 1, 7, 8, 9, 12, 16, 0xFF, 0xFFFF, 0x7FFF_FFFF, 0xFFFF_FFFF, n, n.wrapping_sub(at as u32), rng.next() as u32];
+                    let val = pick[rng.below(pick.len())];
+                    let bytes = if rng.below(2) == 0 { val.to_be_bytes() } else { val.to_le_bytes() };
+                    let end = (at + 4).min(v.len());
+                    v[at..end].copy_from_slice(&bytes[..end - at]);
+                }
+                3 => v.truncate(at),
+                4 => {
+                    let end = (at + 1 + rng.below(16)).min(v.len());
+                    v.drain(at..end);
+                }
+                _ => {
+                    let end = (at + 1 + rng.below(16)).min(v.len());
+                    let slice = v[at..end].to_vec();
+                    v.splice(at..at, slice);
+                }
+            }
+        }
+        v
+    }
+
+    /// The walker matches the strip on every cut of the small movie fixtures and on
+    /// thousands of broken ones.
+    #[test]
+    fn the_walker_matches_on_cut_and_mutated_movies() {
+        let mut rng = Rng(0x5EED_0016);
+        let (mut cases, mut accepted) = (0, 0);
+        for (_, bytes) in movies().into_iter().filter(|(_, b)| b.len() < 16 << 10) {
+            for cut in 0..bytes.len() {
+                agree(&bytes[..cut]);
+                cases += 1;
+            }
+            for _ in 0..600 {
+                accepted += agree(&mutate(&mut rng, &bytes)) as usize;
+                cases += 1;
+            }
+        }
+        assert!(accepted > cases / 20, "the mutations still reach the strip's insides ({accepted} of {cases} cleaned)");
+    }
+
+    /// The large pass names the strip `media_strip::strip_for_send` takes for every
+    /// fixture, under every name it lists and none, cut and broken: the hook in
+    /// `strip_for_send` checks each call, and windows read as memory does.
+    #[test]
+    fn the_large_pass_reads_every_file_as_the_strip_does() {
+        use crate::node::media_strip::{IMAGE_EXTS, RAW_EXTS, SOUND_EXTS, VIDEO_EXTS};
+        let mut names: Vec<&str> = [VIDEO_EXTS, IMAGE_EXTS, SOUND_EXTS].concat();
+        names.extend(["", "bin", "txt", "pdf", "MP4", "nef", RAW_EXTS[0]]);
+        let mut rng = Rng(0x0C0F_FEE5);
+        let files: Vec<Vec<u8>> = movies().into_iter().chain(others()).map(|(_, b)| b).collect();
+        let heads = files.iter().flat_map(|f| (0..f.len().min(32)).map(|n| f[..n].to_vec()));
+        let broken: Vec<Vec<u8>> = files.iter().flat_map(|f| (0..12).map(|_| mutate(&mut Rng(rng.next()), f)).collect::<Vec<_>>()).collect();
+        let few = ["mp4", "mov", "webm", "m4a", "jpg", "heic", "jxl", "tif", "", "bin", "nef", "cr3"];
+        let cases = files.iter().map(|f| (f.clone(), &names[..])).chain(heads.chain(broken).map(|f| (f, &few[..])));
+        for (f, exts) in cases {
+            for ext in exts {
+                let _ = strip_for_send(ext, f.clone());
+                let windowed = kind_of_file(&mut Cursor::new(&f[..]), ext).expect("reads");
+                let mem = kind_of(&mut Doc::new(&mut Mem(&f), f.len() as u64), ext).expect("reads");
+                assert_eq!(windowed, mem);
+            }
+        }
+    }
+
+    /// A `free` box at a top-level box boundary, sized so the boxes after it straddle the
+    /// 64 KiB windows and overflow the 8-window cache.
+    fn pad_across_windows(rng: &mut Rng, v: &mut Vec<u8>) {
+        let mut bounds = vec![0usize];
+        let mut i = 0usize;
+        while i + 8 <= v.len() {
+            let size = u32::from_be_bytes(v[i..i + 4].try_into().unwrap()) as usize;
+            if size < 8 || i + size > v.len() {
+                break;
+            }
+            i += size;
+            bounds.push(i);
+        }
+        let at = bounds[rng.below(bounds.len())];
+        let size = WINDOW * (1 + rng.below(9)) - rng.below(80) + 8;
+        let mut pad = (size as u32).to_be_bytes().to_vec();
+        pad.extend_from_slice(b"free");
+        pad.resize(size, 0);
+        v.splice(at..at, pad);
+    }
+
+    /// What the large pass sends for `f` under `ext`, read the way the pass reads it.
+    fn large_output(f: &[u8], ext: &str) -> Result<(Kind, Vec<u8>), String> {
+        let mut c = Cursor::new(f.to_vec());
+        let kind = kind_of_file(&mut c, ext)?;
+        let clean = large_clean(&mut c, ext)?;
+        let n = clean.out_len();
+        let mut r = clean.into_reader(c);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        r.finish().map_err(|e| e.to_string())?;
+        assert_eq!(out.len() as u64, n, "out_len names what is read");
+        Ok((kind, out))
+    }
+
+    /// The review's differential (seeded, bounded): on every fixture and thousands of broken
+    /// ones, some padded so their boxes cross window edges, the large pass sends exactly what
+    /// `strip_for_send` sends, refuses where it refuses (or at its own caps), and a streamed
+    /// movie's copy re-walks with nothing left to strip or is refused (fail closed).
+    #[test]
+    fn the_large_pass_sends_what_the_strip_sends() {
+        const CASES: usize = 3_000;
+        let (dir, _g) = at_rest_root();
+        let copy = dir.path().join("copy.bin");
+        let few = ["mp4", "mov", "m4a", "mkv", "webm", "avi", "3gp", "jpg", "heic", "bin", "", "aac", "tif", "m4v"];
+        let files: Vec<(&str, Vec<u8>)> = movies().into_iter().chain(others()).collect();
+        let mut rng = Rng(0xD1FF_0016);
+        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+        for (ext, f) in &files {
+            cases.push((ext.to_string(), f.clone()));
+            cases.extend(few.iter().map(|e| (e.to_string(), f.clone())));
+        }
+        for n in 0..CASES {
+            let (ext, f) = &files[rng.below(files.len())];
+            let mut v = if n % 2 == 0 { f.clone() } else { mutate(&mut rng, f) };
+            if n % 2 == 0 || rng.below(4) == 0 {
+                pad_across_windows(&mut rng, &mut v);
+            }
+            let ext = if rng.below(3) == 0 { few[rng.below(few.len())] } else { ext };
+            cases.push((ext.to_string(), v));
+        }
+        let (mut same, mut streamed, mut skipped) = (0, 0, 0);
+        let x5 = X5Hook::install();
+        for (ext, f) in &cases {
+            let reference = x5.catch(|| strip_for_send(ext, f.clone()));
+            let reference = match reference {
+                Ok(r) => r,
+                // The known_box overflow (X5) is fixed on the 0.15 line; until it merges, a
+                // reference that overflows THERE judges nothing. Any other panic fails.
+                Err(at) => {
+                    assert!(at.as_ref().is_some_and(|(file, line)| file.ends_with("media_strip.rs") && X5Hook::in_known_box(*line)), "the strip panicked at {at:?}");
+                    skipped += 1;
+                    continue;
+                }
+            };
+            match (reference, large_output(f, ext)) {
+                (Ok(want), Ok((kind, got))) => {
+                    assert!(want == got, "the large pass sent other bytes ({kind:?}, .{ext}, {} bytes)", f.len());
+                    same += 1;
+                    if kind == Kind::Movie {
+                        std::fs::write(&copy, &got).unwrap();
+                        streamed += rewalk_clean(&copy, ext, kind).is_ok_and(|clean| clean) as usize;
+                    }
+                }
+                (Err(_), Err(_)) => {}
+                (Ok(_), Err(e)) => assert!(e.starts_with(CAP), "the large pass refuses what the strip cleans: {e} (.{ext})"),
+                (Err(e), Ok((kind, _))) => panic!("the large pass sends ({kind:?}) what the strip refuses: {e} (.{ext})"),
+            }
+        }
+        drop(x5);
+        assert!(same > cases.len() / 4 && streamed > CASES / 20, "the cases still reach the strips ({same} same, {streamed} streamed of {})", cases.len());
+        assert!(skipped <= X5_SKIPS_MAX, "{skipped} cases hit the known_box overflow (at most {X5_SKIPS_MAX})");
+    }
+
+    /// The most differential cases the known_box overflow (X5) may skip.
+    const X5_SKIPS_MAX: usize = 30;
+
+    thread_local! {
+        static PANICKED_AT: std::cell::RefCell<Option<Option<(String, u32)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Notes where a panic inside [`X5Hook::catch`] happened (the unwind payload names no
+    /// place); every other panic reaches the previous hook.
+    type PanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
+
+    struct X5Hook(PanicHook);
+
+    impl X5Hook {
+        fn install() -> X5Hook {
+            let prev: PanicHook = std::panic::take_hook().into();
+            let forward = prev.clone();
+            std::panic::set_hook(Box::new(move |info| {
+                let noted = PANICKED_AT.with(|p| {
+                    let mut p = p.borrow_mut();
+                    p.is_some().then(|| *p = Some(info.location().map(|l| (l.file().to_string(), l.line()))))
+                });
+                if noted.is_none() {
+                    forward(info);
+                }
+            }));
+            X5Hook(prev)
+        }
+
+        /// Runs `f`; a panic comes back as its place.
+        fn catch<T>(&self, f: impl FnOnce() -> T) -> Result<T, Option<(String, u32)>> {
+            PANICKED_AT.with(|p| *p.borrow_mut() = Some(None));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let at = PANICKED_AT.with(|p| p.borrow_mut().take()).flatten();
+            r.map_err(|_| at)
+        }
+
+        /// Whether `line` of media_strip.rs lies inside `known_box`.
+        fn in_known_box(line: u32) -> bool {
+            let src = include_str!("media_strip.rs");
+            let start = src.find("\nfn known_box(").expect("known_box") + 1;
+            let end = start + src[start..].find("\n}\n").expect("its end");
+            let first = src[..start].lines().count() as u32 + 1;
+            let last = src[..end].lines().count() as u32 + 1;
+            (first..=last).contains(&line)
+        }
+    }
+
+    impl Drop for X5Hook {
+        fn drop(&mut self) {
+            drop(std::panic::take_hook());
+            let prev = self.0.clone();
+            std::panic::set_hook(Box::new(move |info| prev(info)));
+        }
+    }
+
+    /// The format lists the classifier copies are the strip's own.
+    #[test]
+    fn the_copied_lists_are_the_strips() {
+        assert_eq!(crate::node::media_strip::CONTENT_LISTS, [QUICKTIME_FIRST, AFTER_FTYP, SOUND_TRACKS]);
+    }
+
+    fn sha(r: &mut impl Read) -> (String, u64) {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut n = 0u64;
+        loop {
+            let k = r.read(&mut buf).expect("read");
+            if k == 0 {
+                return (hex::encode(h.finalize()), n);
+            }
+            h.update(&buf[..k]);
+            n += k as u64;
+        }
+    }
+
+    const LARGE: u64 = 64 << 20;
+
+    /// Writes `head`, then `hole` zero bytes left sparse, then `tail`.
+    fn sparse_file(path: &Path, head: &[u8], hole: u64, tail: &[u8]) {
+        use std::io::Write;
+        let mut f = std::fs::File::create(path).expect("create");
+        f.write_all(head).unwrap();
+        f.seek(SeekFrom::Start(head.len() as u64 + hole)).unwrap();
+        f.write_all(tail).unwrap();
+        f.set_len(head.len() as u64 + hole + tail.len() as u64).unwrap();
+    }
+
+    /// The large pass over a 64 MiB video holds a few windows, never the file, and
+    /// gives the strip's exact bytes.
+    #[test]
+    fn a_large_video_streams_through_the_strip_in_bounded_memory() {
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        let mp4 = dir.path().join("big.mp4");
+        sparse_file(&mp4, &mp4_with_location_padded(LARGE as u32), LARGE, &[]);
+        let webm = dir.path().join("big.webm");
+        let (head, tail) = webm_with_big_block(LARGE);
+        sparse_file(&webm, &head, LARGE, &tail);
+        for (path, ext) in [(&mp4, "mp4"), (&webm, "webm")] {
+            let ((digest, len), peak) = crate::test_alloc::peak_during(|| {
+                let mut f = std::fs::File::open(path).unwrap();
+                assert_eq!(kind_of_file(&mut f, ext), Ok(Kind::Movie));
+                let clean = large_clean(&mut f, ext).expect("a large video strips");
+                let mut r = clean.into_reader(f);
+                let out = sha(&mut r);
+                r.finish().expect("the source ended where planned");
+                out
+            });
+            assert!(peak < 3 << 20, "{ext}: the strip held {peak} bytes at once");
+            let whole = strip_for_send(ext, std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(len, whole.len() as u64);
+            assert_eq!(digest, sha(&mut Cursor::new(&whole)).0, "{ext}: the strip's bytes");
+            assert!(!holds(&whole, LOCATION));
+        }
+    }
+
+    fn at_rest_root() -> (crate::test_tmp::TestDir, std::sync::MutexGuard<'static, ()>) {
+        let g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        crate::node::at_rest::reset_for_test();
+        crate::node::at_rest::init(&dir.path().join("messages.db").to_string_lossy(), &"3d".repeat(32)).expect("init ring");
+        (dir, g)
+    }
+
+    /// The finished copy is walked again and must have nothing left to strip; a
+    /// copy that still carries metadata or no longer parses is refused.
+    #[test]
+    fn rewalk_refuses_a_copy_with_metadata_left() {
+        let (dir, _g) = at_rest_root();
+        for (k, (ext, raw)) in movies().into_iter().enumerate() {
+            let Ok(clean) = base(&raw) else { continue };
+            let copy = dir.path().join(format!("copy{k}.{ext}"));
+            crate::node::at_rest::write_all(&copy, &clean).unwrap();
+            assert_eq!(rewalk_clean(&copy, ext, Kind::Movie), Ok(true), "{k} ({ext}): a stripped copy walks clean");
+            if clean != raw {
+                crate::node::at_rest::write_all(&copy, &raw).unwrap();
+                assert_eq!(rewalk_clean(&copy, ext, Kind::Movie), Ok(false), "{k} ({ext}): an unstripped copy is caught");
+            }
+        }
+        let broken = dir.path().join("broken.mov");
+        crate::node::at_rest::write_all(&broken, b"not a movie").unwrap();
+        assert_eq!(rewalk_clean(&broken, "mov", Kind::Movie), Err(REFUSED.to_string()));
+        let doc = dir.path().join("notes.pdf");
+        crate::node::at_rest::write_all(&doc, LOCATION).unwrap();
+        assert_eq!(rewalk_clean(&doc, "pdf", Kind::Plain), Ok(true), "other files are not walked");
+        // One changed byte past the plan's reach: a zeroed time put back.
+        let mut stripped = base(&mp4_with_location()).unwrap();
+        let mvhd = stripped.windows(4).position(|w| w == b"mvhd").unwrap() + 8;
+        stripped[mvhd] = 0x55;
+        crate::node::at_rest::write_all(&dir.path().join("t.mp4"), &stripped).unwrap();
+        assert_eq!(rewalk_clean(&dir.path().join("t.mp4"), "mp4", Kind::Movie), Ok(false));
+        // Only a box type left: an empty udta becomes free with nothing to zero.
+        let lit_only = [base(&mp4_with_location()).unwrap(), bx(b"udta", &[])].concat();
+        crate::node::at_rest::write_all(&dir.path().join("u.mp4"), &lit_only).unwrap();
+        assert_eq!(rewalk_clean(&dir.path().join("u.mp4"), "mp4", Kind::Movie), Ok(false));
+        crate::node::at_rest::reset_for_test();
+    }
+
+    /// A source that is not the one planned is an error, never a quiet send.
+    #[test]
+    fn a_source_that_changes_after_the_plan_is_caught() {
+        let raw = mp4_with_location();
+        let plan = plan(&mut Mem(&raw), raw.len() as u64).map_err(Fault::into_reason).unwrap();
+        let mut out = Vec::new();
+        let short = ZeroingReader::new(Cursor::new(raw[..raw.len() - 1].to_vec()), &plan).read_to_end(&mut out);
+        assert_eq!(short.map_err(|e| e.kind()), Err(io::ErrorKind::UnexpectedEof));
+        let mut grown = raw.clone();
+        grown.push(0);
+        let mut z = ZeroingReader::new(Cursor::new(grown), &plan);
+        let mut first = vec![0u8; raw.len()];
+        z.read_exact(&mut first).unwrap();
+        assert_eq!(z.finish().map_err(|e| e.kind()), Err(io::ErrorKind::InvalidData));
+        let mut z = ZeroingReader::new(Cursor::new(raw.clone()), &plan);
+        let mut all = Vec::new();
+        assert_eq!(z.read_to_end(&mut all).unwrap() as u64, plan.out_len());
+        z.finish().expect("the planned source ends where planned");
+        assert_eq!(all, base(&raw).unwrap());
+    }
+
+    /// The n-th place `needle` starts in `hay`.
+    fn nth(hay: &[u8], needle: &[u8], n: usize) -> usize {
+        hay.windows(needle.len()).enumerate().filter(|(_, w)| *w == needle).nth(n).expect("needle").0
+    }
+
+    /// A GPS track whose samples cover boxes walked after it, and an item list
+    /// whose Exif covers its own table: the walk reads them as the in-place strip
+    /// did, already zeroed.
+    #[test]
+    fn edits_are_seen_by_later_reads() {
+        for case in 0..2 {
+            let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isommp41");
+            let build = |at: u32, len: u32| {
+                let mvhd = full(b"mvhd", 0, &[0u8; 96]);
+                let moov = [mvhd, track(2, b"meta", at, len), track(1, b"vide", 0, 4), bx(b"udta", &[]), full(b"meta", 0, LOCATION)];
+                [ftyp.clone(), bx(b"moov", &moov.concat())].concat()
+            };
+            let probe = build(0, 0);
+            let (at, len) = if case == 0 { (nth(&probe, b"mdia", 1) - 4, 8) } else { (nth(&probe, b"udta", 0) - 4, 16) };
+            assert!(agree(&build(at as u32, len)), "case {case} strips");
+        }
+        let mut items = video_with_items(ItemsIn::Udta);
+        let iloc = nth(&items, b"iloc", 0) - 4;
+        let exif = nth(&items, b"\0\0\0\x06Exif", 0);
+        // The Exif item's extent now starts at its own `iloc`, and runs to its old end.
+        let entry = nth(&items[iloc..], &(exif as u32).to_be_bytes(), 0) + iloc;
+        let len = u32::from_be_bytes(items[entry + 4..entry + 8].try_into().unwrap()) as usize + exif - iloc;
+        items[entry..entry + 4].copy_from_slice(&(iloc as u32).to_be_bytes());
+        items[entry + 4..entry + 8].copy_from_slice(&(len as u32).to_be_bytes());
+        agree(&items);
+    }
+
+    /// The walk's own caps refuse a movie the strip cleans, and only there: no list,
+    /// edit set or range set grows past `MAX_HELD`.
+    #[test]
+    fn every_structure_cap_refuses() {
+        let capped = |file: &[u8]| {
+            assert!(base(file).is_ok(), "the strip cleans it");
+            let e = plan(&mut Mem(file), file.len() as u64).map(|_| ()).map_err(Fault::into_reason).unwrap_err();
+            assert!(e.starts_with(CAP), "{e}");
+            assert_eq!(large_clean(&mut Cursor::new(file), "mp4").err(), Some(REFUSED.to_string()));
+        };
+        let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isommp41");
+        let empties = |n: usize| bx(b"udta", &[]).repeat(n);
+        let mvhd = full(b"mvhd", 0, &[0u8; 96]);
+        // One list too long.
+        capped(&[ftyp.clone(), bx(b"moov", &[mvhd.clone(), empties(MAX_HELD + 1)].concat())].concat());
+        // Two lists inside the cap whose edits together pass it.
+        let half = MAX_HELD / 2 + 1;
+        capped(&[ftyp.clone(), empties(half), bx(b"moov", &[mvhd.clone(), empties(half)].concat())].concat());
+        assert!(agree(&[ftyp.clone(), bx(b"moov", &[mvhd.clone(), empties(MAX_HELD / 2 - 2)].concat())].concat()), "inside the cap");
+        // A GPS track of more separate samples than the cap.
+        let n = MAX_HELD as u32 + 1;
+        let mut stco = n.to_be_bytes().to_vec();
+        for k in 0..n {
+            stco.extend_from_slice(&(2 * k).to_be_bytes());
+        }
+        let stsz = full(b"stsz", 0, &[1u32, n].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>());
+        let stsc = full(b"stsc", 0, &[1u32, 1, 1, 1].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>());
+        let trak = meta_trak([stsz, stsc, full(b"stco", 0, &stco)].concat());
+        capped(&[ftyp.clone(), bx(b"moov", &trak), vec![0u8; 2 * n as usize]].concat());
+    }
+
+    /// A long top-level list is walked, never held: past the cap it still strips.
+    #[test]
+    fn a_long_top_level_list_holds_nothing() {
+        let tail = [bx(b"moof", &[]), bx(b"free", &[])].concat().repeat(MAX_HELD);
+        assert!(agree(&[mp4_with_location(), tail.clone()].concat()));
+        assert!(agree(&[fragmented_mp4_with_gps(), tail].concat()));
+    }
+
+    /// A GPS track of millions of separate samples is refused once it lists the
+    /// cap, before its ranges outgrow it.
+    #[test]
+    fn sample_ranges_stop_at_the_cap_before_growing() {
+        let n = 8 * MAX_HELD as u32;
+        let mut stco = n.to_be_bytes().to_vec();
+        for k in 0..n {
+            stco.extend_from_slice(&(2 * k).to_be_bytes());
+        }
+        let stsz = full(b"stsz", 0, &[1u32, n].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>());
+        let stsc = full(b"stsc", 0, &[1u32, 1, 1, 1].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>());
+        let file = [bx(b"ftyp", b"isom\0\0\x02\0isommp41"), bx(b"moov", &meta_trak([stsz, stsc, full(b"stco", 0, &stco)].concat())), vec![0u8; 2 * n as usize]].concat();
+        let (planned, peak) = crate::test_alloc::peak_during(|| plan(&mut Mem(&file), file.len() as u64).is_ok());
+        assert!(!planned, "more separate samples than the cap");
+        assert!(peak < 12 << 20, "held {peak} bytes");
+    }
+
+    /// A plan is refused before it could read the source backwards or past its end.
+    #[test]
+    fn a_plan_that_reads_backwards_or_past_the_end_is_refused() {
+        assert!(StripPlan::new(vec![Piece::Copy(5..6), Piece::Copy(0..1)], 10).is_err());
+        assert!(StripPlan::new(vec![Piece::Copy(0..11)], 10).is_err());
+        assert!(StripPlan::new(vec![Piece::Copy(0..4), Piece::Lit(b"x".to_vec()), Piece::Copy(4..10)], 10).is_ok());
+    }
+
+    /// The walk scans with one buffer that grows only as far as its reads went.
+    #[test]
+    fn a_scan_buffer_grows_only_as_far_as_its_reads() {
+        let bytes = [b"xxxxrdf+xmliinf".as_slice(), &[0u8; 100]].concat();
+        let mut src = Mem(&bytes);
+        let mut d = Doc::new(&mut src, bytes.len() as u64);
+        for _ in 0..3 {
+            assert!(d.holds_ci(0..11, b"RDF+XML").unwrap());
+            assert_eq!(d.count(0..15, b"iinf").unwrap(), 1);
+        }
+        assert!(!d.holds_ci(11..bytes.len() as u64, b"rdf+xml").unwrap());
+        assert!(d.scratch.capacity() <= 2 * FIRST_READ, "scans grew it to {}", d.scratch.capacity());
+        // A count over many reads finds every match once, across read edges.
+        let many = b"iinfx".repeat(10_000);
+        let mut src = Mem(&many);
+        let mut d = Doc::new(&mut src, many.len() as u64);
+        assert_eq!(d.count(0..many.len() as u64, b"iinf").unwrap(), 10_000);
+        assert_eq!(d.count(1..many.len() as u64 - 1, b"iinf").unwrap(), 9_999);
+    }
+
+    /// A source that counts the bytes read from it.
+    struct Counted<S> {
+        src: S,
+        read: u64,
+    }
+
+    impl<S: Read> Read for Counted<S> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.src.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl<S: Seek> Seek for Counted<S> {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.src.seek(to)
+        }
+    }
+
+    /// A GPS track whose size and offset tables lie in different chunks, each
+    /// several windows long: the walk takes turns between them for every sample,
+    /// yet reads the source about once and decrypts each sealed chunk once.
+    #[test]
+    fn a_walk_between_far_tables_reads_each_chunk_once() {
+        let (dir, _g) = at_rest_root();
+        let chunk = crate::node::at_rest::DEFAULT_CHUNK_SIZE as usize;
+        let n: u32 = 65_536;
+        let be = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let stsz = full(b"stsz", 0, &[be(&[0, n]), vec![0u8; 4 * n as usize]].concat());
+        let stsc = full(b"stsc", 0, &be(&[1, 1, 1, 1]));
+        let stco = full(b"stco", 0, &[be(&[n]), vec![0u8; 4 * n as usize]].concat());
+        let mp4 = [bx(b"ftyp", b"isom\0\0\x02\0isommp41"), bx(b"moov", &meta_trak([stsz, bx(b"free", &vec![0u8; chunk]), stsc, stco].concat()))].concat();
+        let len = mp4.len() as u64;
+        let mut plain = Counted { src: Cursor::new(&mp4[..]), read: 0 };
+        let want = plan(&mut Windowed::new(&mut plain, len), len).map_err(Fault::into_reason).expect("strips");
+        assert!(plain.read < 2 * len, "read {} bytes of a {len} byte file", plain.read);
+        assert_eq!(want.apply(mp4.clone()), base(&mp4).unwrap());
+
+        let src = dir.path().join("far.mp4");
+        crate::node::at_rest::write_all(&src, &mp4).unwrap();
+        let mut sealed = crate::node::at_rest::Reader::open(&src).unwrap();
+        let opened = || crate::node::at_rest::READER_CHUNKS_OPENED.with(|n| n.get());
+        let before = opened();
+        let got = plan(&mut Windowed::new(&mut sealed, len), len).map_err(Fault::into_reason).expect("strips");
+        let chunks = mp4.len().div_ceil(chunk) as u64;
+        assert!(opened() - before <= chunks, "decrypted {} chunks of {chunks}", opened() - before);
+        assert_eq!(got.pieces, want.pieces);
+        crate::node::at_rest::reset_for_test();
+    }
+
+    /// Runs `f` on a thread of its own; None when it is still running after `secs`.
+    fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let _ = tx.send(f());
+            })
+            .expect("spawn");
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
+    }
+
+    /// The large pass over a sealed at-rest copy of `raw`: its output, or its error.
+    fn pass_sealed(path: &Path, raw: &[u8], ext: &str) -> Result<Vec<u8>, String> {
+        crate::node::at_rest::write_all(path, raw).unwrap();
+        let mut f = crate::node::at_rest::Reader::open(path)?;
+        let clean = large_clean(&mut f, ext)?;
+        let mut r = clean.into_reader(f);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        r.finish().map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
+    /// Every movie and every other file of the strip's tests, sealed at rest past
+    /// its first chunk, walks through windows over the sealed file to the base
+    /// strip's bytes (or its refusal), and the whole pass sends what
+    /// `strip_for_send` sends, in about one pass each.
+    #[test]
+    fn every_movie_fixture_of_the_strip_streams_from_a_sealed_file() {
+        let (dir, _g) = at_rest_root();
+        let chunk = crate::node::at_rest::DEFAULT_CHUNK_SIZE as usize;
+        let mut cases = movies();
+        let mut late = mp4_with_location_padded(chunk as u32 + 4099);
+        late.resize(late.len() + chunk + 4099, 0);
+        cases.push(("mp4", late));
+        let (head, tail) = webm_with_big_block(chunk as u64 + 77);
+        cases.push(("webm", [head, vec![0u8; chunk + 77], tail].concat()));
+        cases.push(("mp4", [mp4_with_location(), bx(b"free", &vec![0u8; chunk]), bx(b"udta", LOCATION)].concat()));
+        cases.extend(others());
+        let mut movies_cleaned = 0;
+        for (k, (ext, raw)) in cases.into_iter().enumerate() {
+            let path = dir.path().join(format!("in{k}.{ext}"));
+            crate::node::at_rest::write_all(&path, &raw).unwrap();
+            let len = raw.len() as u64;
+            let walked = {
+                let mut f = crate::node::at_rest::Reader::open(&path).unwrap();
+                plan(&mut Windowed::new(&mut f, len), len).map(|p| p.apply(raw.clone())).map_err(Fault::into_reason)
+            };
+            match (base(&raw), walked) {
+                (Ok(w), Ok(g)) => {
+                    assert!(w == g, "case {k} ({ext}) differs");
+                    movies_cleaned += 1;
+                }
+                (Err(_), Err(_)) => {}
+                (w, g) => panic!("case {k} ({ext}): the strip {:?}, the walker {:?}", w.map(|_| ()), g.map(|_| ())),
+            }
+            let t = std::time::Instant::now();
+            let (p, r) = (path.clone(), raw.clone());
+            let got = within(30, move || pass_sealed(&p, &r, ext)).unwrap_or_else(|| panic!("case {k} ({ext}) still running"));
+            match strip_for_send(ext, raw.clone()) {
+                Ok(want) => assert!(got.as_ref() == Ok(&want), "case {k} ({ext}): the pass differs: {:?}", got.err()),
+                Err(_) => assert_eq!(got, Err(REFUSED.to_string()), "case {k} ({ext})"),
+            }
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "case {k} ({ext}) took {:?}", t.elapsed());
+        }
+        assert!(movies_cleaned >= 30);
+        crate::node::at_rest::reset_for_test();
+    }
+
+    /// A GPS track whose size table and offset table sit in different at-rest
+    /// chunks streams in about one pass.
+    #[test]
+    fn gps_tables_stream_from_an_at_rest_file_in_one_pass() {
+        let (dir, _g) = at_rest_root();
+        let n: u32 = 16_384;
+        let be = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let stsz = full(b"stsz", 0, &[be(&[0, n]), vec![0u8; 4 * n as usize]].concat());
+        let gap = bx(b"free", &vec![0u8; crate::node::at_rest::DEFAULT_CHUNK_SIZE as usize]);
+        let stsc = full(b"stsc", 0, &be(&[1, 1, 1, 1]));
+        let stco = full(b"stco", 0, &[be(&[n]), vec![0u8; 4 * n as usize]].concat());
+        let mp4 = [bx(b"ftyp", b"isom\0\0\x02\0isommp41"), bx(b"moov", &[full(b"mvhd", 0, &[0u8; 96]), meta_trak([stsz, gap, stsc, stco].concat())].concat())].concat();
+        let want = strip_for_send("mp4", mp4.clone()).expect("strips");
+        let t = std::time::Instant::now();
+        let path = dir.path().join("gps.mp4");
+        let got = within(30, move || pass_sealed(&path, &mp4, "mp4")).expect("finishes");
+        assert_eq!(got, Ok(want));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "took {:?}", t.elapsed());
+        crate::node::at_rest::reset_for_test();
+    }
+
+    /// HOL-SEC-310 in the walker: a movie's item list naming Exif and XMP in `mdat`
+    /// loses them, wherever the list sits; a list the walk cannot read refuses.
+    #[test]
+    fn a_movies_items_lose_their_exif_and_xmp() {
+        for at in [ItemsIn::Top, ItemsIn::QuickTimeTop, ItemsIn::Moov, ItemsIn::Trak, ItemsIn::Mdia, ItemsIn::GpsTrak, ItemsIn::Udta, ItemsIn::UdtaTop, ItemsIn::Meco] {
+            let file = video_with_items(at);
+            let got = walked(&mut Mem(&file), &file).unwrap_or_else(|e| panic!("{at:?}: {e}"));
+            assert!(!holds(&got, XMP_PACKET) && !holds(&got, b"\0\0\0\x06Exif"), "{at:?}: the items' bytes went");
+        }
+        // An `iinf` no meta box reads: refused.
+        let file = [video_with_items(ItemsIn::Top), bx(b"udta", &bx(b"junk", b"iinf"))].concat();
+        assert!(walked(&mut Mem(&file), &file).is_err());
+        assert!(base(&file).is_err());
+    }
+
+    /// An Insta360 trailer, a top-level clip or Samsung's `sefd` box: the walk
+    /// answers as the strip.
+    #[test]
+    fn the_strips_later_rules_hold_in_the_walk() {
+        let insta = [mp4_with_location(), INSTA360_TRAILER.to_vec()].concat();
+        assert!(walked(&mut Mem(&insta), &insta).is_err() && base(&insta).is_err());
+        let clip = [mp4_with_location(), bx(b"mpvd", &mp4_with_location())].concat();
+        let got = walked(&mut Mem(&clip), &clip).unwrap();
+        assert!(!holds(&got, LOCATION) && got == base(&clip).unwrap());
+        let meco = [mp4_with_location(), bx(b"meco", LOCATION)].concat();
+        assert!(!holds(&walked(&mut Mem(&meco), &meco).unwrap(), LOCATION));
+        let sef = samsung_mp4();
+        assert!(!holds(&walked(&mut Mem(&sef), &sef).unwrap(), SEF_TIME));
+    }
+}

@@ -27,9 +27,9 @@ const LOOP: &str = "127.0.0.1";
 pub(crate) struct TlsMat {
     // The real node's TLS files (module `real`).
     #[cfg_attr(not(unix), allow(dead_code))]
-    cert: std::path::PathBuf,
+    pub(crate) cert: std::path::PathBuf,
     #[cfg_attr(not(unix), allow(dead_code))]
-    key: std::path::PathBuf,
+    pub(crate) key: std::path::PathBuf,
     pem: Vec<u8>,
     server: Arc<rustls::ServerConfig>,
     _dir: TestDir,
@@ -627,6 +627,48 @@ async fn s4r_a_lying_multipart_start_is_refused() {
     }
 }
 
+/// An observer whose owner cancels as soon as the node has seen the first write.
+struct CancelOnWrite(Arc<std::sync::atomic::AtomicBool>);
+
+impl UploadObserver for CancelOnWrite {
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// C4: every internal retry (a 401 `time` re-sign, a 409 `gone` re-PUT) asks the owner
+/// first, so a cancelled upload sends nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s7_retries_ask_cancelled_first() {
+    let t = tls();
+    let lookup = Arc::new(MapLookup::default());
+    let c = client(&t, &lookup, quick());
+    let me = Ident::new(86, 1);
+    let w = writer(&me, 0);
+    let s = seal(2 * CHUNK_PLAIN + 9, 53);
+    let key = SigningKey::from_bytes(&[0x38; 32]);
+    for (status, code) in [("401 Unauthorized", "time"), ("409 Conflict", "gone")] {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let base = evil(key.clone(), &s, Evil::Honest);
+        let f2 = flag.clone();
+        let handler: Handler = Arc::new(move |head: &str| {
+            if head.starts_with("PUT /b/") {
+                f2.store(true, Ordering::SeqCst);
+                let body = serde_json::json!({ "error": code });
+                return Raw::Answer(http(status, &[], body.to_string().as_bytes()));
+            }
+            base(head)
+        });
+        let raw = raw_server(&t, Some(handler)).await;
+        let target = evil_target(&key, raw.port);
+        let r = c.put_single_observed(&target, &w, &s.index, src(&s), Arc::new(CancelOnWrite(flag))).await;
+        assert_eq!(r, Err(HbpError::Local("cancelled".into())), "{code}");
+        let reqs = raw.requests.lock().unwrap().clone();
+        let first = reqs.iter().position(|l| l.starts_with("PUT ")).expect("the first PUT");
+        assert_eq!(reqs.len(), first + 1, "{code}: nothing more reaches the node once cancelled (no retry, no clock ask): {reqs:?}");
+    }
+}
+
 // ── the real node (Unix) ────────────────────────────────────────────────────
 
 #[cfg(unix)]
@@ -1017,5 +1059,110 @@ mod real {
         let started = Instant::now();
         let r = c.put(&target, &writer(&me, 0), &s.index, slow, &mut None).await;
         assert_eq!(r, Ok(Stored::New), "9 pieces at 600 ms each (about 5.4 s, ~1.5 MiB/s), idle 2 s, bulk limit {:?}; took {:?}", to.bulk(s.ct.len() as u64), started.elapsed());
+    }
+
+    /// What a placer-like observer saw, in order.
+    struct Order {
+        ev: Mutex<Vec<String>>,
+        fail_start: bool,
+    }
+
+    impl UploadObserver for Order {
+        fn started<'a>(&'a self, mp: &'a Multipart) -> super::super::ObsFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                // A slow save: any part sent meanwhile would show before "started".
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.ev.lock().unwrap().push(format!("started {}", mp.parts));
+                if self.fail_start { Err("disk".into()) } else { Ok(()) }
+            })
+        }
+        fn part_done(&self, n: u64, _bytes: u64) {
+            self.ev.lock().unwrap().push(format!("part {n}"));
+        }
+        fn sent(&self, _bytes: u64) {
+            let mut ev = self.ev.lock().unwrap();
+            if ev.last().map(String::as_str) != Some("sent") {
+                ev.push("sent".into());
+            }
+        }
+        fn before_body(&self) -> super::super::ObsFuture<'_, ()> {
+            self.ev.lock().unwrap().push("turn".into());
+            Box::pin(async {})
+        }
+        fn between_bodies(&self, bytes: u64) -> super::super::ObsFuture<'_, ()> {
+            self.ev.lock().unwrap().push(format!("gap {bytes}"));
+            Box::pin(async {})
+        }
+    }
+
+    fn open_uploads(n: &TNode) -> usize {
+        let later = n.now.load(Ordering::SeqCst) + 3 * 86_400;
+        n.node.store.lock().unwrap().stale_uploads(later).unwrap().len()
+    }
+
+    /// F12b: the resume point is saved (awaited) before part 0's first byte leaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s7_no_part_goes_before_the_resume_point_is_saved() {
+        let t = tls();
+        let lookup = Arc::new(MapLookup::default());
+        let c = client(&t, &lookup, timeouts());
+        let n = TNode::start(&t, None, |cfg| cfg.quota_bytes = 200 * MIB).await;
+        let me = Ident::new(88, 1);
+        let target = claim(&c, &n, &me).await;
+        let s = seal(33 * CHUNK_PLAIN + 3, 61);
+        let obs = Arc::new(Order { ev: Mutex::new(Vec::new()), fail_start: false });
+        let mut resume = None;
+        let r = c.put_multipart_observed(&target, &writer(&me, 0), &s.index, src(&s), &mut resume, obs.clone()).await;
+        assert_eq!(r, Ok(Stored::New));
+        let ev = obs.ev.lock().unwrap().clone();
+        assert_eq!(ev.first().map(String::as_str), Some("started 3"), "{ev:?}");
+        assert_eq!(ev.iter().filter(|e| e.starts_with("part ")).count(), 3, "{ev:?}");
+    }
+
+    /// REVIEW 3 (D16): every body asks its turn before its request opens, and every body,
+    /// a single PUT's too, ends with the throttle's gap (so one body at a time keeps the
+    /// node's floor and the average comes to the cap).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s7_rev_every_body_asks_its_turn_and_ends_with_its_gap() {
+        let t = tls();
+        let lookup = Arc::new(MapLookup::default());
+        let c = client(&t, &lookup, timeouts());
+        let n = TNode::start(&t, None, |cfg| cfg.quota_bytes = 200 * MIB).await;
+        let me = Ident::new(91, 1);
+        let target = claim(&c, &n, &me).await;
+        let s = seal(33 * CHUNK_PLAIN + 3, 63);
+        let obs = Arc::new(Order { ev: Mutex::new(Vec::new()), fail_start: false });
+        let r = c.put_multipart_observed(&target, &writer(&me, 0), &s.index, src(&s), &mut None, obs.clone()).await;
+        assert_eq!(r, Ok(Stored::New));
+        let ev = obs.ev.lock().unwrap().clone();
+        let parts: Vec<_> = ev.iter().skip(1).collect::<Vec<_>>().chunks(4).map(|c| c.iter().map(|e| e.split(' ').next().unwrap()).collect::<Vec<_>>()).collect();
+        assert_eq!(parts.len(), 3, "{ev:?}");
+        assert!(parts.iter().all(|p| *p == ["turn", "sent", "part", "gap"]), "each part: its turn, its body, its gap: {ev:?}");
+        let one = seal(2 * CHUNK_PLAIN + 7, 64);
+        let obs = Arc::new(Order { ev: Mutex::new(Vec::new()), fail_start: false });
+        let r = c.put_observed(&target, &writer(&me, 0), &one.index, src(&one), &mut None, obs.clone()).await;
+        assert_eq!(r, Ok(Stored::New));
+        let ev = obs.ev.lock().unwrap().clone();
+        assert_eq!(ev, ["turn".to_string(), "sent".into(), format!("gap {}", one.ct.len())], "a single PUT asks its turn and keeps its gap");
+    }
+
+    /// F12b: a resume point that cannot be saved ends the upload on the node at once (its
+    /// reservation goes now, not after six idle hours), and no part is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s7_a_failed_resume_commit_aborts_the_upload() {
+        let t = tls();
+        let lookup = Arc::new(MapLookup::default());
+        let c = client(&t, &lookup, timeouts());
+        let n = TNode::start(&t, None, |cfg| cfg.quota_bytes = 200 * MIB).await;
+        let me = Ident::new(90, 1);
+        let target = claim(&c, &n, &me).await;
+        let s = seal(33 * CHUNK_PLAIN + 3, 62);
+        let obs = Arc::new(Order { ev: Mutex::new(Vec::new()), fail_start: true });
+        let mut resume = None;
+        let r = c.put_multipart_observed(&target, &writer(&me, 0), &s.index, src(&s), &mut resume, obs.clone()).await;
+        assert_eq!(r, Err(HbpError::Local("disk".into())));
+        assert_eq!(resume, None, "nothing kept to resume");
+        assert_eq!(obs.ev.lock().unwrap().clone(), vec!["started 3".to_string()], "no part went");
+        assert_eq!(open_uploads(&n), 0, "the node let the upload go");
     }
 }

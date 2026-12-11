@@ -655,6 +655,9 @@ pub(crate) async fn run_pusher(
             Ok(node_digest) => {
                 tried(&k, revision, now, true);
                 confirmed += 1;
+                if let Some(id) = target.node.node_id() {
+                    super::blob_place::note_roster_pushed(&id);
+                }
                 if let Ok(store) = MessageStore::lease(db_path, db_passphrase) {
                     let _ = store.node_seen_pushed(&target.node.endpoint, &target.node.key, &plan.digest, &plan.removed);
                 }
@@ -715,14 +718,6 @@ fn running() -> &'static Mutex<HashSet<String>> {
     RUNNING.get_or_init(Default::default)
 }
 
-// TODO(S7): NodeHealth sending (design V2 B11), both verdicts from `hbp_client`:
-// owner side, `probe_health` of our node (a fresh status saying it accepts plus HEAD on up
-// to 3 recent blobs placed for that DM, hourly at most); friend side, `usable()` plus a fresh status
-// or a verified chunk within 24 h (one /status per 6 h, only after accepting). Send
-// `HavenMessage::NodeHealth` when a verdict changes and on a 6-hour timer that ignores the
-// UI, only to online devices of the other identity the roster counts (`NoSession::Drop`,
-// never on DM open, N6). The receive gate is `node_offer::take_health`.
-
 /// The event loop's timer: start one pusher pass in the background unless one of this
 /// device's runs, so the loop never waits on a node. Nothing runs without a transport.
 pub(crate) fn tick(
@@ -733,6 +728,8 @@ pub(crate) fn tick(
     db_path: &str,
     db_passphrase: &str,
 ) {
+    // Our own files to our node (S7): the first tick starts this device's placer.
+    super::blob_place::tick(device, local_master, event_tx, db_path, db_passphrase);
     let Some(t) = transport() else { return };
     let me = device.peer_id();
     if idle(&me, super::roster_book::revision(local_master), local_ms()) {

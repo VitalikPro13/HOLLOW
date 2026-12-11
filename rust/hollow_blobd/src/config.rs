@@ -52,7 +52,8 @@ pub struct Config {
     pub public_url: String,
     /// The operator's ceiling. `/admin/config` may lower the working quota, never raise it past this.
     pub quota_bytes: u64,
-    /// Largest PLAINTEXT file the node takes; None = no limit (decision 32).
+    /// Largest file the node takes, judged on its PADDED plaintext length (what the blob seals,
+    /// `blob::padded_len`; both ends compare that, N1); None = no limit (decision 32).
     pub max_file_bytes: Option<u64>,
     pub node_key_file: PathBuf,
     pub budgets: Budgets,

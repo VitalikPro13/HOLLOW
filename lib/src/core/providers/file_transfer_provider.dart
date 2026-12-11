@@ -39,6 +39,11 @@ class FileAvailabilityState {
   static const String node = 'node';
   static const String ownNode = 'own_node';
 
+  /// The node holds nothing YET: the post is young, so its author's upload may
+  /// still be running. Rust probes again on a ladder; past 7 days it is gone.
+  static const String nodePending = 'node_pending';
+  static const String ownNodePending = 'own_node_pending';
+
   /// The node holds nothing for this file.
   static const String nodeGone = 'node_gone';
   static const String ownNodeGone = 'own_node_gone';
@@ -194,6 +199,13 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   @override
   Map<String, FileTransferState> build() => {};
 
+  /// The DM each recent send of ours went to, by message id, so a refusal
+  /// Rust reports later can name the friend. Oldest dropped past 256.
+  final Map<String, String> _sendPeers = {};
+
+  /// The DM peer [messageId] was sent to, if it was one of this session's.
+  String? sendPeerOf(String messageId) => _sendPeers[messageId];
+
   /// Video file extensions handled by the Phase 6.75 video preview path.
   static const _videoExtensions = {'mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'};
 
@@ -215,18 +227,24 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     int memberCount = 0,
     bool isVoice = false,
     String? album,
+    bool viaNode = false,
   }) async {
     final parts = filePath.replaceAll('\\', '/').split('/');
     final fileName = parts.isNotEmpty ? parts.last : 'file';
+    if (peerId != null) {
+      _sendPeers[messageId] = peerId;
+      if (_sendPeers.length > 256) _sendPeers.remove(_sendPeers.keys.first);
+    }
 
-    // The backstop for any caller that skipped the composer's admit step: no
-    // lane carries a file over the limit. A file that cannot be stat'ed fails
-    // below, as before.
+    // The backstop for any caller that skipped the composer's admit step: only
+    // our own storage node carries a file over the limit, for a DM the staging
+    // routes sent there ([viaNode]); Rust judges that route again. A file that
+    // cannot be stat'ed fails below, as before.
     int? size;
     try {
       size = await File(filePath).length();
     } catch (_) {}
-    if (size != null && fileTooLargeToSend(size)) {
+    if (size != null && fileTooLargeToSend(size) && !(viaNode && peerId != null)) {
       throw FriendlyException(fileTooLargeNotice(fileName));
     }
 

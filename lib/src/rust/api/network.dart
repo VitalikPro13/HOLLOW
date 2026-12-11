@@ -2541,6 +2541,27 @@ sealed class NetworkEvent with _$NetworkEvent {
     required PeekEndFfi end,
     required int retryMs,
   }) = NetworkEvent_ChannelPinnedPage;
+
+  /// One of this device's own files moved on its way to our storage node. `state`:
+  /// queued, uploading, waiting, placed, failed or dropped; `why` names the reason.
+  const factory NetworkEvent.filePlacement({
+    required String fileId,
+    required String state,
+    String? why,
+    required BigInt sent,
+    required BigInt total,
+    required bool nodeOnly,
+  }) = NetworkEvent_FilePlacement;
+
+  /// A large send's one pass runs (`done` false; progress at most once a second) or
+  /// ended. Quitting meanwhile loses the send.
+  const factory NetworkEvent.largePass({
+    required String messageId,
+    required String name,
+    required BigInt sent,
+    required BigInt total,
+    required bool done,
+  }) = NetworkEvent_LargePass;
 }
 
 /// A piece of imported shop art and who made it.

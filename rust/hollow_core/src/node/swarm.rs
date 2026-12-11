@@ -985,7 +985,7 @@ async fn run_event_loop(
                     }
                 }
             }
-            swept
+            swept + crate::node::large_send::sweep_orphan_temps_at_boot(&files_dir)
         })
         .await
         .unwrap_or(0);
@@ -2963,7 +2963,8 @@ async fn run_event_loop(
                     cmd @ (NodeCommand::NodeOwnSet { .. }
                     | NodeCommand::NodeOfferAnswer { .. }
                     | NodeCommand::NodeOffersReconcile { .. }
-                    | NodeCommand::NodeOfferResend { .. }) => {
+                    | NodeCommand::NodeOfferResend { .. }
+                    | NodeCommand::NodeHealth(..)) => {
                         super::node_offer_wire::command_step(
                             cmd, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &cmd_tx, &ws_room_peers,
                             &mut pending_messages, &mut key_request_in_flight, &local_peer_str, &device_keypair,
@@ -2983,7 +2984,9 @@ async fn run_event_loop(
                     }
 
                     NodeCommand::SetCallPresence { presence } => {
-                        if call_book.set_own(presence) {
+                        let moved = call_book.set_own(presence);
+                        super::blob_place::note_call(&device_peer_id, call_book.own().is_some());
+                        if moved {
                             let presence = call_book.own().cloned();
                             hollow_log!("[HOLLOW-CALL] This device is now in {:?}", presence.as_ref().map(|p| p.kind.as_str()));
                             super::olm_lane::carry_to_own_siblings(
@@ -3207,12 +3210,12 @@ async fn run_event_loop(
                         let SendFileConvertedPayload {
                             peer_id, server_id, channel_id, message_id, message_text,
                             vthumb, original_name, is_image,
-                            final_data, final_ext, width, height, thumb, voice, album, order_us,
+                            final_data, final_ext, width, height, thumb, voice, album, order_us, large,
                         } = *box_payload;
                         file_handler::finish_send_file(
                             peer_id, server_id, channel_id, message_id, message_text,
                             vthumb, original_name, is_image,
-                            final_data, final_ext, width, height, thumb, voice, album, order_us,
+                            final_data, final_ext, width, height, thumb, voice, album, order_us, large,
                             &event_tx, &server_states, &bundle_keypair, &device_keypair, &pub_key_b64, &local_peer_str,
                             &device_peer_id,
                             &mut olm, &crypto_store, &mut mls,

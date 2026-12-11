@@ -172,3 +172,209 @@ pub fn storage_node_link(friend: String) -> Result<NodeLinkFfi, String> {
         })
     })
 }
+
+// -- Placing our own files on our node (S7) --
+
+/// One file the person staged, as the route asks it.
+pub struct SendRouteAsk {
+    pub name: String,
+    /// The staged file: over the send limit, Rust reads what kind of file it is (a photo,
+    /// raw or sound file past the in-memory clean is refused here, M1).
+    pub path: String,
+    pub size: u64,
+}
+
+/// Where one staged file goes (the one rule, `blob_send::send_route`).
+pub struct SendRouteFfi {
+    /// Our own storage node takes a copy.
+    pub own: bool,
+    /// "direct" | "node" | "refused" (over the send limit and not through our node: not sent).
+    pub friend: String,
+    /// For "refused": over_limit | node_down | node_full | too_big | no_space | no_node |
+    /// declined | not_offered | home_only | too_big_to_clean.
+    pub why: Option<String>,
+    /// For over_limit: the node's file size limit; for too_big_to_clean: the clean's bound.
+    pub limit_bytes: Option<u64>,
+}
+
+/// One of this device's own placement jobs, as a card shows it (no key, no blob id).
+pub struct PlacementFfi {
+    pub file_id: String,
+    /// queued | uploading | waiting | placed | failed | dropped.
+    pub state: String,
+    pub why: Option<String>,
+    pub sent: u64,
+    pub total: u64,
+    pub node_only: bool,
+    /// A node-only post whose friend has since declined our node: they cannot get it.
+    pub friend_declined: bool,
+    /// A node-only post whose friend has not answered our node's offer yet (string 16).
+    pub friend_unanswered: bool,
+}
+
+/// What this device sees of our own node (S8 shows it).
+pub struct OwnNodeHealthFfi {
+    pub answers: bool,
+    pub accepting: bool,
+    pub holds: Option<bool>,
+    pub reachable: bool,
+    pub key_changed: bool,
+    pub at_ms: i64,
+    pub queued: u32,
+    pub uploading: u32,
+    pub waiting: u32,
+    pub failed: u32,
+}
+
+/// What the quit and update guards ask.
+pub struct BusyFfi {
+    /// Large sends still in their one pass: a quit loses them.
+    pub sealing: u32,
+    /// Node-only posts not yet on our node: nobody gets them until they are.
+    pub node_only_copying: u32,
+    /// The conversation of the first such post (a master id; ours for Saved messages).
+    pub first_peer: Option<String>,
+}
+
+fn local_device() -> Result<String, String> {
+    super::network::get_local_device_peer_id().ok_or_else(|| "Node is not running".to_string())
+}
+
+/// Where each staged file to `peer_id` goes. A status older than ten minutes is read
+/// again first (at most five seconds), so the answer is the node's own.
+pub fn storage_node_send_routes(peer_id: String, files: Vec<SendRouteAsk>) -> Result<Vec<SendRouteFfi>, String> {
+    let (me, device) = (local_master()?, local_device()?);
+    let node = with_store(|s| Ok(no::own_node(s, &me)))?;
+    if let Some(addr) = node {
+        let target = node::hbp_client::NodeTarget { addr, own: true };
+        if node::hbp_client::fresh_status_body(&target, node::blob_send::STATUS_FRESH_MS).is_none() {
+            let client = node::hbp_client::shared();
+            get_runtime().block_on(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), client.status(&target)).await;
+            });
+        }
+    }
+    let peer = node::resolver::resolve(&peer_id);
+    // Large passes already running hold what they still have to write.
+    let free = crate::identity::data_dir()
+        .ok()
+        .and_then(|d| node::disk_space::available(&d))
+        .map(|f| f.saturating_sub(node::large_send::others_need(None)));
+    with_store(|s| {
+        Ok(files
+            .into_iter()
+            .map(|f| route_ffi(&node::blob_send::staged_route(s, &me, &device, &peer, std::path::Path::new(&f.path), f.size, free)))
+            .collect())
+    })
+}
+
+fn route_ffi(r: &node::blob_send::Route) -> SendRouteFfi {
+    use node::blob_send::{FriendPath, RefuseWhy};
+    let (friend, why, limit_bytes) = match &r.friend {
+        FriendPath::Direct => ("direct", None, None),
+        FriendPath::Node => ("node", None, None),
+        FriendPath::Refused(w) => {
+            let limit = match w {
+                RefuseWhy::OverLimit(l) => Some(*l),
+                RefuseWhy::TooBigToClean => Some(node::strip_stream::WHOLE_MAX),
+                _ => None,
+            };
+            ("refused", Some(w.as_str().to_owned()), limit)
+        }
+    };
+    SendRouteFfi { own: r.own.is_ok(), friend: friend.to_owned(), why, limit_bytes }
+}
+
+/// Try a failed or waiting placement of ours again now.
+#[frb(sync)]
+pub fn storage_node_retry_placement(file_id: String) -> Result<bool, String> {
+    let device = local_device()?;
+    let moved = with_store(|s| Ok(s.placement_rearm(&device, &file_id, false)))?;
+    if moved {
+        node::blob_place::queued(&device);
+    }
+    Ok(moved)
+}
+
+/// This device's own placement jobs for `file_ids` (another device's rows show nothing).
+#[frb(sync)]
+pub fn storage_node_placements(file_ids: Vec<String>) -> Result<Vec<PlacementFfi>, String> {
+    let (me, device) = (local_master()?, local_device()?);
+    with_store(|s| {
+        Ok(s.placements_shown(&device, &file_ids)
+            .into_iter()
+            .map(|r| {
+                let park = node::blob_place::park_of(&device, &r.node_id).filter(|_| r.state == node::blob_place::QUEUED);
+                let (state, why) = match park {
+                    Some(p) => (node::blob_place::WAITING.to_owned(), Some(p.why.to_owned())),
+                    None => (r.state.clone(), r.why.clone()),
+                };
+                let answer = if r.node_only { node::blob_send::friend_answer_of(s, &me, &r.fid) } else { None };
+                PlacementFfi {
+                    file_id: r.fid,
+                    state,
+                    why,
+                    sent: r.sent,
+                    total: r.size,
+                    node_only: r.node_only,
+                    friend_declined: answer == Some(node::blob_send::Answer::Declined),
+                    friend_unanswered: answer == Some(node::blob_send::Answer::Unanswered),
+                }
+            })
+            .collect())
+    })
+}
+
+
+/// Our own node as this device sees it, and its queue.
+#[frb(sync)]
+pub fn storage_node_own_health() -> Result<Option<OwnNodeHealthFfi>, String> {
+    let (me, device) = (local_master()?, local_device()?);
+    with_store(|s| {
+        let Some(addr) = no::own_node(s, &me) else { return Ok(None) };
+        let target = node::hbp_client::NodeTarget { addr, own: true };
+        let h = node::hbp_client::health(&target).unwrap_or_default();
+        let rows = s.placements_open(&device);
+        let count = |st: &str| rows.iter().filter(|r| r.kind == "place" && r.state == st).count() as u32;
+        let failed = s.placements_failed_count(&device);
+        Ok(Some(OwnNodeHealthFfi {
+            answers: h.answers,
+            accepting: h.accepting,
+            holds: h.holds,
+            reachable: h.reachable,
+            key_changed: node::hbp_client::key_changed(&target),
+            at_ms: h.at_ms,
+            queued: count(node::blob_place::QUEUED),
+            uploading: count(node::blob_place::UPLOADING),
+            waiting: count(node::blob_place::WAITING),
+            failed,
+        }))
+    })
+}
+
+/// How many downloaded files Clear downloads left in place because our node still needs
+/// them, in one conversation (`context_type` + `context_id`) or everywhere.
+#[frb(sync)]
+pub fn storage_node_kept_files(context_type: Option<String>, context_id: Option<String>) -> Result<u32, String> {
+    let context = context_type.as_deref().zip(context_id.as_deref());
+    with_store(|s| s.files_kept_for_node(context))
+}
+
+/// Whether quitting or restarting now would cost a send (Q5).
+#[frb(sync)]
+pub fn storage_node_busy() -> Result<BusyFfi, String> {
+    let device = local_device()?;
+    with_store(|s| {
+        let open: Vec<_> = s.placements_open(&device).into_iter().filter(|r| r.kind == "place" && r.node_only).collect();
+        let first_peer = open.first().and_then(|r| s.get_file_metadata(&r.fid).ok().flatten()).map(|f| node::resolver::resolve(&f.context_id));
+        Ok(BusyFfi { sealing: node::large_send::sealing() as u32, node_only_copying: open.len() as u32, first_peer })
+    })
+}
+
+/// One stats sample of this device's live calls (every two seconds while in a call):
+/// summed outgoing bitrate, the lowest available outgoing bitrate, the worst loss and rtt.
+/// Only slows our uploads to our own node; never touches the call.
+#[frb(sync)]
+pub fn storage_node_call_load(out_bps: u64, avail_out_bps: Option<u64>, loss_out: Option<f64>, rtt_ms: Option<u32>) {
+    node::blob_place::note_call_load(node::blob_pace::CallLoad { out_bps, avail_out_bps, loss_out, rtt_ms });
+}

@@ -389,6 +389,9 @@ pub(crate) fn command_step<'a>(
                     };
                     let mut outs = if signs { reconcile(&store, device, local_master, db_path, db_passphrase) } else { Vec::new() };
                     let now = super::types::now_ms();
+                    if why == NodeReconcile::Timer && signs {
+                        health_tick(cmd_tx, device_peer_id, local_master, db_path, db_passphrase, now);
+                    }
                     let (answers, ask) = defaults_due(&store, device, local_master, db_path, db_passphrase, now);
                     outs.extend(answers);
                     outs.extend(reanswers_after_fetch(&store, now));
@@ -404,6 +407,12 @@ pub(crate) fn command_step<'a>(
                     .and_then(|store| resend_for(&store, &friend, now))
                     .filter(|_| no::throttle_daily(&format!("resend:{friend}"), now));
                 (Ok(out.into_iter().collect()), None, Vec::new())
+            }
+            NodeCommand::NodeHealth(send) => {
+                if let Ok(store) = lease() {
+                    send_health(ws_cmd_tx, room_peers, &store, local_master, &send);
+                }
+                return;
             }
             _ => return,
         };
@@ -425,6 +434,48 @@ pub(crate) fn command_step<'a>(
             let _ = event_tx.send(NetworkEvent::NodeOfferReceived { owner }).await;
         }
     })
+}
+
+/// The leading device's hourly look at our own node (D11): probed off the loop, and the
+/// verdict comes back as `NodeHealth` when it changed or six hours passed.
+fn health_tick(cmd_tx: &CmdTx, device: &str, local_master: &str, db_path: &str, db_passphrase: &str, now_ms: i64) {
+    if !super::blob_place::health_due(device, now_ms) {
+        return;
+    }
+    let (cmd_tx, device, master, p, q) =
+        (cmd_tx.clone(), device.to_owned(), local_master.to_owned(), db_path.to_owned(), db_passphrase.to_owned());
+    tokio::spawn(async move {
+        let Some(send) = super::blob_place::probe_health(&device, &master, &p, &q).await else { return };
+        if super::blob_place::health_send_due(&device, &send, super::types::now_ms()) {
+            let _ = cmd_tx.send(super::types::NodeCommand::NodeHealth(Box::new(send))).await;
+        }
+    });
+}
+
+/// The friends an owner health note reaches: granted, and their answer to our live offer
+/// for this very node is an accept (a decline or no answer learns nothing of our node).
+pub(crate) fn health_audience(store: &MessageStore, local_master: &str, node_id: &str) -> Vec<String> {
+    no::grantees(store, local_master)
+        .into_iter()
+        .filter(|f| {
+            let Some(row) = store.node_out_get(f) else { return false };
+            let names = row.offer().and_then(|o| o.node).and_then(|n| n.node_id()).as_deref() == Some(node_id);
+            names && no::current_choice(&row).is_some_and(|c| c.accept && no::counted_for(store, f, &c.by))
+        })
+        .collect()
+}
+
+/// Send our owner verdict to the online devices of each accepted friend the roster counts;
+/// a device with no session drops it (never queued, never on a DM open).
+fn send_health(ws_cmd_tx: &WsCmdTx, room_peers: &RoomPeers, store: &MessageStore, local_master: &str, send: &super::blob_place::HealthSend) {
+    let note = no::NodeHealthNote { node_id: send.node_id.clone(), side: "owner".into(), ok: send.ok };
+    let Some(json) = carried(&HavenMessage::NodeHealth { note: Box::new(note) }) else { return };
+    for friend in health_audience(store, local_master, &send.node_id) {
+        let online = super::crypto_handler::online_devices_for(room_peers, &friend);
+        for device in no::endpoint_audience(store, &friend, online) {
+            olm_lane::carry_json(ws_cmd_tx, &device, None, json.clone(), NoSession::Drop);
+        }
+    }
 }
 
 /// At start: offers the push fetch kept while the app was closed are answered now.

@@ -16,7 +16,7 @@ use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use base64::Engine;
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
@@ -54,6 +54,7 @@ pub fn router(node: Shared) -> Router {
     Router::new()
         .route("/b/{name}", get(get_blob).head(get_blob).put(put_blob).delete(delete_blob))
         .route("/m/{name}", post(start_multipart))
+        .route("/m/{name}/{upload}", delete(abort_multipart))
         .route("/m/{name}/{upload}/{part}", put(put_part).post(finish_multipart))
         .route("/status", get(status))
         .route("/admin/claim", post(admin_claim))
@@ -937,6 +938,36 @@ async fn finish_multipart(
             node.stats.stored.fetch_add(1, Ordering::Relaxed);
             json(StatusCode::CREATED, serde_json::json!({ "stored": true }))
         }
+        Err(e) => store_err(&e),
+    }
+}
+
+/// DELETE /m/<id>/<upload>: the device that opened a multipart upload gives it up, and
+/// its reservation (space and the daily budget it held) goes at once instead of after
+/// the idle abort. Another device's upload, or an unknown one, is 404.
+async fn abort_multipart(
+    State(node): State<Shared>,
+    Path((name, upload)): Path<(String, String)>,
+    ctx: Ctx,
+    headers: HeaderMap,
+) -> Response {
+    let (Ok(id), Some(upload)) = (parse_id(&name), parse_upload(&upload)) else {
+        return err(StatusCode::NOT_FOUND, "not_found");
+    };
+    match content_length(&headers) {
+        Ok(None) | Ok(Some(0)) => {}
+        Ok(Some(_)) => return err(StatusCode::BAD_REQUEST, "body"),
+        Err(r) => return r,
+    }
+    let who = match authorize(&node, &ctx, &headers, "DELETE", 0).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Err(r) = own_upload(&node, upload, id, who.key).await {
+        return r;
+    }
+    match db(&node, move |s| s.release(&upload)).await {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "aborted": true })),
         Err(e) => store_err(&e),
     }
 }

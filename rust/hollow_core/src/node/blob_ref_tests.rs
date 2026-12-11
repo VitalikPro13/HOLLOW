@@ -555,6 +555,8 @@ fn s5_serve_for_hands_a_ref_only_to_the_rows_own_partner() {
     ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![] }, t), t);
     let granted = crate::node::node_offer::grantees(s, &me);
     assert!(granted.contains(&p1.master()) && granted.contains(&p2.master()), "premise: both partners are granted");
+    // R-SN-27: the partner gets the ref only where the live send would (our node offered).
+    live_offer(s, &w, &p1.master());
     // Our post to p1, its card filed under p1 (as sent) or under our own id (a sibling echo's).
     for (mid, filed_under) in [("ab".repeat(16), p1.master()), ("cd".repeat(16), me.clone())] {
         let (r, _) = sealed_ref(mid.as_bytes());
@@ -913,4 +915,55 @@ fn s5_a_gap_page_carries_the_ref_for_the_device_that_asked() {
     let card = card.expect("premise: the gap page serves the row");
     assert_eq!(card.fid, fid);
     assert_eq!(card.blob.as_deref(), Some(&r), "a gap page packed for no device");
+}
+
+
+/// REVIEW (S7 code review): R-SN-27 says the ref reaches a friend's devices only when the
+/// route delivers through our node, and that `ref_targets` and the route never disagree.
+/// DM catch-up (`serve_for`) still hands the ref to any GRANTED partner: one with no live
+/// offer, one who declined.
+#[test]
+fn s7_rev_sync_serves_the_partner_a_ref_only_when_the_route_does() {
+    use crate::node::node_offer::{ingest_own, sign_own, OwnBody};
+    let _g = crate::node::node_offer::tests::guard();
+    let p1 = crate::node::node_offer::tests::Ident::new(10, 1);
+    let w = identity_world(&[&p1]);
+    let (s, me) = (&w.store, w.me.master());
+    let t = crate::node::node_offer::tests::now();
+    ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![] }, t), t);
+    crate::node::resolver::update(&p1.dev(0), &p1.master());
+    let mid = "ab".repeat(16);
+    let (r, _) = sealed_ref(mid.as_bytes());
+    let fid = format!("{mid}{mid}");
+    s.insert_file_metadata(&fid, "a.bin", "bin", "x", r.size, 0, false, None, None, Some(&mid), "dm", &p1.master(), &me, true, 1, None, None, None)
+        .unwrap();
+    assert!(s.set_own_file_blob(&fid, &serde_json::to_string(&r).unwrap(), "aa", b"idx").unwrap());
+    s.insert(&p1.master(), "[file:x]", true, 2, Some("sig"), Some("pk"), Some(&mid), None, Some(&fid), Some(2_000), None, RowV4::new(Some(&r.pin().unwrap()), None))
+        .unwrap();
+    let msg = s.get_dm_messages_since(&p1.master(), 0, 100).unwrap().into_iter().find(|m| m.message_id.as_deref() == Some(&mid)).unwrap();
+    let file = s.get_file_metadata(&fid).unwrap().unwrap();
+    let live = crate::node::blob_send::ref_targets(s, &me, &p1.master(), &vec![p1.dev(0)]).contains(&p1.dev(0));
+    assert!(!live, "premise: a grant alone is no offer, so the live send gives no ref");
+    assert_eq!(serve_for(s, &me, &file, &msg, &p1.dev(0)).is_some(), live, "catch-up hands the ref the live send withheld");
+    // Offered: both hand it; a decline ends both.
+    let offer = live_offer(s, &w, &p1.master());
+    assert!(serve_for(s, &me, &file, &msg, &p1.dev(0)).is_some(), "an offered partner gets the ref by catch-up too");
+    assert!(serve_for(s, &me, &file, &msg, &w.me.dev(1)).is_some(), "our own device still does");
+    let no = crate::node::node_offer::tests::now() + 5;
+    let decline = crate::node::node_offer::sign_choice(&p1.d[0], &p1.master(), &me, &offer, false, no);
+    crate::node::node_offer::ingest_choice(s, &me, &p1.dev(0), &decline, no);
+    assert!(serve_for(s, &me, &file, &msg, &p1.dev(0)).is_none(), "a partner who declined gets nothing by catch-up");
+}
+
+/// Our own public node, offered to `friend` (the live route's "Node").
+fn live_offer(s: &MessageStore, w: &crate::node::node_offer::tests::World, friend: &str) -> crate::node::node_offer::NodeOfferStmt {
+    use crate::node::node_offer::{self as no, tests as off, OwnBody};
+    let (me, node) = (w.me.master(), off::addr(1));
+    if no::own_node(s, &me).is_none() {
+        let own = no::sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: node.endpoint.clone(), key: node.key.clone(), removed: false }, off::now());
+        assert!(matches!(no::ingest_own(s, &me, &w.me.dev(0), &own, off::now()), no::Ingested::Stored { .. }));
+    }
+    let offer = no::sign_offer(&w.me.d[0], &me, friend, off::now(), Some(node));
+    no::record_sent_offer(s, &offer);
+    offer
 }

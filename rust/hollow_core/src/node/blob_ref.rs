@@ -238,8 +238,8 @@ pub(crate) fn node_backed(blob: &Option<Box<BlobRef>>, sid: Option<&str>, size: 
 }
 
 /// Whether `fid`'s card is node-only, so only a node fetch may fill it: a DM card over the send
-/// limit with no Share that landed because a ref named it (recorded where it landed, never
-/// inferred from the size: a Share card synced without its share ref stays pullable).
+/// limit that landed because a ref named it (recorded where it landed, never inferred from
+/// the size).
 pub(crate) fn node_only(store: &crate::storage::MessageStore, fid: &str) -> bool {
     store.file_node_only(fid, super::file_transfer::DEFAULT_MAX_FILE_SIZE)
 }
@@ -458,9 +458,10 @@ pub(crate) fn strip_blob(store: &crate::storage::MessageStore, fid: &str, why: &
 // -- Serve side --
 
 /// The ref a DM sync item may carry to `target_device`, `None` unless every rule holds: the card
-/// is the row's own DM file (its mid, its author), the ref still binds, and the
-/// target is a counted device of ours, or (when we are the author) a counted device of the DM
-/// partner we grant our node to. The same rule a receiver applies to the supplier.
+/// is the row's own DM file (its mid, its author), the ref still binds, and the target is a
+/// counted device of ours, or (when we are the author) a device of the DM partner that the live
+/// send would hand the ref to (`blob_send::ref_targets`: our node is offered to them and
+/// taken). The same rule a receiver applies to the supplier.
 pub(crate) fn serve_for(
     store: &crate::storage::MessageStore,
     local_master: &str,
@@ -483,9 +484,11 @@ pub(crate) fn serve_for(
     let audience_ok = if target == local_master {
         true
     } else {
+        // Catch-up never hands out what the live send withheld (R-SN-27).
+        let device = target_device.to_string();
         author == local_master
             && target == msg.peer_id
-            && super::node_offer::grantees(store, local_master).contains(&target)
+            && super::blob_send::ref_targets(store, local_master, &msg.peer_id, [&device]).contains(&device)
     };
     if !audience_ok || super::node_offer::endpoint_audience(store, &target, [target_device.to_string()]).is_empty() {
         return None;

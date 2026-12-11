@@ -307,7 +307,7 @@ fn resolve(target: &str, token: &str) -> Option<PathBuf> {
 /// A storage-node partial or a transfer temp, which the path route never serves: a partial
 /// only through its fill stream (verified chunks, revocation honoured), a temp not at all.
 /// Only these exact shapes: any other dot-named file is a user's file and plays.
-fn in_flight_name(name: &str) -> bool {
+pub(crate) fn in_flight_name(name: &str) -> bool {
     const TEMPS: [&str; 4] = [".stream_send_", ".stream_shard_", ".ws_recv_", ".send_"];
     super::blob_fill::is_partial_name(name) || (TEMPS.iter().any(|t| name.starts_with(t)) && name.ends_with(".tmp"))
 }

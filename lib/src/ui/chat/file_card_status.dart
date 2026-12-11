@@ -1,3 +1,4 @@
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 
@@ -89,6 +90,10 @@ const String kFileCardOwnNodeChangedCaption =
     'Your storage node has a new key. Check it in Settings.';
 String fileCardNodeOfferCaption(String name) =>
     "This file is on $name's storage node. To download it, accept their storage offer.";
+String fileCardNodePendingCaption(String name) =>
+    "Not on $name's storage node yet. Hollow will try again.";
+const String kFileCardOwnNodePendingCaption =
+    'Not on your storage node yet. Hollow will try again.';
 const String kFileCardBrokenCaption =
     "This file is damaged, so Hollow won't download it";
 const String kFileCardNoSpaceCaption =
@@ -167,6 +172,16 @@ FileCardStatus fileCardStatus({
         return const FileCardStatus(
           control: FileCardControl.none,
           caption: kFileCardOwnNodeGoneCaption,
+        );
+      case FileAvailabilityState.nodePending:
+        return FileCardStatus(
+          control: FileCardControl.none,
+          caption: fileCardNodePendingCaption(nameOf(peer)),
+        );
+      case FileAvailabilityState.ownNodePending:
+        return const FileCardStatus(
+          control: FileCardControl.none,
+          caption: kFileCardOwnNodePendingCaption,
         );
       case FileAvailabilityState.nodeWaiting:
         return FileCardStatus(
@@ -282,6 +297,8 @@ FileBarAction fileBarAction({
         case FileAvailabilityState.ownNodeWaiting:
           return FileBarAction.stopWaiting;
         case FileAvailabilityState.gone:
+        case FileAvailabilityState.nodePending:
+        case FileAvailabilityState.ownNodePending:
         case FileAvailabilityState.nodeGone:
         case FileAvailabilityState.ownNodeGone:
           return FileBarAction.tryAgain;
@@ -310,4 +327,158 @@ String fileBarActionLabel(FileBarAction action,
       FileBarAction.tryAgain => 'Try again',
       FileBarAction.stopWaiting => 'Stop waiting for this file',
       FileBarAction.none => '',
+    };
+
+
+// Our own post on its way to our storage node (S7). Only this device's rows
+// reach here: the device that sent a post is the one that uploads it.
+
+const String kOwnPlacementCopying = 'Copying to your storage node';
+const String kOwnPlacementCopyingNodeOnly =
+    "Copying to your storage node. Keep Hollow open until it's done.";
+const String kOwnPlacementPlaced = 'On your storage node';
+const String kOwnPlacementUnreachable =
+    "Your storage node isn't answering. Hollow will try again.";
+const String kOwnPlacementFull =
+    'Your storage node has no room right now. Hollow will try again.';
+const String kOwnPlacementDaily =
+    "Your storage node's daily upload limit is used up. Hollow will try again tomorrow.";
+const String kOwnPlacementTooBig = 'This file is too big for your storage node';
+const String kOwnPlacementRefused =
+    "Your storage node doesn't accept uploads from this device";
+const String kOwnPlacementFailed =
+    "Hollow couldn't copy this file to your storage node";
+/// A node-only post on our node whose friend has not accepted our node yet.
+String ownPlacementUnansweredCaption(String name) =>
+    'On your storage node. $name gets this file once they accept your offer.';
+
+String ownPlacementDeclinedCaption(String name) =>
+    "$name doesn't use your storage node, so they can't get this file";
+
+/// What the line under our own post offers.
+enum OwnPlacementAction {
+  none,
+
+  /// Re-arm the upload (`storage_node_retry_placement`).
+  tryAgain,
+}
+
+/// The line under our own post: what its copy on our storage node is doing.
+class OwnPlacementStatus {
+  final String caption;
+  final OwnPlacementAction action;
+
+  /// 0..1 while bytes move, else null.
+  final double? progress;
+
+  /// The quiet, settled state (placed): drawn in the faded tier.
+  final bool settled;
+
+  const OwnPlacementStatus({
+    required this.caption,
+    this.action = OwnPlacementAction.none,
+    this.progress,
+    this.settled = false,
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      other is OwnPlacementStatus &&
+      other.caption == caption &&
+      other.action == action &&
+      other.progress == progress &&
+      other.settled == settled;
+
+  @override
+  int get hashCode =>
+      Object.hash(caption, action, progress, settled);
+
+  @override
+  String toString() =>
+      'OwnPlacementStatus($caption, $action, $progress)';
+}
+
+/// The line for one placement row of OUR post, null when nothing shows (a
+/// dropped row of a post the friend got anyway, an unknown state). [friendName]
+/// names the DM's other side for
+/// the declined wording. Rust's state strings: queued | uploading | waiting |
+/// placed | failed | dropped; `why` names the reason.
+OwnPlacementStatus? ownPlacementStatus({
+  required String state,
+  String? why,
+  required BigInt sent,
+  required BigInt total,
+  required bool nodeOnly,
+  bool friendDeclined = false,
+  bool friendUnanswered = false,
+  required String Function() friendName,
+}) {
+  // A node-only post whose friend turned our node down reaches nobody,
+  // wherever the upload stands; the caption says so, and nothing else can.
+  if (nodeOnly && friendDeclined) {
+    return OwnPlacementStatus(
+        caption: ownPlacementDeclinedCaption(friendName()));
+  }
+  // A dropped job (our node changed or went) never resumes: a node-only post
+  // then reaches nobody, and the caption says so.
+  if (state == 'dropped') {
+    return nodeOnly
+        ? const OwnPlacementStatus(caption: kOwnPlacementFailed)
+        : null;
+  }
+  if (why == 'key_changed') {
+    return const OwnPlacementStatus(caption: kFileCardOwnNodeChangedCaption);
+  }
+  final copying = nodeOnly ? kOwnPlacementCopyingNodeOnly : kOwnPlacementCopying;
+  switch (state) {
+    case 'queued':
+      return OwnPlacementStatus(caption: copying);
+    case 'uploading':
+      final progress = total > BigInt.zero
+          ? (sent.toDouble() / total.toDouble()).clamp(0.0, 1.0)
+          : null;
+      return OwnPlacementStatus(caption: copying, progress: progress);
+    case 'placed':
+      if (nodeOnly && friendUnanswered) {
+        return OwnPlacementStatus(
+            caption: ownPlacementUnansweredCaption(friendName()));
+      }
+      return const OwnPlacementStatus(
+          caption: kOwnPlacementPlaced, settled: true);
+    case 'waiting':
+      return switch (why) {
+        'unreachable' =>
+          const OwnPlacementStatus(caption: kOwnPlacementUnreachable),
+        'full' => const OwnPlacementStatus(caption: kOwnPlacementFull),
+        'daily' => const OwnPlacementStatus(caption: kOwnPlacementDaily),
+        'refused' => const OwnPlacementStatus(caption: kOwnPlacementRefused),
+        // Parked for a reason this build does not name: still on its way.
+        _ => OwnPlacementStatus(caption: copying),
+      };
+    case 'failed':
+      return switch (why) {
+        'too_big' => const OwnPlacementStatus(caption: kOwnPlacementTooBig),
+        'refused' => const OwnPlacementStatus(caption: kOwnPlacementRefused),
+        _ => const OwnPlacementStatus(
+            caption: kOwnPlacementFailed, action: OwnPlacementAction.tryAgain),
+      };
+  }
+  return null;
+}
+
+/// The toast for a send our large path refused, by Rust's `FileFailed` code;
+/// null for any other error. [friendName] names the DM's other side.
+String? storageNodeSendFailureToast(String error, String Function() friendName) =>
+    switch (error) {
+      'storage_node:route_changed' =>
+        "Your storage node can't take this file right now, so it wasn't sent.",
+      'storage_node:route_changed_friend' =>
+        "${friendName()} can't get this file from your storage node right now, "
+            "so it wasn't sent.",
+      'storage_node:no_space' => 'Not enough free space to send this file.',
+      'storage_node:source_changed' =>
+        "This file changed while Hollow was reading it, so it wasn't sent.",
+      'storage_node:too_big_to_clean' =>
+        "This file wasn't sent. ${tooBigToCleanReason()}",
+      _ => null,
     };

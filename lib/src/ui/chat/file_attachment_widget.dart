@@ -12,6 +12,7 @@ import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/ui/chat/own_placement_line.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
@@ -70,6 +71,18 @@ class FileAttachmentWidget extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final body = _buildBody(context, ref);
+    // Our own post says where its storage node copy stands; an album cell has
+    // no room for a line of its own.
+    if (!isMine || tileSize != null || attachment.isExpired) return body;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [body, OwnPlacementLine(attachment: attachment)],
+    );
+  }
+
+  Widget _buildBody(BuildContext context, WidgetRef ref) {
     final hollow = HollowTheme.of(context);
 
     final transfer = ref.watch(

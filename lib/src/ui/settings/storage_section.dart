@@ -355,6 +355,7 @@ Future<void> _confirmAndClear(
   required String title,
   required String message,
   required Future<int> Function() run,
+  int Function()? kept,
 }) async {
   var freed = 0;
   final ok = await showHollowConfirm(
@@ -366,12 +367,19 @@ Future<void> _confirmAndClear(
     onConfirm: () async => freed = await run(),
   );
   if (!ok || !context.mounted) return;
-  if (freed > 0) {
-    HollowToast.show(context, 'Freed ${formatBytes(freed)}',
-        type: HollowToastType.success);
-  } else {
-    HollowToast.show(context, 'Nothing was cleared');
-  }
+  HollowToast.show(context, clearResultToast(freed, kept?.call() ?? 0),
+      type: freed > 0 ? HollowToastType.success : HollowToastType.info);
+}
+
+/// What a clear of downloaded files says: what it freed, and what it kept
+/// because the copy to our storage node is not done yet.
+String clearResultToast(int freed, int kept) {
+  final freedLine = freed > 0 ? 'Freed ${formatBytes(freed)}' : null;
+  if (kept <= 0) return freedLine ?? 'Nothing was cleared';
+  final keptLine = kept == 1
+      ? 'Kept 1 file that is still being copied to your storage node.'
+      : 'Kept $kept files that are still being copied to your storage node.';
+  return freedLine == null ? keptLine : '$freedLine. $keptLine';
 }
 
 /// "1,234", for counts people read.
@@ -469,6 +477,7 @@ class _CleanupButton extends ConsumerWidget {
                             'Messages stay, and files can be downloaded again '
                             'from anyone who still has them.',
                         run: actions.clearAllFileBytes,
+                        kept: actions.keptForNode,
                       ),
                     ),
                     HollowMenuItem(
@@ -598,6 +607,9 @@ class _ContextRow extends ConsumerWidget {
                       run: () => ref
                           .read(storageActionsProvider)
                           .clearContext(usage.contextType, usage.contextId),
+                      kept: () => ref.read(storageActionsProvider).keptForNode(
+                          contextType: usage.contextType,
+                          contextId: usage.contextId),
                     ),
                   ),
                 ],

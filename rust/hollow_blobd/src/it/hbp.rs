@@ -657,3 +657,65 @@ async fn an_empty_file_is_one_tag_sized_chunk() {
     assert_eq!(n.get(&format!("/b/{}", b.id), &[]).await.body, b.body);
     n.stop().await;
 }
+
+async fn abort_mp(n: &TestNode, dev: &NativeKeypair, pass: &str, b: &Blob, up: &str) -> Resp {
+    let path = format!("/m/{}/{up}", b.id);
+    let h = n.signed(dev, pass, "DELETE", &path, 0);
+    n.req("DELETE", &path, &h, b"").await
+}
+
+/// S7 (F7, F12b): a device that gives up a multipart upload gets its reservation back at
+/// once, so the next upload is not refused for the abandoned one's space or slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s7_a_multipart_abort_releases_its_reservation_and_slot() {
+    let mut cfg = config("mpabort");
+    cfg.quota_bytes = 128 * MIB;
+    let n = TestNode::start(cfg).await;
+    let dev = device(1);
+    let pass = n.pass(&dev);
+    let b = blob_of_plain(40 * MIB + 3, 80);
+    let up = start_mp(&n, &dev, &pass, &b).await.json()["upload"].as_str().unwrap().to_string();
+    assert_eq!(put_part(&n, &dev, &pass, &b, &up, 0, part(&b, 0)).await.status, 200);
+    n.fresh_status();
+    assert!(status_numbers(&n.get("/status", &[]).await).1 > 0, "reserved while open");
+    let r = abort_mp(&n, &dev, &pass, &b, &up).await;
+    assert_eq!((r.status, r.json()["aborted"].as_bool()), (200, Some(true)));
+    n.fresh_status();
+    assert_eq!(status_numbers(&n.get("/status", &[]).await), (0, 0, 0), "nothing reserved after the abort");
+    assert_eq!(tmp_files(&n), 0, "its temp files went");
+    let r = put_part(&n, &dev, &pass, &b, &up, 1, part(&b, 1)).await;
+    assert_eq!((r.status, r.error().as_str()), (404, "no_upload"), "an aborted upload takes no part");
+    let r = abort_mp(&n, &dev, &pass, &b, &up).await;
+    assert_eq!((r.status, r.error().as_str()), (404, "no_upload"), "unknown after the abort");
+    // A fresh upload of the same blob starts and completes.
+    let up2 = start_mp(&n, &dev, &pass, &b).await.json()["upload"].as_str().unwrap().to_string();
+    for i in 0..3 {
+        assert_eq!(put_part(&n, &dev, &pass, &b, &up2, i, part(&b, i)).await.status, 200);
+    }
+    assert_eq!(done(&n, &dev, &pass, &b, &up2).await.status, 201);
+    n.stop().await;
+}
+
+/// S7: only the device that opened a multipart upload may abort it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s7_only_its_opener_aborts_an_upload() {
+    let mut cfg = config("mpabort2");
+    cfg.quota_bytes = 128 * MIB;
+    let n = TestNode::start(cfg).await;
+    let (dev, other) = (device(1), device(2));
+    let pass = n.pass(&dev);
+    let b = blob_of_plain(40 * MIB + 3, 81);
+    let up = start_mp(&n, &dev, &pass, &b).await.json()["upload"].as_str().unwrap().to_string();
+    let r = abort_mp(&n, &other, &n.pass(&other), &b, &up).await;
+    assert_eq!((r.status, r.error().as_str()), (404, "no_upload"));
+    n.fresh_status();
+    assert!(status_numbers(&n.get("/status", &[]).await).1 > 0, "the opener's reservation stays");
+    let wrong_blob = blob_of_plain(10, 82);
+    let r = abort_mp(&n, &dev, &pass, &wrong_blob, &up).await;
+    assert_eq!((r.status, r.error().as_str()), (404, "no_upload"), "the upload is named with its own blob");
+    for i in 0..3 {
+        assert_eq!(put_part(&n, &dev, &pass, &b, &up, i, part(&b, i)).await.status, 200);
+    }
+    assert_eq!(done(&n, &dev, &pass, &b, &up).await.status, 201, "the opener's upload goes on untouched");
+    n.stop().await;
+}

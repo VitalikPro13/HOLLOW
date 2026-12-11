@@ -112,6 +112,9 @@ pub(crate) enum NodeLeg {
     Running,
     Failed { tries: u32, due: Instant, no_space: bool },
     Gone,
+    /// A 404 on a young post (S7, D10): the author's upload may not have finished. Retried
+    /// with one probe per (author, node) at a time ([`pending_due`]); a tap re-arms it.
+    Pending,
     /// The node answers with another key; `generation` is the author's offer generation then.
     Changed { generation: u64 },
     /// The ref was stripped for good.
@@ -134,12 +137,98 @@ pub(crate) struct NodeAsk {
     pub(crate) tries: u32,
     /// The generation of the fill now Running (`blob_fill::start_fill`).
     pub(crate) fill_gen: u64,
+    /// Local ms until which a 404 reads as "not there yet" (0: never).
+    pub(crate) young_until: i64,
 }
 
 impl Default for NodeAsk {
     fn default() -> Self {
-        NodeAsk { leg: NodeLeg::Off, node_only: false, explicit: false, own: false, waits_slot: false, fill: None, tries: 0, fill_gen: 0 }
+        NodeAsk { leg: NodeLeg::Off, node_only: false, explicit: false, own: false, waits_slot: false, fill: None, tries: 0, fill_gen: 0, young_until: 0 }
     }
+}
+
+/// How long a post is young: its author's upload may still be under way (D10).
+pub(crate) const YOUNG_MS: i64 = 7 * 86_400_000;
+/// The steps between probes of a node a young post was not on yet; then hourly.
+const PENDING_STEPS_MIN: [u64; 5] = [1, 5, 15, 30, 60];
+
+/// When `young_until` ends: the earlier of the card's first store and the signed post
+/// time (clamped to now), so a sender's time can only shorten the wait and an old post
+/// stored today reads gone at once (F8).
+pub(crate) fn young_until(created_at: i64, post_ms: Option<i64>, now_ms: i64) -> i64 {
+    let first = created_at_ms(created_at).min(post_ms.unwrap_or(i64::MAX).min(now_ms));
+    first.saturating_add(YOUNG_MS)
+}
+
+/// Per author: (step, next probe due; `None` while a probe runs).
+type PendingBook = std::sync::Mutex<HashMap<String, (usize, Option<Instant>)>>;
+
+fn pending_book() -> &'static PendingBook {
+    static B: std::sync::OnceLock<PendingBook> = std::sync::OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+fn step_wait(step: usize) -> Duration {
+    Duration::from_secs(60 * PENDING_STEPS_MIN[step.min(PENDING_STEPS_MIN.len() - 1)])
+}
+
+/// A young post's node said 404: the author's next probe is the next step (one at a time).
+fn note_pending(author: &str) {
+    let mut b = pending_book().lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    match b.get(author).copied() {
+        Some((_, Some(_))) => {}
+        Some((step, None)) => {
+            b.insert(author.to_owned(), (step + 1, Some(now + step_wait(step + 1))));
+        }
+        None => {
+            b.insert(author.to_owned(), (0, Some(now + step_wait(0))));
+        }
+    }
+}
+
+/// The probe of `author`'s node ended some other way: the next one waits the same step.
+fn pending_probe_ended(author: &str) {
+    let mut b = pending_book().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((step, due)) = b.get_mut(author)
+        && due.is_none()
+    {
+        *due = Some(Instant::now() + step_wait(*step));
+    }
+}
+
+/// The asks whose author's probe is due: ONE per author (its oldest), marked running.
+fn pending_due(pending: &HashMap<String, PendingFileAsk>, now: Instant) -> Vec<String> {
+    let mut b = pending_book().lock().unwrap_or_else(|p| p.into_inner());
+    b.retain(|author, _| pending.values().any(|a| a.sender == *author && a.node.leg == NodeLeg::Pending));
+    let mut out = Vec::new();
+    for (author, entry) in b.iter_mut() {
+        if entry.1.is_none_or(|d| d > now) {
+            continue;
+        }
+        let oldest = pending
+            .iter()
+            .filter(|(_, a)| a.sender == *author && a.node.leg == NodeLeg::Pending)
+            .min_by_key(|(_, a)| a.first_asked_at)
+            .map(|(f, _)| f.clone());
+        if let Some(f) = oldest {
+            entry.1 = None;
+            out.push(f);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn pending_due_now_for_test(author: &str) {
+    if let Some(e) = pending_book().lock().unwrap_or_else(|p| p.into_inner()).get_mut(author) {
+        e.1 = Some(Instant::now() - Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn forget_pending_for_test() {
+    pending_book().lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
 /// What `handle_request_file` read about a pull's node leg, in its one store lease.
@@ -151,6 +240,8 @@ pub(crate) struct NodePull {
     pub(crate) explicit: bool,
     pub(crate) own: bool,
     pub(crate) fill: super::blob_fill::FillCtx,
+    /// See [`NodeAsk::young_until`].
+    pub(crate) young_until: i64,
 }
 
 enum NodeStep {
@@ -247,6 +338,9 @@ impl PendingFileAsk {
             NodeLeg::Gone if self.node.node_only => pick("own_node_gone", "node_gone"),
             NodeLeg::Gone if !self.negatives.is_empty() => pick("own_node_gone", "node_gone"),
             NodeLeg::Gone => Some("gone"),
+            // A card peers can still fill reads as the peers say while nobody denied it.
+            NodeLeg::Pending if self.node.node_only || !self.negatives.is_empty() => pick("own_node_pending", "node_pending"),
+            NodeLeg::Pending => Some("gone"),
             NodeLeg::Failed { no_space: true, .. } => Some("no_space"),
             NodeLeg::Failed { tries, .. } if *tries >= super::blob_fill::MAX_TRIES => {
                 pick("own_node_unreachable", "node_unreachable")
@@ -636,6 +730,7 @@ fn new_node(pull: &NodePull) -> NodeAsk {
         fill: Some(pull.fill.clone()),
         tries: 0,
         fill_gen: 0,
+        young_until: pull.young_until,
     }
 }
 
@@ -647,12 +742,13 @@ fn refresh_node(n: &mut NodeAsk, pull: &NodePull) {
     n.node_only |= pull.node_only;
     n.own = pull.own;
     n.fill = Some(pull.fill.clone());
+    n.young_until = pull.young_until;
     if !pull.leg {
         return;
     }
     let restart = match n.leg {
         NodeLeg::Off => true,
-        NodeLeg::Failed { .. } | NodeLeg::Gone | NodeLeg::NoPlan(_) | NodeLeg::Changed { .. } => pull.explicit,
+        NodeLeg::Failed { .. } | NodeLeg::Gone | NodeLeg::Pending | NodeLeg::NoPlan(_) | NodeLeg::Changed { .. } => pull.explicit,
         NodeLeg::Ready | NodeLeg::Queued | NodeLeg::Running | NodeLeg::Dead => false,
     };
     if restart {
@@ -940,6 +1036,13 @@ pub(crate) async fn retry_stale_asks(
         })
         .map(|(f, _)| f.clone())
         .collect();
+    let mut due = due;
+    for f in pending_due(pending, now) {
+        if let Some(a) = pending.get_mut(&f) {
+            a.node.leg = NodeLeg::Ready;
+        }
+        due.push(f);
+    }
     for file_id in sweep_order(pending, due) {
         advance(
             ws_cmd_tx,
@@ -1087,6 +1190,10 @@ pub(crate) async fn node_fill_ended(
             Outcome::Complete | Outcome::DoneElsewhere | Outcome::NoPlan(NoPlan::DoneAlready) => retire = true,
             Outcome::Cancelled | Outcome::Stopped => n.leg = NodeLeg::NoPlan(None),
             Outcome::Ref | Outcome::NoPlan(NoPlan::Dead) => n.leg = NodeLeg::Dead,
+            Outcome::Gone if super::types::now_ms() < n.young_until => {
+                n.leg = NodeLeg::Pending;
+                note_pending(&ask.sender);
+            }
             Outcome::Gone => n.leg = NodeLeg::Gone,
             Outcome::Changed | Outcome::NoPlan(NoPlan::Changed) => {
                 n.leg = NodeLeg::Changed { generation: super::blob_fill::node_gen(&ask.sender) };
@@ -1111,9 +1218,29 @@ pub(crate) async fn node_fill_ended(
             Outcome::NoPlan(_) => n.leg = NodeLeg::NoPlan(None),
         }
     }
+    let author = pending.get(file_id).map(|a| a.sender.clone());
+    if let Some(author) = author.as_deref().filter(|_| !matches!(outcome, Outcome::Gone)) {
+        pending_probe_ended(author);
+    }
+    let mut rearmed = Vec::new();
     if retire {
+        // The node has it now: every young ask of that author goes again at once.
+        if let Some(author) = pending.get(file_id).map(|a| a.sender.clone()) {
+            pending_book().lock().unwrap_or_else(|p| p.into_inner()).remove(&author);
+            for (f, a) in pending.iter_mut().filter(|(f, a)| *f != file_id && a.sender == author && a.node.leg == NodeLeg::Pending) {
+                a.node.leg = NodeLeg::Ready;
+                rearmed.push(f.clone());
+            }
+        }
         pending.remove(file_id);
         requested_file_receipts.remove(file_id);
+    }
+    for f in rearmed {
+        advance(
+            ws_cmd_tx, ws_room_peers, server_states, event_tx, pending, requested_file_receipts,
+            declined_file_ids, &f, None, local_master, local_device, true,
+        )
+        .await;
     }
     // The freed slot goes to the best queued leg: played, then tapped, then oldest.
     let next = pending
@@ -1161,5 +1288,40 @@ mod tests {
         dispatch_one(&ws_cmd_tx, &event_tx, &mut pending, &mut receipts, &mut declined, "fid", "alice-dev", "room").await;
         assert!(!declined.contains("fid") && receipts.contains_key("fid"), "the retry left the push declined");
         assert!(declined.take_lifted("fid", "alice-dev"), "the retry forgot that the declined push's bytes were still owed");
+    }
+}
+
+#[cfg(test)]
+mod s7_pending_tests {
+    use super::*;
+
+    fn young(author: &str, at: Instant) -> PendingFileAsk {
+        PendingFileAsk {
+            context: FileAskContext::Dm { peer: author.to_owned() },
+            sender: author.to_owned(),
+            asked: HashSet::new(),
+            in_flight: None,
+            negatives: Vec::new(),
+            first_asked_at: at,
+            last_asked_at: Since::At(at),
+            node: NodeAsk { leg: NodeLeg::Pending, node_only: true, explicit: true, ..NodeAsk::default() },
+            tapped: false,
+        }
+    }
+
+    /// A second young post's 404 while its author's probe already waits never brings that
+    /// probe forward: one schedule per author, whatever the number of posts.
+    #[test]
+    fn s7_a_second_404_never_brings_a_waiting_probe_forward() {
+        let author = "s7-pending-author";
+        forget_pending_for_test();
+        let now = Instant::now();
+        let pending: HashMap<String, PendingFileAsk> =
+            [("a".repeat(64), young(author, now)), ("b".repeat(64), young(author, now))].into_iter().collect();
+        note_pending(author);
+        note_pending(author);
+        assert!(pending_due(&pending, Instant::now()).is_empty(), "the first step's wait still holds");
+        assert_eq!(pending_due(&pending, Instant::now() + step_wait(0) + Duration::from_secs(1)).len(), 1, "then one probe");
+        forget_pending_for_test();
     }
 }

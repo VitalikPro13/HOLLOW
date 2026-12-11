@@ -46,6 +46,10 @@ import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/storage_placement_provider.dart';
+import 'package:hollow/src/core/services/keep_alive_controller.dart';
+import 'package:hollow/src/ui/chat/file_card_status.dart'
+    show storageNodeSendFailureToast;
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
@@ -1492,7 +1496,51 @@ class EventStreamNotifier extends Notifier<bool> {
           ref.read(fileTransferProvider.notifier).markDeclined(fileId);
         } else {
           ref.read(fileTransferProvider.notifier).onFileFailed(fileId, error);
+          // Our large path refused a send (S7): it was not sent, so say why.
+          final toast = storageNodeSendFailureToast(error, () {
+            final peer =
+                ref.read(fileTransferProvider.notifier).sendPeerOf(fileId);
+            return peer == null
+                ? 'Your friend'
+                : displayNameFor(ref.read(profileProvider), peer);
+          });
+          if (toast != null) {
+            showEventToast(toast,
+                kind: 'storage_node_send', type: HollowToastType.error);
+          }
         }
+
+      // One of our posts on its way to our storage node (S7).
+      case NetworkEvent_FilePlacement(
+            :final fileId, :final state, :final why, :final sent,
+            :final total, :final nodeOnly):
+        ref.read(ownPlacementsProvider.notifier).onEvent(
+              fileId: fileId,
+              state: state,
+              why: why,
+              sent: sent,
+              total: total,
+              nodeOnly: nodeOnly,
+            );
+        if (nodeOnly) {
+          final name = ref.read(fileTransferProvider)[fileId]?.fileName;
+          KeepAliveController.instance.onNodeOnlyPlacement(
+              fileId: fileId,
+              fileName: name ?? '',
+              state: state,
+              sent: sent,
+              total: total);
+        }
+
+      case NetworkEvent_LargePass(
+            :final messageId, :final name, :final sent, :final total,
+            :final done):
+        KeepAliveController.instance.onLargePassEvent(
+            messageId: messageId,
+            name: name,
+            sent: sent,
+            total: total,
+            done: done);
 
       // Honest file card states: why the bytes are not here yet, so the card can
       // say it instead of offering a button that would do nothing.

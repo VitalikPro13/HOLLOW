@@ -737,6 +737,13 @@ pub(crate) enum NetworkEvent {
     /// The media budget took these files' bytes (at most 64 per event); their cards
     /// now read "removed from this device", and a tap fetches them again.
     MediaEvicted { file_ids: Vec<String> },
+    // -- Storage node placement (S7, `blob_place`) --
+    /// One of this device's own files moved on its way to our storage node: a state change,
+    /// or progress at most once a second. `why` is the fixed vocabulary of `blob_place`.
+    FilePlacement { file_id: String, state: String, why: Option<String>, sent: u64, total: u64, node_only: bool },
+    /// A large send's one pass (`large_send`) runs (`done` false; progress at most once a
+    /// second) or ended: quitting meanwhile loses the send, so a phone holds the app up.
+    LargePass { message_id: String, name: String, sent: u64, total: u64, done: bool },
 }
 
 pub(crate) struct SendFilePayload {
@@ -759,7 +766,8 @@ pub(crate) struct SendFilePayload {
     /// Album grouping id, already shape-checked at the FFI boundary.
     pub album: Option<String>,
     /// Fired once the node has read `file_path` (or never will); dropped unfired
-    /// with the command when the node stops (`file_handler::send_file_after_read`).
+    /// with the command when the node stops, or at once when a large pass reads the
+    /// file later (`file_handler::send_file_after_read`).
     pub read: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -785,6 +793,8 @@ pub(crate) struct SendFileConvertedPayload {
     pub album: Option<String>,
     /// Send stamp reserved before the conversion hop.
     pub order_us: i64,
+    /// S7: a large send's one pass finished (`large_send`); `final_data` is empty.
+    pub large: Option<Box<super::large_send::LargeSealed>>,
 }
 
 /// Internal re-entry payload: erasure coding and the local shard writes ran off
@@ -1682,6 +1692,10 @@ pub(crate) enum NodeCommand {
     MediaBudgetChanged,
     /// A media budget pass ended; never crosses FFI.
     MediaBudgetPassed { outcome: Box<super::media_budget::PassOutcome> },
+    // -- Storage node health (S7, D11) --
+    /// The leading device's verdict on our node, to send to every granted friend who
+    /// accepted it; built off the loop, never crosses FFI.
+    NodeHealth(Box<super::blob_place::HealthSend>),
 }
 
 impl NodeCommand {
@@ -1880,6 +1894,7 @@ impl NodeCommand {
             Self::ForgetFileAsks { .. } => "ForgetFileAsks",
             Self::MediaBudgetChanged => "MediaBudgetChanged",
             Self::MediaBudgetPassed { .. } => "MediaBudgetPassed",
+            Self::NodeHealth(..) => "NodeHealth",
         }
     }
 }

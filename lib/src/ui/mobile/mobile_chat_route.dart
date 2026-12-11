@@ -1193,6 +1193,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                 // a dedicated flag (auto-download gate exemption, issue #41).
                 isVoice: item.name == _kVoiceMessageName,
                 album: albumId,
+                viaNode: item.viaNode,
               );
         if (!read) unread++;
       },
@@ -1237,6 +1238,10 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
             StagedAttachment(path: f.path!, name: f.name, sizeBytes: f.size),
       ],
       mediaOnly: _channelMediaOnly,
+      dmPeerId: widget.isDm ? widget.peerId : null,
+      friendName: widget.isDm && widget.peerId != null
+          ? displayNameFor(ref.read(profileProvider), widget.peerId!)
+          : '',
     );
     if (!mounted || accepted.isEmpty) return;
     setState(() => _staged = appendStaged(_staged, accepted));
@@ -2986,7 +2991,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       if (attachment.diskPath != null) {
         _saveFile(attachment);
       } else {
-        _requestFileFromPeer(attachment, senderId);
+        _requestFileFromPeer(
+            attachment, widget.isDm ? widget.peerId ?? senderId : senderId);
       }
     };
   }

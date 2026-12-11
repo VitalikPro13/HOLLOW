@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ask_node`, `local_master`, `set_own`, `with_store`
+// These functions are ignored because they are not marked as `pub`: `ask_node`, `local_device`, `local_master`, `route_ffi`, `set_own`, `with_store`
 
 OwnNodeFfi? storageNodeOwn() =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeOwn();
@@ -59,6 +59,88 @@ Future<void> storageNodeAnswerOffer({
 
 NodeLinkFfi storageNodeLink({required String friend}) =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeLink(friend: friend);
+
+/// Where each staged file to `peer_id` goes. A status older than ten minutes is read
+/// again first (at most five seconds), so the answer is the node's own.
+Future<List<SendRouteFfi>> storageNodeSendRoutes({
+  required String peerId,
+  required List<SendRouteAsk> files,
+}) => RustLib.instance.api.crateApiStorageNodeStorageNodeSendRoutes(
+  peerId: peerId,
+  files: files,
+);
+
+/// Try a failed or waiting placement of ours again now.
+bool storageNodeRetryPlacement({required String fileId}) => RustLib.instance.api
+    .crateApiStorageNodeStorageNodeRetryPlacement(fileId: fileId);
+
+/// This device's own placement jobs for `file_ids` (another device's rows show nothing).
+List<PlacementFfi> storageNodePlacements({required List<String> fileIds}) =>
+    RustLib.instance.api.crateApiStorageNodeStorageNodePlacements(
+      fileIds: fileIds,
+    );
+
+/// Our own node as this device sees it, and its queue.
+OwnNodeHealthFfi? storageNodeOwnHealth() =>
+    RustLib.instance.api.crateApiStorageNodeStorageNodeOwnHealth();
+
+/// How many downloaded files Clear downloads left in place because our node still needs
+/// them, in one conversation (`context_type` + `context_id`) or everywhere.
+int storageNodeKeptFiles({String? contextType, String? contextId}) =>
+    RustLib.instance.api.crateApiStorageNodeStorageNodeKeptFiles(
+      contextType: contextType,
+      contextId: contextId,
+    );
+
+/// Whether quitting or restarting now would cost a send (Q5).
+BusyFfi storageNodeBusy() =>
+    RustLib.instance.api.crateApiStorageNodeStorageNodeBusy();
+
+/// One stats sample of this device's live calls (every two seconds while in a call):
+/// summed outgoing bitrate, the lowest available outgoing bitrate, the worst loss and rtt.
+/// Only slows our uploads to our own node; never touches the call.
+void storageNodeCallLoad({
+  required BigInt outBps,
+  BigInt? availOutBps,
+  double? lossOut,
+  int? rttMs,
+}) => RustLib.instance.api.crateApiStorageNodeStorageNodeCallLoad(
+  outBps: outBps,
+  availOutBps: availOutBps,
+  lossOut: lossOut,
+  rttMs: rttMs,
+);
+
+/// What the quit and update guards ask.
+class BusyFfi {
+  /// Large sends still in their one pass: a quit loses them.
+  final int sealing;
+
+  /// Node-only posts not yet on our node: nobody gets them until they are.
+  final int nodeOnlyCopying;
+
+  /// The conversation of the first such post (a master id; ours for Saved messages).
+  final String? firstPeer;
+
+  const BusyFfi({
+    required this.sealing,
+    required this.nodeOnlyCopying,
+    this.firstPeer,
+  });
+
+  @override
+  int get hashCode =>
+      sealing.hashCode ^ nodeOnlyCopying.hashCode ^ firstPeer.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BusyFfi &&
+          runtimeType == other.runtimeType &&
+          sealing == other.sealing &&
+          nodeOnlyCopying == other.nodeOnlyCopying &&
+          firstPeer == other.firstPeer;
+}
 
 class IncomingOfferFfi {
   final String owner;
@@ -174,4 +256,179 @@ class OwnNodeFfi {
           runtimeType == other.runtimeType &&
           endpoint == other.endpoint &&
           nodeId == other.nodeId;
+}
+
+/// What this device sees of our own node (S8 shows it).
+class OwnNodeHealthFfi {
+  final bool answers;
+  final bool accepting;
+  final bool? holds;
+  final bool reachable;
+  final bool keyChanged;
+  final PlatformInt64 atMs;
+  final int queued;
+  final int uploading;
+  final int waiting;
+  final int failed;
+
+  const OwnNodeHealthFfi({
+    required this.answers,
+    required this.accepting,
+    this.holds,
+    required this.reachable,
+    required this.keyChanged,
+    required this.atMs,
+    required this.queued,
+    required this.uploading,
+    required this.waiting,
+    required this.failed,
+  });
+
+  @override
+  int get hashCode =>
+      answers.hashCode ^
+      accepting.hashCode ^
+      holds.hashCode ^
+      reachable.hashCode ^
+      keyChanged.hashCode ^
+      atMs.hashCode ^
+      queued.hashCode ^
+      uploading.hashCode ^
+      waiting.hashCode ^
+      failed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is OwnNodeHealthFfi &&
+          runtimeType == other.runtimeType &&
+          answers == other.answers &&
+          accepting == other.accepting &&
+          holds == other.holds &&
+          reachable == other.reachable &&
+          keyChanged == other.keyChanged &&
+          atMs == other.atMs &&
+          queued == other.queued &&
+          uploading == other.uploading &&
+          waiting == other.waiting &&
+          failed == other.failed;
+}
+
+/// One of this device's own placement jobs, as a card shows it (no key, no blob id).
+class PlacementFfi {
+  final String fileId;
+
+  /// queued | uploading | waiting | placed | failed | dropped.
+  final String state;
+  final String? why;
+  final BigInt sent;
+  final BigInt total;
+  final bool nodeOnly;
+
+  /// A node-only post whose friend has since declined our node: they cannot get it.
+  final bool friendDeclined;
+
+  /// A node-only post whose friend has not answered our node's offer yet (string 16).
+  final bool friendUnanswered;
+
+  const PlacementFfi({
+    required this.fileId,
+    required this.state,
+    this.why,
+    required this.sent,
+    required this.total,
+    required this.nodeOnly,
+    required this.friendDeclined,
+    required this.friendUnanswered,
+  });
+
+  @override
+  int get hashCode =>
+      fileId.hashCode ^
+      state.hashCode ^
+      why.hashCode ^
+      sent.hashCode ^
+      total.hashCode ^
+      nodeOnly.hashCode ^
+      friendDeclined.hashCode ^
+      friendUnanswered.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PlacementFfi &&
+          runtimeType == other.runtimeType &&
+          fileId == other.fileId &&
+          state == other.state &&
+          why == other.why &&
+          sent == other.sent &&
+          total == other.total &&
+          nodeOnly == other.nodeOnly &&
+          friendDeclined == other.friendDeclined &&
+          friendUnanswered == other.friendUnanswered;
+}
+
+/// One file the person staged, as the route asks it.
+class SendRouteAsk {
+  final String name;
+
+  /// The staged file: over the send limit, Rust reads what kind of file it is (a photo,
+  /// raw or sound file past the in-memory clean is refused here, M1).
+  final String path;
+  final BigInt size;
+
+  const SendRouteAsk({
+    required this.name,
+    required this.path,
+    required this.size,
+  });
+
+  @override
+  int get hashCode => name.hashCode ^ path.hashCode ^ size.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SendRouteAsk &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          path == other.path &&
+          size == other.size;
+}
+
+/// Where one staged file goes (the one rule, `blob_send::send_route`).
+class SendRouteFfi {
+  /// Our own storage node takes a copy.
+  final bool own;
+
+  /// "direct" | "node" | "refused" (over the send limit and not through our node: not sent).
+  final String friend;
+
+  /// For "refused": over_limit | node_down | node_full | too_big | no_space | no_node |
+  /// declined | not_offered | home_only | too_big_to_clean.
+  final String? why;
+
+  /// For over_limit: the node's file size limit; for too_big_to_clean: the clean's bound.
+  final BigInt? limitBytes;
+
+  const SendRouteFfi({
+    required this.own,
+    required this.friend,
+    this.why,
+    this.limitBytes,
+  });
+
+  @override
+  int get hashCode =>
+      own.hashCode ^ friend.hashCode ^ why.hashCode ^ limitBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SendRouteFfi &&
+          runtimeType == other.runtimeType &&
+          own == other.own &&
+          friend == other.friend &&
+          why == other.why &&
+          limitBytes == other.limitBytes;
 }

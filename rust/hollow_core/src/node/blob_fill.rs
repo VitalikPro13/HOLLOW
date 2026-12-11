@@ -105,6 +105,12 @@ pub(crate) fn verdict(f: &ReadFailure) -> Outcome {
 
 const NO_SPACE: &str = "no_space";
 
+/// Whether a partial's write failed for want of disk space: the at-rest writer names it in its
+/// own words, any other source in the OS's (unix ENOSPC, Windows ERROR_DISK_FULL).
+fn disk_full(e: &str) -> bool {
+    super::at_rest::is_disk_full(e) || e.contains("No space") || e.contains("os error 28") || e.contains("os error 112")
+}
+
 /// Whether a pull may start a node leg (R-SN-22): a tap always; a sweep only for a file the
 /// auto-download setting would take anyway (the same name, extension and size voice test the
 /// Dart sweep applies).
@@ -591,7 +597,8 @@ fn open_partial(p: &Plan) -> Result<(super::at_rest::Writer, Vec<bool>), Outcome
     if !space_ok(&p.partial, cipher_len(p.size)) {
         return Err(Outcome::NoSpace);
     }
-    let w = super::at_rest::Writer::create(&p.partial, CHUNK_PLAIN as u32, p.size).map_err(|_| Outcome::Local)?;
+    let w = super::at_rest::Writer::create(&p.partial, CHUNK_PLAIN as u32, p.size)
+        .map_err(|e| if disk_full(&e) { Outcome::NoSpace } else { Outcome::Local })?;
     with(|b| b.partials.insert(p.partial.clone()));
     let chunks = p.size.div_ceil(CHUNK_PLAIN) as usize;
     Ok((w, vec![false; chunks]))
@@ -855,13 +862,10 @@ async fn run(ctx: &FillCtx, fid: &str, cancel: &AtomicBool) -> Outcome {
                         break;
                     }
                     let rest = buf.split_off(want);
-                    off_worker(|| w.write_chunk(at, &buf)).map_err(|e| {
-                        if e.contains("No space") || e.contains("os error 28") || e.contains("os error 112") {
-                            NO_SPACE.to_string()
-                        } else {
-                            e
-                        }
-                    })?;
+                    let wrote = off_worker(|| w.write_chunk(at, &buf));
+                    #[cfg(test)]
+                    let wrote = injected_write_failure(at).map_or(wrote, Err);
+                    wrote.map_err(|e| if disk_full(&e) { NO_SPACE.to_string() } else { e })?;
                     // Verified and written: playable now, not when the rest of the window lands.
                     if let Some(s) = &shown {
                         s.set_present(at);
@@ -1142,6 +1146,24 @@ pub(crate) fn partial_usage() -> (u64, u32) {
 /// Whether a files/ name is a storage-node partial (Storage Manager, LRU cap).
 pub(crate) fn is_partial_name(name: &str) -> bool {
     name.starts_with(PART_PREFIX)
+}
+
+/// Test seam: the partial's write of chunk `index` fails as `kind` would (a full disk).
+#[cfg(test)]
+pub(crate) fn fail_fill_write_for_test(at: Option<(u32, std::io::ErrorKind)>) {
+    *fill_write_failure().lock().unwrap_or_else(|p| p.into_inner()) = at;
+}
+
+#[cfg(test)]
+fn fill_write_failure() -> &'static Mutex<Option<(u32, std::io::ErrorKind)>> {
+    static F: OnceLock<Mutex<Option<(u32, std::io::ErrorKind)>>> = OnceLock::new();
+    F.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+fn injected_write_failure(index: u32) -> Option<String> {
+    let at = *fill_write_failure().lock().unwrap_or_else(|p| p.into_inner());
+    at.filter(|(i, _)| *i == index).map(|(_, kind)| super::at_rest::write_error("Failed to write chunk", std::io::Error::from(kind)))
 }
 
 #[cfg(test)]
