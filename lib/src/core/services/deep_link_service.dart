@@ -26,6 +26,14 @@ import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/ui/shop/redeem_code_dialog.dart';
 
+/// The OS link as Hollow parses it. The dev flavor registers `hollow-dev://`
+/// so it never steals links from an installed release; its links read as
+/// `hollow://`. A release build never registers that scheme, so the OS never
+/// hands it one.
+@visibleForTesting
+Uri hollowLinkFromOs(Uri uri) =>
+    uri.scheme == 'hollow-dev' ? uri.replace(scheme: 'hollow') : uri;
+
 /// Receives hollow:// deep links from the OS (browser clicks, other apps) on
 /// every platform via app_links, and routes them into the same flows the
 /// in-chat link cards use. Links arriving before the shell is mounted, from a
@@ -61,9 +69,12 @@ class DeepLinkService {
     try {
       // uriLinkStream emits the initial cold-start link as well as links
       // delivered while running.
-      _sub = AppLinks().uriLinkStream.listen(_onUri, onError: (Object e) {
-        debugPrint('[HOLLOW] deep link stream error: $e');
-      });
+      _sub = AppLinks().uriLinkStream.listen(
+        _onUri,
+        onError: (Object e) {
+          debugPrint('[HOLLOW] deep link stream error: $e');
+        },
+      );
     } catch (e) {
       debugPrint('[HOLLOW] deep link init failed: $e');
     }
@@ -115,14 +126,17 @@ class DeepLinkService {
     if (uri != null) _onUri(uri);
   }
 
-  void _onUri(Uri uri) {
+  void _onUri(Uri osUri) {
+    final uri = hollowLinkFromOs(osUri);
     if (!_shellReady || hollowNavigatorKey.currentState == null) {
       _pending.add(uri);
       return;
     }
-    unawaited(_handle(uri).catchError((Object e) {
-      debugPrint('[HOLLOW] deep link handling failed: $e');
-    }));
+    unawaited(
+      _handle(uri).catchError((Object e) {
+        debugPrint('[HOLLOW] deep link handling failed: $e');
+      }),
+    );
   }
 
   Future<void> _handle(Uri uri) async {
@@ -175,7 +189,9 @@ class DeepLinkService {
     if (container != null &&
         container.read(ageGateProvider.notifier).hides(link.id)) {
       await showAgeRestrictedJoinDialog(
-          context, container.read(ageGateModeProvider));
+        context,
+        container.read(ageGateModeProvider),
+      );
       return;
     }
     final servers = _container?.read(serverListProvider);
@@ -198,15 +214,21 @@ class DeepLinkService {
     try {
       // A phone lands on its Servers tab, where the join's row shows at once.
       // The "Joining server..." row on the Servers tab or the strip says so.
-      await joinServerFromInvite(container.read,
-          serverId: link.id, ownerPin: link.owner, joinKey: link.key);
+      await joinServerFromInvite(
+        container.read,
+        serverId: link.id,
+        ownerPin: link.owner,
+        joinKey: link.key,
+      );
     } catch (e) {
       _toast('Failed to join server: $e', HollowToastType.error);
     }
   }
 
   Future<void> _confirmJoinConference(
-      BuildContext context, HollowLink link) async {
+    BuildContext context,
+    HollowLink link,
+  ) async {
     if (!await _relayReady(context, link)) return;
     if (!context.mounted) return;
     final confirmed = await _confirmDialog(
@@ -222,17 +244,19 @@ class DeepLinkService {
     if (container == null) return;
     if (Platform.isAndroid || Platform.isIOS) {
       // Mobile: the lobby lives in the Conferences screen — push it first.
-      hollowNavigatorKey.currentState?.push(hollowMobileRoute(
-        builder: (_) => const MobileConferencesRoute(),
-      ));
+      hollowNavigatorKey.currentState?.push(
+        hollowMobileRoute(builder: (_) => const MobileConferencesRoute()),
+      );
     } else {
       // Desktop: show the lobby in the Conferences center tab.
       container.read(conferenceProvider.notifier).openTab();
     }
-    unawaited(container
-        .read(conferenceProvider.notifier)
-        .requestJoin(link.id, linkKey: link.key)
-        .catchError((_) {}));
+    unawaited(
+      container
+          .read(conferenceProvider.notifier)
+          .requestJoin(link.id, linkKey: link.key)
+          .catchError((_) {}),
+    );
   }
 
   Future<void> _confirmJoinRoom(BuildContext context, HollowLink link) async {
@@ -254,8 +278,9 @@ class DeepLinkService {
   Future<bool> _relayReady(BuildContext context, HollowLink link) async {
     final container = _container;
     if (container == null) return true;
-    return RelaySwitch.ofContainer(container)
-        .ensureRelayForInvite(context, link);
+    return RelaySwitch.ofContainer(
+      container,
+    ).ensureRelayForInvite(context, link);
   }
 
   Future<bool?> _confirmDialog(
@@ -277,14 +302,16 @@ class DeepLinkService {
             children: [
               Text(
                 body,
-                style: HollowTypography.body
-                    .copyWith(color: hollow.textSecondary),
+                style: HollowTypography.body.copyWith(
+                  color: hollow.textSecondary,
+                ),
               ),
               const SizedBox(height: HollowSpacing.md),
               Text(
                 detail,
-                style: HollowTypography.monoSmall
-                    .copyWith(color: hollow.textSecondary),
+                style: HollowTypography.monoSmall.copyWith(
+                  color: hollow.textSecondary,
+                ),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
