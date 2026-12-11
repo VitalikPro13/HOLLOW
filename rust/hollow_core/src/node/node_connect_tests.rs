@@ -1,0 +1,145 @@
+//! Connecting our own node (S8, Q12): only the key the person compared is ever claimed or
+//! adopted, against nodes that judge with the real `RosterAuthority`.
+
+use super::*;
+use crate::node::node_offer::tests::{guard, world, Ident};
+use crate::node::storage_nodes::tests::FakeNodes;
+
+fn now() -> i64 {
+    crate::node::types::now_ms()
+}
+
+fn token(seed: u8) -> String {
+    hex::encode([seed; 32])
+}
+
+fn id_of(n: &NodeAddr) -> String {
+    n.node_id().unwrap()
+}
+
+/// The person's path: probe, compare the fingerprint, connect with the token.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // serializes tests vs the global resolver
+async fn s8_a_compared_node_is_claimed_and_becomes_ours() {
+    let _g = guard();
+    let w = world(Ident::new(60, 1), &[]);
+    let roster = crate::node::roster_book::load(&w.store, &w.me.master()).unwrap();
+    let nodes = FakeNodes::default();
+    let node = nodes.add("https://own.s8.example.com/", 61, 0);
+    let probed = probe(&nodes, "https://own.s8.example.com", now()).await.unwrap();
+    assert_eq!(probed, Probed { addr: node.clone(), claimed: false });
+    let got = connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id_of(&node), &token(61), now()).await;
+    assert_eq!(got, Ok(node.clone()));
+    assert!(nodes.counts(&node.endpoint, &w.me.dev(0)), "the node holds our roster");
+    assert_eq!(
+        connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id_of(&node), "", now()).await,
+        Err(ConnectRefused::NotChecked),
+        "a probe is spent by its connect",
+    );
+}
+
+/// The fingerprint shown was another key's: nothing is claimed.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn s8_a_connect_naming_another_node_id_claims_nothing() {
+    let _g = guard();
+    let w = world(Ident::new(62, 1), &[]);
+    let roster = crate::node::roster_book::load(&w.store, &w.me.master()).unwrap();
+    let nodes = FakeNodes::default();
+    let node = nodes.add("https://other.s8.example.com/", 63, 0);
+    let elsewhere = nodes.add("https://elsewhere.s8.example.com/", 64, 0);
+    probe(&nodes, &node.endpoint, now()).await.unwrap();
+    let got = connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id_of(&elsewhere), &token(63), now()).await;
+    assert_eq!(got, Err(ConnectRefused::KeyMoved));
+    assert!(!nodes.counts(&node.endpoint, &w.me.dev(0)), "nothing claimed");
+}
+
+/// Nothing was compared: no probe of this address, or one too old.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn s8_a_connect_without_a_fresh_probe_is_refused() {
+    let _g = guard();
+    let w = world(Ident::new(65, 1), &[]);
+    let roster = crate::node::roster_book::load(&w.store, &w.me.master()).unwrap();
+    let nodes = FakeNodes::default();
+    let node = nodes.add("https://unprobed.s8.example.com/", 66, 0);
+    let got = connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id_of(&node), &token(66), now()).await;
+    assert_eq!(got, Err(ConnectRefused::NotChecked));
+    probe(&nodes, &node.endpoint, now() - PROBE_FRESH_MS - 1).await.unwrap();
+    let got = connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id_of(&node), &token(66), now()).await;
+    assert_eq!(got, Err(ConnectRefused::NotChecked), "a stale probe counts for nothing");
+    assert!(!nodes.counts(&node.endpoint, &w.me.dev(0)));
+}
+
+/// The address answers with another key after the person compared: refused, whatever
+/// the new key signs.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn s8_a_key_swapped_after_the_compare_is_refused() {
+    let _g = guard();
+    let w = world(Ident::new(67, 1), &[]);
+    let roster = crate::node::roster_book::load(&w.store, &w.me.master()).unwrap();
+    let nodes = FakeNodes::default();
+    let node = nodes.add("https://swap.s8.example.com/", 68, 0);
+    probe(&nodes, &node.endpoint, now()).await.unwrap();
+    let swapped = nodes.add(&node.endpoint, 69, 0);
+    let got = connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id_of(&node), &token(69), now()).await;
+    assert_eq!(got, Err(ConnectRefused::KeyMoved));
+    assert!(!nodes.counts(&swapped.endpoint, &w.me.dev(0)), "the swapped node was not claimed");
+}
+
+/// An unclaimed node needs its token; a malformed one is refused before anything is sent.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn s8_an_unclaimed_node_needs_its_setup_token() {
+    let _g = guard();
+    let w = world(Ident::new(70, 1), &[]);
+    let roster = crate::node::roster_book::load(&w.store, &w.me.master()).unwrap();
+    let nodes = FakeNodes::default();
+    let node = nodes.add("https://token.s8.example.com/", 71, 0);
+    probe(&nodes, &node.endpoint, now()).await.unwrap();
+    let id = id_of(&node);
+    assert_eq!(connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id, " ", now()).await, Err(ConnectRefused::NeedsToken));
+    assert_eq!(connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id, "abc", now()).await, Err(ConnectRefused::BadToken));
+    assert!(matches!(
+        connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id, &token(72), now()).await,
+        Err(ConnectRefused::Failed(_))
+    ));
+    assert!(!nodes.counts(&node.endpoint, &w.me.dev(0)));
+    let upper = token(71).to_ascii_uppercase();
+    assert_eq!(connect(&nodes, &w.me.d[0], &roster, &node.endpoint, &id, &upper, now()).await, Ok(node.clone()));
+}
+
+/// A claimed node is adopted only when it already serves our roster (a new address for
+/// our node); another identity's node is refused and never claimed over.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn s8_a_claimed_node_is_adopted_only_when_it_is_ours() {
+    let _g = guard();
+    let theirs_id = Ident::new(73, 1);
+    let w = world(Ident::new(76, 1), &[&theirs_id]);
+    let roster = crate::node::roster_book::load(&w.store, &w.me.master()).unwrap();
+    let nodes = FakeNodes::default();
+    let theirs = nodes.add("https://theirs.s8.example.com/", 79, 0);
+    crate::node::storage_nodes::claim(&nodes, &theirs_id.d[0], &theirs.endpoint, &token(79), &theirs_id.roster()).await.unwrap();
+    let p = probe(&nodes, &theirs.endpoint, now()).await.unwrap();
+    assert!(p.claimed);
+    let got = connect(&nodes, &w.me.d[0], &roster, &theirs.endpoint, &id_of(&theirs), &token(79), now()).await;
+    assert_eq!(got, Err(ConnectRefused::NotOurs));
+    assert!(!nodes.counts(&theirs.endpoint, &w.me.dev(0)));
+
+    let ours = nodes.add("https://ours.s8.example.com/", 80, 0);
+    crate::node::storage_nodes::claim(&nodes, &w.me.d[0], &ours.endpoint, &token(80), &roster).await.unwrap();
+    probe(&nodes, &ours.endpoint, now()).await.unwrap();
+    let got = connect(&nodes, &w.me.d[0], &roster, &ours.endpoint, &id_of(&ours), "", now()).await;
+    assert_eq!(got, Ok(ours), "our own node at a new address needs no token");
+}
+
+#[test]
+fn s8_the_probe_book_is_bounded() {
+    let _g = guard();
+    for i in 0..(PROBE_CAP + 4) {
+        note_probe(&format!("https://n{i}.s8cap.example.com/"), [i as u8; 32], 1_000 + i as i64);
+    }
+    assert!(probes().lock().unwrap().len() <= PROBE_CAP);
+}

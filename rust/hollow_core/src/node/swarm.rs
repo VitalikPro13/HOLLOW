@@ -2964,6 +2964,8 @@ async fn run_event_loop(
                     | NodeCommand::NodeOfferAnswer { .. }
                     | NodeCommand::NodeOffersReconcile { .. }
                     | NodeCommand::NodeOfferResend { .. }
+                    | NodeCommand::NodeConnect { .. }
+                    | NodeCommand::NodeTest { .. }
                     | NodeCommand::NodeHealth(..)) => {
                         super::node_offer_wire::command_step(
                             cmd, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &cmd_tx, &ws_room_peers,

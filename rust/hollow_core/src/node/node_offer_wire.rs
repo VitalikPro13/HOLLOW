@@ -414,6 +414,26 @@ pub(crate) fn command_step<'a>(
                 }
                 return;
             }
+            NodeCommand::NodeConnect { endpoint, node_id, token, reply } => {
+                let roster = lease().ok().and_then(|s| super::roster_book::load(&s, local_master));
+                spawn_connect(cmd_tx, device, roster, endpoint, node_id, token, reply);
+                return;
+            }
+            NodeCommand::NodeTest { reply } => {
+                let (cmd_tx, device, master, p, q) =
+                    (cmd_tx.clone(), device_peer_id.to_owned(), local_master.to_owned(), db_path.to_owned(), db_passphrase.to_owned());
+                tokio::spawn(async move {
+                    let Some(send) = super::blob_place::probe_health(&device, &master, &p, &q).await else {
+                        let _ = reply.send(Err("No storage node is set".into()));
+                        return;
+                    };
+                    if super::blob_place::health_send_due(&device, &send, super::types::now_ms()) {
+                        let _ = cmd_tx.send(NodeCommand::NodeHealth(Box::new(send))).await;
+                    }
+                    let _ = reply.send(Ok(()));
+                });
+                return;
+            }
             _ => return,
         };
         let ok = outs.as_ref().map(|_| ()).map_err(Clone::clone);
@@ -434,6 +454,70 @@ pub(crate) fn command_step<'a>(
             let _ = event_tx.send(NetworkEvent::NodeOfferReceived { owner }).await;
         }
     })
+}
+
+/// Claims or adopts the compared node off the loop, then sets it as ours through
+/// `NodeOwnSet`, whose answer is the person's.
+fn spawn_connect(
+    cmd_tx: &CmdTx,
+    device: &NativeKeypair,
+    roster: Option<crate::identity::roster::Roster>,
+    endpoint: String,
+    node_id: String,
+    token: String,
+    reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+) {
+    let (cmd_tx, device) = (cmd_tx.clone(), device.clone());
+    tokio::spawn(async move {
+        let Some(roster) = roster else {
+            let _ = reply.send(Err("This device has no roster to show the node yet".into()));
+            return;
+        };
+        let Some(client) = connect_client(&device.peer_id()) else {
+            let _ = reply.send(Err("The storage node client is not running".into()));
+            return;
+        };
+        let token = zeroize::Zeroizing::new(token);
+        match super::node_connect::connect(&client, &device, &roster, &endpoint, &node_id, &token, super::types::now_ms()).await {
+            Ok(addr) => {
+                let body = no::OwnBody::Node { endpoint: addr.endpoint, key: addr.key, removed: false };
+                if let Err(tokio::sync::mpsc::error::SendError(super::types::NodeCommand::NodeOwnSet { reply, .. })) =
+                    cmd_tx.send(super::types::NodeCommand::NodeOwnSet { body, reply }).await
+                {
+                    let _ = reply.send(Err("The node stopped before answering".into()));
+                }
+            }
+            Err(why) => {
+                let _ = reply.send(Err(why.to_string()));
+            }
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn connect_client(_device: &str) -> Option<super::hbp_client::HbpClient> {
+    Some(super::hbp_client::shared())
+}
+
+#[cfg(test)]
+fn connect_client(device: &str) -> Option<super::hbp_client::HbpClient> {
+    connect_clients().lock().unwrap_or_else(|p| p.into_inner()).get(device).cloned()
+}
+
+#[cfg(test)]
+fn connect_clients() -> &'static std::sync::Mutex<HashMap<String, super::hbp_client::HbpClient>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<HashMap<String, super::hbp_client::HbpClient>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The HBP client a harness device connects its node with (tests only).
+#[cfg(test)]
+pub(crate) fn set_connect_client(device: &str, c: Option<super::hbp_client::HbpClient>) {
+    let mut m = connect_clients().lock().unwrap_or_else(|p| p.into_inner());
+    match c {
+        Some(c) => m.insert(device.to_owned(), c),
+        None => m.remove(device),
+    };
 }
 
 /// The leading device's hourly look at our own node (D11): probed off the loop, and the

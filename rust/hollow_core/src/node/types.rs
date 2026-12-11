@@ -1677,6 +1677,11 @@ pub(crate) enum NodeCommand {
     NodeOffersReconcile { why: super::node_offer_wire::NodeReconcile },
     /// Send `friend` our current offer again: its device came back and never answered.
     NodeOfferResend { friend: String },
+    /// Claim or adopt the node whose fingerprint the person compared (`node_connect`),
+    /// then set it as ours. `token` is the node's setup token, empty for a node of ours.
+    NodeConnect { endpoint: String, node_id: String, token: String, reply: tokio::sync::oneshot::Sender<Result<(), String>> },
+    /// Settings' Test connection: probe our node now, as the hourly look does.
+    NodeTest { reply: tokio::sync::oneshot::Sender<Result<(), String>> },
     // -- Storage node fills (S6, `blob_fill`) --
     /// A pull the person asked for (a Download or Play tap): it may start a storage-node fill
     /// of any size, where `RequestFile` (a sweep) starts one only within the auto-download
@@ -1889,6 +1894,8 @@ impl NodeCommand {
             Self::NodeOfferAnswer { .. } => "NodeOfferAnswer",
             Self::NodeOffersReconcile { .. } => "NodeOffersReconcile",
             Self::NodeOfferResend { .. } => "NodeOfferResend",
+            Self::NodeConnect { .. } => "NodeConnect",
+            Self::NodeTest { .. } => "NodeTest",
             Self::RequestFileTapped { .. } => "RequestFileTapped",
             Self::NodeFillEnded { .. } => "NodeFillEnded",
             Self::ForgetFileAsks { .. } => "ForgetFileAsks",

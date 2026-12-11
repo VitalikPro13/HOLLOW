@@ -992,6 +992,27 @@ pub(crate) fn record_foreign_node_offer(store: &MessageStore, friend: &str, now_
     store.save_setting(&key, &now_ms.to_string()).is_ok()
 }
 
+fn foreign_seen_key(friend: &str) -> String {
+    format!("node_foreign_offer_seen:{friend}")
+}
+
+fn setting_ms(store: &MessageStore, key: &str) -> Option<i64> {
+    store.load_setting(key).ok().flatten().and_then(|v| v.parse::<i64>().ok())
+}
+
+/// The F10 alert about `friend` is up: recorded, and not dismissed on this device since.
+pub(crate) fn foreign_offer_alert(store: &MessageStore, friend: &str) -> bool {
+    let Some(at) = setting_ms(store, &foreign_key(friend)) else { return false };
+    setting_ms(store, &foreign_seen_key(friend)).is_none_or(|seen| at > seen)
+}
+
+/// The person dismissed the alert about `friend`: a later report raises it again.
+pub(crate) fn dismiss_foreign_offer_alert(store: &MessageStore, friend: &str) {
+    if let Some(at) = setting_ms(store, &foreign_key(friend)) {
+        let _ = store.save_setting(&foreign_seen_key(friend), &at.to_string());
+    }
+}
+
 const DIRTY_KEY: &str = "node_offer_dirty";
 /// Owners a dirty note holds at most; more only waits for the next reconcile tick.
 const DIRTY_MAX: usize = 256;

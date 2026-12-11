@@ -414,16 +414,9 @@ fn refused(reply: &NodeReply) -> String {
 
 // -- Claim, push, pull (A2, A3) --
 
-/// Claim a fresh node with its setup token. The key is trusted on first use (Q12): the
-/// caller shows its fingerprint against what `hollow-blobd setup-token` printed.
-#[allow(dead_code)] // the claim FFI comes with S4's client
-pub(crate) async fn claim(
-    t: &dyn NodeTransport,
-    device: &NativeKeypair,
-    endpoint: &str,
-    token_hex: &str,
-    roster: &Roster,
-) -> Result<NodeAddr, String> {
+/// The key a node names in its unsigned `/status`: nothing is trusted yet. The caller
+/// proves it with [`fresh_status`] and the person compares its fingerprint (Q12).
+pub(crate) async fn named_key(t: &dyn NodeTransport, endpoint: &str) -> Result<NodeAddr, String> {
     if super::node_addr::endpoint_canonical(endpoint, false).as_deref() != Ok(endpoint) {
         return Err("This storage node address is not valid".into());
     }
@@ -438,17 +431,52 @@ pub(crate) async fn claim(
             own: true,
         })
         .await?;
+    if reply.status != 200 || reply.body.len() > MAX_STATUS_BYTES {
+        return Err("The storage node did not answer with its status".into());
+    }
     let shown: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|_| "The storage node status does not read")?;
     let key = shown.get("node").and_then(|v| v.as_str()).and_then(lower_hex::<32>).ok_or("The storage node sent no key")?;
-    let node = NodeAddr { key: hex::encode(key), endpoint: endpoint.to_string() };
-    // The first status was unsigned for us; this one proves the key it named.
-    fresh_status(t, &node, true).await?;
+    Ok(NodeAddr { key: hex::encode(key), endpoint: endpoint.to_string() })
+}
+
+/// Claim `node` with its setup token, under exactly the key the person compared: a status
+/// that key signs over our challenge first, then the claim.
+pub(crate) async fn claim_key(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, token_hex: &str, roster: &Roster) -> Result<(), String> {
+    fresh_status(t, node, true).await?;
     let body = serde_json::to_vec(&serde_json::json!({ "token": token_hex, "roster": roster })).map_err(|e| e.to_string())?;
-    let reply = admin_request(t, device, &hbp_auth::personal_scope(&roster.master), &node, "POST", "/admin/claim", body).await?;
+    let reply = admin_request(t, device, &hbp_auth::personal_scope(&roster.master), node, "POST", "/admin/claim", body).await?;
     if reply.status != 200 {
         return Err(refused(&reply));
     }
+    Ok(())
+}
+
+/// Claim a fresh node, trusting the key it names (tests; the app claims only a compared
+/// key, `node_connect`).
+#[cfg(test)]
+pub(crate) async fn claim(
+    t: &dyn NodeTransport,
+    device: &NativeKeypair,
+    endpoint: &str,
+    token_hex: &str,
+    roster: &Roster,
+) -> Result<NodeAddr, String> {
+    let node = named_key(t, endpoint).await?;
+    claim_key(t, device, &node, token_hex, roster).await?;
     Ok(node)
+}
+
+/// Whether `node` already serves `master`'s roster to this device's pass: the node judged
+/// the request by the roster it holds, so a yes means it is our identity's node.
+pub(crate) async fn serves_us(t: &dyn NodeTransport, device: &NativeKeypair, master: &str, node: &NodeAddr) -> Result<bool, String> {
+    let reply = admin_request(t, device, &hbp_auth::personal_scope(master), node, "GET", "/admin/roster", Vec::new()).await?;
+    match reply.status {
+        200 if reply.body.len() <= MAX_ROSTER_BYTES => {
+            Ok(serde_json::from_slice::<Roster>(&reply.body).is_ok_and(|r| r.master == master))
+        }
+        401 | 403 => Ok(false),
+        _ => Err(refused(&reply)),
+    }
 }
 
 /// Push our roster to one node; the node's digest after its merge.

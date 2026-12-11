@@ -92034,3 +92034,52 @@ async fn sec264_two_answerers_at_the_window_edge_admit_both_and_strand_neither()
     }
     drop((o, m, j1, j2, relay));
 }
+
+// e16-s8b-connect
+/// S8, Q12: Settings' connect on a real node. The key the probe proved is set as ours
+/// only under the node id whose fingerprint the person compared; any other id sets
+/// nothing, and the node stays unclaimed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn s8_settings_connect_sets_only_the_compared_node_as_ours() {
+    let _g = test_guard();
+    let relay = MockRelay::new();
+    let (m, d) = (231u8, 232u8);
+    let o = spawn_node_full(&relay, m, d, &[], None).await;
+    let master = tag_kp(m).peer_id();
+    // The node writes its own first roster as it starts; the phrase goes on top of it.
+    let rooted = || super::roster_book::load(&o.store(), &master).is_some_and(|r| !r.verified(super::types::now_ms()).recoveries.is_empty());
+    assert!(wait_until(20, async || super::roster_book::load(&o.store(), &master).is_some()).await, "O holds its roster");
+    super::roster_book::recover(&tag_kp(m), &recovery_kp(m), &tag_kp(d), std::slice::from_ref(&o.device_id), true, None, &o.db_path, &o.passphrase)
+        .expect("the roster gets its phrase");
+    o.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: Vec::new() }).await.unwrap();
+    assert!(wait_until(20, async || rooted()).await, "O's roster is phrase-rooted");
+    let node = super::blobd_fixture::Blobd::start(|_| {}).await;
+    let token = node.setup_token().await;
+    super::node_offer_wire::set_connect_client(&o.device_id, Some(node.client()));
+    let connect = async |node_id: String, token: &str| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        o.cmd_tx
+            .send(NodeCommand::NodeConnect { endpoint: node.endpoint(), node_id, token: token.to_owned(), reply: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    };
+    let now = super::types::now_ms();
+
+    let claimed = async || super::node_connect::probe(&node.client(), &node.endpoint(), super::types::now_ms()).await.expect("probe").claimed;
+    assert!(connect(super::node_offer::node_id(&node.node.node_pub), &token).await.is_err(), "nothing compared yet");
+    let probed = super::node_connect::probe(&node.client(), &node.endpoint(), now).await.expect("probe");
+    assert!(!probed.claimed);
+    let shown = probed.addr.node_id().unwrap();
+    assert!(connect("0".repeat(32), &token).await.is_err(), "another node id");
+    assert!(super::node_offer::own_node(&o.store(), &master).is_none(), "nothing set");
+    assert!(!claimed().await, "nothing claimed");
+    let probed = super::node_connect::probe(&node.client(), &node.endpoint(), now).await.expect("probe again");
+
+    assert_eq!(connect(shown, &token).await, Ok(()));
+    assert_eq!(super::node_offer::own_node(&o.store(), &master), Some(probed.addr), "the compared node is ours");
+    assert!(claimed().await, "and claimed");
+    super::node_offer_wire::set_connect_client(&o.device_id, None);
+}

@@ -14,6 +14,8 @@ pub struct OwnNodeFfi {
     pub endpoint: String,
     /// The node's short public name (`node_id`).
     pub node_id: String,
+    /// The node id as `hollow-blobd` prints it, in groups of four.
+    pub fingerprint: String,
 }
 
 pub struct NodeGrantsFfi {
@@ -28,6 +30,8 @@ pub struct IncomingOfferFfi {
     pub host: String,
     /// "ask" | "accepted" | "declined".
     pub state: String,
+    /// When the owner signed the offer (ms): where the chat places its note.
+    pub at_ms: i64,
 }
 
 /// The node link with one friend, both ways.
@@ -43,6 +47,15 @@ pub struct NodeLinkFfi {
     /// Last health bits heard from them (owner side, friend side), RAM only.
     pub their_owner_ok: Option<bool>,
     pub their_friend_ok: Option<bool>,
+    /// Our own node answers under its key and holds what we probed, as this device last
+    /// saw it; None before a look.
+    pub our_node_ok: Option<bool>,
+    /// This device reached their node on its last real download from it; None before
+    /// one. Never probed for this: no contact with a friend's node but a download.
+    pub we_reach_theirs: Option<bool>,
+    /// Hosts only, for display.
+    pub our_host: String,
+    pub their_host: String,
 }
 
 fn with_store<T>(f: impl FnOnce(&crate::storage::MessageStore) -> Result<T, String>) -> Result<T, String> {
@@ -72,11 +85,94 @@ fn set_own(body: OwnBody) -> Result<(), String> {
     ask_node(|reply| node::NodeCommand::NodeOwnSet { body, reply })
 }
 
+fn host_of(endpoint: &str) -> String {
+    reqwest::Url::parse(endpoint).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
+}
+
+fn fingerprint_of(n: &no::NodeAddr) -> String {
+    n.key_bytes().map(|k| node::hbp_auth::node_fingerprint(&k)).unwrap_or_default()
+}
+
 #[frb(sync)]
 pub fn storage_node_own() -> Result<Option<OwnNodeFfi>, String> {
     let me = local_master()?;
     with_store(|s| {
-        Ok(no::own_node(s, &me).map(|n| OwnNodeFfi { node_id: n.node_id().unwrap_or_default(), endpoint: n.endpoint }))
+        Ok(no::own_node(s, &me).map(|n| OwnNodeFfi {
+            node_id: n.node_id().unwrap_or_default(),
+            fingerprint: fingerprint_of(&n),
+            endpoint: n.endpoint,
+        }))
+    })
+}
+
+/// What a node at an address the person typed says it is, before anything is trusted.
+pub struct NodeProbeFfi {
+    /// The address in the form it is kept.
+    pub endpoint: String,
+    pub node_id: String,
+    pub fingerprint: String,
+    /// Some identity holds it already: no setup token is asked for, and only a node that
+    /// already serves our roster connects.
+    pub claimed: bool,
+    /// The key our identity already uses (a new address for our node).
+    pub same_as_ours: bool,
+}
+
+/// Reads the key the node at `endpoint` names and proves it with a status signed over our
+/// own challenge. Settings shows its fingerprint to compare; nothing is trusted here.
+#[frb]
+pub fn storage_node_probe(endpoint: String) -> Result<NodeProbeFfi, String> {
+    let me = local_master()?;
+    let client = node::hbp_client::shared();
+    let probed = get_runtime()
+        .block_on(async move { node::node_connect::probe(&client, &endpoint, node::types::now_ms()).await })
+        .map_err(|e| e.to_string())?;
+    let ours = with_store(|s| Ok(no::own_node(s, &me)))?;
+    Ok(NodeProbeFfi {
+        node_id: probed.addr.node_id().unwrap_or_default(),
+        fingerprint: fingerprint_of(&probed.addr),
+        claimed: probed.claimed,
+        same_as_ours: ours.is_some_and(|o| o.key == probed.addr.key),
+        endpoint: probed.addr.endpoint,
+    })
+}
+
+/// Makes the node the person compared ours: `node_id` is the one whose fingerprint was
+/// shown, `token` the setup token for an unclaimed node (empty for one of ours). A key
+/// that changed since the probe is refused.
+#[frb]
+pub fn storage_node_connect(endpoint: String, node_id: String, token: String) -> Result<(), String> {
+    ask_node(|reply| node::NodeCommand::NodeConnect { endpoint, node_id, token, reply })
+}
+
+/// Probes our own node now; read `storage_node_own_health` after.
+#[frb]
+pub fn storage_node_test() -> Result<(), String> {
+    ask_node(|reply| node::NodeCommand::NodeTest { reply })
+}
+
+/// The friends whose answer to our live offer of our current node is an accept.
+#[frb(sync)]
+pub fn storage_node_friends_using() -> Result<Vec<String>, String> {
+    let me = local_master()?;
+    with_store(|s| {
+        let Some(id) = no::own_node(s, &me).and_then(|n| n.node_id()) else { return Ok(Vec::new()) };
+        Ok(node::node_offer_wire::health_audience(s, &me, &id))
+    })
+}
+
+/// `friend` reported answering an offer our identity never made, and the alert was not
+/// dismissed since.
+#[frb(sync)]
+pub fn storage_node_foreign_offer(friend: String) -> Result<bool, String> {
+    with_store(|s| Ok(no::foreign_offer_alert(s, &friend)))
+}
+
+#[frb(sync)]
+pub fn storage_node_dismiss_foreign_offer(friend: String) -> Result<(), String> {
+    with_store(|s| {
+        no::dismiss_foreign_offer_alert(s, &friend);
+        Ok(())
     })
 }
 
@@ -132,13 +228,13 @@ pub fn storage_node_incoming_offers() -> Result<Vec<IncomingOfferFfi>, String> {
             .filter_map(|row| {
                 let offer = row.offer()?;
                 let node = offer.node.as_ref()?;
-                let host = reqwest::Url::parse(&node.endpoint).ok()?.host_str()?.to_string();
+                let host = Some(host_of(&node.endpoint)).filter(|h| !h.is_empty())?;
                 let state = match no::current_choice(&row) {
                     Some(c) if c.accept && row.local_decline_at == 0 => "accepted",
                     Some(_) => "declined",
                     None => "ask",
                 };
-                Some(IncomingOfferFfi { owner: row.friend, host, state: state.into() })
+                Some(IncomingOfferFfi { owner: row.friend, host, state: state.into(), at_ms: row.at })
             })
             .collect())
     })
@@ -150,8 +246,19 @@ pub fn storage_node_answer_offer(owner: String, accept: bool) -> Result<(), Stri
     ask_node(|reply| node::NodeCommand::NodeOfferAnswer { owner, accept, reply })
 }
 
+/// Our own node as this device last saw it: answers under its key and holds what was
+/// probed. None before a look.
+fn own_node_ok(s: &crate::storage::MessageStore, me: &str) -> Option<bool> {
+    let target = node::hbp_client::NodeTarget { addr: no::own_node(s, me)?, own: true };
+    if node::hbp_client::key_changed(&target) {
+        return Some(false);
+    }
+    node::hbp_client::health(&target).map(|h| h.answers && h.holds != Some(false))
+}
+
 #[frb(sync)]
 pub fn storage_node_link(friend: String) -> Result<NodeLinkFfi, String> {
+    let me = local_master()?;
     with_store(|s| {
         // An answer counts only for the offer held now (`current_choice`), as `usable` reads it.
         let out = s.node_out_get(&friend);
@@ -162,6 +269,13 @@ pub fn storage_node_link(friend: String) -> Result<NodeLinkFfi, String> {
         let we_accepted = inn
             .as_ref()
             .and_then(|r| no::current_choice(r).map(|c| c.accept && r.local_decline_at == 0));
+        let their_node = inn.as_ref().and_then(|r| r.offer()).and_then(|o| o.node);
+        // Read from the RAM book the downloads fill; nothing here contacts their node.
+        let we_reach_theirs = their_node
+            .clone()
+            .filter(|_| we_accepted == Some(true))
+            .and_then(|addr| node::hbp_client::health(&node::hbp_client::NodeTarget { addr, own: false }))
+            .map(|h| h.reachable);
         Ok(NodeLinkFfi {
             we_offer,
             they_accepted,
@@ -169,6 +283,10 @@ pub fn storage_node_link(friend: String) -> Result<NodeLinkFfi, String> {
             we_accepted,
             their_owner_ok: no::heard_health(&friend, "owner").map(|h| h.0),
             their_friend_ok: no::heard_health(&friend, "friend").map(|h| h.0),
+            our_node_ok: own_node_ok(s, &me),
+            we_reach_theirs,
+            our_host: no::own_node(s, &me).map(|n| host_of(&n.endpoint)).unwrap_or_default(),
+            their_host: their_node.map(|n| host_of(&n.endpoint)).unwrap_or_default(),
         })
     })
 }
@@ -224,7 +342,14 @@ pub struct OwnNodeHealthFfi {
     pub uploading: u32,
     pub waiting: u32,
     pub failed: u32,
+    /// The node's own figures from its newest signed status (the operator sets them).
+    pub used_bytes: Option<u64>,
+    pub quota_bytes: Option<u64>,
+    pub max_file_bytes: Option<u64>,
 }
+
+/// A signed status this old still gives Settings its space figures.
+const FIGURES_FRESH_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// What the quit and update guards ask.
 pub struct BusyFfi {
@@ -334,6 +459,8 @@ pub fn storage_node_own_health() -> Result<Option<OwnNodeHealthFfi>, String> {
         let Some(addr) = no::own_node(s, &me) else { return Ok(None) };
         let target = node::hbp_client::NodeTarget { addr, own: true };
         let h = node::hbp_client::health(&target).unwrap_or_default();
+        let status = node::hbp_client::fresh_status_body(&target, FIGURES_FRESH_MS);
+        let figure = |k: &str| status.as_ref().and_then(|b| b.get(k)).and_then(|v| v.as_u64());
         let rows = s.placements_open(&device);
         let count = |st: &str| rows.iter().filter(|r| r.kind == "place" && r.state == st).count() as u32;
         let failed = s.placements_failed_count(&device);
@@ -348,6 +475,9 @@ pub fn storage_node_own_health() -> Result<Option<OwnNodeHealthFfi>, String> {
             uploading: count(node::blob_place::UPLOADING),
             waiting: count(node::blob_place::WAITING),
             failed,
+            used_bytes: figure("used_bytes"),
+            quota_bytes: figure("quota_bytes"),
+            max_file_bytes: figure("max_file_bytes"),
         }))
     })
 }

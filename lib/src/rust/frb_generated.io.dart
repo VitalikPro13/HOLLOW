@@ -569,6 +569,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   NodeLinkFfi dco_decode_node_link_ffi(dynamic raw);
 
   @protected
+  NodeProbeFfi dco_decode_node_probe_ffi(dynamic raw);
+
+  @protected
   NotificationAvatar dco_decode_notification_avatar(dynamic raw);
 
   @protected
@@ -1626,6 +1629,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   NodeLinkFfi sse_decode_node_link_ffi(SseDeserializer deserializer);
+
+  @protected
+  NodeProbeFfi sse_decode_node_probe_ffi(SseDeserializer deserializer);
 
   @protected
   NotificationAvatar sse_decode_notification_avatar(
@@ -2975,6 +2981,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_node_link_ffi(NodeLinkFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_node_probe_ffi(NodeProbeFfi self, SseSerializer serializer);
 
   @protected
   void sse_encode_notification_avatar(

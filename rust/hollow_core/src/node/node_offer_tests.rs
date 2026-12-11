@@ -1045,3 +1045,23 @@ fn s3_a_waiting_device_online_holds_no_counted_device_back() {
     let online = HashMap::from([(format!("inbox:{me}"), std::collections::HashSet::from([p.peer_id()]))]);
     assert!(super::super::node_offer_wire::leads_offers(&w.store, &online, &me, &lowest));
 }
+
+/// S8: the F10 alert stays up until the person dismisses it on this device, and a later
+/// report (the next day's) raises it again.
+#[test]
+fn s8_a_foreign_offer_alert_holds_until_dismissed() {
+    let _g = guard();
+    let friend = Ident::new(30, 1);
+    let w = world(Ident::new(10, 1), &[&friend]);
+    let (f, t) = (friend.master(), now());
+    assert!(!foreign_offer_alert(&w.store, &f), "nothing reported, no alert");
+    assert!(record_foreign_node_offer(&w.store, &f, t));
+    assert!(foreign_offer_alert(&w.store, &f), "a report raises it");
+    assert!(!foreign_offer_alert(&w.store, &Ident::new(50, 1).master()), "only for the friend who reported");
+    dismiss_foreign_offer_alert(&w.store, &f);
+    assert!(!foreign_offer_alert(&w.store, &f), "dismissed");
+    assert!(!record_foreign_node_offer(&w.store, &f, t + 1000), "the same day records nothing new");
+    assert!(!foreign_offer_alert(&w.store, &f));
+    assert!(record_foreign_node_offer(&w.store, &f, t + DAY + 1));
+    assert!(foreign_offer_alert(&w.store, &f), "the next report raises it again");
+}
