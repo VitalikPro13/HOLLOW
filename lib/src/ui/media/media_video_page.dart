@@ -34,6 +34,15 @@ class MediaVideoPage extends StatefulWidget {
   final bool isFullscreen;
   final VoidCallback? onFullscreen;
 
+  /// Whether a tap on the picture plays and pauses.
+  final bool tapPlays;
+
+  /// Every tap on the picture or the poster, after [tapPlays].
+  final VoidCallback? onTap;
+
+  /// Marks the poster's play button as one of the viewer's controls.
+  final Widget Function(Widget control)? holdsChrome;
+
   /// Hands the live controller to the route, so the viewer's keys reach it.
   final void Function(VideoPlayerController? controller)? onController;
 
@@ -43,6 +52,9 @@ class MediaVideoPage extends StatefulWidget {
     required this.isCurrent,
     this.isFullscreen = false,
     this.onFullscreen,
+    this.tapPlays = true,
+    this.onTap,
+    this.holdsChrome,
     this.onController,
   });
 
@@ -189,11 +201,16 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
     final fullscreen = widget.onFullscreen;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: _togglePlay,
+      onTap: _onTap,
       child: fullscreen == null
           ? video
           : DoubleClickListener(onDoubleClick: fullscreen, child: video),
     );
+  }
+
+  void _onTap() {
+    if (widget.tapPlays) _togglePlay();
+    widget.onTap?.call();
   }
 
   Widget _poster(HollowTheme hollow) {
@@ -203,7 +220,8 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
     final caption = _error ??
         (playable ? null : 'Play this video from its message');
 
-    return Stack(
+    final hold = widget.holdsChrome ?? (Widget control) => control;
+    final poster = Stack(
       fit: StackFit.expand,
       children: [
         if (path != null)
@@ -224,7 +242,7 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
                   ),
                 )
               else if (playable)
-                HollowPressable(
+                hold(HollowPressable(
                   onTap: () => unawaited(_open()),
                   semanticLabel: 'Play video',
                   borderRadius: BorderRadius.circular(HollowRadius.pill),
@@ -232,7 +250,7 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
                   padding: const EdgeInsets.all(HollowSpacing.md),
                   child: Icon(LucideIcons.play,
                       color: hollow.textPrimary, size: 28),
-                )
+                ))
               else
                 Icon(LucideIcons.fileVideo,
                     size: 32, color: hollow.textSecondary),
@@ -250,6 +268,11 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
           ),
         ),
       ],
+    );
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: widget.onTap,
+      child: poster,
     );
   }
 }

@@ -927,12 +927,19 @@ class PickerListDropdown extends StatelessWidget {
         trailingIcon: LucideIcons.chevronDown,
         semanticLabel: semanticLabel,
         onTap: () => onOpen(anchor()),
+        touchTarget: true,
       ),
     );
-    final size = HollowChip.onTouchPlatform ? 44.0 : 32.0;
-    // One height with or without the button, so picking a list never moves
-    // the grid under it.
-    if (options == null) return SizedBox(height: size, child: chip);
+    final size = HollowChip.onTouchPlatform ? HollowChip.touchSize : 32.0;
+    // One row height with or without the button, so picking a list never
+    // moves the grid under it; the chip keeps its own one size inside it.
+    if (options == null) {
+      return SizedBox(
+        height: size,
+        child: Align(
+            alignment: Alignment.centerLeft, widthFactor: 1, child: chip),
+      );
+    }
     // The hold and the right-click alone hid a pack's Save and Share from
     // everyone who never tried them (#192), so the options have a button.
     return SizedBox(

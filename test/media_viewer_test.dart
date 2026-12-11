@@ -24,6 +24,7 @@ import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/overlay_hosts.dart';
+import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart';
 import 'package:hollow/src/ui/media/media_item.dart';
 import 'package:hollow/src/ui/media/media_playback_session.dart';
 import 'package:hollow/src/ui/media/media_strip.dart';
@@ -47,6 +48,7 @@ void main() {
   });
 
   tearDown(() {
+    debugMobileMediaPlatform = null;
     AtRest.debugRead = null;
     AtRest.debugReadImage = null;
     MediaLibrary.debugLoader = null;
@@ -387,6 +389,144 @@ void main() {
 
     await tester.pump(kMediaChromeHideDelay);
     expect(chromeFade(tester), 0.0, reason: 'idle after use still hides');
+    await drainChrome(tester);
+  });
+
+  const dmContext = MediaContext(contextType: 'dm', contextId: 'peer-a');
+
+  /// Opened on the first of [count] images, so the strip shows.
+  Future<void> openWalk(WidgetTester tester, {int count = 3}) async {
+    final opened = itemNamed('a', 1000);
+    serveLibrary(older: [
+      opened
+    ], newer: [
+      for (var i = count; i >= 2; i--) itemNamed('n$i', i * 1000),
+    ]);
+    await open(tester, opened, mediaContext: dmContext);
+  }
+
+  Future<void> waitOutDelay(WidgetTester tester) => tester
+      .pump(kMediaChromeHideDelay + const Duration(milliseconds: 100));
+
+  testWidgets('a finger dragging the strip keeps the controls up',
+      (tester) async {
+    await openWalk(tester, count: 9);
+    final finger = await tester.startGesture(
+        tester.getCenter(find.byType(MediaStrip)),
+        kind: PointerDeviceKind.touch);
+    for (var i = 0; i < 8; i++) {
+      await finger.moveBy(const Offset(-4, 0));
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+    expect(chromeFade(tester), 1.0, reason: 'faded under a finger');
+
+    // Lifted: the delay starts over from the lift.
+    await finger.up();
+    await tester.pump(kMediaChromeHideDelay * 0.75);
+    expect(chromeFade(tester), 1.0);
+    await waitOutDelay(tester);
+    expect(chromeFade(tester), 0.0);
+    await drainChrome(tester);
+  });
+
+  testWidgets('a mouse drag that strays off a control keeps the controls up',
+      (tester) async {
+    await openWalk(tester, count: 9);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    final at = tester.getCenter(find.byType(MediaStrip));
+    await mouse.addPointer(location: at);
+    await tester.pump();
+    await mouse.down(at);
+    await tester.pump();
+    // Still pressed, drifted up off the strip as a hand does mid-drag.
+    await mouse.moveTo(at - const Offset(0, 120));
+    for (var i = 0; i < 6; i++) {
+      await mouse.moveBy(const Offset(-3, 0));
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+    expect(chromeFade(tester), 1.0, reason: 'faded during a held drag');
+    await mouse.up();
+    await waitOutDelay(tester);
+    expect(chromeFade(tester), 0.0, reason: 'released off the controls');
+    await drainChrome(tester);
+  });
+
+  testWidgets('Tab onto hidden controls brings them back', (tester) async {
+    await open(tester, itemNamed('a', 1000));
+    await waitOutDelay(tester);
+    await tester.pumpAndSettle();
+    expect(chromeFade(tester), 0.0);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(chromeFade(tester), 1.0,
+        reason: 'focus moved onto controls nobody can see');
+    // Focus is use, not a hold.
+    await waitOutDelay(tester);
+    expect(chromeFade(tester), 0.0);
+    await drainChrome(tester);
+  });
+
+  testWidgets('on a phone a resting pointer is use, never a hold',
+      (tester) async {
+    // Android drops hover exits (a lifted S Pen), which would pin a hold.
+    debugMobileMediaPlatform = true;
+    await open(tester, itemNamed('a', 1000));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    await mouse.addPointer(location: tester.getCenter(byLabel('Close')));
+    await tester.pump();
+    await tester.pump(kMediaChromeHideDelay * 3);
+    expect(chromeFade(tester), 0.0);
+    await drainChrome(tester);
+  });
+
+  testWidgets('walking to another item shows the controls', (tester) async {
+    await openWalk(tester);
+    await waitOutDelay(tester);
+    await tester.pumpAndSettle();
+    expect(chromeFade(tester), 0.0);
+
+    await tester.drag(find.byType(PageView), const Offset(-500, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('2 of 3'), findsOneWidget);
+    expect(chromeFade(tester), 1.0);
+    await drainChrome(tester);
+  });
+
+  testWidgets('on a phone a tap on a video shows or hides its controls',
+      (tester) async {
+    debugMobileMediaPlatform = true;
+    final (video, controller) = videoItem('v', 1000);
+    await open(tester, video);
+    final centre = tester.getCenter(find.byType(MediaViewerView));
+
+    await tester.tapAt(centre);
+    await tester.pump();
+    expect(chromeFade(tester), 0.0, reason: 'the tap hides the controls');
+    expect(controller.value.isPlaying, isFalse,
+        reason: 'play is the transport button on a phone');
+
+    await tester.tapAt(centre);
+    await tester.pump();
+    expect(chromeFade(tester), 1.0, reason: 'and brings them back');
+    expect(controller.value.isPlaying, isFalse);
+    await drainChrome(tester);
+  });
+
+  testWidgets('on a desktop a click on a video plays it and shows controls',
+      (tester) async {
+    final (video, controller) = videoItem('v', 1000);
+    await open(tester, video);
+    await waitOutDelay(tester);
+    await tester.pumpAndSettle();
+    expect(chromeFade(tester), 0.0);
+
+    await tester.tapAt(tester.getCenter(find.byType(MediaViewerView)));
+    await tester.pump();
+    expect(controller.value.isPlaying, isTrue);
+    expect(chromeFade(tester), 1.0);
     await drainChrome(tester);
   });
 

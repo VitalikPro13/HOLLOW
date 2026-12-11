@@ -150,8 +150,9 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
   bool _controlsVisible = true;
   Timer? _hideTimer;
 
-  /// Controls the mouse rests on: while any is, nothing hides them (#193).
-  int _chromeHovered = 0;
+  /// Control groups held right now (a resting mouse on a desktop, a press
+  /// anywhere): while any is, nothing hides the controls (#193).
+  int _chromeHeld = 0;
   bool _infoOpen = false;
   bool _saving = false;
   bool _deleting = false;
@@ -472,6 +473,7 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     // page we are already on; acting on it would throw away the zoom that
     // caused it.
     if (index == _index) return;
+    _showControls();
     setState(() {
       _index = index;
       _rotation = 0;
@@ -493,7 +495,7 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
 
   void _scheduleHide() {
     _hideTimer?.cancel();
-    if (_reduced || _infoOpen || _chromeHovered > 0) return;
+    if (_reduced || _infoOpen || _chromeHeld > 0) return;
     _hideTimer = Timer(kMediaChromeHideDelay, () {
       if (mounted) setState(() => _controlsVisible = false);
     });
@@ -504,16 +506,21 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     _scheduleHide();
   }
 
-  void _chromeHover(bool inside) {
-    _chromeHovered += inside ? 1 : -1;
-    if (_chromeHovered < 0) _chromeHovered = 0;
-    _scheduleHide();
+  void _chromeHold(bool held) {
+    _chromeHeld += held ? 1 : -1;
+    if (_chromeHeld < 0) _chromeHeld = 0;
+    if (held) {
+      _showControls();
+    } else {
+      _scheduleHide();
+    }
   }
 
-  /// Wraps one control group so resting on it holds the controls up and a
-  /// press on it (a touch tap too) counts as use.
+  /// Wraps one control group so using it keeps the controls up: see
+  /// [_ChromeHold].
   Widget _holdsChrome(Widget child) => _ChromeHold(
-        onHover: _chromeHover,
+        hoverHolds: !isMobileMediaPlatform,
+        onHold: _chromeHold,
         onUse: _showControls,
         child: child,
       );
@@ -969,6 +976,11 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
             isCurrent: isCurrent,
             isFullscreen: isFullscreen,
             onFullscreen: _videoFullscreenAction(),
+            // On a phone a tap shows or hides the controls, as on an image,
+            // and play is the transport's button; a desktop click plays.
+            tapPlays: !isMobileMediaPlatform,
+            onTap: isMobileMediaPlatform ? _toggleControls : _showControls,
+            holdsChrome: _holdsChrome,
             onController: (controller) {
               if (!isCurrent || _video == controller) return;
               // Reported from the page's own build phase, so the rebuild this
@@ -1205,18 +1217,23 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
   }
 }
 
-/// One control group's hover and press, reported to the viewer.
+/// One control group's use, reported to the viewer.
 ///
-/// A region removed while the pointer is on it (a chevron at the last item, a
-/// video page walked away from) never gets its exit from Flutter, so it
-/// reports one itself, or the count would hold the controls up for good.
+/// A press holds the controls up until its pointer lifts, wherever the pointer
+/// has wandered by then (a Listener still gets the up). A resting mouse holds
+/// them on a desktop only: Android drops hover exits (a lifted S Pen, a DeX
+/// mouse), so there hover is use, never a hold. Keyboard focus arriving is use.
+/// A group removed while held never gets its exit from Flutter, so it releases
+/// its own hold, or the count would keep the controls up for good.
 class _ChromeHold extends StatefulWidget {
-  final ValueChanged<bool> onHover;
+  final bool hoverHolds;
+  final ValueChanged<bool> onHold;
   final VoidCallback onUse;
   final Widget child;
 
   const _ChromeHold({
-    required this.onHover,
+    required this.hoverHolds,
+    required this.onHold,
     required this.onUse,
     required this.child,
   });
@@ -1226,30 +1243,59 @@ class _ChromeHold extends StatefulWidget {
 }
 
 class _ChromeHoldState extends State<_ChromeHold> {
-  bool _inside = false;
+  bool _hovered = false;
+  final Set<int> _pressed = {};
+  bool _held = false;
 
-  void _set(bool inside) {
-    if (_inside == inside) return;
-    _inside = inside;
-    widget.onHover(inside);
+  void _update() {
+    final held = _hovered || _pressed.isNotEmpty;
+    if (held == _held) return;
+    _held = held;
+    widget.onHold(held);
+  }
+
+  void _hover(bool inside) {
+    if (!widget.hoverHolds) {
+      if (inside) widget.onUse();
+      return;
+    }
+    _hovered = inside;
+    _update();
+  }
+
+  void _release(int pointer) {
+    _pressed.remove(pointer);
+    _update();
   }
 
   @override
   void dispose() {
-    if (_inside) {
-      _inside = false;
-      widget.onHover(false);
+    if (_held) {
+      _held = false;
+      widget.onHold(false);
     }
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => MouseRegion(
-        onEnter: (_) => _set(true),
-        onExit: (_) => _set(false),
-        child: Listener(
-          onPointerDown: (_) => widget.onUse(),
-          child: widget.child,
+  Widget build(BuildContext context) => Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onFocusChange: (focused) {
+          if (focused) widget.onUse();
+        },
+        child: MouseRegion(
+          onEnter: (_) => _hover(true),
+          onExit: (_) => _hover(false),
+          child: Listener(
+            onPointerDown: (e) {
+              _pressed.add(e.pointer);
+              _update();
+            },
+            onPointerUp: (e) => _release(e.pointer),
+            onPointerCancel: (e) => _release(e.pointer),
+            child: widget.child,
+          ),
         ),
       );
 }

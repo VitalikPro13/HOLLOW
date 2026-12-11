@@ -87,7 +87,13 @@ The in-chat bubble's own control bar (`_ControlBar` in `video_message_bubble.dar
 
 ## Controls fade
 
-The top bar, the chevrons, the video transport and the strip fade together after `kMediaChromeHideDelay` (2 s) without use; a mouse move anywhere brings them back, a tap on the image toggles them on a phone, and reduce motion or an open info panel keeps them up. **Use restarts the delay, not just movement (#193):** each control group sits in a `_ChromeHold` (`media_viewer_route.dart`): while the mouse rests on one nothing hides (a click does not move the pointer, so no hover event follows it), a press on one (mouse or touch) counts as use, and a handled shortcut in `_onKey` counts as use too. A group removed while hovered (the chevron at the last item, a walked-away video's transport) reports its own exit on dispose, since Flutter sends none, or the controls would stay up for good. Tests: `test/media_viewer_test.dart` "#193".
+The top bar, the chevrons, the video transport and the strip fade together after `kMediaChromeHideDelay` (2 s) without use; a mouse move anywhere or walking to another item brings them back, a tap on the picture toggles them on a phone (image AND video: there a video's play is the transport's button, while a desktop click on a video plays it and shows the controls, `MediaVideoPage.tapPlays`/`onTap`), and reduce motion or an open info panel keeps them up. **Use, not just movement, keeps them (#193):** each control group (and the poster's Play button) sits in a `_ChromeHold` (`media_viewer_route.dart`):
+- a press HOLDS until its pointer lifts or cancels, wherever it has wandered (a Listener gets the up outside its box), so a finger scrubbing the strip or a mouse drag that strays never fades under the hand; the delay restarts at the lift;
+- a resting mouse holds on a desktop only; on Android and iOS hover is use (a restart), never a hold, because Android drops hover exits (a lifted S Pen, a DeX mouse) and would pin one;
+- keyboard focus arriving (Tab onto a hidden control) and a handled shortcut in `_onKey` are use;
+- a group removed while held (the chevron at the last item) releases its own hold on dispose, since Flutter sends no exit.
+
+Widget tests reach the phone branch through `debugMobileMediaPlatform` (`fullscreen_media_chrome.dart`), since tests run on a desktop host. Tests: `test/media_viewer_test.dart`.
 
 ---
 

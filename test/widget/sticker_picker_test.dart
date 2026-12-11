@@ -12,7 +12,9 @@ import 'package:hollow/src/rust/api/stickers.dart' as stickers_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/emote_image.dart';
 import 'package:hollow/src/ui/chat/gif_picker.dart' show PickerListDropdown;
+import 'package:hollow/src/ui/components/hollow_chip.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
+import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/chat/sticker_picker.dart';
 
 String _h(int i) => i.toRadixString(16) * 64;
@@ -369,6 +371,44 @@ void main() {
     await tester.tap(optionsButton('List options'));
     expect(openedAt, isNotNull);
   });
+
+  testWidgets('the list chip keeps one size with or without options',
+      (tester) async {
+    Future<(Size, Size)> sizes(ValueChanged<Offset>? onOptions) async {
+      await tester.pumpWidget(MaterialApp(
+        theme: HollowThemeData.dark(),
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.topLeft,
+            child: PickerListDropdown(
+              label: 'autumn',
+              semanticLabel: 'Sticker pack: autumn',
+              onOpen: (_) {},
+              onOptions: onOptions,
+            ),
+          ),
+        ),
+      ));
+      final chip = find.byType(HollowChip);
+      final painted = find
+          .descendant(of: chip, matching: find.byType(HollowPressable))
+          .first;
+      return (tester.getSize(painted), tester.getSize(chip));
+    }
+
+    final (paintedWithout, boxWithout) = await sizes(null);
+    final (paintedWith, boxWith) = await sizes((_) {});
+    // One chip size: the row's height is never the chip's.
+    expect(paintedWithout.height, paintedWith.height);
+    expect(paintedWithout.height, lessThan(32));
+    expect(boxWithout.height, boxWith.height);
+    if (HollowChip.onTouchPlatform) {
+      expect(boxWith.height, greaterThanOrEqualTo(HollowChip.touchSize),
+          reason: 'a finger gets a full target around the painted chip');
+    }
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.windows, TargetPlatform.android}));
 
   testWidgets('Add to pack opens a second menu listing the packs it is not in',
       (tester) async {
