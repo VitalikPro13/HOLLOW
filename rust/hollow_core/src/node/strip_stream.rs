@@ -6,12 +6,15 @@
 //! - a movie (ISO/QuickTime, Matroska, AVI) is planned by a walker that reads it through
 //!   bounded windows ([`Doc`]) and streamed through [`ZeroingReader`]: the same in-place
 //!   edits as `media_strip::strip_video`, never more than a few windows in memory;
-//! - any other photo, raw or sound file goes through `media_strip::strip_for_send` itself,
-//!   in memory, up to [`WHOLE_MAX`]; past that it is refused;
-//! - bytes no format claims, under a name no strip lists, keep their bytes.
+//! - a movie of sound (m4a, m4b, any ISO file whose tracks are all sound) is planned and
+//!   streamed the same way, with `media_strip::strip_sound`'s edits;
+//! - any other photo or raw goes through `media_strip::strip_for_send` itself, in memory,
+//!   up to [`WHOLE_MAX`]; past that it is refused;
+//! - bytes no format claims keep their bytes under a name no strip lists, and are refused
+//!   under a sound's name.
 //!
-//! The walker must answer exactly as `media_strip::strip_video` does; the test build
-//! checks that on every input the strip's own tests feed it (`parity`).
+//! The walker must answer exactly as `media_strip::strip_video` and `strip_sound` do; the
+//! test build checks that on every input the strip's own tests feed them (`parity`).
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -19,13 +22,13 @@ use std::ops::Range;
 use std::path::Path;
 
 use super::media_strip::{
-    AFTER_FTYP, AUDIO_BRANDS, IMAGE_EXTS, JXL_SIGNATURE, QUICKTIME_FIRST, RAW_EXTS, REFUSED, SOUND_EXTS, SOUND_TRACKS,
-    VIDEO_EXTS,
+    AFTER_FTYP, AUDIO_BRANDS, IMAGE_EXTS, JXL_SIGNATURE, QUICKTIME_FIRST, RAW_EXTS, REFUSED, SOUND_EXTS, SOUND_PLACES,
+    SOUND_TRACKS, VIDEO_EXTS,
 };
 
-/// The largest photo, raw or sound file the pass cleans in memory (it holds the file and
-/// its cleaned copy at once). Larger is refused with its own code, at staging and by the
-/// pass: no strip of those formats streams yet.
+/// The largest photo or raw the pass cleans in memory (it holds the file and its cleaned
+/// copy at once). Larger is refused with its own code, at staging and by the pass: no
+/// strip of those formats streams.
 pub(crate) const WHOLE_MAX: u64 = 256 * 1024 * 1024;
 
 /// The most structure one strip holds at once (boxes listed, edits, ranges,
@@ -55,8 +58,12 @@ type R<T> = Result<T, String>;
 pub(crate) enum Kind {
     /// A movie: the walker's plan, streamed.
     Movie,
-    /// A photo, raw or sound file: `media_strip::strip_for_send`, in memory.
+    /// A movie of sound: the walker's plan of `media_strip::strip_sound`, streamed.
+    Sound,
+    /// A photo or raw: `media_strip::strip_for_send`, in memory.
     Whole,
+    /// Refused at any size: a sound's name over bytes no format claims (HOL-SEC-287).
+    Refused,
     /// Nothing to clean.
     Plain,
 }
@@ -112,7 +119,9 @@ impl<S: Read> Read for CleanReader<S> {
 
 /// Plans the clean of a large file read through `src` (one handle: the plan and the pass
 /// read the same file), refusing where the strip refuses, and leaves `src` at its start.
-pub(crate) fn large_clean(src: &mut (impl Read + Seek), ext: &str) -> Result<LargeClean, String> {
+/// The kind is the one the plan was made for: the copy's re-walk takes that one, never a
+/// second reading of a source that may have changed since.
+pub(crate) fn large_clean(src: &mut (impl Read + Seek), ext: &str) -> Result<(Kind, LargeClean), String> {
     let read_failed = |e: io::Error| format!("Failed to read file: {e}");
     let len = src.seek(SeekFrom::End(0)).map_err(read_failed)?;
     let kind = {
@@ -123,6 +132,14 @@ pub(crate) fn large_clean(src: &mut (impl Read + Seek), ext: &str) -> Result<Lar
         Kind::Movie => {
             let planned = plan(&mut Windowed::new(&mut *src, len), len);
             planned.map_err(Fault::for_sender).map(LargeClean::Stream)
+        }
+        Kind::Sound => {
+            let planned = plan_sound(&mut Windowed::new(&mut *src, len), len);
+            planned.map_err(Fault::for_sender).map(LargeClean::Stream)
+        }
+        Kind::Refused => {
+            hollow_log!("[HOLLOW-FILE] metadata strip refused a {len}-byte file: a sound name over bytes no format claims");
+            Err(REFUSED.to_string())
         }
         Kind::Plain => Ok(LargeClean::Stream(StripPlan::new(whole(len), len)?)),
         Kind::Whole if len > WHOLE_MAX => {
@@ -143,22 +160,31 @@ pub(crate) fn large_clean(src: &mut (impl Read + Seek), ext: &str) -> Result<Lar
         }
     };
     src.seek(SeekFrom::Start(0)).map_err(read_failed)?;
-    out
+    out.map(|clean| (kind, clean))
 }
 
-/// A headers-only re-walk of a finished at-rest copy of a movie: `true` when stripping
-/// it again would change nothing. A copy that no longer reads as a movie, or no longer
-/// parses, is refused. A copy cleaned in memory is the strip's own output.
+/// A re-walk of a finished at-rest copy of a streamed file: `true` when it still reads as
+/// the kind planned and holds nothing its strip removes (a plain copy: still plain, from its
+/// header). A copy that no longer parses is refused. A copy cleaned in memory (`Whole`) is
+/// the strip's own output of what it read, so it is not walked again.
 pub(crate) fn rewalk_clean(at_rest_copy: &Path, ext: &str, kind: Kind) -> Result<bool, String> {
-    if kind != Kind::Movie {
+    if !matches!(kind, Kind::Movie | Kind::Sound | Kind::Plain) {
         return Ok(true);
     }
     let read_failed = |e: String| format!("Failed to read file: {e}");
     let mut file = super::at_rest::Reader::open(at_rest_copy).map_err(read_failed)?;
     let len = file.plain_len();
     let mut src = Windowed::new(&mut file, len);
-    if kind_of(&mut Doc::new(&mut src, len), ext)? != Kind::Movie {
+    if kind_of(&mut Doc::new(&mut src, len), ext)? != kind {
         return Ok(false);
+    }
+    if kind == Kind::Plain {
+        return Ok(true);
+    }
+    if kind == Kind::Sound {
+        // The strip frees a capture key's value under a kind no key names, so stripping
+        // its own output refuses: the copy is checked for what the strip removes instead.
+        return sound_copy_clean(&mut src, len).map_err(Fault::for_sender);
     }
     let plan = plan(&mut src, len).map_err(Fault::for_sender)?;
     plan.changes_nothing(&mut src).map_err(|e| read_failed(e.to_string()))
@@ -199,12 +225,14 @@ fn kind_of(d: &mut Doc, ext: &str) -> R<Kind> {
         Some(Content::Video) => Kind::Movie,
         // Under a video's name a movie of sound is cleaned as one.
         Some(Content::Sound) if named(VIDEO_EXTS) => Kind::Movie,
-        Some(Content::Movie) if !named(SOUND_EXTS) => Kind::Movie,
+        Some(Content::Sound) => Kind::Sound,
+        Some(Content::Movie) if named(SOUND_EXTS) => Kind::Sound,
+        Some(Content::Movie) => Kind::Movie,
         Some(_) => Kind::Whole,
         None if named(VIDEO_EXTS) => Kind::Movie,
         // A movie of sound no format claims is damage the strip refuses (HOL-SEC-287); a
         // raw AAC stream is no movie.
-        None if named(SOUND_EXTS) && ext != "aac" => Kind::Whole,
+        None if named(SOUND_EXTS) && ext != "aac" => Kind::Refused,
         // The strip refuses these, or keeps a bare JPEG XL codestream as it is.
         None if named(IMAGE_EXTS) => Kind::Whole,
         None => Kind::Plain,
@@ -564,12 +592,31 @@ impl Fault {
 
 /// The walker's plan of a movie: `media_strip::strip_video`'s edits, in place.
 fn plan(src: &mut dyn Source, len: u64) -> Result<StripPlan, Fault> {
+    plan_with(src, len, strip_video)
+}
+
+/// The walker's plan of a movie of sound: `media_strip::strip_sound`'s edits, in place.
+fn plan_sound(src: &mut dyn Source, len: u64) -> Result<StripPlan, Fault> {
+    plan_with(src, len, strip_sound)
+}
+
+fn plan_with(src: &mut dyn Source, len: u64, strip: fn(&mut Doc) -> R<()>) -> Result<StripPlan, Fault> {
     let mut d = Doc::new(src, len);
-    let walked = strip_video(&mut d).and_then(|()| d.in_place());
+    let walked = strip(&mut d).and_then(|()| d.in_place());
     if let Some(e) = d.io.take() {
         return Err(Fault::Read(e));
     }
     StripPlan::new(walked.map_err(Fault::Parse)?, len).map_err(Fault::Parse)
+}
+
+/// Whether a cleaned copy of a movie of sound holds nothing `strip_sound` removes.
+fn sound_copy_clean(src: &mut dyn Source, len: u64) -> Result<bool, Fault> {
+    let mut d = Doc::new(src, len);
+    let clean = sound_left_clean(&mut d);
+    if let Some(e) = d.io.take() {
+        return Err(Fault::Read(e));
+    }
+    clean.map_err(Fault::Parse)
 }
 
 fn whole(len: u64) -> Vec<Piece> {
@@ -679,19 +726,27 @@ impl<'a> Doc<'a> {
     /// Whether `pat` occurs in `range`, ASCII case ignored.
     fn holds_ci(&mut self, range: Range<u64>, pat: &[u8]) -> R<bool> {
         let mut buf = std::mem::take(&mut self.scratch);
-        let found = self.holds_ci_with(range, pat, &mut buf);
+        let found = self.holds_with(range, pat, true, &mut buf);
         self.scratch = buf;
         found
     }
 
-    fn holds_ci_with(&mut self, range: Range<u64>, pat: &[u8], buf: &mut Vec<u8>) -> R<bool> {
+    /// Whether `pat` occurs in `range`, byte for byte.
+    fn holds(&mut self, range: Range<u64>, pat: &[u8]) -> R<bool> {
+        let mut buf = std::mem::take(&mut self.scratch);
+        let found = self.holds_with(range, pat, false, &mut buf);
+        self.scratch = buf;
+        found
+    }
+
+    fn holds_with(&mut self, range: Range<u64>, pat: &[u8], ci: bool, buf: &mut Vec<u8>) -> R<bool> {
         let k = pat.len() as u64;
         let mut want = FIRST_READ.max(pat.len());
         let mut at = range.start;
         while at + k <= range.end {
             let take = (range.end - at).min(want as u64) as usize;
             let buf = self.scratch_fill(buf, at, take)?;
-            if buf.windows(pat.len()).any(|w| w.eq_ignore_ascii_case(pat)) {
+            if buf.windows(pat.len()).any(|w| if ci { w.eq_ignore_ascii_case(pat) } else { w == pat }) {
                 return Ok(true);
             }
             // The next read starts where a match could still begin.
@@ -1859,6 +1914,317 @@ fn strip_riff_chunks(d: &mut Doc, from: u64, to: u64, depth: u32) -> R<()> {
 }
 
 
+// ── a movie of sound (`media_strip::strip_sound`) ──────────────────────────
+
+/// Strips a movie of sound of where and when it was recorded and on what, as
+/// `media_strip::strip_sound` does: `©xyz` and `loci` freed, the `mdta` capture keys
+/// blanked and their values freed, its tags kept. A walk that fails refuses the file
+/// (HOL-SEC-287); a recording cut short in its `mdat` keeps its bytes only while it names
+/// no place.
+fn strip_sound(d: &mut Doc) -> R<()> {
+    let (found, cut_short) = sound_places(d)?;
+    if cut_short && !found.is_empty() {
+        return Err("a recording cut short names a place".into());
+    }
+    for b in &found {
+        if &b.kind == b"meta" {
+            strip_capture_keys(d, b)?;
+        } else {
+            to_free(d, b)?;
+        }
+    }
+    if names_a_place(d)? {
+        return Err("a location where the sound clean does not look".into());
+    }
+    Ok(())
+}
+
+/// Whether a cleaned movie of sound holds nothing [`strip_sound`] removes: no `©xyz` or
+/// `loci` where its walk looks, no capture key left in a recorder's key list, and no place
+/// where it does not look. A copy whose walk fails errs.
+fn sound_left_clean(d: &mut Doc) -> R<bool> {
+    let (found, cut_short) = sound_places(d)?;
+    if cut_short && !found.is_empty() {
+        return Ok(false);
+    }
+    for b in &found {
+        if &b.kind != b"meta" {
+            return Ok(false);
+        }
+        // Keys the strip blanked: their values must be gone too, or a plan made from one
+        // reading streamed over another (review F1).
+        let (mut left, mut blanked) = (false, Vec::new());
+        let (count, ilst) = each_key(d, b, |d, (index, name), captured| {
+            left |= captured;
+            if !captured && name.start < name.end && all_zero(d, name)? {
+                if blanked.len() >= MAX_HELD {
+                    return Err(cap("keys"));
+                }
+                blanked.push(index);
+            }
+            Ok(())
+        })?;
+        if left {
+            return Ok(false);
+        }
+        let Some(ilst) = ilst else { continue };
+        let mut i = ilst.body;
+        while let Some(item) = next_box(d, i, ilst.end, false)? {
+            i = item.end;
+            if &item.kind == b"free" {
+                continue;
+            }
+            let index = u32::from_be_bytes(item.kind);
+            // `blanked` rises with the index.
+            if !(1..=count).contains(&index) || blanked.binary_search(&index).is_ok() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(!names_a_place(d)?)
+}
+
+/// Whether every byte in `r` is zero.
+fn all_zero(d: &mut Doc, r: Range<u64>) -> R<bool> {
+    let mut buf = std::mem::take(&mut d.scratch);
+    let mut zero = Ok(true);
+    let mut at = r.start;
+    while at < r.end && zero == Ok(true) {
+        let n = (r.end - at).min(WINDOW as u64) as usize;
+        zero = d.scratch_fill(&mut buf, at, n).map(|c| c.iter().all(|b| *b == 0));
+        at += n as u64;
+    }
+    d.scratch = buf;
+    zero
+}
+
+/// The `©xyz` and `loci` boxes and the `mdta` key lists of a movie of sound (user data at
+/// the top level, in a `moov` and in its tracks), read before any is changed, and whether
+/// its last box is an `mdat` cut short: the walk never reads a sound's samples, so it is
+/// still whole. Every box the strip lists must parse; which fails first does not matter,
+/// as any refuses the file.
+fn sound_places(d: &mut Doc) -> R<(Vec<Bx>, bool)> {
+    let len = d.len;
+    let mut walked = 0;
+    let failed = loop {
+        match next_box(d, walked, len, true) {
+            Ok(Some(b)) => walked = b.end,
+            Ok(None) => break None,
+            Err(e) => break Some(e),
+        }
+    };
+    let (end, cut_short) = match failed {
+        None => (len, false),
+        Some(e) => {
+            if !cut_mdat(d, walked)? {
+                return Err(e);
+            }
+            (walked, true)
+        }
+    };
+    let mut found = Vec::new();
+    let mut saw_moov = false;
+    let mut i = 0;
+    while let Some(b) = next_box(d, i, end, true)? {
+        i = b.end;
+        if user_data(&b.kind) {
+            sound_holder(d, &b, &mut found)?;
+        } else if &b.kind == b"moov" {
+            saw_moov = true;
+            let mut j = b.body;
+            while let Some(k) = next_box(d, j, b.end, false)? {
+                j = k.end;
+                if user_data(&k.kind) {
+                    sound_holder(d, &k, &mut found)?;
+                } else if &k.kind == b"trak" {
+                    let mut t = k.body;
+                    while let Some(u) = next_box(d, t, k.end, false)? {
+                        t = u.end;
+                        if user_data(&u.kind) {
+                            sound_holder(d, &u, &mut found)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Only a movie walked before the cut proves the rest is samples.
+    if cut_short && !saw_moov {
+        return Err("a recording cut short before its movie".into());
+    }
+    Ok((found, cut_short))
+}
+
+/// Adds the places a user data box `h` names to `found`: itself when it is a recorder's
+/// key list, else its `©xyz`, `loci` and key list children.
+fn sound_holder(d: &mut Doc, h: &Bx, found: &mut Vec<Bx>) -> R<()> {
+    let mut keep = |b: Bx| {
+        if found.len() >= MAX_HELD {
+            return Err(cap("places"));
+        }
+        found.push(b);
+        Ok(())
+    };
+    if &h.kind == b"meta" {
+        if recorder_keys(d, h)?.is_some() {
+            keep(*h)?;
+        }
+        return Ok(());
+    }
+    // `top`: QuickTime ends a `udta` with a 32-bit zero.
+    let mut i = h.body;
+    while let Some(k) = next_box(d, i, h.end, true)? {
+        i = k.end;
+        if SOUND_PLACES.contains(&&k.kind) || (&k.kind == b"meta" && recorder_keys(d, &k)?.is_some()) {
+            keep(k)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the box at `at` is an `mdat` whose size runs past the file's end.
+fn cut_mdat(d: &mut Doc, at: u64) -> R<bool> {
+    let size = match d.get::<4>(at)?.map(u32::from_be_bytes) {
+        Some(1) => d.get::<8>(at + 8)?.map(u64::from_be_bytes),
+        s => s.map(u64::from),
+    };
+    Ok(d.at(at + 4, b"mdat")? && size.is_some_and(|s| s > d.len - at))
+}
+
+/// The first `hdlr` and every `keys` and `ilst` of a `meta` holding QuickTime's key list
+/// (`mdta`), laid out as ISO or as QuickTime writes it; None for iTunes tags (`mdir`). An
+/// error when no layout parses to a handler: what it holds is unknown.
+fn recorder_keys(d: &mut Doc, m: &Bx) -> R<Option<Vec<Bx>>> {
+    let mut known = false;
+    for from in [m.body + 4, m.body] {
+        let Ok(kids) = try_boxes(d, from.min(m.end)..m.end, false, &[b"keys", b"ilst"], &[b"hdlr"])? else { continue };
+        let Some(hdlr) = find(&kids, b"hdlr").copied() else { continue };
+        if d.get::<4>(hdlr.body + 8)? == Some(*b"mdta") {
+            return Ok(Some(kids));
+        }
+        known = true;
+    }
+    if known { Ok(None) } else { Err("a meta box without a readable handler".into()) }
+}
+
+/// Walks the key list of the recorder's `meta` box `m`, calling `each` with every key's
+/// index, the range of its name and whether it is a capture key; the key count.
+fn each_key(d: &mut Doc, m: &Bx, mut each: impl FnMut(&mut Doc, (u32, Range<u64>), bool) -> R<()>) -> R<(u32, Option<Bx>)> {
+    let kids = recorder_keys(d, m)?.ok_or("no key list")?;
+    let keys = find(&kids, b"keys").copied().ok_or("no keys")?;
+    // A second key or value list would go unread.
+    if [b"keys", b"ilst"].iter().any(|k| kids.iter().filter(|b| &b.kind == *k).count() > 1) {
+        return Err("a key list with two key or value lists".into());
+    }
+    let count = d.be32(keys.body + 4)?;
+    let mut at = keys.body + 8;
+    for index in 1..=count {
+        let size = u64::from(d.be32(at)?);
+        let end = at.checked_add(size).filter(|e| size >= 8 && *e <= keys.end).ok_or("a key overruns its list")?;
+        let captured = capture_key(d, at + 8..end)?;
+        each(d, (index, at + 8..end), captured)?;
+        at = end;
+    }
+    Ok((count, find(&kids, b"ilst").copied()))
+}
+
+/// Blanks the capture keys of an `mdta` key list and frees their values.
+fn strip_capture_keys(d: &mut Doc, m: &Bx) -> R<()> {
+    let mut gone: Vec<u32> = Vec::new();
+    let (count, ilst) = each_key(d, m, |d, (index, name), captured| {
+        if captured {
+            if gone.len() >= MAX_HELD {
+                return Err(cap("keys"));
+            }
+            d.zero(name)?;
+            gone.push(index);
+        }
+        Ok(())
+    })?;
+    // Blanked names whose values cannot be found, or a value naming no key, would leave a
+    // value the walk cannot place.
+    let Some(ilst) = ilst else {
+        return if gone.is_empty() { Ok(()) } else { Err("capture keys without their values".into()) };
+    };
+    let mut i = ilst.body;
+    while let Some(item) = next_box(d, i, ilst.end, false)? {
+        i = item.end;
+        let index = u32::from_be_bytes(item.kind);
+        if !(1..=count).contains(&index) {
+            return Err("a value naming no key".into());
+        }
+        // `gone` rises with the index.
+        if gone.binary_search(&index).is_ok() {
+            to_free(d, &item)?;
+        }
+    }
+    Ok(())
+}
+
+/// A key a recorder writes about the capture rather than the recording: a location, or
+/// Apple's capture date, make and model.
+fn capture_key(d: &mut Doc, name: Range<u64>) -> R<bool> {
+    const APPLE: &[u8] = b"com.apple.quicktime.";
+    if d.holds(name.clone(), b"location")? {
+        return Ok(true);
+    }
+    let n = name.end - name.start;
+    if n > (APPLE.len() + b"creationdate".len()) as u64 {
+        return Ok(false);
+    }
+    let mut b = [0u8; 32];
+    let b = &mut b[..n as usize];
+    d.fill(name.start, b)?;
+    let apple = b.strip_prefix(APPLE).unwrap_or(b"");
+    Ok([&b"creationdate"[..], b"make", b"model"].contains(&apple))
+}
+
+/// The furthest past its start a place the byte scan looks for runs: an `mdta` key list
+/// entry of up to 256 bytes.
+const PLACE_REACH: u64 = 256;
+
+/// Whether the file still names a place anywhere in its bytes, as
+/// `media_strip::names_a_place` reads them: Apple's ISO 6709 key, a `©xyz` or `loci` box
+/// header, or a key list entry naming a location. Scans the whole file, a window at a time.
+fn names_a_place(d: &mut Doc) -> R<bool> {
+    let mut buf = std::mem::take(&mut d.scratch);
+    let found = names_a_place_with(d, &mut buf);
+    d.scratch = buf;
+    found
+}
+
+fn names_a_place_with(d: &mut Doc, buf: &mut Vec<u8>) -> R<bool> {
+    const APPLE_LOCATION: &[u8] = b"com.apple.quicktime.location";
+    let len = d.len;
+    let (mut at, mut want) = (0u64, FIRST_READ as u64);
+    while at < len {
+        // Each read judges `starts` positions and holds the bytes each may need after it.
+        let starts = (len - at).min(want);
+        let take = (len - at).min(starts + PLACE_REACH) as usize;
+        let chunk = d.scratch_fill(buf, at, take)?;
+        for k in 0..starts as usize {
+            let w = &chunk[k..];
+            let Some(head) = w.get(..8) else { break };
+            if w.starts_with(APPLE_LOCATION) {
+                return Ok(true);
+            }
+            let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let named = match &head[4..] {
+                b"\xA9xyz" => (12..=256).contains(&size),
+                b"loci" => (12..=0x1_0000).contains(&size),
+                b"mdta" => (9..=256).contains(&size) && w.get(8..size).is_some_and(|n| n.windows(8).any(|x| x == b"location")),
+                _ => false,
+            };
+            if named {
+                return Ok(true);
+            }
+        }
+        at += starts;
+        want = (want * 2).min(WINDOW as u64);
+    }
+    Ok(false)
+}
+
 // ── what a file is (`media_strip::content_of`, read through windows) ────────
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2159,11 +2525,12 @@ fn handlers_left_with(d: &mut Doc, buf: &mut Vec<u8>) -> R<(bool, bool)> {
 
 #[cfg(test)]
 pub(crate) mod parity {
-    //! Test builds only: every movie `media_strip::strip_video` strips is walked here too,
-    //! and every `media_strip::strip_for_send` checks that [`super::kind_of`] names the
-    //! strip it took. The base strip is the reference; the hooks only assert.
+    //! Test builds only: every movie `media_strip::strip_video` strips and every movie of
+    //! sound `media_strip::strip_sound` strips is walked here too, and every
+    //! `media_strip::strip_for_send` checks that [`super::kind_of`] names the strip it took.
+    //! The base strip is the reference; the hooks only assert.
 
-    use super::{kind_of, plan, Doc, Kind, Mem, CAP};
+    use super::{kind_of, plan, plan_sound, sound_copy_clean, Doc, Fault, Kind, Mem, CAP};
     use std::cell::Cell;
 
     thread_local! {
@@ -2185,29 +2552,47 @@ pub(crate) mod parity {
     /// `media_strip::strip_video`'s hook: the walker's plan of `input` must clean exactly
     /// as the strip does, or refuse where it refuses; past a cap it may refuse alone.
     pub(crate) fn movie(input: &[u8]) {
-        TOOK.set(Some(Kind::Movie));
+        check(input, Kind::Movie);
+    }
+
+    /// `media_strip::strip_sound`'s hook, as [`movie`]; a recording the walker cleans must
+    /// also re-walk clean, as the large pass's copy does.
+    pub(crate) fn sound(input: &[u8]) {
+        check(input, Kind::Sound);
+    }
+
+    fn check(input: &[u8], kind: Kind) {
+        TOOK.set(Some(kind));
         if CHECKING.get() {
             return;
         }
         aside(|| {
             CHECKING.set(true);
             let mut want = input.to_vec();
-            let base = super::super::media_strip::strip_video(&mut want);
-            let walked = plan(&mut Mem(input), input.len() as u64);
+            let len = input.len() as u64;
+            let (base, walked) = if kind == Kind::Sound {
+                (super::super::media_strip::strip_sound(&mut want), plan_sound(&mut Mem(input), len))
+            } else {
+                (super::super::media_strip::strip_video(&mut want), plan(&mut Mem(input), len))
+            };
             match (base, walked) {
                 (Ok(()), Ok(p)) => {
                     let got = p.apply(input.to_vec());
                     if got != want {
                         let at = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
-                        panic!("the walker's clean differs from the strip's at byte {at} of {} ({} out)", input.len(), got.len());
+                        panic!("the walker's {kind:?} clean differs from the strip's at byte {at} of {} ({} out)", input.len(), got.len());
+                    }
+                    if kind == Kind::Sound {
+                        let again = sound_copy_clean(&mut Mem(&got), len).map_err(Fault::into_reason);
+                        assert_eq!(again, Ok(true), "a cleaned {}-byte recording does not re-walk clean", input.len());
                     }
                 }
                 (Err(_), Err(_)) => {}
                 (Ok(()), Err(f)) => {
                     let e = f.into_reason();
-                    assert!(e.starts_with(CAP), "the walker refuses a {}-byte movie the strip cleans: {e}", input.len());
+                    assert!(e.starts_with(CAP), "the walker refuses a {}-byte {kind:?} the strip cleans: {e}", input.len());
                 }
-                (Err(e), Ok(_)) => panic!("the walker cleans a {}-byte movie the strip refuses: {e}", input.len()),
+                (Err(e), Ok(_)) => panic!("the walker cleans a {}-byte {kind:?} the strip refuses: {e}", input.len()),
             }
         })
     }
@@ -2218,8 +2603,8 @@ pub(crate) mod parity {
     }
 
     /// Held over one `media_strip::strip_for_send`: on drop, the strip it took must be
-    /// the one `kind_of` named. Movie and plain must match exactly; in memory is also
-    /// right for bytes the strip keeps.
+    /// the one `kind_of` named. Every kind must match exactly, but in memory is also right
+    /// for bytes the strip keeps.
     pub(crate) struct Dispatch {
         kind: Kind,
         before: Option<Kind>,
@@ -2241,9 +2626,8 @@ pub(crate) mod parity {
                 return;
             }
             let right = match took {
-                Kind::Movie => self.kind == Kind::Movie,
-                Kind::Plain => self.kind != Kind::Movie,
-                Kind::Whole => self.kind == Kind::Whole,
+                Kind::Plain => matches!(self.kind, Kind::Plain | Kind::Whole),
+                took => self.kind == took,
             };
             assert!(right, "kind_of names {:?} for a {}-byte .{} file the strip cleans as {took:?}", self.kind, self.len, self.ext);
         }
@@ -2515,7 +2899,8 @@ mod tests {
         names.extend(["", "bin", "txt", "pdf", "MP4", "nef", RAW_EXTS[0]]);
         let mut rng = Rng(0x0C0F_FEE5);
         let files: Vec<Vec<u8>> = movies().into_iter().chain(others()).map(|(_, b)| b).collect();
-        let heads = files.iter().flat_map(|f| (0..f.len().min(32)).map(|n| f[..n].to_vec()));
+        // Past 64 bytes a head reaches the box after an `ftyp` (HOL-SEC-287's `moov` past the end).
+        let heads = files.iter().flat_map(|f| (0..f.len().min(72)).map(|n| f[..n].to_vec()));
         let broken: Vec<Vec<u8>> = files.iter().flat_map(|f| (0..12).map(|_| mutate(&mut Rng(rng.next()), f)).collect::<Vec<_>>()).collect();
         let few = ["mp4", "mov", "webm", "m4a", "jpg", "heic", "jxl", "tif", "", "bin", "nef", "cr3"];
         let cases = files.iter().map(|f| (f.clone(), &names[..])).chain(heads.chain(broken).map(|f| (f, &few[..])));
@@ -2527,6 +2912,42 @@ mod tests {
                 assert_eq!(windowed, mem);
             }
         }
+    }
+
+    /// Every real file the strip's tests carry, cut at about a hundred places, reads and
+    /// cleans in the large pass as the strip does under every name a format goes by: the
+    /// cuts land inside boxes and blocks deep in the file that the heads above never reach.
+    #[test]
+    fn every_cut_of_a_real_file_reads_and_cleans_as_the_strip_does() {
+        let names = [
+            "mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "m4a", "m4b", "aac", "3ga", "jpg", "jfif", "heic", "avif", "tif", "dng", "jxl",
+            "png", "gif", "psd", "bmp", "mjpeg", "nef", "cr3", "", "bin", "MP4", "M4A",
+        ];
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/image_check_fixtures");
+        let mut files: Vec<_> = std::fs::read_dir(dir).expect("fixtures").flatten().map(|e| e.path()).collect();
+        files.sort();
+        let (mut cases, mut cleaned, mut streamed) = (0, 0, 0);
+        for path in files {
+            let f = std::fs::read(&path).expect("fixture");
+            let step = (f.len() / 97).max(1);
+            for cut in (0..f.len()).step_by(step).chain([f.len()]) {
+                let c = &f[..cut];
+                for ext in names {
+                    cases += 1;
+                    match (strip_for_send(ext, c.to_vec()), large_output(c, ext)) {
+                        (Ok(want), Ok((kind, got))) => {
+                            assert!(want == got, "{}: cut at {cut}, .{ext} ({kind:?}): the large pass sent other bytes", path.display());
+                            cleaned += 1;
+                            streamed += (kind != Kind::Whole) as usize;
+                        }
+                        (Err(_), Err(_)) => {}
+                        (Ok(_), Err(e)) => assert!(e.starts_with(CAP), "{}: cut at {cut}, .{ext}: refused alone: {e}", path.display()),
+                        (Err(e), Ok((kind, _))) => panic!("{}: cut at {cut}, .{ext}: sent ({kind:?}) what the strip refuses: {e}", path.display()),
+                    }
+                }
+            }
+        }
+        assert!(cleaned > cases / 20 && streamed > cases / 200, "the cuts still reach the strips ({cleaned} cleaned, {streamed} streamed of {cases})");
     }
 
     /// A `free` box at a top-level box boundary, sized so the boxes after it straddle the
@@ -2553,8 +2974,8 @@ mod tests {
     /// What the large pass sends for `f` under `ext`, read the way the pass reads it.
     fn large_output(f: &[u8], ext: &str) -> Result<(Kind, Vec<u8>), String> {
         let mut c = Cursor::new(f.to_vec());
-        let kind = kind_of_file(&mut c, ext)?;
-        let clean = large_clean(&mut c, ext)?;
+        let (kind, clean) = large_clean(&mut c, ext)?;
+        assert_eq!(kind_of_file(&mut c, ext), Ok(kind), "the plan's kind is the file's");
         let n = clean.out_len();
         let mut r = clean.into_reader(c);
         let mut out = Vec::new();
@@ -2573,8 +2994,8 @@ mod tests {
         const CASES: usize = 3_000;
         let (dir, _g) = at_rest_root();
         let copy = dir.path().join("copy.bin");
-        let few = ["mp4", "mov", "m4a", "mkv", "webm", "avi", "3gp", "jpg", "heic", "bin", "", "aac", "tif", "m4v"];
-        let files: Vec<(&str, Vec<u8>)> = movies().into_iter().chain(others()).collect();
+        let few = ["mp4", "mov", "m4a", "mkv", "webm", "avi", "3gp", "jpg", "heic", "bin", "", "aac", "tif", "m4v", "m4b", "3ga", "f4a"];
+        let files: Vec<(&str, Vec<u8>)> = movies().into_iter().chain(others()).chain(recordings()).collect();
         let mut rng = Rng(0xD1FF_0016);
         let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
         for (ext, f) in &files {
@@ -2590,15 +3011,17 @@ mod tests {
             let ext = if rng.below(3) == 0 { few[rng.below(few.len())] } else { ext };
             cases.push((ext.to_string(), v));
         }
-        let (mut same, mut streamed) = (0, 0);
+        let (mut same, mut streamed, mut sounds) = (0, 0, 0);
         for (ext, f) in &cases {
             match (strip_for_send(ext, f.clone()), large_output(f, ext)) {
                 (Ok(want), Ok((kind, got))) => {
                     assert!(want == got, "the large pass sent other bytes ({kind:?}, .{ext}, {} bytes)", f.len());
                     same += 1;
-                    if kind == Kind::Movie {
+                    if matches!(kind, Kind::Movie | Kind::Sound) {
                         std::fs::write(&copy, &got).unwrap();
-                        streamed += rewalk_clean(&copy, ext, kind).is_ok_and(|clean| clean) as usize;
+                        let clean = rewalk_clean(&copy, ext, kind).is_ok_and(|clean| clean) as usize;
+                        streamed += clean;
+                        sounds += clean * (kind == Kind::Sound) as usize;
                     }
                 }
                 (Err(_), Err(_)) => {}
@@ -2607,6 +3030,7 @@ mod tests {
             }
         }
         assert!(same > cases.len() / 4 && streamed > CASES / 20, "the cases still reach the strips ({same} same, {streamed} streamed of {})", cases.len());
+        assert!(sounds > CASES / 50, "recordings still stream ({sounds} of {})", cases.len());
     }
 
     fn sha(r: &mut impl Read) -> (String, u64) {
@@ -2650,7 +3074,7 @@ mod tests {
             let ((digest, len), peak) = crate::test_alloc::peak_during(|| {
                 let mut f = std::fs::File::open(path).unwrap();
                 assert_eq!(kind_of_file(&mut f, ext), Ok(Kind::Movie));
-                let clean = large_clean(&mut f, ext).expect("a large video strips");
+                let (_, clean) = large_clean(&mut f, ext).expect("a large video strips");
                 let mut r = clean.into_reader(f);
                 let out = sha(&mut r);
                 r.finish().expect("the source ended where planned");
@@ -2910,7 +3334,7 @@ mod tests {
     fn pass_sealed(path: &Path, raw: &[u8], ext: &str) -> Result<Vec<u8>, String> {
         crate::node::at_rest::write_all(path, raw).unwrap();
         let mut f = crate::node::at_rest::Reader::open(path)?;
-        let clean = large_clean(&mut f, ext)?;
+        let (_, clean) = large_clean(&mut f, ext)?;
         let mut r = clean.into_reader(f);
         let mut out = Vec::new();
         r.read_to_end(&mut out).map_err(|e| e.to_string())?;
@@ -3029,5 +3453,461 @@ mod tests {
             assert_eq!(kind_of(&mut Doc::new(&mut Mem(&d), d.len() as u64), "bin"), Ok(Kind::Plain), "MAX-{back}");
             assert_eq!(strip_for_send("bin", d.clone()).as_deref(), Ok(d.as_slice()), "MAX-{back}");
         }
+    }
+
+    /// A top-level recorder key list (`mdta`) naming `keys`, holding `values` (index, value)
+    /// in `lists` value lists.
+    fn recorder_meta(keys: &[&[u8]], values: &[(u32, &[u8])], lists: usize) -> Vec<u8> {
+        let names: Vec<u8> = keys.iter().flat_map(|k| bx(b"mdta", k)).collect();
+        let keys = full(b"keys", 0, &[&(keys.len() as u32).to_be_bytes()[..], &names].concat());
+        let data = |v: &[u8]| bx(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], v].concat());
+        let ilst = |v: &[(u32, &[u8])]| bx(b"ilst", &v.iter().flat_map(|(k, v)| bx(&k.to_be_bytes(), &data(v))).collect::<Vec<u8>>());
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"mdta", &[0; 13]].concat());
+        let mut kids = vec![hdlr, keys];
+        if lists == 1 {
+            kids.push(ilst(values));
+        } else {
+            kids.extend(values.iter().map(|v| ilst(std::slice::from_ref(v))));
+        }
+        full(b"meta", 0, &kids.concat())
+    }
+
+    /// A 3GPP `loci` box naming `LOCATION`.
+    fn loci() -> Vec<u8> {
+        full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0, 0], &[0; 12], b"earth\0"].concat())
+    }
+
+    /// A located recording whose `mdat` holds `pad` more bytes than its head carries (the
+    /// caller writes them), and a top-level `udta` naming a place to follow them: the head
+    /// and the tail.
+    fn big_song(pad: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut head = sound_with_tags(b"M4A ", true);
+        let mdat = head.windows(4).rposition(|w| w == b"mdat").expect("mdat") - 4;
+        let size = u32::from_be_bytes(head[mdat..mdat + 4].try_into().unwrap()) as u64 + pad;
+        head[mdat..mdat + 4].copy_from_slice(&u32::try_from(size).expect("a 32-bit mdat").to_be_bytes());
+        (head, bx(b"udta", &loci()))
+    }
+
+    /// Every recording the sound strip must answer for: music and recordings under every
+    /// sound brand, located or not, the real files, a QuickTime recording, places at the top
+    /// level and past window edges, and a recording laid out `mdat` first.
+    fn recordings() -> Vec<(&'static str, Vec<u8>)> {
+        let mut v = Vec::new();
+        for brand in [b"M4A ", b"M4B ", b"isom", b"mp42", b"dash", b"qt  "] {
+            v.push(("m4a", sound_with_tags(brand, false)));
+            v.push(("m4a", sound_with_tags(brand, true)));
+        }
+        for name in ["sound_isom_cover.m4a", "sound_mdta_keys.m4a", "sound_mp42_cover.m4a", "sound_located_qt.mov"] {
+            v.push(("m4a", real(name)));
+        }
+        let song = sound_with_tags(b"M4A ", true);
+        v.push(("m4b", [song.clone(), bx(b"udta", &loci())].concat()));
+        let (head, tail) = big_song(150_000);
+        v.push(("m4a", [head, vec![0x21; 150_000], tail].concat()));
+        let at = |kind: &[u8; 4]| {
+            let k = song.windows(4).position(|w| w == kind).expect("box") - 4;
+            k..k + u32::from_be_bytes(song[k..k + 4].try_into().unwrap()) as usize
+        };
+        v.push(("m4a", [&song[at(b"ftyp")], &song[at(b"mdat")], &song[at(b"moov")]].concat()));
+        // Places in a track's and the movie's user data, one too long for the byte scan.
+        let plain = sound_with_tags(b"M4A ", false);
+        let big_loci = full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0; 14], &vec![b'n'; 70_000], b"\0"].concat());
+        for place in [loci(), big_loci] {
+            v.push(("m4a", put_in(&plain, &[b"moov", b"trak"], &bx(b"udta", &place))));
+            v.push(("m4a", put_in(&plain, &[b"moov", b"udta"], &place)));
+        }
+        v
+    }
+
+    /// `extra` appended inside the box `path` names (outermost first, each the first of
+    /// its kind inside the one before), every size on the way grown to hold it.
+    fn put_in(d: &[u8], path: &[&[u8; 4]], extra: &[u8]) -> Vec<u8> {
+        let mut spans = Vec::new();
+        let mut from = 0;
+        for kind in path {
+            let k = from + d[from..].windows(4).position(|w| w == *kind).expect("box") - 4;
+            spans.push(k..k + u32::from_be_bytes(d[k..k + 4].try_into().unwrap()) as usize);
+            from = k + 8;
+        }
+        let end = spans.last().expect("path").end;
+        let mut out = [&d[..end], extra, &d[end..]].concat();
+        for r in spans {
+            out[r.start..r.start + 4].copy_from_slice(&((r.len() + extra.len()) as u32).to_be_bytes());
+        }
+        out
+    }
+
+    /// The sound walker, through memory and through windows, cleans `bytes` exactly as
+    /// `media_strip::strip_sound` does, refuses where it refuses, and refuses alone only at
+    /// a cap. True when the strip cleans it.
+    fn agree_sound(bytes: &[u8]) -> bool {
+        let mut want = bytes.to_vec();
+        let want = crate::node::media_strip::strip_sound(&mut want).map(|()| want);
+        let len = bytes.len() as u64;
+        let walk = |src: &mut dyn Source| plan_sound(src, len).map(|p| p.apply(bytes.to_vec())).map_err(Fault::into_reason);
+        for got in [walk(&mut Mem(bytes)), walk(&mut Windowed::new(Cursor::new(bytes), len))] {
+            match (&want, &got) {
+                (Ok(w), Ok(g)) => assert!(w == g, "the sound walker's clean differs ({} bytes)", bytes.len()),
+                (Err(_), Err(_)) => {}
+                (Ok(_), Err(e)) => assert!(e.starts_with(CAP), "the sound walker refuses what the strip cleans: {e}"),
+                (Err(e), Ok(_)) => panic!("the sound walker cleans what the strip refuses: {e}"),
+            }
+        }
+        want.is_ok()
+    }
+
+    /// The sound walker answers as `strip_sound` on every recording, cut anywhere and broken
+    /// thousands of ways, and a recording it cleans loses its place and keeps its tags.
+    #[test]
+    fn the_sound_walker_matches_on_every_cut_and_broken_recording() {
+        let mut rng = Rng(0x500D_0016);
+        let (mut cases, mut cleaned) = (0, 0);
+        for (_, bytes) in recordings() {
+            if agree_sound(&bytes) && holds(&bytes, LOCATION) {
+                let got = plan_sound(&mut Mem(&bytes), bytes.len() as u64).map_err(Fault::into_reason).unwrap().apply(bytes.clone());
+                assert!(!holds(&got, LOCATION) && !holds(&got, b"PHONE-MODEL"), "the place and the device go");
+            }
+            let small = bytes.len() < 16 << 10;
+            let step = if small { 1 } else { bytes.len() / 300 };
+            for cut in (0..bytes.len()).step_by(step) {
+                cleaned += agree_sound(&bytes[..cut]) as usize;
+                cases += 1;
+            }
+            for _ in 0..if small { 400 } else { 40 } {
+                cleaned += agree_sound(&mutate(&mut rng, &bytes)) as usize;
+                cases += 1;
+            }
+        }
+        assert!(cleaned > cases / 40, "the cases still reach the strip's insides ({cleaned} of {cases} cleaned)");
+    }
+
+    /// The byte scan for a place reads in runs that double from 64 bytes: a place that
+    /// starts anywhere, a run's last bytes included, is still seen (each run holds the 256
+    /// bytes after its last start), through memory and through windows.
+    #[test]
+    fn the_place_scan_sees_a_place_across_every_read_edge() {
+        let song = sound_with_tags(b"M4A ", false);
+        let key = bx(b"mdta", b"com.example.capture.location.here");
+        let hidden = [key.clone(), b"com.apple.quicktime.location".to_vec(), bx(b"\xA9xyz", LOCATION)];
+        for place in &hidden {
+            for pad in 0..1_100 {
+                let d = [song.clone(), bx(b"free", &[vec![0x20; pad], place.clone()].concat())].concat();
+                assert!(!agree_sound(&d), "a place {pad} bytes in left with the file");
+            }
+        }
+    }
+
+    /// A movie of sound goes to the streaming walker by its bytes, under a sound's name or
+    /// none; a video's name keeps the movie strip, and a sound's name over bytes no format
+    /// claims is refused at any size.
+    #[test]
+    fn a_movie_of_sound_takes_the_streaming_sound_strip() {
+        let kind = |d: &[u8], ext: &str| kind_of_file(&mut Cursor::new(d), ext).unwrap();
+        let song = sound_with_tags(b"M4A ", true);
+        for ext in ["m4a", "m4b", "aac", "3ga", "bin", "", "M4A"] {
+            assert_eq!(kind(&song, ext), Kind::Sound, ".{ext}");
+        }
+        assert_eq!(kind(&song, "mp4"), Kind::Movie, "under a video's name, cleaned as one");
+        assert_eq!(kind(&song, "3gp"), Kind::Movie);
+        // A movie whose bytes show no track: its name tells sound from video.
+        let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isommp41");
+        let lost = [ftyp, bx(b"mdat", &[0x21; 64])[..40].to_vec()].concat();
+        assert_eq!(kind(&lost, "m4a"), Kind::Sound);
+        assert_eq!(kind(&lost, "bin"), Kind::Movie);
+        let junk = b"not a recording at all".to_vec();
+        assert_eq!(kind(&junk, "m4a"), Kind::Refused);
+        assert_eq!(large_clean(&mut Cursor::new(&junk), "m4a").err(), Some(REFUSED.to_string()));
+        assert_eq!(kind(&[0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 1, 2, 3], "aac"), Kind::Plain, "a raw AAC stream");
+        let (got_kind, got) = large_output(&song, "m4a").expect("cleans");
+        assert_eq!(got_kind, Kind::Sound);
+        assert!(got == strip_for_send("m4a", song.clone()).unwrap() && !holds(&got, LOCATION) && holds(&got, SONG_TITLE));
+    }
+
+    /// A finished copy of a recording is walked again: a cleaned one passes, one that still
+    /// names a place, or no longer reads as sound or parses, is refused.
+    #[test]
+    fn rewalk_refuses_a_recording_with_a_place_left() {
+        let (dir, _g) = at_rest_root();
+        let copy = dir.path().join("copy.m4a");
+        let (mut clean_ones, mut caught) = (0, 0);
+        for (ext, raw) in recordings() {
+            let Ok(clean) = strip_for_send(ext, raw.clone()) else { continue };
+            if kind_of_file(&mut Cursor::new(&raw), ext) != Ok(Kind::Sound) {
+                continue;
+            }
+            crate::node::at_rest::write_all(&copy, &clean).unwrap();
+            assert_eq!(rewalk_clean(&copy, ext, Kind::Sound), Ok(true), "a cleaned recording walks clean");
+            clean_ones += 1;
+            if clean != raw {
+                crate::node::at_rest::write_all(&copy, &raw).unwrap();
+                assert_eq!(rewalk_clean(&copy, ext, Kind::Sound), Ok(false), "an uncleaned recording is caught");
+                caught += 1;
+            }
+        }
+        assert!(clean_ones > 10 && caught > 5, "{clean_ones} clean, {caught} caught");
+        // A place where the walk does not look, or a capture key left in a key list.
+        let song = strip_for_send("m4a", sound_with_tags(b"M4A ", true)).unwrap();
+        // A `loci` too long for the byte scan: only the walk sees it.
+        let big_loci = full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0; 14], &vec![b'n'; 70_000], b"\0"].concat());
+        let only_walked = [song.clone(), bx(b"udta", &big_loci)].concat();
+        for left in [[song.clone(), bx(b"free", &loci())].concat(), [song.clone(), bx(b"udta", &loci())].concat(), only_walked] {
+            crate::node::at_rest::write_all(&copy, &left).unwrap();
+            assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false));
+        }
+        // The model key's name, blanked by the strip, written back: no byte scan sees it.
+        let mut key_left = song.clone();
+        let model = b"com.apple.quicktime.model";
+        let blank = nth(&key_left, b"mdta", 2) + 4;
+        key_left[blank..blank + model.len()].copy_from_slice(model);
+        crate::node::at_rest::write_all(&copy, &key_left).unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "a capture key left");
+        // Cut short in its samples while it still holds a recorder's key list: the strip
+        // refuses such a source, so such a copy is no clean one.
+        crate::node::at_rest::write_all(&copy, &song[..song.len() - 5]).unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "cut short with a key list");
+        crate::node::at_rest::write_all(&copy, b"not a recording at all").unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "no longer sound");
+        // Review F1: the key names blanked, the values they named left in place (what a plan
+        // made from one reading streams over another).
+        let raw = sound_with_tags(b"M4A ", true);
+        let ilst = song.windows(4).rposition(|w| w == b"ilst").unwrap() - 4;
+        let end = ilst + u32::from_be_bytes(song[ilst..ilst + 4].try_into().unwrap()) as usize;
+        let mut values_left = song.clone();
+        values_left[ilst..end].copy_from_slice(&raw[ilst..end]);
+        assert!(holds(&values_left, LOCATION) && holds(&values_left, b"PHONE-MODEL"), "premise: the values are back");
+        crate::node::at_rest::write_all(&copy, &values_left).unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "a blanked key's value left");
+        // A value naming no key, kept.
+        let mut stray = song.clone();
+        let first = ilst + 8;
+        stray[first + 4..first + 8].copy_from_slice(&9u32.to_be_bytes());
+        crate::node::at_rest::write_all(&copy, &stray).unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Ok(false), "a value naming no key");
+        // Review residual: a second value list in a recorder's key list.
+        let second = [song.clone(), recorder_meta(&[b"title"], &[(1, SONG_TITLE), (1, LOCATION)], 2)].concat();
+        crate::node::at_rest::write_all(&copy, &second).unwrap();
+        assert!(rewalk_clean(&copy, "m4a", Kind::Sound) != Ok(true), "a second value list");
+        // Review F2: a plain copy is judged again: still plain, or refused.
+        crate::node::at_rest::write_all(&copy, &raw).unwrap();
+        assert_eq!(rewalk_clean(&copy, "bin", Kind::Plain), Ok(false), "a recording is no plain copy");
+        crate::node::at_rest::write_all(&copy, b"just some text").unwrap();
+        assert_eq!(rewalk_clean(&copy, "bin", Kind::Plain), Ok(true));
+        let mut broken = song;
+        let trak = nth(&broken, b"trak", 0) - 4;
+        broken[trak..trak + 4].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        crate::node::at_rest::write_all(&copy, &broken).unwrap();
+        assert_eq!(rewalk_clean(&copy, "m4a", Kind::Sound), Err(REFUSED.to_string()), "a walk that fails");
+        crate::node::at_rest::reset_for_test();
+    }
+
+    /// The large pass over a 64 MiB recording holds a few windows, never the file, finds a
+    /// place past its samples, and gives the strip's exact bytes.
+    #[test]
+    fn a_large_recording_streams_through_the_strip_in_bounded_memory() {
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        let path = dir.path().join("book.m4b");
+        let (head, tail) = big_song(LARGE);
+        sparse_file(&path, &head, LARGE, &tail);
+        let ((digest, len), peak) = crate::test_alloc::peak_during(|| {
+            let mut f = std::fs::File::open(&path).unwrap();
+            let (kind, clean) = large_clean(&mut f, "m4b").expect("a large recording strips");
+            assert_eq!(kind, Kind::Sound);
+            let mut r = clean.into_reader(f);
+            let out = sha(&mut r);
+            r.finish().expect("the source ended where planned");
+            out
+        });
+        assert!(peak < 3 << 20, "the strip held {peak} bytes at once");
+        let whole = strip_for_send("m4b", std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(len, whole.len() as u64);
+        assert_eq!(digest, sha(&mut Cursor::new(&whole)).0, "the strip's bytes");
+        assert!(!holds(&whole, LOCATION) && !holds(&whole, b"PHONE-MODEL") && holds(&whole, SONG_TITLE));
+    }
+}
+
+#[cfg(test)]
+mod sound_fuzz {
+    //! The hostile review's structured recordings (B/rev-sound, Dec 11): shuffled boxes, both
+    //! key list layouts, 64-bit sizes, window-crossing samples, cut anywhere.
+    use super::*;
+    use crate::node::media_strip::fixtures::*;
+    use std::io::Cursor;
+
+    struct Rng(u64);
+    impl Rng {
+        fn n(&mut self, m: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % m.max(1)
+        }
+        fn b(&mut self) -> bool {
+            self.n(2) == 0
+        }
+    }
+
+    fn bx64(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [&1u32.to_be_bytes()[..], kind, &((body.len() + 16) as u64).to_be_bytes(), body].concat()
+    }
+
+    fn boxed(r: &mut Rng, kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        if r.n(5) == 0 { bx64(kind, body) } else { bx(kind, body) }
+    }
+
+    fn hdlr(h: &[u8; 4]) -> Vec<u8> {
+        full(b"hdlr", 0, &[&[0u8; 4][..], h, &[0; 12], b"H\0"].concat())
+    }
+
+    fn data(v: &[u8]) -> Vec<u8> {
+        bx(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], v].concat())
+    }
+
+    fn recorder(r: &mut Rng) -> Vec<u8> {
+        let names: [&[u8]; 6] = [
+            b"com.apple.quicktime.location.ISO6709",
+            b"com.apple.quicktime.make",
+            b"com.apple.quicktime.model",
+            b"com.apple.quicktime.creationdate",
+            b"com.apple.quicktime.title",
+            b"com.android.capture.fps",
+        ];
+        let n = 1 + r.n(5) as usize;
+        let mut ks = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..n {
+            ks.push(bx(b"mdta", names[r.n(6) as usize]));
+            if r.n(6) != 0 {
+                items.push(bx(&((i + 1) as u32).to_be_bytes(), &data(b"VALUE-SECRET")));
+            }
+        }
+        if r.b() {
+            items.reverse();
+        }
+        let keys = full(b"keys", 0, &[&(n as u32).to_be_bytes()[..], &ks.concat()].concat());
+        let ilst = boxed(r, b"ilst", &items.concat());
+        let mut kids = [hdlr(b"mdta"), keys, ilst];
+        if r.n(4) == 0 {
+            kids.swap(1, 2);
+        }
+        if r.n(3) == 0 {
+            // QuickTime layout: no version/flags.
+            bx(b"meta", &kids.concat())
+        } else {
+            full(b"meta", 0, &kids.concat())
+        }
+    }
+
+    fn place(r: &mut Rng) -> Vec<u8> {
+        match r.n(3) {
+            0 => bx(b"\xA9xyz", &[&[0, LOCATION.len() as u8 + 1, 0x15, 0xC7][..], LOCATION, b"/"].concat()),
+            1 => full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0, 0], &[0; 12], b"earth\0"].concat()),
+            _ => bx(b"\xA9xyz", &[&[0, 200, 0x15, 0xC7][..], &vec![b'9'; 200 + r.n(400) as usize]].concat()),
+        }
+    }
+
+    fn udta(r: &mut Rng) -> Vec<u8> {
+        let mut kids = Vec::new();
+        for _ in 0..r.n(4) {
+            kids.push(match r.n(4) {
+                0 | 1 => place(r),
+                2 => recorder(r),
+                _ => full(b"meta", 0, &[hdlr(b"mdir"), bx(b"ilst", &bx(b"\xA9nam", &data(SONG_TITLE)))].concat()),
+            });
+        }
+        let mut body = kids.concat();
+        if r.b() {
+            body.extend([0, 0, 0, 0]);
+        }
+        boxed(r, b"udta", &body)
+    }
+
+    fn trak(r: &mut Rng) -> Vec<u8> {
+        let mdia = bx(b"mdia", &[full(b"mdhd", 0, &[0; 20]), hdlr(if r.n(5) == 0 { b"text" } else { b"soun" })].concat());
+        let mut kids = vec![full(b"tkhd", 0, &[0; 80]), mdia];
+        if r.b() {
+            kids.push(udta(r));
+        }
+        if r.n(4) == 0 {
+            kids.push(recorder(r));
+        }
+        boxed(r, b"trak", &kids.concat())
+    }
+
+    fn recording(r: &mut Rng) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", &[if r.b() { &b"M4A "[..] } else { b"isom" }, &[0, 0, 2, 0], b"isomM4A "].concat());
+        let mut moov_kids = vec![full(b"mvhd", 0, &[0; 96])];
+        for _ in 0..1 + r.n(3) {
+            moov_kids.push(trak(r));
+        }
+        for _ in 0..r.n(3) {
+            moov_kids.push(if r.b() { udta(r) } else { recorder(r) });
+        }
+        let moov = boxed(r, b"moov", &moov_kids.concat());
+        let pad = [0usize, 100, 65_000, 65_530, 131_000, 200_000][r.n(6) as usize] + r.n(300) as usize;
+        let mdat = boxed(r, b"mdat", &vec![0x21; pad]);
+        let mut top = vec![moov, mdat];
+        for _ in 0..r.n(3) {
+            top.push(match r.n(3) {
+                0 => udta(r),
+                1 => recorder(r),
+                _ => bx(b"free", &vec![0; r.n(70_000) as usize]),
+            });
+        }
+        // Shuffle the boxes after ftyp.
+        for i in (1..top.len()).rev() {
+            let j = r.n(i as u64 + 1) as usize;
+            top.swap(i, j);
+        }
+        let mut out = [vec![ftyp], top].concat().concat();
+        if r.n(8) == 0 {
+            // A last box sized 0 (to the end).
+            let k = out.windows(4).rposition(|w| w == b"mdat").unwrap() - 4;
+            if u32::from_be_bytes(out[k..k + 4].try_into().unwrap()) != 1 && k + u32::from_be_bytes(out[k..k + 4].try_into().unwrap()) as usize == out.len() {
+                out[k..k + 4].copy_from_slice(&0u32.to_be_bytes());
+            }
+        }
+        out
+    }
+
+    fn agree(bytes: &[u8]) -> (bool, bool) {
+        let mut want = bytes.to_vec();
+        let want = crate::node::media_strip::strip_sound(&mut want).map(|()| want);
+        let len = bytes.len() as u64;
+        let walk = |src: &mut dyn Source| plan_sound(src, len).map(|p| p.apply(bytes.to_vec())).map_err(Fault::into_reason);
+        for got in [walk(&mut Mem(bytes)), walk(&mut Windowed::new(Cursor::new(bytes), len))] {
+            match (&want, &got) {
+                (Ok(w), Ok(g)) => assert!(w == g, "differs ({} bytes)", bytes.len()),
+                (Err(_), Err(_)) => {}
+                (Ok(_), Err(e)) => assert!(e.starts_with(CAP), "walker refuses what strip cleans: {e}"),
+                (Err(e), Ok(_)) => panic!("walker cleans what strip refuses: {e}"),
+            }
+        }
+        if let Ok(w) = &want {
+            let c = sound_copy_clean(&mut Mem(w), len).map_err(Fault::into_reason);
+            assert_eq!(c, Ok(true), "a cleaned recording does not re-walk clean");
+            return (true, w.windows(LOCATION.len()).any(|x| x == LOCATION));
+        }
+        (false, false)
+    }
+
+    /// Every structured recording and its cuts: the walker answers as the strip, and every
+    /// recording it cleans re-walks clean.
+    #[test]
+    fn the_sound_walker_matches_on_structured_recordings() {
+        let mut r = Rng(0x1234_5678_9ABC_DEF1);
+        let (mut n, mut ok, mut loc_left) = (0, 0, 0);
+        for _ in 0..1500 {
+            let rec = recording(&mut r);
+            let (cleaned, left) = agree(&rec);
+            n += 1;
+            ok += cleaned as usize;
+            loc_left += left as usize;
+            // Cuts across window edges.
+            for _ in 0..3 {
+                let cut = r.n(rec.len() as u64) as usize;
+                agree(&rec[..cut]);
+            }
+        }
+        assert!(ok > 100, "{n} recordings, {ok} cleaned, {loc_left} with the location's bytes left");
     }
 }

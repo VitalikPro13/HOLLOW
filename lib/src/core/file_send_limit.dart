@@ -18,8 +18,9 @@ String filesTooLargeNotice(int count) =>
 String nodeFilesRefusedNotice(int count) =>
     '$count files can\'t be sent through your storage node.';
 
-/// The largest photo, raw or sound file the large send cleans (Rust's
-/// `strip_stream::WHOLE_MAX`); a video of any size is cleaned.
+/// The largest photo or raw the large send cleans (Rust's
+/// `strip_stream::WHOLE_MAX`); a video or a movie of sound of any size is
+/// cleaned.
 const int kCleanInMemoryMaxBytes = 256 * 1024 * 1024;
 
 /// The notice for a recorded voice message past the limit.
@@ -73,12 +74,12 @@ String largeFileRefusedNotice({
   return fileTooLargeNotice(fileName);
 }
 
-/// Why a photo, raw or sound file over [limitBytes] (Rust's bound when it
-/// names one) is not sent through the node. It names only those kinds: a
-/// video of any size is cleaned.
+/// Why a photo or raw over [limitBytes] (Rust's bound when it names one) is
+/// not sent through the node. It names only those kinds: a video or a movie of
+/// sound of any size is cleaned.
 String tooBigToCleanReason([int? limitBytes]) {
   final limit =
       (limitBytes ?? 0) > 0 ? limitBytes! : kCleanInMemoryMaxBytes;
-  return "Hollow can't remove location and camera details from photos and "
-      'sound files over ${fileSizeLabel(limit)}.';
+  return "Hollow can't remove location and camera details from photos over "
+      '${fileSizeLabel(limit)}.';
 }

@@ -459,8 +459,7 @@ pub(crate) fn seal_store_rename(
     if file.plain_len() != size {
         return Err(ERR_SOURCE_CHANGED.into());
     }
-    let kind = super::strip_stream::kind_of_file(&mut file, ext)?;
-    let clean = super::strip_stream::large_clean(&mut file, ext)?;
+    let (kind, clean) = super::strip_stream::large_clean(&mut file, ext)?;
     // What is sent, stored and named is the stripped file (its length may differ).
     let size = clean.out_len();
     #[cfg(test)]

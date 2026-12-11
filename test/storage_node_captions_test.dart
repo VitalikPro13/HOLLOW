@@ -277,7 +277,7 @@ void main() {
           "This file changed while Hollow was reading it, so it wasn't sent.");
       // M1: the in-memory bound has its own honest line, never "could not remove".
       expect(t('storage_node:too_big_to_clean'),
-          "This file wasn't sent. Hollow can't remove location and camera details from photos and sound files over 256 MB.");
+          "This file wasn't sent. Hollow can't remove location and camera details from photos over 256 MB.");
       expect(t('Transfer failed'), isNull);
       expect(t('auto_download_off'), isNull);
     });
