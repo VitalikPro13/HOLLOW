@@ -21,9 +21,10 @@ pub struct OwnNodeFfi {
 pub struct NodeGrantsFfi {
     /// "none" | "all" | "picked".
     pub mode: String,
-    /// "picked": the friends offered.
+    /// The picked friends: offered under "picked", kept under the other modes.
     pub picks: Vec<String>,
-    /// "all": the friends left out; everyone else, later friends too, gets an offer.
+    /// The friends left out: under "all" everyone else, later friends too, gets an
+    /// offer; kept under the other modes.
     pub left_out: Vec<String>,
 }
 
@@ -189,27 +190,16 @@ pub fn storage_node_remove_own() -> Result<(), String> {
 pub fn storage_node_grants() -> Result<NodeGrantsFfi, String> {
     let me = local_master()?;
     with_store(|s| {
-        let (mode, list) = no::grants(s, &me);
-        let (picks, left_out) = match mode.as_str() {
-            "picked" => (list, Vec::new()),
-            "all" => (Vec::new(), list),
-            _ => (Vec::new(), Vec::new()),
-        };
-        Ok(NodeGrantsFfi { mode, picks, left_out })
+        let g = no::grants(s, &me);
+        Ok(NodeGrantsFfi { mode: g.mode, picks: g.picks, left_out: g.left_out })
     })
 }
 
-/// `picks` count under "picked", `left_out` under "all"; the other list is ignored.
+/// Both lists are kept whatever the mode: `picks` counts under "picked", `left_out`
+/// under "all", and a switch back finds its list as it was.
 #[frb]
 pub fn storage_node_set_grants(mode: String, picks: Vec<String>, left_out: Vec<String>) -> Result<(), String> {
-    let mut list = match mode.as_str() {
-        "picked" => picks,
-        "all" => left_out,
-        _ => Vec::new(),
-    };
-    list.sort();
-    list.dedup();
-    set_own(OwnBody::Grants { mode, picks: list })
+    set_own(no::grants_body(mode, picks, left_out))
 }
 
 /// "ask" | "always" | "never".

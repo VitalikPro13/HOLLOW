@@ -94,10 +94,12 @@ class _LinkActions {
         final actions = ref.read(nodeActionsProvider);
         if (sharing.mode == 'all') {
           return actions.setGrants('all',
+              picks: sharing.picks,
               leftOut: {...sharing.leftOut, master}.toList()..sort());
         }
         return actions.setGrants('picked',
-            picks: [...sharing.picks]..remove(master));
+            picks: [...sharing.picks]..remove(master),
+            leftOut: sharing.leftOut);
       });
 
   /// A signed decline (Q9), or the accept that undoes one.

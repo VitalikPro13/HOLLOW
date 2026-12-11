@@ -133,9 +133,10 @@ class NodeActions {
 
   Future<void> removeOwn() => _then(node_api.storageNodeRemoveOwn());
 
-  /// [picks] count under "picked", [leftOut] under "all".
+  /// [picks] count under "picked", [leftOut] under "all"; both are always
+  /// sent, so each choice keeps its own list across a switch.
   Future<void> setGrants(String mode,
-          {List<String> picks = const [], List<String> leftOut = const []}) =>
+          {required List<String> picks, required List<String> leftOut}) =>
       _then(node_api.storageNodeSetGrants(
           mode: mode, picks: picks, leftOut: leftOut));
 

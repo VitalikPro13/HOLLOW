@@ -199,13 +199,20 @@ pub(crate) enum OwnBody {
         #[serde(default)]
         removed: bool,
     },
-    /// Who may use our node: `none`, `all` (every accepted friend but those `picks`
-    /// leaves out, so a friend added later still gets an offer) or `picked` (only `picks`).
+    /// Who may use our node: `none`, `all` (every accepted friend but those left out, so
+    /// a friend added later still gets an offer) or `picked` (only those picked). Each
+    /// choice keeps its own list, so switching away and back never forgets who was left out.
     Grants {
         #[serde(default)]
         mode: String,
+        /// The picked friends; see `left_out` for a statement that predates it.
         #[serde(default)]
         picks: Vec<String>,
+        /// The friends left out. `None` = a statement from before both lists were kept,
+        /// whose one list `picks` belongs to its mode (under `all`, the left out); signed
+        /// only when present, so such a statement keeps its exact bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_out: Option<Vec<String>>,
     },
     /// What to do with an incoming offer: `ask`, `always` or `never`.
     Default {
@@ -237,11 +244,12 @@ impl OwnBody {
                 lp(&mut b, key.as_bytes());
                 b.push(u8::from(*removed));
             }
-            OwnBody::Grants { mode, picks } => {
+            OwnBody::Grants { mode, picks, left_out } => {
                 lp(&mut b, mode.as_bytes());
-                b.extend_from_slice(&(picks.len() as u32).to_be_bytes());
-                for p in picks {
-                    lp(&mut b, p.as_bytes());
+                list(&mut b, picks);
+                if let Some(left_out) = left_out {
+                    b.push(1);
+                    list(&mut b, left_out);
                 }
             }
             OwnBody::Default { value } => lp(&mut b, value.as_bytes()),
@@ -257,14 +265,19 @@ impl OwnBody {
                     || (hex_key(key).is_some()
                         && super::node_addr::endpoint_canonical(endpoint, false).as_deref() == Ok(endpoint.as_str()))
             }
-            OwnBody::Grants { mode, picks } => {
-                matches!(mode.as_str(), "none" | "all" | "picked")
-                    && picks.len() <= MAX_PICKS
-                    && picks.windows(2).all(|w| w[0] < w[1])
-                    && picks.iter().all(|p| key_of(p).is_some())
+            OwnBody::Grants { mode, picks, left_out } => {
+                let ok = |l: &[String]| l.len() <= MAX_PICKS && l.windows(2).all(|w| w[0] < w[1]) && l.iter().all(|p| key_of(p).is_some());
+                matches!(mode.as_str(), "none" | "all" | "picked") && ok(picks) && left_out.as_deref().is_none_or(ok)
             }
             OwnBody::Default { value } => matches!(value.as_str(), "ask" | "always" | "never"),
         }
+    }
+}
+
+fn list(b: &mut Vec<u8>, items: &[String]) {
+    b.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    for p in items {
+        lp(b, p.as_bytes());
     }
 }
 
@@ -690,19 +703,49 @@ pub(crate) fn offer_default(store: &MessageStore, local_master: &str) -> String 
     }
 }
 
-/// (mode, picks) of our grants; `none` until set.
-pub(crate) fn grants(store: &MessageStore, local_master: &str) -> (String, Vec<String>) {
+/// Our grants: the mode and the lists of both choices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GrantLists {
+    pub mode: String,
+    pub picks: Vec<String>,
+    pub left_out: Vec<String>,
+}
+
+impl GrantLists {
+    /// A statement that predates `left_out` held one list, the one its mode used.
+    pub(crate) fn of(mode: String, picks: Vec<String>, left_out: Option<Vec<String>>) -> GrantLists {
+        match left_out {
+            Some(left_out) => GrantLists { mode, picks, left_out },
+            None if mode == "all" => GrantLists { mode, picks: Vec::new(), left_out: picks },
+            None if mode == "picked" => GrantLists { mode, picks, left_out: Vec::new() },
+            None => GrantLists { mode, ..Default::default() },
+        }
+    }
+}
+
+/// A grants setting as the person made it: both lists, sorted, each mode's kept.
+pub(crate) fn grants_body(mode: String, mut picks: Vec<String>, mut left_out: Vec<String>) -> OwnBody {
+    for l in [&mut picks, &mut left_out] {
+        l.sort();
+        l.dedup();
+    }
+    OwnBody::Grants { mode, picks, left_out: Some(left_out) }
+}
+
+/// Our grants; `none` with empty lists until set.
+pub(crate) fn grants(store: &MessageStore, local_master: &str) -> GrantLists {
     match own_effective(store, local_master, KIND_GRANTS).map(|s| s.body) {
-        Some(OwnBody::Grants { mode, picks }) => (mode, picks),
-        _ => ("none".into(), Vec::new()),
+        Some(OwnBody::Grants { mode, picks, left_out }) => GrantLists::of(mode, picks, left_out),
+        _ => GrantLists { mode: "none".into(), ..Default::default() },
     }
 }
 
 /// The friends our node is offered to now: accepted, unblocked, granted (under `all`,
-/// `picks` are the friends left out).
+/// everyone but the left out; under `picked`, only the picked).
 pub(crate) fn grantees(store: &MessageStore, local_master: &str) -> BTreeSet<String> {
-    let (mode, picks) = grants(store, local_master);
+    let GrantLists { mode, picks, left_out } = grants(store, local_master);
     let picks: BTreeSet<String> = picks.into_iter().collect();
+    let left_out: BTreeSet<String> = left_out.into_iter().collect();
     store
         .load_friends(Some("accepted"))
         .unwrap_or_default()
@@ -710,7 +753,7 @@ pub(crate) fn grantees(store: &MessageStore, local_master: &str) -> BTreeSet<Str
         .map(|row| row.0)
         .filter(|f| f != local_master && !super::blocklist::is_blocked(f))
         .filter(|f| match mode.as_str() {
-            "all" => !picks.contains(f),
+            "all" => !left_out.contains(f),
             "picked" => picks.contains(f),
             _ => false,
         })

@@ -50,7 +50,7 @@ class _Calls extends NodeActions {
 
   @override
   Future<void> setGrants(String mode,
-          {List<String> picks = const [], List<String> leftOut = const []}) async =>
+          {required List<String> picks, required List<String> leftOut}) async =>
       calls.add('grants $mode picks=$picks leftOut=$leftOut');
 
   @override
@@ -583,6 +583,76 @@ void main() {
       expect(find.bySemanticsLabel(RegExp(r'their storage node\. Files ')),
           findsOneWidget);
       handle.dispose();
+    });
+  });
+
+  // S9 BUG F: each choice keeps its own list. A switch that sent only the new
+  // mode's list wiped the friends left out, so they got the node after a switch
+  // back to All friends.
+  group('S9 grants keep both lists', () {
+    const both = NodeSharingView(
+        mode: 'all', picks: ['maya'], leftOut: ['jonas']);
+
+    Future<_Calls> pumpPrivacy(WidgetTester tester, NodeSharingView v) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(
+          const SingleChildScrollView(child: StorageNodePrivacyRows()), [
+        ownNodeViewProvider.overrideWithValue(_trusted),
+        nodeActionsProvider.overrideWithValue(actions),
+        nodeSharingProvider.overrideWithValue(v),
+      ]));
+      return actions;
+    }
+
+    testWidgets('All friends to Picked friends keeps who was left out',
+        (tester) async {
+      final actions = await pumpPrivacy(tester, both);
+      await tester.tap(find.text('Picked friends'));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants picked picks=[maya] leftOut=[jonas]']);
+    });
+
+    testWidgets('Nobody to All friends brings the left-out list back',
+        (tester) async {
+      final actions = await pumpPrivacy(tester,
+          const NodeSharingView(mode: 'none', picks: ['maya'], leftOut: ['jonas']));
+      await tester.tap(find.text('All friends'));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants all picks=[maya] leftOut=[jonas]']);
+    });
+
+    testWidgets('the pick dialog saves its list and keeps the other',
+        (tester) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(
+          Builder(
+              builder: (c) => TextButton(
+                  onPressed: () => showNodePickDialog(c),
+                  child: const Text('open'))),
+          [
+            nodeActionsProvider.overrideWithValue(actions),
+            nodeSharingProvider.overrideWithValue(both),
+          ]));
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(kNodePickSave));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants all picks=[maya] leftOut=[jonas]']);
+    });
+
+    testWidgets('Stop offering under Picked friends keeps who was left out',
+        (tester) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(const NodeLinkSummary(peerId: 'maya'), [
+        nodeActionsProvider.overrideWithValue(actions),
+        nodeLinkViewProvider.overrideWith(
+            (_, _) => const NodeLinkView(weOffer: true, theyAccepted: true)),
+        nodeSharingProvider.overrideWithValue(const NodeSharingView(
+            mode: 'picked', picks: ['jonas', 'maya'], leftOut: ['ola'])),
+      ]));
+      await tester.tap(find.text(kNodeStopOffering));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants picked picks=[jonas] leftOut=[ola]']);
     });
   });
 }

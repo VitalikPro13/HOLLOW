@@ -74442,7 +74442,7 @@ async fn s3_offer_reaches_only_granted_friends_over_olm_and_the_accept_returns()
     sleep_ms(1000).await; // absence: no offer while nobody is granted
     assert!(b.store().node_in_get(&o_master).is_none(), "a node alone offers nobody");
 
-    let (cmd, rx) = set(OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()] });
+    let (cmd, rx) = set(OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()], left_out: None });
     o1.cmd_tx.send(cmd).await.unwrap();
     assert_eq!(rx.await.unwrap(), Ok(()));
     let offered = wait_until(20, async || {
@@ -74565,7 +74565,7 @@ async fn s3_an_offer_skips_a_friend_device_admitted_only_by_waiting() {
 
     for body in [
         OwnBody::Node { endpoint: "https://wait-s3-node.example.com/".into(), key: "cd".repeat(32), removed: false },
-        OwnBody::Grants { mode: "all".into(), picks: Vec::new() },
+        OwnBody::Grants { mode: "all".into(), picks: Vec::new(), left_out: None },
     ] {
         let (tx, rx) = tokio::sync::oneshot::channel();
         o.cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
@@ -74605,7 +74605,7 @@ async fn s3_push_fetch_keeps_a_friends_choice_for_the_owner() {
     assert!(wait_until(20, async || o.known_devices(&b_master).contains(&b.device_id)).await);
     for body in [
         OwnBody::Node { endpoint: "https://fetch-s3-node.example.com/".into(), key: "ef".repeat(32), removed: false },
-        OwnBody::Grants { mode: "all".into(), picks: Vec::new() },
+        OwnBody::Grants { mode: "all".into(), picks: Vec::new(), left_out: None },
     ] {
         let (tx, rx) = tokio::sync::oneshot::channel();
         o.cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
@@ -74689,7 +74689,7 @@ async fn s3r_an_offer_echo_skips_an_own_device_admitted_only_by_waiting() {
 
     for body in [
         OwnBody::Node { endpoint: "https://echo-s3r-node.example.com/".into(), key: "c3".repeat(32), removed: false },
-        OwnBody::Grants { mode: "all".into(), picks: Vec::new() },
+        OwnBody::Grants { mode: "all".into(), picks: Vec::new(), left_out: None },
     ] {
         let (tx, rx) = tokio::sync::oneshot::channel();
         o1.cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
@@ -74743,7 +74743,7 @@ async fn s3_after_a_push_fetch_the_app_answers_a_kept_offer() {
     relay.hold_direct(&o.device_id, &b.device_id);
     let since = olm_frames_for(&relay, &o.device_id, &b).len();
     set(&o, OwnBody::Node { endpoint: "https://start-s3-node.example.com/".into(), key: "a1".repeat(32), removed: false }).await;
-    set(&o, OwnBody::Grants { mode: "all".into(), picks: Vec::new() }).await;
+    set(&o, OwnBody::Grants { mode: "all".into(), picks: Vec::new(), left_out: None }).await;
     assert!(wait_until(10, async || olm_frames_for(&relay, &o.device_id, &b).len() > since).await, "the offer went out");
     assert!(b.store().node_in_get(&o_master).is_none(), "control: the app never saw the held offer");
     let mut fetch = push_fetch_of(&b);
@@ -74853,7 +74853,7 @@ async fn s5_a_blob_post_reaches_siblings_and_granted_friends_only() {
     let (cmd, rx) = set(OwnBody::Node { endpoint: "https://s5-node.example.com/".into(), key: "ab".repeat(32), removed: false });
     o1.cmd_tx.send(cmd).await.unwrap();
     assert_eq!(rx.await.unwrap(), Ok(()));
-    let (cmd, rx) = set(OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()] });
+    let (cmd, rx) = set(OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()], left_out: None });
     o1.cmd_tx.send(cmd).await.unwrap();
     assert_eq!(rx.await.unwrap(), Ok(()));
     let _reset = S5Reset(vec![o1.device_id.clone()]);
@@ -75034,7 +75034,7 @@ async fn s5rev_owner_and_friend(relay: &MockRelay, tags: [u8; 4]) -> (TestNode, 
     assert!(wait_until(20, async || o.known_devices(&b_master).contains(&b.device_id)).await, "O knows B's roster");
     for body in [
         OwnBody::Node { endpoint: "https://s5rev-node.example.com/".into(), key: "ab".repeat(32), removed: false },
-        OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()] },
+        OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()], left_out: None },
     ] {
         let (tx, rx) = tokio::sync::oneshot::channel();
         o.cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
@@ -75073,7 +75073,7 @@ async fn s5rev_push_fetch_keeps_a_blob_header_for_the_app_which_binds_it() {
     assert!(b.store().fetch_kept_count() >= 1, "the fetch kept the blob header for the app");
     relay.discard_held_kind(&o.device_id, &b.device_id, "encrypted");
     let (tx, rx) = tokio::sync::oneshot::channel();
-    o.cmd_tx.send(NodeCommand::NodeOwnSet { body: OwnBody::Grants { mode: "none".into(), picks: vec![] }, reply: tx }).await.unwrap();
+    o.cmd_tx.send(NodeCommand::NodeOwnSet { body: OwnBody::Grants { mode: "none".into(), picks: vec![], left_out: None }, reply: tx }).await.unwrap();
     assert_eq!(rx.await.unwrap(), Ok(()));
     let b = restart_node(&relay, b, tags[2], tags[3]).await;
     relay.release_held(&o.device_id, &b.device_id);
@@ -75395,7 +75395,7 @@ async fn s6_pair(relay: &MockRelay, tags: [u8; 4], accept: bool) -> S6Pair {
     assert!(wait_until(20, async || o.known_devices(&b_master).contains(&b.device_id)).await, "O knows B's roster");
     let node = Arc::new(S6Node::start().await);
     s6_own_node(&o, &node).await;
-    s6_own_set(&o, OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()] }).await;
+    s6_own_set(&o, OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()], left_out: None }).await;
     assert!(
         wait_until(20, async || b.store().node_in_get(&o_master).and_then(|r| r.offer()).and_then(|f| f.node).is_some()).await,
         "B holds O's offer",
@@ -75752,7 +75752,7 @@ async fn s6_a_withdrawn_offer_stops_at_the_next_window_end_to_end() {
     drain_events(&mut p.b);
     s6_tap(&p.b, &fid, &p.o_master).await;
     assert!(wait_until(20, async || p.node.ranges() >= 2).await, "the second window is in flight");
-    s6_own_set(&p.o, OwnBody::Grants { mode: "none".into(), picks: vec![] }).await;
+    s6_own_set(&p.o, OwnBody::Grants { mode: "none".into(), picks: vec![], left_out: None }).await;
     assert!(
         wait_until(20, async || super::blob_fill::plan(&p.b.store(), &p.b_master, &fid).is_err()).await,
         "B hears the offer end",
@@ -90526,7 +90526,7 @@ async fn s7_pair_with(
     if floor {
         super::blob_send::note_relay_floor(&o.device_id, Some(super::blob_send::V4_FLOOR));
     }
-    s6_own_set(&o, OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()] }).await;
+    s6_own_set(&o, OwnBody::Grants { mode: "picked".into(), picks: vec![b_master.clone()], left_out: None }).await;
     assert!(
         wait_until(20, async || b.store().node_in_get(&o_master).and_then(|r| r.offer()).and_then(|f| f.node).is_some()).await,
         "B holds O's offer",
@@ -92229,4 +92229,56 @@ async fn s7_a_large_recording_goes_through_our_node_stripped() {
 #[ignore = "a 256 MiB round trip; a runner"]
 async fn s7_big_a_recording_past_the_clean_bound_goes_through_our_node_stripped() {
     s7_recording_round_trip([128, 129, 130, 131], super::strip_stream::WHOLE_MAX + 7).await;
+}
+
+// e16-s9fix
+
+/// S9 BUG F: both grants lists reach a sibling as they were set. O1 leaves F out under All
+/// friends, then picks G under Picked friends sending both lists (as Settings does); O2
+/// holds both, and O2's own switch back to All friends (its view's lists sent back) keeps
+/// F left out on O1 too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s9_both_grants_lists_reach_a_sibling() {
+    use super::node_offer::{self as no, GrantLists, OwnBody};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_MASTER: u8 = 241;
+    const O1_DEV: u8 = 242;
+    const O2_DEV: u8 = 243;
+    const F_MASTER: u8 = 244;
+    const G_MASTER: u8 = 246;
+    let o_master = tag_kp(O_MASTER).peer_id();
+    let (f_master, g_master) = (tag_kp(F_MASTER).peer_id(), tag_kp(G_MASTER).peer_id());
+    let now = super::roster_book::now_ms();
+    let o_roster = protected_roster(O_MASTER, &[O1_DEV, O2_DEV], now - 60_000);
+    let o1 = spawn_node_seeded(&relay, O_MASTER, O1_DEV, &[&f_master, &g_master], Some(o_roster.clone())).await;
+    let o2 = spawn_node_seeded(&relay, O_MASTER, O2_DEV, &[&f_master, &g_master], Some(o_roster)).await;
+    let set = async |n: &TestNode, body: OwnBody| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        n.cmd_tx.send(NodeCommand::NodeOwnSet { body, reply: tx }).await.unwrap();
+        assert_eq!(rx.await.unwrap(), Ok(()));
+    };
+    set(&o1, OwnBody::Node { endpoint: "https://s9f-node.example.com/".into(), key: "9f".repeat(32), removed: false }).await;
+    set(&o1, no::grants_body("all".into(), vec![], vec![f_master.clone()])).await;
+    set(&o1, no::grants_body("picked".into(), vec![g_master.clone()], vec![f_master.clone()])).await;
+    let want = GrantLists { mode: "picked".into(), picks: vec![g_master.clone()], left_out: vec![f_master.clone()] };
+    assert!(
+        wait_until(20, async || no::grants(&o2.store(), &o_master) == want).await,
+        "the sibling holds both lists: {:?}",
+        no::grants(&o2.store(), &o_master),
+    );
+    let seen = no::grants(&o2.store(), &o_master);
+    set(&o2, no::grants_body("all".into(), seen.picks, seen.left_out)).await;
+    let back = GrantLists { mode: "all".into(), picks: vec![g_master.clone()], left_out: vec![f_master.clone()] };
+    assert!(
+        wait_until(20, async || no::grants(&o1.store(), &o_master) == back).await,
+        "the switch back reaches O1 with F still left out: {:?}",
+        no::grants(&o1.store(), &o_master),
+    );
+    assert_eq!(no::grantees(&o1.store(), &o_master), std::collections::BTreeSet::from([g_master.clone()]));
+    assert_eq!(no::grantees(&o2.store(), &o_master), std::collections::BTreeSet::from([g_master.clone()]));
+    drop((o1, o2));
 }

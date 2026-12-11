@@ -58,8 +58,7 @@ class StorageNodePrivacyRows extends ConsumerWidget {
               ? (mode) => _run(
                   context,
                   () => actions.setGrants(mode,
-                      picks: mode == 'picked' ? sharing.picks : const [],
-                      leftOut: mode == 'all' ? sharing.leftOut : const []))
+                      picks: sharing.picks, leftOut: sharing.leftOut))
               : null,
         ),
         if (hasNode && sharing.mode == 'all')
@@ -147,10 +146,12 @@ class _PickDialogState extends ConsumerState<_PickDialog>
 
   Future<void> _save() async {
     final actions = ref.read(nodeActionsProvider);
+    final sharing = ref.read(nodeSharingProvider);
     final list = _list.toList()..sort();
     if (await runDialogAction(() => _all
-            ? actions.setGrants('all', leftOut: list)
-            : actions.setGrants('picked', picks: list)) &&
+            ? actions.setGrants('all', picks: sharing.picks, leftOut: list)
+            : actions.setGrants('picked',
+                picks: list, leftOut: sharing.leftOut)) &&
         mounted) {
       Navigator.of(context).pop();
     }

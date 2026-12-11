@@ -56,7 +56,8 @@ Future<void> storageNodeRemoveOwn() =>
 NodeGrantsFfi storageNodeGrants() =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeGrants();
 
-/// `picks` count under "picked", `left_out` under "all"; the other list is ignored.
+/// Both lists are kept whatever the mode: `picks` counts under "picked", `left_out`
+/// under "all", and a switch back finds its list as it was.
 Future<void> storageNodeSetGrants({
   required String mode,
   required List<String> picks,
@@ -211,10 +212,11 @@ class NodeGrantsFfi {
   /// "none" | "all" | "picked".
   final String mode;
 
-  /// "picked": the friends offered.
+  /// The picked friends: offered under "picked", kept under the other modes.
   final List<String> picks;
 
-  /// "all": the friends left out; everyone else, later friends too, gets an offer.
+  /// The friends left out: under "all" everyone else, later friends too, gets an
+  /// offer; kept under the other modes.
   final List<String> leftOut;
 
   const NodeGrantsFfi({

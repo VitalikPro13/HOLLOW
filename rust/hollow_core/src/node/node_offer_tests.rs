@@ -374,12 +374,12 @@ fn s3_grants_reach_only_picked_accepted_friends_and_withdraw_on_removal() {
     ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: addr(1).endpoint, key: addr(1).key, removed: false }, t), t);
     assert!(offers_due(&w.store, &me).is_empty(), "a node alone offers nobody");
     let picks = { let mut p = vec![b.master()]; p.sort(); p };
-    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "picked".into(), picks }, t + 1), t + 1);
+    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "picked".into(), picks, left_out: None }, t + 1), t + 1);
     let due = offers_due(&w.store, &me);
     assert_eq!(due.iter().map(|d| d.0.clone()).collect::<Vec<_>>(), vec![b.master()]);
     record_sent_offer(&w.store, &sign_offer(&w.me.d[0], &me, &b.master(), t + 2, Some(addr(1))));
     assert!(offers_due(&w.store, &me).is_empty());
-    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "none".into(), picks: vec![] }, t + 3), t + 3);
+    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "none".into(), picks: vec![], left_out: None }, t + 3), t + 3);
     assert_eq!(offers_due(&w.store, &me), vec![(b.master(), None, t + 2)], "the grant's removal withdraws");
 }
 
@@ -1077,11 +1077,11 @@ fn s8_all_friends_leaves_out_only_the_friends_named() {
     let w = world(Ident::new(11, 1), &[&b, &c]);
     let (t, me) = (now(), w.me.master());
     ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: addr(1).endpoint, key: addr(1).key, removed: false }, t), t);
-    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![b.master()] }, t + 1), t + 1);
+    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![b.master()], left_out: None }, t + 1), t + 1);
     assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master()]), "b is left out, c is not");
     w.store.save_friend(&d.master(), "accepted", "outgoing", t).unwrap();
     assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master(), d.master()]), "a later friend gets an offer");
-    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "none".into(), picks: vec![c.master()] }, t + 2), t + 2);
+    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "none".into(), picks: vec![c.master()], left_out: None }, t + 2), t + 2);
     assert!(grantees(&w.store, &me).is_empty(), "nobody means nobody, whatever the list");
 }
 
@@ -1127,4 +1127,78 @@ fn s8_test_connection_tells_friends_only_from_the_leader_hourly() {
     assert!(!test_due(lead, t + 5_000), "a second tap re-reads the last look");
     assert!(test_due(lead, t + 11_000));
     assert!(test_due(other, t + 5_000), "per device");
+}
+
+// e16-s9fix: BUG F, each grants choice keeps its own list.
+
+/// The UI reads the grants and sends both lists back on every change: All friends with b
+/// left out, then Picked friends (c), then All friends again keeps b left out; so does a
+/// stop at Nobody. Before S9 a switch kept only the new mode's list, so b got the node.
+#[test]
+fn s9_switching_grants_modes_keeps_the_left_out_list() {
+    let _g = guard();
+    let b = Ident::new(32, 1);
+    let c = Ident::new(52, 1);
+    let w = world(Ident::new(12, 1), &[&b, &c]);
+    let (t, me) = (now(), w.me.master());
+    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: addr(1).endpoint, key: addr(1).key, removed: false }, t), t);
+    let set = |mode: &str, at: i64, edit: &dyn Fn(&mut GrantLists)| {
+        let mut g = grants(&w.store, &me);
+        edit(&mut g);
+        let body = grants_body(mode.into(), g.picks, g.left_out);
+        assert!(matches!(ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, body, at), at), Ingested::Stored { .. }));
+    };
+    set("all", t + 1, &|g| g.left_out = vec![b.master()]);
+    assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master()]));
+    set("picked", t + 2, &|g| g.picks = vec![c.master()]);
+    assert_eq!(grants(&w.store, &me), GrantLists { mode: "picked".into(), picks: vec![c.master()], left_out: vec![b.master()] });
+    set("all", t + 3, &|_| {});
+    assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master()]), "b stays left out after Picked friends");
+    set("none", t + 4, &|_| {});
+    assert!(grantees(&w.store, &me).is_empty());
+    set("all", t + 5, &|_| {});
+    assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master()]), "b stays left out after Nobody");
+    set("picked", t + 6, &|_| {});
+    assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master()]), "the picks came back too");
+}
+
+/// A grants statement signed before both lists were kept verifies with its old bytes and
+/// keeps its meaning (under `all` its one list is the left out); the second list is signed
+/// whenever present, so dropping or editing it breaks the signature.
+#[test]
+fn s9_both_grants_lists_are_signed_and_an_older_statement_keeps_its_meaning() {
+    let _g = guard();
+    let b = Ident::new(33, 1);
+    let c = Ident::new(53, 1);
+    let w = world(Ident::new(14, 1), &[&b, &c]);
+    let (t, me) = (now(), w.me.master());
+    ingest_own(&w.store, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: addr(1).endpoint, key: addr(1).key, removed: false }, t), t);
+
+    let legacy = sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![b.master()], left_out: None }, t + 1);
+    let json = serde_json::to_string(&legacy).unwrap();
+    assert!(!json.contains("left_out"), "an older statement's JSON is unchanged: {json}");
+    let mut old = Vec::new();
+    lp(&mut old, b"all");
+    old.extend_from_slice(&1u32.to_be_bytes());
+    lp(&mut old, b.master().as_bytes());
+    assert_eq!(legacy.body.canonical(), old, "an older statement's signed bytes are unchanged");
+    assert!(matches!(ingest_own(&w.store, &me, &w.me.dev(0), &legacy, t + 1), Ingested::Stored { .. }));
+    assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master()]), "its one list under all is who is left out");
+
+    let empty = grants_body("all".into(), vec![b.master()], vec![]);
+    assert_ne!(empty.canonical(), legacy.body.canonical(), "an empty second list is still signed");
+    let mut stripped = sign_own(&w.me.d[0], &me, grants_body("all".into(), vec![], vec![c.master()]), t + 2);
+    stripped.body = OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: None };
+    assert!(matches!(ingest_own(&w.store, &me, &w.me.dev(0), &stripped, t + 2), Ingested::Refused(_)), "the list cannot be dropped");
+    let mut edited = sign_own(&w.me.d[0], &me, grants_body("all".into(), vec![], vec![c.master()]), t + 2);
+    edited.body = OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: Some(vec![]) };
+    assert!(matches!(ingest_own(&w.store, &me, &w.me.dev(0), &edited, t + 2), Ingested::Refused(_)), "nor emptied");
+    let unsorted = sign_own(
+        &w.me.d[0],
+        &me,
+        OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: Some({ let mut l = vec![b.master(), c.master()]; l.sort(); l.reverse(); l }) },
+        t + 3,
+    );
+    assert!(matches!(ingest_own(&w.store, &me, &w.me.dev(0), &unsorted, t + 3), Ingested::Refused(_)), "the left out are shape-checked");
+    assert_eq!(grantees(&w.store, &me), BTreeSet::from([c.master()]), "nothing refused moved the grants");
 }

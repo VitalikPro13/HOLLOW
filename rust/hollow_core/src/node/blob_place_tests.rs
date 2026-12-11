@@ -822,7 +822,7 @@ fn s7_health_goes_only_to_counted_devices_of_accepted_friends() {
     let t = off::now();
     let own = node_offer::sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: node.endpoint.clone(), key: node.key.clone(), removed: false }, t);
     assert!(matches!(node_offer::ingest_own(&w.store, &me, &w.me.dev(0), &own, t), node_offer::Ingested::Stored { .. }));
-    let grants = node_offer::sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![] }, t + 1);
+    let grants = node_offer::sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: None }, t + 1);
     assert!(matches!(node_offer::ingest_own(&w.store, &me, &w.me.dev(0), &grants, t), node_offer::Ingested::Stored { .. }));
     // (offered node, answer, withdrawn after the answer)
     let plan = [(&node, Some(true), false), (&node, Some(false), false), (&node, None, false), (&old, Some(true), false), (&node, Some(true), true)];

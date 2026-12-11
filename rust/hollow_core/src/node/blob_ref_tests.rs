@@ -552,7 +552,7 @@ fn s5_serve_for_hands_a_ref_only_to_the_rows_own_partner() {
     let w = identity_world(&[&p1, &p2]);
     let (s, me) = (&w.store, w.me.master());
     let t = crate::node::node_offer::tests::now();
-    ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![] }, t), t);
+    ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: None }, t), t);
     let granted = crate::node::node_offer::grantees(s, &me);
     assert!(granted.contains(&p1.master()) && granted.contains(&p2.master()), "premise: both partners are granted");
     // R-SN-27: the partner gets the ref only where the live send would (our node offered).
@@ -930,7 +930,7 @@ fn s7_rev_sync_serves_the_partner_a_ref_only_when_the_route_does() {
     let w = identity_world(&[&p1]);
     let (s, me) = (&w.store, w.me.master());
     let t = crate::node::node_offer::tests::now();
-    ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![] }, t), t);
+    ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: None }, t), t);
     crate::node::resolver::update(&p1.dev(0), &p1.master());
     let mid = "ab".repeat(16);
     let (r, _) = sealed_ref(mid.as_bytes());
