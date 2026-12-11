@@ -172,16 +172,15 @@ fn sparse_with_head(path: &Path, head: &[u8], len: u64) {
     file.set_len(len).unwrap();
 }
 
-/// A photo, raw or sound file is cleaned in memory: past [`super::super::strip_stream::WHOLE_MAX`]
-/// it is refused before anything is read whole, with its own code (M1): the strip never
-/// ran, so never the strip's "could not remove" line.
+/// A photo or raw is cleaned in memory: past [`super::super::strip_stream::WHOLE_MAX`] it is
+/// refused before anything is read whole, with its own code (M1): the strip never ran, so
+/// never the strip's "could not remove" line.
 #[test]
 fn s7_a_photo_past_the_in_memory_bound_is_refused() {
-    use super::super::media_strip::fixtures::sound_with_tags;
     use super::super::strip_stream::{kind_of_file, Kind, WHOLE_MAX};
     let f = Fix::new(1);
     let size = WHOLE_MAX + 1;
-    for (name, head) in [("huge.png", b"\x89PNG\r\n\x1a\n".to_vec()), ("book.m4b", sound_with_tags(b"M4A ", true))] {
+    for (name, head) in [("huge.png", b"\x89PNG\r\n\x1a\n".to_vec()), ("huge.tif", super::super::media_strip::hol277::tiff_photo_with_gps())] {
         let big = f.tmp.path().join(name);
         sparse_with_head(&big, &head, size);
         let ext = name.rsplit('.').next().unwrap();
@@ -211,6 +210,15 @@ fn s7_m1_staging_names_only_what_the_pass_would_refuse_for_its_size() {
     assert!(too_big_to_clean(&at("photo2.png", b"\x89PNG\r\n\x1a\n", WHOLE_MAX + 1)));
     assert!(too_big_to_clean(&at("shot.cr2", b"no format claims these", WHOLE_MAX + 1)), "a raw's name decides");
     assert!(!too_big_to_clean(&at("notes.txt", b"just text", WHOLE_MAX + 1)), "nothing to clean: sent as it is");
+    let song = super::super::media_strip::fixtures::sound_with_tags(b"M4A ", true);
+    assert!(!too_big_to_clean(&at("book.m4b", &song, WHOLE_MAX + 1)), "a movie of sound streams");
+    assert!(!too_big_to_clean(&at("song.bin", &song, WHOLE_MAX + 1)), "by its bytes, under any name");
+    // A sound's name over bytes no format claims is refused by the pass at any size, with the
+    // strip's own line: no size would let it through.
+    let junk = at("broken.m4a", b"not a recording at all", WHOLE_MAX + 1);
+    assert!(!too_big_to_clean(&junk));
+    let err = seal_store_rename(&junk, WHOLE_MAX + 1, "m4a", MID, "broken.m4a", AUTHOR, 1, &AtomicBool::new(false), &AtomicU64::new(0), &|_, _| {}).unwrap_err();
+    assert_eq!(err, super::super::media_strip::REFUSED);
     assert!(!too_big_to_clean(&f.tmp.path().join("missing.png")));
 }
 
@@ -303,7 +311,9 @@ fn s7_the_large_pass_reads_a_file_by_its_bytes() {
     assert_eq!(kind(webm_with_location(), "dat"), Kind::Movie);
     assert_eq!(kind(jpeg_with_gps(1), "bin"), Kind::Whole, "a photo under any name");
     assert_eq!(kind(super::super::media_strip::hol277::tiff_photo_with_gps(), "bin"), Kind::Whole);
-    assert_eq!(kind(sound_with_tags(b"M4A ", true), "bin"), Kind::Whole, "a sound keeps its tags");
+    assert_eq!(kind(sound_with_tags(b"M4A ", true), "bin"), Kind::Sound, "a movie of sound streams through its own strip");
+    assert_eq!(kind(sound_with_tags(b"M4A ", true), "m4b"), Kind::Sound);
+    assert_eq!(kind(b"just some text".to_vec(), "m4a"), Kind::Refused, "a sound's name over unclaimed bytes");
     assert_eq!(kind(sound_with_tags(b"M4A ", true), "mp4"), Kind::Movie, "under a video's name, cleaned as one");
     assert_eq!(kind(b"just some text".to_vec(), "txt"), Kind::Plain);
     assert_eq!(kind(b"just some text".to_vec(), "mov"), Kind::Movie, "a video's name decides unclaimed bytes");
@@ -384,6 +394,82 @@ fn s7_the_large_pass_holds_a_large_video_in_bounded_memory() {
     let mut head = vec![0u8; 4096];
     std::io::Read::read_exact(&mut r, &mut head).unwrap();
     assert!(!holds(&head, LOCATION), "the location left with the movie");
+}
+
+/// HOL-SEC-287's sound strip streams: a 64 MiB recording, its place after its samples, goes
+/// through the pass in bounded memory and leaves without its place, its device or its
+/// capture keys, its tags kept and every byte where it was (past the in-memory bound too:
+/// harness `s7_a_recording_past_the_clean_bound_goes_through_our_node_stripped`).
+#[test]
+fn s7_the_large_pass_holds_a_large_recording_in_bounded_memory() {
+    use super::super::media_strip::fixtures::{bx, full, sound_with_tags, LOCATION, SONG_TITLE};
+    use super::super::strip_stream::too_big_to_clean;
+    let f = Fix::new(1);
+    let mut head = sound_with_tags(b"M4A ", true);
+    let mdat = head.windows(4).rposition(|w| w == b"mdat").unwrap() - 4;
+    let samples = 64 * MIB;
+    let grown = u32::from_be_bytes(head[mdat..mdat + 4].try_into().unwrap()) as u64 + samples;
+    head[mdat..mdat + 4].copy_from_slice(&(grown as u32).to_be_bytes());
+    let tail = bx(b"udta", &full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0; 14], b"earth\0"].concat()));
+    let size = head.len() as u64 + samples + tail.len() as u64;
+    let src = f.tmp.path().join("book.m4b");
+    {
+        use std::io::{Seek, Write};
+        let mut file = std::fs::File::create(&src).unwrap();
+        file.write_all(&head).unwrap();
+        file.seek(std::io::SeekFrom::Start(head.len() as u64 + samples)).unwrap();
+        file.write_all(&tail).unwrap();
+    }
+    assert!(!too_big_to_clean(&src), "premise: staged");
+    let (sealed, peak) = crate::test_alloc::peak_during(|| {
+        seal_store_rename(&src, size, "m4b", MID, "book.m4b", AUTHOR, 1, &AtomicBool::new(false), &AtomicU64::new(0), &|_, _| {})
+    });
+    let mut l = sealed.expect("sealed");
+    assert!(peak < 8 * MIB as usize, "the pass held {peak} bytes of a {size}-byte recording");
+    assert_eq!(l.size, size, "a recording keeps every byte where it was");
+    l.take_copy().keep().expect("kept");
+    let mut r = super::super::at_rest::Reader::open(&l.at_rest_path).unwrap();
+    let mut got_head = vec![0u8; head.len()];
+    std::io::Read::read_exact(&mut r, &mut got_head).unwrap();
+    std::io::Seek::seek(&mut r, std::io::SeekFrom::Start(size - tail.len() as u64)).unwrap();
+    let mut got_tail = vec![0u8; tail.len()];
+    std::io::Read::read_exact(&mut r, &mut got_tail).unwrap();
+    for (what, b) in [("head", &got_head), ("tail", &got_tail)] {
+        assert!(!holds(b, LOCATION) && !holds(b, b"loci") && !holds(b, b"\xA9xyz"), "{what}: the place left with it");
+    }
+    assert!(!holds(&got_head, b"PHONE-MODEL") && !holds(&got_head, b"com.apple.quicktime.location"), "the device and the key list's place");
+    assert!(holds(&got_head, SONG_TITLE) && holds(&got_head, b"COVER"), "the tags stay");
+}
+
+/// A recording's copy must re-walk clean on its own: a source given a place after its plan,
+/// its length, time and inode kept (only the re-walk can tell), is removed and refused.
+#[test]
+fn s7_a_recording_copy_that_does_not_rewalk_clean_is_removed_and_refused() {
+    use super::super::media_strip::fixtures::{bx, sound_with_tags, LOCATION};
+    let f = Fix::new(1);
+    let data = [sound_with_tags(b"M4A ", false), bx(b"udta", &bx(b"\xA9abc", &[&[0, 17, 0x15, 0xC7][..], LOCATION].concat()))].concat();
+    assert!(super::super::media_strip::strip_for_send("m4a", data.clone()).is_ok_and(|b| b == data), "premise: nothing to strip");
+    let src = f.tmp.path().join("song.m4a");
+    std::fs::write(&src, &data).unwrap();
+    let s2 = src.clone();
+    set_chunk_hook(Some(Box::new(move |i| {
+        if i != AFTER_PLAN {
+            return;
+        }
+        // A box the plan left alone now names a place.
+        let mut b = std::fs::read(&s2).unwrap();
+        let at = b.windows(4).position(|w| w == b"\xA9abc").expect("premise: the box");
+        b[at..at + 4].copy_from_slice(b"\xA9xyz");
+        let when = std::fs::metadata(&s2).unwrap().modified().unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&s2).unwrap();
+        std::io::Write::write_all(&mut file, &b).unwrap();
+        file.set_modified(when).unwrap();
+    })));
+    let before = source_id(&src).unwrap();
+    let err = seal_store_rename(&src, data.len() as u64, "m4a", MID, "song.m4a", AUTHOR, 1, &AtomicBool::new(false), &AtomicU64::new(0), &|_, _| {}).unwrap_err();
+    assert_eq!(source_id(&src).unwrap(), before, "premise: the change is invisible to the source check");
+    assert_eq!(err, super::super::media_strip::REFUSED);
+    assert!(f.temps().is_empty(), "the refused copy is removed");
 }
 
 /// The copy must re-walk clean on its own: a source whose track handler changed under its

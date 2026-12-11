@@ -92034,3 +92034,98 @@ async fn sec264_two_answerers_at_the_window_edge_admit_both_and_strand_neither()
     }
     drop((o, m, j1, j2, relay));
 }
+
+// e16-sound
+/// HOL-SEC-287's sound strip streams (Vitalik, Dec 10: stream sound, cap the rest): a
+/// recording of `samples` bytes of sound is staged for our node, goes through it cleaned in
+/// the one pass, and the friend fills exactly the cleaned file: its place (a `©xyz`, a
+/// recorder's key list, a `loci` after its samples) and its device gone, its tags kept.
+#[cfg(unix)]
+#[allow(clippy::await_holding_lock)]
+async fn s7_recording_round_trip(tags: [u8; 4], samples: u64) {
+    use super::blob_send::FriendPath;
+    use super::media_strip::fixtures::{bx, full, sound_with_tags, LOCATION, SONG_TITLE};
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let mut p = s7_pair_with(&relay, tags, Some(true), true, None, |c| c.quota_bytes = 2 << 30).await;
+    let target = super::hbp_client::NodeTarget { addr: super::node_offer::own_node(&p.o.store(), &p.o_master).unwrap(), own: true };
+    p.node.client().status(&target).await.expect("a fresh status");
+    // The head of a located recording, its samples grown past the bound, a place after them.
+    let head = sound_with_tags(b"M4A ", true);
+    let tail = bx(b"udta", &full(b"loci", 0, &[&[0x15, 0xC7][..], LOCATION, &[0; 14], b"earth\0"].concat()));
+    let mdat = head.windows(4).rposition(|w| w == b"mdat").unwrap() - 4;
+    let grown = (u32::from_be_bytes(head[mdat..mdat + 4].try_into().unwrap()) as u64 + samples) as u32;
+    let mut big_head = head.clone();
+    big_head[mdat..mdat + 4].copy_from_slice(&grown.to_be_bytes());
+    let size = head.len() as u64 + samples + tail.len() as u64;
+    let name = "s7-sound-book.m4b";
+    let src = tmp.path().join(name);
+    {
+        use std::io::{Seek, Write};
+        let mut f = std::fs::File::create(&src).unwrap();
+        f.write_all(&big_head).unwrap();
+        f.seek(std::io::SeekFrom::Start(head.len() as u64 + samples)).unwrap();
+        f.write_all(&tail).unwrap();
+    }
+    // What the strip makes of it, from the same recording with no samples between (the strip
+    // never reads a sound's samples): its head and its tail.
+    let small = super::media_strip::strip_for_send("m4b", [head.clone(), tail.clone()].concat()).expect("the in-RAM strip");
+    let mut want_head = small[..head.len()].to_vec();
+    want_head[mdat..mdat + 4].copy_from_slice(&grown.to_be_bytes());
+    let want_tail = small[head.len()..].to_vec();
+    let holds = |b: &[u8], n: &[u8]| b.windows(n.len()).any(|w| w == n);
+    for b in [&want_head, &want_tail] {
+        assert!(!holds(b, LOCATION) && !holds(b, b"PHONE-MODEL") && !holds(b, b"loci") && !holds(b, b"\xA9xyz"), "premise");
+    }
+    assert!(holds(&want_head, SONG_TITLE), "premise: the tags stay");
+    let staged = super::blob_send::staged_route(&p.o.store(), &p.o_master, &p.o.device_id, &p.b_master, &src, size, None);
+    assert_eq!(staged.friend, FriendPath::Node, "a recording of {size} bytes is staged for our node");
+    let sent = [want_head.clone(), vec![0u8; samples as usize], want_tail.clone()].concat();
+    let mid = "s7-sound";
+    let fid = s5_fid(&p.o.master_id, mid, name, &sent);
+    drop(sent);
+    drain_events(&mut p.o);
+    s7c_send(&p.o, &p.b_master, mid, &src, None).await;
+    let started = std::time::Instant::now();
+    loop {
+        while let Ok(ev) = p.o.event_rx.try_recv() {
+            if let NetworkEvent::FileFailed { file_id, error } = ev {
+                assert!(file_id != mid, "the send failed: {error}");
+            }
+        }
+        drain_events(&mut p.b);
+        if s7_state(&p.o, &fid).as_deref() == Some(super::blob_place::PLACED) {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 600, "placed in time: {:?}", s7_state(&p.o, &fid));
+        sleep_ms(1_000).await; // BUDGET: 0, a poll step the placement ends
+    }
+    assert!(wait_until(60, async || super::blob_ref::bound_blob(&p.b.store(), &p.b_master, &fid).is_some()).await, "the friend's card binds our ref");
+    drain_events(&mut p.b);
+    s6_tap(&p.b, &fid, &p.o_master).await;
+    let (states, done) = s6_watch(&mut p.b, &fid, 600, None).await;
+    let path = done.unwrap_or_else(|| panic!("the node never served: {states:?}"));
+    let got = s6_bytes(&path);
+    assert_eq!(got.len() as u64, size, "every byte where it was");
+    assert!(got[..head.len()] == want_head[..] && got[got.len() - tail.len()..] == want_tail[..], "the friend holds the cleaned head and tail");
+    assert!(got[head.len()..got.len() - tail.len()].iter().all(|b| *b == 0), "the samples as they were");
+    assert!(super::blob_ref::node_only(&p.b.store(), &fid), "the friend's card is node-only");
+}
+
+/// H02s: a recording over the direct cap goes through our node, stripped in the large pass.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s7_a_large_recording_goes_through_our_node_stripped() {
+    s7_recording_round_trip([124, 125, 126, 127], 36 << 20).await;
+}
+
+/// H16 (about 3.5 minutes on the mini): a recording past the in-memory bound (256 MiB),
+/// which photos and raws are refused at, is staged and goes through our node stripped.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a 256 MiB round trip; a runner"]
+async fn s7_big_a_recording_past_the_clean_bound_goes_through_our_node_stripped() {
+    s7_recording_round_trip([128, 129, 130, 131], super::strip_stream::WHOLE_MAX + 7).await;
+}

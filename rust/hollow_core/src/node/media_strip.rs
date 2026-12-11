@@ -345,7 +345,11 @@ pub(crate) fn strip_for_send(ext: &str, mut data: Vec<u8>) -> Result<Vec<u8>, St
         }
         // A movie of sound no format claims is damage (HOL-SEC-287); a raw
         // AAC stream (ADTS) is no movie.
-        None if SOUND_EXTS.contains(&ext.as_str()) && ext != "aac" => Err("a sound file this cannot read".into()),
+        None if SOUND_EXTS.contains(&ext.as_str()) && ext != "aac" => {
+            #[cfg(test)]
+            super::strip_stream::parity::took(super::strip_stream::Kind::Refused);
+            Err("a sound file this cannot read".into())
+        }
         // A bare JPEG XL codestream has nowhere to keep metadata. Under any
         // other photo's name those bytes are damage, and refused.
         None if ext == "jxl" && data.starts_with(&[0xFF, 0x0A]) => Ok(data),
@@ -597,7 +601,9 @@ fn strip_isobmff_video(d: &mut [u8]) -> Result<(), String> {
 /// cover) stay as 0.14 sent them. A walk that fails refuses the file: past
 /// the failure it cannot tell what is left (HOL-SEC-287). A recording cut
 /// short in its `mdat` keeps its bytes only while it names no place.
-fn strip_sound(d: &mut [u8]) -> Result<(), String> {
+pub(crate) fn strip_sound(d: &mut [u8]) -> Result<(), String> {
+    #[cfg(test)]
+    super::strip_stream::parity::sound(d);
     let (found, cut_short) = sound_places(d)?;
     if cut_short && !found.is_empty() {
         return Err("a recording cut short names a place".into());
@@ -616,7 +622,7 @@ fn strip_sound(d: &mut [u8]) -> Result<(), String> {
 }
 
 /// The boxes a movie of sound names a place in.
-const SOUND_PLACES: &[&[u8; 4]] = &[b"\xA9xyz", b"loci"];
+pub(crate) const SOUND_PLACES: &[&[u8; 4]] = &[b"\xA9xyz", b"loci"];
 
 /// The `©xyz` and `loci` boxes and the `mdta` key lists of a movie of sound,
 /// read before any is changed, and whether its last box is an `mdat` cut

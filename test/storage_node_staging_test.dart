@@ -141,7 +141,7 @@ void main() {
     ),
     'too_big_to_clean': (
       _route('refused', why: 'too_big_to_clean', limit: 256 * _mb),
-      '"Archive.zip" is too big to send. Hollow can\'t remove location and camera details from photos and sound files over 256 MB.'
+      '"Archive.zip" is too big to send. Hollow can\'t remove location and camera details from photos over 256 MB.'
     ),
     'no_node': (_route('refused', why: 'no_node'), fileTooLargeNotice('Archive.zip')),
     'unknown': (_route('refused', why: 'something_new'), fileTooLargeNotice('Archive.zip')),
