@@ -402,6 +402,8 @@ struct RelayInner {
     roster_check_silent: bool,
     /// Every `roster_check` asked: (asker, master).
     roster_checks: Vec<(String, String)>,
+    /// (asker, master) pairs whose `roster_check`s this relay never answers.
+    roster_check_silenced: HashSet<(String, String)>,
     /// `roster_checked` answers held back until the test releases them: (asker, answer).
     roster_answers_held: Option<Vec<(String, WsEvent)>>,
     /// nickname -> (claimer device_peer_id, claimer's self-reported master).
@@ -1398,6 +1400,11 @@ impl MockRelay {
         self.inner.lock().unwrap().roster_check_silent = true;
     }
 
+    /// Never answer `asker`'s `roster_check`s about `master`.
+    pub(crate) fn silence_roster_check(&self, asker: &str, master: &str) {
+        self.inner.lock().unwrap().roster_check_silenced.insert((asker.to_string(), master.to_string()));
+    }
+
     /// Hold every `roster_checked` answer until [`Self::release_roster_answers`].
     pub(crate) fn hold_roster_answers(&self) {
         self.inner.lock().unwrap().roster_answers_held = Some(Vec::new());
@@ -1957,7 +1964,10 @@ impl RelayInner {
             WsCommand::RosterCheck { room_code, master, device, n } => {
                 // The relay's rule (roster_check_vectors.json) over this relay's rooms and book.
                 inner.roster_checks.push((from.to_string(), master.clone()));
-                if inner.roster_check_off || inner.roster_check_silent {
+                if inner.roster_check_off
+                    || inner.roster_check_silent
+                    || inner.roster_check_silenced.contains(&(from.to_string(), master.clone()))
+                {
                     return;
                 }
                 let in_room = |p: &str| inner.rooms.get(&room_code).is_some_and(|s| s.contains(p));
@@ -62051,18 +62061,22 @@ async fn w3c2_a_co_member_learns_a_removal_through_the_sync_roster_trade() {
     let k_counts_o2 = |k: &TestNode| super::server_rosters::counts(&k.store(), &k.db_path, &o_master, &o2_dev);
     assert!(k_counts_o2(&k), "precondition: K counts O's second device");
 
-    // O1 removes O2 while K is away; P hears it. K hears nothing from O's devices after.
+    // O1 removes O2 while K is away; P hears it. K hears nothing from O's devices after,
+    // nor the relay's copy of O's roster (a channel K's book trusts, `ingest_relay`): only
+    // the trade with P can tell K. Closed before the removal, so nothing O sends K is
+    // buffered for K's return.
+    relay.silence_roster_check(&k.device_id, &o_master);
     relay.set_online(&k.device_id, false);
     assert!(wait_until(10, async || !relay.online_devices().contains(&k.device_id)).await);
+    for from in [&o1.device_id, &o2.device_id] {
+        relay.swallow_direct(from, &k.device_id);
+    }
+    relay.set_broadcast_deaf(&k.device_id, true);
     o1.cmd_tx.send(NodeCommand::RevokeDevice { device_peer_id: o2_dev.clone(), mode: super::roster_book::RemoveMode::Retire, with_dependents: false }).await.unwrap();
     assert!(
         wait_until(20, async || p.revoked_devices(&o_master).contains(&o2_dev)).await,
         "precondition: P holds the removal",
     );
-    for from in [&o1.device_id, &o2.device_id] {
-        relay.swallow_direct(from, &k.device_id);
-    }
-    relay.set_broadcast_deaf(&k.device_id, true);
     relay.set_online(&k.device_id, true);
     let k_dev = k.device_id.clone();
     assert!(wait_until(15, async || relay.room_devices(&sid).contains(&k_dev)).await, "K is back in the room");
@@ -77803,7 +77817,9 @@ async fn pr216_a_device_that_held_nothing_before_t_keeps_what_the_lost_device_di
     let settled = |s: &ServerState| s.base.as_ref().is_some_and(|b| b.state.cp_settles.is_some());
     assert!(!j.live_server_state(&server_id).await.is_some_and(|s| settled(&s)), "F settled the server from records that start after T");
 
-    let f = restart_node(&relay, f, m_tag, f_tag).await;
+    // The owner's cut rebuilds the view at once, so the stopped F may already have
+    // published its pick: that goes with it, and only the restarted F's own stage counts.
+    let f = restart_node_with(&relay, f, m_tag, f_tag, |_, _| super::restore_flow::forget_for_test(&f_dev)).await;
     let restore = || super::restore_flow::snapshot_of(&f.device_id).into_iter().find(|s| s.server_id == server_id);
     assert!(
         wait_until(90, async || restore().is_some_and(|r| r.stage == super::witness::Stage::Pick)).await,
@@ -77821,6 +77837,10 @@ async fn pr216_a_device_that_held_nothing_before_t_keeps_what_the_lost_device_di
     );
     assert_eq!(name_at(&j).await.as_deref(), Some("honest"), "what the lost device did before T was undone");
     assert!(wait_until(15, async || f.store().load_setting(&lost_restore).unwrap().is_none()).await, "the restore row outlived the restore");
+    let kept = format!("{}{server_id}", super::restore_flow::KEPT_WITNESSES);
+    assert!(f.store().load_setting(&kept).unwrap().is_none(), "the kept witnesses outlived the restore");
+    let kept_contents = format!("{}{server_id}:", super::restore_flow::KEPT_CONTENT);
+    assert!(f.store().setting_sizes_with_prefix(&kept_contents).unwrap().is_empty(), "the kept contents outlived the restore");
     drop((d1, k));
 }
 
@@ -82857,6 +82877,21 @@ async fn sec234b_a_kicked_member_leaves_the_mesh_before_the_reset_reaches_anyone
     drop((o, m, members, relay, global_tmp));
 }
 
+/// J's hold as the sec234b tests read it, for a failure message.
+fn sec234b_hold_line(held: &crate::crdt::server_state::ServerState, w: &F5sl) -> String {
+    format!(
+        "rec={:?} floor={} base={:?} memJ={} tJ={} tK={} d1={} k_add={:?}",
+        held.recovery.as_ref().map(|r| (r.trigger_ms, r.owner_at, r.round.is_some(), r.dropped.len(), r.base.is_some())),
+        held.floor_holds(),
+        held.base.as_ref().map(|b| b.hash_hex()[..8].to_string()),
+        held.is_member(&w.j.master_id),
+        held.takes_secrets(&w.j.master_id),
+        held.takes_secrets(&w.k.master_id),
+        held.authority.counts(&w.master.peer_id(), &w.d1.device_id),
+        held.op_log.iter().filter(|o| matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, .. } if *peer_id == w.k.master_id)).map(|o| o.hlc.physical_ms).collect::<Vec<_>>(),
+    )
+}
+
 /// HOL-SEC-234, joinability: while the owner's restore waits for the person's pick, J,
 /// whose seat is in the checkpoint the new view still counts, holds the key the owner set
 /// for the hold, and a newcomer joining by J's link takes it too; both keep it through
@@ -82868,8 +82903,17 @@ async fn sec234b_a_kept_member_and_its_newcomer_get_the_key_during_the_hold() {
     let w = f5sl_world([171, 172, 173, 174, 175, 176], false).await;
     let f = f5sl_offered(&w, (174, 177)).await;
     let (j, sid) = (&w.j, &w.sid);
+    // J's floor round can end in a short step back to no base (J out of its own fold)
+    // before the members' marks hold the floor again: that fails closed and is waited
+    // out. K taking a secret at any point of the hold fails at once.
+    let kept = wait_until(30, async || {
+        let Some(held) = j.live_server_state(sid).await else { return false };
+        assert!(!(held.in_recovery() && held.takes_secrets(&w.k.master_id)), "K, whom the settling drops, takes secrets during J's hold: {}", sec234b_hold_line(&held, &w));
+        held.in_recovery() && held.takes_secrets(&j.master_id)
+    })
+    .await;
     let held = j.live_server_state(sid).await.expect("J holds the server");
-    assert!(held.in_recovery() && held.takes_secrets(&j.master_id) && !held.takes_secrets(&w.k.master_id), "precondition: J's hold keeps K, the view does not");
+    assert!(kept, "precondition: J's hold keeps K, the view does not: {}", sec234b_hold_line(&held, &w));
     let ok = async || {
         let (fk, jk) = (live_join_key(&f, sid).await, live_join_key(j, sid).await);
         fk.is_some() && fk == jk
@@ -82882,7 +82926,7 @@ async fn sec234b_a_kept_member_and_its_newcomer_get_the_key_during_the_hold() {
         .await
         .unwrap();
     let n_in = async || j.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id)) && n.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id));
-    assert!(wait_until(60, n_in).await, "the newcomer never joined by J's link during the hold");
+    assert!(wait_until(60, n_in).await, "the newcomer never joined by J's link during the hold: {:?}", j.live_server_state(sid).await.map(|h| sec234b_hold_line(&h, &w)));
     assert!(j.live_server_state(sid).await.is_some_and(|s| s.in_recovery() && s.takes_secrets(&n.master_id)), "precondition: still the hold, the newcomer counted");
     assert!(wait_until(30, async || live_join_key(&n, sid).await.as_deref() == Some(key.as_str())).await, "the newcomer never got the hold's key");
     f5sl_choose(&w, &f).await;
@@ -82974,6 +83018,10 @@ async fn a_key_in_force_at_the_trigger_admits_nobody_during_the_hold() {
     assert!(t7_invite_link(j, sid).await.is_some_and(|r| r.key.is_none()), "a paused read hands out the key in force");
     let n = spawn_node_with_friends(&w.relay, n_tag, n_tag, &[&j.master_id]).await;
     assert_eq!(t7_invite_link(&n, sid).await, None, "a server N does not hold reads as known");
+    // The parked ask's first wait is drawn up to its cap: one ending before the settling
+    // re-asks under a new nonce, and J's answer to the ring copy then names the old one.
+    // The ask that waits through the hold is the subject here, so the wait is its cap.
+    crate::crdt::limits::set_join_wait_for_test(Some(crate::crdt::limits::JOIN_WAIT_BASE_MS));
     n.cmd_tx
         .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: Some(key.clone()) })
         .await
@@ -89970,6 +90018,9 @@ async fn hs286_floor(tags: [u8; 6], k_dropped: bool) -> Hs286Floor {
 /// D2 comes back and settles the recovery from its own records (8.3, in-app).
 async fn hs286_settle(w: &Hs286Floor) {
     w.relay.set_online(&w.d2.device_id, true);
+    // The FFI's order (`api::roster::changed`): hold, save, then the command, so no tick
+    // folds D2's server under the new roster before the settling judges it.
+    assert!(super::authority_view::hold_own(&w.d2.store(), &w.m_id), "nothing held before this change");
     super::roster_book::merge_for_test(&w.d2.store(), &w.recovered, &w.m_id, &w.d2_id);
     super::roster_book::note_recovery_lost_since(&w.d2.store(), &w.recovered.base(), w.t_ms).unwrap();
     w.d2.cmd_tx.send(NodeCommand::RosterChanged { newly_revoked: vec![w.d1_id.clone()] }).await.unwrap();
@@ -91633,4 +91684,353 @@ async fn s7c_f3_an_allocated_copy_is_not_counted_twice_against_free_space() {
     assert!(reserved, "the second send was refused: the first copy counted twice");
     assert!(wait_until(120, async || p.o.store().dm_message_exists("s7c-f3a")).await, "the first send went");
     assert!(wait_until(120, async || p.o.store().dm_message_exists("s7c-f3b")).await, "the second send went");
+}
+
+// b-planned015
+/// `NodeCommand::UpdateProfile` naming us `name`, so a join ask carries our card.
+fn b15p_named(name: &str) -> NodeCommand {
+    NodeCommand::UpdateProfile {
+        display_name: name.to_string(),
+        status: String::new(),
+        about_me: String::new(),
+        avatar_bytes: None,
+        banner_bytes: None,
+        twitch_username: String::new(),
+        showcase_board: None,
+        showcase_assets: None,
+        avatar_frame: None,
+        avatar_anim: None,
+        banner_anim: None,
+        support_creds: None,
+        name_color: None,
+    }
+}
+
+/// `node`'s pending join row for `server_id`, if any.
+fn b15p_row(node: &TestNode, server_id: &str) -> Option<crate::storage::messages::PendingJoinRow> {
+    node.store().load_pending_joins().unwrap().into_iter().find(|r| r.server_id == server_id)
+}
+
+fn b15p_waits(server_id: &str) -> impl Fn(&NetworkEvent) -> bool + '_ {
+    move |e| matches!(e, NetworkEvent::JoinsWaiting { server_id: s } if s == server_id)
+}
+
+/// HOL-SEC-264 (DESIGN 49): with no withdrawal noted, a Wait sends nothing. The owner
+/// judges a live ask over the pace (its notice says it did) and the ask's parked copy
+/// lands in the ring; neither member replies to the joiner or resolves the ask in the
+/// ring, and the ask stays open. A member's Wait is silent by design, so only the owner's
+/// judgment is observed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn a_wait_with_no_note_sends_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (o_t, m_t, j_t) = (241u8, 242u8, 243u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 silent wait").await;
+    join_and_wait(&mut m, &sid).await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    // The founder and the member are today's brand-new identities: the room is taken.
+    crate::crdt::limits::set_pace_for_test(Some(2));
+    crate::crdt::limits::set_join_wait_for_test(Some(600_000));
+    drain_events(&mut o);
+    // What the members wrote into the ring before the ask (M's own admission).
+    let (o_ring, m_ring) = (ring_copies_of(&relay, &sid, &o.device_id).len(), ring_copies_of(&relay, &sid, &m.device_id).len());
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(wait_event(&mut o, std::time::Duration::from_secs(20), b15p_waits(&sid)).await, "precondition: the owner judged the ask and met the pace");
+    assert!(expect_parked(&mut j, &sid).await, "precondition: nobody answers a waiting ask, so it parks");
+    assert!(wait_until(10, async || !ring_copies_of(&relay, &sid, &j.device_id).is_empty()).await, "precondition: the parked copy is in the ring");
+    let sent = |n: &TestNode, before: usize| {
+        (frames_addressed(&relay, &n.device_id, &j.device_id), ring_copies_of(&relay, &sid, &n.device_id).len() - before)
+    };
+    // ABSENCE: a reply or a resolution would follow the parked copy within a dispatch tick.
+    let answered = || sent(&o, o_ring) != (Vec::new(), 0) || sent(&m, m_ring) != (Vec::new(), 0);
+    assert!(!wait_until(5, async || answered()).await, "a member answered a waiting ask: {:?} / {:?}", sent(&o, o_ring), sent(&m, m_ring));
+    for (n, before) in [(&o, o_ring), (&m, m_ring)] {
+        assert_eq!(sent(n, before), (Vec::new(), 0), "{} replied to a waiting ask or resolved it in the ring", n.device_id);
+        assert!(!n.raw_crdt_member_keys(&sid).contains(&j.master_id), "{} admitted a joiner over the pace", n.device_id);
+    }
+    let row = b15p_row(&j, &sid).expect("the joiner's row");
+    assert_eq!((row.state.as_str(), row.reason.as_str()), ("pending", ""), "the waiting ask was answered");
+    drop((o, m, j, relay));
+}
+
+/// HOL-SEC-264, session A's condition 2: a member that may not answer produces no Wait.
+/// The owner backgrounded leaves a stranger's hidden live ask, sent to it directly, to
+/// members on screen; back
+/// from away while the relay has not ended the join ring's replay, it judges the parked
+/// copy only once the ring's wait runs out. Its notice is the only trace a Wait leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_hidden_or_returning_member_sends_no_wait_answer() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (o_t, m_t, j1_t, j2_t) = (244u8, 245u8, 246u8, 247u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    // One server per case: the owner's notice shows once a day per server.
+    let hidden = create_server_and_wait(&mut o, "sec264 hidden owner").await;
+    let back = create_server_and_wait(&mut o, "sec264 returning owner").await;
+    for sid in [&hidden, &back] {
+        join_and_wait(&mut m, sid).await;
+        assert!(wait_until(15, async || relay.topic_registered(sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    }
+    crate::crdt::limits::set_pace_for_test(Some(2));
+    crate::crdt::limits::set_join_wait_for_test(Some(600_000));
+
+    // The relay picks only members on screen for a hidden sender's broadcast, so the live
+    // ask that reaches a backgrounded member is a direct.
+    relay.set_background(&o, true);
+    drain_events(&mut o);
+    let j1 = spawn_node_with_friends(&relay, j1_t, j1_t, &[]).await;
+    relay.inject_direct(&hidden, &j1.device_id, &o.device_id, ask_sealed_to(&hidden, &j1, &relay_tip(&relay, &hidden)));
+    assert!(!wait_event(&mut o, std::time::Duration::from_secs(8), b15p_waits(&hidden)).await, "a backgrounded owner judged a hidden live ask");
+    assert!(join_answers_addressed(&relay, &o.device_id, &j1.device_id).is_empty(), "a backgrounded owner answered a hidden live ask");
+    relay.set_background(&o, false);
+
+    go_offline(&relay, &o, &back).await;
+    let mut j2 = spawn_node_with_friends(&relay, j2_t, j2_t, &[]).await;
+    j2.cmd_tx.send(join_cmd(&back)).await.unwrap();
+    assert!(expect_parked(&mut j2, &back).await, "precondition: J2 parks with the owner away");
+    expect_ring_parked_request(&relay, &back, &j2.device_id).await;
+    relay.withhold_catchup_end();
+    drain_events(&mut o);
+    relay.set_online(&o.device_id, true);
+    assert!(wait_until(15, async || relay.room_devices(&back).contains(&o.device_id)).await, "precondition: the owner is back in the room");
+    assert!(!wait_event(&mut o, std::time::Duration::from_secs(10), b15p_waits(&back)).await, "an owner back from away judged a parked ask before the ring's replay ended");
+    assert!(join_answers_addressed(&relay, &o.device_id, &j2.device_id).is_empty(), "an owner back from away answered a waiting ask");
+    assert!(
+        wait_event(&mut o, super::join_hold::RING_WAIT + std::time::Duration::from_secs(20), b15p_waits(&back)).await,
+        "the held ask was never judged once the ring's wait ran out",
+    );
+    for (n, j, sid) in [(&o, &j1, &hidden), (&o, &j2, &back), (&m, &j1, &hidden), (&m, &j2, &back)] {
+        assert!(!n.raw_crdt_member_keys(sid).contains(&j.master_id), "{} admitted a joiner over the pace", n.device_id);
+    }
+    drop((o, m, j1, j2, relay));
+}
+
+/// HOL-SEC-264 with HOL-SEC-192: an ask over the pace keeps nothing on a member, live or
+/// parked: no card, no roster, no stash entry. A joiner with room keeps both (the control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_over_pace_asks_leave_no_card_or_roster_on_members() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j1_t, j2_t) = (248u8, 249u8, 250u8, 251u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 keeps nothing").await;
+    join_and_wait(&mut m, &sid).await;
+    let kept = |n: &TestNode, master: &str| {
+        let store = n.store();
+        (store.load_signed_card(master).is_some(), store.load_roster(master).ok().flatten().is_some())
+    };
+
+    let mut j1 = spawn_node_with_friends(&relay, j1_t, j1_t, &[]).await;
+    j1.cmd_tx.send(b15p_named("Joiner one")).await.unwrap();
+    assert!(wait_until(10, async || super::profile_card::own_card(&j1.master_kp, &j1.db_path, &j1.passphrase).is_some()).await, "precondition: J1 has a card");
+    join_and_wait(&mut j1, &sid).await;
+    let j1_master = j1.master_id.clone();
+    for n in [&o, &m] {
+        assert!(wait_until(20, async || kept(n, &j1_master) == (true, true)).await, "control: {} kept no card or roster of an admitted joiner: {:?}", n.device_id, kept(n, &j1_master));
+    }
+
+    // The founder, the member and J1 are today's brand-new identities: the room is taken.
+    crate::crdt::limits::set_pace_for_test(Some(3));
+    crate::crdt::limits::set_join_wait_for_test(Some(600_000));
+    drain_events(&mut o);
+    let mut j2 = spawn_node_with_friends(&relay, j2_t, j2_t, &[]).await;
+    j2.cmd_tx.send(b15p_named("Joiner two")).await.unwrap();
+    assert!(wait_until(10, async || super::profile_card::own_card(&j2.master_kp, &j2.db_path, &j2.passphrase).is_some()).await, "precondition: J2 has a card");
+    j2.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(wait_event(&mut o, std::time::Duration::from_secs(20), b15p_waits(&sid)).await, "precondition: the owner judged the live ask");
+    assert!(expect_parked(&mut j2, &sid).await, "precondition: the ask parks");
+    expect_ring_parked_request(&relay, &sid, &j2.device_id).await;
+    let j2_master = j2.master_id.clone();
+    // ABSENCE: a kept card or roster lands with the ask's handling, parked copy included.
+    assert!(!wait_until(5, async || [&o, &m].iter().any(|n| kept(n, &j2_master) != (false, false))).await, "a member kept something of an ask over the pace");
+    for n in [&o, &m] {
+        assert_eq!(kept(n, &j2_master), (false, false), "{} kept the card or roster of an ask over the pace", n.device_id);
+        assert!(!sec264_stash_holds(n, &sid, &j2_master).await, "{} stashed an ask over the pace", n.device_id);
+    }
+    drop((o, m, j1, j2, relay));
+}
+
+/// HOL-SEC-264 (review finding 3): joiners over the pace each draw their own wait (full
+/// jitter), so their next live asks spread over the window instead of landing together.
+/// A draw shorter than the gap before our read lets that joiner ask again first (step 2),
+/// so rows are read once and only those still at step 1 are judged, at least five of six.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_queued_joiners_spread_their_reasks() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut o = spawn_node_with_friends(&relay, 252, 252, &[]).await;
+    let sid = create_server_and_wait(&mut o, "sec264 queue").await;
+    // The founder is today's one brand-new identity: the room is taken.
+    crate::crdt::limits::set_pace_for_test(Some(1));
+    let mut queue = Vec::new();
+    for tag in 230u8..236 {
+        let j = spawn_node_with_friends(&relay, tag, tag, &[]).await;
+        j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+        queue.push(j);
+    }
+    for j in &mut queue {
+        assert!(expect_parked(j, &sid).await, "precondition: {} parks", j.device_id);
+    }
+    assert!(
+        wait_until(10, async || queue.iter().all(|j| b15p_row(j, &sid).is_some_and(|r| r.next_ask_at > 0))).await,
+        "precondition: every parked join waits",
+    );
+    let now = super::types::now_ms();
+    let rows: Vec<(String, i64, i64)> = queue
+        .iter()
+        .map(|j| b15p_row(j, &sid).map(|r| (j.device_id.clone(), r.next_ask_at, r.wait_step)).unwrap())
+        .collect();
+    let first: Vec<i64> = rows.iter().filter(|r| r.2 == 1).map(|r| r.1).collect();
+    assert!(first.len() + 1 >= queue.len(), "more than one joiner asked again within seconds: {rows:?}");
+    for (dev, at, step) in &rows {
+        assert!((1..=2).contains(step), "{dev}: wait step {step}");
+        if *step == 1 {
+            assert!(*at <= now + crate::crdt::limits::JOIN_WAIT_BASE_MS as i64, "{dev}: a first wait past its cap ({at})");
+        }
+    }
+    let next = first;
+    let spread = next.iter().max().unwrap() - next.iter().min().unwrap();
+    // Five draws over 15 minutes all fall inside one minute about once in 10,000 runs.
+    assert!(spread > 60_000, "the queue's next asks land together: {next:?}");
+    for j in &queue {
+        assert!(!o.raw_crdt_member_keys(&sid).contains(&j.master_id), "a joiner over the pace was admitted");
+    }
+    drop((o, queue, relay));
+}
+
+/// HOL-SEC-264 (DESIGN 41, review finding 7c): a joiner over the pace that keeps asking
+/// with no wait of its own, as a 0.14.x one does, hears nothing: however often it asks
+/// again, no member answers it or admits it. A 0.15 node re-asking by hand stands in for
+/// the 0.14.x joiner (its asks look the same to members), so its row staying parked is
+/// 0.15 behaviour; the members' silence is the clause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_a_014_joiner_over_the_pace_stays_parked() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    relay.start_wiretap();
+    let (o_t, m_t, j_t) = (235u8, 236u8, 237u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 old joiner").await;
+    join_and_wait(&mut m, &sid).await;
+    crate::crdt::limits::set_pace_for_test(Some(2));
+
+    let mut j = spawn_node_with_friends(&relay, j_t, j_t, &[]).await;
+    j.cmd_tx.send(join_cmd(&sid)).await.unwrap();
+    assert!(expect_parked(&mut j, &sid).await, "a joiner over the pace did not park");
+    // Asks again at once, as an older client with no wait would.
+    for _ in 0..2 {
+        j.cmd_tx.send(NodeCommand::RequestPendingJoinAgain { server_id: sid.clone() }).await.unwrap();
+        let told = |e: &NetworkEvent| match e {
+            NetworkEvent::TwitchJoinRejected { server_id, .. } | NetworkEvent::ServerJoinFailed { server_id, .. } => *server_id == sid,
+            NetworkEvent::PendingJoinUpdated { server_id, state, .. } => *server_id == sid && state != "pending",
+            NetworkEvent::ServerJoined { server_id, .. } => *server_id == sid,
+            _ => false,
+        };
+        assert!(!wait_event(&mut j, std::time::Duration::from_secs(20), told).await, "a joiner over the pace was told something");
+    }
+    let row = b15p_row(&j, &sid).expect("the joiner's row stays");
+    assert_eq!((row.state.as_str(), row.reason.as_str()), ("pending", ""), "the parked tile changed");
+    for n in [&o, &m] {
+        assert!(frames_addressed(&relay, &n.device_id, &j.device_id).is_empty(), "{} answered a joiner over the pace", n.device_id);
+        assert!(!n.raw_crdt_member_keys(&sid).contains(&j.master_id), "{} admitted a joiner over the pace", n.device_id);
+    }
+    drop((o, m, j, relay));
+}
+
+/// HOL-SEC-264 at the window's edge, as 0.15 enforces it (`limits::FOLD_PACE` off: the
+/// answerer judges the pace, the fold does not). Two members each see the day's last
+/// place free and admit a different joiner, neither hearing the other's admission first.
+/// Every replica keeps both admissions and both joins complete: the day overshoots by
+/// one, and no joiner is stranded half-admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn sec264_two_answerers_at_the_window_edge_admit_both_and_strand_neither() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o_t, m_t, j1_t, j2_t) = (238u8, 239u8, 253u8, 254u8);
+    let o_master = tag_kp(o_t).peer_id();
+    let mut o = spawn_node_with_friends(&relay, o_t, o_t, &[&tag_kp(m_t).peer_id()]).await;
+    let mut m = spawn_node_with_friends(&relay, m_t, m_t, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &m, 15).await;
+    let sid = create_server_and_wait(&mut o, "sec264 window edge").await;
+    join_and_wait(&mut m, &sid).await;
+    assert!(wait_until(15, async || relay.topic_registered(&sid, super::types::JOIN_TOPIC)).await, "precondition: the join ring");
+    // The founder and the member are today's brand-new identities: one place is left.
+    crate::crdt::limits::set_pace_for_test(Some(3));
+
+    // M is away while the owner fills the last place, and hears none of it on return.
+    go_offline(&relay, &m, &sid).await;
+    relay.hold_direct(&o.device_id, &m.device_id);
+    let mut j1 = spawn_node_with_friends(&relay, j1_t, j1_t, &[]).await;
+    relay.hold_direct(&j1.device_id, &m.device_id);
+    join_and_wait(&mut j1, &sid).await;
+    let j1_master = j1.master_id.clone();
+    assert!(o.raw_crdt_member_keys(&sid).contains(&j1_master), "precondition: the owner admitted J1");
+    go_offline(&relay, &o, &sid).await;
+    go_offline(&relay, &j1, &sid).await;
+    relay.drop_topic_frames_from(&sid, super::types::JOIN_TOPIC, &o.device_id);
+    relay.set_online(&m.device_id, true);
+    assert!(wait_until(15, async || relay.room_devices(&sid).contains(&m.device_id)).await, "precondition: M is back");
+    assert!(!m.raw_crdt_member_keys(&sid).contains(&j1_master), "precondition: M never heard of J1's admission");
+
+    // M sees the last place free and admits J2.
+    let mut j2 = spawn_node_with_friends(&relay, j2_t, j2_t, &[]).await;
+    join_and_wait(&mut j2, &sid).await;
+    let j2_master = j2.master_id.clone();
+    assert!(m.raw_crdt_member_keys(&sid).contains(&j2_master), "precondition: M admitted J2");
+
+    relay.release_held(&o.device_id, &m.device_id);
+    relay.release_held(&j1.device_id, &m.device_id);
+    relay.set_online(&o.device_id, true);
+    relay.set_online(&j1.device_id, true);
+    for n in [&o, &m, &j1, &j2] {
+        assert!(
+            wait_until(60, async || {
+                let members = n.raw_crdt_member_keys(&sid);
+                members.contains(&j1_master) && members.contains(&j2_master)
+            })
+            .await,
+            "{} does not count both joiners admitted at the window's edge: {:?}",
+            n.device_id,
+            n.raw_crdt_member_keys(&sid),
+        );
+    }
+    for j in [&j1, &j2] {
+        assert!(b15p_row(j, &sid).is_none(), "{} was left with a pending join", j.device_id);
+    }
+    drop((o, m, j1, j2, relay));
 }

@@ -3,7 +3,7 @@
 //! first stored before T; a fresh install judges records as restore points and settles
 //! on the chosen one. One scope rule decides which ops a record may hold, on both sides.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::operations::{CrdtOp, CrdtPayload};
 use super::server_state::ServerState;
@@ -98,11 +98,13 @@ pub(crate) fn ids_shape(ids: &[String]) -> bool {
 
 /// Each record's line (`CpFacts::lineage`): the other records whose every op it holds,
 /// largest first. Equal sets are one record (one id), so only proper subsets count.
-pub(crate) fn record_lineage(sets: &[(String, BTreeSet<[u8; 32]>)]) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn record_lineage<S: std::borrow::Borrow<BTreeSet<[u8; 32]>>>(sets: &[(String, S)]) -> BTreeMap<String, Vec<String>> {
     sets.iter()
         .map(|(x, ids)| {
-            let mut below: Vec<&(String, BTreeSet<[u8; 32]>)> = sets.iter().filter(|(y, sub)| y != x && sub.len() < ids.len() && sub.is_subset(ids)).collect();
-            below.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+            let ids = ids.borrow();
+            let mut below: Vec<(&String, &BTreeSet<[u8; 32]>)> =
+                sets.iter().map(|(y, sub)| (y, sub.borrow())).filter(|(y, sub)| *y != x && sub.len() < ids.len() && sub.is_subset(ids)).collect();
+            below.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
             (x.clone(), below.into_iter().map(|(y, _)| y.clone()).collect())
         })
         .collect()
@@ -146,7 +148,7 @@ impl ServerState {
         })
     }
 
-    pub(super) fn held_ops(&self) -> impl Iterator<Item = &CrdtOp> {
+    pub(crate) fn held_ops(&self) -> impl Iterator<Item = &CrdtOp> {
         self.op_log.iter().chain(self.stored.iter().map(|(o, _)| o)).chain(self.held.iter().map(|(o, _)| o))
     }
 
@@ -184,25 +186,40 @@ impl ServerState {
         Some((ids.into_keys().collect(), newest))
     }
 
-    /// The asker's receipt check of a record (section 2.4): every op it lists is held here,
-    /// verifies as this server's, and is in scope, within the bounds.
+    /// [`Self::record_ops_in`] against an index of its own.
+    #[cfg(test)]
     pub(crate) fn record_ops(&self, ids: &[String]) -> Result<Vec<CrdtOp>, RecordCheck> {
-        if !ids_shape(ids) || !super::anchor::is_genesis_id(&self.server_id) {
+        self.record_ops_in(ids, &self.held_index())
+    }
+
+    /// Every held op by content id (the first of each), the index [`Self::record_ops_in`]
+    /// looks ids up in: one scan of the replica serves every record checked beside it.
+    pub(crate) fn held_index(&self) -> HashMap<String, &CrdtOp> {
+        let mut index = HashMap::new();
+        for o in self.held_ops() {
+            index.entry(hex::encode(o.content_hash())).or_insert(o);
+        }
+        index
+    }
+
+    /// The asker's receipt check of a record (section 2.4): every op it lists is held here
+    /// (looked up in `held`, our replica's [`Self::held_index`], so a record listing an op
+    /// not held costs only its lookups), verifies as this server's, and is in scope, within
+    /// the bounds.
+    pub(crate) fn record_ops_in(&self, ids: &[String], held: &HashMap<String, &CrdtOp>) -> Result<Vec<CrdtOp>, RecordCheck> {
+        if !ids_shape(ids) || !super::anchor::is_genesis_id(&self.server_id) || self.anchor_owner().is_none() {
             return Err(RecordCheck::Void);
         }
-        let any = |_: &str| true;
-        let scope = self.record_scope(&any).ok_or(RecordCheck::Void)?;
-        let want: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let mut found: BTreeMap<String, CrdtOp> = BTreeMap::new();
-        for o in self.held_ops() {
-            let id = hex::encode(o.content_hash());
-            if want.contains(id.as_str()) && !found.contains_key(&id) {
-                found.insert(id, o.clone());
-            }
+        for id in ids {
+            let Some(o) = held.get(id) else { return Err(RecordCheck::NotHeld) };
+            found.insert(id.clone(), (*o).clone());
         }
         if found.len() != ids.len() {
             return Err(RecordCheck::NotHeld);
         }
+        let any = |_: &str| true;
+        let scope = self.record_scope(&any).ok_or(RecordCheck::Void)?;
         let mut bytes = 0usize;
         for o in found.values() {
             bytes = bytes.saturating_add(serde_json::to_string(o).map_or(usize::MAX, |j| j.len()));
@@ -394,6 +411,10 @@ pub(crate) mod tests {
         assert_eq!(f.record_ops(&unsorted).err(), Some(RecordCheck::Void), "ids out of order");
         let held = baseless_replica(&w.log, OWNER, LAPTOP, true);
         assert_eq!(held.record_ops(&ids).err(), Some(RecordCheck::Void), "the phone still counted: nothing to restore");
+        // A replica naming no anchor owner judges no record, held or not: void, never a wait.
+        let bare = ServerState::skeleton(f.server_id.clone());
+        assert!(bare.anchor_owner().is_none(), "precondition: no anchor owner");
+        assert_eq!(bare.record_ops(&unknown).err(), Some(RecordCheck::Void), "a replica with no anchor owner left a record waiting");
     }
 
     /// Lineage: a record's line is the records it strictly contains, never itself, an

@@ -31,7 +31,7 @@ Attacker:    a holder of the author's master key: the author, or one of the auth
              devices that was removed and kept the key
 Found:       2026-11-20 (fix round of the payload v4 track W1, whose review found the
              pin and map half of the same class)
-Affected:    every release with v2 message signatures through 0.14.2
+Affected:    every release with v2 message signatures through 0.14.4
 Fix commit:  64115ea8 (epic/0.15-history)
 Disclosure:  private until 0.15 ships
 ```

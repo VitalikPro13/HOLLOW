@@ -17,7 +17,7 @@ Traces to:   R-CH-13, wiki security_write_gates section 68
 Attacker:    any member or admin answering a join, or an answer parked at the relay
 Found:       2026-12-07 (join timing measurement, b/joinfix item 1)
 Affected:    none shipped: the risk was in the obvious fix, not in a release
-Fix commit:  pending (track b/joinfix)
+Fix commit:  3f238680 (track b/joinfix)
 Disclosure:  private until the 0.15 release
 ```
 

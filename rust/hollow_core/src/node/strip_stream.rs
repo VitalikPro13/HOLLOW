@@ -18,11 +18,14 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
-use super::media_strip::{AUDIO_BRANDS, IMAGE_EXTS, JXL_SIGNATURE, RAW_EXTS, REFUSED, SOUND_EXTS, VIDEO_EXTS};
+use super::media_strip::{
+    AFTER_FTYP, AUDIO_BRANDS, IMAGE_EXTS, JXL_SIGNATURE, QUICKTIME_FIRST, RAW_EXTS, REFUSED, SOUND_EXTS, SOUND_TRACKS,
+    VIDEO_EXTS,
+};
 
 /// The largest photo, raw or sound file the pass cleans in memory (it holds the file and
 /// its cleaned copy at once). Larger is refused with its own code, at staging and by the
-/// pass: no strip of those formats streams yet (a movie of sound will, after HOL-SEC-287).
+/// pass: no strip of those formats streams yet.
 pub(crate) const WHOLE_MAX: u64 = 256 * 1024 * 1024;
 
 /// The most structure one strip holds at once (boxes listed, edits, ranges,
@@ -199,6 +202,9 @@ fn kind_of(d: &mut Doc, ext: &str) -> R<Kind> {
         Some(Content::Movie) if !named(SOUND_EXTS) => Kind::Movie,
         Some(_) => Kind::Whole,
         None if named(VIDEO_EXTS) => Kind::Movie,
+        // A movie of sound no format claims is damage the strip refuses (HOL-SEC-287); a
+        // raw AAC stream is no movie.
+        None if named(SOUND_EXTS) && ext != "aac" => Kind::Whole,
         // The strip refuses these, or keeps a bare JPEG XL codestream as it is.
         None if named(IMAGE_EXTS) => Kind::Whole,
         None => Kind::Plain,
@@ -1142,7 +1148,7 @@ fn fragment_runs(d: &mut Doc, moof: &Bx, tracks: &FragmentTracks) -> R<Vec<Range
                 let size_at = q + if tflags & 0x100 != 0 { 4 } else { 0 };
                 let mut sum = 0u64;
                 for k in 0..count {
-                    sum += d.be32(size_at + k * record)? as u64;
+                    sum = sum.checked_add(u64::from(d.be32(size_at + k * record)?)).ok_or("run past the file")?;
                 }
                 Some(sum)
             } else {
@@ -1865,18 +1871,6 @@ enum Content {
     Raw,
 }
 
-/// What a QuickTime movie written without `ftyp` starts with.
-const QUICKTIME_FIRST: &[&[u8; 4]] = &[b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"];
-
-/// Boxes that follow an ISO file's `ftyp`.
-const AFTER_FTYP: &[&[u8; 4]] = &[
-    b"moov", b"mdat", b"meta", b"free", b"skip", b"wide", b"uuid", b"moof", b"mfra", b"pdin", b"sidx", b"styp", b"prft",
-    b"emsg", b"meco", b"mpvd", b"udta", b"pnot", b"jumb", b"bloc", b"junk", b"sefd", b"gps ", b"etyp", b"mini",
-];
-
-/// Track handlers a movie of sound may hold.
-const SOUND_TRACKS: &[&[u8; 4]] = &[b"soun", b"text"];
-
 /// The photo, video or raw format the file holds; None for anything else, which
 /// the name then decides. Every check is `media_strip::content_of`'s, and only a
 /// failed read errs.
@@ -1893,7 +1887,7 @@ fn content_of(d: &mut Doc) -> R<Option<Content>> {
             None
         });
     }
-    let image = if d.at(0, &[0xFF, 0xD8, 0xFF])? {
+    let image = if d.at(0, &[0xFF, 0xD8])? {
         jpeg_header(d)?
     } else if d.at(0, b"\x89PNG\r\n\x1a\n")? {
         d.get::<4>(8)?.map(u32::from_be_bytes) == Some(13) && d.at(12, b"IHDR")?
@@ -1964,22 +1958,19 @@ fn is_heif(d: &mut Doc) -> R<bool> {
     Ok(BRANDS.iter().any(|b| Some(**b) == brand))
 }
 
-/// A JPEG's first segment: a marker, then a length the file holds and the next
-/// marker after it, or a payload a cut file still shows.
+/// A JPEG's first segment: a payload a cut file still shows (it alone tells a JPEG whose
+/// marker bytes are damaged), or a marker, then a length the file holds and the next
+/// marker after it.
 fn jpeg_header(d: &mut Doc) -> R<bool> {
-    let (Some([marker]), Some(len)) = (d.get::<1>(3)?, d.get::<2>(4)?.map(u16::from_be_bytes)) else { return Ok(false) };
-    if !(0xC0..=0xFE).contains(&marker) || (0xD0..=0xD9).contains(&marker) || len < 2 {
-        return Ok(false);
-    }
-    if d.get::<1>(4 + len as u64)? == Some([0xFF]) {
-        return Ok(true);
-    }
     for m in [&b"Exif\0"[..], b"JFIF\0", b"JFXX\0", b"http://ns.adobe.com/xap/1.0/\0", b"ICC_PROFILE\0", b"MPF\0"] {
         if d.at(6, m)? {
             return Ok(true);
         }
     }
-    Ok(false)
+    let (Some([0xFF]), Some([marker]), Some(len)) = (d.get::<1>(2)?, d.get::<1>(3)?, d.get::<2>(4)?.map(u16::from_be_bytes)) else {
+        return Ok(false);
+    };
+    Ok((0xC0..=0xFE).contains(&marker) && !(0xD0..=0xD9).contains(&marker) && len >= 2 && d.get::<1>(4 + len as u64)? == Some([0xFF]))
 }
 
 /// A GIF's screen descriptor and colour table, then a whole first block.
@@ -2053,20 +2044,21 @@ fn x3f_version(d: &mut Doc) -> R<bool> {
     Ok(d.get::<4>(4)?.is_some_and(|v| (2..=5).contains(&u16::from_le_bytes([v[2], v[3]])) && u16::from_le_bytes([v[0], v[1]]) < 10))
 }
 
-/// A box header at `i` of one of `kinds` whose size fits the file; a movie's `mdat`
-/// may run past a cut file's end.
-// keep in step with media_strip::known_box
+/// A box header at `i` of one of `kinds` whose size fits the file. A movie's `moov` or
+/// `mdat` may run past a cut file's end: still a movie, which its walk refuses; any other
+/// kind past the end is no box.
 fn known_box(d: &mut Doc, i: u64, kinds: &[&[u8; 4]]) -> R<bool> {
-    let Some(kind) = d.get::<4>(i + 4)? else { return Ok(false) };
+    let Some(kind) = i.checked_add(4).map(|at| d.get::<4>(at)).transpose()?.flatten() else { return Ok(false) };
     if !kinds.iter().any(|k| **k == kind) {
         return Ok(false);
     }
-    let mdat = &kind == b"mdat";
+    let len = d.len;
+    // A size the sum would wrap past is no box that fits.
+    let fits = |n: u64| &kind == b"moov" || &kind == b"mdat" || i.checked_add(n).is_some_and(|end| end <= len);
     Ok(match d.get::<4>(i)?.map(u32::from_be_bytes) {
         Some(0) => true,
-        // Wrapping as the strip's sum does in a release build (it overflows there).
-        Some(1) => d.get::<8>(i + 8)?.map(u64::from_be_bytes).is_some_and(|n| n >= 16 && (mdat || i.wrapping_add(n) <= d.len)),
-        Some(n) => n >= 8 && (mdat || i + n as u64 <= d.len),
+        Some(1) => d.get::<8>(i + 8)?.map(u64::from_be_bytes).is_some_and(|n| n >= 16 && fits(n)),
+        Some(n) => n >= 8 && fits(u64::from(n)),
         None => false,
     })
 }
@@ -2598,21 +2590,9 @@ mod tests {
             let ext = if rng.below(3) == 0 { few[rng.below(few.len())] } else { ext };
             cases.push((ext.to_string(), v));
         }
-        let (mut same, mut streamed, mut skipped) = (0, 0, 0);
-        let x5 = X5Hook::install();
+        let (mut same, mut streamed) = (0, 0);
         for (ext, f) in &cases {
-            let reference = x5.catch(|| strip_for_send(ext, f.clone()));
-            let reference = match reference {
-                Ok(r) => r,
-                // The known_box overflow (X5) is fixed on the 0.15 line; until it merges, a
-                // reference that overflows THERE judges nothing. Any other panic fails.
-                Err(at) => {
-                    assert!(at.as_ref().is_some_and(|(file, line)| file.ends_with("media_strip.rs") && X5Hook::in_known_box(*line)), "the strip panicked at {at:?}");
-                    skipped += 1;
-                    continue;
-                }
-            };
-            match (reference, large_output(f, ext)) {
+            match (strip_for_send(ext, f.clone()), large_output(f, ext)) {
                 (Ok(want), Ok((kind, got))) => {
                     assert!(want == got, "the large pass sent other bytes ({kind:?}, .{ext}, {} bytes)", f.len());
                     same += 1;
@@ -2626,71 +2606,7 @@ mod tests {
                 (Err(e), Ok((kind, _))) => panic!("the large pass sends ({kind:?}) what the strip refuses: {e} (.{ext})"),
             }
         }
-        drop(x5);
         assert!(same > cases.len() / 4 && streamed > CASES / 20, "the cases still reach the strips ({same} same, {streamed} streamed of {})", cases.len());
-        assert!(skipped <= X5_SKIPS_MAX, "{skipped} cases hit the known_box overflow (at most {X5_SKIPS_MAX})");
-    }
-
-    /// The most differential cases the known_box overflow (X5) may skip.
-    const X5_SKIPS_MAX: usize = 30;
-
-    thread_local! {
-        static PANICKED_AT: std::cell::RefCell<Option<Option<(String, u32)>>> = const { std::cell::RefCell::new(None) };
-    }
-
-    /// Notes where a panic inside [`X5Hook::catch`] happened (the unwind payload names no
-    /// place); every other panic reaches the previous hook.
-    type PanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
-
-    struct X5Hook(PanicHook);
-
-    impl X5Hook {
-        fn install() -> X5Hook {
-            let prev: PanicHook = std::panic::take_hook().into();
-            let forward = prev.clone();
-            std::panic::set_hook(Box::new(move |info| {
-                let noted = PANICKED_AT.with(|p| {
-                    let mut p = p.borrow_mut();
-                    p.is_some().then(|| *p = Some(info.location().map(|l| (l.file().to_string(), l.line()))))
-                });
-                if noted.is_none() {
-                    forward(info);
-                }
-            }));
-            X5Hook(prev)
-        }
-
-        /// Runs `f`; a panic comes back as its place.
-        fn catch<T>(&self, f: impl FnOnce() -> T) -> Result<T, Option<(String, u32)>> {
-            PANICKED_AT.with(|p| *p.borrow_mut() = Some(None));
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-            let at = PANICKED_AT.with(|p| p.borrow_mut().take()).flatten();
-            r.map_err(|_| at)
-        }
-
-        /// Whether `line` of media_strip.rs lies inside `known_box`.
-        fn in_known_box(line: u32) -> bool {
-            let src = include_str!("media_strip.rs");
-            let start = src.find("\nfn known_box(").expect("known_box") + 1;
-            let end = start + src[start..].find("\n}\n").expect("its end");
-            let first = src[..start].lines().count() as u32 + 1;
-            let last = src[..end].lines().count() as u32 + 1;
-            (first..=last).contains(&line)
-        }
-    }
-
-    impl Drop for X5Hook {
-        fn drop(&mut self) {
-            drop(std::panic::take_hook());
-            let prev = self.0.clone();
-            std::panic::set_hook(Box::new(move |info| prev(info)));
-        }
-    }
-
-    /// The format lists the classifier copies are the strip's own.
-    #[test]
-    fn the_copied_lists_are_the_strips() {
-        assert_eq!(crate::node::media_strip::CONTENT_LISTS, [QUICKTIME_FIRST, AFTER_FTYP, SOUND_TRACKS]);
     }
 
     fn sha(r: &mut impl Read) -> (String, u64) {
@@ -3097,5 +3013,21 @@ mod tests {
         assert!(!holds(&walked(&mut Mem(&meco), &meco).unwrap(), LOCATION));
         let sef = samsung_mp4();
         assert!(!holds(&walked(&mut Mem(&sef), &sef).unwrap(), SEF_TIME));
+    }
+
+    /// A box after `ftyp` whose 64-bit size would wrap the sum past the file's end claims
+    /// nothing in the classifier either: the bytes stay unclaimed, as the strip reads them.
+    #[test]
+    fn a_box_size_that_wraps_claims_nothing_in_the_walk() {
+        for back in [0u64, 7, 15] {
+            let mut d = 16u32.to_be_bytes().to_vec();
+            d.extend_from_slice(b"ftypisom\0\0\0\0");
+            d.extend_from_slice(&1u32.to_be_bytes());
+            d.extend_from_slice(b"free");
+            d.extend_from_slice(&(u64::MAX - back).to_be_bytes());
+            d.extend_from_slice(b"hdlr\0\0\0\0\0\0\0\0vide");
+            assert_eq!(kind_of(&mut Doc::new(&mut Mem(&d), d.len() as u64), "bin"), Ok(Kind::Plain), "MAX-{back}");
+            assert_eq!(strip_for_send("bin", d.clone()).as_deref(), Ok(d.as_slice()), "MAX-{back}");
+        }
     }
 }

@@ -19,7 +19,7 @@ Traces to:   R-E2-07 ("nobody can answer for a file with other bytes")
 Attacker:    a member of a server the person shares
 Found:       2026-11-23 (review of HOL-SEC-254, pre-existing)
 Affected:    every release with Keep & Seed for channel shares
-Fix commit:  pending (e15/sec254)
+Fix commit:  5229c3ec, 0c7cda15 (e15/sec254)
 Disclosure:  private until the release that ships the fix
 ```
 

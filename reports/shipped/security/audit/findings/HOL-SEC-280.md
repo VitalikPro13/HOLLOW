@@ -17,7 +17,7 @@ Traces to:   R-CH-12, C-17
 Attacker:    none; a remover's own late mint after its retire was compacted
 Found:       2026-12-06 (track e15-ar41 diagnosis, F2)
 Affected:    every client since 0.14.0 (no release read the base's window here)
-Fix commit:  pending (track e15-ar41b)
+Fix commit:  7e0e8c4f (track e15-ar41b)
 Disclosure:  private until the 0.15 release
 ```
 

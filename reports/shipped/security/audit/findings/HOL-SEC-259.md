@@ -14,8 +14,8 @@ Boundary:    TB-2 (peer to device)
 Traces to:   R-CH-20, the HOL-SEC-255 page budget (R-CH-17)
 Attacker:    a friend's device (or any device holding an Olm session with us)
 Found:       2026-11-23 (hostile review of the merged 0.15 history epic)
-Affected:    every release with DM catch-up, through 0.14.3
-Fix commit:  pending (track e15-mfix)
+Affected:    every release with DM catch-up, through 0.14.4
+Fix commit:  a96e7c9e, 0dd763a9 (track e15-mfix)
 Disclosure:  private until the 0.15 release
 ```
 

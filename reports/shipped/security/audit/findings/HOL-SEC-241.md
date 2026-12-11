@@ -24,7 +24,7 @@ Attacker:    a member of a server running a modified client
 Found:       2026-11-20 (history sync track T1, reported out of scope by its builder
              while checking which rows a newest-first page can name)
 Affected:    releases whose channel table de-duplicates only by message id, through
-             0.14.2 (the content key earlier builds used was dropped in 0.14)
+             0.14.4 (the content key earlier builds used was dropped in 0.14)
 Fix commit:  8a5fee5a (epic/0.15-history)
 Disclosure:  private until 0.15 ships
 ```

@@ -17,7 +17,7 @@ Traces to:   R-CH-03, the HOL-SEC-255 page budget (R-CH-17)
 Attacker:    any device that can send into a guest room
 Found:       2026-11-23 (hostile review of track e15-t9t4, the twin of HOL-SEC-255)
 Affected:    every release with public channels and guest views, through 0.14.3
-Fix commit:  pending (track e15-t9t4)
+Fix commit:  e2fcf4cb (track e15-t9t4)
 Disclosure:  private until the 0.15 release
 ```
 

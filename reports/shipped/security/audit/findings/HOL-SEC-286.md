@@ -24,7 +24,7 @@ Attacker:    none for the fixed part (an honest owner's recovery); an owner devi
 Found:       2026-12-07 (b/joinfix: the a16g floor test made honest; it had passed only
              because the kept device happened to write the checkpoint)
 Affected:    every client since 0.14.4 (ae7ab08e, the held-out listing)
-Fix commit:  pending (track b/joinfix)
+Fix commit:  6662df59 (track b/joinfix)
 Disclosure:  private until the 0.15 release
 ```
 

@@ -13,8 +13,8 @@ Boundary:    TB-2 (peer to device)
 Traces to:   R-CH-17
 Attacker:    a member device the victim asks for history
 Found:       2026-11-22 (T5 design review, session B)
-Affected:    every release with channel sync, through 0.14.3
-Fix commit:  pending (track e15-t9t4)
+Affected:    every release with channel sync, through 0.14.4
+Fix commit:  e2fcf4cb (track e15-t9t4); DM twin fcb2564f (track e15-sec247)
 Disclosure:  private until the 0.15 release
 ```
 

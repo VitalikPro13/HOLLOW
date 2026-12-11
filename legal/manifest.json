@@ -1,25 +1,25 @@
 {
-  "latest": "0.14.4",
+  "latest": "0.15.0",
   "versions": [
     {
-      "version": "0.14.4",
-      "date": "December 5, 2026",
-      "url_windows": "https://anonlisten.com/hollow/releases/hollow-0.14.4-win64.zip",
-      "url_windows_setup": "https://anonlisten.com/hollow/releases/hollow-0.14.4-win64-setup.exe",
-      "url_macos": "https://anonlisten.com/hollow/releases/hollow-0.14.4-macos.zip",
-      "url_macos_dmg": "https://anonlisten.com/hollow/releases/hollow-0.14.4.dmg",
-      "url_linux": "https://anonlisten.com/hollow/releases/hollow-0.14.4-linux-x86_64.flatpak",
-      "url_linux_targz": "https://anonlisten.com/hollow/releases/hollow-0.14.4-linux.tar.gz",
-      "url_android": "https://anonlisten.com/hollow/releases/hollow-0.14.4-android.apk",
-      "notes": "IP Privacy, Share Switching & macOS Audio Devices",
-      "sha256_windows": "4302d86960f3003071ef2a64f4f9339127e004174cc4f6e42a469b233bdbb1f0",
-      "sha256_macos": "44b2da67d63916612bc074f1747aee5a2a5ed61d207800efd5190b19b8ad0f62",
-      "sha256_linux": "afea41791f184ede9b04b32b4d7c88e70316ce55650af4992ef7629a1816cc81",
-      "sha256_linux_targz": "ce9b7e20fbbdc035f5f616122ffc2980a7ab17c0c3ec09c525cc14b53884e07d",
-      "size_windows": 92949775,
-      "size_macos": 170525673,
-      "size_linux": 64736104,
-      "size_linux_targz": 88047866
+      "version": "0.15.0",
+      "date": "December 10, 2026",
+      "url_windows": "https://anonlisten.com/hollow/releases/hollow-0.15.0-win64.zip",
+      "url_windows_setup": "https://anonlisten.com/hollow/releases/hollow-0.15.0-win64-setup.exe",
+      "url_macos": "https://anonlisten.com/hollow/releases/hollow-0.15.0-macos.zip",
+      "url_macos_dmg": "https://anonlisten.com/hollow/releases/hollow-0.15.0.dmg",
+      "url_linux": "https://anonlisten.com/hollow/releases/hollow-0.15.0-linux-x86_64.flatpak",
+      "url_linux_targz": "https://anonlisten.com/hollow/releases/hollow-0.15.0-linux.tar.gz",
+      "url_android": "https://anonlisten.com/hollow/releases/hollow-0.15.0-android.apk",
+      "notes": "Faster History, Input Threshold & Middle-Button Scrolling",
+      "sha256_windows": "b5e66ec658d43ffeb7b2d51c710f5b684562491c39d2d8a5be115253c3f76353",
+      "sha256_macos": "4b134ff6d28714df5a66944cea20e64c6653554c7424aec6936d3fafd7931714",
+      "sha256_linux": "06d4b4e302feb343fb72ffaa4213aa6919786becab515d7578f71be2e60bc5f8",
+      "sha256_linux_targz": "f3d8a86fe09854e363675ffada309f14a9f03b3832d542cf4a3429fd50420231",
+      "size_windows": 94190820,
+      "size_macos": 170894470,
+      "size_linux": 65576192,
+      "size_linux_targz": 89460054
     }
   ]
 }

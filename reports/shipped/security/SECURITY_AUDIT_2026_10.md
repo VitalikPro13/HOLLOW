@@ -1,14 +1,14 @@
 # Hollow Internal Security Review 2026-10
 
 **Internal security review**\
-**Hollow version: 0.14.4**\
-**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3) and December 5, 2026 (0.14.4)**\
-**Scope: the 0.14.4 release, tag `v0.14.4-beta`**\
-**Review period: 2026-09-26 to 2026-12-04**\
+**Hollow version: 0.15.0**\
+**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4) and December 10, 2026 (0.15.0)**\
+**Scope: the 0.15.0 release, tag `v0.15.0-beta`**\
+**Review period: 2026-09-26 to 2026-12-10**\
 **Author: Vitalii Rovinskyi**\
 *This report was generated with the assistance of Claude (AI), and the review it describes was carried out with Claude agents directed by the author. Every decision on what Hollow must allow, every severity and every conclusion is the author's. This is not an audit by an independent firm.*
 
-*Revision note: this edition was revised for 0.14.4 on December 5, 2026. It describes Hollow at the 0.14.4 release. The 16 findings fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. This edition also lists the findings that reached a released version (the advisories) apart from those the reviews caught before a release (end of section 1). The findings table lists every number from 001 to 309, so a number whose fix has not shipped yet is marked reserved until the release that carries it. The 0.14.3 edition of November 25, 2026 stays in the repository's history (commit 76455bc9), the 0.14 edition of November 15, 2026 with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
+*Revision note: this edition was revised for 0.15.0 on December 10, 2026. It describes Hollow at the 0.15.0 release. The 39 findings published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Findings that reached a released version (the advisories) are listed apart from those the reviews caught before a release (end of section 1). The findings table lists every number from 001 to 310. A number whose fix has not shipped is marked reserved until the release that carries it, and none is reserved at this edition. The 0.14.4 edition of December 5, 2026 stays in the repository's history (commit 87111789), and so does the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
 
 ---
 
@@ -21,31 +21,30 @@ Hollow is a distributed, end-to-end encrypted chat and voice application: Rust c
 (`relay-uws`) that members or Hollow run. This review covered the Rust core, the relay and
 its host, the parts of the Flutter app that make security decisions or handle untrusted
 input, the push path, the release and update signing, the macOS app bundle and the
-self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-04, across the
+self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-10, across the
 releases 0.12.0 (2026-10-05), 0.12.1 (2026-10-16), 0.12.2 (2026-10-20), the 0.13 wave
 (2026-10-22 to 2026-10-24, released as 0.13.0 on 2026-10-30), the 0.14 work
 (2026-10-31 to 2026-11-15) and the patch releases 0.14.1 (2026-11-19), 0.14.2
-(2026-11-21), 0.14.3 (2026-11-24) and 0.14.4 (2026-12-05).
+(2026-11-21), 0.14.3 (2026-11-24) and 0.14.4 (2026-12-05), and the 0.15 work (2026-11-20 to
+2026-12-10), released as 0.15.0 on 2026-12-10.
 
 ### Headline numbers
 
-This edition reports 257 findings, numbered HOL-SEC-001 to HOL-SEC-309. The numbers 166 to
-169 were never used, 279 to 299 are not used yet, and the rest of the
-numbers up to 309 are reserved for findings whose fix has not shipped yet (see section
-3.10). Every finding reported here is fixed. What a fix did not remove is
-recorded as a residual in the finding and, where it is a decision, in the accepted-risk
-register (section 6).
+This edition reports 296 findings, numbered HOL-SEC-001 to HOL-SEC-310. The numbers 166 to
+169 were never used, and 290 to 299 are not used yet (see section 3.10). Every finding
+reported here is fixed. What a fix did not remove is recorded as a residual in the finding
+and, where it is a decision, in the accepted-risk register (section 6).
 
-Of the 257 findings, 233 were in a released version or the official relay and are
-published advisories, and 24 were caught by the reviews before any release carried them.
-All 24 were in code written for 0.12.0 and 0.12.1 and fixed before those releases. The two
-lists close section 1.
+Of the 296 findings, 270 were in a released version or the official relay and are
+published advisories, and 26 were caught by the reviews before any release carried them.
+Twenty-four of those were in code written for 0.12.0 and 0.12.1 and two in code written
+for 0.15.0; each was fixed before its release. The two lists close section 1.
 
 | Kind | Critical | High | Medium | Low | Info | Total |
 |------------------------------------------|------|------|------|------|------|------|
-| Advisories (in a released version or the official relay) | 8 | 33 | 92 | 97 | 3 | 233 |
-| Caught before release | 0 | 2 | 9 | 13 | 0 | 24 |
-| Total | 8 | 35 | 101 | 110 | 3 | 257 |
+| Advisories (in a released version or the official relay) | 8 | 33 | 105 | 120 | 4 | 270 |
+| Caught before release | 0 | 2 | 9 | 14 | 1 | 26 |
+| Total | 8 | 35 | 114 | 134 | 5 | 296 |
 
 Every finding also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -61,10 +60,10 @@ break of confidentiality:
 |---|---|---|---|---|---|
 | Critical | 7 | 1 | 0 | 0 | 8 |
 | High | 28 | 7 | 0 | 0 | 35 |
-| Medium | 57 | 29 | 14 | 1 | 101 |
-| Low | 62 | 32 | 15 | 1 | 110 |
-| Info | 2 | 0 | 1 | 0 | 3 |
-| Total | 156 | 69 | 30 | 2 | 257 |
+| Medium | 61 | 38 | 14 | 1 | 114 |
+| Low | 73 | 42 | 18 | 1 | 134 |
+| Info | 3 | 0 | 2 | 0 | 5 |
+| Total | 172 | 88 | 34 | 2 | 296 |
 
 Where the fixes shipped:
 
@@ -78,7 +77,8 @@ Where the fixes shipped:
 | 0.14.2 (relay setup fixes on `main` ahead of it) | 7 | 0 | 0 | 2 | 5 | 0 |
 | 0.14.3 (with relay 0.14.3; one relay setup fix on `main` ahead of it) | 30 | 0 | 0 | 9 | 20 | 1 |
 | 0.14.4 | 16 | 0 | 0 | 6 | 10 | 0 |
-| Total | 257 | 8 | 35 | 101 | 110 | 3 |
+| 0.15.0 (with relay 0.15.0; HOL-SEC-256 and 257 went with features 0.14.4 removed) | 39 | 0 | 0 | 13 | 24 | 2 |
+| Total | 296 | 8 | 35 | 114 | 134 | 5 |
 
 ### Verdict
 
@@ -139,7 +139,22 @@ holder or a server admin could get past the file size caps (HOL-SEC-270). The me
 strip had never cleaned TIFF and four other formats, so their location left with them
 (HOL-SEC-277), and the same held for camera raw files (HOL-SEC-278).
 
-We believe Hollow 0.14.4 keeps the promises in `audit/claims.md` as far as
+0.15.0 adds 39 findings, none Critical or High. Thirteen are Medium, 24 Low and two Info;
+16 are class C, 19 class A and four class P. Two of them were caught before any release
+had them (HOL-SEC-285, 287). Two more sat in Keep & Seed and the guest page view, which
+0.14.4 removed along with the flaws (HOL-SEC-256, 257). The largest group came from rebuilding history sync. A change to a channel post or a
+direct message that a device missed live never reached it (HOL-SEC-245, 247), and a sync
+page could stall a member's event loop or grow too big to arrive (HOL-SEC-255, 240). A
+message id named no author, so a member could take a post's place on a device that lacked
+the post (HOL-SEC-300). A review of server state found that a member could grow it past
+the 16 MiB checkpoint cap through channels, pins, names, settings, emotes, bans and
+membership records (HOL-SEC-258, 260 to 266). In an owner's restore after a device was
+stolen, a flood of witness counts could keep the honest restore point out of the check and
+make the thief's line the pick (HOL-SEC-288). The metadata strip sent photos and videos
+under a name it did not list with all their metadata (HOL-SEC-283), and kept JPEG blocks
+of a kind it did not know, a damaged Exif block among them (HOL-SEC-289).
+
+We believe Hollow 0.15.0 keeps the promises in `audit/claims.md` as far as
 tests can show, with the residuals listed per finding and in section 6. This belief rests
 on an internal review, and the limits below are real.
 
@@ -162,6 +177,22 @@ on an internal review, and the limits below are real.
 - **The authorisation matrix is agent-built.** Its citations were checked mechanically
   (1,737 citations, none wrong) and the open rows and a sample of fixed rows were re-read
   by hand; the other rows are agent-verified, and the matrix says so.
+
+### What changed since the 0.14.4 edition
+
+- **39 new findings**, HOL-SEC-209, 210, 240 to 243, 245 to 247, 250 to 266, 279 to 289,
+  300 and 310, published with 0.15.0. Every number reserved at the 0.14.4 edition is among
+  them. They came from the design and code reviews of the 0.15 history sync work, a review
+  of how far a member can grow server state, further reviews of the owner's restore and
+  the metadata strip, and harness measurements of the client's relay pacing. Thirty-seven
+  are advisories and two were caught before release. HOL-SEC-256 and 257 are advisories
+  fixed in 0.14.4, because that release removed the features they sat in. They sit in
+  sections 4 and 5, and the totals above count them.
+- **Accepted risks.** AR-41 is resolved: every retire's post window now reaches at least
+  the removal time. The relay takes no new join-lock link without a counted device's proof
+  (HOL-SEC-210), which closes the part of AR-38 a removed device could use, and the 0.15
+  relay refuses apps older than 0.14. The rest of the register, the claims and the
+  code-maturity ratings are as at 0.14.4 (sections 6 and 7).
 
 ### What changed since the 0.14.3 edition
 
@@ -238,10 +269,45 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 233 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 270 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
+| HOL-SEC-310 | A HEIF image sequence's item list was freed and its Exif left behind | Info | 0.12.0 through 0.14.4 | 0.15.0 |
+| HOL-SEC-300 | A message id named no author, so a member could take a post's place | Medium | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-289 | A JPEG kept any block of a kind it did not know, a damaged Exif block included | Low | 0.12.0 through 0.14.4 | 0.15.0 |
+| HOL-SEC-288 | A witness count flood keeps the honest restore point out of the check, and the thief's line becomes the pick | Medium | 0.14.0 to 0.14.4 | 0.15.0 |
+| HOL-SEC-286 | A member an owner's restore dropped guessed its own standing, and its Leave could strand its seat | Low | 0.14.4 | 0.15.0 |
+| HOL-SEC-284 | A big server's posts were priced below the relay's charge | Low | every release since the relay's circuit breaker was enforced (0.14.0), through 0.14.4 | 0.15.0 |
+| HOL-SEC-283 | A photo or video under an unlisted name left with all its metadata | Low | every release since the metadata strip shipped in 0.12.0 (HOL-SEC-150), through 0.14.4 | 0.15.0 |
+| HOL-SEC-282 | A new server's posts were priced as the biggest server's until the first tick | Low | every release since the client pacer shipped (0.13), through 0.14.4 | 0.15.0 |
+| HOL-SEC-281 | The MLS commit cache took a commit's epoch from the frame's label | Low | every release since the MLS commit catch-up (August 2026), through 0.14.4 | 0.15.0 |
+| HOL-SEC-280 | A late retire after a checkpoint ignored the window its base carried | Low | 0.14.0 to 0.14.4 | 0.15.0 |
+| HOL-SEC-279 | A first checkpoint let a removed device's posts in after the fact | Medium | 0.14.0 to 0.14.4 | 0.15.0 |
+| HOL-SEC-266 | Kick, ban and mute targets took any string | Medium | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-265 | Membership events grew without bound per identity | Medium | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-264 | Unbans needed no ban, pre-bans had no limit, and member records grew with every identity admitted | Medium | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-263 | Emotes, stickers and labels had no stored cap, and removals minted stamps | Medium | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-262 | Server settings took any key with any value | Medium | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-261 | Nicknames, Twitch names and admission names had no length bound | Medium | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-260 | Channels, their tombstones, pins and grants could grow a server past its checkpoint cap | Medium | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-259 | A friend's DM sync pages landed whether we asked for them or not, with no limit | Low | every release with DM catch-up, through 0.14.4 | 0.15.0 |
+| HOL-SEC-258 | Pins had no per-channel cap and outlived their channel | Low | every release with pins, through 0.14.4 | 0.15.0 |
+| HOL-SEC-255 | A padded channel sync page could stall a member's event loop | Medium | every release with channel sync, through 0.14.4 | 0.15.0 |
+| HOL-SEC-254 | The loopback media server served any file under the data root | Low | 0.12.0 through 0.14.4 | 0.15.0 |
+| HOL-SEC-253 | A DM with an empty message id was stored and swallowed every later one | Low | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-252 | A DM could take a channel post's message id and reach its reactions | Low | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-251 | A DM sync page carried the file card of any file a row named | Low | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-250 | The live DM reaction removal arm never checked which row it named | Low | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-247 | A change to a direct message a device missed live never came back by catch-up | Low | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-246 | Synced reactions and live removals skipped the emoji check | Low | every release with reaction sync, through 0.14.4 | 0.15.0 |
+| HOL-SEC-245 | A change to a channel post that a device missed live never reached it | Medium | every release with server channels, through 0.14.4 | 0.15.0 |
+| HOL-SEC-243 | The channel backfill gate let in pages from a key one roster had removed | Low | every release with design ID-1 rosters, through 0.14.4 | 0.15.0 |
+| HOL-SEC-242 | A copy of a held message moved its signature onto the row without naming the row's other signed fields | Low | every release with v2 message signatures, through 0.14.4 | 0.15.0 |
+| HOL-SEC-241 | A channel post with no message id was stored again each time sync served it | Low | 0.14.0 to 0.14.4 | 0.15.0 |
+| HOL-SEC-240 | A history sync page could grow past the relay's frame limit and never arrive | Low | every release through 0.14.4 | 0.15.0 |
+| HOL-SEC-210 | The relay let a join-lock chain from before device proofs grow without one | Low | the official relay and every relay build from 0.14.0 through 0.14.4 | Relay 0.15.0 |
+| HOL-SEC-209 | A leader's catch-up responder could take the leader's KeyPackage unasked | Low | 0.14.0 to 0.14.4 | 0.15.0 |
 | HOL-SEC-278 | A camera raw file other than DNG was sent with its location | Low | every release through 0.14.3 | 0.14.4 |
 | HOL-SEC-277 | A TIFF, DNG, JPEG XL, Photoshop or 3GP file was sent with its location | Low | every release through 0.14.3 | 0.14.4 |
 | HOL-SEC-276 | A voice channel camera turned off and on again was sent without SFrame | Low | every release whose voice channel cameras carry SFrame, through 0.14.3 | 0.14.4 |
@@ -251,6 +317,8 @@ These 233 findings were in a version of Hollow that people could install, or in 
 | HOL-SEC-272 | A channel post or change for a server with no local state skipped its live gates | Low | every release through 0.14.3 | 0.14.4 |
 | HOL-SEC-271 | A join ask its joiner gave up was still admitted from the join ring | Low | every release with parked joins (0.12.0 on), through 0.14.3 | 0.14.4 |
 | HOL-SEC-270 | An asked holder's stream and a raised server limit got past the file size caps | Medium | every release through 0.14.3 | 0.14.4 |
+| HOL-SEC-257 | A guest checked every post and reaction of a public page with no bound | Medium | every release with public channels and guest views, through 0.14.3 | 0.14.4 (feature removed) |
+| HOL-SEC-256 | Keep & Seed could replace another attachment's file | Low | every release with Keep & Seed, through 0.14.3 | 0.14.4 (feature removed) |
 | HOL-SEC-239 | A video texture was freed while the raster thread still read it | Medium | every desktop release with the forked flutter_webrtc, through 0.14.3 (issue #166) | 0.14.4 |
 | HOL-SEC-238 | The updater could apply a file another download was still writing, had no size cap and no way back | Low | every desktop release through 0.14.3 | 0.14.4 |
 | HOL-SEC-237 | Any co-member could learn a member's IP address with no click | Medium | every release through 0.14.3 | 0.14.4 |
@@ -478,10 +546,12 @@ These 233 findings were in a version of Hollow that people could install, or in 
 
 ### Caught before release
 
-The reviews also caught 24 defects in code that had not been released yet, and each was fixed before the release that would have carried it. No released version had them, so nobody was exposed and nobody has anything to update. That is why they are not advisories. They keep their numbers, files and entries in section 5 because they show what the reviews catch and which tests now keep each flaw out. Their files say `Affected: none (caught before release)`.
+The reviews also caught 26 defects in code that had not been released yet, and each was fixed before the release that would have carried it. No released version had them, so nobody was exposed and nobody has anything to update. That is why they are not advisories. They keep their numbers, files and entries in section 5 because they show what the reviews catch and which tests now keep each flaw out. Their files say `Affected: none (caught before release)`.
 
 | ID | Title | Severity | Found by | Fixed before |
 |-------------|------------------------------------|--------|----------------|-----------|
+| HOL-SEC-287 | A damaged sound movie or Motion JPEG left with its location | Low | review of the HOL-SEC-283 fix | 0.15.0 |
+| HOL-SEC-285 | Which answer may tell a phone that a server it just joined is not 18+ | Info | join timing measurement | 0.15.0 |
 | HOL-SEC-172 | A device coming back to a full address could lose its own session to its own login | Low | resumable sessions review | 0.12.1 (relay) |
 | HOL-SEC-171 | Session bounds walked whole tables on hot paths, so full rings or a full table could stall the relay | Medium | resumable sessions review | 0.12.1 (relay) |
 | HOL-SEC-170 | Receivers that never ack could make the relay drop other people's waiting messages | Medium | resumable sessions review | 0.12.1 (relay) |
@@ -614,6 +684,10 @@ group authentication is mistaken for authority over the object a message names.
   track, a check of the claims an outside report made about Hollow, the reviews of the
   public channel and Hollow Share removals, and a probe of the file types the metadata
   strip covers.
+- **0.15.0** (2026-11-20 to 2026-12-10): a design review, a hostile code review and one fix
+  round for every track of the history sync work and the rest of the release, a review of
+  every part of server state a member can grow, and further reviews of the owner's restore
+  and the metadata strip.
 
 ### 3.4 Severity
 
@@ -711,7 +785,7 @@ corpora into live nodes.
 ### 3.10 Finding numbers
 
 Findings are numbered as they are filed, and section 4 lists every number from 001 to the
-highest one released, 309, in order. HOL-SEC-166 to HOL-SEC-169 were never
+highest one released, 310, in order. HOL-SEC-166 to HOL-SEC-169 were never
 used. They fell in a range set aside during the review of the resumable relay sessions on
 2026-10-07, which filed HOL-SEC-164, 165 and 170 to 172. That review also drafted 173 and
 174 as duplicates of 164 and 165 and withdrew them before any finding file existed, so no
@@ -727,8 +801,10 @@ drafts were void and used no number.
 While work for 0.14.x and the next release ran side by side, numbers were handed out in
 blocks, so the numbers after 206 were not filed in order. From 2026-11-25 one shared
 counter hands out the lowest free number, so new findings fill the free numbers first.
-The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278, and 279 to 299 are listed
-as not used yet. A number taken by a finding
+The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 took 279 to
+289, and 0.15.0 also ships 310 and every number reserved at 0.14.4 (209, 210, 240 to 243,
+245 to 247, 250 to 266 and 300), so no number is reserved at this edition. HOL-SEC-290 to
+299 are listed as not used yet. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
@@ -742,7 +818,7 @@ GHSA-rp8v-8rcw-gj6x, GHSA-3jhj-9w4q-rqjw) and two await CVE numbers. The eight C
 findings of this review are covered by seven draft advisories (HOL-SEC-001 and 006 share
 one). 0.13.0 shipped the fixes on 2026-10-30; the advisories publish once their CVE numbers
 are assigned. 0.14 ships the fixes for HOL-SEC-187 to 206, and their advisories publish
-with it. For the findings fixed in 0.14.1 to 0.14.4, this report and their finding files
+with it. For the findings fixed in 0.14.1 to 0.15.0, this report and their finding files
 serve as the advisories, and the same holds for later patch releases. The `image-webp` panic behind HOL-SEC-173 was
 reported upstream independently (image-rs/image-webp#182) and a fix waits in an open pull
 request; Hollow keeps decoding inside its panic guard until a fixed release ships. An external audit is planned, and
@@ -750,7 +826,7 @@ this folder is written so that outside reviewers can start from it.
 
 ## 4. Findings table
 
-The table lists every number from HOL-SEC-001 to HOL-SEC-309 in order. Status is Fixed for
+The table lists every number from HOL-SEC-001 to HOL-SEC-310 in order. Status is Fixed for
 every finding reported here; a number whose fix has not shipped reads Reserved and carries
 no detail, and numbers never handed out read Not used, or Not used yet where a future
 finding may take them (section 3.10). "Fixed in" names the first release that carries the
@@ -967,8 +1043,8 @@ the client release.
 | HOL-SEC-206 | Importing a shards bundle could replace a vault file's key or store shards no manifest names | Medium | C | Fixed | 0.14 (89d3a85d) |
 | HOL-SEC-207 | A member could re-admit someone who left, on a spare ask from before their second leave | Low | C | Fixed | 0.14.1 (82090231) |
 | HOL-SEC-208 | Linux desktop toasts handed a peer's words to the notification server as markup | Low | C | Fixed | 0.14.1 (250ae212) |
-| HOL-SEC-209 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-210 | Reserved: details are published with the release that fixes it | | | Reserved | |
+| HOL-SEC-209 | A leader's catch-up responder could take the leader's KeyPackage unasked | Low | C | Fixed | 0.15.0 (a8d54877) |
+| HOL-SEC-210 | The relay let a join-lock chain from before device proofs grow without one | Low | C | Fixed | Relay 0.15.0 (a87dcb39) |
 | HOL-SEC-211 | A member on another relay could grow an island of the server the owner never sees | Medium | C | Fixed | 0.14.2 (f0b54bf3) |
 | HOL-SEC-212 | The relay host check passed every sudo rule on a host set to another language | Low | C | Fixed | Relay setup, 2026-11-20, in 0.14.2 (5ebafeac) |
 | HOL-SEC-213 | The TURN port check could take a local program for coturn by its name | Low | C | Fixed | Relay setup, 2026-11-20, in 0.14.2 (5ebafeac) |
@@ -998,33 +1074,33 @@ the client release.
 | HOL-SEC-237 | Any co-member could learn a member's IP address with no click | Medium | P | Fixed | 0.14.4 (f5eb9f9e, 5222fce7) |
 | HOL-SEC-238 | The updater could apply a file another download was still writing, had no size cap and no way back | Low | C | Fixed | 0.14.4 (618bc10a) |
 | HOL-SEC-239 | A video texture was freed while the raster thread still read it | Medium | A | Fixed | 0.14.4 (b853a321) |
-| HOL-SEC-240 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-241 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-242 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-243 | Reserved: details are published with the release that fixes it | | | Reserved | |
+| HOL-SEC-240 | A history sync page could grow past the relay's frame limit and never arrive | Low | A | Fixed | 0.15.0 (194c93aa) |
+| HOL-SEC-241 | A channel post with no message id was stored again each time sync served it | Low | A | Fixed | 0.15.0 (8a5fee5a) |
+| HOL-SEC-242 | A copy of a held message moved its signature onto the row without naming the row's other signed fields | Low | C | Fixed | 0.15.0 (64115ea8) |
+| HOL-SEC-243 | The channel backfill gate let in pages from a key one roster had removed | Low | C | Fixed | 0.15.0 (41c03071) |
 | HOL-SEC-244 | A push fetch spent every frame it does not show | Medium | A | Fixed | 0.14.2 (fad4026e, ba51b966) |
-| HOL-SEC-245 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-246 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-247 | Reserved: details are published with the release that fixes it | | | Reserved | |
+| HOL-SEC-245 | A change to a channel post that a device missed live never reached it | Medium | C | Fixed | 0.15.0 (e2fcf4cb) |
+| HOL-SEC-246 | Synced reactions and live removals skipped the emoji check | Low | A | Fixed | 0.15.0 (e2fcf4cb) |
+| HOL-SEC-247 | A change to a direct message a device missed live never came back by catch-up | Low | C | Fixed | 0.15.0 (fcb2564f, 0518a4b4) |
 | HOL-SEC-248 | A removed device could end a friendship | Low | C | Fixed | 0.14.2 (12cea33b) |
 | HOL-SEC-249 | A channel push wake spent the keys of group messages it did not show | Low | A | Fixed | 0.14.2 (b2225d7e) |
-| HOL-SEC-250 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-251 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-252 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-253 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-254 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-255 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-256 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-257 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-258 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-259 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-260 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-261 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-262 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-263 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-264 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-265 | Reserved: details are published with the release that fixes it | | | Reserved | |
-| HOL-SEC-266 | Reserved: details are published with the release that fixes it | | | Reserved | |
+| HOL-SEC-250 | The live DM reaction removal arm never checked which row it named | Low | C | Fixed | 0.15.0 (fcb2564f) |
+| HOL-SEC-251 | A DM sync page carried the file card of any file a row named | Low | C | Fixed | 0.15.0 (fcb2564f) |
+| HOL-SEC-252 | A DM could take a channel post's message id and reach its reactions | Low | C | Fixed | 0.15.0 (fcb2564f) |
+| HOL-SEC-253 | A DM with an empty message id was stored and swallowed every later one | Low | A | Fixed | 0.15.0 (fcb2564f) |
+| HOL-SEC-254 | The loopback media server served any file under the data root | Low | C | Fixed | 0.15.0 (5229c3ec) |
+| HOL-SEC-255 | A padded channel sync page could stall a member's event loop | Medium | A | Fixed | 0.15.0 (e2fcf4cb, fcb2564f) |
+| HOL-SEC-256 | Keep & Seed could replace another attachment's file | Low | C | Fixed | 0.14.4 (cd1b2c8f, Hollow Share removed) |
+| HOL-SEC-257 | A guest checked every post and reaction of a public page with no bound | Medium | A | Fixed | 0.14.4 (39d5d2db, public channels removed) |
+| HOL-SEC-258 | Pins had no per-channel cap and outlived their channel | Low | A | Fixed | 0.15.0 (51a42c46, c1548540) |
+| HOL-SEC-259 | A friend's DM sync pages landed whether we asked for them or not, with no limit | Low | A | Fixed | 0.15.0 (a96e7c9e, 0dd763a9) |
+| HOL-SEC-260 | Channels, their tombstones, pins and grants could grow a server past its checkpoint cap | Medium | A | Fixed | 0.15.0 (3c67df5d, 6401d030, c920757b, 36ca8be4) |
+| HOL-SEC-261 | Nicknames, Twitch names and admission names had no length bound | Medium | A | Fixed | 0.15.0 (da0efdda) |
+| HOL-SEC-262 | Server settings took any key with any value | Medium | A | Fixed | 0.15.0 (c7cd07fd, 9abc2d69) |
+| HOL-SEC-263 | Emotes, stickers and labels had no stored cap, and removals minted stamps | Medium | A | Fixed | 0.15.0 (3c67df5d, 7a886ce1) |
+| HOL-SEC-264 | Unbans needed no ban, pre-bans had no limit, and member records grew with every identity admitted | Medium | A | Fixed | 0.15.0 (da0efdda, b2c01039, 3834d985, a9946ac5) |
+| HOL-SEC-265 | Membership events grew without bound per identity | Medium | A | Fixed | 0.15.0 (53897788) |
+| HOL-SEC-266 | Kick, ban and mute targets took any string | Medium | A | Fixed | 0.15.0 (53897788) |
 | HOL-SEC-267 | The GIF metadata strip panicked on a kept block cut short | Low | A | Fixed | 0.14.3 (ef8fd4e6) |
 | HOL-SEC-268 | The AVI metadata strip recursed without a bound | Medium | A | Fixed | 0.14.3 (ef8fd4e6) |
 | HOL-SEC-269 | Crafted MP4 and HEIF tables made the metadata strip run for hours | Low | A | Fixed | 0.14.3 (ef8fd4e6, 73f9d9e0) |
@@ -1037,8 +1113,19 @@ the client release.
 | HOL-SEC-276 | A voice channel camera turned off and on again was sent without SFrame | Low | C | Fixed | 0.14.4 (86545460) |
 | HOL-SEC-277 | A TIFF, DNG, JPEG XL, Photoshop or 3GP file was sent with its location | Low | P | Fixed | 0.14.4 (e81ccd3d, e414182b) |
 | HOL-SEC-278 | A camera raw file other than DNG was sent with its location | Low | P | Fixed | 0.14.4 (596eba2e, fab96fe3) |
-| HOL-SEC-279 to 299 | Not used yet | | | | |
-| HOL-SEC-300 | Reserved: details are published with the release that fixes it | | | Reserved | |
+| HOL-SEC-279 | A first checkpoint let a removed device's posts in after the fact | Medium | C | Fixed | 0.15.0 (7e0e8c4f) |
+| HOL-SEC-280 | A late retire after a checkpoint ignored the window its base carried | Low | C | Fixed | 0.15.0 (7e0e8c4f) |
+| HOL-SEC-281 | The MLS commit cache took a commit's epoch from the frame's label | Low | A | Fixed | 0.15.0 (396d02b4) |
+| HOL-SEC-282 | A new server's posts were priced as the biggest server's until the first tick | Low | A | Fixed | 0.15.0 (ddbd3dc7) |
+| HOL-SEC-283 | A photo or video under an unlisted name left with all its metadata | Low | P | Fixed | 0.15.0 (c55908c1) |
+| HOL-SEC-284 | A big server's posts were priced below the relay's charge | Low | A | Fixed | 0.15.0 (3db362b0) |
+| HOL-SEC-285 | Which answer may tell a phone that a server it just joined is not 18+ | Info | C | Fixed | 0.15.0 (3f238680) |
+| HOL-SEC-286 | A member an owner's restore dropped guessed its own standing, and its Leave could strand its seat | Low | A | Fixed | 0.15.0 (6662df59) |
+| HOL-SEC-287 | A damaged sound movie or Motion JPEG left with its location | Low | P | Fixed | 0.15.0 (10fbf4c3) |
+| HOL-SEC-288 | A witness count flood keeps the honest restore point out of the check, and the thief's line becomes the pick | Medium | C | Fixed | 0.15.0 (ff8cdda2, c18351a1, 032e5750) |
+| HOL-SEC-289 | A JPEG kept any block of a kind it did not know, a damaged Exif block included | Low | P | Fixed | 0.15.0 (e3deace0) |
+| HOL-SEC-290 to 299 | Not used yet | | | | |
+| HOL-SEC-300 | A message id named no author, so a member could take a post's place | Medium | C | Fixed | 0.15.0 (8891c359, 2c8dffd6) |
 | HOL-SEC-301 | A WebP of many EXIF chunks made the metadata strip run for hours | Low | A | Fixed | 0.14.3 (d2cd7ae4) |
 | HOL-SEC-302 | The metadata strip held about 24 bytes for every sample of a GPS track | Low | A | Fixed | 0.14.3 (d2cd7ae4, 73f9d9e0) |
 | HOL-SEC-303 | The metadata strip's box lists held five times the file | Low | A | Fixed | 0.14.3 (73f9d9e0) |
@@ -1048,6 +1135,7 @@ the client release.
 | HOL-SEC-307 | A HEIF-branded file never had its movie walked | Low | P | Fixed | 0.14.3 (68355747) |
 | HOL-SEC-308 | A HEIC motion photo's clip kept its location | Low | P | Fixed | 0.14.3 (c8337ce1) |
 | HOL-SEC-309 | Samsung's `sefd` box kept the capture time and country code | Low | P | Fixed | 0.14.3 (5126de3e) |
+| HOL-SEC-310 | A HEIF image sequence's item list was freed and its Exif left behind | Info | P | Fixed | 0.15.0 (c55908c1) |
 
 ## 5. Findings
 
@@ -3647,6 +3735,34 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `test/linux_notifier_test.dart` "a markup server gets peer markup as literal text", "a plain-text server gets the body as typed", "no string reaches the bus with a U+0000 in it"; a probe on a real bus.
 
+### HOL-SEC-209: A leader's catch-up responder could take the leader's KeyPackage unasked
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (a8d54877). **Affected:** 0.14.0 to 0.14.4.
+
+**Impact.** A member with a modified client who ranked next to the leader by standing could move the leader onto a copy of the group that member made, and through the fork rule every member that probes the leader. That cost repairs and new media keys. It revealed nothing the member could not already read.
+
+**Description.** A device that holds a leaf hands its KeyPackage only to someone entitled to repair that leaf: the owner, the subgroup's coordinator, or the member its own election names to answer its catch-up. For the leader, that election names the next member by standing. The gate checked who the requester was and never whether this device had turned to it. So the leader's responder could ask for the leader's KeyPackage at any time in a healthy group, then seat the leader in its own copy with a Welcome the leader counted as asked for.
+
+**Fix.** The responder may ask only within 120 s after this device turned to that member in that group, by an epoch probe, an epoch hint in a sync ask, a fork deferral or a repair ask. The stamps live in RAM and are bounded. Routine probes open that window in a healthy group too, so a 0.15 request also states the requester's copy of the group (epoch, `epoch_auth` digest, standing). Inside the window the responder is answered only when that copy says ours needs the repair. A request with no statement, as from 0.14, keeps the window rule.
+
+**Residual.** The statement is optional and cannot be checked. A modified client that leaves it out or lies still gets the 120 s window after one of our probes, sync hints or repair asks, and only the member our election names may act in it. A 0.14 responder can still take the leader's KeyPackage inside that window until members update.
+
+**Test.** `a_responder_repairs_a_held_leaf_only_after_we_invited_it`, `a_stated_copy_decides_whether_our_responder_may_repair_a_held_leaf`, `a_key_package_request_states_our_copy_of_the_group`, `a_carried_epoch_hint_invites_the_masters_repair`; harness `a15_leader_the_responder_never_repairs_the_leader_unasked`, `a15_leader_a_routine_probe_lets_no_responder_take_the_leaders_key_package`, `a15_leader_a_reconnect_lets_no_responder_take_the_leaders_key_package`, `a15_leader_a_fork_whose_copy_that_stays_is_behind_still_heals`. Mutation passes 6/6, 12/12 and 8/8 killed.
+
+### HOL-SEC-210: The relay let a join-lock chain from before device proofs grow without one
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** relay 0.15.0 (a87dcb39). **Affected:** the official relay and every relay build from 0.14.0 through 0.14.4.
+
+**Impact.** A removed or stolen owner, admin or mod device that kept the change key of a lock last moved by a 0.13 client could take the server's door and its ring control on that relay, until the owner reset the lock.
+
+**Description.** Since 0.14 every join-lock link carries a device proof, and the relay takes a new link only from a device its roster authority counts. A chain the relay held from 0.13 had no proofs, and the rule let such a chain keep moving the 0.13 way, so a link signed with the newest lock's change key and no proof was taken from anyone. A device removed after it was handed that key could move the lock first. A link without a proof is never dead, so no counted member could fork past it.
+
+**Fix.** The relay takes every new link only from a device it counts, on the extension path and, on the whole-chain path, for every link past the held newest lock. Links it already holds are still read, so an old chain republishes and compacts as before, and the owner's compaction or reset brings it under the 0.14 rule. Every 0.14 link writer signs with its device, so no 0.14 move is refused. The harness's relay model changes with it.
+
+**Residual.** A member's republish of 0.13 links this relay never held is refused, and the owner's compaction puts the chain back only when an owner device holds the newest change key. The client fold of `JoinLock` operations still lets a link without a proof extend another; those operations are judged by the fold's device authority past the cut.
+
+**Test.** C++ `a_link_without_a_proof_never_extends_a_held_chain` and the flipped pin in `test_dead_links`; Rust `join_lock::tests::a_link_without_a_proof_never_extends_a_held_chain` and `a_removed_device_cannot_extend_a_lock_it_holds_the_key_of`. Relay mutants M26 and M27 and Rust mutants R5 and R6 killed.
+
 ### HOL-SEC-211: A member on another relay could grow an island of the server the owner never sees
 
 **Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.14.2 (f0b54bf3). **Affected:** every release with the join lock, 0.12.0 through 0.14.1 (issue #151).
@@ -4053,6 +4169,58 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `packages/flutter_webrtc/linux/test/run_native_tests.sh` (`texture_registrar_race_test.cc` under ThreadSanitizer and AddressSanitizer: modes `race`, `lifetime`, `events`, `order`, `renderer`, `firstframe`, `winrenderer`, `runner`); the Windows task runner by the Windows build and the `regress_voice3` fleet.
 
+### HOL-SEC-240: A history sync page could grow past the relay's frame limit and never arrive
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (194c93aa). **Affected:** every release through 0.14.4.
+
+**Impact.** A channel's history sync stopped at the page that held the planted rows, for every joiner and every catch-up that reached it, and the same held for DM, sibling and guest pages. Live delivery was untouched, and nothing was read or changed.
+
+**Description.** A sync page was bounded by its row count and its link preview budget, and neither measures what the page serializes to. A post at the 64 KiB body cap, written in characters JSON escapes as `\u00XX`, grows to six bytes a character, and reactions rode each item with no count at all. A member could make a page serialize past the relay's 64 MiB frame (about 79 MB for an ascending page in the review's test). The relay refused the frame, the asker could not move past the page, and every later ask for the same stretch met the same page, so the history below it stayed out of reach. DM friend, DM gap, sibling and guest pages had the same count-only bound.
+
+**Fix.** One packer, `sync_handler::fit_page`, cuts every channel, DM, sibling and guest page by its exact serialized size, escaping and reactions included, below `SYNC_PAGE_WIRE_BYTES` (24 MiB of JSON, 32 MiB after Olm's base64, half the relay frame). A cut sets `has_more`, so the walk goes on as a contiguous slice. The first item of a page always rides, so every page moves the walk forward; if that item alone passes the budget, its reactions are trimmed. Newest-first pages also get a total order every holder shares, (timestamp, message id), read strictly below the `until_mid` cursor, so a crowd of posts in one millisecond cannot hide the history below it.
+
+**Residual.** A reaction flood on one post can thin the reactions that sync for it. An ascending or DM page whose single millisecond outweighs the budget still stalls, and guest pages still page by timestamp alone (the HOL-SEC-185 class).
+
+**Test.** `t1rev_a_closed_millisecond_page_fits_one_relay_frame`, `t1rev_preexisting_an_ascending_page_fits_one_relay_frame`, `reactions_count_toward_the_wire_budget`, `t1f_a_row_past_the_page_budget_rides_alone`, `a_dm_page_fits_the_wire_budget`, `a_guest_page_fits_the_wire_budget`, `w1m_fit_page_counts_the_pin_and_the_map`, `t1rev_one_heavy_millisecond_never_hides_the_history_below_it`, `desc_page_walks_one_crowded_millisecond_by_its_cursor`; harness `t1h_a_crowded_millisecond_walks_down_by_its_cursor`.
+
+### HOL-SEC-241: A channel post with no message id was stored again each time sync served it
+
+**Severity:** Low (Impact L, Exploitability M). **Class:** A. **Fixed in:** 0.15.0 (8a5fee5a). **Affected:** 0.14.0 to 0.14.4.
+
+**Impact.** Every holder's channel table gained one copy of such a post at each catch-up that served it again, and the post showed duplicated. Holders served their copies on to other devices. Nothing was read or forged.
+
+**Description.** Channel rows are de-duplicated by message id, and the unique index keys only rows whose id is not NULL. A post signed with no id passed the signature's field check, which allows an absent slot, and the live, sync and push fetch paths took it. It landed again every time a sync page served it, and ascending pages re-serve their last millisecond on purpose. A member with a modified client could grow every holder's table with each catch-up. Honest clients always mint an id.
+
+**Fix.** Every path that takes a channel post (live over Olm and MLS, sync, both push fetch arms, the guest page) refuses one whose id is absent, empty or not the signed id shape before any write, event or banner, and the store's insert refuses it again as a backstop. Every read that serves, digests or counts a channel row for another device shares one predicate, `SERVED_CHANNEL_ROW`, so a holder never hands its old copies on. A one-time startup step keeps the oldest row per (server, channel, sender, timestamp, text) and deletes the other id-less copies; a held row with an empty id is kept, since it is the only copy of its post. Direct messages needed no change, and the empty-id DM case is HOL-SEC-253.
+
+**Test.** `a_channel_post_without_a_message_id_is_stored_by_no_path`, `sec241_the_store_takes_no_channel_row_without_a_well_formed_id`, `sec241_id_less_rows_ride_no_page_and_their_copies_collapse_once`, `sec241_the_guest_answer_serves_no_id_less_row`, `sec241_a_held_empty_id_rides_no_page_digest_or_count`; harness `sec241_an_id_less_post_served_twice_by_sync_never_grows_the_holder`.
+
+### HOL-SEC-242: A copy of a held message moved its signature onto the row without naming the row's other signed fields
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (64115ea8). **Affected:** every release with v2 message signatures, through 0.14.4.
+
+**Impact.** A held message stopped verifying under its own fields, so it no longer replicated and its proof checks failed. Nothing was read, and no one else's words were forged. It took the author's master key: the author, a removed device that kept the key, or for cards a stale honest copy of an edit that was later undone.
+
+**Description.** When a copy of a DM we already held came back through the friend's DM sync, a sibling's backfill or the push fetch's caption promotion, its signature, edit stamp or link card could land on the stored row after a compare of only the payload v4 blob pin and extension map. The copy's post date, reply target, attachment, ordering stamp and album were never compared, unlike the channel side's `item_matches_row`, so the row could end up with a signature over fields it does not hold. Writes that keep a row's words had a second gap. A link card, an edit mark, a late caption or a sender repair landed a signature over whatever date the frame named, not the date the row verifies under. Synced channel cards and sender repairs had the same date gap.
+
+**Fix.** A DM copy counts as the held row only when it names the same reply target, attachment, ordering stamp, album, blob pin and extension map (`message_ops::copy_names_held_dm_row`, the DM twin of `item_matches_row`); a channel copy must also name the same post date. A copy that fails the compare is another version and is dropped whole, with its edit, card, deletion, file card and reactions. An edit with new words still applies, since its signature covers its own words and date. Anything that lands without new words must be signed over the date the row verifies under (`message_ops::row_signed_at`), and live and pushed cards verify over the row's date and ignore the frame's. The store keeps replaced words as an edit when it reconciles a DM, and a signed row keeps exactly the ordering stamp its signature binds.
+
+**Residual.** A legacy row whose ordering stamp an old insert defaulted while its signature binds none stays refused. It never verified under its own fields.
+
+**Test.** `a_dm_copy_names_the_held_row_only_with_every_signed_field`, `legacy_dm_rows_meet_their_honest_copies`, `sec242_a_drained_edit_meets_the_authors_copy`, `sec242_a_signature_lands_only_over_the_rows_date`, `sec242_a_live_card_verifies_over_the_rows_date`, `reconcile_keeps_replaced_words_as_an_edit`, `reconcile_keeps_a_stampless_items_stamp_absent`, `a_signed_stampless_channel_post_keeps_its_stamp_absent`, `a_caption_naming_another_file_or_stamp_never_promotes_the_sentinel`, `sec242_a_pushed_card_signed_over_another_date_never_lands`, `sec242_a_pushed_same_words_edit_never_breaks_the_row`, `legacy_channel_rows_meet_their_honest_copies`, `sec242_a_synced_channel_card_signed_over_another_date_never_lands`, `sec242_a_wedged_row_repair_takes_only_its_own_version`; harness `a_synced_dm_with_another_file_or_stamp_leaves_the_held_row`, `sec242_a_synced_copy_with_another_edit_date_leaves_the_held_row_verifying`, `sec242_a_drained_dm_takes_later_synced_changes`.
+
+### HOL-SEC-243: The channel backfill gate let in pages from a key one roster had removed
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (41c03071). **Affected:** every release with design ID-1 rosters, through 0.14.4.
+
+**Impact.** A removed device's channel history pages landed. Each row still needed its author's signature and the author's membership when it was written, so the pages carried only posts that could have come from a member.
+
+**Description.** The backfill gate asked whether the master a sending device resolves to may see the channel, never whether the device itself had been removed. It relied on the resolver forgetting a removed device's link. That holds only while no other roster counts the key: when a second identity's roster still lists it, that roster's next fold links the device to a master again, and the gate passed the removed device's pages. They landed over Olm while a session with the device survived, and over MLS until its leaf was committed out.
+
+**Fix.** The old gate is deleted. One gate, `sync_handler::page_sender_allowed`, is the first check of the one path where channel pages land. The sender must be a current member who may see the channel and never a key any roster removed (`resolver::is_revoked`), and it must not be a bare master id. It runs before the ask nonce is read, so a refused page closes no ask. The MLS batch arm lands nothing any more; pages land only through Olm, as the answer to an ask this device recorded.
+
+**Test.** `pre_channel_backfill_gate_refuses_a_key_another_roster_removed`, `pre_channel_backfill_gate_refuses_a_bare_master`; harness `hs_a_device_removed_mid_fill_lands_nothing_and_claims_nothing`; source guards `channel_ingest_gates_stay_wired`, `channel_pages_land_only_through_the_asked_set`.
+
 ### HOL-SEC-244: A push fetch spent every frame it does not show
 
 **Severity:** Medium (Impact M, Exploitability none needed). **Class:** A. **Fixed in:** 0.14.2 (fad4026e, ba51b966). **Affected:** every release with the background push fetch, through 0.14.1.
@@ -4066,6 +4234,46 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Residual.** A decrypted frame too large to keep, or turned away by a full share, still has its key spent; sync brings it back.
 
 **Test.** Harness `fetch_keeps_a_durable_carried_frame_for_the_app`, `sec244_a_resumed_app_replays_what_its_push_fetch_kept`; unit `sec244_the_fetch_keeps_a_durable_envelope_it_does_not_show`, `rev244_a_removed_devices_frame_is_never_kept`, `rev244_one_frame_sybils_evict_a_friends_kept_frames`, `a_kept_frame_is_forgotten_only_after_its_replay`, `kept_plaintext_opens_only_its_own_frame_inside_its_replay`.
+
+### HOL-SEC-245: A change to a channel post that a device missed live never reached it
+
+**Severity:** Medium (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (e2fcf4cb). **Affected:** every release with server channels, through 0.14.4.
+
+**Impact.** A deletion, edit or reaction removal stayed undone on the devices that missed it, so a post its author deleted could stay readable there for good. No attacker was needed, only a device offline at the wrong time.
+
+**Description.** A change to a post both copies already hold (a deletion, an edit, a link or file card, a reaction added or removed) travels live. Catch-up never carried it. Rows were picked by their sender's mark less 30 minutes, and the gap digest hashed each row's id and date only, so a held row whose content had changed compared as equal. A device that was away kept the old text, the deleted post or the removed reaction until something else touched the row.
+
+**Fix.** Every changed row carries a change key that comes out the same on every holder, a hash of what the row holds, dated at its latest change. Keys are computed in the background, never on the event loop. A catch-up ask carries a per-day digest of the keys of the last 30 days, and a member serves the rows of every day that differs, only from where it vouches. Each served change is judged as a live one is, by the author's or reactor's signature, the device gate past a cut and the stamp limit. Synced reaction removals ride under the reactor's own signature. A responder's echo counts only when it answers the digest the asker sent, and compares are rate limited per channel and per asking device.
+
+**Residual.** A change dated more than 30 days back is never compared. A member choosing many of its own reactions can hide one of its own changes from one comparison, since the day hash is an XOR fold.
+
+**Test.** `hs245_a_deletion_missed_live_heals_by_catch_up`, `gap_rows_of_a_busy_day_page_forward_by_their_cursor`, `a_change_landing_during_a_refresh_keeps_its_row_dirty`, `a_reactor_flooding_removals_never_hides_another_reactors_removal`, `a_synced_removal_needs_the_reactors_signature`, `every_change_stamp_past_its_limit_is_refused_by_the_store`, `a_change_echo_settles_only_days_of_the_digest_we_sent`, `one_devices_compares_are_capped_across_channels`; harness `t9_a_deletion_missed_live_heals_on_the_next_catch_up`, `t9_a_reaction_removal_and_an_edit_missed_live_heal`, `t9_an_014_shaped_responder_never_stamps_and_still_catches_up`.
+
+### HOL-SEC-246: Synced reactions and live removals skipped the emoji check
+
+**Severity:** Low (Impact L, Exploitability M). **Class:** A. **Fixed in:** 0.15.0 (e2fcf4cb). **Affected:** every release with reaction sync, through 0.14.4.
+
+**Impact.** Any member of a channel could store a reaction "emoji" of many kilobytes on every member's device, served again with every sync page that carried the post.
+
+**Description.** The live reaction arm checked the emoji with `emotes::valid_reaction_emoji`. Synced reaction adds and both live removal arms did not, so a signed reaction whose emoji field held kilobytes of text was stored by every member.
+
+**Fix.** The check moved into the store. `MessageStore::add_reaction` and `remove_reaction` refuse any emoji `valid_reaction_emoji` refuses, for channels and DMs, on every path, our own sends included. The same writes refuse a stamp past the limit, keep the three latest reactions per reactor and store each reactor under its master identity. A startup step drops held rows with a malformed emoji or a date past the stored limit.
+
+**Test.** `an_invalid_emoji_is_refused_by_the_store`, `the_startup_step_drops_planted_future_reactions_and_removals`, `the_reaction_cap_keeps_the_three_latest_in_any_order`, `a_synced_reaction_is_stored_under_its_reactors_master`.
+
+### HOL-SEC-247: A change to a direct message a device missed live never came back by catch-up
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (fcb2564f, 0518a4b4). **Affected:** every release through 0.14.4.
+
+**Impact.** A device away when a direct message changed (deleted, edited or carded by its author, or a reaction added or taken back) kept the old state unless a pending queue flushed the change. No attacker was needed.
+
+**Description.** The friend's responder served only rows it sent, newer than the asker's newest less 30 minutes or with a newer `updated_at`. A reaction never touches `updated_at`, no reaction removal rode a sync item, and the gap digest hashed ids and dates only. A deletion or edit dated before that point, and any reaction on the asker's own message, stayed missing. The sibling backfill picked rows the same way.
+
+**Fix.** Every changed DM row carries a change key over what the two people did, and a catch-up ask carries a per-day digest of those keys. The responder serves the rows of each differing day in both directions, each change under its own proof, removals included, and every DM change stamp past its ceiling is refused. The review's fix round bounds what an echo can settle (only days of the digest we sent, at most 64 per device and conversation), keeps store reads off the event loop, and makes every RAM table of the compares bounded and fair by identity. A full table drops the first-written key of the identity holding the most, without scanning.
+
+**Residual.** A reaction signature binds no conversation or channel, so a friend who is also a co-member can replay our channel reaction on post X onto a DM row X we hold once we no longer hold the post. This is display-only and needs DM reaction signatures domain-separated in a later wire version.
+
+**Test.** Harness `s247_a_friends_reaction_on_our_message_heals_by_catch_up` and its three twins, `sec244_dm_catch_up_alone_restores_a_lost_deletion_and_a_lost_reaction`; `rev_an_echo_settles_only_days_we_compared_and_never_evicts_another_responder`, `an_echo_settles_only_days_of_the_digest_we_sent`, `settled_days_are_bounded_per_conversation_and_a_flood_evicts_only_its_own`, `dm_compare_store_reads_never_run_inside_the_book`, `rev_rows_a_page_inserted_are_announced_when_its_chain_stops`, `rev_a_change_page_emptied_by_the_gap_page_still_names_its_cursor`, `rev_a_page_whose_item_was_skipped_for_a_future_stamp_does_not_settle`, `a_dm_item_whose_row_did_not_land_writes_no_file_card`, `the_compare_budget_evicts_only_the_flooding_identity`, `fresh_identities_flooding_a_table_displace_one_another`, `the_chain_counts_evict_only_the_flooding_identity`, `parked_answers_evict_only_the_flooding_identity`, `sent_records_evict_the_flooding_identitys_oldest`.
 
 ### HOL-SEC-248: A removed device could end a friendship
 
@@ -4094,6 +4302,230 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Residual.** None known.
 
 **Test.** Harness `sec249_the_app_still_reads_its_ring_copies_after_a_channel_wake`.
+
+### HOL-SEC-250: The live DM reaction removal arm never checked which row it named
+
+**Severity:** Low (Impact L, Exploitability M). **Class:** C. **Fixed in:** 0.15.0 (fcb2564f). **Affected:** every release through 0.14.4.
+
+**Impact.** A friend, or any device with an Olm session, could leave a reaction removal record on a row of another conversation or on a channel post.
+
+**Description.** A DM reaction removal was judged by its signature alone. The add arm asks `dm_reaction_target_ok`, which requires a row of the reactor's conversation with us; the removal arm did not, so a removal could name any message id and take the reactor's own reaction off it there.
+
+**Fix.** The removal arm asks `dm_reaction_target_ok` before `remove_reaction`, as the add arm does.
+
+**Test.** Harness `s247_a_dm_reaction_removal_names_only_a_row_of_that_conversation`.
+
+### HOL-SEC-251: A DM sync page carried the file card of any file a row named
+
+**Severity:** Low (Impact L, Exploitability M). **Class:** C. **Fixed in:** 0.15.0 (fcb2564f). **Affected:** every release through 0.14.4.
+
+**Impact.** A friend could read the card (name, type, size, thumbnail) of a file from another conversation or a channel that we held.
+
+**Description.** A DM sync page joined each row's file card by file id alone. A sender chooses the file id its signed message names, so a friend's row naming another conversation's file id made our page serve that file's card back to the friend.
+
+**Fix.** A card rides a DM page only when its file belongs to a DM, to the row's conversation and to the row's message id, and the DM change key hashes only that card.
+
+**Test.** `a_dm_page_serves_only_what_belongs_to_its_conversation`.
+
+### HOL-SEC-252: A DM could take a channel post's message id and reach its reactions
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (fcb2564f). **Affected:** every release through 0.14.4.
+
+**Impact.** A friend who was also a member of a server we shared could write reactions onto one of that server's posts through DM reaction paths, and our DM pages served the post's reactions back out.
+
+**Description.** Message ids are chosen by their sender, and the reaction tables are keyed by id alone. A friend's DM that reused a channel post's id passed the DM reaction gate, so DM reaction paths wrote that post's reactions.
+
+**Fix.** No DM row takes an id a channel post holds, since both DM id writes refuse it in the same statement. A DM row that shares one anyway, stored before 0.15 or before its post, takes no DM reaction, rides no DM page and gets no change key. Channel paths never read the DM tables, so no DM can keep a post out.
+
+**Residual.** Such a held row still shows the post's reactions locally.
+
+**Test.** `a_dm_never_takes_a_channel_posts_id_and_a_later_post_lands`, `a_dm_reaction_on_a_shared_id_is_refused_and_unkeyed`, `dm_message_id_writes_refuse_a_channel_id`.
+
+### HOL-SEC-253: A DM with an empty message id was stored and swallowed every later one
+
+**Severity:** Low (Impact L, Exploitability M). **Class:** A. **Fixed in:** 0.15.0 (fcb2564f). **Affected:** every release through 0.14.4.
+
+**Impact.** A friend could make a device drop every later DM that also came with an empty id. Honest clients always send an id, so no honest message was lost.
+
+**Description.** DM ingest accepted a message with an empty id. The row was stored under the empty string, and `dm_message_exists("")` then treated every later DM with an empty id as a duplicate and dropped it. This is the DM twin of HOL-SEC-241.
+
+**Fix.** Every DM ingest path (live Olm, the file header's placeholder row in the node and in the push fetch, the friend and sibling sync landings, and the push fetch's DM insert) refuses an absent, empty or malformed id before any write or event. The store refuses an empty or malformed id as well.
+
+**Test.** Harness `s247_an_empty_id_dm_is_refused_and_a_later_honest_dm_still_lands`; unit `a_dm_with_an_empty_message_id_is_refused_on_every_ingest_path`.
+
+### HOL-SEC-254: The loopback media server served any file under the data root
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (5229c3ec). **Affected:** 0.12.0 through 0.14.4.
+
+**Impact.** Anyone holding one media URL could read every plaintext file at the data root, `profiles.json` and the debug and crash logs among them. Getting a URL takes a local program that sees one handed to a media player, and such a program already runs as the user.
+
+**Description.** Video and voice players are given a `http://127.0.0.1:<port>/<token>/<path>` URL. The server accepted any path that resolved under the data root, and the at-rest reader passes a plaintext file through unchanged. The per-process token in every such URL therefore opened every file at the root that is not stored encrypted, not only the attachment it was issued for.
+
+**Fix.** The server serves a path only when its first component is one of the content folders (`files`, `audio_cache`, `vault_cache`, `shares`) and its canonical path, with links and junctions followed, still lies inside that folder. The token check, the plain-name rule for each component and the canonical confinement stay. `media_url` refuses the same paths, so a caller gets an error instead of a URL that cannot open.
+
+**Test.** `at_rest_server_serves_only_content_folders`, `media_url_names_only_content_folders` (each layer alone, through Unix links and Windows directory junctions), `rev254_more_escape_probes_and_honest_paths`, `rev254_a_large_dot_named_send_still_pairs_with_its_share`.
+
+### HOL-SEC-255: A padded channel sync page could stall a member's event loop
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.15.0 (e2fcf4cb, fcb2564f). **Affected:** every release with channel sync, through 0.14.4.
+
+**Impact.** Any member device asked for a fill, a catch-up or a peek could stop the asking node from reading and sending for seconds per page while it verified.
+
+**Description.** A received channel page was bounded only by the relay's 64 MiB message limit. Removals per item were capped, but reaction adds were not, and each one costs a signature check and a post-gate judgement on the event loop. One item padded to 64 MiB with 275,036 reactions held the node for 14.3 s on one server core; with the cap it took 14.8 ms. The number of items on a received page had no bound either.
+
+**Fix.** A page is capped as soon as it is matched to our ask and before anything is judged. Each item keeps at most three reactions per reactor spelling, 1,536 in all, and 64 removals, and a page spends at most 4,096 signature checks in walk order. The post that does not fit and every post after it are dropped whole, so no post lands without its changes, and the rest is asked again from the last post kept. A page of more than 2,048 items is refused. Responders pack pages under the same budget, so an honest page is never cut. DM pages get the same bound, and the guest twin is HOL-SEC-257.
+
+**Residual.** An honest post with reactions from more than 512 identities loses the surplus on sync. A server's MLS group holds at most 512 members at a time.
+
+**Test.** `an_item_with_too_many_reactions_keeps_only_its_cap`, `a_page_padding_reactions_costs_at_most_its_verify_budget`, `a_capped_page_never_stamps_the_check`, `a_page_past_the_item_cap_is_refused_whole`, `rev_a_capped_fill_page_never_loses_reactions_for_good`, `an_honest_page_of_busy_posts_fits_the_receivers_budget`; bench `bench_a_page_padded_to_the_wire_limit`.
+
+### HOL-SEC-256: Keep & Seed could replace another attachment's file
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.14.4 (cd1b2c8f, Hollow Share removed). **Affected:** every release with Keep & Seed, through 0.14.3.
+
+**Impact.** One attachment's bytes on disk could be replaced by a share's and its key retired, so its card opened the share's content instead. It needed a member's share named like another attachment's file and a person who picked Keep & Seed on it.
+
+**Description.** Keep & Seed moved a finished channel share from the vault cache into `files/` under the name the share landed with, and that name came from the sender's manifest. `files/` also holds other attachments under their own names, and the at-rest move replaced whatever file the target named and retired its key. A finished Share download had a narrower form of the same flaw: with every ` (n)` form of its name already taken, it landed on the last one.
+
+**Fix.** 0.14.4 removed Hollow Share, Keep & Seed with it (HOL-SEC-270), so no release after 0.14.3 has the flaw. The 0.15 history line had a fix (5229c3ec, 0c7cda15) that landed both moves on a free name and refused when none was left, and the removal deleted it with the rest of Hollow Share.
+
+**Test.** `keep_and_seed_never_replaces_an_existing_file`, `keep_and_seed_refuses_when_no_free_name_is_left`, `a_finished_share_never_lands_on_a_taken_name`, removed with the code they tested.
+
+### HOL-SEC-257: A guest checked every post and reaction of a public page with no bound
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.14.4 (39d5d2db, public channels removed). **Affected:** every release with public channels and guest views, through 0.14.3.
+
+**Impact.** A guest's event loop stalled for seconds per page, so its node stopped reading and sending until the page was done. Any device that could reach the guest room of a server with a public channel could send such a page, with no membership and no ask from the guest.
+
+**Description.** A guest viewing a public channel checked the post's signature, its hidden-flag proof and every reaction's signature on each item of a `PublicChannelSyncResponse` page before it showed anything. The loop ran on the event loop with no cap on items, none on the reactions of one item and no budget for the page. A guest keeps no record of what it asked for, so the only bound was the relay's 64 MiB message size. The member twin, HOL-SEC-255, measured one padded item at 14.3 s of verification on one core.
+
+**Fix.** 0.14.4 removed public channels and the guest view (HOL-SEC-272), so no release after 0.14.3 has the flaw. The 0.15 history line had a fix (e2fcf4cb) that bounded a guest page the way HOL-SEC-255 bounds a member's, and the removal deleted it with the guest view.
+
+**Test.** `a_guests_public_page_is_bounded_before_any_check`, removed with the code it tested.
+
+### HOL-SEC-258: Pins had no per-channel cap and outlived their channel
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (51a42c46, c1548540). **Affected:** every release with pins, through 0.14.4.
+
+**Impact.** A member with MANAGE_CHANNELS could grow server state, every replica's copy and every checkpoint without bound, and the pins of a removed channel came back when its id was made again. No role, membership or access decision reads pins.
+
+**Description.** Pin and unpin ops passed on MANAGE_CHANNELS alone. The fold kept every pin it was handed, with no limit per channel, no check that the channel existed at the op's point, and any string up to the 1 MiB op bound as the message id. An unpin in a channel that never existed still left a stamp. Removing a channel left its pins and stamps in the state, so a channel made again under the same id showed the old pins, and a pin op older than the removal could pin into the new channel on a replica holding a later checkpoint. All of it rode every owner checkpoint, whose state is capped at 16 MiB. A pin also recorded no pinner, and a message id names no author.
+
+**Fix.** A channel holds at most 50 pins, judged at the op's own point in the fold, so every replica refuses the same pin whatever order the ops arrive in, and a refused pin never evicts an older one. A pin or unpin must name a channel that exists at its point and a message id of the shape a post can sign, and an unpin needs a pin of that message. A channel's removal takes its pins, stamps and pinners, a server deletion takes all pins, and a pin older than a removal never lands in a channel made again. Checkpoint bases and join snapshots keep only the pins a fold would keep. The fold records who pinned each post (`pin_author`). On upgrade every anchored server is folded once from its log, so a state saved by an older build gets the new rules.
+
+**Residual.** A legacy server not yet checkpointed applies the cap at arrival, as it does every rule (AR-10). A pin and unpin cycle leaves one stamp per message in every later checkpoint, growth that HOL-SEC-260 covers. Until every member updates, a 0.14 replica still shows over-cap pins and old pins in a channel made again; the difference is only which pins show, and the digests still agree.
+
+**Test.** `pins_per_channel_are_capped_in_the_fold`, `a_pin_in_an_unknown_channel_is_refused`, `a_pin_with_a_malformed_message_id_is_refused`, `a_removed_channel_keeps_no_pins`, `a_recreated_channel_id_does_not_resurrect_pins`, `two_replicas_in_different_orders_agree_on_pins`, `a_backfilled_over_cap_pin_is_not_stored`, `a_pin_records_its_pinner_deterministically`, `review258_a_saved_pre_fix_state_agrees_with_a_fresh_fold`, `an_upgraded_replica_refolds_once_and_recovers_pinners`, `an_unpin_of_a_message_not_pinned_is_refused`, `rebase_trims_the_base_pin_lists`, `a_pin_put_back_keeps_its_place_and_the_cap`, `review258_undoing_a_deletion_brings_the_channels_pins_back`, `undoing_a_channel_the_lane_made_takes_its_pin_state`.
+
+### HOL-SEC-259: A friend's DM sync pages landed whether we asked for them or not, with no limit
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (a96e7c9e, 0dd763a9). **Affected:** every release with DM catch-up, through 0.14.4.
+
+**Impact.** A device holding an Olm session with us, in practice a friend's or one of our own, could keep our event loop verifying for as long as it kept sending pages, which slowed the node's reading and sending.
+
+**Description.** Every DM sync page that reached a device was landed, and each post, reaction and removal in it was checked on the event loop. Nothing tied a page to an ask of ours or limited how many pages one device could send. Channel pages already needed an ask of ours on the 0.15 history line; DM pages did not.
+
+**Fix.** A DM page lands only as an answer to an ask we sent that device, checked before any verification. Each ask grants the asked device page credits (four for a routine ask, one for each next page we ask for) that last 30 minutes, and a device holds at most 16. A page from a device with no credit left is refused whole. Next-page asks are paced per friend identity across all its devices, at most 24 a minute; one past that waits and goes when the window frees, so a long honest chain is slowed and never cut. An ask back to a friend's catch-up ask goes at most three times a minute per device. A sibling's page lands only within 30 minutes of an ask we sent it. The tables are bounded, and a device we never asked writes nothing there.
+
+**Residual.** An answer that arrives more than 30 minutes after our ask is refused, and the next catch-up asks again.
+
+**Test.** `an_unasked_dm_page_lands_nothing`, `an_asked_dm_page_and_its_next_pages_land`, `a_device_lands_at_most_its_credit`, `next_page_asks_to_one_identity_are_paced_to_the_window`, `an_ask_back_goes_at_most_a_few_times_per_device_a_window`, `an_unasked_sibling_dm_page_lands_nothing`, `rr_an_honest_long_dm_chain_is_never_cut`, `rr_one_friend_identity_lands_at_most_one_window_over_its_devices`.
+
+### HOL-SEC-260: Channels, their tombstones, pins and grants could grow a server past its checkpoint cap
+
+**Severity:** Medium (Impact M, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (3c67df5d, 6401d030, c920757b, 36ca8be4). **Affected:** every release through 0.14.4.
+
+**Impact.** Once a server's state no longer fit the 16 MiB checkpoint cap, the owner never wrote a new base. The undecided log only grew, every late op rebuilt over the whole log, and a lost or stolen device could no longer be settled on that server. Only deleting the server ended it, and the owner was not told. The attacker needed Manage Channels.
+
+**Description.** A server had no limit on its channels. `ChannelAdded` took any number of them, with names and categories up to the 1 MiB op bound and label lists of any length, and a removal of an id that never existed still minted a tombstone. Removed channels kept their stamps for the server's life, so add and remove churn grew the state even with few channels live. Channel grants took any channel and any peer string, outlived their channel and had no count limit. Pins had a cap per channel (HOL-SEC-258) but none across the server. All of it rode every owner checkpoint.
+
+**Fix.** Every bound the fold puts on a server is declared in `crdt/limits.rs`. A server holds at most 500 live channels and remembers at most 1,000 channel ids, live or removed. Names and categories are 1 to 100 characters with no control character, a label list holds at most 16 ids, and a removal must name a live channel. Pins stop at 1,000 a server. A grant must name a live channel and a recorded member, grant registers stop at 2,048, and a channel's removal lifts its grants. The owner's cadence checkpoint sets a floor 90 days behind its clock, and an element op dated below it is decided by the base. For pins, emotes and stickers, a count floor decides only late adds. The join lock keeps grants only for its two newest door-holding links, in an owner pool and a shared pool of 256 keys, and the sets a checkpoint carries are capped: 256 endorsed refs, 1,024 post windows, 128 answered re-fold entries and 1,024 answer keys. Each rule is judged at the op's point in the fold, so every replica refuses the same op. When a checkpoint does not fit, the owner is told once a day. The whole state at every cap measures 12.3 MiB.
+
+**Residual.** Removed channel ids and grant registers count against their caps until 0.16 compacts them. An element op more than 90 days late is lost, an access-tightening one included, where a 0.14.x replica still folds it. A 0.14.x replica keeps what 0.15 refuses, and can bring back an old compacted pin, emote or sticker, never an access element. Past the grant key cap a staff device holds no change key of its own. Member records have no count bound before 0.16. A legacy server judges the caps in arrival order until its first owner checkpoint (AR-10).
+
+**Test.** `crdt::channel_cap_tests::channels_are_capped_in_the_fold`, `a_removal_frees_a_live_place_and_a_fresh_id_needs_a_slot`, `channel_names_categories_and_label_lists_are_bounded`; `crdt::floor_tests::a_cadence_floor_decides_late_element_ops_only`, `pins_are_capped_per_server`, `a_grant_needs_a_live_channel_a_recorded_member_and_room`, `a_removed_channel_lifts_its_grants_and_decides_older_ones`; `crdt::lock_state::tests::a_grant_flood_keeps_the_lock_within_its_bounds`; `crdt::limits_tests::the_whole_state_at_every_cap_fits_the_budget`; harness `a260_grants_past_the_key_cap_never_churn`.
+
+### HOL-SEC-261: Nicknames, Twitch names and admission names had no length bound
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.15.0 (da0efdda). **Affected:** every release through 0.14.4.
+
+**Impact.** Any member could push a server past its 16 MiB checkpoint cap for good, as in HOL-SEC-260.
+
+**Description.** A member may set its own nickname and Twitch name, and the fold checked only who wrote them, never their length. The name an admission records in a member's record had no bound either. A member could store values up to the 1 MiB op bound in every replica and every owner checkpoint, and with identities it admitted, many of them.
+
+**Fix.** A nickname is at most 64 characters, a Twitch name at most 25 bytes, Twitch's own limit, and neither may hold a control character. An admission name is at most 64 bytes; the app writes an 11-character short id. Each is judged at the op's point in the fold, and a refused rename keeps the previous value. A checkpoint base and a legacy state on load drop nickname and Twitch values past their bound.
+
+**Residual.** A 0.14.x replica still shows an over-long nickname, a cosmetic difference. A legacy server judges these in arrival order until its first owner checkpoint.
+
+**Test.** `crdt::channel_cap_tests::a_member_cannot_set_a_nickname_past_64_chars_or_a_long_twitch_name`, `crdt::pace_tests::an_admission_name_past_64_bytes_is_refused_in_the_fold`, `crdt::settings_tests::a_whole_state_drops_what_no_op_could_write`.
+
+### HOL-SEC-262: Server settings took any key with any value
+
+**Severity:** Medium (Impact M, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (c7cd07fd, 9abc2d69). **Affected:** every release through 0.14.4.
+
+**Impact.** The same as HOL-SEC-260, for any admin with Manage Server.
+
+**Description.** The settings check knew a handful of keys and let every other key through, so an admin could write any number of keys, each with a value up to the 1 MiB op bound. A server name had no length limit, and the channel layout took any string.
+
+**Fix.** A setting must name one of the 24 keys this build reads or writes, each with a value bound above what its reader accepts. An unknown key or an over-long value is refused at the op's point in the fold, and the previous value stays. A server name is 1 to 100 characters with no control character; a founding op with a longer name founds the server unnamed, since refusing it would orphan a server an older build made. A layout must parse and holds at most 700 entries. A checkpoint base keeps unknown keys only within 4 KiB. A source test fails if the app writes a key that is not on the list.
+
+**Residual.** A key a newer build adds is refused here, and lands after the update only once a catch-up hands the op over again. A legacy server judges these in arrival order until its first owner checkpoint.
+
+**Test.** `crdt::settings_tests::an_unknown_setting_key_is_refused`, `each_listed_setting_takes_values_up_to_its_bound`, `an_over_long_setting_value_keeps_the_previous_one`, `server_names_and_layouts_are_bounded`, `a_founding_name_past_the_bound_founds_the_server_unnamed`, `every_setting_the_app_writes_is_on_the_list`, `unknown_settings_share_one_budget_in_key_order`.
+
+### HOL-SEC-263: Emotes, stickers and labels had no stored cap, and removals minted stamps
+
+**Severity:** Medium (Impact M, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (3c67df5d, 7a886ce1). **Affected:** every release through 0.14.4.
+
+**Impact.** The same as HOL-SEC-260, reached by a member with Manage Emotes or Manage Roles.
+
+**Description.** The state kept every emote and sticker added. The limit of 50 applied only when the list was read, not to what was stored. Labels had no count limit and no bound on their name or color. A removal of an emote, sticker or label that did not exist, and an unassignment of a label the member did not hold, still minted a stamp under the string it named, and every stamp stayed for the server's life.
+
+**Fix.** A server stores at most 50 emotes and 50 stickers, and a removal must name a live one. It holds at most 100 live labels and 200 label ids in all, with bounded ids, names and colors, and a delete must name a live label. An assignment needs a live label and a current member, and a member holds at most 16 live labels and remembers at most 20, of which its own toggles may fill only 12, so staff can still give it an access label. A leave clears the member's labels.
+
+**Residual.** The 200 label ids and the 20 remembered labels per member are lifetime budgets until 0.16 compacts removed ones. Labels no longer survive a leave and rejoin on 0.15, while 0.14.x replicas keep them.
+
+**Test.** `crdt::channel_cap_tests::emotes_past_50_are_refused_in_the_fold_and_a_readd_passes`, `stickers_past_50_are_refused_in_the_fold`, `emote_sticker_and_label_removals_name_live_elements`, `labels_are_capped_and_their_fields_bounded`, `a_members_own_toggles_leave_staff_room_for_an_access_label`, `a_leave_clears_the_members_labels_and_a_rejoin_has_none`, `two_replicas_agree_on_emotes_and_labels_in_different_orders`.
+
+### HOL-SEC-264: Unbans needed no ban, pre-bans had no limit, and member records grew with every identity admitted
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.15.0 (da0efdda, b2c01039, 3834d985, a9946ac5). **Affected:** every release through 0.14.4.
+
+**Impact.** The same as HOL-SEC-260. Bans needed a moderator; growing member records needed only a member with identities of its own, or an invite link.
+
+**Description.** An unban passed for a target that had no ban and minted a register under any string, and bans of identities that never joined had no limit. A server also keeps a record of every identity it ever admitted, which it cannot simply drop. Nothing bounded how many membership spans one record held, or how many brand-new identities a server took in, and identities are free to make. A member could admit puppets, or join and leave again and again, and grow every replica's state.
+
+**Fix.** An unban needs a ban in force. A ban of an identity with no record is a pre-ban, and each staff author holds at most 64 of them in force, all staff together 2,048; the owner has no limit. A record keeps at most 32 spans. A member answering a join admits at most 500 brand-new identities a day for the server, a pace the owner can set from 1 to 5,000; rejoins and sibling devices are not charged. In 0.15 only the answering member judges the pace and the span cap, because the same rule in the fold would split the MLS group beside 0.14.x answerers. A joiner over the pace hears nothing and asks again after a growing wait, from 15 minutes up to 6 hours, and the owner is told once a day that joins wait. Past the span cap only a moderator, admin or owner admits.
+
+**Residual.** Until the 0.16 relay floor, a modified or 0.14.x client can admit past the pace and the span cap, and records have no count bound. One member or invite holder can fill each day's pace and keep honest newcomers waiting. A moderator's 65th pre-ban in force holds only on 0.14.x replicas.
+
+**Test.** `crdt::channel_cap_tests::an_unban_names_a_ban`, `prebans_are_a_share_per_staff_author_and_the_owner_always_prebans`; `crdt::pace_tests::fresh_identities_per_window_are_charged_and_the_window_frees`, `one_identity_keeps_at_most_32_spans`, `past_the_span_cap_only_staff_admit`; `node::sync_handler::sec264_wait_tests::the_wait_doubles_from_15_minutes_to_6_hours_with_full_jitter`; harness `sec264_a_014_admission_over_the_pace_forks_no_group`, `sec264_only_the_owner_hears_that_joins_wait_once_a_day`, `rev260_a_waiting_joiner_is_admitted_when_the_window_frees`.
+
+### HOL-SEC-265: Membership events grew without bound per identity
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.15.0 (53897788). **Affected:** every release through 0.14.4.
+
+**Impact.** The same as HOL-SEC-260, open to any member.
+
+**Description.** Each membership span records who admitted it and what closed it, and any member may admit. The fold recorded every admission of a member it held: repeats by one author, any number of admitters, admissions dated inside a span that had already closed, and more than one leave or kick for one span. One member could grow a single identity's record without bound.
+
+**Fix.** An admission lands only in a span open at its clock, a span notes at most 4 admitters, and an author already noted is noted again only for a newer ask. A span takes one closer. A ban of an identity with no open span writes a register and no event. One rule judges all of it in the fold and again where events are recorded. Records already past these bounds keep their events.
+
+**Residual.** A 0.14.x replica can record a repeat admission that moves an admitter's noted time earlier, so standing among answerers can differ between versions.
+
+**Test.** `crdt::member_bounds_tests::a_repeat_admission_by_the_same_author_adds_no_event`, `admitters_per_span_are_capped`, `an_admission_inside_a_closed_span_is_refused`, `a_backdated_leave_into_a_closed_span_is_refused`, `a_ban_of_a_departed_member_is_decided_by_its_register`, `membership_events_per_identity_stay_bounded_under_churn`.
+
+### HOL-SEC-266: Kick, ban and mute targets took any string
+
+**Severity:** Medium (Impact M, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (53897788). **Affected:** every release through 0.14.4.
+
+**Impact.** The same as HOL-SEC-260, reached by a member with Kick Members.
+
+**Description.** A kick, ban, mute, unmute or unban named its target as a plain string, and any string up to the 1 MiB op bound passed. A kick or a mute needed no record of its target and an unmute needed no mute, so each op could leave a register or an event under a made-up key in every replica and every owner checkpoint.
+
+**Fix.** Every such target must have the shape of a peer id, the relay's own rule. A kick or a mute must name an identity the server has a record of, an unmute needs a mute in force and an unban a ban in force. A mute now stays through a leave and rejoin.
+
+**Test.** `crdt::member_bounds_tests::sanction_targets_pass_the_peer_id_shape`, `a_kick_or_mute_names_a_recorded_peer_id`, `an_unmute_names_a_mute`, `a_mute_survives_a_leave_and_rejoin`, `a_withdrawal_of_a_recordless_joiner_still_folds_after_266`; `crdt::channel_cap_tests::an_unban_names_a_ban`.
 
 ### HOL-SEC-267: The GIF metadata strip panicked on a kept block cut short
 
@@ -4263,6 +4695,166 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `media_strip::hol278::a_camera_raw_reaches_the_vault_without_its_location`, `a_cleaned_raw_keeps_its_maker_note_and_pictures`, `camera_raw_formats_without_a_cleaner_are_refused`, `a_raw_whose_maker_note_cannot_be_vouched_for_is_refused`, `metadata_the_raw_clean_does_not_know_refuses_the_file`, `a_damaged_or_crafted_raw_is_refused_in_time`, `a_cr3_loses_its_gps_and_xmp_and_keeps_the_rest`, `identity_and_time_tags_outside_the_maker_note_are_zeroed`; harness `hol278_a_camera_raw_sent_leaves_without_its_location`. Real Canon, Nikon, Sony, Pentax, Samsung and Olympus raws changed only in their metadata and developed to the same pixels.
 
+### HOL-SEC-279: A first checkpoint let a removed device's posts in after the fact
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.15.0 (7e0e8c4f). **Affected:** 0.14.0 to 0.14.4.
+
+**Impact.** On a server founded under the cut, every replica that took the owner's first checkpoint admitted and served the posts a removed or stolen device dated between its post window and that checkpoint. The same replica had refused those posts the moment before. It took the removed device's keys and a checkpoint after the removal, and the owner writes one soon after any retire.
+
+**Description.** Past a server's cut, a channel post counts only if a device its author's roster counts wrote it, if a retire's post window covers it, or if it is dated before the lineage's cut clock (rule 3). Rule 3 read the base's `cp_cut`, else the stamped base's own clock. That is right for a server founded before 0.14, whose cut is the owner's first stamped checkpoint. A server founded with a committing nonce is cut at its founding, but its first checkpoint has no `cp_cut`, so rule 3 read that checkpoint's own clock and its children copied it. From then on every replica admitted, live and in backfill, every post a removed device dated before that checkpoint, however long after its removal. Because the owner checkpoints soon after a retire (HOL-SEC-230), the checkpoint that widened the gate usually came right after the removal it should have enforced.
+
+**Fix.** On a lineage cut at its founding, rule 3 admits nothing, since no honest post predates that cut (`ServerState::post_cut_ms`). A self-certifying id whose founding op the replica does not hold yet admits nothing by rule 3 either. Any other lineage reads `cp_cut`, else the stamped base's clock, as before. The change only narrows what is admitted, and checkpoints write `cp_cut` exactly as before, so 0.14 replicas still match every 0.15 checkpoint.
+
+**Residual.** A 0.14.x replica still admits and serves these posts, so its copy of the channel differs from a 0.15 replica's until it updates; a 0.15 catch-up filters such a post like any forged row and does not ask for it again. A replica that holds a stamped base of a self-certifying server but not its founding op admits nothing by rule 3 until the op lands, which no honest replica reaches.
+
+**Test.** `crdt::verdict::tests::hol279_a_lineage_cut_at_its_founding_admits_nothing_by_rule_3_before_or_after_its_first_checkpoint`, `hol279_a_first_checkpoint_never_widens_rule_3_on_a_lineage_cut_at_its_founding`, `hol279_a_self_certifying_base_without_its_founding_op_admits_nothing_by_rule_3`, `hol279_which_founding_op_of_an_id_is_held_never_moves_rule_3`, `hol279_a_legacy_lineage_reads_its_cut_clock_without_a_founding_op`, `hol279_a_lineage_founded_before_the_cut_keeps_its_first_checkpoints_clock`; harness `ar41_a_first_checkpoint_never_admits_a_retired_devices_posts_past_its_window`, `ar41_a_catch_up_settles_on_a_post_only_an_old_replica_admits`.
+
+### HOL-SEC-280: A late retire after a checkpoint ignored the window its base carried
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (7e0e8c4f). **Affected:** 0.14.0 to 0.14.4.
+
+**Impact.** A remover could publish a retire whose post window was below the one its base already carried, or the same window again. The post gate keeps the newest window per device, so no post changed verdict, but the extra retires cost the author's quota. It took a checkpoint between a retire and its late mint, and for the lower window a remover that had cleared the device's rows.
+
+**Description.** A retire carries the device's post window. When a retire round mints again, it writes the larger of the window it computes and what our counted retires already hold, so the window never narrows. `retire_payloads` read what our retires hold from the log, the stored rows and the held ops only. Once the owner's checkpoint folded our retire into its base, the retire left the log and its window lived only in the base's `cp_posts_until`. A late mint then saw no held window and wrote the window again on every chunk. If the remover had cleared the device's rows in the meantime, its window fell back to the removal time and the mint wrote that lower date, alone in a retire of its own when nothing else was named.
+
+**Fix.** `retire_payloads` also takes the window the base carries for that device, counted only when the view counts the device that signed it, the same rule the gate and the next checkpoint apply. Every chunk carries the largest of the three, and a lone retire is minted only for a date past all of them.
+
+**Test.** `crdt::verdict::tests::review_a_late_mint_after_a_checkpoint_never_writes_below_the_base`, `review_a_window_the_remover_cleared_is_not_minted_again_below_the_base`.
+
+### HOL-SEC-281: The MLS commit cache took a commit's epoch from the frame's label
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (396d02b4). **Affected:** every release since the MLS commit catch-up (August 2026), through 0.14.4.
+
+**Impact.** A wrong commit sat in one member's catch-up ring at a later epoch. The owner's genuine commit there then read as a fork, so that member probed the owner every 10 s for up to 10 minutes, and a catch-up it served across that epoch was refused and fell back to a repair. No group state, key or message changed. The attacker had to be a member whose commit every receiver accepts, sent with a wrong epoch label.
+
+**Description.** Every member keeps a short RAM ring of the commits it merged, one per epoch, to replay them to a member that missed the broadcast and to judge an owner commit it skips as a fork. The receive path filed an accepted commit under the epoch its sender wrote on the frame (`MlsCommit.epoch`), not the epoch the merge produced, and the first entry at an epoch stayed. A commit valid at epoch N+1 but labelled N+3 was merged at N+1 and filed at N+3, so the owner's real commit for N+3 found the slot taken.
+
+**Fix.** The ring takes only commits this copy merged, under the epoch the merge produced. `MlsManager::cache_commit` takes no epoch and reads the group's own, and every accepted merge feeds it: a received commit, a relayed self-update, our own commits, and a held commit once it merges on a retry. A commit that never merged takes no slot. The frame's label is read only by the skip guard. A newer commit at an epoch replaces the entry there and drops every entry above it, and a new group, a Welcome or a dropped group clears the ring.
+
+**Test.** `node::crypto_handler::a16_owner_seat_tests::a_commit_labelled_with_a_future_epoch_is_cached_at_the_epoch_it_merged_into`, `crypto::mls_manager::commit_cache_tests::only_a_merged_commit_is_cached_under_the_epoch_it_produced`, `the_newest_commit_at_an_epoch_takes_it_and_drops_the_entries_above`.
+
+### HOL-SEC-282: A new server's posts were priced as the biggest server's until the first tick
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (ddbd3dc7). **Affected:** every release since the client pacer shipped (0.13), through 0.14.4.
+
+**Impact.** The owner's own frames, a join answer among them, could wait behind its own burst for minutes. Nothing was lost and the relay never tripped. It took the owner itself posting thousands of messages within 30 s of creating the server.
+
+**Description.** The client pacer prices a broadcast by the node's device bound for its room, and a server room with no bound yet as the biggest server (1,536 devices). The node sent its bounds only on connect and on the 30 s tick, so for up to 30 s after creating a server every post cost the biggest server's price. In a measured run, 10,000 posts sent right after creation held the owner's later frames past two minutes, and a joiner's join parked.
+
+**Fix.** Creating a server sends the room's bound before the room's join and first frame (`room_bounds::send_founded`), from the formula the tick uses. A fresh self-certifying id can hold only our own devices, so this never prices below the relay. A joined server keeps the unknown price until the tick, because nothing known at join time bounds its room. A server the node no longer holds is unbound at once (`WsCommand::RoomUnbound`), so a rejoin in the same run is priced as unknown again.
+
+**Test.** Harness `e15_pace30_a_founded_server_is_bounded_before_its_first_frame`; `relay_pace::tests::a_burst_into_a_founded_server_holds_nothing_behind_it`, `ws_client::tests::review_pace30_a_rejoined_server_is_priced_as_unknown`, `room_bounds::tests::a_server_left_and_joined_again_is_unbound_then_bound_anew`.
+
+### HOL-SEC-283: A photo or video under an unlisted name left with all its metadata
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** P. **Fixed in:** 0.15.0 (c55908c1). **Affected:** every release since the metadata strip shipped in 0.12.0 (HOL-SEC-150), through 0.14.4.
+
+**Impact.** The location, capture time and camera details of a photo or video reached every recipient. The file had to carry a name the strip did not list, or no name.
+
+**Description.** The send path chose whether to clean a file by its extension, and the vault upload used the same rule. A file whose extension was on neither the image path nor the strip's lists left as it was. That covered HEIF and AVIF sequences named `.heics`, `.heifs` or `.avifs`, JPEGs named `.jfif`, `.jpe` or `.jif`, multi-picture `.mpo` files with GPS in each picture, QuickTime `.qt` movies, GoPro and Insta360 videos named `.lrv`, `.insv` or `.360`, a photo named `.svg`, and any photo or video sent under a wrong name or none, a received file sent on included.
+
+**Fix.** A file is judged by its bytes. `content_of` reads the signature and enough of the header after it to be that format, so a text that merely starts like a photo is not taken for one. Each format is cleaned by its strip whatever the file is called, and a file whose header claims a format that then does not parse is refused. Bytes no format claims keep their old answer by name. A movie of sound keeps its tags and loses only where, when and on what it was recorded. A Motion JPEG stream keeps every frame, each cleaned, a Photoshop large document is cleaned like a PSD, a GIF that does not parse is refused rather than cut, and a file ending in Insta360's trailer is refused under any name. Over 288,844 synthetic inputs, 1,302 real files and a sweep of text and source files, only the intended answers changed.
+
+**Residual.** Audio outside an ISO movie (MP3, Ogg, WAV, AIFF) keeps its chunks, and MPEG-TS and AVCHD, ASF and WMV, FLV and JPEG 2000 leave unchanged under any name, as since HOL-SEC-150. An SVG is never changed, so a photo embedded in it keeps its Exif. A real Insta360 video is refused, not cleaned. TIFF-based scientific files lose the private tags their readers need, or are refused. A sound recording keeps its movie header's recording times.
+
+**Test.** `media_strip::tests::a_photo_or_video_is_cleaned_by_its_bytes_under_any_name`, `a_damaged_photo_or_video_is_refused_under_any_name`, `a_file_that_holds_no_photo_or_video_keeps_its_bytes`, `a_camera_raw_under_another_name_is_cleaned_or_refused`, `a_forwarded_photo_under_another_name_is_cleaned`, `a_text_that_starts_like_a_photo_keeps_its_bytes`, `a_gif_that_does_not_parse_is_refused_not_cut`, `a_movie_of_sound_keeps_its_tags`, `a_motion_jpeg_keeps_every_picture`, `a_photoshop_large_document_is_cleaned`, `an_insta360_trailer_refuses_the_file`, `file_handler::tests::only_converted_photos_skip_the_send_reads_clean`; harness `fms283_media_under_any_name_leaves_without_its_location`.
+
+### HOL-SEC-284: A big server's posts were priced below the relay's charge
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (3db362b0). **Affected:** every release since the relay's circuit breaker was enforced (0.14.0), through 0.14.4.
+
+**Impact.** The relay closed an honest poster's socket with 1013 and the session resumed. Nothing was lost. It took a big server of multi-device members and a sustained rate of posts, typing or MLS broadcasts.
+
+**Description.** The client pacer prices a broadcast by the node's device bound for the room. The bound counted each member as the devices the resolver links to it, at least one, but co-members' rosters never reach the resolver. The relay charges for every device in the room that shares its audience, hidden ones included, so every silent multi-device member was priced as one device while the relay charged all of them. The tick also bounded a newly joined server while its member list was still filling in. With 512 identities of three devices each, a post was priced at 692 W while the relay charged up to 1,537 W, and a sustained post rate drained the bucket in minutes without the pacer ever waiting.
+
+**Fix.** Each member counts as the most devices anything the node holds places under it, at least one: the resolver's links, the server's authority view, and the bound leaves of the server's MLS group. Our own devices and the pad go on top, as before. A server whose member list may still grow, during a join or before its first catch-up finishes, is priced at least as the unknown server (1,536 devices). A floor of three devices per member was tried and dropped, since it slowed big single-device servers about threefold.
+
+**Residual.** An online device with no MLS leaf, of a member whose roster we hold nowhere, is not counted, and past the pad that can still trip a 1013. A device back after days prices its rooms by the member list it left with until its catch-up lands. A member who hands the door secret to fresh identities makes the relay charge honest posts more than any client can bound, which pauses posters until a kick moves the lock.
+
+**Test.** `room_bounds::tests::members_the_resolver_cannot_place_count_their_known_devices`, `a_member_counts_its_most_known_devices`, `the_node_counts_a_members_leaves_from_its_group`, `an_unsettled_server_is_priced_as_unknown_at_the_least`, `unsettled_reads_pending_joins_and_the_settled_mark`; harness `e15_pace284_a_hidden_co_member_device_never_bounds_a_room_below_the_relay`.
+
+### HOL-SEC-285: Which answer may tell a phone that a server it just joined is not 18+
+
+**Severity:** Info (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (3f238680). **Affected:** none (caught before release).
+
+**Impact.** None in a release. The obvious way to speed up a join would have shown an 18+ server on a phone whose age gate is closed, whenever the join answer left the flag out.
+
+**Description.** A phone with the age gate closed hides a server it just joined until a member's catch-up settles whether the server is flagged 18+. That catch-up usually ends only after the MLS Welcome, so a joined server reached the Servers tab seconds late. The obvious speed-up was to settle the flag from the join answer's fold when it holds no `is_nsfw` register or holds it false. That is unsafe. An owner's join answer is byte-budgeted, so a big server's `is_nsfw = true` op can be missing from an honest answer, and any answerer can leave ops out. An absent register proves nothing.
+
+**Fix.** The join answer carries the owner's explicit word, `ReplyExt.adult`, which only an owner device of an anchored server sets, from its own fold. The joiner settles the flag from it only when the answer completes its own pending join and is live (not parked or refused, sealed within the last 15 s), when the server's roster view places the answering device under that owner, when the word says the server is not 18+, and when its own fold does not say 18+. A later `is_nsfw = true` op still hides the server at once. On a phone, Dart reads the hidden set again right before each list read.
+
+**Test.** `joinfix_only_the_anchored_owners_not_18_plus_settles_a_join`, `joinfix_a_stale_answer_settles_nothing`, `joinfix_only_the_anchored_owner_gives_its_word`; harness `joinfix_the_owners_answer_settles_a_clean_server_with_the_join`, `joinfix_an_18_plus_owners_answer_settles_nothing`, `joinfix_a_parked_joins_answer_settles_nothing`, `joinfix_a_strangers_join_is_settled_by_the_owners_word`; Dart `test/age_gate_test.dart`, `test/pending_join_test.dart`.
+
+### HOL-SEC-286: A member an owner's restore dropped guessed its own standing, and its Leave could strand its seat
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (6662df59). **Affected:** 0.14.4.
+
+**Impact.** A member that the owner's restore went on to keep was told it might no longer be a member, and its Leave dropped the server without sending a leave. Every other member kept its seat and its MLS leaf, a seat nobody would use again. A member the restore dropped could not tell either. It needs an owner recovery that steps a member's base back, which an honest owner causes by losing the device that wrote the checkpoint.
+
+**Description.** Owner M has devices D1 and D2. D1 writes the server's checkpoint and then admits member K. M's recovery drops D1 and keeps D2. At K, D1's checkpoint is no longer eligible, the base steps back, and K's fold no longer counts K, while K's recovery hold keeps K's seat. 0.14.4 listed the server as held out ("You may no longer be a member"), and a Leave dropped it with no op. D2's settling then kept K, so every other member still seated K and K's leave never reached anyone. During the hold, a member the settling will keep and one it drops hold the same local state. A settling never reaches the members it drops (HOL-SEC-234), and no clock ends a hold, so the member cannot work out its own standing.
+
+**Fix.** The member no longer guesses. While its hold is open and its fold does not count it on its own, the server is listed as Restoring, with no channels, members, invites or composer. An owner device tells it the outcome in a new Olm-carried notice, `SettledOut`, signed over `hollow-settled-out1` and bound to the server, the member, the settling, the settled checkpoint and the signing device. The settler sends it right after its settling folds, pinned to the server room so the relay keeps it for a device that is away. Any owner device that is on screen, caught up and on its own settled line also answers the member's `SettledAsk`. The asks back off to 6 h, and answers are limited to one per asker every 10 min, 60 a minute and 1,024 askers. The member accepts a notice only for its own open hold on an anchored server, from a device the roster view places under the owner, with every device that opened the hold named and no longer counted. A good notice is kept in a local row, never on server state, and never closes the hold. A notice cannot touch a member whose fold counts it on its own. A Leave by a member the hold keeps without its fold seating it is kept. The server is hidden and muted at once, nothing is sent, and the one signed leave goes once the fold counts the member.
+
+**Residual.** A member whose owner runs 0.14.x, which settles but never tells or answers, stays Restoring until it leaves, and that leave never resolves. An owner device on its own settled line that signs a false notice makes a step-back member's Leave drop the server with nothing sent, so if a later settling keeps that member, the others keep a seat for someone who asked to leave. Until the notice reaches a dropped member that its kept ops still list, that member's posts are refused by its peers.
+
+**Test.** `settled_out::tests::{the_signed_bytes_are_pinned, a_good_notice_is_accepted_and_every_rule_refuses_alone, an_opener_we_cannot_place_fails_closed, a_row_marks_only_the_hold_it_was_judged_against, only_a_settled_owner_on_the_settlings_line_answers, an_ask_never_rereads_our_checkpoints, the_answer_book_is_bounded, asks_back_off_to_a_ceiling, the_way_back_is_kept_only_for_whom_the_hold_names}`, `message_ops::hs286_tests::a_kept_leave_server_takes_no_live_post`, `fetch::tests::a_kept_leave_server_takes_no_pushed_post`, `age_gate::tests::hs286_a_kept_leave_is_muted_at_the_relay_and_no_age_move`; harness `a16g_a_member_past_the_floor_the_in_app_settling_keeps_is_never_listed_held_out` (RED before the fix), `a16g_a_member_a_settling_dropped_lists_its_server_held_out`, `f5lr_a_member_a_settling_dropped_leaves_the_server_without_an_op` and the `hs286_*` block, `forged_wrong_signer_notices_change_nothing` and `a_strangers_ask_is_never_answered` among them; widget `test/widget/restoring_server_test.dart`.
+
+### HOL-SEC-287: A damaged sound movie or Motion JPEG left with its location
+
+**Severity:** Low (Impact M, Exploitability L). **Class:** P. **Fixed in:** 0.15.0 (10fbf4c3). **Affected:** none (caught before release).
+
+**Impact.** None in a release. In the 0.15 code before this fix, the place a recording or a Motion JPEG clip was made would have reached every recipient when the file was damaged or laid out oddly. No released client is affected, because 0.14 sent such sound files whole (HOL-SEC-283) and ended a JPEG at its first end marker, so a later picture never left.
+
+**Description.** The HOL-SEC-283 fix taught the strip to clean movies of sound (M4A, M4B, 3GPP, QuickTime recordings) and to keep every picture of a Motion JPEG, each cleaned. A damaged file of either kind could still leave with its place. For sound, a walk that failed was ignored, and only a byte scan that knew few location shapes checked what was left. A recording cut inside its `moov`, one whose `moov` came first and ran past the end, one whose `mdat` size ran past the end, a key list that did not parse, or user data at the top level therefore kept its `loci` box or ISO 6709 coordinates. For Motion JPEG, a later picture whose walk failed was appended raw when the scan saw no Exif, XMP or IPTC mark, so its comment and maker blocks (GoPro's GPS in APP6 among them) left, and a walk that stopped early sent every byte after the stop unread.
+
+**Fix.** A failed walk refuses the file, and nothing the walk did not read leaves on a byte scan's word; the scan stays a second guard and now also knows `loci` headers and location keys. A `moov` that runs past the end is classified as a movie cut short and walked, so the walk refuses it, and a sound name over bytes no format claims is refused (except `.aac`, usually a raw ADTS stream). The one cut taken as whole is a last top-level `mdat` after a `moov` the walk read, and such a file leaves only when the walk found no place. Top-level user data is walked like the `moov`'s. In a Motion JPEG, a later picture whose walk fails ends the stream where the walk stopped, with only what it cleaned, when the stop is the file's end inside a kept block or the next picture's start; any other stop refuses the stream.
+
+**Residual.** Some files 0.14 sent whole are now refused, such as an M4A with an ID3v1 tag appended or with an empty `meta`. Damage to a place's own name (the `©xyz` kind, or the word "location" in a key) makes it an unknown box or key, which keeps its bytes. Under a name no format uses, a recording whose `ftyp` or `moov` header is itself damaged is bytes no format claims and leaves as it is. A recording laid out `moov`, `mdat`, then top-level user data, with its `mdat` size also damaged, hides that box where only the scan guards it.
+
+**Test.** `media_strip::hol287::a_damaged_movie_of_sound_holding_loci_is_refused`, `a_real_recording_cut_inside_its_movie_is_refused`, `a_movie_of_sound_whose_walk_fails_is_refused`, `a_key_list_that_does_not_parse_is_refused`, `a_meta_box_that_does_not_parse_is_refused`, `a_place_where_the_sound_walk_does_not_look_is_refused`, `a_clean_recording_cut_short_keeps_its_bytes`, `every_damaged_copy_of_a_located_recording_is_refused_or_clean`, `an_mdat_first_recording_whose_mdat_runs_past_the_end_is_refused`, `a_place_in_top_level_user_data_is_cleaned`, `capture_keys_whose_values_cannot_be_placed_are_refused`, `a_motion_jpeg_cut_inside_a_later_picture_loses_its_metadata`, `a_motion_jpeg_damaged_inside_a_later_picture_sends_nothing_unwalked`; `tests::a_motion_jpeg_keeps_every_picture`, `strip_answers_as_0_14_did`. Mutation pass 28/29; the survivor can only wrap on a 32-bit build.
+
+### HOL-SEC-288: A witness count flood keeps the honest restore point out of the check, and the thief's line becomes the pick
+
+**Severity:** Medium (Impact H, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (ff8cdda2, c18351a1, 032e5750). **Affected:** 0.14.0 to 0.14.4.
+
+**Impact.** After a stolen device, the owner's restore offered the thief's checkpoint as the clear answer and did not list the honest restore point at all, so restoring kept what the thief did after the loss. It needs the stolen owner device, 16 or more puppet identities the thief admitted as members that answer online, and honest members who are not the owner's contacts.
+
+**Description.** A person whose only device was stolen restores each server they own on a fresh install, from what members witnessed before the moment T they last had the device. One honest witness blocks a puppet line, because puppets admitted after T are never members of a checkpoint written before T, but only if the honest point is checked. The restore checked at most 16 distinct contents, ranked by contacts, then by how many identities named each, then by date. It counted every device of an identity toward every content it named. The thief holds the owner's device, so it can sign any number of checkpoints that chain on the honest point and list its puppets, and the restore asks those puppets because honest members' answers list them. With 16 such checkpoints each named by three puppet devices, an honest point named by two members who are not contacts ranked 17th and was never checked. Its witnesses then counted for nothing, and the newest thief checkpoint became the pick. Records of stored owner ops, added in 0.14.3, had the same flood: 16 slots ranked by devices, so 11 puppets with three devices each kept an honest member's record out.
+
+**Fix.** Each asked identity is charged exactly one content or record, the one named by its answer folded longest ago, and a newer sibling answer or a "none" never moves that charge. Each identity keeps at most three answers, and a server holds at most 64 contents and 64 records, one per identity the restore can ask, so every charged point is held and checked. Past 64 MiB the heaviest share gives way, with bytes split across the identities naming a content, never by age, size alone or device count. A content is checked as a base when it is held, so one that is no restore point takes no room. Record checks are paced to one replica fold a tick, and the restore waits for an unchecked record until a fixed bound (504 s); an unchecked record counts for nothing. Each ask takes one answer, and identities named equally often are asked in a salted order, never by id.
+
+**Residual.** A point named by n honest members is safe from byte eviction up to n MiB, so a single honest namer of a checkpoint over 1 MiB can be pushed out by 63 padded puppet checkpoints. The restore asks at most 64 identities, and a puppet has one more source than an honest member no contact or friend names, so 64 or more puppets online when the restore asks take every ask slot. Puppet records can hold the restore at "Checking" for about two minutes. An honest member whose second device holds a thief checkpoint it cannot date can be charged that point instead of the honest one; a fix is planned after 0.15.
+
+**Test.** `restore_flow::tests::a_count_flood_never_keeps_the_honest_point_out_of_the_check` and `witness::tests::a_record_flood_never_keeps_an_honest_record_out` (RED on v0.14.4-beta), `review3_puppet_named_thief_checkpoints_never_evict_the_honest_point`, `a_byte_flood_gives_way_by_heaviest_share`, `held_contents_are_ours_bounded_and_fair`, `every_asked_identity_keeps_its_own_record_past_sixteen`, `record_checks_are_paced_and_kept_until_the_replica_changes`, `review4_a_sibling_devices_none_never_drops_the_honest_point`, `review4_puppets_never_take_every_ask_slot`, `review4_puppet_devices_never_fill_the_book_against_a_late_honest_member`, `review5_puppets_reanswering_with_fresh_records_hold_the_restore_forever`, `review5_three_later_nones_evict_the_identitys_naming_answer`, `review5_an_unchecked_record_past_the_bound_counts_for_nothing`; harness `pr216_a_device_that_held_nothing_before_t_keeps_what_the_lost_device_did_before_t`. The ask-slot residual is pinned by `review4_residual_puppets_named_by_more_sources_take_every_ask_slot`.
+
+### HOL-SEC-289: A JPEG kept any block of a kind it did not know, a damaged Exif block included
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** P. **Fixed in:** 0.15.0 (e3deace0). **Affected:** 0.12.0 through 0.14.4.
+
+**Impact.** A JPEG's Exif block, GPS included, its comment or another application block reached every recipient. The block's marker byte has to be damaged, or the file built that way, or one picture must lack its end and be followed by another.
+
+**Description.** The JPEG strip listed the marker kinds it removed and kept every other kind as written. One changed byte in the marker of an Exif block or a comment, to a reserved or extension kind no JPEG uses, sent the block on with its GPS coordinates or text. The walk also read a picture start inside a picture as a block with a length, so a picture without its end, followed by another, could carry the second picture's comment and Exif out inside that "block". A JFIF, ICC or Adobe block, which the strip keeps, ran over the Exif block or comment after it when its own length byte was damaged. A camera JPEG whose first marker byte was damaged was not taken for a JPEG at all, and under a name outside the photo list it left byte for byte. A picture whose end marker was damaged ran on as scan data over the trailer after it. The JPEGs inside a TIFF, DNG or camera raw were judged by the same rule.
+
+**Fix.** A sent JPEG keeps only the blocks a decoder reads: frame headers, tables, the restart interval, scans, the line count, and JFIF, AVI1, ICC and Adobe application blocks. Every other application block, every comment and any JFXX thumbnail are dropped, and any other marker kind refuses the file, as libjpeg refuses those kinds. Each kept block must hold exactly what its own fields say, so a damaged Exif or comment marker turned into a kept kind fails the check and refuses. A kept application block leaves only as long as its fields define, an ICC profile's chunks must add up to its declared size, and a kept block that still holds an Exif, XMP or Photoshop mark refuses. A file whose first block holds a known payload is a JPEG whatever its marker bytes say, and `.jfif`, `.jpe`, `.jif`, `.pjpeg` and `.pjp` are photo names. A picture without its end refuses when what ran on holds a metadata or movie mark. Of 435 real camera JPEGs, 427 leave byte for byte as before, three damaged ones stay refused, and five change, none refused.
+
+**Residual.** JPEG-LS files are now refused under every name, where they were sent as they were.
+
+**Test.** `media_strip::hol289::a_damaged_exif_or_comment_marker_never_keeps_its_block` (every value of the marker bytes), `a_reserved_or_extension_marker_refuses_the_picture`, `a_well_formed_picture_keeps_every_block_a_decoder_reads`, `a_block_unlike_its_own_fields_refuses_the_picture`, `a_picture_start_inside_a_picture_refuses_it`, `a_damaged_length_never_lets_a_kept_block_carry_metadata`, `kept_blocks_leave_as_their_fields_define`, `a_later_picture_with_a_damaged_comment_marker_keeps_no_metadata`, `a_damaged_first_marker_is_still_a_jpeg_under_any_name`, `a_picture_without_its_end_keeps_no_trailer`, `a_frame_without_its_end_keeps_the_frames_after_it`, `a_jpeg_inside_a_tiff_with_a_damaged_marker_is_refused`, `strip_answers_as_0_14_did`.
+
+### HOL-SEC-300: A message id named no author, so a member could take a post's place
+
+**Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.15.0 (8891c359, 2c8dffd6). **Affected:** every release through 0.14.4.
+
+**Impact.** On a device that lacked the real post, another member's words stood in for it, and every reply, reaction, edit, deletion, pin and file card naming its id landed on theirs. It needs membership in the server, or being the other party of a DM, and the id before the device holds the post.
+
+**Description.** A message id was 32 random hex characters the sender picked, bound to no author, and every store keeps the first row it sees under an id. A member who copied an id it saw (in a reply, a pin, a link card or a sync ask) and posted under it before a device held the real post left that device holding the member's words in the post's place. Such a device is a fresh joiner during backfill, one back from a long absence or one past its history window. It dropped the real post as a duplicate, served the copy onward, refused the author's own edits and deletions as another author's, and pointed replies, reactions, pins and file cards at the copy. A different author's live copy of a held id was also shown until the chat reloaded, and any member could hang a file card under another author's post id.
+
+**Fix.** A post minted on 0.15 carries an `m1` id of 58 characters: a nonce and a hash over `hollow-mid1`, the author's master id, the context the signature binds (server and channel, or the DM recipient) and the nonce. The id rides inside the signed fields, so a 0.14 app still verifies, stores and serves an m1 post. The signer, the verifier, every row writer and every file card arm refuse an m1 id that does not name the row's author or context, and no arm shows a refused copy. A copy of a held id reaches the screen as a duplicate only when the held row is the same message. The app mints ids only through two FFI calls. Once per database a sweep removes stored m1 rows whose id does not name their author and asks for the real posts by id, in the channel or conversation the id names, for up to 7 days. A pin also names the author of the post it pins (`PinnedPostAuthor`), and only that author's row stands for it. A refusal of new legacy ids on the live path is written and switches on when 0.14 interop ends.
+
+**Residual.** Ids minted before 0.15, and every id a 0.14 app sends, name no author. On a device that lacked the real post when another member's copy arrived, such an id stays open to a squat through sync, since backfill keeps taking legacy ids, and only pinned posts are healed. A held legacy row is never replaced or shown over by a different author's copy, and posts with m1 ids are protected from 0.15 on.
+
+**Test.** `mid_commit::tests` (vectors shared with Dart, `test/mid1_vectors.json`), `crypto_handler::s300_sig_tests`, `e15_sec300_tests`, `file_commit::tests::a_card_under_another_authors_m1_id_is_refused`; harness `s300_a_live_squat_is_refused_and_never_shown`, `s300_an_l2_refusal_emits_nothing`, `s300_a_backfilled_copy_of_a_held_legacy_id_is_refused_whole_in_a_channel`, `a_squat_landed_first_heals_to_the_real_post_by_sync`, `a_squat_landed_first_heals_in_a_dm_too`, `s300_live_refuses_a_new_legacy_id_once_interop_ends`, `s300_a_pushed_squat_is_refused`, `s300_a_peeked_squat_is_never_shown`, `s300_a_dm_under_a_channel_id_is_refused`, `s300_old_app_interop_both_ways`, `s300_a_file_card_under_another_authors_id_is_refused_and_the_vault_relink_lands`; Dart `test/sec300_message_id_test.dart`.
+
 ### HOL-SEC-301: A WebP of many EXIF chunks made the metadata strip run for hours
 
 **Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.14.3 (d2cd7ae4). **Affected:** every release with the send-side metadata strip, through 0.14.2.
@@ -4389,13 +4981,28 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `media_strip::tests::a_samsung_sef_box_becomes_padding`, `a_samsung_photo_and_its_clip_lose_their_sef_box`; harness `fms309_a_samsung_video_sent_on_leaves_without_its_sef_box`.
 
+### HOL-SEC-310: A HEIF image sequence's item list was freed and its Exif left behind
+
+**Severity:** Info (Impact L, Exploitability L). **Class:** P. **Fixed in:** 0.15.0 (c55908c1). **Affected:** 0.12.0 through 0.14.4.
+
+**Impact.** The Exif block, GPS included, and the XMP packet of a HEIF image sequence reached every recipient. No camera puts an item list inside a movie or a motion photo's clip, so the file has to be built that way, or be a HEIF sequence sent under a video's name.
+
+**Description.** The video strip, which also walks a HEIF's movie (HOL-SEC-307) and a motion photo's clip (HOL-SEC-308), turns `meta` and `udta` boxes into padding. A HEIF image sequence keeps its Exif and XMP as items. A `meta` box lists them and says where their bytes are, mostly in `mdat`, outside the box. Padding the box removed the list and left the bytes. Beside it, an `mpvd` clip inside a clip or at the top of a file sent as a video was never walked, `meco` boxes were never walked or freed, and only a HEIF's first item list was cleaned.
+
+**Fix.** Before the walk frees a `udta`, `meta` or `meco` box at any level it reaches, it zeroes the Exif and XMP items that box names, wherever their bytes lie, and charges them to the file's one budget. The file is refused when the walk cannot vouch for what it read: an item list it did not read or that does not parse, a second item list or location table, a second top-level `meta` in a HEIF, or an Exif or XMP item no location table places. An `mpvd` box inside a movie becomes padding. After the strip, a HEIF that still holds the start of an Exif block or an XMP packet outside its item list's own entries is refused, and the XMP marks now include the two namespaces every packet declares. Two libheif fuzzing files that were sent with their marks are now refused, and 13 image sequences from the Nokia and libheif sets that were refused are now cleaned.
+
+**Residual.** A video that is not a HEIF and keeps Exif or XMP where no walk reaches still sends it: an `xml ` box, or a `meta` deeper than a track's media box or inside a box the walk does not know. The leftover check runs on HEIF files only, since a chance match in a video's compressed data would refuse a real one.
+
+**Test.** `media_strip::tests::the_items_a_freed_meta_names_lose_their_bytes`, `a_udta_ending_in_quicktimes_terminator_loses_its_items`, `an_item_list_the_walk_cannot_read_refuses_the_file`, `a_second_item_table_refuses_the_file`, `an_xmp_item_named_by_an_early_entry_loses_its_bytes`, `an_item_without_a_location_refuses_the_file`, `xmp_under_any_prefixes_refuses_a_heif_or_a_raw`, `a_clip_inside_a_movie_becomes_padding`, `exif_or_xmp_the_heif_walk_does_not_reach_refuses_the_file`, `many_item_lists_cost_what_the_file_holds`, `a_forwarded_sequence_loses_its_movies_items`; harness `fms310_a_sequence_sent_on_leaves_without_its_movies_items`, `strip_answers_as_0_14_did`.
+
 ## 6. Accepted risks and open items
 
 ### 6.1 Accepted risks
 
 What Hollow knowingly does not defend against, with the reason and a review date, is kept
-in `audit/accepted_risks.md`. Its open rows at the 0.14.4 release, unchanged since 0.14, follow, then the entries
-closed since they were first accepted.
+in `audit/accepted_risks.md`. Its rows at the 0.15.0 release follow, then the entries closed since they were first
+accepted. Since 0.14.4, AR-41 is resolved, and the relay no longer leaves AR-38's window open to a removed device
+(HOL-SEC-210). The other rows are as at 0.14.
 
 #### AR-01
 
@@ -4659,7 +5266,7 @@ closed since they were first accepted.
 
 #### AR-38
 
-**Risk.** 0.13 clients on a 0.14 relay lose servers whose join lock a 0.14 device moved (t14-lock, design DEVICE_PROOF §12 "Deploy order"). The first lock link carrying a device proof (`dev`) makes the `JoinLock` op unreadable to a 0.13 build, so every 0.13 member of that server, not only its mods, holds no newer door: it loses the D1 room view (roster, presence, broadcasts, rings) and answers no joins there; a 0.13 mod also cannot open a device-keyed grant and loses the change key. Until that first `dev` link, 0.13 links still extend a 0.13 chain, so a removed device holding a 0.13 tip's change key can extend it without a proof until a 0.14 device's move lands (a 0.14 remover moves ahead of its removal, and its removal's due moves again once the leaf is out). (N12b, a remover's move ahead of a second removal within `REMOVAL_GAP` being skipped, closed in 0.14, track t14-r2: the move ahead of a removal never waits for the gap.)
+**Risk.** 0.13 clients on a 0.14 relay lose servers whose join lock a 0.14 device moved (t14-lock, design DEVICE_PROOF §12 "Deploy order"). The first lock link carrying a device proof (`dev`) makes the `JoinLock` op unreadable to a 0.13 build, so every 0.13 member of that server, not only its mods, holds no newer door: it loses the D1 room view (roster, presence, broadcasts, rings) and answers no joins there; a 0.13 mod also cannot open a device-keyed grant and loses the change key. Until that first `dev` link, 0.13 links still extended a 0.13 chain, so a removed device holding a 0.13 tip's change key could extend it without a proof until a 0.14 device's move landed; since 0.15 the relay takes no new link without a counted device's proof (HOL-SEC-210), and the 0.15 relay refuses 0.13 apps. (N12b, a remover's move ahead of a second removal within `REMOVAL_GAP` being skipped, closed in 0.14, track t14-r2: the move ahead of a removal never waits for the gap.)
 
 **Decision.** Accepted 2026-11-02
 
@@ -4705,7 +5312,7 @@ closed since they were first accepted.
 
 **Decision.** Accepted for 0.14 (2026-11-07)
 
-**Reason.** Both need a spare ask the identity signed itself: only its own devices mint asks, and a leave is stamped past the ask that admitted it (`witness_own_ask`). So (1) needs a re-ask minted during a clock lead and kept unused, plus a second leave from a device whose clock is behind that lead, and the outcome is the identity a member again on an ask it signed, never someone else admitted. (2) re-admits only someone who asked to join, until a moderator removes them again; a ban is not undone (`admission_allowed` refuses a banned target). The full fix signs the named leave into `JoinAsk` and has `admission_allowed` refuse an ask whose named leave is not the member's own at the op's point, a wire and fold change.
+**Reason.** Both need a spare ask the identity signed itself: only its own devices mint asks, and a leave is stamped past the ask that admitted it (`witness_own_ask`). So (1) needs a re-ask minted during a clock lead and kept unused, plus a second leave from a device whose clock is behind that lead, and the outcome is the identity a member again on an ask it signed, never someone else admitted. (2) re-admits only someone who asked to join, until a moderator removes them again; a ban is not undone (`admission_refusal` refuses a banned target). The full fix signs the named leave into `JoinAsk` and has `admission_refusal` refuse an ask whose named leave is not the member's own at the op's point, a wire and fold change.
 
 **Next review.** When `JoinAsk` next changes on the wire, or 2027-02-01.
 
@@ -4758,7 +5365,7 @@ These risks were accepted at first and fixed since. They stay in the register fo
 
 ### 6.2 Open items
 
-These are known and not fixed at the 0.14.4 release. None is a finding. Each is a hardening
+These are known and not fixed at the 0.15.0 release. None is a finding. Each is a hardening
 step, or a residual already stated in a finding or an accepted risk.
 
 - **Media.** Forwarding voice along a large channel's gossip tree ships off, so a voice
@@ -4785,12 +5392,13 @@ step, or a residual already stated in a finding or an accepted risk.
   leaves coturn unlocked until `check-host.sh` flags it. HOL-SEC-187's signed proof ran on
   macOS 26; macOS 12 and 13, which 0.14 still supports, have no signed run.
 - **From the patch releases.** A spare of a first join's ask made before a kick can still
-  re-open a membership when a member writes the admission; the fold change that closes it
-  waits for 0.15, when 0.14.0 replicas no longer share servers (HOL-SEC-207). New servers
-  should get a founding nonce that also commits to the founding clock and name
-  (HOL-SEC-222). The metadata strip leaves GPS in dashcam subtitle tracks and media data,
-  and Matroska chapter titles (HOL-SEC-306). A forwarder-only relay behind NAT confirms a
-  new address by hand (HOL-SEC-214).
+  re-open a membership when a member writes the admission. 0.15 keeps the kick with the
+  kicked device, so its rejoin is stamped past the kick, but the fold change that closes
+  the rest waits for the release that drops 0.14.x, since 0.15 still shares servers with
+  0.14 replicas (HOL-SEC-207). New servers should get a founding nonce that also commits
+  to the founding clock and name (HOL-SEC-222). The metadata strip leaves GPS in dashcam
+  subtitle tracks and media data, and Matroska chapter titles (HOL-SEC-306). A
+  forwarder-only relay behind NAT confirms a new address by hand (HOL-SEC-214).
 - **From 0.14.4.** A removal statement carries no time, so a member that opens no hold for
   the owner's lost device admits on the old invite key until the settling, which then drops
   whom it admitted (HOL-SEC-235); a signed removal time would close it. Linux keeps a
@@ -4799,6 +5407,25 @@ step, or a residual already stated in a finding or an accepted risk.
   updates, a member on 0.14.3 or older still admits a withdrawn parked ask and applies a
   dead label assignment (HOL-SEC-271, 275). On a relay without TURN, people who are not
   friends connect only when both allow direct connections (HOL-SEC-237).
+- **From 0.15.0.** Until every member updates, a 0.14.x replica still serves a removed
+  device's posts dated before a server's first checkpoint (HOL-SEC-279), shows pins over
+  the cap (HOL-SEC-258) and keeps the server state 0.15 refuses (HOL-SEC-260 to 266). A
+  member whose owner runs 0.14.x stays restoring, and its leave never resolves
+  (HOL-SEC-286). Until the 0.16 relay floor, only the answering member judges the pace of
+  new identities and the cap on a member's spans, so a modified or 0.14.x client can admit
+  past both; removed channel ids, grant registers and label ids count against lifetime
+  caps until 0.16 compacts them (HOL-SEC-260, 263, 264). A change to a channel post dated
+  more than 30 days back is never compared (HOL-SEC-245), and a sync page whose single
+  millisecond outweighs the page budget still stalls (HOL-SEC-240). A reaction signature
+  names no conversation, so a friend who is also a co-member can copy our channel reaction
+  onto a direct message with the same id, for display only (HOL-SEC-247). Message ids from
+  before 0.15 can still be taken over through sync on a device that lacked the real post
+  (HOL-SEC-300). Sixty-four or more online puppet devices can take every ask slot of an
+  owner's restore (HOL-SEC-288). A 0.14 responder can still take a leader's KeyPackage
+  within the window our probe opens (HOL-SEC-209). The metadata strip still leaves
+  metadata in audio outside ISO movies, MPEG-TS and AVCHD, WMV, FLV, JPEG 2000 and photos
+  inside an SVG (HOL-SEC-283), and a movie whose place box name or location key is itself
+  damaged keeps the place (HOL-SEC-287).
 - **Assurance.** An external audit, a formal model of at least one protocol, and property
   tests for the Dart link parsers.
 
@@ -5546,6 +6173,26 @@ the full Rust suite, and a fleet run where it changed behaviour.
 | Issue wave (#174) | Access labels after a delete | HOL-SEC-275 | R-CH-25 |
 | Metadata strip coverage | File types the strip never listed | HOL-SEC-277, 278 | R-AR-11 |
 
+#### 0.15.0 (2026-11-20 to 2026-12-10)
+
+Each track went through a design review where it changed a protocol, a hostile code review
+and one fix round, its targeted tests and the full Rust suite, and a fleet run where it
+changed behaviour.
+
+| Work | Examined | Found | Source |
+|---|---|---|---|
+| History sync | Page size, rows with no id, signatures on held copies, backfill from removed keys, changes missed live, what a sync page costs | HOL-SEC-240 to 243, 245, 246, 255, 257, 259 | R-RB-06, R-CH-04, R-CH-12, R-CH-15, R-CH-17, R-CH-20, R-E2-04 |
+| DM catch-up | Changes to direct messages missed live, reaction removals, file cards, message ids | HOL-SEC-247, 250 to 253 | R-CH-20, R-CH-21 |
+| Local media server | What the loopback server serves, Keep & Seed paths | HOL-SEC-254, 256 | R-E2-07 |
+| Server state growth | Every part of server state a member can grow | HOL-SEC-258, 260 to 266 | R-CR-01, R-CR-03, R-CR-06, R-CR-19 to R-CR-34, R-CH-25 |
+| Retire windows (AR-41) | A server's first checkpoint, a late retire | HOL-SEC-279, 280 | R-CH-12 |
+| MLS leaders and forks | KeyPackage requests to a leader, the commit cache | HOL-SEC-209, 281 | R-E2-11, R-E2-12, R-E2-16 |
+| Relay | Join-lock links without a device proof | HOL-SEC-210 | R-RS-06 |
+| Relay pacing | The client pacer against the relay's charge | HOL-SEC-282, 284 | R-RS-27 |
+| Joins and the owner's restore | The 18+ answer to a joining phone, a dropped member's standing, the restore's witness check | HOL-SEC-285, 286, 288 | R-CH-13, R-CR-12, R-CR-19, R-CR-35 |
+| Message ids | Who a message id names | HOL-SEC-300 | R-CH-22, R-CH-26, R-AR-08 |
+| Metadata strip | Unlisted names, damaged sound movies, unknown JPEG blocks, HEIF image sequences | HOL-SEC-283, 287, 289, 310 | R-AR-11, R-RB-04 |
+
 #### Exit criteria against the record
 
 | Criterion (PLAN section 6) | State in the record |
@@ -5616,7 +6263,9 @@ the full Rust suite, and a fleet run where it changed behaviour.
 | 2026-11-21 to 11-24 | 0.14.3 | HOL-SEC-215 to 232, 267 to 269, 301 to 309; released 11-24 |
 | 2026-11-25 | The 0.14.3 edition | every number listed in section 4, reserved ones without detail |
 | 2026-11-25 to 2026-12-05 | 0.14.4 | HOL-SEC-233 to 239, 270 to 278; released 2026-12-05 |
-| 2026-12-04 | This edition | the 0.14.4 findings added |
+| 2026-12-04 | The 0.14.4 edition | the 0.14.4 findings added |
+| 2026-11-20 to 2026-12-10 | 0.15.0 | HOL-SEC-209, 210, 240 to 243, 245 to 247, 250 to 266, 279 to 289, 300, 310; released 2026-12-10 |
+| 2026-12-10 | This edition | the 0.15.0 findings added; no number reserved |
 
 ### Appendix B: Whitepaper claims check
 

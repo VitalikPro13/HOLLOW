@@ -244,22 +244,58 @@ fn invite_reset_outranks_the_pace_at_the_answerer() {
     );
 }
 
-/// The link gate answers first even on a server that never set a key, where the fold's
-/// own list finds no stale link and would meet only the pace (DESIGN M104).
+/// The order a joiner over the pace is answered in: a reset link, a paused key (`Later`),
+/// a ban, a withdrawal, then the pace. One asker meets the gates added from the bottom
+/// up and is told the highest each time; the fold's own list, which the answerer reads
+/// last, names a ban before a withdrawal before the pace too. The link gate answers first
+/// even on a server that never set a key, where the fold's own list finds no stale link
+/// and would meet only the pace (DESIGN M104).
 #[test]
 fn the_answer_order_is_reset_later_ban_withdrawn_then_the_pace() {
-    let (mut s, owner) = owned_state("s1", "Keyless", 1);
-    let op = s.create_op(CrdtPayload::ServerSettingChanged { key: limits::FRESH_MEMBER_PACE_KEY.into(), value: "1".into() });
-    s.apply_op(&op).unwrap();
-    let wall = crate::crdt::hlc::wall_clock_ms();
-    admit(&mut s, &owner, &joiner(0).0, wall - 1000);
-    assert!(s.join_public_text().is_none(), "precondition: no key was ever set");
-    let (j, _) = joiner(1);
-    let named = JoinAsk::sign_for_invite("s1", wall as i64, &key_text(9), &j).unwrap();
-    let keyless = JoinAsk::sign("s1", wall as i64, &j);
     let refused = |reason: &str| Verdict::Refuse { reason: reason.into(), settles: true };
-    assert_eq!(verdict_of(&s, &j, &named), refused(join_verdict::INVITE_RESET), "a key the server never set");
-    assert_eq!(verdict_of(&s, &j, &keyless), refused(crate::node::sync_handler::INVITE_OUTDATED), "an ask naming no key");
+    let wall = crate::crdt::hlc::wall_clock_ms();
+    let (j, j_id) = joiner(1);
+    {
+        let (mut s, owner) = owned_state("s1", "Keyless", 1);
+        let op = s.create_op(CrdtPayload::ServerSettingChanged { key: limits::FRESH_MEMBER_PACE_KEY.into(), value: "1".into() });
+        s.apply_op(&op).unwrap();
+        admit(&mut s, &owner, &joiner(0).0, wall - 1000);
+        assert!(s.join_public_text().is_none(), "precondition: no key was ever set");
+        let named = JoinAsk::sign_for_invite("s1", wall as i64, &key_text(9), &j).unwrap();
+        let keyless = JoinAsk::sign("s1", wall as i64, &j);
+        assert_eq!(verdict_of(&s, &j, &named), refused(join_verdict::INVITE_RESET), "a key the server never set");
+        assert_eq!(verdict_of(&s, &j, &keyless), refused(crate::node::sync_handler::INVITE_OUTDATED), "an ask naming no key");
+    }
+
+    let (mut s, owner) = server(1);
+    admit(&mut s, &owner, &joiner(0).0, wall - 1000);
+    let at = wall as i64 - 500;
+    let ask = JoinAsk::sign_for_invite("s1", at, &key_text(9), &j).unwrap();
+    let listed = |s: &ServerState| {
+        let payload = CrdtPayload::MemberAdded { peer_id: j.peer_id(), display_name: "j".into(), follow: None, ask: Some(ask.clone()) };
+        answered(s, &s.admission_probe(payload).unwrap())
+    };
+    assert_eq!(verdict_of(&s, &j, &ask), Verdict::Wait, "the pace alone");
+    assert_eq!(listed(&s), Some(AdmissionRefusal::Pace), "precondition: the fold's list meets the pace");
+    let withdrawal = JoinWithdrawal::sign("s1", at, &key_text(9), &j).unwrap();
+    let op = s.create_op(CrdtPayload::JoinWithdrawn { joiner: j_id.clone(), withdrawal: Box::new(withdrawal) });
+    let _ = s.apply_op(&op);
+    assert_eq!(verdict_of(&s, &j, &ask), refused(crate::node::sync_handler::JOIN_WITHDRAWN), "a withdrawal before the pace");
+    assert_eq!(listed(&s), Some(AdmissionRefusal::Withdrawn), "the fold's list: a withdrawal before the pace");
+    let op = s.create_op(CrdtPayload::MemberBanned { peer_id: j_id, seen: None });
+    s.apply_op(&op).unwrap();
+    assert_eq!(verdict_of(&s, &j, &ask), refused("banned"), "a ban before the withdrawal");
+    assert_eq!(listed(&s), Some(AdmissionRefusal::Banned), "the fold's list: a ban before the withdrawal");
+    let cut = s.join_secret.as_ref().unwrap().hlc().physical_ms;
+    s.cut = true;
+    let mut view = crate::crdt::authority::AuthorityView::judging();
+    let auth = crate::identity::roster::Authority { cut_ms: Some(cut as i64), ..Default::default() };
+    view.insert(owner, crate::crdt::authority::ViewEntry { key: Some("k".into()), auth: Some(auth) });
+    s.authority = std::sync::Arc::new(view);
+    assert!(s.join_key_waits(), "precondition: the key was set at the owner's cut");
+    assert_eq!(verdict_of(&s, &j, &ask), Verdict::Later, "a paused key before the ban");
+    let stale = JoinAsk::sign_for_invite("s1", at, &key_text(10), &j).unwrap();
+    assert_eq!(verdict_of(&s, &j, &stale), refused(join_verdict::INVITE_RESET), "a reset link before the paused key");
 }
 
 /// HOL-SEC-235 before the pace: a key set at the owner's cut leaves a newcomer Later,
@@ -377,4 +413,44 @@ fn past_the_span_cap_a_member_steps_aside_for_staff_online() {
     let call = judge(&[moder_id.as_str()]);
     assert!(join_verdict::may_keep(&call, "s1", &churn_id, false, false, Some(&ask)), "stepping aside keeps the ask for the admission to come");
     let _ = (member, other, moder);
+}
+
+// b-planned015
+/// HOL-SEC-264, session A's condition 3: over the pace, the owner's own devices (a
+/// sibling, or the owner's identity asking through another member) and a returning
+/// member are answered as always, never left waiting; only a brand-new identity waits.
+/// Each is judged as a non-member, so the owner's record, not membership, exempts it.
+#[test]
+fn an_owner_reentry_and_a_rejoin_are_never_charged() {
+    let (mut s, owner) = server(1);
+    let wall = crate::crdt::hlc::wall_clock_ms();
+    let (back, back_id) = joiner(0);
+    admit(&mut s, &owner, &back, wall - 2 * DAY);
+    leave(&mut s, &back_id, wall - DAY);
+    admit(&mut s, &owner, &joiner(1).0, wall - 1000);
+    let (member_kp, member_id) = joiner(2);
+    admit(&mut s, &owner, &member_kp, wall - 900);
+    let (fresh, _) = joiner(3);
+    let ask_of = |who: &NativeKeypair| JoinAsk::sign_for_invite("s1", wall as i64, &key_text(9), who).unwrap();
+    assert_eq!(verdict_of(&s, &fresh, &ask_of(&fresh)), Verdict::Wait, "precondition: the day's room is taken");
+
+    let owner_kp = crate::crdt::testkeys::keys(1).0;
+    assert_eq!(owner_kp.peer_id(), owner, "precondition: the owner's own key");
+    let owner_ask = ask_of(&owner_kp);
+    let by = |answerer: &str, is_sibling: bool| {
+        join_verdict::verdict(&s, &owner, is_sibling, false, Some(&owner_ask), false, None, false, answerer, |_| false)
+    };
+    assert_eq!(by(&owner, true), Verdict::Admit, "an owner device asking a sibling");
+    assert_eq!(by(&member_id, false), Verdict::Admit, "an owner device asking a member");
+    let probe = s
+        .admission_probe(CrdtPayload::MemberAdded { peer_id: owner.clone(), display_name: "o".into(), follow: None, ask: Some(owner_ask) })
+        .unwrap();
+    assert_eq!(answered(&s, &probe), None, "the owner's own admission is never paced");
+
+    let rejoin = ask_of(&back);
+    assert_eq!(verdict_of(&s, &back, &rejoin), Verdict::Admit, "a rejoin waits for nobody's room");
+    let probe = s
+        .admission_probe(CrdtPayload::MemberAdded { peer_id: back_id, display_name: "b".into(), follow: None, ask: Some(rejoin) })
+        .unwrap();
+    assert_eq!(answered(&s, &probe), None, "a rejoin's admission is never paced");
 }

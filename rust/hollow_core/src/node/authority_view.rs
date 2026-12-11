@@ -208,6 +208,10 @@ pub(crate) struct ViewDirty {
     /// The store's own path, the key `note_saved` files under (resolved once).
     key: Option<String>,
     last_rebuild: HashMap<String, std::time::Instant>,
+    /// Servers outside a recovery whose owner's saved roster stops counting a device, by
+    /// when first seen: due without the gap, oldest first. The owner's new entry goes in
+    /// only on the tick that rebuilds the server (HOL-SEC-234).
+    cut: HashMap<String, std::time::Instant>,
 }
 
 /// At most one view-triggered rebuild per server per this long (section 14).
@@ -226,7 +230,8 @@ impl ViewDirty {
 
     /// Judge again every master whose roster was saved, in every state whose view holds
     /// it, and return the servers to rebuild now (each at most once per `REBUILD_GAP`, at
-    /// most `REBUILDS_PER_TICK` of them).
+    /// most `REBUILDS_PER_TICK` of them). One whose owner's roster stops counting a device
+    /// skips the gap and goes first, the longest waiting first.
     pub(crate) fn due(&mut self, states: &mut HashMap<String, ServerState>, db_path: &str, db_passphrase: &str) -> Vec<String> {
         if rebuilds_held_for_test(db_path) {
             return Vec::new();
@@ -235,9 +240,25 @@ impl ViewDirty {
             self.key = MessageStore::lease(db_path, db_passphrase).ok().and_then(|s| s.db_path());
         }
         let saved = self.key.as_deref().map(take_saved).unwrap_or_default();
+        let now = std::time::Instant::now();
+        self.cut.retain(|s, _| states.contains_key(s));
         for (server, state) in states.iter_mut() {
             let mut changed = false;
+            let owner = state.anchor_owner();
             for master in &saved {
+                // HOL-SEC-234: the rebuild after an owner's cut opens our recovery hold,
+                // which no secret set meanwhile may outrun. Until it runs the server keeps
+                // judging by the old view, where what the new one would count parks. The
+                // owner's only: a member could cycle its own devices to force rebuilds.
+                if owner.as_deref() == Some(master.as_str()) && !state.in_recovery() {
+                    if self.cut.contains_key(server) {
+                        continue;
+                    }
+                    if owner_cut(state, master) {
+                        self.cut.insert(server.clone(), now);
+                        continue;
+                    }
+                }
                 changed |= state.refresh_view_of(master);
             }
             // A retire past its author's rebuild budget waits for this rebuild (section 14).
@@ -245,21 +266,40 @@ impl ViewDirty {
                 self.servers.insert(server.clone());
             }
         }
-        let now = std::time::Instant::now();
-        let due: Vec<String> = self
-            .servers
-            .iter()
-            .filter(|s| self.last_rebuild.get(*s).is_none_or(|at| now.duration_since(*at) >= REBUILD_GAP))
+        let gap_over = |s: &String| self.last_rebuild.get(s).is_none_or(|at| now.duration_since(*at) >= REBUILD_GAP);
+        let mut cut: Vec<(std::time::Instant, &String)> = self.cut.iter().map(|(s, at)| (*at, s)).collect();
+        cut.sort();
+        let due: Vec<String> = cut
+            .into_iter()
+            .map(|(_, s)| s)
+            .chain(self.servers.iter().filter(|s| !self.cut.contains_key(*s) && gap_over(s)))
             .take(REBUILDS_PER_TICK)
             .cloned()
             .collect();
         for s in &due {
+            if self.cut.remove(s).is_some()
+                && let Some(state) = states.get_mut(s)
+                && let Some(owner) = state.anchor_owner()
+            {
+                state.refresh_view_of(&owner);
+            }
             self.servers.remove(s);
             self.last_rebuild.insert(s.clone(), now);
         }
         self.last_rebuild.retain(|_, at| now.duration_since(*at) < REBUILD_GAP);
         due
     }
+}
+
+/// Whether `owner`'s roster as saved stops counting a device `state`'s view counts.
+fn owner_cut(state: &ServerState, owner: &str) -> bool {
+    let counted = |e: Option<&ViewEntry>| e.and_then(|e| e.auth.as_ref()).map(|a| a.counted.clone()).unwrap_or_default();
+    let before = counted(state.authority.entry(owner));
+    let Some(source) = state.view_source.clone() else { return false };
+    if before.is_empty() {
+        return false;
+    }
+    (source.0)(state, owner).is_some_and(|new| !before.is_subset(&counted(Some(&new))))
 }
 
 #[cfg(test)]
@@ -511,6 +551,201 @@ mod tests {
         states.get_mut("a").unwrap().hold_retire_for_test();
         assert_eq!(dirty.due(&mut states, &db, &pass), vec!["a".to_string()], "the held retire's server rebuilds");
         assert!(dirty.due(&mut states, &db, &pass).is_empty(), "once per gap, however often it is marked");
+    }
+
+    /// HOL-SEC-234: a save that stops the view counting an owner device rebuilds on this
+    /// tick even inside the gap, since that rebuild opens the member's recovery hold and,
+    /// until it does, a key the restoring install sets reaches members the hold withholds
+    /// it from (and the member's cut, HOL-SEC-235, falls after that key). Any other
+    /// change, the owner's new device or a co-member's, still waits out the gap.
+    #[test]
+    fn sec234c_an_owner_device_cut_rebuilds_inside_the_gap() {
+        use crate::identity::roster::{sign_consent, sign_removal, sign_vouch};
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("view.db").to_str().unwrap().to_string();
+        let pass = "ab".repeat(32);
+        MessageStore::migrate_auto_vacuum_once(&db, &pass).unwrap();
+        let store = MessageStore::open(&db, &pass).unwrap();
+        let (owner, o_id, _) = keys(61);
+        let (phone, _, _) = keys(63);
+        let (laptop, laptop_id, _) = keys(64);
+        let (tablet, tablet_id, _) = keys(65);
+        let (member, m_id, _) = keys(66);
+        let (local_master, local_device) = (keys(68).1, keys(69).1);
+        let mut s = ServerState::skeleton("a".into());
+        s.owner_pin = Some(o_id.clone());
+        let mut v = AuthorityView::judging();
+        v.insert(o_id.clone(), ViewEntry::default());
+        v.insert(m_id.clone(), ViewEntry::default());
+        s.authority = Arc::new(v);
+        install(&mut s, &db, &pass);
+        let mut states: HashMap<String, ServerState> = [("a".to_string(), s)].into_iter().collect();
+        let mut dirty = ViewDirty::default();
+        let merge = |r: &Roster| super::super::roster_book::merge_for_test(&store, r, &local_master, &local_device);
+        let counts = |states: &HashMap<String, ServerState>, d: &str| states["a"].authority.counts(&o_id, d);
+
+        let (m_phone, m_laptop) = (keys(67).0, keys(70).0);
+        let m_laptop_id = m_laptop.peer_id();
+        let mut roster = rooted(&owner, &keys(62).0, &[&phone, &laptop]);
+        let mut theirs = rooted(&member, &keys(71).0, &[&m_phone, &m_laptop]);
+        merge(&roster);
+        merge(&theirs);
+        assert_eq!(dirty.due(&mut states, &db, &pass), vec!["a".to_string()], "precondition: the rosters rebuild");
+        assert!(counts(&states, &laptop_id) && states["a"].authority.counts(&m_id, &m_laptop_id), "precondition: both laptops count");
+
+        let m_base = theirs.base();
+        theirs.add_removal(sign_removal(&m_phone, &m_id, &m_base, &m_laptop_id, &[]));
+        merge(&theirs);
+        assert!(dirty.due(&mut states, &db, &pass).is_empty(), "control: a co-member's device cut waits out the gap");
+        assert!(!states["a"].authority.counts(&m_id, &m_laptop_id), "control: the view dropped the co-member's laptop");
+        let base = roster.base();
+        roster.add_vouch(sign_vouch(&phone, &o_id, &base, &tablet_id));
+        roster.add_consent(sign_consent(&tablet, &o_id));
+        merge(&roster);
+        assert!(dirty.due(&mut states, &db, &pass).is_empty(), "control: an owner device added waits out the gap");
+        assert!(counts(&states, &tablet_id), "control: the view took the new device");
+
+        roster.add_removal(sign_removal(&phone, &o_id, &base, &laptop_id, &[]));
+        merge(&roster);
+        assert_eq!(dirty.due(&mut states, &db, &pass), vec!["a".to_string()], "an owner device cut waited out the gap");
+        assert!(!counts(&states, &laptop_id), "the view dropped the laptop");
+        assert!(dirty.due(&mut states, &db, &pass).is_empty(), "the cut rebuilt once");
+    }
+
+    fn review_db() -> (crate::test_tmp::TestDir, String, String, MessageStore) {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("view.db").to_str().unwrap().to_string();
+        let pass = "ab".repeat(32);
+        MessageStore::migrate_auto_vacuum_once(&db, &pass).unwrap();
+        let store = MessageStore::open(&db, &pass).unwrap();
+        (tmp, db, pass, store)
+    }
+
+    fn review_owned(sid: &str, owner: &str, db: &str, pass: &str) -> ServerState {
+        let mut s = ServerState::skeleton(sid.into());
+        s.owner_pin = Some(owner.to_string());
+        let mut v = AuthorityView::judging();
+        v.insert(owner.to_string(), ViewEntry::default());
+        s.authority = Arc::new(v);
+        install(&mut s, db, pass);
+        s
+    }
+
+    /// HOL-SEC-234 (review): one owner's cut over more servers than a tick rebuilds: a
+    /// server takes the owner's new entry only on the tick that rebuilds it (and opens its
+    /// hold), so none judges live ingest by the cut view unheld.
+    #[test]
+    fn sec234c_a_cut_over_more_servers_than_a_tick_installs_only_with_the_rebuild() {
+        use crate::identity::roster::sign_removal;
+        let (_tmp, db, pass, store) = review_db();
+        let (owner, o_id, _) = keys(81);
+        let (phone, _, _) = keys(83);
+        let (laptop, laptop_id, _) = keys(84);
+        let (local_master, local_device) = (keys(88).1, keys(89).1);
+        let sids: Vec<String> = (0..6).map(|i| format!("s{i}")).collect();
+        let mut states: HashMap<String, ServerState> = sids.iter().map(|sid| (sid.clone(), review_owned(sid, &o_id, &db, &pass))).collect();
+        let mut dirty = ViewDirty::default();
+        let mut roster = rooted(&owner, &keys(82).0, &[&phone, &laptop]);
+        super::super::roster_book::merge_for_test(&store, &roster, &local_master, &local_device);
+        let mut first = Vec::new();
+        for _ in 0..3 {
+            first.extend(dirty.due(&mut states, &db, &pass));
+            std::thread::sleep(REBUILD_GAP);
+        }
+        assert_eq!(first.len(), 6, "precondition: every server took the roster");
+        let base = roster.base();
+        roster.add_removal(sign_removal(&phone, &o_id, &base, &laptop_id, &[]));
+        super::super::roster_book::merge_for_test(&store, &roster, &local_master, &local_device);
+        let due = dirty.due(&mut states, &db, &pass);
+        let unrebuilt: Vec<&String> = sids.iter().filter(|s| !due.contains(s)).collect();
+        let cut_view_unrebuilt: Vec<&&String> = unrebuilt.iter().filter(|s| !states[s.as_str()].authority.counts(&o_id, &laptop_id)).collect();
+        assert!(cut_view_unrebuilt.is_empty(), "servers whose view already stopped counting the owner's laptop but did not rebuild this tick: {cut_view_unrebuilt:?} (due {due:?})");
+    }
+
+    /// HOL-SEC-234 (review): an owner who cuts a device in every save never keeps another
+    /// owner's cut server waiting: cut servers go oldest first, not by server id.
+    #[test]
+    fn sec234c_an_owner_cutting_every_tick_never_starves_another_owners_cut() {
+        use crate::identity::roster::{sign_consent, sign_removal, sign_vouch};
+        let (_tmp, db, pass, store) = review_db();
+        let (bad, bad_id, _) = keys(91);
+        let (bad_phone, _, _) = keys(93);
+        let (good, good_id, _) = keys(94);
+        let (good_phone, _, _) = keys(96);
+        let (good_laptop, good_laptop_id, _) = keys(97);
+        let (local_master, local_device) = (keys(98).1, keys(99).1);
+        let mut states: HashMap<String, ServerState> = (0..REBUILDS_PER_TICK).map(|i| format!("0{i}")).map(|sid| { let s = review_owned(&sid, &bad_id, &db, &pass); (sid, s) }).collect();
+        states.insert("zz".into(), review_owned("zz", &good_id, &db, &pass));
+        let mut dirty = ViewDirty::default();
+        let extra0 = keys(110).0;
+        let mut bad_roster = rooted(&bad, &keys(92).0, &[&bad_phone, &extra0]);
+        let mut good_roster = rooted(&good, &keys(95).0, &[&good_phone, &good_laptop]);
+        super::super::roster_book::merge_for_test(&store, &bad_roster, &local_master, &local_device);
+        super::super::roster_book::merge_for_test(&store, &good_roster, &local_master, &local_device);
+        for _ in 0..3 {
+            let _ = dirty.due(&mut states, &db, &pass);
+            std::thread::sleep(REBUILD_GAP);
+        }
+        // The good owner's laptop is cut: its server should rebuild on the next tick.
+        let gbase = good_roster.base();
+        good_roster.add_removal(sign_removal(&good_phone, &good_id, &gbase, &good_laptop_id, &[]));
+        super::super::roster_book::merge_for_test(&store, &good_roster, &local_master, &local_device);
+        // Every tick the bad owner vouches a fresh device and removes the previous one.
+        let mut prev = Some(extra0);
+        let mut good_rebuilt = false;
+        for i in 0..8u8 {
+            let next = keys(100 + i).0;
+            let base = bad_roster.base();
+            bad_roster.add_vouch(sign_vouch(&bad_phone, &bad_id, &base, &next.peer_id()));
+            bad_roster.add_consent(sign_consent(&next, &bad_id));
+            if let Some(p) = prev.take() {
+                bad_roster.add_removal(sign_removal(&bad_phone, &bad_id, &base, &p.peer_id(), &[]));
+            }
+            prev = Some(next);
+            super::super::roster_book::merge_for_test(&store, &bad_roster, &local_master, &local_device);
+            let due = dirty.due(&mut states, &db, &pass);
+            good_rebuilt |= due.iter().any(|s| s == "zz");
+        }
+        assert!(!states["zz"].authority.counts(&good_id, &good_laptop_id), "precondition: zz's view dropped the laptop");
+        assert!(good_rebuilt, "the good owner's cut server never rebuilt across 8 ticks while another owner cut every tick");
+    }
+
+    /// HOL-SEC-234: a server already in recovery takes a further owner cut at once and
+    /// rebuilds within the gap like any change: the open hold judges secrets by the live
+    /// view, so the cut skips no queue.
+    #[test]
+    fn sec234c_an_owner_cut_inside_an_open_hold_waits_out_the_gap() {
+        use crate::identity::roster::sign_removal;
+        let (_tmp, db, pass, store) = review_db();
+        let (owner, o_id, _) = keys(121);
+        let (phone, _, _) = keys(123);
+        let (laptop, laptop_id, _) = keys(124);
+        let (local_master, local_device) = (keys(128).1, keys(129).1);
+        let mut s = review_owned("h", &o_id, &db, &pass);
+        s.recovery = Some(Arc::new(crate::crdt::hold::Recovery {
+            trigger_ms: 1,
+            base: None,
+            base_op: None,
+            pre: Arc::new(ServerState::skeleton("h".into())),
+            removals: Default::default(),
+            leaves: None,
+            shell: None,
+            round: None,
+            floor_b: None,
+            dropped: Vec::new(),
+            kept: Default::default(),
+            owner_at: Some(1),
+        }));
+        let mut states: HashMap<String, ServerState> = [("h".to_string(), s)].into_iter().collect();
+        let mut dirty = ViewDirty::default();
+        let mut roster = rooted(&owner, &keys(122).0, &[&phone, &laptop]);
+        super::super::roster_book::merge_for_test(&store, &roster, &local_master, &local_device);
+        assert_eq!(dirty.due(&mut states, &db, &pass), vec!["h".to_string()], "precondition: the roster rebuilds");
+        let base = roster.base();
+        roster.add_removal(sign_removal(&phone, &o_id, &base, &laptop_id, &[]));
+        super::super::roster_book::merge_for_test(&store, &roster, &local_master, &local_device);
+        assert!(dirty.due(&mut states, &db, &pass).is_empty(), "a cut inside an open hold skipped the gap");
+        assert!(!states["h"].authority.counts(&o_id, &laptop_id), "the open hold's view dropped the laptop at once");
     }
 
     #[test]

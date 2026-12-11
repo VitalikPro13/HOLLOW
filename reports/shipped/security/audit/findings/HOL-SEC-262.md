@@ -15,7 +15,7 @@ Traces to:   R-CR-26
 Attacker:    a member whose role holds MANAGE_SERVER
 Found:       2026-11-23 (session B, while designing the HOL-SEC-260 fix)
 Affected:    every release through 0.14.4
-Fix commit:  pending (track e15-sec260)
+Fix commit:  c7cd07fd, 9abc2d69 (track e15-sec260)
 Disclosure:  private until the 0.15 release
 ```
 

@@ -13,8 +13,8 @@ Boundary:    TB-2 (peer to device)
 Traces to:   R-CH-12
 Attacker:    a member of a channel
 Found:       2026-11-20 (history sync design review, session B)
-Affected:    every release with reaction sync, through 0.14.3
-Fix commit:  pending (track e15-t9t4)
+Affected:    every release with reaction sync, through 0.14.4
+Fix commit:  e2fcf4cb (track e15-t9t4)
 Disclosure:  private until the 0.15 release
 ```
 

@@ -474,9 +474,8 @@ const kDirectWithNonFriendsTitle = 'Direct connections with non-friends';
 const kDirectWithNonFriendsSubtitle =
     "When this is off, people who aren't your friends, such as server members "
     "and people in a meeting, reach you through the relay and don't see your "
-    'IP address in calls, video, screen shares or files up to 34 MB. Bigger '
-    'files and Hollow Share links still connect you straight to whoever '
-    'downloads them. Turn this on to connect to non-friends directly when you '
+    'IP address in calls, video, screen shares or files. Turn this on to '
+    'connect to non-friends directly when you '
     'can. They can then see your IP address, and if Help carry screen shares '
     'is on, you carry shares for them too. Calls already open keep their '
     'route until a restart.';

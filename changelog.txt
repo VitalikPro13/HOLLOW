@@ -1,3 +1,67 @@
+v0.15 - Faster History, Input Threshold & Middle-Button Scrolling
+
+No breaking changes, so 0.14.4 and 0.15.0 work together, and 0.15.0 also works on a relay that hasn't updated yet. Self-hosters, update your relay too, so apps older than 0.14 can no longer stall server joins. The new relay turns those apps away until they update.
+
+SECURITY
+
+- Important security fixes for owner recovery, message history, direct messages, server limits, device removal, group encryption and local files
+- A JPEG photo with a damaged block now loses its location and camera data too
+- Photos and videos with a wrong or unusual file name now lose their location and camera data
+- Motion photos and HEIF image sequences now lose the location in their video part
+- Video previews on Windows are now made with FFmpeg 7.1.6 and its security fixes
+
+PRIVACY & PROTECTION
+
+- A shared window's audio on Windows and Linux no longer picks up sound from Hollow itself or the desktop
+- The Windows share picker no longer lists Hollow's own windows
+
+MESSAGE HISTORY
+
+- Joining a server shows each channel's newest messages within a second or two, and older ones fill in behind them
+- Coming back after a long time away also brings the newest messages first
+- The channel header shows how far back older messages have loaded
+- Channels scroll back through everything your device holds, not just the newest 200 messages
+- Jumping to a pinned post, a search result or a reply's original now works for older messages your device holds
+- A new Message history setting lets a device keep only the last week, 30, 90 or 365 days of server messages
+- Scrolling past what your device keeps shows older messages from another device without saving them
+- Pinned posts older than what your device keeps still show
+- Fixed a server's message retention setting never removing old messages
+- Edits, deletions and reactions you missed while away now reach you in channels and direct messages
+- An exported archive says where a channel's history begins when your device doesn't hold all of it
+
+VOICE & CALLS
+
+- Voice messages in servers with six or more members now play for everyone, including the person who sent them (#181)
+- Fixed a shared window on Windows staying silent when the app started playing after you began sharing (#185)
+- A call that ends before it's answered no longer silences share audio in your voice room
+- A new Input threshold setting, off by default, keeps your mic silent until you speak above a level you set on a live level bar (#160)
+- Server nicknames show in voice rooms as soon as they change (#184)
+
+PHONES
+
+- On phones that hide 18+ servers, a server you join that isn't 18+ opens sooner
+
+MESSAGES
+
+- Emoji in reactions and the emoji picker sit centered and are no longer cut off at the bottom (#183)
+- Holding the middle mouse button over a message list or any other scrolling list scrolls it (#188)
+- Files in channels only some members can see now download on servers with six or more members
+
+SERVERS
+
+- The server banner no longer leaves a line above the channel list when the window isn't maximized (#182)
+- Joining a server shows a Joining server... row from the moment you tap Join, and the join finishes sooner
+- A server now holds up to 500 channels, 100 labels, 50 emotes, 50 stickers and 50 pins per channel
+- Owners can set how many new members may join each day, 500 by default, while a server still holds up to 512 members because of MLS (community mode is coming soon)
+- The Access page tells owners when new members are waiting to join or the server has grown too big
+- While an owner restores a server after losing a device, members see it as Restoring until they know whether they're still members
+- A member kicked from a server can rejoin later, even after restarting Hollow
+- Posts from a removed device no longer disappear when the device that removed it had missed some of them
+
+FRIENDS
+
+- Sending a friend request again to someone who's already your friend no longer leaves them stuck on Sent
+
 v0.14.4 - IP Privacy, Share Switching & macOS Audio Devices
 
 No breaking changes, so 0.14.3 and 0.14.4 work together, except for Hollow Share, which was removed in this release. Self-hosters who update their relay get reports saved within seconds, with a backup kept through a damaged save.

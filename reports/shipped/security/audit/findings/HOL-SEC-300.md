@@ -19,7 +19,7 @@ Traces to:   R-CH-26, R-CH-22, R-AR-08
 Attacker:    a server member, or the other party of a DM
 Found:       2026-11-24 (session B, track e15-t5b review)
 Affected:    every client through 0.14.4
-Fix commit:  (lead assigns)
+Fix commit:  8891c359, 2c8dffd6 (0.15)
 Disclosure:  embargoed until 0.15
 ```
 

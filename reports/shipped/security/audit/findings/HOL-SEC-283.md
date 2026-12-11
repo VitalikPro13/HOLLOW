@@ -15,7 +15,7 @@ Traces to:   R-AR-11, C-FILES-03
 Attacker:    any recipient
 Found:       2026-12-06 (hostile review of HOL-SEC-310)
 Affected:    every client since the strip shipped (HOL-SEC-150)
-Fix commit:  (0.15)
+Fix commit:  c55908c1 (0.15)
 Disclosure:  published with 0.15
 ```
 

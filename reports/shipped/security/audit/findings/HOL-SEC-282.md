@@ -15,7 +15,7 @@ Traces to:   R-RS-27, design_G2_breaker.md section 5 (H3)
 Attacker:    none; the owner's own burst
 Found:       2026-12-05 (track e15-t8, harness re-measure `t8_remeasure_history_sync`)
 Affected:    every client since the pacer shipped (0.13)
-Fix commit:  pending (track e15-pace30)
+Fix commit:  ddbd3dc7 (track e15-pace30)
 Disclosure:  private until the 0.15 release
 ```
 

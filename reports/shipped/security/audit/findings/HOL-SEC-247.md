@@ -9,8 +9,8 @@ Boundary:    TB-2 (peer devices)
 Traces to:   R-CH-20
 Attacker:    a friend or our own device that missed a frame; no attacker needed
 Found:       2026-11-22 (e15-sec247 design and its review)
-Affected:    every release through 0.14.2
-Fix commit:  pending (track e15-sec247, 0.15)
+Affected:    every release through 0.14.4
+Fix commit:  fcb2564f, 0518a4b4 (track e15-sec247, 0.15)
 Disclosure:  private until 0.15 ships
 ```
 
