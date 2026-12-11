@@ -33,6 +33,9 @@ class ShareTile extends ConsumerWidget {
   /// [CallTileSize.large] or [CallTileSize.strip].
   final CallTileSize size;
   final VoidCallback? onTap;
+
+  /// What [onTap] does, for a screen reader, when it is not the usual focus.
+  final String? tapHint;
   final VoidCallback? onWatch;
   final VoidCallback? onStopWatching;
 
@@ -49,6 +52,7 @@ class ShareTile extends ConsumerWidget {
     required this.share,
     required this.size,
     this.onTap,
+    this.tapHint,
     this.onWatch,
     this.onStopWatching,
     this.onRetryWatch,
@@ -85,6 +89,7 @@ class ShareTile extends ConsumerWidget {
               ? '${share.name} is sharing their screen'
               : "${share.name}'s screen",
       button: !share.isOffer && onTap != null,
+      hint: onTap == null ? null : tapHint,
       child: tile,
     );
   }

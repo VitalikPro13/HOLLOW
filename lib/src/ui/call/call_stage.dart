@@ -373,11 +373,10 @@ class _CallStageState extends ConsumerState<CallStage> {
     return focus != null && (data.shareFor(focus)?.isMine ?? false);
   }
 
-  /// Clicking a share focuses it, except our own inside the full screen.
-  VoidCallback? _focusTap(CallStageData data, CallShare share) =>
-      widget.fullscreen && share.isMine
-          ? null
-          : () => data.onFocus(share.source);
+  /// Clicking a share focuses it. Focus on our own share closes the full
+  /// screen (see build), so from there a click shows it in the window (#194).
+  VoidCallback _focusTap(CallStageData data, CallShare share) =>
+      () => data.onFocus(share.source);
 
   /// Our own share inside the full screen draws its placeholder: a live
   /// preview there films the full screen showing it.
@@ -412,6 +411,9 @@ class _CallStageState extends ConsumerState<CallStage> {
       size: size,
       chromeVisible: chrome,
       onTap: onTap,
+      tapHint: widget.fullscreen && share.isMine
+          ? 'Leaves full screen to show it'
+          : null,
       onWatch: () => data.onWatch(share.owner),
       onStopWatching: () => data.onStopWatching(share.owner),
       onRetryWatch: data.onRetryWatch == null

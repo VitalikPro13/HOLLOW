@@ -5,6 +5,7 @@
     "b's screen_state false, and b dropped the decryptor of a's share). A2: a stopping its WATCH of b must",
     "not freeze a's share on b (a dropped its own sender cryptor to b). C: Hide the people holds in full",
     "screen. share_frames reads framesDecoded twice and fails when a watched share did not move.",
+    "OWN TILE (Vitalik Dec 11): b's own tile in the full-screen strip takes b back to the window with its preview focused.",
     "No WINDOW share (fleet_probe): Screen 1 only. Needs a test relay, never production.",
     "run (mini): pwsh -NoProfile -File scripts/fleet.ps1 -Scenario issue194_share_desktop -Peers a=windows:<x>,b=windows:<y> -Relay <test relay>"
   ],
@@ -618,7 +619,7 @@
     {
       "peer": "a",
       "op": "tap",
-      "target": "semantics:Stop watching",
+      "target": "text:Stop watching",
       "index": 0
     },
     {
@@ -632,6 +633,57 @@
       "op": "share_frames",
       "advancing_ms": 4000,
       "why": "a's share still plays on b after a stopped watching b"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "OWN TILE: in full screen b clicks its own share in the strip; full screen closes and the pane shows b's preview"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Full screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:CallFullscreenRoute",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "hover",
+      "target": "type:CallFullscreenRoute > text:Your screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "own_tile_in_fullscreen"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:CallFullscreenRoute > text:Your screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:CallFullscreenRoute",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "expect_count",
+      "target": "semantics:Full screen",
+      "value": 0
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "own_tile_back_in_window"
     },
     {
       "peer": "a",
