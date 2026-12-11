@@ -421,6 +421,12 @@ pub(crate) fn resolves_home(endpoint: &str) -> Option<bool> {
     home_book().lock().ok()?.get(endpoint).map(|(home, _)| *home)
 }
 
+/// Friends cannot reach our own node at `addr`: a home network literal, or a name this
+/// device last resolved to such an address (Settings warns, nothing blocks).
+pub(crate) fn own_home_network(addr: &NodeAddr) -> bool {
+    !super::blob_send::endpoint_public(addr) || resolves_home(&addr.endpoint) == Some(true)
+}
+
 fn status_book() -> &'static Mutex<HashMap<String, (serde_json::Value, i64)>> {
     static BOOK: OnceLock<Mutex<HashMap<String, (serde_json::Value, i64)>>> = OnceLock::new();
     BOOK.get_or_init(Default::default)

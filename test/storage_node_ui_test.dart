@@ -760,6 +760,9 @@ void main() {
           const NodeLinkView(), _trusted, false),
       ('already offered', const NodeSharingView(mode: 'all'),
           const NodeLinkView(weOffer: true), _trusted, true),
+      ('still offered while its withdraw is on its way',
+          const NodeSharingView(mode: 'all', leftOut: ['maya']),
+          const NodeLinkView(weOffer: true), _trusted, true),
       ('granted, the offer on its way', const NodeSharingView(mode: 'all'),
           const NodeLinkView(), _trusted, true),
     ]) {

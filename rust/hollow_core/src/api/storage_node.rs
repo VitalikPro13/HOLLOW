@@ -481,8 +481,7 @@ pub fn storage_node_own_health() -> Result<Option<OwnNodeHealthFfi>, String> {
             holds: h.holds,
             reachable: h.reachable,
             key_changed: node::hbp_client::key_changed(&target),
-            home_network: !node::blob_send::endpoint_public(&target.addr)
-                || node::hbp_client::resolves_home(&target.addr.endpoint) == Some(true),
+            home_network: node::hbp_client::own_home_network(&target.addr),
             at_ms: h.at_ms,
             queued: count(node::blob_place::QUEUED),
             uploading: count(node::blob_place::UPLOADING),

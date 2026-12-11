@@ -1238,14 +1238,19 @@ async fn s9_a_home_network_answer_is_noted_for_our_own_node() {
     let key = hex::encode([7u8; 32]);
     let own = |endpoint: &str| NodeTarget { addr: NodeAddr { key: key.clone(), endpoint: endpoint.into() }, own: true };
     let endpoint = "https://s9home.test:1/";
+    let addr = |endpoint: &str| NodeAddr { key: key.clone(), endpoint: endpoint.into() };
     assert_eq!(resolves_home(endpoint), None, "never looked up");
+    assert!(!own_home_network(&addr(endpoint)), "nothing known: no warning");
+    assert!(own_home_network(&addr("https://192.168.1.4:8443/")), "a home network literal warns without a lookup");
     lookup.set("s9home.test", &["192.168.1.4"]);
     let _ = c.status(&own(endpoint)).await;
     assert_eq!(resolves_home(endpoint), Some(true), "a home address answered for our own node");
+    assert!(own_home_network(&addr(endpoint)), "Settings warns");
     c.forget_pins();
     lookup.set("s9home.test", &[PUBLIC]);
     let _ = c.status(&own(endpoint)).await;
     assert_eq!(resolves_home(endpoint), Some(false), "a public answer clears it");
+    assert!(!own_home_network(&addr(endpoint)));
 }
 
 /// S9 ISSUE A: right after a connect Settings read "Not answering. Checked just now.":
