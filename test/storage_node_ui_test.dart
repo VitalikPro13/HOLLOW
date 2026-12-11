@@ -84,6 +84,7 @@ node_api.OwnNodeHealthFfi _health({
       holds: holds,
       reachable: answers,
       keyChanged: keyChanged,
+      homeNetwork: false,
       atMs: atMs,
       queued: 0,
       uploading: 0,
@@ -195,6 +196,7 @@ void main() {
           accepting: true,
           reachable: true,
           keyChanged: false,
+          homeNetwork: false,
           atMs: 5000,
           queued: 0,
           uploading: 0,
@@ -654,6 +656,60 @@ void main() {
       await tester.pumpAndSettle();
       expect(actions.calls, ['grants picked picks=[jonas] leftOut=[ola]']);
     });
+  });
+
+  // S9 BUG B: a node whose address leads into the owner's home network.
+  group('S9 home network node', () {
+    test("the friend's line says why they can't reach it", () {
+      const v = NodeLinkView(
+          theyOffer: true, weAccepted: true, weReachTheirs: false, theirNodeHome: true);
+      final line = nodeFriendLine(v, 'Maya');
+      expect(line.text, nodeFriendHomeLine('Maya'));
+      expect(line.tone, NodeTone.problem);
+      expect(nodeLinkHasProblem(v), isTrue);
+      expect(
+          nodeFriendLine(const NodeLinkView(
+                  theyOffer: true, weAccepted: true, weReachTheirs: false),
+              'Maya').text,
+          "You can't reach it from this device.",
+          reason: 'any other failure keeps its words');
+    });
+
+    test('the health read carries the home network warning', () {
+      const h = node_api.OwnNodeHealthFfi(
+        answers: true,
+        accepting: true,
+        reachable: true,
+        keyChanged: false,
+        homeNetwork: true,
+        atMs: 1000,
+        queued: 0,
+        uploading: 0,
+        waiting: 0,
+        failed: 0,
+      );
+      const own = node_api.OwnNodeFfi(
+          endpoint: 'https://node.example.org/', nodeId: 'ab', fingerprint: 'ab');
+      expect(ownNodeViewFrom(own, h, const []).homeNetwork, isTrue);
+      expect(ownNodeViewFrom(own, null, const []).homeNetwork, isFalse);
+    });
+
+    for (final home in [true, false]) {
+      testWidgets('Settings warns about a home network address: $home',
+          (tester) async {
+        await tester.pumpWidget(_host(
+            const SingleChildScrollView(child: StorageNodeSettingsPage()), [
+          ownNodeViewProvider.overrideWithValue(OwnNodeView(
+              endpoint: 'https://node.example.org/',
+              nodeId: 'ab',
+              fingerprint: 'ab',
+              health: OwnNodeHealth.ok,
+              homeNetwork: home)),
+          ownNodeReadFailedProvider.overrideWithValue(false),
+        ]));
+        expect(find.text(kNodeHomeWarning), home ? findsOneWidget : findsNothing);
+      });
+    }
   });
 }
 

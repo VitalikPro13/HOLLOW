@@ -57,6 +57,9 @@ pub struct NodeLinkFfi {
     /// This device reached their node on its last real download from it; None before
     /// one. Never probed for this: no contact with a friend's node but a download.
     pub we_reach_theirs: Option<bool>,
+    /// That download found their node's name resolving into a home network, which a
+    /// friend's app never dials.
+    pub their_node_home: bool,
     /// Hosts only, for display.
     pub our_host: String,
     pub their_host: String,
@@ -254,36 +257,46 @@ fn own_node_ok(s: &crate::storage::MessageStore, me: &str) -> Option<bool> {
 #[frb(sync)]
 pub fn storage_node_link(friend: String) -> Result<NodeLinkFfi, String> {
     let me = local_master()?;
-    with_store(|s| {
-        // An answer counts only for the offer held now (`current_choice`), as `usable` reads it.
-        let out = s.node_out_get(&friend);
-        let we_offer = out.as_ref().and_then(|r| r.offer()).is_some_and(|o| o.node.is_some());
-        let they_accepted = out.as_ref().and_then(no::current_choice).map(|c| c.accept);
-        let inn = s.node_in_get(&friend);
-        let they_offer = inn.as_ref().and_then(|r| r.offer()).is_some_and(|o| o.node.is_some());
-        let we_accepted = inn
-            .as_ref()
-            .and_then(|r| no::current_choice(r).map(|c| c.accept && r.local_decline_at == 0));
-        let their_node = inn.as_ref().and_then(|r| r.offer()).and_then(|o| o.node);
-        // Read from the RAM book the downloads fill; nothing here contacts their node.
-        let we_reach_theirs = their_node
-            .clone()
-            .filter(|_| we_accepted == Some(true))
-            .and_then(|addr| node::hbp_client::health(&node::hbp_client::NodeTarget { addr, own: false }))
-            .map(|h| h.reachable);
-        Ok(NodeLinkFfi {
-            we_offer,
-            they_accepted,
-            they_offer,
-            we_accepted,
-            their_owner_ok: no::heard_health(&friend, "owner").map(|h| h.0),
-            their_friend_ok: no::heard_health(&friend, "friend").map(|h| h.0),
-            our_node_ok: own_node_ok(s, &me),
-            we_reach_theirs,
-            our_host: no::own_node(s, &me).map(|n| host_of(&n.endpoint)).unwrap_or_default(),
-            their_host: their_node.map(|n| host_of(&n.endpoint)).unwrap_or_default(),
-        })
-    })
+    with_store(|s| Ok(link_of(s, &me, &friend)))
+}
+
+#[cfg(test)]
+pub(crate) fn link_for_test(s: &crate::storage::MessageStore, me: &str, friend: &str) -> NodeLinkFfi {
+    link_of(s, me, friend)
+}
+
+fn link_of(s: &crate::storage::MessageStore, me: &str, friend: &str) -> NodeLinkFfi {
+    // An answer counts only for the offer held now (`current_choice`), as `usable` reads it.
+    let out = s.node_out_get(friend);
+    let we_offer = out.as_ref().and_then(|r| r.offer()).is_some_and(|o| o.node.is_some());
+    let they_accepted = out.as_ref().and_then(no::current_choice).map(|c| c.accept);
+    let inn = s.node_in_get(friend);
+    let they_offer = inn.as_ref().and_then(|r| r.offer()).is_some_and(|o| o.node.is_some());
+    let we_accepted = inn
+        .as_ref()
+        .and_then(|r| no::current_choice(r).map(|c| c.accept && r.local_decline_at == 0));
+    let their_node = inn.as_ref().and_then(|r| r.offer()).and_then(|o| o.node);
+    // Read from the RAM book the downloads fill; nothing here contacts their node.
+    let we_reach_theirs = their_node
+        .clone()
+        .filter(|_| we_accepted == Some(true))
+        .and_then(|addr| node::hbp_client::health(&node::hbp_client::NodeTarget { addr, own: false }))
+        .map(|h| h.reachable);
+    let their_node_home = we_reach_theirs == Some(false)
+        && their_node.as_ref().is_some_and(|n| node::hbp_client::resolves_home(&n.endpoint) == Some(true));
+    NodeLinkFfi {
+        we_offer,
+        they_accepted,
+        they_offer,
+        we_accepted,
+        their_owner_ok: no::heard_health(friend, "owner").map(|h| h.0),
+        their_friend_ok: no::heard_health(friend, "friend").map(|h| h.0),
+        our_node_ok: own_node_ok(s, me),
+        we_reach_theirs,
+        their_node_home,
+        our_host: no::own_node(s, me).map(|n| host_of(&n.endpoint)).unwrap_or_default(),
+        their_host: their_node.map(|n| host_of(&n.endpoint)).unwrap_or_default(),
+    }
 }
 
 // -- Placing our own files on our node (S7) --
@@ -332,6 +345,9 @@ pub struct OwnNodeHealthFfi {
     pub holds: Option<bool>,
     pub reachable: bool,
     pub key_changed: bool,
+    /// Friends cannot reach the node's address: an address on a home network, or a name
+    /// this device last resolved to one (it may resolve publicly elsewhere).
+    pub home_network: bool,
     pub at_ms: i64,
     pub queued: u32,
     pub uploading: u32,
@@ -465,6 +481,8 @@ pub fn storage_node_own_health() -> Result<Option<OwnNodeHealthFfi>, String> {
             holds: h.holds,
             reachable: h.reachable,
             key_changed: node::hbp_client::key_changed(&target),
+            home_network: !node::blob_send::endpoint_public(&target.addr)
+                || node::hbp_client::resolves_home(&target.addr.endpoint) == Some(true),
             at_ms: h.at_ms,
             queued: count(node::blob_place::QUEUED),
             uploading: count(node::blob_place::UPLOADING),

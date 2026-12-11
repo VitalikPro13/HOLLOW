@@ -49,6 +49,9 @@ pub(crate) const MAX_SOURCES: usize = 8;
 const PIECE: u64 = 1024 * 1024;
 /// Nodes remembered in the RAM books (health, changed keys); only nodes we target.
 const BOOK_CAP: usize = 256;
+/// Why a friend's node was refused when its name resolves into a home network (private,
+/// CGNAT, link-local, loopback): the friend's card and the owner's link say so honestly.
+pub(crate) const HOME: &str = "home";
 
 /// Time limits; [`Timeouts::default`] in production.
 #[derive(Clone, Copy, Debug)]
@@ -384,6 +387,18 @@ pub(crate) fn health(target: &NodeTarget) -> Option<NodeHealth> {
     health_book().lock().ok()?.get(&target.book_key()).map(|(h, _)| h.clone())
 }
 
+fn home_book() -> &'static Mutex<HashMap<String, (bool, i64)>> {
+    static BOOK: OnceLock<Mutex<HashMap<String, (bool, i64)>>> = OnceLock::new();
+    BOOK.get_or_init(Default::default)
+}
+
+/// Whether this device's last lookup of `endpoint`'s name found an address no friend may
+/// dial (`None` before one). Split-horizon DNS can answer differently elsewhere, so this
+/// only warns: our own node is still dialled there, a friend's never.
+pub(crate) fn resolves_home(endpoint: &str) -> Option<bool> {
+    home_book().lock().ok()?.get(endpoint).map(|(home, _)| *home)
+}
+
 fn status_book() -> &'static Mutex<HashMap<String, (serde_json::Value, i64)>> {
     static BOOK: OnceLock<Mutex<HashMap<String, (serde_json::Value, i64)>>> = OnceLock::new();
     BOOK.get_or_init(Default::default)
@@ -476,7 +491,7 @@ fn judge_addrs(ips: Vec<IpAddr>, friend: bool) -> Result<Vec<IpAddr>, HbpError> 
     }
     // Every answer is judged before any is dropped, so a private one past the cap counts.
     if friend && ips.iter().any(|ip| !node_addr::public_ip(*ip)) {
-        return Err(HbpError::Refused("address"));
+        return Err(HbpError::Refused(HOME));
     }
     let mut kept: Vec<IpAddr> = Vec::new();
     for ip in ips {
@@ -625,6 +640,12 @@ impl HbpClient {
                 .await
                 .map_err(|_| HbpError::Unreachable("timeout"))?
                 .map_err(|_| HbpError::Unreachable("name"))?;
+            if !ips.is_empty()
+                && let Ok(mut book) = home_book().lock()
+            {
+                let home = ips.iter().any(|ip| !node_addr::public_ip(*ip));
+                book_insert(&mut book, endpoint.to_string(), home, super::types::now_ms());
+            }
             let ips = judge_addrs(ips, friend)?;
             let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(self.inner.test.dial(ip), 0)).collect();
             builder = builder.resolve_to_addrs(host, &addrs);
@@ -640,6 +661,13 @@ impl HbpClient {
             pins.insert(key, Pinned { client: client.clone(), at: Instant::now() });
         }
         Ok(client)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_pins_for_test(&self) {
+        if let Ok(mut pins) = self.inner.pins.lock() {
+            pins.clear();
+        }
     }
 
     /// Sends one request. A redirect is refused, never followed.

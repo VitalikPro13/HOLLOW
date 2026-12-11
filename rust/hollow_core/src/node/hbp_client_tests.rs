@@ -59,6 +59,14 @@ impl MapLookup {
     pub(crate) fn set(&self, host: &str, ips: &[&str]) {
         self.0.lock().unwrap().insert(host.into(), ips.iter().map(|i| i.parse().unwrap()).collect());
     }
+
+    pub(crate) fn get(&self, host: &str) -> Vec<IpAddr> {
+        self.0.lock().unwrap().get(host).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn set_ips(&self, host: &str, ips: Vec<IpAddr>) {
+        self.0.lock().unwrap().insert(host.into(), ips);
+    }
 }
 
 impl Lookup for MapLookup {
@@ -495,17 +503,20 @@ async fn s4_a_friend_node_on_a_private_address_is_never_contacted() {
     let key = hex::encode([7u8; 32]);
     let at = |endpoint: String, own: bool| NodeTarget { addr: NodeAddr { key: key.clone(), endpoint }, own };
     let p = listener.port;
-    for endpoint in [
-        format!("https://lan.test:{p}/"),
-        format!("https://mixed.test:{p}/"),
-        format!("https://127.0.0.1:{p}/"),
-        format!("https://nas.local:{p}/"),
+    // A name that resolves into a home network says so (S9 BUG B); an endpoint no friend's
+    // offer could name stays a plain refusal.
+    for (endpoint, why) in [
+        (format!("https://lan.test:{p}/"), HOME),
+        (format!("https://mixed.test:{p}/"), HOME),
+        (format!("https://127.0.0.1:{p}/"), "address"),
+        (format!("https://nas.local:{p}/"), "address"),
     ] {
         let e = c.status(&at(endpoint.clone(), false)).await.unwrap_err();
-        assert_eq!(e, HbpError::Refused("address"), "{endpoint}");
+        assert_eq!(e, HbpError::Refused(why), "{endpoint}");
         let s = seal(10, 7);
         let (r, _) = read_all(&c, &[at(endpoint.clone(), false)], &s.m).await;
-        assert_eq!(r.unwrap_err().tried, vec![HbpError::Refused("address")], "{endpoint}");
+        assert_eq!(r.unwrap_err().tried, vec![HbpError::Refused(why)], "{endpoint}");
+        assert_eq!(resolves_home(&endpoint), (why == HOME).then_some(true), "{endpoint}");
     }
     assert_eq!(listener.accepts.load(Ordering::SeqCst), 0, "no connection was made for a friend");
     let e = c.status(&at(format!("https://lan.test:{p}/"), true)).await.unwrap_err();
@@ -1214,4 +1225,25 @@ mod real {
         assert_eq!(obs.ev.lock().unwrap().clone(), vec!["started 3".to_string()], "no part went");
         assert_eq!(open_uploads(&n), 0, "the node let the upload go");
     }
+}
+
+/// S9 BUG B: what this device's lookup of a node's name found is kept for Settings: our own
+/// node's name resolving into the home network is noted (it is still dialled), a public
+/// answer clears the note, and a name never looked up says nothing.
+#[tokio::test]
+async fn s9_a_home_network_answer_is_noted_for_our_own_node() {
+    let t = tls();
+    let lookup = Arc::new(MapLookup::default());
+    let c = client(&t, &lookup, quick());
+    let key = hex::encode([7u8; 32]);
+    let own = |endpoint: &str| NodeTarget { addr: NodeAddr { key: key.clone(), endpoint: endpoint.into() }, own: true };
+    let endpoint = "https://s9home.test:1/";
+    assert_eq!(resolves_home(endpoint), None, "never looked up");
+    lookup.set("s9home.test", &["192.168.1.4"]);
+    let _ = c.status(&own(endpoint)).await;
+    assert_eq!(resolves_home(endpoint), Some(true), "a home address answered for our own node");
+    c.forget_pins_for_test();
+    lookup.set("s9home.test", &[PUBLIC]);
+    let _ = c.status(&own(endpoint)).await;
+    assert_eq!(resolves_home(endpoint), Some(false), "a public answer clears it");
 }

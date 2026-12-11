@@ -1279,11 +1279,13 @@ async fn tombstone_one(ctx: &Ctx, queued: &PlacementRow) {
 
 // ── health (D11) ────────────────────────────────────────────────────────────
 
-/// The leading device's verdict on our node, handed back to the event loop to send.
+/// A health verdict handed back to the event loop to send: the leading device's on our
+/// node (`owner` None), or a real download's on a friend's node (`owner` = that friend).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HealthSend {
     pub node_id: String,
     pub ok: bool,
+    pub owner: Option<String>,
 }
 
 /// The owner probes at most this often.
@@ -1371,7 +1373,7 @@ pub(crate) async fn probe_health(device: &str, local_master: &str, db_path: &str
     let node_id = node.node_id()?;
     let client = health_client(device)?;
     let h = client.probe_health(&NodeTarget { addr: node, own: true }, &sample).await;
-    Some(HealthSend { node_id, ok: h.answers && h.accepting && h.holds != Some(false) })
+    Some(HealthSend { node_id, ok: h.answers && h.accepting && h.holds != Some(false), owner: None })
 }
 
 #[cfg(not(test))]

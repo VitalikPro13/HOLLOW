@@ -250,6 +250,13 @@ void main() {
           FileCardControl.none);
     });
 
+    test("S9: a node on the author's home network says so, with Try again", () {
+      expect(statusFor(FileAvailabilityState.nodeHome).caption,
+          "Ada's storage node is on their home network, so you can't reach it from here.");
+      expect(statusFor(FileAvailabilityState.nodeHome).control,
+          FileCardControl.retry);
+    });
+
     test('the hover bar offers Try again (a tap re-arms one ask)', () {
       const t = FileTransferState(
         fileId: _fid,

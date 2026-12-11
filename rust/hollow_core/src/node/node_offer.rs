@@ -398,7 +398,7 @@ pub(crate) fn counted_for(store: &MessageStore, master: &str, device: &str) -> b
     super::roster_book::load(store, master).is_some_and(|r| r.authority().counts(device))
 }
 
-fn accepted_friend(store: &MessageStore, master: &str) -> bool {
+pub(crate) fn accepted_friend(store: &MessageStore, master: &str) -> bool {
     !super::blocklist::is_blocked(master) && friend_row_accepted(store, master)
 }
 

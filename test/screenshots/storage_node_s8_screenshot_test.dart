@@ -197,12 +197,15 @@ FileTransferState _avail(String id, String state, {String peer = _maya}) =>
       availability: FileAvailabilityState(state: state, peerId: peer),
     );
 
+/// The state the second card shows (S9 shoots the home network one there).
+String _secondState = FileAvailabilityState.nodeWaiting;
+
 /// S6's node states, as Rust names them.
 class _Transfers extends FileTransferNotifier {
   @override
   Map<String, FileTransferState> build() => {
         'f-friend': _avail('f-friend', FileAvailabilityState.node),
-        'f-wait': _avail('f-wait', FileAvailabilityState.nodeWaiting),
+        'f-wait': _avail('f-wait', _secondState),
         'f-gone': _avail('f-gone', FileAvailabilityState.nodeGone),
         'f-own': _avail('f-own', FileAvailabilityState.ownNode,
             peer: kLocalPeerId),
@@ -237,7 +240,7 @@ class _Actions extends NodeActions {
   Future<void> connect(String endpoint, String nodeId, String token) async {}
 }
 
-OwnNodeView _own(OwnNodeHealth health) => OwnNodeView(
+OwnNodeView _own(OwnNodeHealth health, {bool home = false}) => OwnNodeView(
       endpoint: 'https://node.vitalii.example',
       nodeId: _nodeId,
       fingerprint: _fp(_nodeId),
@@ -252,6 +255,7 @@ OwnNodeView _own(OwnNodeHealth health) => OwnNodeView(
       quotaBytes: 500 * 1024 * 1024 * 1024,
       maxFileBytes: 4 * 1024 * 1024 * 1024,
       friendsUsing: const [_maya, _jonas],
+      homeNetwork: home,
     );
 
 const _healthy = NodeLinkView(
@@ -838,4 +842,66 @@ void main() {
       await finish(t);
     }, variant: _phone);
   }
+
+  // -- S9 BUG B: a node whose address leads into the owner's home network --
+
+  const homeLink = NodeLinkView(
+    theyOffer: true,
+    weAccepted: true,
+    theirOwnerOk: true,
+    weReachTheirs: false,
+    theirNodeHome: true,
+    theirHost: 'files.maya.example',
+  );
+
+  for (final light in [false, true]) {
+    testWidgets('s9 home card and link desktop, ${theme(light)}', (t) async {
+      _secondState = FileAvailabilityState.nodeHome;
+      addTearDown(() => _secondState = FileAvailabilityState.nodeWaiting);
+      await dmDesktop(t,
+          light: light,
+          overrides: _nodeOverrides(files: true, link: homeLink));
+      await capture(t, 's9_home_card_desktop_${theme(light)}');
+      await finish(t);
+    }, variant: _desktop);
+
+    testWidgets('s9 home card phone, ${theme(light)}', (t) async {
+      _secondState = FileAvailabilityState.nodeHome;
+      addTearDown(() => _secondState = FileAvailabilityState.nodeWaiting);
+      await dmPhone(t,
+          light: light, overrides: _nodeOverrides(files: true, link: homeLink));
+      await capture(t, 's9_home_card_phone_${theme(light)}');
+      await t.tap(find.bySemanticsLabel(RegExp('^Profile of Maya')));
+      await settle(t);
+      await capture(t, 's9_home_link_phone_${theme(light)}');
+      await finish(t);
+    }, variant: _phone);
+
+    testWidgets('s9 home warning settings desktop, ${theme(light)}', (t) async {
+      await desktopSettings(t, SettingsCategory.storageNode,
+          overrides: _nodeOverrides(own: _own(OwnNodeHealth.ok, home: true)),
+          light: light);
+      await capture(t, 's9_home_settings_desktop_${theme(light)}');
+      await finish(t);
+    }, variant: _desktop);
+
+    testWidgets('s9 home warning settings phone, ${theme(light)}', (t) async {
+      await pump(t,
+          size: phone,
+          light: light,
+          home: phonePage(SettingsCategory.storageNode),
+          overrides: _nodeOverrides(own: _own(OwnNodeHealth.ok, home: true)));
+      await capture(t, 's9_home_settings_phone_${theme(light)}');
+      await finish(t);
+    }, variant: _phone);
+  }
+
+  testWidgets('s9 home settings phone, 320 wide', (t) async {
+    await pump(t,
+        size: const Size(320, 700),
+        home: phonePage(SettingsCategory.storageNode),
+        overrides: _nodeOverrides(own: _own(OwnNodeHealth.ok, home: true)));
+    await capture(t, 's9_home_settings_phone320_dark');
+    await finish(t);
+  }, variant: _phone);
 }

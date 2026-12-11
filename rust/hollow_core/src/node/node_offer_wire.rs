@@ -430,7 +430,10 @@ pub(crate) fn command_step<'a>(
             }
             NodeCommand::NodeHealth(send) => {
                 if let Ok(store) = lease() {
-                    send_health(ws_cmd_tx, room_peers, &store, local_master, &send);
+                    match &send.owner {
+                        Some(owner) => send_friend_health(ws_cmd_tx, room_peers, &store, local_master, device_peer_id, owner, &send),
+                        None => send_health(ws_cmd_tx, room_peers, &store, local_master, &send),
+                    }
                 }
                 return;
             }
@@ -615,6 +618,35 @@ fn send_health(ws_cmd_tx: &WsCmdTx, room_peers: &RoomPeers, store: &MessageStore
         for device in no::endpoint_audience(store, &friend, online) {
             olm_lane::carry_json(ws_cmd_tx, &device, None, json.clone(), NoSession::Drop);
         }
+    }
+}
+
+/// Our verdict on `owner`'s node from a real download (side `friend`), to the owner's
+/// online counted devices, only while we use that very node. It goes on a change or after
+/// six hours; one nobody was online to hear is not counted as sent.
+#[allow(clippy::too_many_arguments)]
+fn send_friend_health(
+    ws_cmd_tx: &WsCmdTx,
+    room_peers: &RoomPeers,
+    store: &MessageStore,
+    local_master: &str,
+    device: &str,
+    owner: &str,
+    send: &super::blob_place::HealthSend,
+) {
+    let uses = store.node_in_get(owner).and_then(|r| r.offer()).and_then(|o| o.node).and_then(|n| n.node_id()).as_deref() == Some(send.node_id.as_str());
+    if !uses || owner == local_master || !no::accepted_friend(store, owner) {
+        return;
+    }
+    let online = super::crypto_handler::online_devices_for(room_peers, owner);
+    let to = no::endpoint_audience(store, owner, online);
+    if to.is_empty() || !super::blob_place::health_send_due(&format!("{device}>{owner}"), send, super::types::now_ms()) {
+        return;
+    }
+    let note = no::NodeHealthNote { node_id: send.node_id.clone(), side: "friend".into(), ok: send.ok };
+    let Some(json) = carried(&HavenMessage::NodeHealth { note: Box::new(note) }) else { return };
+    for d in to {
+        olm_lane::carry_json(ws_cmd_tx, &d, None, json.clone(), NoSession::Drop);
     }
 }
 

@@ -56,6 +56,10 @@ class FileAvailabilityState {
   static const String nodeUnreachable = 'node_unreachable';
   static const String ownNodeUnreachable = 'own_node_unreachable';
 
+  /// The author's node address leads into their home network as this device
+  /// looks it up, so it is never contacted from here; only Try again asks again.
+  static const String nodeHome = 'node_home';
+
   /// The node answers with another key than the one we trust.
   static const String nodeChanged = 'node_changed';
   static const String ownNodeChanged = 'own_node_changed';

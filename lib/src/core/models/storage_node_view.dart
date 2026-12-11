@@ -50,6 +50,10 @@ class OwnNodeView {
   /// The MASTER ids of friends who accepted our offer of this node.
   final List<String> friendsUsing;
 
+  /// Friends cannot reach this address: it leads into the home network, as
+  /// this device sees it (a name may still resolve publicly elsewhere).
+  final bool homeNetwork;
+
   const OwnNodeView({
     required this.endpoint,
     required this.nodeId,
@@ -60,6 +64,7 @@ class OwnNodeView {
     this.quotaBytes,
     this.maxFileBytes,
     this.friendsUsing = const [],
+    this.homeNetwork = false,
   });
 
   /// The address without its scheme, for a sentence.
@@ -94,6 +99,7 @@ OwnNodeView ownNodeViewFrom(node_api.OwnNodeFfi own,
       quotaBytes: health?.quotaBytes?.toInt(),
       maxFileBytes: health?.maxFileBytes?.toInt(),
       friendsUsing: friendsUsing,
+      homeNetwork: health?.homeNetwork ?? false,
     );
 
 /// What a node at a typed address says it is, before anything is trusted.
@@ -203,6 +209,9 @@ class NodeLinkView {
   /// This device reached their node on its last real download; never probed.
   final bool? weReachTheirs;
 
+  /// That download found their node's address on their home network.
+  final bool theirNodeHome;
+
   /// Our node's host and theirs, for display.
   final String ourHost;
   final String theirHost;
@@ -216,6 +225,7 @@ class NodeLinkView {
     this.theirFriendOk,
     this.ourNodeOk,
     this.weReachTheirs,
+    this.theirNodeHome = false,
     this.ourHost = '',
     this.theirHost = '',
   });
@@ -229,6 +239,7 @@ class NodeLinkView {
         theirFriendOk: f.theirFriendOk,
         ourNodeOk: f.ourNodeOk,
         weReachTheirs: f.weReachTheirs,
+        theirNodeHome: f.theirNodeHome,
         ourHost: f.ourHost,
         theirHost: f.theirHost,
       );

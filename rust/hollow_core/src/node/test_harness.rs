@@ -92282,3 +92282,50 @@ async fn s9_both_grants_lists_reach_a_sibling() {
     assert_eq!(no::grantees(&o2.store(), &o_master), std::collections::BTreeSet::from([g_master.clone()]));
     drop((o1, o2));
 }
+
+/// S9 BUG B: the author's node name resolves into a home network as the friend looks it up.
+/// The friend's node-only card says so at once (no "will try again", no automatic retry),
+/// the friend's profile can tell why, and the owner hears that this friend cannot reach
+/// it. Once the name resolves publicly, a tap reaches the node again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn s9_a_friend_node_on_a_home_network_says_so_and_tells_the_owner() {
+    let _g = test_guard();
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let mut p = s6_pair(&relay, [196, 197, 198, 199], true).await;
+    let size = super::file_transfer::DEFAULT_MAX_FILE_SIZE + 1;
+    let mid = "s9-home-0123456789abcdef0123456";
+    let fid = super::file_commit::file_id_for(&super::file_commit::FileCommit {
+        author: &p.o_master, mid, size, sha256: &"ab".repeat(32), name: "big.bin", ext: "bin", vthumb: None,
+    });
+    s6_plant(&p.b, &p.o_master, &fid, mid, size, &p.node, None);
+    assert!(super::blob_ref::node_only(&p.b.store(), &fid), "premise: a node-only card");
+    let host = reqwest::Url::parse(&p.node.addr.endpoint).unwrap().host_str().unwrap().to_string();
+    let public = p.node.lookup.get(&host);
+    p.node.lookup.set(&host, &["192.168.18.37"]);
+    drain_events(&mut p.b);
+    s6_tap(&p.b, &fid, &p.o_master).await;
+    let (states, _) = s6_watch(&mut p.b, &fid, 15, Some("node_home")).await;
+    assert_eq!(states.last().map(String::as_str), Some("node_home"), "{states:?}");
+    assert!(!states.iter().any(|s| s == "node_waiting"), "no promise to try again: {states:?}");
+    let opens = || super::blob_fill::requests_for_test().iter().filter(|r| **r == format!("{fid} open")).count();
+    sleep_ms(1500).await; // ABSENCE: past every backoff step, no automatic retry
+    assert_eq!(opens(), 1, "one try, no retries");
+    assert!(
+        wait_until(20, async || super::node_offer::heard_health(&p.b_master, "friend").map(|h| h.0) == Some(false)).await,
+        "the owner hears its friend cannot reach the node",
+    );
+    let o_link = crate::api::storage_node::link_for_test(&p.o.store(), &p.o_master, &p.b_master);
+    assert_eq!(o_link.their_friend_ok, Some(false), "O's link shows B cannot reach it");
+    let b_link = crate::api::storage_node::link_for_test(&p.b.store(), &p.b_master, &p.o_master);
+    assert!(b_link.their_node_home, "B's link knows why");
+    assert!(!s6_asked(&p.b, &p.o.device_id, &fid).await, "a node-only card asks no peer");
+    p.node.lookup.set_ips(&host, public);
+    drain_events(&mut p.b);
+    s6_tap(&p.b, &fid, &p.o_master).await;
+    let (states, _) = s6_watch(&mut p.b, &fid, 15, Some("node_gone")).await;
+    assert_eq!(states.last().map(String::as_str), Some("node_gone"), "the tap reached the node this time: {states:?}");
+    assert_eq!(opens(), 2);
+}

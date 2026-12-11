@@ -21597,8 +21597,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   NodeLinkFfi dco_decode_node_link_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
     return NodeLinkFfi(
       weOffer: dco_decode_bool(arr[0]),
       theyAccepted: dco_decode_opt_box_autoadd_bool(arr[1]),
@@ -21608,8 +21608,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       theirFriendOk: dco_decode_opt_box_autoadd_bool(arr[5]),
       ourNodeOk: dco_decode_opt_box_autoadd_bool(arr[6]),
       weReachTheirs: dco_decode_opt_box_autoadd_bool(arr[7]),
-      ourHost: dco_decode_String(arr[8]),
-      theirHost: dco_decode_String(arr[9]),
+      theirNodeHome: dco_decode_bool(arr[8]),
+      ourHost: dco_decode_String(arr[9]),
+      theirHost: dco_decode_String(arr[10]),
     );
   }
 
@@ -21934,22 +21935,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   OwnNodeHealthFfi dco_decode_own_node_health_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 13)
-      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    if (arr.length != 14)
+      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
     return OwnNodeHealthFfi(
       answers: dco_decode_bool(arr[0]),
       accepting: dco_decode_bool(arr[1]),
       holds: dco_decode_opt_box_autoadd_bool(arr[2]),
       reachable: dco_decode_bool(arr[3]),
       keyChanged: dco_decode_bool(arr[4]),
-      atMs: dco_decode_i_64(arr[5]),
-      queued: dco_decode_u_32(arr[6]),
-      uploading: dco_decode_u_32(arr[7]),
-      waiting: dco_decode_u_32(arr[8]),
-      failed: dco_decode_u_32(arr[9]),
-      usedBytes: dco_decode_opt_box_autoadd_u_64(arr[10]),
-      quotaBytes: dco_decode_opt_box_autoadd_u_64(arr[11]),
-      maxFileBytes: dco_decode_opt_box_autoadd_u_64(arr[12]),
+      homeNetwork: dco_decode_bool(arr[5]),
+      atMs: dco_decode_i_64(arr[6]),
+      queued: dco_decode_u_32(arr[7]),
+      uploading: dco_decode_u_32(arr[8]),
+      waiting: dco_decode_u_32(arr[9]),
+      failed: dco_decode_u_32(arr[10]),
+      usedBytes: dco_decode_opt_box_autoadd_u_64(arr[11]),
+      quotaBytes: dco_decode_opt_box_autoadd_u_64(arr[12]),
+      maxFileBytes: dco_decode_opt_box_autoadd_u_64(arr[13]),
     );
   }
 
@@ -26678,6 +26680,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_theirFriendOk = sse_decode_opt_box_autoadd_bool(deserializer);
     var var_ourNodeOk = sse_decode_opt_box_autoadd_bool(deserializer);
     var var_weReachTheirs = sse_decode_opt_box_autoadd_bool(deserializer);
+    var var_theirNodeHome = sse_decode_bool(deserializer);
     var var_ourHost = sse_decode_String(deserializer);
     var var_theirHost = sse_decode_String(deserializer);
     return NodeLinkFfi(
@@ -26689,6 +26692,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       theirFriendOk: var_theirFriendOk,
       ourNodeOk: var_ourNodeOk,
       weReachTheirs: var_weReachTheirs,
+      theirNodeHome: var_theirNodeHome,
       ourHost: var_ourHost,
       theirHost: var_theirHost,
     );
@@ -27221,6 +27225,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_holds = sse_decode_opt_box_autoadd_bool(deserializer);
     var var_reachable = sse_decode_bool(deserializer);
     var var_keyChanged = sse_decode_bool(deserializer);
+    var var_homeNetwork = sse_decode_bool(deserializer);
     var var_atMs = sse_decode_i_64(deserializer);
     var var_queued = sse_decode_u_32(deserializer);
     var var_uploading = sse_decode_u_32(deserializer);
@@ -27235,6 +27240,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       holds: var_holds,
       reachable: var_reachable,
       keyChanged: var_keyChanged,
+      homeNetwork: var_homeNetwork,
       atMs: var_atMs,
       queued: var_queued,
       uploading: var_uploading,
@@ -31841,6 +31847,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_bool(self.theirFriendOk, serializer);
     sse_encode_opt_box_autoadd_bool(self.ourNodeOk, serializer);
     sse_encode_opt_box_autoadd_bool(self.weReachTheirs, serializer);
+    sse_encode_bool(self.theirNodeHome, serializer);
     sse_encode_String(self.ourHost, serializer);
     sse_encode_String(self.theirHost, serializer);
   }
@@ -32335,6 +32342,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_bool(self.holds, serializer);
     sse_encode_bool(self.reachable, serializer);
     sse_encode_bool(self.keyChanged, serializer);
+    sse_encode_bool(self.homeNetwork, serializer);
     sse_encode_i_64(self.atMs, serializer);
     sse_encode_u_32(self.queued, serializer);
     sse_encode_u_32(self.uploading, serializer);

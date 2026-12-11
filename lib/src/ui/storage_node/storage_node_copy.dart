@@ -46,6 +46,10 @@ const kNodeRemoveSubtitle =
 const kNodeRemove = 'Remove';
 const kNodeCheckKey = 'Check fingerprint';
 const kNodeLimitsNote = 'The node computer sets these limits.';
+const kNodeHomeWarning =
+    "This device finds your node at a home network address, which friends "
+    "can't reach. If the address works from outside your home, you can "
+    'ignore this.';
 
 String nodeStatusText(OwnNodeView n, DateTime now) => switch (n.health) {
       OwnNodeHealth.checking => 'Checking...',
@@ -253,14 +257,19 @@ NodeLine nodeFriendLine(NodeLinkView v, String name) {
     return NodeLine("$name's node isn't working right now.", NodeTone.problem);
   }
   if (v.weReachTheirs == false) {
-    return const NodeLine(
-        "You can't reach it from this device.", NodeTone.problem);
+    return v.theirNodeHome
+        ? NodeLine(nodeFriendHomeLine(name), NodeTone.problem)
+        : const NodeLine(
+            "You can't reach it from this device.", NodeTone.problem);
   }
   if (v.theirOwnerOk == true && v.weReachTheirs == true) {
     return const NodeLine('You use it. Working for both of you.', NodeTone.good);
   }
   return const NodeLine('You use it.', NodeTone.neutral);
 }
+
+String nodeFriendHomeLine(String name) =>
+    "It's on $name's home network, so you can't reach it from here.";
 
 /// What a screen reader hears after the profile button's own label while the
 /// link has a problem: the warning dot says it to the eye.

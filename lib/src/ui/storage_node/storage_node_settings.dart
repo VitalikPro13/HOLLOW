@@ -108,7 +108,18 @@ class _StorageNodeSettingsPageState
               _StatusRow(node: node, now: clock),
               SettingsRow(
                 title: kNodeAddress,
-                subtitleWidget: _Mono(node.endpoint),
+                subtitleWidget: node.homeNetwork
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _Mono(node.endpoint),
+                          const SizedBox(height: HollowSpacing.xs),
+                          NodeStatusLine(kNodeHomeWarning, NodeTone.problem,
+                              touch: touch),
+                        ],
+                      )
+                    : _Mono(node.endpoint),
                 trailing: touch
                     ? null
                     : HollowButton.ghost(

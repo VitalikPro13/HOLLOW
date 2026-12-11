@@ -21871,6 +21871,7 @@ impl SseDecode for crate::api::storage_node::NodeLinkFfi {
         let mut var_theirFriendOk = <Option<bool>>::sse_decode(deserializer);
         let mut var_ourNodeOk = <Option<bool>>::sse_decode(deserializer);
         let mut var_weReachTheirs = <Option<bool>>::sse_decode(deserializer);
+        let mut var_theirNodeHome = <bool>::sse_decode(deserializer);
         let mut var_ourHost = <String>::sse_decode(deserializer);
         let mut var_theirHost = <String>::sse_decode(deserializer);
         return crate::api::storage_node::NodeLinkFfi {
@@ -21882,6 +21883,7 @@ impl SseDecode for crate::api::storage_node::NodeLinkFfi {
             their_friend_ok: var_theirFriendOk,
             our_node_ok: var_ourNodeOk,
             we_reach_theirs: var_weReachTheirs,
+            their_node_home: var_theirNodeHome,
             our_host: var_ourHost,
             their_host: var_theirHost,
         };
@@ -22407,6 +22409,7 @@ impl SseDecode for crate::api::storage_node::OwnNodeHealthFfi {
         let mut var_holds = <Option<bool>>::sse_decode(deserializer);
         let mut var_reachable = <bool>::sse_decode(deserializer);
         let mut var_keyChanged = <bool>::sse_decode(deserializer);
+        let mut var_homeNetwork = <bool>::sse_decode(deserializer);
         let mut var_atMs = <i64>::sse_decode(deserializer);
         let mut var_queued = <u32>::sse_decode(deserializer);
         let mut var_uploading = <u32>::sse_decode(deserializer);
@@ -22421,6 +22424,7 @@ impl SseDecode for crate::api::storage_node::OwnNodeHealthFfi {
             holds: var_holds,
             reachable: var_reachable,
             key_changed: var_keyChanged,
+            home_network: var_homeNetwork,
             at_ms: var_atMs,
             queued: var_queued,
             uploading: var_uploading,
@@ -28238,6 +28242,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::storage_node::NodeLinkFfi {
             self.their_friend_ok.into_into_dart().into_dart(),
             self.our_node_ok.into_into_dart().into_dart(),
             self.we_reach_theirs.into_into_dart().into_dart(),
+            self.their_node_home.into_into_dart().into_dart(),
             self.our_host.into_into_dart().into_dart(),
             self.their_host.into_into_dart().into_dart(),
         ]
@@ -28449,6 +28454,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::storage_node::OwnNodeHealthFf
             self.holds.into_into_dart().into_dart(),
             self.reachable.into_into_dart().into_dart(),
             self.key_changed.into_into_dart().into_dart(),
+            self.home_network.into_into_dart().into_dart(),
             self.at_ms.into_into_dart().into_dart(),
             self.queued.into_into_dart().into_dart(),
             self.uploading.into_into_dart().into_dart(),
@@ -33222,6 +33228,7 @@ impl SseEncode for crate::api::storage_node::NodeLinkFfi {
         <Option<bool>>::sse_encode(self.their_friend_ok, serializer);
         <Option<bool>>::sse_encode(self.our_node_ok, serializer);
         <Option<bool>>::sse_encode(self.we_reach_theirs, serializer);
+        <bool>::sse_encode(self.their_node_home, serializer);
         <String>::sse_encode(self.our_host, serializer);
         <String>::sse_encode(self.their_host, serializer);
     }
@@ -33626,6 +33633,7 @@ impl SseEncode for crate::api::storage_node::OwnNodeHealthFfi {
         <Option<bool>>::sse_encode(self.holds, serializer);
         <bool>::sse_encode(self.reachable, serializer);
         <bool>::sse_encode(self.key_changed, serializer);
+        <bool>::sse_encode(self.home_network, serializer);
         <i64>::sse_encode(self.at_ms, serializer);
         <u32>::sse_encode(self.queued, serializer);
         <u32>::sse_encode(self.uploading, serializer);
