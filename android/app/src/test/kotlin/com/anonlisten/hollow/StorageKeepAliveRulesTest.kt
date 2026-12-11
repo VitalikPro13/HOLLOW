@@ -1,5 +1,6 @@
 package com.anonlisten.hollow
 
+import com.anonlisten.hollow.StorageKeepAliveRules.Ask
 import com.anonlisten.hollow.StorageKeepAliveRules.Path
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,10 +30,58 @@ class StorageKeepAliveRulesTest {
     }
 
     @Test
-    fun aStopRightAfterAStartWaitsForStartForeground() {
-        assertEquals(2_000L, StorageKeepAliveRules.stopWaitMs(startedAt = 10_000L, now = 10_000L))
-        assertEquals(500L, StorageKeepAliveRules.stopWaitMs(startedAt = 10_000L, now = 11_500L))
-        assertEquals(0L, StorageKeepAliveRules.stopWaitMs(startedAt = 10_000L, now = 30_000L))
+    fun aServiceIsStoppedFromOutsideOnlyAfterItsStartForeground() {
+        assertTrue(StorageKeepAliveRules.stopServiceNow(foregroundStarted = true))
+        assertFalse(StorageKeepAliveRules.stopServiceNow(foregroundStarted = false))
+    }
+
+    @Test
+    fun aProgressUpdateInTheBackgroundNeverAsksAgain() {
+        for (asked in listOf(true, false)) {
+            assertFalse(StorageKeepAliveRules.mayAsk(Ask.UPDATE, holding = true, wiped = false, up = false, asked = asked, visible = false))
+        }
+    }
+
+    @Test
+    fun anAskRefusedOnScreenIsAskedAgainOnTheNextUpdate() {
+        assertTrue(StorageKeepAliveRules.mayAsk(Ask.UPDATE, holding = true, wiped = false, up = false, asked = false, visible = true))
+        assertFalse(StorageKeepAliveRules.mayAsk(Ask.UPDATE, holding = true, wiped = false, up = false, asked = true, visible = true))
+        assertFalse(StorageKeepAliveRules.mayAsk(Ask.UPDATE, holding = true, wiped = false, up = true, asked = false, visible = true))
+        assertFalse(StorageKeepAliveRules.mayAsk(Ask.UPDATE, holding = true, wiped = true, up = false, asked = false, visible = true))
+        assertFalse(StorageKeepAliveRules.mayAsk(Ask.UPDATE, holding = false, wiped = false, up = false, asked = false, visible = true))
+    }
+
+    @Test
+    fun aStartAsksUnlessUpOrWiped() {
+        for (visible in listOf(true, false)) {
+            assertTrue(StorageKeepAliveRules.mayAsk(Ask.START, holding = true, wiped = false, up = false, asked = false, visible = visible))
+            assertTrue(StorageKeepAliveRules.mayAsk(Ask.START, holding = true, wiped = false, up = false, asked = true, visible = visible))
+            assertFalse(StorageKeepAliveRules.mayAsk(Ask.START, holding = true, wiped = false, up = true, asked = true, visible = visible))
+            assertFalse(StorageKeepAliveRules.mayAsk(Ask.START, holding = true, wiped = true, up = false, asked = false, visible = visible))
+        }
+    }
+
+    @Test
+    fun aResumeAsksOnlyForAHoldWithNothingAskedOrUp() {
+        assertTrue(StorageKeepAliveRules.mayAsk(Ask.FOREGROUND, holding = true, wiped = false, up = false, asked = false, visible = true))
+        assertFalse(StorageKeepAliveRules.mayAsk(Ask.FOREGROUND, holding = false, wiped = false, up = false, asked = false, visible = true))
+        assertFalse(StorageKeepAliveRules.mayAsk(Ask.FOREGROUND, holding = true, wiped = false, up = false, asked = true, visible = true))
+        assertFalse(StorageKeepAliveRules.mayAsk(Ask.FOREGROUND, holding = true, wiped = false, up = true, asked = false, visible = true))
+        assertFalse(StorageKeepAliveRules.mayAsk(Ask.FOREGROUND, holding = true, wiped = true, up = false, asked = false, visible = true))
+    }
+
+    @Test
+    fun theJobIsSizedByWhatIsLeftAndReportsWhatItMoved() {
+        assertEquals(700L, StorageKeepAliveRules.estimate(total = 1_000L, base = 300L))
+        assertEquals(0L, StorageKeepAliveRules.estimate(total = 300L, base = 400L))
+        assertEquals(250L, StorageKeepAliveRules.transferred(sent = 550L, base = 300L))
+        assertEquals(0L, StorageKeepAliveRules.transferred(sent = 100L, base = 300L))
+    }
+
+    @Test
+    fun underAppLockTheTitleIsNeutral() {
+        assertEquals("Hollow", StorageKeepAliveRules.title(hidden = true))
+        assertEquals("Copying to your storage node", StorageKeepAliveRules.title(hidden = false))
     }
 
     @Test

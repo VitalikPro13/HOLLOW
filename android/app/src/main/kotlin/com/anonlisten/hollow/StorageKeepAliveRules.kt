@@ -16,8 +16,8 @@ object StorageKeepAliveRules {
     /** Android 14 (UPSIDE_DOWN_CAKE), the first with user-initiated jobs. */
     const val JOB_MIN_SDK = 34
 
-    /** How long a stop waits after a start, so the service has called startForeground. */
-    const val STOP_AFTER_START_MS = 2_000L
+    /** What asks for the job or service. */
+    enum class Ask { START, UPDATE, FOREGROUND }
 
     fun path(sdk: Int): Path = if (sdk >= JOB_MIN_SDK) Path.JOB else Path.SERVICE
 
@@ -30,8 +30,32 @@ object StorageKeepAliveRules {
         return if (shown.isEmpty()) "$p%" else "$shown, $p%"
     }
 
-    fun stopWaitMs(startedAt: Long, now: Long): Long =
-        (startedAt + STOP_AFTER_START_MS - now).coerceAtLeast(0L)
+    /** The notification title; a neutral one while names may not show (App Lock, HOL-SEC-155). */
+    fun title(hidden: Boolean): String = if (hidden) "Hollow" else "Copying to your storage node"
+
+    /**
+     * Whether to ask for the job or service now. Never after the wipe or while one is up. A
+     * start asks; a progress update or a resume asks only while Hollow is on screen and nothing
+     * is asked yet: an ask refused in the background (Android 12+ services, every user-initiated
+     * job) is not asked again per update, but one refused while starting up on screen is.
+     */
+    fun mayAsk(on: Ask, holding: Boolean, wiped: Boolean, up: Boolean, asked: Boolean, visible: Boolean): Boolean =
+        when (on) {
+            Ask.START -> !wiped && !up
+            Ask.UPDATE, Ask.FOREGROUND -> visible && holding && !wiped && !up && !asked
+        }
+
+    /**
+     * Whether a stop may end the service from outside now: only once it called startForeground,
+     * else Android kills the app. One still starting ends itself when it sees nothing held.
+     */
+    fun stopServiceNow(foregroundStarted: Boolean): Boolean = foregroundStarted
+
+    /** The upload bytes a job scheduled at [base] bytes sent expects, from the hold's total. */
+    fun estimate(total: Long, base: Long): Long = (total - base).coerceAtLeast(0L)
+
+    /** The upload bytes a job scheduled at [base] bytes sent has moved. */
+    fun transferred(sent: Long, base: Long): Long = (sent - base).coerceAtLeast(0L)
 
     /**
      * Whether a job the system stopped runs again later. Only while Dart still holds, and never

@@ -184,8 +184,7 @@ impl MessageStore {
             .unwrap_or_default()
     }
 
-    /// One row of this device.
-    #[cfg(test)]
+    /// One row of this device, whatever its kind.
     pub(crate) fn placement_row(&self, device: &str, fid: &str) -> Option<PlacementRow> {
         let sql = format!("SELECT {ROW_COLS} FROM blob_placements WHERE device = ?1 AND file_id = ?2");
         self.conn.query_row(&sql, params![device, fid], row).optional().ok().flatten()

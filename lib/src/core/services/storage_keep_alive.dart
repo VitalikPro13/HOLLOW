@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../rust/api/storage_node.dart' as node_api;
 import '../providers/os_call_provider.dart';
 import 'keep_alive_controller.dart';
 
@@ -24,33 +25,64 @@ class AndroidKeepAlive implements KeepAliveBinding {
   _invoke;
 
   /// Whether a phone notification may name the file now; App Lock or an
-  /// unknown protection state hides it (`osContentAllowedProvider`).
+  /// unknown protection state hides it (`osContentAllowedProvider`), and the
+  /// title turns to a plain "Hollow" (HOL-SEC-155).
   bool Function() namesShown;
 
   @override
-  void start(String fileName, int percent) => _send('start', fileName, percent);
+  void start(KeepAliveView view) => _send('start', view);
 
   @override
-  void update(String fileName, int percent) =>
-      _send('update', fileName, percent);
+  void update(KeepAliveView view) => _send('update', view);
 
   @override
   void stop() => _call('stop', null);
 
-  void _send(String method, String fileName, int percent) {
+  @override
+  void wipe() => _call('wipe', null);
+
+  /// Android's word that the person stopped the hold from the Task Manager.
+  static void listen(void Function() onStoppedByUser) {
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'stoppedByUser') onStoppedByUser();
+    });
+  }
+
+  static void unlisten() => _channel.setMethodCallHandler(null);
+
+  void _send(String method, KeepAliveView view) {
     bool shown;
     try {
       shown = namesShown();
     } catch (_) {
       shown = false;
     }
-    _call(method, {'name': shown ? fileName : '', 'percent': percent});
+    _call(method, {
+      'name': shown ? view.name : '',
+      'percent': view.percent,
+      'hidden': !shown,
+      'sent': view.sentBytes,
+      'total': view.totalBytes,
+    });
   }
 
   void _call(String method, Map<String, Object?>? args) {
     try {
       _invoke(method, args).catchError((Object _) {});
     } catch (_) {}
+  }
+}
+
+/// Rust's placement state for [fileIds] (a file this device has no job for is
+/// left out); null while the store cannot be read.
+Map<String, String>? openPlacementStates(List<String> fileIds) {
+  try {
+    return {
+      for (final r in node_api.storageNodePlacements(fileIds: fileIds))
+        r.fileId: r.state,
+    };
+  } catch (_) {
+    return null;
   }
 }
 
@@ -74,10 +106,14 @@ final storageKeepAliveProvider = Provider<void>((ref) {
   if (binding is AndroidKeepAlive) {
     binding.namesShown = () => ref.read(osContentAllowedProvider);
     ref.listen<bool>(osContentAllowedProvider, (_, _) => controller.refresh());
+    AndroidKeepAlive.listen(controller.onStoppedByUser);
+    controller.placementTruth = openPlacementStates;
   }
   controller.binding = binding;
   ref.onDispose(() {
-    controller.stopAll();
+    controller.release();
+    controller.placementTruth = null;
+    if (binding is AndroidKeepAlive) AndroidKeepAlive.unlisten();
     controller.binding = const NoKeepAlive();
   });
 });

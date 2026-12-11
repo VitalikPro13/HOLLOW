@@ -66,6 +66,8 @@ const UNBOUND_LARGE_MS: i64 = 10 * 60_000;
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// A job that ended without moving its row waits this long before it is picked again.
 const COOLDOWN_MS: i64 = 5_000;
+/// How long a terminal placement event waits for room in the app's event channel.
+const END_SEND_WAIT: Duration = Duration::from_secs(5);
 /// A body the node cut while a call throttled us is sent again after this; the node is
 /// not parked for it.
 const BODY_CUT_WAIT_MS: i64 = BACKOFF_FIRST_MS;
@@ -293,6 +295,9 @@ struct Device {
     started: bool,
     /// A job that ended without moving its row is not picked again before this.
     cooldown: HashMap<String, i64>,
+    /// Files whose last state told to the app is `uploading`: the app holds Android for
+    /// them until a terminal state follows.
+    told: HashSet<String>,
     #[cfg(test)]
     transport: Option<Arc<dyn PlaceTransport>>,
 }
@@ -478,15 +483,34 @@ impl Ctx {
         tokio::task::spawn_blocking(move || MessageStore::lease(&p, &q).ok().map(|s| f(&s))).await.ok().flatten()
     }
 
-    fn emit(&self, row: &PlacementRow, state: &str, why: Option<&str>, sent: u64) {
-        let _ = self.event_tx.try_send(NetworkEvent::FilePlacement {
+    fn event(&self, row: &PlacementRow, state: &str, why: Option<&str>, sent: u64) -> NetworkEvent {
+        with(&self.device_id, |d| {
+            if state == UPLOADING {
+                d.told.insert(row.fid.clone());
+            } else {
+                d.told.remove(&row.fid);
+            }
+        });
+        NetworkEvent::FilePlacement {
             file_id: row.fid.clone(),
             state: state.to_owned(),
             why: why.map(str::to_owned),
             sent,
             total: row.size,
             node_only: row.node_only,
-        });
+        }
+    }
+
+    /// Progress: a frame lost to a full channel costs nothing, the next one follows.
+    fn emit(&self, row: &PlacementRow, state: &str, why: Option<&str>, sent: u64) {
+        let _ = self.event_tx.try_send(self.event(row, state, why, sent));
+    }
+
+    /// Any other state, the end of the app's hold among them: never dropped for a full
+    /// channel, never waiting past `END_SEND_WAIT` (the placer's own task, not the loop).
+    async fn emit_end(&self, row: &PlacementRow, state: &str, why: Option<&str>, sent: u64) {
+        let ev = self.event(row, state, why, sent);
+        let _ = tokio::time::timeout(END_SEND_WAIT, self.event_tx.send(ev)).await;
     }
 
     async fn set(&self, row: &PlacementRow, state: &'static str, why: Option<&'static str>, next_at: Option<i64>) {
@@ -496,7 +520,12 @@ impl Ctx {
             .await
             .unwrap_or(false);
         if moved {
-            self.emit(row, state, why, if state == PLACED { row.size } else { row.sent });
+            let sent = if state == PLACED { row.size } else { row.sent };
+            if state == UPLOADING {
+                self.emit(row, state, why, sent);
+            } else {
+                self.emit_end(row, state, why, sent).await;
+            }
         }
     }
 
@@ -747,6 +776,7 @@ fn park_in(d: &mut Device, node_id: &str, a: &NodeAnswer, node_now_s: Option<i64
 
 async fn run_job(ctx: Ctx, row: PlacementRow, lane: &'static str, cancel: Arc<AtomicBool>) {
     place_one(&ctx, &row, lane, cancel).await;
+    close_hold(&ctx, &row).await;
     with(&ctx.device_id, |d| {
         d.busy.remove(lane);
         d.running.remove(&row.fid);
@@ -757,6 +787,30 @@ async fn run_job(ctx: Ctx, row: PlacementRow, lane: &'static str, cancel: Arc<At
         }
         d.notify.notify_one();
     });
+}
+
+/// A job that told the app it uploads ends with a terminal state, whatever ended it: a hide's
+/// tombstone, `kill_file_blob` or a prune takes the row and moves nothing, and a held Android
+/// process would never be let go. The store says which; a row still open waits for its next
+/// start, so the app hears `waiting`. Nothing after a wipe.
+async fn close_hold(ctx: &Ctx, row: &PlacementRow) {
+    if stopped() || !with(&ctx.device_id, |d| d.told.contains(&row.fid)) {
+        return;
+    }
+    let (dev, fid) = (ctx.device_id.clone(), row.fid.clone());
+    let now = ctx.db(move |s| s.placement_row(&dev, &fid)).await;
+    let (state, why, sent) = match &now {
+        Some(Some(r)) if r.kind == "place" => match r.state.as_str() {
+            PLACED => (PLACED, None, row.size),
+            FAILED | DROPPED | WAITING => (r.state.as_str(), r.why.as_deref(), r.sent),
+            _ => (WAITING, r.why.as_deref(), r.sent),
+        },
+        Some(Some(r)) => (DROPPED, None, r.sent),
+        Some(None) => (DROPPED, None, row.sent),
+        // The store cannot say: the hold ends all the same, the row keeps its state.
+        None => (WAITING, None, row.sent),
+    };
+    ctx.emit_end(row, state, why, sent).await;
 }
 
 /// Everything one start does, in order (D4).
@@ -1011,6 +1065,10 @@ impl JobObserver {
     }
 
     fn progress(&self) {
+        // A late `uploading` after a cancel would hold the app again with no end after it.
+        if self.cancelled() {
+            return;
+        }
         let sent = (self.done.load(Ordering::SeqCst) + self.body.load(Ordering::SeqCst)).min(self.row.size);
         let now = Instant::now();
         {

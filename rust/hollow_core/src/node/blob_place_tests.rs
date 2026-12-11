@@ -46,6 +46,9 @@ struct Fake {
     /// Sends the blob as this many bodies, each asking its turn and ending with its gap
     /// as `HbpClient`'s parts do (one body otherwise).
     parts: Mutex<Option<u64>>,
+    /// Reports progress once more right after `mid_put` ran, before it looks at cancel (as a
+    /// real body's last piece can).
+    sent_after_hook: std::sync::atomic::AtomicBool,
 }
 
 /// One body on the fake's wire: counted while it streams.
@@ -127,6 +130,9 @@ impl PlaceTransport for Fake {
                 let take = self.mid_put.lock().unwrap().take_if(|(after, _)| at >= *after);
                 if let Some((_, f)) = take {
                     f();
+                    if self.sent_after_hook.load(Ordering::SeqCst) {
+                        obs.sent(at);
+                    }
                     continue;
                 }
                 let n = (256 * 1024).min(len - at);
@@ -1063,4 +1069,130 @@ fn s7_rev_a_placed_row_drops_its_index_and_goes_with_its_card() {
     let kept = s.placement_row("dev-me", "fp").expect("a placed row stays while its card does");
     assert!(kept.idx.is_empty(), "but drops its index");
     assert!(s.placement_row("dev-me", "gone").is_none(), "a row whose card is gone goes");
+}
+
+// e16ka-keepalive (A-S7-9 fix round)
+
+/// The placement states the app was told for `fid`, in order, and whether each came after a
+/// `LargePass` named `marker`.
+fn told(rx: &mut mpsc::Receiver<NetworkEvent>, fid: &str) -> Vec<(String, bool)> {
+    let (mut out, mut past) = (Vec::new(), false);
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            NetworkEvent::FilePlacement { file_id, state, .. } if file_id == fid => out.push((state, past)),
+            NetworkEvent::LargePass { message_id, .. } if message_id == "marker" => past = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn last_told(states: &[(String, bool)]) -> String {
+    states.last().map(|s| s.0.clone()).unwrap_or_default()
+}
+
+/// F1 (review proof rev_ka_a): a post hidden mid-upload leaves the app a terminal `dropped`;
+/// without it Android's hold for the upload never ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16ka_a_hide_mid_upload_ends_the_apps_hold() {
+    let mut f = Fix::new(3 * MIB);
+    let (db, pass) = (f.db.clone(), f.pass.clone());
+    *f.fake.mid_put.lock().unwrap() = Some((MIB, Box::new(move || {
+        MessageStore::open(&db, &pass).unwrap().set_dm_message_hidden(MID, 9).unwrap();
+    })));
+    f.start();
+    f.until("tombstone gone", |f| f.fake.count("put") == 1 && f.fake.count("delete") == 1 && f.row(&f.fid).is_none()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let fid = f.fid.clone();
+    let states = told(&mut f.rx, &fid);
+    assert!(states.iter().any(|s| s.0 == UPLOADING), "premise: the app was told it uploads: {states:?}");
+    assert_eq!(last_told(&states), DROPPED, "events for the hidden file: {states:?}; the app is left holding");
+}
+
+/// F1: a post hidden after its body landed whole (the job's own tombstone, no `placed`)
+/// ends the app's hold too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16ka_b_hide_after_the_body_landed_ends_the_apps_hold() {
+    let mut f = Fix::new(MIB);
+    let (db, pass) = (f.db.clone(), f.pass.clone());
+    *f.fake.after_put.lock().unwrap() = Some(Box::new(move || {
+        MessageStore::open(&db, &pass).unwrap().set_dm_message_hidden(MID, 9).unwrap();
+    }));
+    f.start();
+    f.until("tombstone gone", |f| f.fake.count("delete") == 1 && f.row(&f.fid).is_none()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let fid = f.fid.clone();
+    let states = told(&mut f.rx, &fid);
+    assert!(states.iter().any(|s| s.0 == UPLOADING), "premise: the app was told it uploads: {states:?}");
+    assert_eq!(last_told(&states), DROPPED, "events for the hidden file: {states:?}");
+}
+
+/// F1: an end rides a bounded wait, never the drop-prone `try_send`: a full event channel
+/// that drains late still gets `placed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16ka_c_a_full_event_channel_still_gets_the_end() {
+    let mut f = Fix::new(MIB);
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(NetworkEvent::LargePass { message_id: "fill".into(), name: String::new(), sent: 0, total: 0, done: false }).unwrap();
+    f.tx = tx;
+    f.start();
+    f.until("placed in the store", |f| f.row(&f.fid).is_some_and(|r| r.state == PLACED)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut states = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            Ok(Some(NetworkEvent::FilePlacement { file_id, state, .. })) if file_id == f.fid => {
+                let end = state == PLACED;
+                states.push(state);
+                if end {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(states.last().map(String::as_str), Some(PLACED), "the end was dropped on a full channel: {states:?}");
+}
+
+/// F1: a cancelled job reports no more progress: a late `uploading` after the cancel would
+/// hold the app again with nothing after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16ka_d_no_progress_after_a_cancel() {
+    let mut f = Fix::new(3 * MIB);
+    f.fake.sent_after_hook.store(true, Ordering::SeqCst);
+    let (db, pass, tx) = (f.db.clone(), f.pass.clone(), f.tx.clone());
+    *f.fake.mid_put.lock().unwrap() = Some((MIB, Box::new(move || {
+        MessageStore::open(&db, &pass).unwrap().set_dm_message_hidden(MID, 9).unwrap();
+        // Past the progress throttle, so only the cancel can hold the next report back.
+        std::thread::sleep(Duration::from_millis(1_100));
+        tx.try_send(NetworkEvent::LargePass { message_id: "marker".into(), name: String::new(), sent: 0, total: 0, done: false }).unwrap();
+    })));
+    f.start();
+    f.until("tombstone gone", |f| f.fake.count("delete") == 1 && f.row(&f.fid).is_none()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let fid = f.fid.clone();
+    let states = told(&mut f.rx, &fid);
+    assert!(!states.iter().any(|s| s.1 && s.0 == UPLOADING), "progress after the cancel: {states:?}");
+    assert_eq!(last_told(&states), DROPPED, "{states:?}");
+}
+
+/// F1/F2: after the wipe the app hears nothing more of an upload (its hold already ended for
+/// good in the app; a late `waiting` would only be noise).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16ka_e_nothing_is_told_after_a_wipe() {
+    let mut f = Fix::new(3 * MIB);
+    let tx = f.tx.clone();
+    *f.fake.mid_put.lock().unwrap() = Some((MIB, Box::new(move || {
+        tx.try_send(NetworkEvent::LargePass { message_id: "marker".into(), name: String::new(), sent: 0, total: 0, done: false }).unwrap();
+        stop_for_wipe();
+    })));
+    f.start();
+    f.until("the put ended", |f| f.fake.count("put") == 1 && !is_running(&f.dev(), &f.fid)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let fid = f.fid.clone();
+    let states = told(&mut f.rx, &fid);
+    assert!(states.iter().any(|s| !s.1 && s.0 == UPLOADING), "premise: the app was told it uploads: {states:?}");
+    assert!(!states.iter().any(|s| s.1), "told after the wipe: {states:?}");
 }

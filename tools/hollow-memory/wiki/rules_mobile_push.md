@@ -103,26 +103,42 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   that reaches its friend only through our node) or a large pass holds the process through
   `StorageKeepAlive.kt` (channel `hollow/storage_keep_alive`, registered only from
   `MainActivity.configureFlutterEngine`): a user-initiated data transfer job on API 34+
-  (`StorageKeepAliveJob`, `RUN_USER_INITIATED_JOBS`, any network so mobile data too; it can be
-  scheduled only while Hollow is visible, a refusal is asked again on the next progress update)
-  and a `dataSync` foreground service below (`StorageKeepAliveService`); the path rule and the
-  notification text live in `StorageKeepAliveRules.kt`. Dart: `KeepAliveController` (fed by
-  `FilePlacement`/`LargePass` events) drives `AndroidKeepAlive` (`storage_keep_alive.dart`), put in
-  place by `storageKeepAliveProvider`, which `relayTriggersProvider` watches; the notification
-  "Copying to your storage node", "{file}, {percent}%" follows the OLDEST running upload (never
-  flips between two) and names the file only while `osContentAllowedProvider` allows (App Lock
-  or unknown protection = percent only; the lock screen never shows the name). It ends when the
-  last upload ends, at once on a wipe (`clearLocalSecretsAfterDestroy` calls `stopAll()` first,
-  no network wait) and when the engine goes (`onEngineWillDestroy` cancels the job; EngineExit
-  then ends the process); a job the system restarts in a fresh process finds nothing held and
-  ends. Without the notification permission (33+) the job or service still runs and shows only
-  in the Task Manager. Play: the `dataSync` type needs the Console's foreground service
-  declaration (video of a person starting the transfer); no form exists for user-initiated jobs,
-  their use is held to the policy (user-initiated network transfers only). Small files and
-  own-only copies get none; iOS and desktops hold nothing (`NoKeepAlive`): iOS uploads only while
-  Hollow is open plus the OS grace (a background URLSession cannot stream the re-seal source),
-  and the card says keep Hollow open. Guards: `test/storage_keep_alive_test.dart`,
-  `test/keep_alive_controller_test.dart`, `StorageKeepAliveRulesTest`.
+  (`StorageKeepAliveJob`, `RUN_USER_INITIATED_JOBS`, any network so mobile data too, sized by
+  `setEstimatedNetworkBytes` with the hold's bytes still to send, and reporting
+  `updateTransferredNetworkBytes`/`updateEstimatedNetworkBytes` as it runs, since the system may
+  size the job's run time by the expected transfer) and a `dataSync` foreground service below
+  (`StorageKeepAliveService`). An ask refused in the background (every user-initiated job, any
+  service on 12+) is asked again only on the next start, when the activity resumes, or on a
+  progress update while Hollow is on screen (a cold start can be refused while still coming up),
+  never per update from the background; a stop ends the service from outside only once it called `startForeground`
+  (else Android kills the app), one still starting ends itself. The rules live in
+  `StorageKeepAliveRules.kt`. Dart: `KeepAliveController` (fed by `FilePlacement`/`LargePass`
+  events) drives `AndroidKeepAlive` (`storage_keep_alive.dart`), put in place by
+  `storageKeepAliveProvider`, which `relayTriggersProvider` watches; the notification "Copying to
+  your storage node", "{file}, {percent}%" follows the OLDEST running upload (never flips between
+  two); while `osContentAllowedProvider` says no (App Lock, unknown protection) its title is a
+  plain "Hollow" and it shows the percent only (HOL-SEC-155); the lock screen never shows the
+  name. Ends: the last upload's end; per-key ends are NOT trusted alone (a lost one held the
+  process for its life): Rust sends every end with a bounded wait (`blob_place` `emit_end`, an
+  upload the app was told of always ends with a terminal state, `dropped` when a hide, kill or
+  prune took its row) and Dart checks its holds against Rust's queue (`storage_node_placements`)
+  on new keys, ends, progress at most every 5 s and a 60 s timer, and lets go of any key silent
+  for 10 minutes. The wipe (`clearLocalSecretsAfterDestroy` calls `stopAll()` first, no network
+  wait) LATCHES: Dart's controller and Kotlin's `wipe` refuse every later start in the process,
+  so a queued upload event never re-holds or names a file after a duress code or a remote
+  destroy. Disposal of the providers uses `release()` (no latch). A Task Manager stop is told to
+  Dart (`stoppedByUser`): the uploads it held stay off, a new one holds. The engine going ends
+  it too (`onEngineWillDestroy` cancels the job; EngineExit then ends the process); a job the
+  system restarts in a fresh process finds nothing held and ends. Without the notification
+  permission (33+) the job or service still runs and shows only in the Task Manager. Android
+  ships as a direct APK for now; IF Hollow is ever distributed on Google Play, the `dataSync`
+  type needs the Console's foreground service declaration (video of a person starting the
+  transfer); no form exists for user-initiated jobs, their use is held to the policy
+  (user-initiated network transfers only). Small files and own-only copies get none; iOS and
+  desktops hold nothing (`NoKeepAlive`): iOS uploads only while Hollow is open plus the OS grace
+  (a background URLSession cannot stream the re-seal source), and the card says keep Hollow
+  open. Guards: `test/storage_keep_alive_test.dart`, `test/keep_alive_controller_test.dart`,
+  `StorageKeepAliveRulesTest`, `blob_place_tests` `e16ka_*`.
 
 ## Notifications
 

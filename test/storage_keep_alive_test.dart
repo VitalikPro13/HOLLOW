@@ -19,12 +19,17 @@ String _read(String path) =>
 class _Log implements KeepAliveBinding {
   final calls = <String>[];
   @override
-  void start(String fileName, int percent) => calls.add('start');
+  void start(KeepAliveView view) => calls.add('start');
   @override
-  void update(String fileName, int percent) => calls.add('update');
+  void update(KeepAliveView view) => calls.add('update');
   @override
   void stop() => calls.add('stop');
+  @override
+  void wipe() => calls.add('wipe');
 }
+
+KeepAliveView _v(String name, int percent, [int sent = 0, int total = 0]) =>
+    (name: name, percent: percent, sentBytes: sent, totalBytes: total);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -41,19 +46,25 @@ void main() {
     final calls = <String>[];
     var shown = true;
     final b = AndroidKeepAlive(
-      invoke: (m, a) async => calls.add('$m ${a?['name']} ${a?['percent']}'),
+      invoke: (m, a) async => calls.add(
+        '$m ${a?['name']} ${a?['percent']} ${a?['hidden']} '
+        '${a?['sent']}/${a?['total']}',
+      ),
       namesShown: () => shown,
     );
-    b.start('film.mkv', 0);
-    b.update('film.mkv', 30);
+    b.start(_v('film.mkv', 0, 0, 900));
+    b.update(_v('film.mkv', 30, 270, 900));
     shown = false;
-    b.update('film.mkv', 31);
+    b.update(_v('film.mkv', 31, 279, 900));
     b.stop();
+    b.wipe();
     expect(calls, [
-      'start film.mkv 0',
-      'update film.mkv 30',
-      'update  31',
-      'stop null null',
+      'start film.mkv 0 false 0/900',
+      'update film.mkv 30 false 270/900',
+      // Hidden: no name, and Android's title turns neutral (HOL-SEC-155).
+      'update  31 true 279/900',
+      'stop null null null null/null',
+      'wipe null null null null/null',
     ]);
   });
 
@@ -71,9 +82,10 @@ void main() {
           namesShown: () => true,
         );
         for (final b in [later, now]) {
-          b.start('a', 1);
-          b.update('a', 2);
+          b.start(_v('a', 1));
+          b.update(_v('a', 2));
           b.stop();
+          b.wipe();
         }
         await pumpEventQueue();
       }, (e, _) => errors.add(e));
@@ -115,8 +127,50 @@ void main() {
         'update  11',
         'stop null null',
       ]);
+      expect(k.placementTruth, isNotNull, reason: "Rust's queue backs holds");
       c.dispose();
       expect(k.binding, isA<NoKeepAlive>());
+      expect(k.placementTruth, isNull);
+    },
+  );
+
+  test(
+    "Android's Task Manager stop reaches the controller; disposal is no latch",
+    () async {
+      final messenger =
+          TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+      const channel = MethodChannel(AndroidKeepAlive.channelName);
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final c = ProviderContainer(
+        overrides: [storageKeepAliveSupportedProvider.overrideWithValue(true)],
+      );
+      c.read(storageKeepAliveProvider);
+      k.placementTruth = null;
+      k.onLargePass('pass:a', 'a.iso', 1);
+      await messenger.handlePlatformMessage(
+        AndroidKeepAlive.channelName,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('stoppedByUser'),
+        ),
+        (_) {},
+      );
+      expect(k.runningCount, 0, reason: 'Android already let go');
+      k.onLargePass('pass:a', 'a.iso', 2);
+      expect(k.runningCount, 0, reason: 'what the person stopped stays off');
+      k.onLargePass('pass:b', 'b.iso', 1);
+      expect(k.runningCount, 1, reason: 'a new upload holds again');
+      c.dispose();
+      final log = _Log();
+      k.binding = log;
+      k.onLargePass('pass:c', 'c.iso', 1);
+      expect(log.calls, ['start'], reason: 'a disposal never latches');
+      await pumpEventQueue();
+      expect(calls, ['start', 'start', 'stop']);
     },
   );
 
@@ -134,8 +188,10 @@ void main() {
     k.binding = log;
     k.onLargePass('pass', 'big.iso', 10);
     unawaited(clearLocalSecretsAfterDestroy().catchError((_) {}));
-    expect(log.calls, ['start', 'stop']);
+    expect(log.calls, ['start', 'wipe']);
     expect(k.runningCount, 0);
+    k.onLargePass('pass', 'big.iso', 11);
+    expect(log.calls, ['start', 'wipe'], reason: 'the wipe latches');
   });
 
   test('Android registers the job, the service and the channel', () {
