@@ -101,7 +101,10 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
 
   @override
   void dispose() {
-    if (_owns) _close();
+    if (_owns) {
+      _close();
+      widget.onController?.call(null);
+    }
     super.dispose();
   }
 
@@ -119,7 +122,9 @@ class _MediaVideoPageState extends State<MediaVideoPage> {
     setState(() => _opening = true);
     try {
       final session = await MediaPlaybackSession.open(path);
-      if (!mounted) {
+      // Swiped past while it opened: a neighbour kept alive off screen must
+      // not start playing there.
+      if (!mounted || !widget.isCurrent) {
         session.attachViewer();
         session.releaseViewer();
         return;

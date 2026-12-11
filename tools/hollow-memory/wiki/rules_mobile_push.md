@@ -14,6 +14,12 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   call DOCKS in each page's own column (shell, server page, chat), never floats over rows,
   NEVER the `app.dart` builder; selection providers are cleared in `.then()`, NOT
   `dispose()`. `feedback_mobile_ui_patterns`.
+- A full-bleed phone route that rotates (the media viewer, the fullscreen share) keeps every
+  control inside `MediaQuery.paddingOf`, on all four sides: in landscape the notch sits on a
+  LONG edge and the home indicator on the bottom; the picture may run under them, a control
+  never does. Facing margins stay even (take the wider side inset for both). Its sheets are
+  `showHollowSheet`s at the 640 cap, centred, their content clear of what the sheet still overlaps,
+  and its controls 44 pt targets (Dec 11, iPhone 13 mini; wiki `ui_media_viewer` "Phone layout").
 - A drag that brings a page in (`HollowSwipeIn`) lands nothing once its page is no longer
   current: a route pushed mid-drag (the lock cover, a call, a dialog) cancels the finger
   as a RELEASE, and must stay on top. Its preview is a raw entry: `OverlayHosts`.
