@@ -99,7 +99,30 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   phone); banners name no hidden server, nor does the Android voice room notification (title
   and server picture, blanked for good if the server is hidden mid-room). Wiki `security_write_gates` §68, §71.
 
-- Storage node uploads (S7, D15): on Android a node-only upload (a DM file over 34 MB that reaches its friend only through our node) or a large pass should keep the process alive with a user-initiated data transfer job (API 34+, `RUN_USER_INITIATED_JOBS`, scheduled at send while visible; a Play Console declaration) or a `dataSync` foreground service below 34, with the progress notification "Copying to your storage node" fed by `FilePlacement` events; small files and own-only copies get none. PENDING (A-S7-9, after session C's Android work lands): Dart has the `keepAliveController` interface with a no-op Android binding. iOS uploads only while Hollow is open plus the OS grace (a background URLSession cannot stream the re-seal source); the card says keep Hollow open.
+- Storage node uploads (S7, D15, A-S7-9): on Android a node-only upload (a DM file over 34 MB
+  that reaches its friend only through our node) or a large pass holds the process through
+  `StorageKeepAlive.kt` (channel `hollow/storage_keep_alive`, registered only from
+  `MainActivity.configureFlutterEngine`): a user-initiated data transfer job on API 34+
+  (`StorageKeepAliveJob`, `RUN_USER_INITIATED_JOBS`, any network so mobile data too; it can be
+  scheduled only while Hollow is visible, a refusal is asked again on the next progress update)
+  and a `dataSync` foreground service below (`StorageKeepAliveService`); the path rule and the
+  notification text live in `StorageKeepAliveRules.kt`. Dart: `KeepAliveController` (fed by
+  `FilePlacement`/`LargePass` events) drives `AndroidKeepAlive` (`storage_keep_alive.dart`), put in
+  place by `storageKeepAliveProvider`, which `relayTriggersProvider` watches; the notification
+  "Copying to your storage node", "{file}, {percent}%" follows the OLDEST running upload (never
+  flips between two) and names the file only while `osContentAllowedProvider` allows (App Lock
+  or unknown protection = percent only; the lock screen never shows the name). It ends when the
+  last upload ends, at once on a wipe (`clearLocalSecretsAfterDestroy` calls `stopAll()` first,
+  no network wait) and when the engine goes (`onEngineWillDestroy` cancels the job; EngineExit
+  then ends the process); a job the system restarts in a fresh process finds nothing held and
+  ends. Without the notification permission (33+) the job or service still runs and shows only
+  in the Task Manager. Play: the `dataSync` type needs the Console's foreground service
+  declaration (video of a person starting the transfer); no form exists for user-initiated jobs,
+  their use is held to the policy (user-initiated network transfers only). Small files and
+  own-only copies get none; iOS and desktops hold nothing (`NoKeepAlive`): iOS uploads only while
+  Hollow is open plus the OS grace (a background URLSession cannot stream the re-seal source),
+  and the card says keep Hollow open. Guards: `test/storage_keep_alive_test.dart`,
+  `test/keep_alive_controller_test.dart`, `StorageKeepAliveRulesTest`.
 
 ## Notifications
 

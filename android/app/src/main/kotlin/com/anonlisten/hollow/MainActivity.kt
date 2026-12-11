@@ -141,6 +141,8 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             }
 
+        StorageKeepAlive.register(this, flutterEngine)
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {

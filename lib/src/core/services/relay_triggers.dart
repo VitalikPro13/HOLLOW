@@ -12,6 +12,7 @@ import '../providers/connection_status_provider.dart';
 import '../providers/member_panel_provider.dart';
 import 'link_keep_alive.dart';
 import 'realtime_session_flag.dart';
+import 'storage_keep_alive.dart';
 
 /// A window back in focus probes only after this long away: a shorter absence
 /// sits inside one heartbeat cycle (15 s beat, 10 s deadline, plan 9.5).
@@ -434,6 +435,8 @@ class _Burst {
 final relayTriggersProvider = Provider<RelayTriggers>((ref) {
   // Lives as long as the triggers: Android's half of keeping a presenter reachable.
   ref.watch(linkKeepAliveProvider);
+  // And of holding the process for storage node uploads.
+  ref.watch(storageKeepAliveProvider);
   return wireRelayTriggers(
       ref,
       RelayTriggers(
