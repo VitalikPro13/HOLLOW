@@ -263,3 +263,35 @@ async fn pre_auth_refusals_from_one_address_are_bounded() {
     assert_eq!(n.req("DELETE", &path, &h, b"").await.status, 404);
     n.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev_claim_two_racing_claims_take_the_node_once_and_it_survives_a_restart() {
+    let cfg = config("revclaim");
+    let n = TestNode::start_unclaimed(cfg.clone()).await;
+    let roster = owner_roster();
+    let token = n.mint_token().await;
+    let (d3, d1) = (kp(3), device(1));
+    let (a, b) = tokio::join!(n.claim(&d3, &token, &roster), n.claim(&d1, &token, &roster));
+    let codes = [a.status, b.status];
+    assert_eq!(codes.iter().filter(|c| **c == 200).count(), 1, "{codes:?} {} {}", a.error(), b.error());
+    n.stop().await;
+    let n = TestNode::start_unclaimed(cfg).await;
+    assert_eq!(n.claim(&device(2), &token, &roster).await.error(), "claimed");
+    assert_eq!(n.put(&device(1), &blob_of_plain(10, 2)).await.status, 201);
+    n.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rev_claim_a_token_reminted_before_the_reload_is_void_at_once() {
+    let n = TestNode::start_unclaimed(config("revclaim2")).await;
+    let roster = owner_roster();
+    let t1 = n.mint_token().await;
+    {
+        let store = n.node.store.lock().unwrap();
+        crate::mint_setup_token(&store, &n.node_key()).unwrap();
+    }
+    let r = n.claim(&kp(3), &t1, &roster).await;
+    assert_eq!(r.status, 503, "an old token after a re-mint is never a claim: {}", r.error());
+    assert_eq!(r.error(), "retry");
+    n.stop().await;
+}

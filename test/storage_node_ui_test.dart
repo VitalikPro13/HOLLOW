@@ -312,6 +312,13 @@ void main() {
       await tester.tap(find.text(kNodeNext));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('node-token')), findsOneWidget);
+      final tokenField = tester.widget<TextField>(find.descendant(
+          of: find.byKey(const ValueKey('node-token')),
+          matching: find.byType(TextField)));
+      expect(tokenField.autocorrect, isFalse,
+          reason: 'the keyboard never changes the token');
+      expect(tokenField.enableSuggestions, isFalse,
+          reason: 'nor learns it');
       final confirm = find.widgetWithText(HollowButton, kNodeTrustConfirm);
       expect(tester.widget<HollowButton>(confirm).onPressed, isNull,
           reason: 'no token, no confirm');

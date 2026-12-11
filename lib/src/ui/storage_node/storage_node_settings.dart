@@ -446,6 +446,8 @@ class _NodeConnectDialogState extends ConsumerState<NodeConnectDialog>
           HollowTextField(
             key: const ValueKey('node-token'),
             controller: _token,
+            autocorrect: false,
+            enableSuggestions: false,
             hintText: kNodeTokenHint,
             onChanged: (_) => setState(() {}),
             onSubmitted: (_) => _ready ? _trust(probe) : null,

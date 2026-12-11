@@ -435,6 +435,8 @@ pub(crate) fn command_step<'a>(
                 return;
             }
             NodeCommand::NodeConnect { endpoint, node_id, token, reply } => {
+                // Zeroized from here on, every return included.
+                let token = zeroize::Zeroizing::new(token);
                 let roster = lease().ok().and_then(|s| super::roster_book::load(&s, local_master));
                 spawn_connect(cmd_tx, device, roster, endpoint, node_id, token, reply);
                 return;
@@ -491,7 +493,7 @@ fn spawn_connect(
     roster: Option<crate::identity::roster::Roster>,
     endpoint: String,
     node_id: String,
-    token: String,
+    token: zeroize::Zeroizing<String>,
     reply: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) {
     let (cmd_tx, device) = (cmd_tx.clone(), device.clone());
@@ -504,7 +506,6 @@ fn spawn_connect(
             let _ = reply.send(Err("The storage node client is not running".into()));
             return;
         };
-        let token = zeroize::Zeroizing::new(token);
         match super::node_connect::connect(&client, &device, &roster, &endpoint, &node_id, &token, super::types::now_ms()).await {
             Ok(addr) => {
                 let target = super::hbp_client::NodeTarget { addr: addr.clone(), own: true };

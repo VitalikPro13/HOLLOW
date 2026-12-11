@@ -1217,4 +1217,49 @@ pub(crate) mod tests {
         p.iss = "not-a-peer-id".into();
         assert_eq!(parse_pass(&encode_pass(&p)), Err(Refusal::Malformed));
     }
+
+    #[test]
+    fn rev_claim_a_pre_s8_token_hash_row_refuses_every_claim() {
+        let id = identity();
+        let s = personal_scope(&id.m());
+        let token = [5u8; 32];
+        let legacy = serde_json::to_vec(&serde_json::json!({"owner": null, "token_hash": hex::encode(Sha256::digest(token))})).unwrap();
+        let mut a = RosterAuthority::new(NODE, Some(&legacy));
+        let r = signed_req(&kp(3), pass_for(&kp(3), &s, NOW, NOW + 100), "POST", "/admin/claim", 0, None);
+        assert_eq!(a.admin(AdminOp::Claim { proof: proof_for(&token, &kp(3), &id.m()), roster: id.roster.clone() }, &r.as_hbp(None), NOW), Err(Refusal::BadToken));
+        let mut forged = [0u8; 64];
+        forged[..32].copy_from_slice(&Sha256::digest(token));
+        assert_eq!(a.admin(AdminOp::Claim { proof: forged, roster: id.roster.clone() }, &r.as_hbp(None), NOW), Err(Refusal::BadToken));
+        assert!(!a.claimed());
+        // A malformed or uppercase stored key fails closed.
+        let up = serde_json::to_vec(&serde_json::json!({"setup_key": hex::encode(setup_signer(&token).public_key_bytes()).to_uppercase()})).unwrap();
+        let mut b = RosterAuthority::new(NODE, Some(&up));
+        assert_eq!(b.admin(AdminOp::Claim { proof: proof_for(&token, &kp(3), &id.m()), roster: id.roster.clone() }, &r.as_hbp(None), NOW), Err(Refusal::BadToken));
+    }
+
+    #[test]
+    fn rev_claim_a_new_mint_voids_the_old_token_and_a_claim_spends_it() {
+        let id = identity();
+        let s = personal_scope(&id.m());
+        let claim = |a: &mut RosterAuthority, token: [u8; 32]| {
+            let r = signed_req(&kp(3), pass_for(&kp(3), &s, NOW, NOW + 100), "POST", "/admin/claim", 0, None);
+            a.admin(AdminOp::Claim { proof: proof_for(&token, &kp(3), &id.m()), roster: id.roster.clone() }, &r.as_hbp(None), NOW)
+        };
+        let mut a = RosterAuthority::new(NODE, None);
+        a.set_setup_token(&[1; 32]);
+        a.set_setup_token(&[2; 32]);
+        assert_eq!(claim(&mut a, [1; 32]), Err(Refusal::BadToken));
+        claim(&mut a, [2; 32]).unwrap();
+        let saved = String::from_utf8(a.export()).unwrap();
+        assert!(saved.contains("\"setup_key\":null"), "{saved}");
+        let mut b = RosterAuthority::new(NODE, Some(saved.as_bytes()));
+        b.release_owner();
+        assert_eq!(claim(&mut b, [2; 32]), Err(Refusal::BadToken), "release voids the spent token");
+        // The node key or the device key signing claim_bytes is no proof.
+        let mut c = RosterAuthority::new(NODE, None);
+        c.set_setup_token(&[3; 32]);
+        let r = signed_req(&kp(3), pass_for(&kp(3), &s, NOW, NOW + 100), "POST", "/admin/claim", 0, None);
+        let by_dev = kp(3).sign(&claim_bytes(&NODE, &kp(3).peer_id(), &id.m()));
+        assert_eq!(c.admin(AdminOp::Claim { proof: by_dev, roster: id.roster.clone() }, &r.as_hbp(None), NOW), Err(Refusal::BadToken));
+    }
 }
