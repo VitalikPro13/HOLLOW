@@ -14,16 +14,35 @@ import 'package:hollow/src/rust/api/network.dart' as network_api;
 class WebRtcNativeLog {
   static bool _started = false;
 
-  /// Whether [line] holds key material: the frame cryptor logs each key it
-  /// derives (raw and derived) at info level. The stderr sink in
-  /// `flutter_webrtc_base.cc` drops the same lines.
-  static bool carriesKey(String line) =>
-      line.contains('derived_key') || line.contains('raw_key');
+  /// Whether [line] holds key material: the frame cryptor's key derivations
+  /// and the ICE password (info), libsrtp's key and salt dumps (verbose). None
+  /// is logged at warning and up in the shipped engines; this holds them off
+  /// disk on a widened (HOLLOW_WEBRTC_LOG=info) run. The stderr sink in
+  /// `flutter_webrtc_base.cc` drops the key derivations.
+  static bool carriesKey(String line) => _keyMarkers.any(line.contains);
 
-  /// Desktop only: the mobile plugins have no log sink method.
+  static const _keyMarkers = <String>[
+    'derived_key',
+    'raw_key',
+    ' pwd: ',
+    'cipher key: ',
+    'auth key: ',
+    'cipher salt: ',
+    ' SALT = ',
+    ': key: ',
+  ];
+
+  /// Desktop and iPhone (the shared darwin plugin carries the sink; it is how
+  /// the iPhone screen share's broadcast stats reach the debug log). Android's
+  /// plugin has no log sink method.
   static void start() {
     if (_started) return;
-    if (!(Platform.isWindows || Platform.isLinux || Platform.isMacOS)) return;
+    if (!(Platform.isWindows ||
+        Platform.isLinux ||
+        Platform.isMacOS ||
+        Platform.isIOS)) {
+      return;
+    }
     _started = true;
     FlutterWebRTCEventChannel.instance.handleEvents.stream.listen((data) {
       final map = data['onLogData'];

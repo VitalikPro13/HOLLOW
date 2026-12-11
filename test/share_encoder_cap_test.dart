@@ -1,0 +1,89 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:hollow/src/core/services/screen_share_service.dart';
+
+void main() {
+  group('share cap math', () {
+    test('a reported capture size is used as is', () {
+      expect(
+        ScreenShareService.captureSizeFrom(
+            {'width': 2560, 'height': 1440}, 1920, 1080),
+        (2560, 1440),
+      );
+    });
+
+    test('an unknown size on a landscape cap assumes 1920x1080', () {
+      expect(ScreenShareService.captureSizeFrom({}, 1920, 1080), (1920, 1080));
+      expect(ScreenShareService.captureSizeFrom({}, 1280, 720), (1920, 1080));
+    });
+
+    // The iPhone broadcast track reports no settings and phones share with a
+    // portrait 1080x1920 cap: a landscape guess scaled every frame by 1.78.
+    test('an unknown size on a portrait cap assumes a portrait capture', () {
+      final (w, h) = ScreenShareService.captureSizeFrom({}, 1080, 1920);
+      expect((w, h), (1080, 1920));
+      expect(ScreenShareService.scaleDownFor(w, h, 1080, 1920), 1.0);
+    });
+
+    test('a portrait viewer cap below the guess still scales to fit it', () {
+      final (w, h) = ScreenShareService.captureSizeFrom({}, 720, 1280);
+      expect(ScreenShareService.scaleDownFor(w, h, 720, 1280), 1.5);
+    });
+
+    test('scale fits the capture inside the cap box', () {
+      expect(ScreenShareService.scaleDownFor(540, 1170, 1080, 1920), 1.0);
+      expect(ScreenShareService.scaleDownFor(3840, 2160, 1920, 1080), 2.0);
+      expect(
+          ScreenShareService.scaleDownFor(1344, 2992, 1080, 1920),
+          closeTo(1.558, 0.001));
+    });
+  });
+
+  group('share send stats line', () {
+    StatsReport r(String type, Map<String, dynamic> v) =>
+        StatsReport('$type-${v['rid'] ?? ''}', type, 0, v);
+
+    test('names the source and every encoded layer', () {
+      final line = ScreenShareService.shareSendStatsLine([
+        r('media-source', {
+          'kind': 'video',
+          'width': 540,
+          'height': 1170,
+          'framesPerSecond': 29,
+          'frames': 900,
+        }),
+        r('codec', {'mimeType': 'video/H264'}),
+        r('outbound-rtp', {
+          'kind': 'video',
+          'codecId': 'codec-',
+          'frameWidth': 540,
+          'frameHeight': 1170,
+          'framesPerSecond': 28,
+          'framesEncoded': 870,
+          'framesSent': 869,
+          'qualityLimitationReason': 'none',
+          'encoderImplementation': 'VideoToolbox',
+          'totalEncodeTime': 4.35,
+          'targetBitrate': 2500000,
+        }),
+      ]);
+      expect(line, isNotNull);
+      expect(line, contains('source 540x1170@29fps frames=900'));
+      expect(line, contains('-:540x1170@28fps'));
+      expect(line, contains('enc=VideoToolbox'));
+      expect(line, contains('codec=video/H264'));
+      expect(line, contains('limit=none'));
+      expect(line, contains('encoded=870'));
+      expect(line, contains('encMs=5.0'));
+      expect(line, contains('target=2500kbps'));
+    });
+
+    test('no video outbound and no source = nothing to log', () {
+      expect(
+          ScreenShareService.shareSendStatsLine([
+            r('outbound-rtp', {'kind': 'audio'}),
+          ]),
+          isNull);
+    });
+  });
+}

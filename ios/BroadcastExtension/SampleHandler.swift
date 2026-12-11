@@ -36,6 +36,12 @@ class SampleHandler: RPBroadcastSampleHandler {
         // in the flutter_webrtc fork.
         static let videoSocketFileName = "rtc_SSFD"
         static let audioSocketFileName = "rtc_SSFD_audio"
+        // About one 590x1280 JPEG: one write per frame instead of dozens at
+        // the 8 KB default, and never several frames queued behind the newest
+        // (one in flight stays the newest). Audio keeps the default: its
+        // drop-oldest queue holds the ~1 s latency bound, a big buffer would
+        // hold seconds of PCM ahead of it.
+        static let videoSendBuffer: Int32 = 128 * 1024
     }
 
     private var videoConnection: BroadcastSocketConnection?
@@ -53,7 +59,8 @@ class SampleHandler: RPBroadcastSampleHandler {
     override init() {
         super.init()
         if let connection = BroadcastSocketConnection(
-            filePath: socketFilePath(Constants.videoSocketFileName)) {
+            filePath: socketFilePath(Constants.videoSocketFileName),
+            sendBufferBytes: Constants.videoSendBuffer) {
             videoConnection = connection
             setupVideoConnection()
             uploader = SampleUploader(connection: connection)

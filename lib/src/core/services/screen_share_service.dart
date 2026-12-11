@@ -293,7 +293,7 @@ class ScreenShareService {
                 captureWidth > 0 &&
                 captureHeight > 0)
             ? (captureWidth, captureHeight)
-            : _captureSizeOf(sender.track!);
+            : _captureSizeOf(sender.track!, maxWidth, maxHeight);
         for (final encoding in params.encodings!) {
           // Simulcast ingest legs: the 'q' layer tracks the cap at half per
           // axis; everything else (incl. the 'f' layer) gets the full cap.
@@ -315,19 +315,43 @@ class ScreenShareService {
   /// Capture dimensions from track.getSettings(), defaulting to 1920x1080
   /// when the platform reports nothing. Logged loudly, because a wrong
   /// assumption here computes a wrong scale factor.
-  (int, int) _captureSizeOf(MediaStreamTrack track) {
+  (int, int) _captureSizeOf(
+      MediaStreamTrack track, int capWidth, int capHeight) {
     Map<dynamic, dynamic> settings = const {};
     try {
       settings = track.getSettings();
     } catch (_) {}
-    final w = settings['width'] as int?;
-    final h = settings['height'] as int?;
-    if (w == null || h == null || w <= 0 || h <= 0) {
+    final size = captureSizeFrom(settings, capWidth, capHeight);
+    final w = settings['width'], h = settings['height'];
+    if (w is! int || h is! int || w <= 0 || h <= 0) {
       _log('[HOLLOW-SCREEN] track.getSettings() has no capture size '
-          '($settings) — assuming 1920x1080');
-      return (1920, 1080);
+          '($settings) — assuming ${size.$1}x${size.$2}');
     }
-    return (w, h);
+    return size;
+  }
+
+  /// The capture size the cap math works from: the track's reported size,
+  /// else an assumed 1920x1080 turned to the cap's orientation.
+  ///
+  /// Phones share with a portrait cap and the iPhone broadcast track reports
+  /// no size, so a landscape guess scaled iPhone shares by 1.78, for good
+  /// when the post-connect re-apply came before the broadcast's first frame.
+  @visibleForTesting
+  static (int, int) captureSizeFrom(
+      Map<dynamic, dynamic> settings, int capWidth, int capHeight) {
+    final w = settings['width'], h = settings['height'];
+    if (w is int && h is int && w > 0 && h > 0) return (w, h);
+    return capHeight > capWidth ? (1080, 1920) : (1920, 1080);
+  }
+
+  /// `scaleResolutionDownBy` that fits a capture inside the cap box.
+  @visibleForTesting
+  static double scaleDownFor(
+      int captureWidth, int captureHeight, int maxWidth, int maxHeight) {
+    if (captureWidth <= maxWidth && captureHeight <= maxHeight) return 1.0;
+    final scaleW = captureWidth / maxWidth;
+    final scaleH = captureHeight / maxHeight;
+    return scaleW > scaleH ? scaleW : scaleH;
   }
 
   /// Builds the send encoding handed to addTransceiver. Encodings supplied
@@ -343,7 +367,7 @@ class ScreenShareService {
       // temporal layer; null lets libwebrtc pick per-codec.
       ..numTemporalLayers = null
       ..rid = rid;
-    final (capW, capH) = _captureSizeOf(track);
+    final (capW, capH) = _captureSizeOf(track, maxWidth, maxHeight);
     _configureVideoEncoding(encoding, capW, capH, maxWidth, maxHeight, fps);
     return encoding;
   }
@@ -373,15 +397,12 @@ class ScreenShareService {
     int maxHeight,
     int fps,
   ) {
-    if (captureWidth > maxWidth || captureHeight > maxHeight) {
-      final scaleW = captureWidth / maxWidth;
-      final scaleH = captureHeight / maxHeight;
-      final scale = scaleW > scaleH ? scaleW : scaleH;
-      encoding.scaleResolutionDownBy = scale;
+    final scale =
+        scaleDownFor(captureWidth, captureHeight, maxWidth, maxHeight);
+    encoding.scaleResolutionDownBy = scale;
+    if (scale != 1.0) {
       _log('[HOLLOW-SCREEN] Set scaleResolutionDownBy=$scale '
           '(${captureWidth}x$captureHeight -> ${maxWidth}x$maxHeight)');
-    } else {
-      encoding.scaleResolutionDownBy = 1.0;
     }
 
     encoding.maxFramerate = fps;
@@ -1367,7 +1388,10 @@ class ScreenShareService {
   Future<bool> _consentLooksStale(RTCPeerConnection pc) async {
     try {
       final stats = await pc.getStats();
-      if (pc == _pc) _noteRouteIn(stats);
+      if (pc == _pc) {
+        _noteRouteIn(stats);
+        _noteSendStatsIn(stats);
+      }
       StatsReport? pair;
       for (final r in stats) {
         if (r.type != 'candidate-pair') continue;
@@ -1573,6 +1597,67 @@ class ScreenShareService {
 
   @visibleForTesting
   void debugStatsReading(List<StatsReport> stats) => _noteRouteIn(stats);
+
+  DateTime? _sendStatsLoggedAt;
+
+  /// How often an outgoing leg logs what it sends, from the stats reading the
+  /// liveness watchdog already takes (never a poll of its own).
+  static const _kSendStatsEvery = Duration(seconds: 10);
+
+  void _noteSendStatsIn(List<StatsReport> stats) {
+    if (_capFps == null) return; // Incoming leg.
+    final now = DateTime.now();
+    final last = _sendStatsLoggedAt;
+    if (last != null && now.difference(last) < _kSendStatsEvery) return;
+    _sendStatsLoggedAt = now;
+    final line = shareSendStatsLine(stats);
+    if (line != null) _log('[HOLLOW-SCREEN] Send stats: $line');
+  }
+
+  /// One line naming what reaches the share's video source and what each
+  /// encoded layer sends, so one log tells where frames are lost: before the
+  /// source (capture), at the encoder (`limit`, `encMs`) or on the wire.
+  @visibleForTesting
+  static String? shareSendStatsLine(Iterable<StatsReport> stats) {
+    String fmt(Object? v) => v is num
+        ? (v == v.roundToDouble() ? '${v.toInt()}' : v.toStringAsFixed(1))
+        : '?';
+    final codecs = <String, String>{};
+    for (final r in stats) {
+      if (r.type == 'codec') {
+        final mime = r.values['mimeType'];
+        if (mime is String) codecs[r.id] = mime;
+      }
+    }
+    String? source;
+    final layers = <String>[];
+    for (final r in stats) {
+      final v = r.values;
+      final kind = v['kind'] ?? v['mediaType'];
+      if (kind != 'video') continue;
+      if (r.type == 'media-source') {
+        source = 'source ${fmt(v['width'])}x${fmt(v['height'])}'
+            '@${fmt(v['framesPerSecond'])}fps frames=${fmt(v['frames'])}';
+      } else if (r.type == 'outbound-rtp') {
+        final encoded = v['framesEncoded'];
+        final encTime = v['totalEncodeTime'];
+        final encMs = encoded is num && encoded > 0 && encTime is num
+            ? (encTime * 1000 / encoded).toStringAsFixed(1)
+            : '?';
+        final target = v['targetBitrate'];
+        layers.add('${v['rid'] ?? '-'}:${fmt(v['frameWidth'])}x'
+            '${fmt(v['frameHeight'])}@${fmt(v['framesPerSecond'])}fps '
+            'enc=${v['encoderImplementation'] ?? '?'} '
+            'codec=${codecs[v['codecId']] ?? '?'} '
+            'limit=${v['qualityLimitationReason'] ?? '?'} '
+            'encoded=${fmt(encoded)} sent=${fmt(v['framesSent'])} '
+            'encMs=$encMs '
+            'target=${target is num ? '${(target / 1000).round()}kbps' : '?'}');
+      }
+    }
+    if (source == null && layers.isEmpty) return null;
+    return [source ?? 'source ?', ...layers].join(' | ');
+  }
 
   Future<void> _handleRemoteVideoTrack(RTCTrackEvent event) async {
     // Dispose any previously-synthesized remote stream before replacing it;

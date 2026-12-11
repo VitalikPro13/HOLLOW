@@ -593,17 +593,24 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 #endif
 
 -(void) initLoggerCallback:(RTCLoggingSeverity)severity {
-  if(loggerCallback == nil) {
+  // Hollow fork: RTCCallbackLogger registers its sink at the severity it holds
+  // when start: runs and ignores later changes, so the stock order (start, then
+  // severity) forwarded every INFO line (ICE passwords, SFrame key derivations)
+  // whatever Dart asked for. Severity goes first; a change restarts the sink.
+  // Pinned by run_native_tests.sh log-sink-severity-darwin.
+  if (loggerCallback != nil) {
+    if (loggerCallback.severity == severity) return;
+    [loggerCallback stop];
+  } else {
     loggerCallback = [RTC_OBJC_TYPE(RTCCallbackLogger) new];
-    [loggerCallback start:^(NSString *logMessage) {
-      postEvent(self.eventSink, @{
-        @"event" : @"onLogData",
-        @"data" : logMessage
-      });
-    }];
   }
-
   loggerCallback.severity = severity;
+  [loggerCallback start:^(NSString *logMessage) {
+    postEvent(self.eventSink, @{
+      @"event" : @"onLogData",
+      @"data" : logMessage
+    });
+  }];
 }
 
 -(RTCLoggingSeverity)str2LogSeverity:(NSString*)str {

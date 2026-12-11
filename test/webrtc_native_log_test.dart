@@ -17,10 +17,29 @@ void main() {
         isTrue);
   });
 
+  test('ICE passwords and libsrtp key dumps never reach the log either', () {
+    expect(
+        WebRtcNativeLog.carriesKey('(p2p_transport_channel.cc:1): Set ICE ufrag: '
+            'abcd pwd: secretpassword on transport audio'),
+        isTrue);
+    expect(WebRtcNativeLog.carriesKey('SRTP log: aes icm: key: 00112233'), isTrue);
+    expect(
+        WebRtcNativeLog.carriesKey('SRTP log: srtp: cipher key: 00112233'), isTrue);
+    expect(WebRtcNativeLog.carriesKey('SRTP log: srtp: auth key: 0011'), isTrue);
+    expect(
+        WebRtcNativeLog.carriesKey('SRTP log: srtp: cipher salt: 0011'), isTrue);
+    expect(WebRtcNativeLog.carriesKey('SRTP log: srtp: RTP SALT = 0011'), isTrue);
+  });
+
   test('ordinary native lines still do', () {
     expect(WebRtcNativeLog.carriesKey('(audio_device_pulse_linux.cc:42): Failed to '
         'initialize the audio device module'), isFalse);
     expect(WebRtcNativeLog.carriesKey('FrameCryptorTransformer::decryptFrame() '
         'failed'), isFalse);
+    expect(
+        WebRtcNativeLog.carriesKey('[HOLLOW-SCREEN] broadcast in: 29.8 fps 590x1280 '
+            'decodeMs=6.1 kb=95 failed=0 resyncs=0 | extension: rk=30.0 sent=29.6 '
+            'paced=0 busy=1 failed=0 encMs=9.0 kb=95 in=1080x2340 out=590x1280 memMB=22'),
+        isFalse);
   });
 }

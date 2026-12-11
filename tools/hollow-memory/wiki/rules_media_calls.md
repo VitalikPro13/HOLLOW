@@ -554,8 +554,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
-  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (21 modes: 10 registrar modes under
-  TSan + ASan, any host with GLib, plus `ice-servers`, `share-pick`, `share-target-linux`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin` and `share-windows-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (24 modes: 10 registrar modes under
+  TSan + ASan, any host with GLib, plus `ice-servers`, `share-pick`, `share-target-linux`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin`, `share-windows-darwin`, `broadcast-parser-darwin`, `broadcast-math-darwin` and `log-sink-severity-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 
 ## Screen share
@@ -775,6 +775,19 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   realtime Rust crates REQUIRE `[profile.dev.package.*] opt-level=3` (else fake
   "jitter"); iOS: NEVER add message types to the `rtc_SSFD` socket.
   `project_mobile_screen_share_send`.
+- iPhone share video (a17): the extension paces by presentation time to 30 fps (never an
+  "every Nth frame" rule: ReplayKit sends only on screen change), long edge at most 1280,
+  JPEG q0.85, one frame in flight, a refused frame held and sent on the trailing edge
+  (`FrameGate`; a still screen's last frame must arrive); video socket buffers about one frame
+  (128 KB), the AUDIO socket at the default (never share a buffer size between them); the app parses with `HollowBroadcastFrameParser.h`
+  (never CFHTTPMessage: it wedges once a read holds two frames) and decodes on the CPU
+  (ImageIO), never CoreImage/Metal: the app is BACKGROUNDED for most of a share and iOS
+  refuses background GPU work. A cap whose capture size is unknown assumes the cap's
+  orientation (`captureSizeFrom`). Diagnose from ONE hollow_debug.log: `broadcast in:`
+  (extension + reader, every 5 s) and `Send stats:` (encoder, every 10 s). The darwin
+  native log sink sets its severity BEFORE `start:` (the engine fixes it at start; the stock
+  order forwarded every info line, ICE passwords and SFrame key derivations included),
+  `log-sink-severity-darwin`, R-ME-16. Wiki `services_voice_webrtc` (Sender MOBILE).
 - A share start awaits the capture picker (Android consent, the iOS broadcast sheet, the Wayland
   portal) while the app stays usable: what it opens stays in locals until its last await and is
   closed when a leave, kick, stop or hang-up took its session meanwhile; a join into another room

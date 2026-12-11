@@ -65,6 +65,15 @@
 #                entries and live on this Mac, a refusal reaching a warning-level
 #                log sink, and the macOS build of FlutterRTCDesktopCapturer.m
 #                filtering both the listing and desktopSourceAdded. No permission.
+#   broadcast-parser-darwin  the iPhone broadcast video socket parser
+#                (ios/Classes/Broadcast/HollowBroadcastFrameParser.h) keeps a
+#                second frame that shares a read, skips junk, refuses bounds.
+#   broadcast-math-darwin  the iPhone broadcast extension's frame pacer (30 fps
+#                by presentation time), output size and stats header
+#                (ios/BroadcastExtension/BroadcastFrameMath.swift in the app).
+#   log-sink-severity-darwin  the darwin plugin's native log sink forwards
+#                only the severity Dart asked for (the real initLoggerCallback
+#                body from FlutterWebRTCPlugin.m in a stub; WebRTC pod, macOS).
 # No argument runs MODES, or every mode. Extra compiler flags (e.g.
 # -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR, LINUX_DIR
 # and LIBWEBRTC_INCLUDE point at another copy of the sources under test. ASan
@@ -81,7 +90,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux dfn-swap dfn-swap-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux dfn-swap dfn-swap-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin log-sink-severity-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -321,6 +330,40 @@ gum_source_darwin() {
   echo "gum-source-darwin: passed (getUserAudio selects the sourceId on macOS)"
 }
 
+log_sink_severity_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local fw dir
+  fw="$(ls -d "$repo"/ios/Pods/WebRTC-SDK/WebRTC.xcframework/macos* "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod"; return 0; fi
+  dir="$(mktemp -d)"
+  awk '/^-\(void\) initLoggerCallback:/{on=1} on{print} on&&/^}/{exit}' \
+    "${PLUGIN_SRC:-$plugin/common/darwin/Classes/FlutterWebRTCPlugin.m}" > "$dir/init_logger_callback.inc"
+  if ! grep -q 'start:' "$dir/init_logger_callback.inc"; then
+    echo "  FAIL initLoggerCallback not found in the plugin"; return 1
+  fi
+  clang -fobjc-arc -g -F"$fw" -I"$dir" -framework WebRTC -framework Foundation -Wl,-rpath,"$fw" \
+    "$plugin/macos/test/log_sink_severity_test.m" -o "$dir/log_sink_severity" &&
+    "$dir/log_sink_severity"
+}
+
+broadcast_parser_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local dir
+  dir="$(mktemp -d)"
+  clang -Wall -Wextra -g -fsanitize=address,undefined -I"$plugin/ios/Classes/Broadcast" \
+    "$plugin/ios/test/broadcast_frame_parser_test.c" -o "$dir/broadcast_parser" &&
+    "$dir/broadcast_parser"
+}
+
+broadcast_math_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  local dir
+  dir="$(mktemp -d)"
+  swiftc "$repo/ios/BroadcastExtension/BroadcastFrameMath.swift" \
+    "$repo/ios/test/broadcast_frame_math/main.swift" -o "$dir/broadcast_math" &&
+    "$dir/broadcast_math"
+}
+
 share_windows_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
   local fw flutter_fw classes dir rc src list added
@@ -405,6 +448,18 @@ for mode in $modes; do
       ;;
     share-windows-darwin)
       if ! share_windows_darwin; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    log-sink-severity-darwin)
+      if ! log_sink_severity_darwin; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    broadcast-parser-darwin)
+      if ! broadcast_parser_darwin; then echo "FAILED: $mode"; status=1; fi
+      continue
+      ;;
+    broadcast-math-darwin)
+      if ! broadcast_math_darwin; then echo "FAILED: $mode"; status=1; fi
       continue
       ;;
     lifetime|renderer|firstframe|vector|string) binary=registrar_asan ;;

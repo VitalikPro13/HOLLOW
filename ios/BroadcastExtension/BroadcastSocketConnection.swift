@@ -31,12 +31,20 @@ class BroadcastSocketConnection: NSObject {
     private var networkQueue: DispatchQueue?
     private var shouldKeepRunning = false
 
-    init?(filePath path: String) {
+    /// [sendBufferBytes] raises SO_SNDBUF (best effort); nil keeps the 8 KB
+    /// default. The kernel queues up to that many bytes before a write
+    /// waits, so it is also how far the socket can lag the newest sample.
+    init?(filePath path: String, sendBufferBytes: Int32? = nil) {
         filePath = path
         socketHandle = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard socketHandle != -1 else {
             NSLog("[HollowBroadcast] failure: create socket")
             return nil
+        }
+        if var sendBuffer = sendBufferBytes,
+           setsockopt(socketHandle, SOL_SOCKET, SO_SNDBUF, &sendBuffer,
+                      socklen_t(MemoryLayout<Int32>.size)) != 0 {
+            NSLog("[HollowBroadcast] SO_SNDBUF not raised (\(errno))")
         }
         super.init()
     }
