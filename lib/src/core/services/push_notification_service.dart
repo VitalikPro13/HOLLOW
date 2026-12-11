@@ -4,6 +4,7 @@ import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import 'package:firebase_core/firebase_core.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
@@ -14,6 +15,7 @@ import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/message_preview.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/peer_id_label.dart';
+import 'package:hollow/src/core/services/ios_launch_gate.dart';
 import 'package:hollow/src/core/services/relay_triggers.dart' show kPushNudge;
 import 'package:hollow/src/core/services/unified_push_service.dart';
 import 'package:hollow/src/rust/api/identity.dart' as identity_api;
@@ -1834,13 +1836,64 @@ class PushNotificationService {
     }
   }
 
+  /// FCM message ids of the taps already routed: on iOS one tap can come both
+  /// from firebase and from the app's own copy ([deliverHeldIosTaps]).
+  static final _routedTaps = <String>{};
+  static const _routedTapsCap = 64;
+
   /// Routes an FCM tap (a banner tapped while backgrounded or at cold start)
   /// to the right chat, based on the push type.
   static Future<void> _deliverFromRemote(RemoteMessage? message) async {
     if (message == null) return;
+    await _deliverTap(message.messageId, message.data);
+  }
+
+  @visibleForTesting
+  static Future<void> debugDeliverRemoteTap(RemoteMessage message) =>
+      _deliverFromRemote(message);
+
+  /// iOS: the banner taps AppDelegate kept, routed through the same path.
+  /// firebase_messaging hands a tap to Dart through a one-slot buffer that a
+  /// foreground push displaces while the app is held behind the screen or
+  /// booting, and never reports a tap on the push that launched the process.
+  @visibleForTesting
+  static Future<void> deliverHeldIosTaps() async {
+    if (defaultTargetPlatform != TargetPlatform.iOS) return;
+    List<Object?>? taps;
+    try {
+      taps = await const MethodChannel(
+        IosLaunchGate.channelName,
+      ).invokeListMethod<Object?>('takeTaps');
+    } catch (_) {
+      return;
+    }
+    for (final tap in taps ?? const <Object?>[]) {
+      if (tap is! Map) continue;
+      String? id;
+      final fields = <String, dynamic>{};
+      for (final e in tap.entries) {
+        final key = e.key, value = e.value;
+        if (key is! String || value is! String) continue;
+        if (key == 'gcm.message_id') {
+          id = value;
+        } else if (!key.startsWith('gcm.') && !key.startsWith('google.')) {
+          fields[key] = value;
+        }
+      }
+      await _deliverTap(id, fields);
+    }
+  }
+
+  static Future<void> _deliverTap(
+      String? messageId, Map<String, dynamic> fields) async {
+    if (messageId != null && messageId.isNotEmpty) {
+      if (!_routedTaps.add(messageId)) return;
+      if (_routedTaps.length > _routedTapsCap) {
+        _routedTaps.remove(_routedTaps.first);
+      }
+    }
     // A sealed wake is opened here too; one we cannot open just opens the app.
-    final data =
-        await openFirebaseWake(message.data, rustReady: true, tap: true);
+    final data = await openFirebaseWake(fields, rustReady: true, tap: true);
     if (data == null) return;
     if (data['type'] == 'channel_wake') {
       _deliverOpenChannel(data['server'] as String? ?? '',
@@ -1893,6 +1946,10 @@ class PushNotificationService {
       await requestMobileNotificationPermission();
     }
     await _deliverColdStartTaps();
+    if (Platform.isIOS) {
+      await deliverHeldIosTaps();
+      WidgetsBinding.instance.addObserver(_HeldTapsOnResume());
+    }
 
     debugPrint('[HOLLOW-PUSH] Push notification service initialized');
   }
@@ -2027,6 +2084,16 @@ class PushNotificationService {
   Future<void> reregisterToken() async {
     if (_currentToken != null) {
       _registerTokenWithRelay(_currentToken!);
+    }
+  }
+}
+
+/// Every return to the screen routes the taps iOS reported while away.
+class _HeldTapsOnResume with WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      PushNotificationService.deliverHeldIosTaps().catchError((_) {});
     }
   }
 }

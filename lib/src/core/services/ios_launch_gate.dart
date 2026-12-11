@@ -18,6 +18,10 @@ abstract final class IosLaunchGate {
   /// How often the state is asked again; a lifecycle change asks at once.
   static const kPoll = Duration(milliseconds: 500);
 
+  /// The last ask got no answer (the channel is not registered, as when the
+  /// root view is not a FlutterViewController): the app booted ungated.
+  static bool unanswered = false;
+
   /// Returns once the app is on screen: at once off iOS, when it already is, or
   /// when the platform cannot say (the boot then runs as it always did). The
   /// time it held, null when it did not wait.
@@ -52,8 +56,11 @@ abstract final class IosLaunchGate {
 
   static Future<bool> _behind(Future<bool> Function() ask) async {
     try {
-      return await ask();
+      final behind = await ask();
+      unanswered = false;
+      return behind;
     } catch (_) {
+      unanswered = true;
       return false;
     }
   }

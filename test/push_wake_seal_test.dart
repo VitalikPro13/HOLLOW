@@ -100,23 +100,31 @@ void main() {
     expect(source, isNot(contains('message.data[')),
         reason: 'raw FCM fields are never read');
     expect(source, isNot(contains('handlePushWake(message.data')));
-    String body(String entry) {
+    // A top-level function ends at '\n}\n', a class member at '\n  }\n'.
+    String body(String entry, {bool member = false}) {
       final start = source.indexOf(entry);
       expect(start, isNonNegative, reason: entry);
-      return source.substring(start, source.indexOf('\n}\n', start));
+      final end = source.indexOf(member ? '\n  }\n' : '\n}\n', start);
+      expect(end, greaterThan(start), reason: entry);
+      return source.substring(start, end);
     }
 
     expect(body('Future<void> _firebaseBackgroundHandler('),
         contains('firebaseWake(message.data)'));
     // iOS acts on nothing; elsewhere the wake is opened before anything reads it.
     final wake = body('Future<void> firebaseWake(');
+    expect(wake, isNot(contains('fields[')), reason: 'raw fields are never read');
     final opened = wake.indexOf('openFirebaseWake(');
     expect(opened, isNonNegative);
     expect(opened, lessThan(wake.indexOf('handlePushWake(')));
-    expect(body('static Future<void> _deliverFromRemote('),
-        contains('openFirebaseWake('));
-    final tap = source.indexOf('static Future<void> _deliverFromRemote(');
-    expect(source.substring(tap, tap + 400), contains('tap: true'),
+    // Both tap sources go through the one router, which only routes.
+    expect(body('static Future<void> _deliverFromRemote(', member: true),
+        contains('_deliverTap('));
+    expect(body('static Future<void> deliverHeldIosTaps(', member: true),
+        contains('_deliverTap('));
+    final route = body('static Future<void> _deliverTap(', member: true);
+    expect(route, contains('openFirebaseWake('));
+    expect(route, contains('tap: true'),
         reason: 'a tap must not spend the blob the handler acts on');
     expect(source, isNot(contains("data['cid']")),
         reason: 'sealed wakes carry no banner id');

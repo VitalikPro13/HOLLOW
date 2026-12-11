@@ -125,7 +125,8 @@ ONLY — E2EE preserved).
   `apns-collapse-id: iosCollapseId(sender)` for a BARE token only (a keyed token
   gets none, see "Sealed wakes"). Payload aps: generic
   `alert:{title:'Hollow', body:'New message'}`, `sound:'default'`,
-  `mutable-content:1` (triggers the NSE), `content-available:1`.
+  `mutable-content:1` (triggers the NSE). NO `content-available` (dropped Dec 11): it made
+  iOS launch a dead app behind the screen for every push (see the iOS crux below).
 - `iosCollapseId(peerId)`: deterministic FNV-1a 31-bit hash → used as the APNs
   notification identifier of a plain (0.12.1-style) wake so a new push REPLACES the peer's banner. **Must match
   the Dart `_iosCollapseId` byte-for-byte** (push_notification_service.dart).
@@ -373,8 +374,9 @@ the app is **force-killed** (Apple won't relaunch a user-terminated app). Only t
 iOS content resolution happens in the NSE.
 
 **The app adds nothing to an iOS push (Dec 11, build 0.15.0 (67) fix).** The sidecar's
-alert carries `content-available` too, so iOS also wakes a suspended app and LAUNCHES a
-dead (not user-closed) one BEHIND THE SCREEN. That launch used to run all of `main()`:
+alert carried `content-available` too (dropped in the same fix; a relay whose sidecar
+predates it still sends it), so iOS also woke a suspended app and LAUNCHED a dead (not
+user-closed) one BEHIND THE SCREEN. That launch used to run all of `main()`:
 App Lock keys, `=== Node starting ===`, a relay session RelayTriggers took for on screen
 (a background launch reports `inactive` from `viewWillAppear`, never `paused`), topic
 and channel catch-up, WebRTC with the sender, and the live `notifyDm` posted a SECOND,
@@ -395,9 +397,20 @@ so the next push launched it again: two banners and a kill per push. Now:
   on iOS it ran in the app's isolate and reset `hollowDataDir` to the private
   `Documents/hollow` (log: "The data folder was set already, so ... was not used"),
   which moved the NSE heartbeat and push log out of the App Group.
-- `onMessageOpenedApp` is listened BEFORE `onBackgroundMessage` registers: that first
-  touch drains what iOS queued while the app waited, a banner tap included.
-Guards: `test/ios_launch_gate_test.dart`, `test/ios_push_wake_banner_test.dart`.
+- Banner taps: firebase_messaging hands a tap to Dart through a ONE-SLOT channel buffer,
+  so a foreground push that lands while the app is held or booting (push init runs after
+  unlock and node start) displaces it, and it never reports a tap on the push that
+  launched the process (`_initialNotificationID`). `ForegroundBannerPresenter` (firebase
+  forwards every response to it) keeps each remote tap (no `NotificationId`, default
+  action, last 8); Dart takes them over `hollow/launch` `takeTaps` at push init and on
+  every `resumed` (`deliverHeldIosTaps`) and routes them through `_deliverTap` with
+  firebase's own taps: `openFirebaseWake(tap: true)`, each FCM message id once.
+  `onMessageOpenedApp` is still listened BEFORE `onBackgroundMessage` registers.
+- If `hollow/launch` does not answer (the channel is registered only when the root view
+  is a FlutterViewController) the gate boots ungated and logs
+  `[HOLLOW-LAUNCH] gate channel missing, booting`.
+Guards: `test/ios_launch_gate_test.dart`, `test/ios_push_wake_banner_test.dart`,
+`test/ios_held_tap_test.dart`, sidecar `test/fcm_message.test.js`.
 
 ### Files
 - `ios/NotificationService/NotificationService.swift` — the NSE.

@@ -69,12 +69,30 @@ void main() {
     expect(await wait.timeout(const Duration(seconds: 5)), isNotNull);
   });
 
-  test('a platform that cannot answer boots as before', () async {
+  test('a platform that cannot answer boots as before, and says so', () async {
     final held = await IosLaunchGate.waitUntilOnScreen(
       ios: true,
-      behindScreen: () async => throw PlatformException(code: 'missing'),
+      behindScreen: () async => throw MissingPluginException(),
     );
     expect(held, isNull);
+    expect(IosLaunchGate.unanswered, isTrue);
+    await IosLaunchGate.waitUntilOnScreen(
+      ios: true,
+      behindScreen: () async => false,
+    );
+    expect(IosLaunchGate.unanswered, isFalse);
+  });
+
+  test('main() logs a gate that got no answer', () {
+    final src = File('lib/main.dart').readAsStringSync();
+    expect(
+      src,
+      matches(
+        RegExp(
+          r'if \(IosLaunchGate\.unanswered\)[\s\S]{0,120}gate channel missing',
+        ),
+      ),
+    );
   });
 
   test('main() waits behind the screen before any boot step', () {

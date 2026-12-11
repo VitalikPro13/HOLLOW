@@ -181,6 +181,11 @@ Future<void> main(List<String> args) async {
     }
   }
 
+  if (IosLaunchGate.unanswered) {
+    network_api
+        .logFromDart(message: '[HOLLOW-LAUNCH] gate channel missing, booting')
+        .catchError((_) {});
+  }
   if (heldBehindScreen != null) {
     network_api
         .logFromDart(

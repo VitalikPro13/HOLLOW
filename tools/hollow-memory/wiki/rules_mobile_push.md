@@ -176,7 +176,18 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   every push. A boot there joined the relay as an on-screen session, posted a second
   banner and was frozen holding the App Group database lock (0xdead10cc). Nothing new
   may run before that gate; guards `test/ios_launch_gate_test.dart`,
-  `test/ios_push_wake_banner_test.dart`, wiki `push_notifications`.
+  `test/ios_push_wake_banner_test.dart`, wiki `push_notifications`. The sidecar sends no
+  `content-available`, so iOS has no reason to launch or wake the app for a push.
+- iOS banner taps are kept natively (`ForegroundBannerPresenter`) and taken over
+  `hollow/launch` `takeTaps` at push init and every resume, routed with firebase's own
+  once per FCM message id: firebase's one-slot buffer loses a tap a foreground push
+  displaces while the app is held or booting, and the launching push's tap entirely.
+  Guard `test/ios_held_tap_test.dart`.
+- UIScene migration (Xcode 27, memory `project_ios_uiscene_migration`): the
+  `hollow/launch` channel (gate answer and held taps) must be registered BEFORE Dart's
+  `main()` asks it, and `ForegroundBannerPresenter` must stay the notification center
+  delegate set before launch ends. A missing channel boots ungated and logs
+  `[HOLLOW-LAUNCH] gate channel missing, booting`: treat that line as a bug.
 - iOS foreground presentation = `ForegroundBannerPresenter` (AppDelegate), set before launch
   finishes so firebase_messaging adopts it as its forward target: pushes stay silent, banners
   Hollow posts itself show by their flags. With no delegate, firebase shows nothing (#96).

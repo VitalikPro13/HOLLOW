@@ -212,6 +212,38 @@ final class ForegroundBannerPresenter: NSObject, UNUserNotificationCenterDelegat
     if info["presentBadge"] as? Bool == true { options.insert(.badge) }
     completionHandler(options)
   }
+
+  /// Taps on remote banners, kept until Dart takes them (hollow/launch
+  /// "takeTaps"). firebase_messaging forwards every response here but hands
+  /// Dart a tap through a one-slot buffer that a foreground push displaces
+  /// while the app is held or booting, and never reports a tap on the push that
+  /// launched the process. Dart routes each FCM message id once.
+  private var heldTaps: [[String: String]] = []
+
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    let info = response.notification.request.content.userInfo
+    // flutter_local_notifications' own banners carry NotificationId.
+    if info["NotificationId"] == nil
+      && response.actionIdentifier == UNNotificationDefaultActionIdentifier
+    {
+      var fields: [String: String] = [:]
+      for (key, value) in info {
+        if let key = key as? String, let value = value as? String { fields[key] = value }
+      }
+      heldTaps.append(fields)
+      if heldTaps.count > 8 { heldTaps.removeFirst(heldTaps.count - 8) }
+    }
+    completionHandler()
+  }
+
+  func takeTaps() -> [[String: String]] {
+    defer { heldTaps = [] }
+    return heldTaps
+  }
 }
 
 /// A background task Dart holds across work that must not be frozen half done:
@@ -398,12 +430,16 @@ struct TaskHolds {
 
       // hollow/launch → whether the app runs behind the screen (a push launched
       // it there); main() boots nothing until it is shown (ios_launch_gate.dart).
+      // Also hands over the banner taps kept since the last ask. A UIScene
+      // migration must register this channel before Dart starts.
       FlutterMethodChannel(
         name: "hollow/launch",
         binaryMessenger: controller.binaryMessenger
-      ).setMethodCallHandler { call, result in
+      ).setMethodCallHandler { [weak self] call, result in
         if call.method == "behindScreen" {
           result(UIApplication.shared.applicationState == .background)
+        } else if call.method == "takeTaps" {
+          result(self?.foregroundBanners.takeTaps() ?? [])
         } else {
           result(FlutterMethodNotImplemented)
         }
