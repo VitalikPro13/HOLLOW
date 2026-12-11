@@ -91170,7 +91170,7 @@ async fn s7_big_round_trip(tags: [u8; 4], ext: &str, limit: Option<u64>) {
     fn sent_as(path: &std::path::Path, ext: &str) -> (String, u64) {
         use sha2::Digest;
         let mut r = super::at_rest::Reader::open(path).unwrap();
-        let clean = super::strip_stream::large_clean(&mut r, ext).unwrap();
+        let (_, clean) = super::strip_stream::large_clean(&mut r, ext).unwrap();
         let len = clean.out_len();
         let mut z = clean.into_reader(r);
         let mut h = sha2::Sha256::new();

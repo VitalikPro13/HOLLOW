@@ -112,7 +112,9 @@ impl<S: Read> Read for CleanReader<S> {
 
 /// Plans the clean of a large file read through `src` (one handle: the plan and the pass
 /// read the same file), refusing where the strip refuses, and leaves `src` at its start.
-pub(crate) fn large_clean(src: &mut (impl Read + Seek), ext: &str) -> Result<LargeClean, String> {
+/// The kind is the one the plan was made for: the copy's re-walk takes that one, never a
+/// second reading of a source that may have changed since.
+pub(crate) fn large_clean(src: &mut (impl Read + Seek), ext: &str) -> Result<(Kind, LargeClean), String> {
     let read_failed = |e: io::Error| format!("Failed to read file: {e}");
     let len = src.seek(SeekFrom::End(0)).map_err(read_failed)?;
     let kind = {
@@ -143,7 +145,7 @@ pub(crate) fn large_clean(src: &mut (impl Read + Seek), ext: &str) -> Result<Lar
         }
     };
     src.seek(SeekFrom::Start(0)).map_err(read_failed)?;
-    out
+    out.map(|clean| (kind, clean))
 }
 
 /// A headers-only re-walk of a finished at-rest copy of a movie: `true` when stripping
@@ -2515,7 +2517,8 @@ mod tests {
         names.extend(["", "bin", "txt", "pdf", "MP4", "nef", RAW_EXTS[0]]);
         let mut rng = Rng(0x0C0F_FEE5);
         let files: Vec<Vec<u8>> = movies().into_iter().chain(others()).map(|(_, b)| b).collect();
-        let heads = files.iter().flat_map(|f| (0..f.len().min(32)).map(|n| f[..n].to_vec()));
+        // Past 64 bytes a head reaches the box after an `ftyp` (HOL-SEC-287's `moov` past the end).
+        let heads = files.iter().flat_map(|f| (0..f.len().min(72)).map(|n| f[..n].to_vec()));
         let broken: Vec<Vec<u8>> = files.iter().flat_map(|f| (0..12).map(|_| mutate(&mut Rng(rng.next()), f)).collect::<Vec<_>>()).collect();
         let few = ["mp4", "mov", "webm", "m4a", "jpg", "heic", "jxl", "tif", "", "bin", "nef", "cr3"];
         let cases = files.iter().map(|f| (f.clone(), &names[..])).chain(heads.chain(broken).map(|f| (f, &few[..])));
@@ -2527,6 +2530,42 @@ mod tests {
                 assert_eq!(windowed, mem);
             }
         }
+    }
+
+    /// Every real file the strip's tests carry, cut at about a hundred places, reads and
+    /// cleans in the large pass as the strip does under every name a format goes by: the
+    /// cuts land inside boxes and blocks deep in the file that the heads above never reach.
+    #[test]
+    fn every_cut_of_a_real_file_reads_and_cleans_as_the_strip_does() {
+        let names = [
+            "mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "m4a", "m4b", "aac", "3ga", "jpg", "jfif", "heic", "avif", "tif", "dng", "jxl",
+            "png", "gif", "psd", "bmp", "mjpeg", "nef", "cr3", "", "bin", "MP4", "M4A",
+        ];
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/image_check_fixtures");
+        let mut files: Vec<_> = std::fs::read_dir(dir).expect("fixtures").flatten().map(|e| e.path()).collect();
+        files.sort();
+        let (mut cases, mut cleaned, mut streamed) = (0, 0, 0);
+        for path in files {
+            let f = std::fs::read(&path).expect("fixture");
+            let step = (f.len() / 97).max(1);
+            for cut in (0..f.len()).step_by(step).chain([f.len()]) {
+                let c = &f[..cut];
+                for ext in names {
+                    cases += 1;
+                    match (strip_for_send(ext, c.to_vec()), large_output(c, ext)) {
+                        (Ok(want), Ok((kind, got))) => {
+                            assert!(want == got, "{}: cut at {cut}, .{ext} ({kind:?}): the large pass sent other bytes", path.display());
+                            cleaned += 1;
+                            streamed += (kind != Kind::Whole) as usize;
+                        }
+                        (Err(_), Err(_)) => {}
+                        (Ok(_), Err(e)) => assert!(e.starts_with(CAP), "{}: cut at {cut}, .{ext}: refused alone: {e}", path.display()),
+                        (Err(e), Ok((kind, _))) => panic!("{}: cut at {cut}, .{ext}: sent ({kind:?}) what the strip refuses: {e}", path.display()),
+                    }
+                }
+            }
+        }
+        assert!(cleaned > cases / 20 && streamed > cases / 200, "the cuts still reach the strips ({cleaned} cleaned, {streamed} streamed of {cases})");
     }
 
     /// A `free` box at a top-level box boundary, sized so the boxes after it straddle the
@@ -2553,8 +2592,8 @@ mod tests {
     /// What the large pass sends for `f` under `ext`, read the way the pass reads it.
     fn large_output(f: &[u8], ext: &str) -> Result<(Kind, Vec<u8>), String> {
         let mut c = Cursor::new(f.to_vec());
-        let kind = kind_of_file(&mut c, ext)?;
-        let clean = large_clean(&mut c, ext)?;
+        let (kind, clean) = large_clean(&mut c, ext)?;
+        assert_eq!(kind_of_file(&mut c, ext), Ok(kind), "the plan's kind is the file's");
         let n = clean.out_len();
         let mut r = clean.into_reader(c);
         let mut out = Vec::new();
@@ -2650,7 +2689,7 @@ mod tests {
             let ((digest, len), peak) = crate::test_alloc::peak_during(|| {
                 let mut f = std::fs::File::open(path).unwrap();
                 assert_eq!(kind_of_file(&mut f, ext), Ok(Kind::Movie));
-                let clean = large_clean(&mut f, ext).expect("a large video strips");
+                let (_, clean) = large_clean(&mut f, ext).expect("a large video strips");
                 let mut r = clean.into_reader(f);
                 let out = sha(&mut r);
                 r.finish().expect("the source ended where planned");
@@ -2910,7 +2949,7 @@ mod tests {
     fn pass_sealed(path: &Path, raw: &[u8], ext: &str) -> Result<Vec<u8>, String> {
         crate::node::at_rest::write_all(path, raw).unwrap();
         let mut f = crate::node::at_rest::Reader::open(path)?;
-        let clean = large_clean(&mut f, ext)?;
+        let (_, clean) = large_clean(&mut f, ext)?;
         let mut r = clean.into_reader(f);
         let mut out = Vec::new();
         r.read_to_end(&mut out).map_err(|e| e.to_string())?;
