@@ -485,6 +485,8 @@ pub(crate) struct DmChangeAsks {
     chains: FairMap<Vec<Instant>, DM_KEYS_MAX>,
     rotation: usize,
     wanted: VecDeque<String>,
+    /// Newest-first DM asks and the filler's state (`dm_history`, 0.15.1).
+    pub(crate) history: super::dm_history::DmHistory,
 }
 
 fn key(device: &str, convo: &str) -> Key {

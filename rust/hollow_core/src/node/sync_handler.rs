@@ -1549,14 +1549,21 @@ pub(crate) fn sibling_next_page_request(
     convo: &str,
     since: i64,
 ) -> HavenMessage {
-    let mut per_convo_since: Vec<(String, i64)> = store
-        .get_dm_peer_ids()
-        .into_iter()
-        .filter(|held| held != convo)
-        .map(|held| (held, NOTHING_NEWER))
+    sibling_next_page_request_from(&store.get_dm_peer_ids(), convo, since)
+}
+
+/// [`sibling_next_page_request`] from the conversations we hold, read before.
+pub(crate) fn sibling_next_page_request_from(held: &[String], convo: &str, since: i64) -> HavenMessage {
+    let mut per_convo_since: Vec<(String, i64)> = held
+        .iter()
+        .filter(|held| held.as_str() != convo)
+        .map(|held| (held.clone(), NOTHING_NEWER))
         .collect();
     per_convo_since.push((convo.to_string(), since));
-    HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None }
+    HavenMessage::DmSiblingSyncRequest {
+        per_convo_since, gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None,
+        tails: false, limit: None, desc: HashMap::new(),
+    }
 }
 
 /// What one channel sync answer serves, after the holder's own history bounds it.
@@ -2420,7 +2427,7 @@ async fn ask_peers_to_fill(
         let mut book = super::dm_change_asks::BookAt(&path);
         let anchors: Vec<(String, HavenMessage)> = convos
             .iter()
-            .map(|(device, convo)| (device.clone(), super::dm_sync::dm_sync_request(&store, &mut book, device, convo, multi_device, now)))
+            .filter_map(|(device, convo)| super::dm_sync::dm_sync_request(&store, &mut book, device, convo, multi_device, now).map(|ask| (device.clone(), ask)))
             .collect();
         (channel_ts, anchors)
     })
@@ -9672,7 +9679,7 @@ mod t1 {
         let rows = s.get_dm_messages_since("bob", 0, 200).unwrap();
         assert_eq!(rows.len(), 200);
         let SyncPage { items, truncated } = dm_sync_items(&s, &rows, "");
-        let wire = serde_json::to_string(&MessageEnvelope::DmSyncBatch { messages: items.clone(), has_more: Some(true), changes_seen: None, gap_seen: None, ask: None }).unwrap().len();
+        let wire = serde_json::to_string(&MessageEnvelope::DmSyncBatch { messages: items.clone(), has_more: Some(true), changes_seen: None, gap_seen: None, ask: None, newest_first: false, held_from: None, total: None }).unwrap().len();
         assert!(truncated, "a {wire}-byte page was not cut");
         assert!(wire <= SYNC_PAGE_WIRE_BYTES, "a DM page of {wire} JSON bytes");
         assert_eq!(items[0].ts, T, "the oldest rows are kept");
@@ -9712,7 +9719,10 @@ mod t1 {
         let swarm = include_str!("swarm.rs").replace("\r\n", "\n");
         // Every DM page (since, gap, change; friend and sibling) is packed by `dm_sync_items`.
         let dm = include_str!("dm_sync.rs");
-        assert_eq!(dm.matches("MessageEnvelope::DmSyncBatch {").count() + dm.matches("MessageEnvelope::DmSiblingSyncBatch {").count(), 4, "a DM page built outside the packers");
+        // Six: the four of 0.15 and the two newest-first pages (0.15.1), packed by
+        // `dm_history::desc_page`.
+        assert_eq!(dm.matches("MessageEnvelope::DmSyncBatch {").count() + dm.matches("MessageEnvelope::DmSiblingSyncBatch {").count(), 6, "a DM page built outside the packers");
+        assert!(include_str!("dm_history.rs").contains("super::sync_handler::dm_sync_items(store, &read.rows, local_master)"), "a newest-first DM page skips the wire cut");
         assert!(dm.matches("super::sync_handler::dm_sync_items(store, ").count() >= 3, "a DM page skips the wire cut");
         assert!(!swarm.contains("MessageEnvelope::DmSyncBatch { messages:"), "swarm.rs builds a DM page itself");
         assert!(swarm.contains("let shape = super::sync_handler::PageShape { newest_first, limit, from_row, until_mid, after_mid, ask, gap_after: gap_after.map(|c| *c), changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), changes_refused: false, mids };"), "the cursor id never reaches the responder");

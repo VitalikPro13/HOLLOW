@@ -9,7 +9,7 @@ Status: shipped in 0.15.0 (T0-T6, T8 and A2; A2 results in §9). T7 waits for ST
 - **B (history window):** a per-device "Keep server messages" setting, default All. A window is not a clear: it writes a *window mark* that feeds `channel_held_from`, so a windowed device is a partial holder by the existing AR-39 rule and never vouches for rows it lacks. Rows below the window are refused at the one insert and pruned in batches. Widening turns the mark back into a hole and refetches. Scrolling up below the window fetches pages into RAM only.
 - **C:** the Archive manifest, the export dialog and the viewer say where this device's history starts, and why.
 - **D:** storage nodes (phase 2b) are the holder of last resort for old pages; this plan needs a "newest first, before cursor" read on the node.
-- **E:** DMs are out of scope.
+- **E:** DMs were out of scope for 0.15.0; 0.15.1 takes them newest first (§7).
 - **F:** every new path goes through the one responder (`sync_partner`, then `channel_held_from`), the same receive gates and bounded state. Nothing new reaches the relay.
 
 ## 1. Today, read from the code
@@ -114,9 +114,9 @@ Ladder for an old page: (1) local rows; (2) online members (one holder at a time
 
 Needed from 2b (for Vitalik to fold into §17): a "newest first, before cursor, limit" batch read beside §17.5's "after cursor X"; the node reporting where its own index starts (a seeded node, decision 31) so its answers carry `held_from` with the same meaning; node items judged as sync items (§17.5). Node pages may fill holes on an All device or serve peeks on a windowed one. Restricted channels: only per-channel history-key holders can open items (§17.3); members skip items tagged with channels they cannot see. Until 2b ships: when no online member vouches below X, the hole stays open and the UI says older messages are with members who are offline. Windowed phones plus a node is the intended pairing; "All" stays the default either way.
 
-## 7. E. DMs: out of scope
+## 7. E. DMs: newest first since 0.15.1
 
-DMs are 1:1 and usually small; a linked device gets the database whole at link time; sibling backfill (`DmSiblingSyncRequest`, `sync_handler.rs:918`) and `dm_sync_anchor` (`messages.rs:3197`) are unchanged; the window never applies to DMs (matching "Direct messages stay" in the clear). If T0 shows sibling backfill hurting, newest-first for DMs gets its own plan.
+Out of scope for 0.15.0. 0.15.1 takes DMs newest first with the same shape (tail, composite cursor, `held_from`, a persisted hole filled top-down, A2), adapted to a conversation of two people and our own siblings: `reports/planned/relay-and-sync/DM_HISTORY_PLAN.md`. The window still never applies to DMs, and a linked device still gets the database whole at link time.
 
 ## 8. F. Security
 
