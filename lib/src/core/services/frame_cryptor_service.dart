@@ -40,6 +40,9 @@ class FrameCryptorService {
 
   final FrameCryptorFactory _factory;
 
+  /// The native side its cryptors come from.
+  FrameCryptorFactory get factory => _factory;
+
   /// How long an earlier epoch's key keeps decrypting after a rotation: frames in
   /// flight, and members whose commit lands a moment later. After it, a device the
   /// rotation took out is not heard under the key it still holds.

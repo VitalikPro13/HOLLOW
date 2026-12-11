@@ -336,6 +336,19 @@ mod tests {
         .join("\r\n")
     }
 
+    /// A DM share offer names the kinds it seals in its session name, the
+    /// only place the far side reads it (`share_sframe.dart`).
+    #[test]
+    fn scrub_keeps_a_share_offers_session_name() {
+        let sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=hollow-share-sframe1 seals=screen_video\r\n\
+                   t=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n";
+        assert_eq!(scrub_sdp(sdp), sdp);
+        let payload = serde_json::json!({"call_id": "c1", "sdp": sdp}).to_string();
+        let out: serde_json::Value =
+            serde_json::from_str(&scrub_payload(&payload).unwrap()).unwrap();
+        assert_eq!(out["sdp"], sdp);
+    }
+
     #[test]
     fn the_policy_keeps_friends_direct_and_strangers_relayed() {
         // (always_relay, direct_with_non_friends, trusted, blocked) -> relay only

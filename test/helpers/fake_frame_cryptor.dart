@@ -19,6 +19,17 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
   /// Sender cryptors for the senders it names fail to create.
   bool Function(RTCRtpSender sender)? failSender;
 
+  /// Receiver cryptors fail to create.
+  bool failReceivers = false;
+
+  /// Native reads the track's kind to make a cryptor and crashes the app on
+  /// a sender or receiver without a track (`rtc_frame_cryptor_impl.cc`). With
+  /// [nativeTrackRule] (for rigs whose fakes carry tracks) the fake records
+  /// each such attempt in [nativeCrashes] and throws; a test must find it
+  /// empty, since the real app does not survive one.
+  bool nativeTrackRule = false;
+  final nativeCrashes = <String>[];
+
   /// Whether a live cryptor was made on this very sender object.
   bool seals(RTCRtpSender sender) =>
       made.any((c) => identical(c.sender, sender) && !c.disposed);
@@ -41,6 +52,10 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
     required Algorithm algorithm,
     required KeyProvider keyProvider,
   }) async {
+    if (nativeTrackRule && sender.track == null) {
+      nativeCrashes.add('sender ${sender.senderId}');
+      throw StateError('native crash: a sender cryptor without a track');
+    }
     if (failSenders || (failSender?.call(sender) ?? false)) {
       throw StateError('no sender cryptor');
     }
@@ -54,9 +69,15 @@ class FakeFrameCryptorFactory implements FrameCryptorFactory {
     required RTCRtpReceiver receiver,
     required Algorithm algorithm,
     required KeyProvider keyProvider,
-  }) async =>
-      _keep(FakeFrameCryptor('rx${_made++}', participantId, calls)
-        ..receiver = receiver);
+  }) async {
+    if (nativeTrackRule && receiver.track == null) {
+      nativeCrashes.add('receiver ${receiver.receiverId}');
+      throw StateError('native crash: a receiver cryptor without a track');
+    }
+    if (failReceivers) throw StateError('no receiver cryptor');
+    return _keep(FakeFrameCryptor('rx${_made++}', participantId, calls)
+      ..receiver = receiver);
+  }
 
   FakeFrameCryptor _keep(FakeFrameCryptor c) {
     made.add(c);
@@ -77,8 +98,17 @@ class FakeKeyProvider implements KeyProvider {
     calls.add('setSharedKey:$index');
   }
 
+  /// Whether its owner disposed it (the end of a cryptor service).
+  bool disposed = false;
+
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() async {
+    disposed = true;
+    onDispose?.call();
+  }
+
+  /// Runs as it is disposed, so a test can act inside a teardown.
+  void Function()? onDispose;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
