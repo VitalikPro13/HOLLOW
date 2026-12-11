@@ -3496,6 +3496,22 @@ mod tests {
         assert!(cleaned > cases / 40, "the cases still reach the strip's insides ({cleaned} of {cases} cleaned)");
     }
 
+    /// The byte scan for a place reads in runs that double from 64 bytes: a place that
+    /// starts anywhere, a run's last bytes included, is still seen (each run holds the 256
+    /// bytes after its last start), through memory and through windows.
+    #[test]
+    fn the_place_scan_sees_a_place_across_every_read_edge() {
+        let song = sound_with_tags(b"M4A ", false);
+        let key = bx(b"mdta", b"com.example.capture.location.here");
+        let hidden = [key.clone(), b"com.apple.quicktime.location".to_vec(), bx(b"\xA9xyz", LOCATION)];
+        for place in &hidden {
+            for pad in 0..1_100 {
+                let d = [song.clone(), bx(b"free", &[vec![0x20; pad], place.clone()].concat())].concat();
+                assert!(!agree_sound(&d), "a place {pad} bytes in left with the file");
+            }
+        }
+    }
+
     /// A movie of sound goes to the streaming walker by its bytes, under a sound's name or
     /// none; a video's name keeps the movie strip, and a sound's name over bytes no format
     /// claims is refused at any size.
