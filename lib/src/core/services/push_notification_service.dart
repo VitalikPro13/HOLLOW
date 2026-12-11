@@ -410,7 +410,25 @@ Future<void> _firebaseBackgroundHandler(RemoteMessage message) async {
     debugPrint('[HOLLOW-PUSH] FCM data fields: '
         '${message.data.map((k, v) => MapEntry(k, '$v'.length))}');
   }
-  final data = await openFirebaseWake(message.data,
+  await firebaseWake(message.data);
+}
+
+/// One Firebase wake. On iOS the Notification Service Extension shows and
+/// stores every push, and this runs in the app's own process, whose full node
+/// refuses a fetch: the wake adds nothing there, and a database read in it is
+/// one more lock iOS could freeze the app holding (0xdead10cc). So iOS reads
+/// nothing beyond whether an identity is still here.
+@visibleForTesting
+Future<void> firebaseWake(Map<String, dynamic> fields) async {
+  if (_wakeOnIos) {
+    if (!await _identityPresent()) {
+      await forgetPushRegistration();
+      return;
+    }
+    await _pushLog('iOS: the extension shows and stores this push');
+    return;
+  }
+  final data = await openFirebaseWake(fields,
       rustReady: await _initRustForBackground());
   if (data == null) return;
   await handlePushWake(data);
@@ -483,6 +501,10 @@ Future<void> handlePushWake(Map<String, dynamic> data) async {
 
   final sender = data['sender'] as String?;
   if (sender == null || sender.isEmpty) {
+    if (_wakeOnIos) {
+      await _pushLog('No sender in payload, leaving the NSE banner as-is');
+      return;
+    }
     await _pushLog('No sender in payload, showing generic');
     await _showGenericNotification();
     return;
@@ -738,10 +760,10 @@ Future<void> _showDmFallbackIfNeeded(bool contentShown, String sender,
     return;
   }
   if (known == null) {
-    if (!Platform.isIOS) await _showGenericNotification();
+    if (!_wakeOnIos) await _showGenericNotification();
     return;
   }
-  if (!Platform.isIOS) {
+  if (!_wakeOnIos) {
     await _showNotification(
       sender: personKey,
       title: displayName,
@@ -767,6 +789,14 @@ Future<bool?> _pushSenderKnown(String sender, String? server) async {
   }
 }
 
+/// Where a push wake's isolate resolves its data root.
+@visibleForTesting
+Future<void> Function() pushWakeDataDirInit = initHollowDataDir;
+
+/// The wake runs on iOS, where the Notification Service Extension has already
+/// posted this push's banner: the app may only replace it with fetched content.
+bool get _wakeOnIos => defaultTargetPlatform == TargetPlatform.iOS;
+
 /// Logged only once the wake is known to be for a live identity.
 Object? _rustInitError;
 
@@ -777,7 +807,9 @@ Object? _rustInitError;
 /// aborting is why every push after the first degraded to a bare peer id.
 Future<bool> _initRustForBackground() async {
   try {
-    await initHollowDataDir();
+    // An iOS wake runs in the app's isolate, whose root is the App Group copy;
+    // resolving again would pick the private folder the extension cannot read.
+    if (!hollowDataDirResolved) await pushWakeDataDirInit();
 
     if (!_rustInitializedInIsolate) {
       try {
@@ -1188,7 +1220,7 @@ Future<void> _showChannelWakeFallback({
   required String channelName,
   required Map<String, String> profileNames,
 }) async {
-  if (Platform.isIOS) {
+  if (_wakeOnIos) {
     await _pushLog('channel_wake: no content — leaving NSE banner as-is');
     return;
   }
@@ -1841,15 +1873,16 @@ class PushNotificationService {
     }
 
     try {
+      // A banner tapped while the app was away opens its chat. Listened first:
+      // the next line delivers what iOS queued while the app waited behind the
+      // screen (main.dart), a tap included, and a stream drops unheard events.
+      FirebaseMessaging.onMessageOpenedApp.listen(_deliverFromRemote);
+
       FirebaseMessaging.onBackgroundMessage(_firebaseBackgroundHandler);
 
       await _requestPermissionAndToken();
 
       FirebaseMessaging.onMessage.listen(_handleForegroundMessage);
-
-      // A banner tapped while the app was in the background: bring the user
-      // straight to the sender's chat or channel.
-      FirebaseMessaging.onMessageOpenedApp.listen(_deliverFromRemote);
 
       _messaging.onTokenRefresh.listen((newToken) {
         _currentToken = newToken;

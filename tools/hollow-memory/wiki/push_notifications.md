@@ -372,6 +372,33 @@ the app is **force-killed** (Apple won't relaunch a user-terminated app). Only t
 **NSE** (a separate process iOS always spawns for `mutable-content:1`) runs. So all
 iOS content resolution happens in the NSE.
 
+**The app adds nothing to an iOS push (Dec 11, build 0.15.0 (67) fix).** The sidecar's
+alert carries `content-available` too, so iOS also wakes a suspended app and LAUNCHES a
+dead (not user-closed) one BEHIND THE SCREEN. That launch used to run all of `main()`:
+App Lock keys, `=== Node starting ===`, a relay session RelayTriggers took for on screen
+(a background launch reports `inactive` from `viewWillAppear`, never `paused`), topic
+and channel catch-up, WebRTC with the sender, and the live `notifyDm` posted a SECOND,
+neutral "Hollow / New message" (lifecycle `inactive` = background, protection state not
+loaded yet = hidden). Firebase then completed, iOS froze the app mid-sync holding the
+shared database's lock, and RunningBoard ended it (`0xdead10cc`, 2.3 s after launch),
+so the next push launched it again: two banners and a kill per push. Now:
+- `main()` first awaits `IosLaunchGate.waitUntilOnScreen()` (`ios_launch_gate.dart`,
+  AppDelegate channel `hollow/launch` `behindScreen` = `applicationState == .background`):
+  nothing (data dir, Rust, Firebase, `runApp`) runs until the app is shown; a lifecycle
+  change or a 500 ms poll releases it, a channel failure boots as before. Logged after
+  Rust starts: `[HOLLOW-LAUNCH] launched behind the screen, waited N s`.
+- `firebaseWake` on iOS only checks the identity is still here (else forgets the push
+  registration) and returns: no wake open, no profile read, no fetch, no banner. Every
+  logged iOS wake had ended in "Full node is running" anyway; the iOS replace paths in
+  `handlePushWake` stay only as guarded defence (`_wakeOnIos`, no generic post on iOS).
+- A wake never re-resolves a data root its isolate already has (`hollowDataDirResolved`):
+  on iOS it ran in the app's isolate and reset `hollowDataDir` to the private
+  `Documents/hollow` (log: "The data folder was set already, so ... was not used"),
+  which moved the NSE heartbeat and push log out of the App Group.
+- `onMessageOpenedApp` is listened BEFORE `onBackgroundMessage` registers: that first
+  touch drains what iOS queued while the app waited, a banner tap included.
+Guards: `test/ios_launch_gate_test.dart`, `test/ios_push_wake_banner_test.dart`.
+
 ### Files
 - `ios/NotificationService/NotificationService.swift` — the NSE.
 - `ios/NotificationService/HollowPushBridge.h` — bridging header exposing the C-ABI.

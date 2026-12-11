@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 
 import 'package:hollow/src/core/profile_registry.dart';
 import 'package:path_provider/path_provider.dart';
@@ -234,6 +235,13 @@ Future<void> initHollowDataDir({bool forcePortable = false}) async {
     portableDetectionNote = '$pinFailureNote$portableDetectionNote';
   }
 }
+
+/// Whether this isolate has chosen its data root (Android's FCM isolate starts
+/// without one; iOS wakes run in the app's own isolate, which has).
+bool get hollowDataDirResolved => _cached != null;
+
+@visibleForTesting
+void forgetHollowDataDirForTest() => _cached = null;
 
 /// Override the cached data dir (iOS: after migrating into the App Group
 /// container so the app + Notification Service Extension share one SQLCipher DB).

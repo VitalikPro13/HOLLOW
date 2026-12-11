@@ -1363,7 +1363,7 @@ Push-fetched messages remain Ed25519-verifiable end to end. The message-row sign
 
 ### 13.5 iOS On-Device Decryption (Notification Service Extension)
 
-iOS does not run the app's background handler when the app is force-killed: Apple will not relaunch a user-terminated app for a background push. The only iOS process that always runs for a `mutable-content` push is the **Notification Service Extension (NSE)**, a separate short-lived process. On iOS, therefore, *all* content resolution for a force-killed app happens in the NSE:
+On iOS every push is handled by the **Notification Service Extension (NSE)**, a separate, short-lived process that iOS runs for each `mutable-content` push whether or not the app is running. Apple will not relaunch an app the person closed for a background push. When iOS does launch the app behind the screen for one, the app opens no database and no relay session until the person brings it to the screen, and an app the push only wakes from suspension does nothing with it. Content resolution on iOS therefore happens entirely in the NSE:
 
 1. **Instant tier:** the NSE reads a shared App Group cache of sender names and avatars (written by the main app) to show the sender immediately.
 2. **Fetch-and-decrypt tier:** if the live app is not already running (checked via a heartbeat file in the App Group), the NSE calls a dedicated Rust C-ABI entry point that runs the same fetch-node logic: connect to Hollow's relay in fetch mode, pull the buffered ciphertext, and decrypt it on-device with vodozemac (DMs) or OpenMLS (channels). The decrypted text is shown in the banner; **no plaintext or ciphertext ever passes through Apple.**

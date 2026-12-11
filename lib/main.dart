@@ -33,6 +33,7 @@ import 'package:hollow/src/core/crash_log.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/single_instance_lock.dart';
 import 'package:hollow/src/core/services/ios_data_dir_migration.dart';
+import 'package:hollow/src/core/services/ios_launch_gate.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/ui/shader_warmup.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -91,6 +92,10 @@ Future<void> main(List<String> args) async {
   }
 
   final binding = FrameScheduleProbe.ensureInitialized();
+
+  // A push launched a dead app behind the screen: the iOS extension handles
+  // that push, so nothing boots (no database, no node) until the app is shown.
+  final heldBehindScreen = await IosLaunchGate.waitUntilOnScreen();
 
   // Portrait-only on phones and tablets: landscape and tablet layouts are
   // unhandled. Also enforced in AndroidManifest.xml and Info.plist (iPad
@@ -174,6 +179,14 @@ Future<void> main(List<String> args) async {
                   'an old release shipped beside the app')
           .catchError((_) {});
     }
+  }
+
+  if (heldBehindScreen != null) {
+    network_api
+        .logFromDart(
+            message: '[HOLLOW-LAUNCH] launched behind the screen, waited '
+                '${heldBehindScreen.inSeconds} s for it to be shown')
+        .catchError((_) {});
   }
 
   // Frame-stall logger plus slow platform-channel watchdog. Anomalies only.

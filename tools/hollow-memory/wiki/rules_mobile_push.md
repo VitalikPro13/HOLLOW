@@ -170,6 +170,13 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   release APKs unless `res/raw/keep.xml` lists it; a missing notification icon fails EVERY
   local banner with `invalid_icon` (#96). Guard: `test/android_resource_keep_test.dart`;
   proof: `aapt2 dump resources <apk>`.
+- An iOS push never boots the app: a launch behind the screen waits in `main()` at
+  `IosLaunchGate.waitUntilOnScreen()` until the app is shown (no Rust, no database, no
+  node), and the Firebase wake on iOS reads and posts nothing; the NSE shows and stores
+  every push. A boot there joined the relay as an on-screen session, posted a second
+  banner and was frozen holding the App Group database lock (0xdead10cc). Nothing new
+  may run before that gate; guards `test/ios_launch_gate_test.dart`,
+  `test/ios_push_wake_banner_test.dart`, wiki `push_notifications`.
 - iOS foreground presentation = `ForegroundBannerPresenter` (AppDelegate), set before launch
   finishes so firebase_messaging adopts it as its forward target: pushes stay silent, banners
   Hollow posts itself show by their flags. With no delegate, firebase shows nothing (#96).

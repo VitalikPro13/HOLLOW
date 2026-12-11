@@ -396,6 +396,19 @@ struct TaskHolds {
         }
       }
 
+      // hollow/launch → whether the app runs behind the screen (a push launched
+      // it there); main() boots nothing until it is shown (ios_launch_gate.dart).
+      FlutterMethodChannel(
+        name: "hollow/launch",
+        binaryMessenger: controller.binaryMessenger
+      ).setMethodCallHandler { call, result in
+        if call.method == "behindScreen" {
+          result(UIApplication.shared.applicationState == .background)
+        } else {
+          result(FlutterMethodNotImplemented)
+        }
+      }
+
       // hollow/sfx → the UI sound pack, played through AVAudioPlayer so the
       // shared AVAudioSession is left exactly as WebRTC configured it. See
       // HollowSfxPlayer for why audioplayers cannot be used in-call here.

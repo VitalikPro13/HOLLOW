@@ -100,15 +100,21 @@ void main() {
     expect(source, isNot(contains('message.data[')),
         reason: 'raw FCM fields are never read');
     expect(source, isNot(contains('handlePushWake(message.data')));
-    for (final entry in [
-      'Future<void> _firebaseBackgroundHandler(',
-      'static Future<void> _deliverFromRemote(',
-    ]) {
+    String body(String entry) {
       final start = source.indexOf(entry);
       expect(start, isNonNegative, reason: entry);
-      final body = source.substring(start, start + 400);
-      expect(body, contains('openFirebaseWake('), reason: entry);
+      return source.substring(start, source.indexOf('\n}\n', start));
     }
+
+    expect(body('Future<void> _firebaseBackgroundHandler('),
+        contains('firebaseWake(message.data)'));
+    // iOS acts on nothing; elsewhere the wake is opened before anything reads it.
+    final wake = body('Future<void> firebaseWake(');
+    final opened = wake.indexOf('openFirebaseWake(');
+    expect(opened, isNonNegative);
+    expect(opened, lessThan(wake.indexOf('handlePushWake(')));
+    expect(body('static Future<void> _deliverFromRemote('),
+        contains('openFirebaseWake('));
     final tap = source.indexOf('static Future<void> _deliverFromRemote(');
     expect(source.substring(tap, tap + 400), contains('tap: true'),
         reason: 'a tap must not spend the blob the handler acts on');
