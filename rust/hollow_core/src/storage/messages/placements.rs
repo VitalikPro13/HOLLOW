@@ -265,6 +265,21 @@ impl MessageStore {
         .is_ok()
     }
 
+    /// Whether a blob of `fid` that landed after its post stopped binding is deleted again: only
+    /// for a deletion for everyone (its row hidden, or the hide's own tombstone still queued);
+    /// a prune, an expiry or a stripped ref leaves it on the node (R-SN-32).
+    pub(crate) fn landed_blob_goes(&self, device: &str, fid: &str) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM blob_placements WHERE device = ?1 AND file_id = ?2 AND kind <> 'place')
+                     OR EXISTS (SELECT 1 FROM files f JOIN messages m ON m.message_id = f.message_id
+                                 WHERE f.file_id = ?2 AND m.hidden_at IS NOT NULL)",
+                params![device, fid],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed to judge a landed blob: {e}"))
+    }
+
     /// Re-arm a failed or waiting job of this device (Try again, or its bytes are back).
     /// `only_local`: re-arm only a job that failed for want of our own bytes.
     pub(crate) fn placement_rearm(&self, device: &str, fid: &str, only_local: bool) -> bool {

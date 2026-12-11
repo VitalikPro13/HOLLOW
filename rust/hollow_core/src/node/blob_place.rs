@@ -941,8 +941,9 @@ async fn place_one(ctx: &Ctx, row: &PlacementRow, lane: &'static str, cancel: Ar
     }
 }
 
-/// The node holds the blob: `placed` only while the post still binds (C3); a post hidden
-/// meanwhile leaves no row, so what landed is deleted again.
+/// The node holds the blob: `placed` only while the post still binds (C3). What landed is
+/// deleted again only for a post deleted for everyone meanwhile; a prune, an expiry or a
+/// stripped ref keeps it there (R-SN-32), and the job ends with no row.
 async fn finish_placed(ctx: &Ctx, row: &PlacementRow, target: &NodeTarget, id: &BlobId) {
     // The check and the tombstone are one store hop, retried while the store cannot answer:
     // a hide's own tombstone may only abort an upload that has already landed whole.
@@ -954,7 +955,11 @@ async fn finish_placed(ctx: &Ctx, row: &PlacementRow, target: &NodeTarget, id: &
                 if super::blob_ref::bound_blob(s, &master, &fid).is_some() {
                     return Some(true);
                 }
-                s.placement_add_tombstone(&dev, &fid, &node_id, &blob, super::types::now_ms()).then_some(false)
+                match s.landed_blob_goes(&dev, &fid) {
+                    Ok(true) => s.placement_add_tombstone(&dev, &fid, &node_id, &blob, super::types::now_ms()).then_some(false),
+                    Ok(false) => Some(false),
+                    Err(_) => None,
+                }
             })
             .await
             .flatten();

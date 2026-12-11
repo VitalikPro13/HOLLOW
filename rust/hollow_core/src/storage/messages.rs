@@ -6161,8 +6161,9 @@ impl MessageStore {
         in_write_tx(&self.conn, |conn| {
             // A ref dies with the row that pinned it, for good: with the row gone, the no-row
             // branch of `set_file_blob` would otherwise take a replayed author header's key back.
+            // A deletion's tombstone stays: the prune never ends a delete already owed (R-SN-32).
             conn.execute(
-                "DELETE FROM blob_placements WHERE file_id IN (SELECT f.file_id FROM files f JOIN messages m
+                "DELETE FROM blob_placements WHERE kind = 'place' AND file_id IN (SELECT f.file_id FROM files f JOIN messages m
                     ON m.message_id = f.message_id WHERE f.context_type = 'dm' AND m.peer_id = ?1 AND m.timestamp < ?2)",
                 params![peer_id, before_timestamp],
             )
@@ -10977,12 +10978,14 @@ impl MessageStore {
         ).unwrap_or(false)
     }
 
-    /// A ref failed as its author's fault: it and its placement go, and none binds again.
+    /// A ref failed as its author's fault: it and its placement job go, and none binds again.
+    /// The node keeps the bytes; a deletion's tombstone stays (R-SN-32).
     pub(crate) fn kill_file_blob(&self, fid: &str) -> Result<(), String> {
         in_write_tx(&self.conn, |conn| {
             conn.execute("UPDATE files SET blob_json = NULL, blob_dead = 1 WHERE file_id = ?1", params![fid])
                 .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM blob_placements WHERE file_id = ?1", params![fid]).map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM blob_placements WHERE file_id = ?1 AND kind = 'place'", params![fid])
+                .map_err(|e| e.to_string())?;
             Ok(())
         })
     }

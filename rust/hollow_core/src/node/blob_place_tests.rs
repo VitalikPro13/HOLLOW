@@ -28,6 +28,8 @@ struct Fake {
     log: Mutex<Vec<String>>,
     status: Mutex<Option<Result<StatusFacts, HbpError>>>,
     head: Mutex<Option<Result<Option<u64>, HbpError>>>,
+    /// Runs as the node is asked HEAD, before it answers.
+    on_head: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     put: Mutex<VecDeque<Result<Stored, HbpError>>>,
     /// Bytes a put read from its source (it reads the whole body unless told to stop).
     got: Mutex<Vec<u8>>,
@@ -85,6 +87,10 @@ impl PlaceTransport for Fake {
     }
     fn head<'a>(&'a self, _t: &'a NodeTarget, _id: &'a BlobId) -> BoxFut<'a, Result<Option<u64>, HbpError>> {
         self.note("head");
+        let hook = self.on_head.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
         let r = self.head.lock().unwrap().clone().unwrap_or(Ok(None));
         Box::pin(async move { r })
     }
@@ -1195,4 +1201,113 @@ async fn e16ka_e_nothing_is_told_after_a_wipe() {
     let states = told(&mut f.rx, &fid);
     assert!(states.iter().any(|s| !s.1 && s.0 == UPLOADING), "premise: the app was told it uploads: {states:?}");
     assert!(!states.iter().any(|s| s.1), "told after the wipe: {states:?}");
+}
+
+// e16pr-prune-keep (R-SN-32)
+
+/// The job whose post stopped binding under it ended: nothing was deleted or aborted on
+/// the node, no tombstone stays, and the app still heard a terminal `dropped`.
+async fn assert_kept_on_the_node(mut f: Fix) {
+    f.until("the job ended", |f| f.fake.count("put") == 1 && !is_running(&f.dev(), &f.fid)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!f.fake.got.lock().unwrap().is_empty(), "premise: the body landed whole");
+    let log = f.fake.log.lock().unwrap().clone();
+    assert_eq!((f.fake.count("delete"), f.fake.count("abort")), (0, 0), "the node was told to drop the blob: {log:?}");
+    assert!(f.row(&f.fid).is_none(), "no tombstone is left for later: {:?}", f.row(&f.fid));
+    let fid = f.fid.clone();
+    let states = told(&mut f.rx, &fid);
+    assert!(states.iter().any(|s| s.0 == UPLOADING), "premise: the app was told it uploads: {states:?}");
+    assert_eq!(last_told(&states), DROPPED, "the app is left holding: {states:?}");
+}
+
+/// A prune while the upload runs: the friend still reads the post, so what lands stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr_a_a_prune_mid_upload_never_deletes_from_the_node() {
+    let f = Fix::new(3 * MIB);
+    *f.fake.multipart.lock().unwrap() = Some("0a".repeat(16));
+    let (db, pass, friend) = (f.db.clone(), f.pass.clone(), Ident::new(10, 1).master());
+    *f.fake.mid_put.lock().unwrap() = Some((MIB, Box::new(move || {
+        MessageStore::open(&db, &pass).unwrap().prune_dm_messages_before(&friend, 10).unwrap();
+    })));
+    f.start();
+    assert_kept_on_the_node(f).await;
+}
+
+/// A ref stripped for good as its body lands: the row goes, the node keeps the bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr_b_a_ref_killed_as_its_upload_lands_never_deletes_from_the_node() {
+    let f = Fix::new(MIB);
+    let (db, pass, fid) = (f.db.clone(), f.pass.clone(), f.fid.clone());
+    *f.fake.after_put.lock().unwrap() = Some(Box::new(move || {
+        MessageStore::open(&db, &pass).unwrap().kill_file_blob(&fid).unwrap();
+    }));
+    f.start();
+    assert_kept_on_the_node(f).await;
+}
+
+/// A file that expires as its body lands: expiry is local retention, never a deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr_c_an_expiry_as_the_upload_lands_never_deletes_from_the_node() {
+    let f = Fix::new(MIB);
+    let (db, pass, fid, vault) = (f.db.clone(), f.pass.clone(), f.fid.clone(), f.w._tmp.path().join("vault"));
+    *f.fake.after_put.lock().unwrap() = Some(Box::new(move || {
+        let cs = crate::vault::content_store::ContentStore::open(&db, &pass, &vault).unwrap();
+        assert!(cs.mark_file_expired(&fid, 5).unwrap());
+    }));
+    f.start();
+    assert_kept_on_the_node(f).await;
+}
+
+/// The node already held the blob whole and the post was hidden before HEAD, while its job
+/// had sent nothing (so the hide left no tombstone): the hidden row alone deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr_d_a_post_hidden_before_its_held_blob_is_found_is_deleted() {
+    let f = Fix::new(MIB);
+    *f.fake.head.lock().unwrap() = Some(Ok(Some(f.pinned().len() as u64)));
+    let (db, pass) = (f.db.clone(), f.pass.clone());
+    *f.fake.on_head.lock().unwrap() = Some(Box::new(move || {
+        MessageStore::open(&db, &pass).unwrap().set_dm_message_hidden(MID, 9).unwrap();
+    }));
+    f.start();
+    f.until("the held blob deleted", |f| f.fake.count("delete") == 1 && f.row(&f.fid).is_none()).await;
+    assert_eq!(f.fake.count("put"), 0, "premise: nothing was uploaded");
+}
+
+/// Hidden for everyone, then pruned, as its last part lands: the hide's tombstone outlives
+/// the prune and still deletes the whole blob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e16pr_e_a_post_hidden_then_pruned_as_it_lands_is_still_deleted() {
+    let f = Fix::new(MIB);
+    *f.fake.multipart.lock().unwrap() = Some("0a".repeat(16));
+    let (db, pass, friend) = (f.db.clone(), f.pass.clone(), Ident::new(10, 1).master());
+    *f.fake.after_put.lock().unwrap() = Some(Box::new(move || {
+        let s = MessageStore::open(&db, &pass).unwrap();
+        s.set_dm_message_hidden(MID, 9).unwrap();
+        s.prune_dm_messages_before(&friend, 10).unwrap();
+    }));
+    f.start();
+    f.until("the landed blob deleted", |f| f.fake.count("delete") == 1 && f.row(&f.fid).is_none()).await;
+    assert_eq!(f.fake.count("abort"), 0, "a finished upload has nothing to abort");
+}
+
+/// A deletion's tombstone outlives a prune, an expiry and a stripped ref of the same file.
+#[test]
+fn e16pr_f_a_prune_an_expiry_or_a_kill_keeps_a_deletions_tombstone() {
+    let _g = off::guard();
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let db = dir.path().join("pr.db").to_string_lossy().to_string();
+    let pass = "ab".repeat(32);
+    let s = MessageStore::open(&db, &pass).unwrap();
+    for (fid, mid, peer) in [("fa", "a".repeat(32), "pa"), ("fk", "b".repeat(32), "pb"), ("fe", "c".repeat(32), "pb")] {
+        s.insert_file_metadata(fid, "a.bin", "bin", "x", 5, 0, false, None, None, Some(&mid), "dm", peer, "me", true, 1, None, None, None).unwrap();
+        s.insert(peer, "[file:x]", true, 2, Some("sig"), Some("pk"), Some(&mid), None, Some(fid), Some(2_000), None, RowV4::new(None, None)).unwrap();
+        assert!(s.placement_add_tombstone("dev-me", fid, "n", &"ee".repeat(32), off::now()));
+    }
+    s.prune_dm_messages_before("pa", 10).unwrap();
+    s.kill_file_blob("fk").unwrap();
+    let cs = crate::vault::content_store::ContentStore::open(&db, &pass, &dir.path().join("vault")).unwrap();
+    cs.mark_file_expired("fe", 5).unwrap();
+    for fid in ["fa", "fk", "fe"] {
+        assert!(s.placement_tombstone("dev-me", fid).is_some(), "{fid}'s deletion lost its tombstone");
+    }
 }
