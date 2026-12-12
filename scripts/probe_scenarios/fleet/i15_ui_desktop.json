@@ -863,7 +863,7 @@
   {
    "peer": "b",
    "op": "wait_for",
-   "target": "text:Switch voice room?",
+   "target": "text:Leave the voice room?",
    "timeout_ms": 15000
   },
   {
@@ -891,7 +891,7 @@
   {
    "peer": "b",
    "op": "wait_for",
-   "gone": "text:Switch voice room?",
+   "gone": "text:Leave the voice room?",
    "timeout_ms": 5000
   },
   {
@@ -923,7 +923,7 @@
   {
    "peer": "b",
    "op": "wait_for",
-   "target": "text:Switch voice room?",
+   "target": "text:Leave the voice room?",
    "timeout_ms": 15000
   },
   {

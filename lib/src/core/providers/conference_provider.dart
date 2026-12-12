@@ -246,6 +246,12 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
     );
   }
 
+  /// Drops the answer given at [confId]'s knock once that knock or meeting
+  /// ends, so a later knock never inherits it.
+  void _forgetAgreed(String confId) {
+    if (_leaveAgreed?.confId == confId) _leaveAgreed = null;
+  }
+
   /// Open the desktop Conferences center tab: set our flag, clear every sibling
   /// tab and selection provider in one synchronous block, then refresh the rooms.
   void openTab() {
@@ -443,38 +449,56 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
   }
 
   /// (Host) start a meeting for [room] and join its call.
-  Future<void> startMeeting(ConferenceRoom room) {
+  ///
+  /// [answered]: a leave the caller already asked about (a meeting link's one
+  /// question); it counts only while we still sit where it was asked.
+  Future<void> startMeeting(ConferenceRoom room,
+      {MeetingLeaveSnapshot? answered}) {
     final running = _starting;
     if (running != null) return running;
-    final start = _startMeeting(room);
+    final start = _startMeeting(room, answered);
     _starting = start;
     return start.whenComplete(() {
       if (identical(_starting, start)) _starting = null;
     });
   }
 
+  bool _holdsMeetingOtherThan(String confId) =>
+      holdsMeetingOtherThan(state, confId);
+
+  /// Whether [answered] was asked from where we still are.
+  bool _alreadyAnswered(MeetingLeaveSnapshot? answered) =>
+      answered != null &&
+      answered == meetingLeaveSnapshot(ref.read(voiceChannelProvider), state);
+
+  bool get _knocking => state.lobbyStatus == ConferenceLobbyStatus.waiting;
+
   bool _inOrJoining(String confId) =>
       state.activeConfId == confId &&
       (state.lobbyStatus == ConferenceLobbyStatus.inCall ||
           state.lobbyStatus == ConferenceLobbyStatus.admitted);
 
-  Future<void> _startMeeting(ConferenceRoom room) async {
+  Future<void> _startMeeting(
+      ConferenceRoom room, MeetingLeaveSnapshot? answered) async {
     if (state.activeConfId == room.confId &&
         meetingOutOfSeat(state, ref.read(voiceChannelProvider))) {
       if (await _relayStillRefuses(room.confId)) return;
-      return rejoin();
+      return rejoin(answered: answered);
     }
     if (_callBlocksMeeting()) return;
     if (_inOrJoining(room.confId)) return; // Already in it, or joining it.
     // The voice join would decline on its own, after the meeting started.
     if (!await ensureTurnForCallFromRef(ref)) return;
     if (await _relayStillRefuses(room.confId)) return;
-    if (!await confirmMeetingVoiceSwitch(ref,
+    if (!_alreadyAnswered(answered) &&
+        !await confirmMeetingVoiceSwitch(ref,
         confId: room.confId,
         starting: true,
         endsOwnMeeting: state.meetingActive &&
             state.isHost &&
-            state.activeConfId != room.confId)) {
+            state.activeConfId != room.confId,
+        leavesOtherMeeting: _holdsMeetingOtherThan(room.confId),
+        otherIsKnock: _knocking)) {
       return;
     }
     // The question waits on a person: whatever changed meanwhile wins.
@@ -530,7 +554,7 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
   }
 
   /// Takes our seat in the active meeting's call again after stepping out.
-  Future<void> rejoin() async {
+  Future<void> rejoin({MeetingLeaveSnapshot? answered}) async {
     final confId = state.activeConfId;
     if (confId == null ||
         !meetingOutOfSeat(state, ref.read(voiceChannelProvider))) {
@@ -538,8 +562,11 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
     }
     if (await _relayStillRefuses(confId)) return;
     if (_callBlocksMeeting() || !await ensureTurnForCallFromRef(ref)) return;
-    if (!await confirmMeetingVoiceSwitch(ref, confId: confId)) return;
-    if (state.activeConfId != confId) return;
+    if (!_alreadyAnswered(answered) &&
+        !await confirmMeetingVoiceSwitch(ref, confId: confId)) {
+      return;
+    }
+    if (state.activeConfId != confId || _callBlocksMeeting()) return;
     state = state.copyWith(lobbyStatus: ConferenceLobbyStatus.admitted);
     if (await _takeSeatOrGiveUp(confId, keepMeeting: true) &&
         state.activeConfId == confId) {
@@ -608,6 +635,7 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
   Future<void> endMeeting() async {
     final confId = state.activeConfId;
     if (confId == null || !state.isHost) return;
+    _forgetAgreed(confId);
     await _leaveVoiceIfInConference(confId);
     try {
       await conference_api.conferenceEnd(confId: confId);
@@ -622,8 +650,12 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
   /// request, sealed under [linkKey] from the meeting link (a retry with an access
   /// code reuses the one it knocked with). Progress arrives via
   /// ConferenceLobbyInfo / Admitted / Denied.
+  ///
+  /// [answered]: the leave a meeting link's one question already covered.
   Future<void> requestJoin(String confId,
-      {String? linkKey, String? accessCode}) async {
+      {String? linkKey,
+      String? accessCode,
+      MeetingLeaveSnapshot? answered}) async {
     if (_callBlocksMeeting()) return;
     final key = linkKey ??
         (state.activeConfId == confId ? state.activeLinkKey : null);
@@ -646,20 +678,30 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
     if (ownRoom != null) {
       if (state.activeConfId == confId && state.isHost) {
         if (await _relayStillRefuses(confId)) return;
-        return rejoin();
+        return rejoin(answered: answered);
       }
       _toast('This is your room. Starting the meeting',
           HollowToastType.info);
-      await startMeeting(ownRoom);
+      await startMeeting(ownRoom, answered: answered);
       return;
     }
     if (await _relayStillRefuses(confId)) return;
+    if (state.activeConfId != confId) _leaveAgreed = null;
     // Asked once per meeting: a wrong-code retry keeps the first answer.
-    if (state.activeConfId != confId &&
+    if (state.activeConfId != confId && _alreadyAnswered(answered)) {
+      _leaveAgreed = _roomNowFor(confId);
+    } else if (state.activeConfId != confId &&
         !await confirmMeetingVoiceSwitch(ref,
             confId: confId,
             endsOwnMeeting: state.meetingActive && state.isHost,
+            leavesOtherMeeting: _holdsMeetingOtherThan(confId),
+            otherIsKnock: _knocking,
             onAgreed: () => _leaveAgreed = _roomNowFor(confId))) {
+      return;
+    }
+    // The question waits on a person: a call that started meanwhile wins.
+    if (_callBlocksMeeting()) {
+      _forgetAgreed(confId);
       return;
     }
     if (state.meetingActive && state.activeConfId != confId) {
@@ -741,6 +783,7 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
   Future<void> leaveMeeting() async {
     final confId = state.activeConfId;
     if (confId == null) return;
+    _forgetAgreed(confId);
     await _leaveVoiceIfInConference(confId);
     try {
       await conference_api.conferenceLeave(confId: confId);
@@ -812,6 +855,10 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
       return;
     }
     if (state.activeConfId != confId || state.isHost) return;
+    if (_callBlocksMeeting()) {
+      state = state.copyWith(lobbyStatus: ConferenceLobbyStatus.steppedOut);
+      return;
+    }
     state = state.copyWith(lobbyStatus: ConferenceLobbyStatus.admitted);
     if (await _takeSeatOrGiveUp(confId) && state.activeConfId == confId) {
       state = state.copyWith(lobbyStatus: ConferenceLobbyStatus.inCall);
@@ -820,6 +867,8 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
 
   void onDenied(String confId, String reason) {
     if (state.activeConfId != confId || state.isHost) return;
+    // A wrong code is retried as the same knock; any other refusal ends it.
+    if (reason != 'wrong_code') _forgetAgreed(confId);
     state = state.copyWith(
       lobbyStatus: ConferenceLobbyStatus.denied,
       denyReason: reason,
@@ -839,6 +888,7 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
           '[HOLLOW-CONF] Ignoring ConferenceEnded from non-host $byPeerId');
       return;
     }
+    _forgetAgreed(confId);
     await _leaveVoiceIfInConference(confId);
     try {
       await conference_api.conferenceLeave(confId: confId);
@@ -874,6 +924,7 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
           '[HOLLOW-CONF] Ignoring ConferenceKicked from non-host $byPeerId');
       return;
     }
+    _forgetAgreed(confId);
     await _leaveVoiceIfInConference(confId);
     try {
       await conference_api.conferenceLeave(confId: confId);
@@ -913,6 +964,13 @@ final _linkKeyShape = RegExp(r'^[A-Za-z0-9_-]{43}$');
 final conferenceProvider =
     NotifierProvider<ConferenceNotifier, ConferenceState>(
         ConferenceNotifier.new);
+
+/// Whether a switch to [confId] gives up another meeting [conf] holds: a knock
+/// that was refused holds nothing worth asking about.
+bool holdsMeetingOtherThan(ConferenceState conf, String confId) =>
+    conf.meetingActive &&
+    conf.activeConfId != confId &&
+    conf.lobbyStatus != ConferenceLobbyStatus.denied;
 
 /// Whether we hold the active meeting yet sit outside its call: stepped out, or
 /// put out of the voice room some other way.

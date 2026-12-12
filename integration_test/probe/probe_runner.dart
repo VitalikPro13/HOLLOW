@@ -40,6 +40,7 @@ import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/models/overlay_look.dart';
 import 'package:hollow/src/core/services/image_pick.dart';
 import 'package:hollow/src/core/services/mic_level_capture.dart';
+import 'package:hollow/src/core/services/deep_link_service.dart';
 import 'package:hollow/src/core/services/tray_service.dart';
 import 'package:hollow/src/core/services/window_fullscreen.dart'
     show fullscreenProvider;
@@ -1084,6 +1085,18 @@ class ProbeRunner {
 
       case 'tray':
         return _tray(step);
+
+      case 'deep_link':
+        final url = step['value'] as String?;
+        if (url == null) throw _ProbeFailure('deep_link needs a "value" (a link)');
+        final app = container;
+        if (app == null) throw _ProbeFailure('deep_link needs the app, not a widget page');
+        // The probe never ran main(), so the service has no container yet.
+        DeepLinkService.instance
+          ..attachContainer(app)
+          ..handleUrl(url);
+        await settle(frames: 20);
+        return 'deep link opened';
 
       case 'log':
         return '${step['message'] ?? ''}';

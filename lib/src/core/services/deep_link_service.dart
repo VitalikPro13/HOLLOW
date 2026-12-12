@@ -25,6 +25,7 @@ import 'package:hollow/src/ui/mobile/mobile_conferences_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/ui/shop/redeem_code_dialog.dart';
+import 'package:hollow/src/ui/shell/voice_room_switch.dart' show confirmMeetingLinkJoin;
 
 /// The OS link as Hollow parses it. The dev flavor registers `hollow-dev://`
 /// so it never steals links from an installed release; its links read as
@@ -261,17 +262,25 @@ class DeepLinkService {
   ) async {
     if (!await _relayReady(context, link)) return;
     if (!context.mounted) return;
-    final confirmed = await _confirmDialog(
-      context,
-      title: 'Join Conference?',
-      body: 'You opened a conference invite link. Ask to join this meeting?',
-      detail: link.id,
-      confirmLabel: 'Join',
-    );
-    if (confirmed != true) return;
-
     final container = _container;
     if (container == null) return;
+    // One question: the link's own, or one that also names what is left.
+    final answer = await confirmMeetingLinkJoin(
+      context,
+      container.read,
+      confId: link.id,
+      plainQuestion: () async =>
+          await _confirmDialog(
+            context,
+            title: 'Join conference?',
+            body: 'You opened a conference invite link. Ask to join this meeting?',
+            detail: link.id,
+            confirmLabel: 'Join',
+          ) ==
+          true,
+    );
+    if (!answer.go) return;
+
     if (Platform.isAndroid || Platform.isIOS) {
       // Mobile: the lobby lives in the Conferences screen — push it first.
       hollowNavigatorKey.currentState?.push(
@@ -284,7 +293,7 @@ class DeepLinkService {
     unawaited(
       container
           .read(conferenceProvider.notifier)
-          .requestJoin(link.id, linkKey: link.key)
+          .requestJoin(link.id, linkKey: link.key, answered: answer.answered)
           .catchError((_) {}),
     );
   }

@@ -1,0 +1,429 @@
+{
+ "_": [
+  "a18-confvoice (#192 P.S.): alone in a server voice room, starting an existing",
+  "meeting room asks first (Cancel keeps the room, Switch moves into the meeting);",
+  "alone in the meeting, joining the voice room asks too (Cancel keeps the meeting",
+  "call, Switch leaves it one Rejoin away). One Windows peer on the test relay.",
+  "",
+  "run (mini): bash scripts/pc_sync.sh a18-confvoice; pwsh -NoProfile -File scripts/fleet.ps1 -Scenario a18_confvoice_desktop -Peers a=windows:<x>"
+ ],
+ "peers": [
+  "a"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "setup: a makes a server with a voice room, sits in it alone, makes a meeting room"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "cv-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "server:cv-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "cv-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "lounge"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:lounge",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "lounge"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^(?!conf:).+",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Conferences",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Create a room",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create a room",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > hint:e.g. Weekly sync",
+   "value": "cv-meet"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > type:HollowToggle",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:cv-meet",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cv-00-alone-in-lounge-rooms-list"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "#192: Start meeting from the lone voice room asks"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Start meeting",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Leave the voice room?",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:You'll leave #lounge and start this meeting.",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cv-01-asked-alone"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Cancel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "text:Leave the voice room?",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "meeting",
+   "equals": "none",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^(?!conf:).+",
+   "timeout_ms": 2000,
+   "why": "Cancel keeps the lounge"
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cv-02-cancel-kept-room"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Start meeting",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Leave the voice room?",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Switch",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "meeting",
+   "equals": "host inCall",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^conf:",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cv-03-switched-into-meeting"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "the other way: alone in the meeting, joining the lounge asks"
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "cv-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:lounge",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "lounge"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:You'll step out of the meeting and join #lounge. You can rejoin it later.",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cv-04-meeting-to-voice-asked"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Cancel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "text:Step out of the meeting?",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^conf:",
+   "timeout_ms": 2000,
+   "why": "Cancel keeps the meeting call"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "meeting",
+   "equals": "host inCall",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "lounge"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Step out of the meeting?",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Switch",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^(?!conf:).+",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cv-05-in-lounge-after-switch"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Conferences",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Rejoin",
+   "timeout_ms": 10000,
+   "why": "the meeting runs on, one Rejoin away"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cv-06-meeting-rejoin-offered"
+  },
+  {
+   "peer": "a",
+   "op": "dump",
+   "name": "cv-06-meeting-rejoin-offered"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:End meeting",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:End meeting",
+   "index": 0,
+   "soft": true
+  }
+ ]
+}

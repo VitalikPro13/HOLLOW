@@ -479,6 +479,8 @@ class _Conference extends ConferenceNotifier {
 
   @override
   Future<void> requestJoin(String confId,
-          {String? linkKey, String? accessCode}) async =>
+          {String? linkKey,
+          String? accessCode,
+          MeetingLeaveSnapshot? answered}) async =>
       throw Exception('boom');
 }

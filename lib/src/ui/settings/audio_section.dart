@@ -49,7 +49,8 @@ class VoiceSwitchPromptRow extends ConsumerWidget {
     return SettingsSwitchRow(
       title: 'Ask before switching voice rooms',
       subtitle: 'Asks first when joining another voice room would leave '
-          'people behind in the one you are in.',
+          'people behind in the one you are in, and whenever you move '
+          'between a voice room and a meeting or from one meeting to another.',
       value: ref.watch(askBeforeVoiceSwitchProvider).valueOrNull ??
           kAskBeforeVoiceSwitchDefault,
       onChanged: (v) => ref

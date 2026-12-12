@@ -232,6 +232,10 @@ fullscreen; the frameless restore is checked by hand. `media_fullscreen.json` ne
 `UI_PROBE_FIXTURES` = a folder with a plaintext `probe_video.mp4` and `probe_image.png`: the probe
 data's own files are at-rest ciphertext, and `build/ui_probe` is wiped per run.
 
+Deep link op (Dec 12, a18-confvoice): **`deep_link`** (`value` = a link, a `${CAPTURED}` meeting link
+too) feeds it to `DeepLinkService.handleUrl` as if the OS had delivered it, after attaching the
+probe's container (the probe never ran `main()`); its confirm dialogs then show as in the app.
+
 Tray op (2026-10-31): **`tray`** (`value` = a menu key, e.g. `leave`) runs the tray's own
 `onTrayMenuItemClick`, since the native menu is out of input injection's reach. It attaches the
 probe's container through `TrayService.debugAttach` with a no-op window step (the probe never ran

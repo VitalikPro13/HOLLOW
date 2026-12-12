@@ -1,0 +1,345 @@
+{
+ "_": [
+  "a18-confvoice (#192 P.S.) on a phone: alone in a server voice room, Start meeting",
+  "on an existing room asks first; Cancel keeps the room, Switch moves into the meeting.",
+  "One phone peer on the test relay.",
+  "",
+  "run (mini): FLEET_RELAY=hollowtest.duckdns.org FLEET_BACKEND=android pwsh -NoProfile -File scripts/fleet.ps1 -Scenario a18_confvoice_mobile -Peers a (or a=ios:<x>)"
+ ],
+ "peers": [
+  "a"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Add a server",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "cvm-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Servers",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:cvm-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "long_press",
+   "target": "text:cvm-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > type:EditableText",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:EditableText",
+   "value": "lounge"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:cvm-${RUN}",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:lounge",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:lounge",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^(?!conf:).+",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "system_back"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "tooltip:Back to channels",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "tooltip:Back to servers",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Chats",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Conferences",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Create a room",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a room",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > hint:e.g. Weekly sync",
+   "value": "cvm-meet"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > type:HollowToggle",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:cvm-meet",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^(?!conf:).+",
+   "timeout_ms": 2000,
+   "why": "still alone in the lounge"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Start meeting",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Leave the voice room?",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:You'll leave #lounge and start this meeting.",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cvm-01-asked-alone"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Cancel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "meeting",
+   "equals": "none",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^(?!conf:).+",
+   "timeout_ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cvm-02-cancel-kept-room"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Start meeting",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Leave the voice room?",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Switch",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "meeting",
+   "equals": "host inCall",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "voiceRoom",
+   "matches": "^conf:",
+   "timeout_ms": 5000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "cvm-03-switched-into-meeting"
+  },
+  {
+   "peer": "a",
+   "op": "dump",
+   "name": "cvm-03-switched-into-meeting"
+  }
+ ]
+}

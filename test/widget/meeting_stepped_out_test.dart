@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/conference_provider.dart';
+import 'package:hollow/src/ui/shell/voice_room_switch.dart' show MeetingLeaveSnapshot;
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
@@ -30,7 +31,7 @@ class _Meeting extends ConferenceNotifier {
   Future<void> loadRooms() async {}
 
   @override
-  Future<void> rejoin() async => rejoins++;
+  Future<void> rejoin({MeetingLeaveSnapshot? answered}) async => rejoins++;
 }
 
 class _Voice extends VoiceChannelNotifier {
