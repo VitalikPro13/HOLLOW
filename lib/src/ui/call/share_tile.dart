@@ -47,6 +47,10 @@ class ShareTile extends ConsumerWidget {
   /// with the rest of its chrome.
   final bool chromeVisible;
 
+  /// How far a large tile's top row (title, Stop watching) sits in from its
+  /// edges; the fullscreen stage's strip toggle lines up on it.
+  static const double chromeInset = HollowSpacing.md;
+
   const ShareTile({
     super.key,
     required this.share,
@@ -244,9 +248,9 @@ class ShareTile extends ConsumerWidget {
               onTap: onStopWatching,
             );
       children.add(Positioned(
-        left: HollowSpacing.md,
-        right: HollowSpacing.md,
-        top: HollowSpacing.md,
+        left: chromeInset,
+        right: chromeInset,
+        top: chromeInset,
         child: chrome(LayoutBuilder(builder: (context, box) {
           final showTitle = box.maxWidth >= _kTitleWidth;
           final showWatchers = share.isMine &&

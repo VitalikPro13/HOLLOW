@@ -16,6 +16,7 @@ import 'mac_sck_screen_audio_capturer.dart';
 import 'mobile_screen_audio_capturer.dart';
 import 'macos_version.dart';
 import 'setup_failure_grace.dart';
+import 'share_recv_stats.dart';
 
 /// Method channel exposed by the forked `flutter_webrtc` for the macOS-only
 /// system audio Process Tap (see `MacScreenShareAudioTap.m`).
@@ -865,6 +866,14 @@ class ScreenShareService {
     _everConnected = connected;
   }
 
+  /// Test seam: an incoming leg already built on [pc].
+  @visibleForTesting
+  void debugAdoptIncomingPc(RTCPeerConnection pc) => _pc = pc;
+
+  /// Test seam: the liveness watchdog's clock.
+  @visibleForTesting
+  static DateTime Function() debugNow = DateTime.now;
+
   /// Ends this leg's share audio capture, so a share that changed source can
   /// start the capture for the new one.
   Future<void> stopScreenAudioCapture() => _stopScreenAudioCapture();
@@ -1301,12 +1310,12 @@ class ScreenShareService {
 
   Timer? _livenessTimer;
 
-  /// Fingerprint of the nominated pair's inbound counters, and OUR clock
-  /// reading when it last CHANGED. Never a comparison against a timestamp
-  /// the stats report: this fork reports them in MICROseconds, and an earlier
-  /// version compared one against `millisecondsSinceEpoch`, went permanently
-  /// negative and read as "always fresh" without ever firing.
-  String? _livenessFingerprint;
+  /// The highest inbound counters seen on each candidate pair, and OUR clock
+  /// reading when any of them last ROSE. Never a comparison against a
+  /// timestamp the stats report: this fork reports them in MICROseconds, and
+  /// an earlier version compared one against `millisecondsSinceEpoch`, went
+  /// permanently negative and read as "always fresh" without ever firing.
+  final Map<String, Map<String, num>> _livenessSeen = {};
   DateTime? _livenessLastMovement;
 
   /// Timer.periodic does not await, so a slow `getStats()` could otherwise
@@ -1323,8 +1332,8 @@ class ScreenShareService {
   /// libwebrtc's own 5 to 7 second consent expiry.
   static const _kConsentStaleAfter = Duration(seconds: 3);
 
-  /// Inbound counters, most decisive first; whichever exist are combined
-  /// into the fingerprint. Deliberately not media-only counters: a static
+  /// Inbound counters, most decisive first; a rise in any of them on any
+  /// pair is a sign of life. Deliberately not media-only counters: a static
   /// screen share is legitimately silent, so ICE consent is the primary
   /// signal.
   static const _kLivenessMembers = <String>[
@@ -1360,7 +1369,7 @@ class ScreenShareService {
       if (!stale) return;
       t.cancel();
       _livenessTimer = null;
-      _log('[HOLLOW-SCREEN] suspect-fast: no inbound activity on the nominated '
+      _log('[HOLLOW-SCREEN] suspect-fast: no inbound activity on any candidate '
           'pair for ${_kConsentStaleAfter.inSeconds}s — declaring the leg dead '
           'ahead of libwebrtc');
       // Deliberately does NOT close the PC: the callback owner decides what
@@ -1372,42 +1381,52 @@ class ScreenShareService {
   void _stopLivenessWatchdog() {
     _livenessTimer?.cancel();
     _livenessTimer = null;
-    _livenessFingerprint = null;
+    _livenessSeen.clear();
     _livenessLastMovement = null;
     _livenessPollInFlight = false;
     _livenessMembersLogged = false;
   }
 
-  /// True when NOTHING has arrived on the nominated candidate pair for
+  /// True when NOTHING has arrived on any of the leg's candidate pairs for
   /// [_kConsentStaleAfter], measured on OUR clock.
   ///
-  /// Deliberately unit-agnostic: it asks only "did these counters change
-  /// since the last poll?". The primary signal is ICE consent, which keeps
-  /// ticking regardless of media, since a static screen share sends almost
-  /// nothing and media counters alone would call a healthy leg dead.
+  /// Every pair, never one picked: a peer with several adapters holds several
+  /// succeeded (and nominated) relay pairs, and one that carries nothing sat
+  /// still and called every healthy relayed Windows leg dead 3 s after it
+  /// connected. A dead peer sends nothing on any pair. Only a counter that
+  /// ROSE counts: a pair dropping out of the reading is no sign of life.
   Future<bool> _consentLooksStale(RTCPeerConnection pc) async {
     try {
       final stats = await pc.getStats();
       if (pc == _pc) {
         _noteRouteIn(stats);
         _noteSendStatsIn(stats);
+        _noteRecvStatsIn(stats);
       }
-      StatsReport? pair;
-      for (final r in stats) {
-        if (r.type != 'candidate-pair') continue;
-        if (r.values['state'] != 'succeeded') continue;
-        pair = r;
-        if (r.values['nominated'] == true) break;
-      }
-      if (pair == null) return false; // nothing to judge yet
+      final pairs = [
+        for (final r in stats)
+          if (r.type == 'candidate-pair') r,
+      ];
+      if (pairs.isEmpty) return false; // nothing to judge yet
 
-      final parts = <String>[];
-      for (final name in _kLivenessMembers) {
-        final v = pair.values[name];
-        if (v is num) parts.add('$name=$v');
+      final now = debugNow();
+      var counters = 0;
+      var rose = false;
+      for (final pair in pairs) {
+        final seen = _livenessSeen.putIfAbsent(pair.id, () => {});
+        for (final name in _kLivenessMembers) {
+          final v = pair.values[name];
+          if (v is! num) continue;
+          counters++;
+          final before = seen[name];
+          if (before == null ? v > 0 : v > before) rose = true;
+          // The LAST value, not the highest: a connection re-made for the
+          // same candidates keeps its pair id and restarts its counters.
+          seen[name] = v;
+        }
       }
 
-      if (parts.isEmpty) {
+      if (counters == 0) {
         // This build exposes none of the counters we can reason about. Say
         // so ONCE and stand down: a watchdog that silently never fires is
         // worse than none, because it looks like it is working.
@@ -1415,7 +1434,7 @@ class ScreenShareService {
           _livenessMembersLogged = true;
           _log('[HOLLOW-SCREEN] liveness watchdog DISABLED — candidate-pair '
               'exposes none of $_kLivenessMembers (available: '
-              '${pair.values.keys.toList()})');
+              '${pairs.first.values.keys.toList()})');
           _stopLivenessWatchdog();
         }
         return false;
@@ -1423,19 +1442,12 @@ class ScreenShareService {
 
       if (!_livenessMembersLogged) {
         _livenessMembersLogged = true;
-        _log('[HOLLOW-SCREEN] liveness watchdog armed on ${parts.length} '
-            'counter(s): ${parts.join(' ')}');
+        _log('[HOLLOW-SCREEN] liveness watchdog armed on ${pairs.length} '
+            'candidate pair(s), $counters counter(s)');
       }
 
-      final now = DateTime.now();
-      final fingerprint = parts.join('|');
-      if (fingerprint != _livenessFingerprint) {
-        _livenessFingerprint = fingerprint;
-        _livenessLastMovement = now;
-        return false;
-      }
       final since = _livenessLastMovement;
-      if (since == null) {
+      if (rose || since == null) {
         _livenessLastMovement = now;
         return false;
       }
@@ -1599,6 +1611,22 @@ class ScreenShareService {
   void debugStatsReading(List<StatsReport> stats) => _noteRouteIn(stats);
 
   DateTime? _sendStatsLoggedAt;
+
+  /// A watched leg's received video, every 5 s from the liveness reading;
+  /// fresh per peer connection.
+  ShareRecvStats? _recvStats;
+  RTCPeerConnection? _recvStatsPc;
+
+  void _noteRecvStatsIn(List<StatsReport> stats) {
+    if (_capFps != null) return; // Outgoing leg.
+    final pc = _pc;
+    if (!identical(pc, _recvStatsPc)) {
+      _recvStatsPc = pc;
+      _recvStats = ShareRecvStats();
+    }
+    final line = _recvStats?.note(stats, debugNow());
+    if (line != null) _log('[HOLLOW-SCREEN] Recv stats: $line');
+  }
 
   /// How often an outgoing leg logs what it sends, from the stats reading the
   /// liveness watchdog already takes (never a poll of its own).

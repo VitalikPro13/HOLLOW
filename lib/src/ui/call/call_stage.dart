@@ -311,10 +311,12 @@ class _CallStageState extends ConsumerState<CallStage> {
               Positioned.fill(
                 child: DoubleClickListener(onDoubleClick: _close, child: main),
               ),
+              // On the focused tile's own inset (its title and Stop watching
+              // row), so the toggle lines up under Stop watching.
               if (strip.isNotEmpty && !collapsed)
                 Positioned(
-                  left: HollowSpacing.xl,
-                  right: HollowSpacing.xl,
+                  left: ShareTile.chromeInset,
+                  right: ShareTile.chromeInset,
                   top: HollowSpacing.lg,
                   child: fade(SizedBox(
                     height: stripHeight,
@@ -339,7 +341,7 @@ class _CallStageState extends ConsumerState<CallStage> {
               else if (strip.isNotEmpty)
                 // Only the toggle, on the spot it holds beside the strip.
                 Positioned(
-                  right: HollowSpacing.xl,
+                  right: ShareTile.chromeInset,
                   top: HollowSpacing.lg,
                   child: fade(SizedBox(
                     height: stripHeight,

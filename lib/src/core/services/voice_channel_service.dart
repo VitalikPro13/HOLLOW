@@ -16,6 +16,7 @@ import 'package:hollow/src/core/services/ice_route_probe.dart';
 import 'package:hollow/src/core/services/link_resilience.dart';
 import 'package:hollow/src/core/services/link_watchdog.dart';
 import 'package:hollow/src/core/services/video_quality_ladder.dart';
+import 'package:hollow/src/core/services/video_receiver_in_use.dart';
 import 'package:hollow/src/core/services/remote_track_volume.dart';
 import 'package:hollow/src/core/services/local_meter_loopback.dart';
 import 'package:hollow/src/core/services/local_speaking_detector.dart';
@@ -1024,7 +1025,7 @@ class VoiceChannelService {
     final fc = frameCryptor;
     if (fc == null || !fc.isEnabled) return;
     try {
-      final target = receiver ?? await _videoReceiverInUse(pc);
+      final target = receiver ?? await videoReceiverInUse(pc);
       if (target == null) return;
       if (await fc.rebindReceiver(peerId, target, kind: 'video') ==
           SframeBind.moved) {
@@ -1033,20 +1034,6 @@ class VoiceChannelService {
     } catch (e) {
       _vcLog('[HOLLOW-VC] Failed to enable SFrame video receiver: $e');
     }
-  }
-
-  /// The newest video receiver whose section currently receives.
-  Future<RTCRtpReceiver?> _videoReceiverInUse(RTCPeerConnection pc) async {
-    RTCRtpReceiver? found;
-    for (final t in await pc.getTransceivers()) {
-      if (t.receiver.track?.kind != 'video') continue;
-      final dir = await t.getCurrentDirection();
-      if (dir == TransceiverDirection.SendRecv ||
-          dir == TransceiverDirection.RecvOnly) {
-        found = t.receiver;
-      }
-    }
-    return found;
   }
 
   /// A camera cryptor of ours left another sender or receiver of [peerId]'s
@@ -2290,34 +2277,30 @@ class VoiceChannelService {
   /// stream can resume receiving frames.
   Future<void> _checkRemoteVideoTrack(String peerId, RTCPeerConnection pc) async {
     try {
-      final receivers = await pc.getReceivers();
-      for (final receiver in receivers) {
-        if (receiver.track?.kind == 'video') {
-          if (!_remoteVideoRenderers.containsKey(peerId)) {
-            _vcLog('[HOLLOW-VC] Found video track without renderer for $peerId — creating');
-            final stream = await createLocalMediaStream('video-$peerId');
-            try {
-              await stream.addTrack(receiver.track!);
-            } catch (_) {
-              await stream.dispose();
-              rethrow;
-            }
-
-            final renderer = RTCVideoRenderer();
-            await renderer.initialize();
-            renderer.srcObject = stream;
-            _remoteVideoRenderers[peerId] = renderer;
-            _remoteVideoStreams[peerId] = stream;
-            _remoteVideoStreamSynthetic[peerId] = true; // always synthetic here
-
-            await _enableSframeReceiverVideo(peerId, pc);
-
-            await Future.delayed(const Duration(milliseconds: 100));
-            onRemoteVideoChanged?.call(peerId, renderer);
-          }
-          return;
-        }
+      if (_remoteVideoRenderers.containsKey(peerId)) return;
+      final receiver = await videoReceiverInUse(pc);
+      final track = receiver?.track;
+      if (track == null) return;
+      _vcLog('[HOLLOW-VC] Found video track without renderer for $peerId — creating');
+      final stream = await createLocalMediaStream('video-$peerId');
+      try {
+        await stream.addTrack(track);
+      } catch (_) {
+        await stream.dispose();
+        rethrow;
       }
+
+      final renderer = RTCVideoRenderer();
+      await renderer.initialize();
+      renderer.srcObject = stream;
+      _remoteVideoRenderers[peerId] = renderer;
+      _remoteVideoStreams[peerId] = stream;
+      _remoteVideoStreamSynthetic[peerId] = true; // always synthetic here
+
+      await _enableSframeReceiverVideo(peerId, pc);
+
+      await Future.delayed(const Duration(milliseconds: 100));
+      onRemoteVideoChanged?.call(peerId, renderer);
     } catch (e) {
       _vcLog('[HOLLOW-VC] _checkRemoteVideoTrack error: $e');
     }

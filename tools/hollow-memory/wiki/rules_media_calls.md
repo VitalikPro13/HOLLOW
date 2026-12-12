@@ -284,6 +284,10 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   vector_probe under `/MDd` on the PC against the rebuilt DLL: a caller-side `delete[]` of a
   DLL array survives every other check (Linux has one glibc heap, `/MD` a shared UCRT heap)
   and only the debug CRT aborts on it (`_CrtIsValidHeapPointer`).
+- The remote-camera safety nets (`_checkRemoteVideoTrack`, 1:1 and room) adopt only the video
+  section the peer sends on (`videoReceiverInUse`), never every listed receiver: desktop native
+  knows a remote track only between `onTrack` and `onRemoveTrack`, so an idle section's track
+  fails `MediaStreamAddTrack() track is null` (`test/video_receiver_in_use_test.dart`).
 - A wrapper `RTCMediaStream` lists each track ONCE, as the object the caller added
   (`BUILDING.md` item 8): the native `AddTrack` runs `OnChanged` before it returns, and
   `OnChanged` keeps the wrapper already listed for a native track. Plugin code may compare
@@ -615,6 +619,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   paused/failed/resumed report is POSTED with a reference, and `Stop()` ends the loop and
   waits out a capture in flight before it returns (every owner calls it first). Proven by
   `third_party/libwebrtc/capture_probe` (`freeze`, `inflight`, `canvas`, RED on the old code).
+- A share leg's fast failover (`suspect-fast`) judges inbound activity on EVERY candidate pair
+  of the leg, never one picked pair: a Windows peer with several adapters holds several
+  succeeded, nominated relay pairs, and judging one that carried nothing declared every healthy
+  relayed leg dead 3 s after connect (in a room that re-watched the share, a visible blink).
+  Only a counter that rose counts; a pair dropping out of the reading is no sign of life.
+  `test/share_leg_liveness_test.dart`, wiki `services_voice_webrtc` "Share leg liveness".
 - A capture that fails for good (shared window closed) ends the share through the ONE existing
   path: wrapper `OnError` -> plugin `desktopCaptureEnded` -> track `muted` -> the 2 s share
   pollers -> `stopScreenShare()`. Never a second stop path. Wiki `services_voice_webrtc`.
@@ -658,7 +668,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   be 0.15.0 drops the live share cryptors and offers or watches the shares again once the call
   reconnects; while its mark is still unknown the seals stay (never drop on null), and an
   unmarked answer arriving after our own `media_restart` adds no holdings until our next offer,
-  an unmarked offer none until our next `screen_watch` (both died with that peer's voice session).
+  an unmarked offer none until our next `screen_watch` (both died with that peer's voice session),
+  and neither past the peer's answer to our rebuild offer: it sent that only after our
+  `media_restart`, so what follows was sealed by its rebuilt session (an answer naming the `o=`
+  session of its connection before the rebuild is a late one and ends nothing,
+  `_notePeerVoiceSdp`). Left open, an offer it sealed on a re-share went unrecorded and its next
+  leg froze until the 4 s re-watch.
   The share cryptor service is tied to its call id (`_shareCryptorsEnded` set before `_cleanup`'s
   first await). Windows libwebrtc lists a TRACKLESS sender beside the screen's on a DM share
   leg, and native `frameCryptorFromRtpSender`/`FromRtpReceiver` read `track()->kind()`: a
@@ -668,7 +683,13 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   (`_enableSframeOnScreenSharePc`: direct legs, forwarder ingest, epoch and heal re-enables) filters
   the same way; a new share cryptor path does too. `FakeFrameCryptorFactory.nativeTrackRule` is ON by
   default and fails the test at its end (`FakeRtpSender`/`FakeRtpReceiver` carry tracks; `.trackless`
-  makes one without). A DM
+  makes one without). A voice ROOM share leg (direct or forwarder ingest) carries ONE video sender,
+  the screen (simulcast layers are encodings of that one sender), and at most one sender of each
+  other kind: `_enableSframeOnScreenSharePc` names its cryptors `screen:<peer>` + `screen_<kind>`
+  and `enableForSender` keeps the first per (name, kind), so a second video sender on that leg
+  would leave UNSEALED. Only the DM path names a second sender of a kind `kind#n`. Never add a
+  second video transceiver or track to a room share leg (a camera, a second window) without moving
+  the room path to per-sender names first. A DM
   share answer names its offer's `o=` session id (`markShareAnswer`); one naming another leg is
   dropped. The fleet probe reads `dmShareSeal` (`CallNotifier.shareSealProbe`). A leg that must
   be sealed or opened and cannot be is not offered or answered. A

@@ -381,6 +381,16 @@ class CallNotifier extends Notifier<CallState> {
   /// by an encryptor that died with its voice session.
   bool _offersPredateOurRebuild = false;
 
+  /// Our media rebuild's offer is out beside such a peer. The peer answers it
+  /// only after our `media_restart`, so from that answer on every share offer
+  /// and answer it sends postdates the rebuild ([_answersPredateOurRebuild]
+  /// and its twin end there). [_peerVoiceSession] is the session id the
+  /// peer's voice descriptions named before the rebuild: an answer naming it
+  /// still comes from the old connection.
+  bool _rebuildAnswerAwaited = false;
+  String? _peerSessionBeforeRebuild;
+  String? _peerVoiceSession;
+
   /// What each leg sealed or opened, and the watched leg's last decryptor
   /// state, for the fleet probe ([shareSealProbe]).
   final Expando<List<String>> _shareLegKinds = Expando<List<String>>();
@@ -2912,6 +2922,7 @@ class CallNotifier extends Notifier<CallState> {
       try {
         final answerSdp = await _service.handleRenegotiationOffer(sdp);
         if (answerSdp != null) {
+          _notePeerVoiceSdp(sdp, answer: false);
           final answerPayload =
               jsonEncode({'call_id': callId, 'sdp': answerSdp});
           _sendSignal(peerId, 'sdp_answer', answerPayload);
@@ -2958,6 +2969,7 @@ class CallNotifier extends Notifier<CallState> {
         _onSdpOverCap();
         return;
       }
+      _notePeerVoiceSdp(sdp, answer: false);
 
       final keyHex = state.sframeKey;
       if (keyHex.isNotEmpty) {
@@ -2991,8 +3003,24 @@ class CallNotifier extends Notifier<CallState> {
       return;
     }
     _linkWatch?.noteRebuildAnswered();
+    _notePeerVoiceSdp(sdp, answer: true);
     // Our renegotiation round-trip settled: process any offer that collided.
     _drainQueuedRenegOffer();
+  }
+
+  /// Notes the session a voice description from the peer names; the first
+  /// answer from a session other than the pre-rebuild one answers our
+  /// rebuild offer, and ends what predates it.
+  void _notePeerVoiceSdp(String sdp, {required bool answer}) {
+    final session = shareSdpSessionId(sdp);
+    if (answer &&
+        _rebuildAnswerAwaited &&
+        (session == null || session != _peerSessionBeforeRebuild)) {
+      _rebuildAnswerAwaited = false;
+      _answersPredateOurRebuild = false;
+      _offersPredateOurRebuild = false;
+    }
+    _peerVoiceSession = session;
   }
 
   void _queueRenegOffer(String peerId, String payload) {
@@ -3411,6 +3439,9 @@ class CallNotifier extends Notifier<CallState> {
     _shareLegsStale = false;
     _answersPredateOurRebuild = false;
     _offersPredateOurRebuild = false;
+    _rebuildAnswerAwaited = false;
+    _peerSessionBeforeRebuild = null;
+    _peerVoiceSession = null;
     _shareDecryptTimer?.cancel();
     _shareDecryptTimer = null;
     _shareTxState = null;
@@ -3674,6 +3705,8 @@ class CallNotifier extends Notifier<CallState> {
     if (ours) {
       _answersPredateOurRebuild = true;
       _offersPredateOurRebuild = true;
+      _rebuildAnswerAwaited = true;
+      _peerSessionBeforeRebuild = _peerVoiceSession;
     }
     // Not heard from yet (our first offer unanswered): a marking viewer keeps
     // waiting to decrypt, so the seals stay. A 0.15.0 one sees the leg frozen

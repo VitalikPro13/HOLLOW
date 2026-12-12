@@ -466,6 +466,26 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
     });
 
+    testWidgets('in full screen the people toggle shares its edge with Stop '
+        'watching, shown or hidden', (tester) async {
+      final model = _Model(
+        [_person(_me, self: true), _person(_juno)],
+        [_share(_mira)],
+        const CallSourceId.screen(_mira),
+      );
+      await _pump(tester, _StageHost(model, fullscreen: true));
+      final stop = tester.getRect(_semantic('Stop watching').first);
+      for (final label in ['Hide the people', 'Show the people']) {
+        final toggle = tester.getRect(_semantic(label).first);
+        expect(toggle.right, stop.right, reason: '$label sits inset');
+        expect(toggle.top, greaterThanOrEqualTo(stop.bottom),
+            reason: '$label overlaps Stop watching');
+        await tester.tap(_semantic(label).first);
+        await tester.pump();
+      }
+      await tester.pump(const Duration(seconds: 3));
+    });
+
     testWidgets('the bar stays put outside fullscreen', (tester) async {
       final model = _Model([_person(_me, self: true), _person(_juno)],
           const [], null);

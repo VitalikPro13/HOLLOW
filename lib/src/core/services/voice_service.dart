@@ -12,6 +12,7 @@ import 'frame_cryptor_service.dart';
 import 'ice_privacy.dart';
 import 'ice_repair.dart';
 import 'ice_route_probe.dart';
+import 'video_receiver_in_use.dart';
 import 'input_gate.dart';
 import '../providers/voice_level_provider.dart';
 import 'local_speaking_detector.dart';
@@ -473,8 +474,8 @@ class VoiceService {
   }
 
   /// Safety net for when [pc.onTrack] does not fire after a renegotiation:
-  /// walks the receivers and builds a renderer for a video track that has
-  /// none.
+  /// builds a renderer for the video section the peer sends on, if it has
+  /// none ([videoReceiverInUse]; an idle section's track is no camera).
   ///
   /// On Windows/libwebrtc, `replaceTrack()` swapping a null sender track for
   /// a real camera track does NOT fire `onTrack` on the remote peer, even
@@ -489,10 +490,8 @@ class VoiceService {
     // working renderer trying to rebind to a dead track.
     if (_remoteRenderer != null) return;
     try {
-      final receivers = await pc.getReceivers();
-      for (final receiver in receivers) {
-        if (await _adoptOrphanRemoteVideoReceiver(receiver)) return;
-      }
+      final receiver = await videoReceiverInUse(pc);
+      if (receiver != null) await _adoptOrphanRemoteVideoReceiver(receiver);
     } catch (e) {
       _log('[HOLLOW-VOICE] _checkRemoteVideoTrack error: $e');
     }

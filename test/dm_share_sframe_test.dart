@@ -523,6 +523,64 @@ void main() {
       _expectSealed(o, a, sealed: false);
     });
 
+    test('a late answer from its connection before our media rebuild ends '
+        'nothing: an offer it sealed before the rebuild still does not count',
+        () async {
+      final (a, o) = _oldPair(wire);
+      // Its voice connection as we know it before the rebuild.
+      await o.send(
+          'sdp_answer', jsonEncode({'call_id': 'c1', 'sdp': _sdp('voice-1')}));
+      await o.share();
+      await wire.flush();
+      await a.call.watchRemoteScreenShare();
+      final held = await _holdNext(wire, to: 'alice', type: 'screen_offer');
+      await a.call.debugRebuildMediaSession();
+      // It answered a renegotiation of the old connection, then sealed that
+      // leg, both before our media_restart reached it.
+      wire.queue.insertAll(0, [
+        (
+          from: 'bob',
+          to: 'alice',
+          type: 'sdp_answer',
+          payload: jsonEncode({'call_id': 'c1', 'sdp': _sdp('voice-1')}),
+        ),
+        held,
+      ]);
+      await wire.flush();
+      a.connected();
+      await wire.flush();
+      _expectSealed(o, a, sealed: true);
+    });
+
+    test('an offer it sealed after answering our media rebuild counts, though '
+        'we had not watched since', () async {
+      final (a, o) = _oldPair(wire);
+      await o.share();
+      await wire.flush();
+      await a.call.watchRemoteScreenShare();
+      await wire.flush();
+      _expectSealed(o, a, sealed: true);
+      // Its share ends while we watch: our watch goes, its wish to show us
+      // the next one stays.
+      o.sharing = false;
+      await o._out?.close();
+      await o.send('screen_state',
+          jsonEncode({'call_id': 'c1', 'enabled': false}));
+      await wire.flush();
+      await a.call.debugRebuildMediaSession();
+      await wire.flush();
+      a.connected();
+      await wire.flush();
+      // It shares again and offers at once, sealed by its rebuilt session,
+      // long after it answered our rebuild.
+      await o.share();
+      await o._offer();
+      await wire.flush();
+      await a.call.watchRemoteScreenShare();
+      await wire.flush();
+      _expectSealed(o, a, sealed: false);
+    });
+
     test('a media rebuild that drops the decryptor of the share we watch '
         'also drops its pending re-watch', () async {
       CallNotifier.shareDecryptGrace = const Duration(milliseconds: 20);
