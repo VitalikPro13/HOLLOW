@@ -3,8 +3,10 @@
 //! Layout: every conv activation is `[freq][64 channels]`. The recurrent and buffered state
 //! lives in [`State`]; [`State::export_onnx`] writes it in the ONNX graph's flat order.
 
-use crate::kernels::{dw_conv3, gemm, grouped_linear, gru_gates, layer_norm, sigmoid};
-use crate::weights::{Weights, WeightsError};
+use crate::kernels::{
+    self, dot, dw_conv3, gemm, gemm_h, grouped_linear, gru64_step, gru_gates, layer_norm, Gemm,
+};
+use crate::weights::{f32_to_f16, Weights, WeightsError};
 
 pub const BINS: usize = 481;
 /// Bins the deep filter covers (0..4.8 kHz).
@@ -18,9 +20,76 @@ const INV_WNORM: f32 = 960.0;
 const ALPHA: f32 = 0.98;
 const ONE_MINUS_ALPHA: f32 = 0.02;
 
+/// Layer groups that may run in fp16 arithmetic (`Model::half`).
+pub const HALF_CONV: u32 = 1;
+pub const HALF_DPRNN_GEMM: u32 = 2;
+pub const HALF_DPRNN_REC: u32 = 4;
+
+fn h16(v: &[f32]) -> Vec<u16> {
+    v.iter().map(|&x| f32_to_f16(x)).collect()
+}
+
+/// Some(f16 copy) when `on`, for `gemm_h`.
+fn sel(on: bool, v: &[u16]) -> Option<&[u16]> {
+    on.then_some(v)
+}
+
+#[cfg(feature = "profile")]
+pub mod prof {
+    use std::cell::RefCell;
+    use std::time::Instant;
+    pub const NAMES: [&str; 10] = [
+        "features",
+        "erb enc conv",
+        "erb dprnn",
+        "df enc conv",
+        "df dprnn",
+        "emb+grus",
+        "erb dec",
+        "df dec+apply",
+        "(dprnn intra rec)",
+        "(df convp)",
+    ];
+    thread_local! {
+        pub static ACC: RefCell<([f64; 10], Option<Instant>)> = const { RefCell::new(([0.0; 10], None)) };
+    }
+    /// Adds to a sub-stage slot without moving the stage clock.
+    pub fn add(i: usize, t: Instant) {
+        ACC.with(|a| a.borrow_mut().0[i] += t.elapsed().as_secs_f64());
+    }
+    pub fn start() {
+        ACC.with(|a| a.borrow_mut().1 = Some(Instant::now()));
+    }
+    pub fn mark(i: usize) {
+        ACC.with(|a| {
+            let mut a = a.borrow_mut();
+            let now = Instant::now();
+            if let Some(t) = a.1 {
+                a.0[i] += (now - t).as_secs_f64();
+            }
+            a.1 = Some(now);
+        });
+    }
+    pub fn take() -> [f64; 10] {
+        ACC.with(|a| std::mem::take(&mut a.borrow_mut().0))
+    }
+}
+
+macro_rules! mark {
+    ($i:expr) => {
+        #[cfg(feature = "profile")]
+        prof::mark($i);
+    };
+}
+
 struct Gru {
     wih: Vec<f32>,
     whh: Vec<f32>,
+    /// The same matrices in f16: streamed by single-row steps when the file stored them as f16
+    /// (the 256-unit cells are memory-bound), and the fp16-math operands.
+    wih16: Vec<u16>,
+    whh16: Vec<u16>,
+    stored_half: bool,
     bih: Vec<f32>,
     bhh: Vec<f32>,
     inp: usize,
@@ -29,9 +98,14 @@ struct Gru {
 
 impl Gru {
     fn load(w: &Weights, p: &str, inp: usize, hid: usize) -> Result<Self, WeightsError> {
+        let wih = w.get(&format!("{p}.wih"), &[inp, 3 * hid])?;
+        let whh = w.get(&format!("{p}.whh"), &[hid, 3 * hid])?;
         Ok(Gru {
-            wih: w.get(&format!("{p}.wih"), &[inp, 3 * hid])?.data.clone(),
-            whh: w.get(&format!("{p}.whh"), &[hid, 3 * hid])?.data.clone(),
+            wih: wih.data.clone(),
+            whh: whh.data.clone(),
+            wih16: h16(&wih.data),
+            whh16: h16(&whh.data),
+            stored_half: wih.half.is_some() && whh.half.is_some(),
             bih: w.get(&format!("{p}.bih"), &[3 * hid])?.data.clone(),
             bhh: w.get(&format!("{p}.bhh"), &[3 * hid])?.data.clone(),
             inp,
@@ -40,12 +114,50 @@ impl Gru {
     }
 
     /// `rows` independent cells: h[r] <- GRU(x[r], h[r]).
-    fn step_batch(&self, x: &[f32], h: &mut [f32], rows: usize, gi: &mut [f32], gh: &mut [f32]) {
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch(
+        &self,
+        x: &[f32],
+        h: &mut [f32],
+        rows: usize,
+        gi: &mut [f32],
+        gh: &mut [f32],
+        half: bool,
+    ) {
         let g3 = 3 * self.hid;
-        gemm(x, rows, self.inp, &self.wih, g3, Some(&self.bih), gi, false);
-        gemm(h, rows, self.hid, &self.whh, g3, Some(&self.bhh), gh, false);
+        if rows == 1 && self.stored_half {
+            kernels::matvec_f16w(x, &self.wih16, self.inp, g3, &self.bih, gi);
+            kernels::matvec_f16w(h, &self.whh16, self.hid, g3, &self.bhh, gh);
+        } else {
+            gemm_h(
+                x,
+                rows,
+                self.inp,
+                &self.wih,
+                g3,
+                Some(&self.bih),
+                gi,
+                false,
+                sel(half, &self.wih16),
+            );
+            gemm_h(
+                h,
+                rows,
+                self.hid,
+                &self.whh,
+                g3,
+                Some(&self.bhh),
+                gh,
+                false,
+                sel(half, &self.whh16),
+            );
+        }
         for r in 0..rows {
-            gru_gates(&gi[r * g3..(r + 1) * g3], &gh[r * g3..(r + 1) * g3], &mut h[r * self.hid..(r + 1) * self.hid]);
+            gru_gates(
+                &gi[r * g3..(r + 1) * g3],
+                &mut gh[r * g3..(r + 1) * g3],
+                &mut h[r * self.hid..(r + 1) * self.hid],
+            );
         }
     }
 }
@@ -59,7 +171,13 @@ struct Linear {
 }
 
 impl Linear {
-    fn load(w: &Weights, p: &str, groups: usize, inp: usize, out: usize) -> Result<Self, WeightsError> {
+    fn load(
+        w: &Weights,
+        p: &str,
+        groups: usize,
+        inp: usize,
+        out: usize,
+    ) -> Result<Self, WeightsError> {
         Ok(Linear {
             w: w.get(&format!("{p}.w"), &[groups, inp, out])?.data.clone(),
             b: w.get(&format!("{p}.b"), &[groups * out])?.data.clone(),
@@ -69,7 +187,16 @@ impl Linear {
         })
     }
     fn run(&self, x: &[f32], y: &mut [f32], relu: bool) {
-        grouped_linear(x, &self.w, &self.b, self.groups, self.inp, self.out, y, relu);
+        grouped_linear(
+            x,
+            &self.w,
+            &self.b,
+            self.groups,
+            self.inp,
+            self.out,
+            y,
+            relu,
+        );
     }
 }
 
@@ -77,14 +204,17 @@ impl Linear {
 struct SepConv {
     dw: Vec<f32>,
     pw: Vec<f32>,
+    pw16: Vec<u16>,
     pwb: Vec<f32>,
 }
 
 impl SepConv {
     fn load(w: &Weights, p: &str) -> Result<Self, WeightsError> {
+        let pw = w.get(&format!("{p}.pw"), &[CH, CH])?.data.clone();
         Ok(SepConv {
             dw: w.get(&format!("{p}.dw"), &[3, CH])?.data.clone(),
-            pw: w.get(&format!("{p}.pw"), &[CH, CH])?.data.clone(),
+            pw16: h16(&pw),
+            pw,
             pwb: w.get(&format!("{p}.pwb"), &[CH])?.data.clone(),
         })
     }
@@ -94,15 +224,18 @@ impl SepConv {
 struct SubPixel {
     dw: Vec<f32>,
     pw: Vec<f32>,
+    pw16: Vec<u16>,
     pwb: Vec<f32>,
     s: usize,
 }
 
 impl SubPixel {
     fn load(w: &Weights, p: &str, s: usize) -> Result<Self, WeightsError> {
+        let pw = w.get(&format!("{p}.pw"), &[CH, CH])?.data.clone();
         Ok(SubPixel {
             dw: w.get(&format!("{p}.dw"), &[s, 3, CH])?.data.clone(),
-            pw: w.get(&format!("{p}.pw"), &[CH, CH])?.data.clone(),
+            pw16: h16(&pw),
+            pw,
             pwb: w.get(&format!("{p}.pwb"), &[CH])?.data.clone(),
             s,
         })
@@ -116,7 +249,10 @@ struct Pathway {
 
 impl Pathway {
     fn load(w: &Weights, p: &str) -> Result<Self, WeightsError> {
-        Ok(Pathway { s: w.get(&format!("{p}.s"), &[CH])?.data.clone(), b: w.get(&format!("{p}.b"), &[CH])?.data.clone() })
+        Ok(Pathway {
+            s: w.get(&format!("{p}.s"), &[CH])?.data.clone(),
+            b: w.get(&format!("{p}.b"), &[CH])?.data.clone(),
+        })
     }
     /// acc[f][c] += relu(x[f][c] * s[c] + b[c]).
     fn add_into(&self, x: &[f32], acc: &mut [f32]) {
@@ -131,6 +267,12 @@ impl Pathway {
 struct Dprnn {
     fwd: Gru,
     bwd: Gru,
+    /// Both directions' input weights side by side: `[64][fwd 192 | bwd 192]`.
+    wih_both: Vec<f32>,
+    wih_both16: Vec<u16>,
+    bih_both: Vec<f32>,
+    fc_intra16: Vec<u16>,
+    fc_inter16: Vec<u16>,
     fc_intra_w: Vec<f32>,
     fc_intra_b: Vec<f32>,
     ln_intra_g: Vec<f32>,
@@ -144,16 +286,33 @@ struct Dprnn {
 
 impl Dprnn {
     fn load(w: &Weights, p: &str) -> Result<Self, WeightsError> {
-        let v = |n: &str, s: &[usize]| -> Result<Vec<f32>, WeightsError> { Ok(w.get(&format!("{p}.{n}"), s)?.data.clone()) };
+        let v = |n: &str, s: &[usize]| -> Result<Vec<f32>, WeightsError> {
+            Ok(w.get(&format!("{p}.{n}"), s)?.data.clone())
+        };
+        let fwd = Gru::load(w, &format!("{p}.intra.fwd"), CH, CH)?;
+        let bwd = Gru::load(w, &format!("{p}.intra.bwd"), CH, CH)?;
+        let mut wih_both = Vec::with_capacity(CH * 6 * CH);
+        for k in 0..CH {
+            wih_both.extend_from_slice(&fwd.wih[k * 3 * CH..(k + 1) * 3 * CH]);
+            wih_both.extend_from_slice(&bwd.wih[k * 3 * CH..(k + 1) * 3 * CH]);
+        }
+        let bih_both = [fwd.bih.as_slice(), bwd.bih.as_slice()].concat();
+        let fc_intra_w = v("fc_intra.w", &[2 * CH, CH])?;
+        let fc_inter_w = v("fc_inter.w", &[CH, CH])?;
         Ok(Dprnn {
-            fwd: Gru::load(w, &format!("{p}.intra.fwd"), CH, CH)?,
-            bwd: Gru::load(w, &format!("{p}.intra.bwd"), CH, CH)?,
-            fc_intra_w: v("fc_intra.w", &[2 * CH, CH])?,
+            fwd,
+            bwd,
+            wih_both16: h16(&wih_both),
+            wih_both,
+            bih_both,
+            fc_intra16: h16(&fc_intra_w),
+            fc_inter16: h16(&fc_inter_w),
+            fc_intra_w,
             fc_intra_b: v("fc_intra.b", &[CH])?,
             ln_intra_g: v("ln_intra.g", &[CH])?,
             ln_intra_b: v("ln_intra.b", &[CH])?,
             inter: Gru::load(w, &format!("{p}.inter"), CH, CH)?,
-            fc_inter_w: v("fc_inter.w", &[CH, CH])?,
+            fc_inter_w,
             fc_inter_b: v("fc_inter.b", &[CH])?,
             ln_inter_g: v("ln_inter.g", &[CH])?,
             ln_inter_b: v("ln_inter.b", &[CH])?,
@@ -161,30 +320,87 @@ impl Dprnn {
     }
 
     /// x: `[rows][64]` in place; `h`: this block's time-recurrent state `[rows][64]`.
-    fn run(&self, x: &mut [f32], rows: usize, h: &mut [f32], s: &mut Scratch) {
+    fn run(&self, x: &mut [f32], rows: usize, h: &mut [f32], s: &mut Scratch, half: u32) {
         let g3 = 3 * CH;
+        let hg = half & HALF_DPRNN_GEMM != 0;
+        let hr = half & HALF_DPRNN_REC != 0;
         // Intra (along frequency, bidirectional, fresh zero state every frame).
-        for (dir, gru) in [(0usize, &self.fwd), (1, &self.bwd)] {
-            gemm(x, rows, CH, &gru.wih, g3, Some(&gru.bih), &mut s.gi, false);
-            let mut hcur = [0f32; CH];
-            for step in 0..rows {
-                let f = if dir == 0 { step } else { rows - 1 - step };
-                gemm(&hcur, 1, CH, &gru.whh, g3, Some(&gru.bhh), &mut s.gh[..g3], false);
-                gru_gates(&s.gi[f * g3..(f + 1) * g3], &s.gh[..g3], &mut hcur);
-                s.cat[f * 2 * CH + dir * CH..f * 2 * CH + (dir + 1) * CH].copy_from_slice(&hcur);
-            }
+        gemm_h(
+            x,
+            rows,
+            CH,
+            &self.wih_both,
+            2 * g3,
+            Some(&self.bih_both),
+            &mut s.gi,
+            false,
+            sel(hg, &self.wih_both16),
+        );
+        #[cfg(feature = "profile")]
+        let t0 = std::time::Instant::now();
+        let mut hf = [0f32; CH];
+        let mut hb = [0f32; CH];
+        for step in 0..rows {
+            let (f, b) = (step, rows - 1 - step);
+            gru64_step(
+                &s.gi[f * 2 * g3..f * 2 * g3 + g3],
+                &self.fwd.whh,
+                &self.fwd.bhh,
+                &mut hf,
+                sel(hr, &self.fwd.whh16),
+            );
+            gru64_step(
+                &s.gi[b * 2 * g3 + g3..(b + 1) * 2 * g3],
+                &self.bwd.whh,
+                &self.bwd.bhh,
+                &mut hb,
+                sel(hr, &self.bwd.whh16),
+            );
+            s.cat[f * 2 * CH..f * 2 * CH + CH].copy_from_slice(&hf);
+            s.cat[b * 2 * CH + CH..(b + 1) * 2 * CH].copy_from_slice(&hb);
         }
-        gemm(&s.cat, rows, 2 * CH, &self.fc_intra_w, CH, Some(&self.fc_intra_b), &mut s.t64, false);
-        for (xr, tr) in x.chunks_exact_mut(CH).zip(s.t64.chunks_exact_mut(CH)).take(rows) {
+        #[cfg(feature = "profile")]
+        prof::add(8, t0);
+        gemm_h(
+            &s.cat,
+            rows,
+            2 * CH,
+            &self.fc_intra_w,
+            CH,
+            Some(&self.fc_intra_b),
+            &mut s.t64,
+            false,
+            sel(hg, &self.fc_intra16),
+        );
+        for (xr, tr) in x
+            .chunks_exact_mut(CH)
+            .zip(s.t64.chunks_exact_mut(CH))
+            .take(rows)
+        {
             layer_norm(tr, &self.ln_intra_g, &self.ln_intra_b);
             for c in 0..CH {
                 xr[c] += tr[c];
             }
         }
         // Inter (along time): one GRU cell per frequency row.
-        self.inter.step_batch(x, h, rows, &mut s.gi, &mut s.gh);
-        gemm(h, rows, CH, &self.fc_inter_w, CH, Some(&self.fc_inter_b), &mut s.t64, false);
-        for (xr, tr) in x.chunks_exact_mut(CH).zip(s.t64.chunks_exact_mut(CH)).take(rows) {
+        self.inter
+            .step_batch(x, h, rows, &mut s.gi, &mut s.gh, false);
+        gemm_h(
+            h,
+            rows,
+            CH,
+            &self.fc_inter_w,
+            CH,
+            Some(&self.fc_inter_b),
+            &mut s.t64,
+            false,
+            sel(hg, &self.fc_inter16),
+        );
+        for (xr, tr) in x
+            .chunks_exact_mut(CH)
+            .zip(s.t64.chunks_exact_mut(CH))
+            .take(rows)
+        {
             layer_norm(tr, &self.ln_inter_g, &self.ln_inter_b);
             for c in 0..CH {
                 xr[c] += tr[c];
@@ -195,6 +411,8 @@ impl Dprnn {
 
 /// All weights, immutable after load; shareable between denoiser instances.
 pub struct Model {
+    /// `HALF_*` layer groups computed in fp16.
+    pub half: u32,
     erb_norm_init: Vec<f32>,
     spec_norm_init: Vec<f32>,
     erb_conv0_w: Vec<f32>,
@@ -203,6 +421,7 @@ pub struct Model {
     dprnn_erb: [Dprnn; 2],
     df_conv0_w: Vec<f32>,
     df_conv0_pw: Vec<f32>,
+    df_conv0_pw16: Vec<u16>,
     df_conv0_pwb: Vec<f32>,
     df_conv1: SepConv,
     dprnn_df: [Dprnn; 2],
@@ -222,24 +441,37 @@ pub struct Model {
     dfdec_lin_in: Linear,
     dfdec_gru: [Gru; 2],
     df_skip: Linear,
-    df_convp_w: Vec<f32>,
-    df_convp_pw: Vec<f32>,
+    /// Per (group, tap): `[5 out][32 in]`, for the channel-major history.
+    df_convp_wt: Vec<f32>,
+    /// `[10 out][10 in]`.
+    df_convp_pwt: Vec<f32>,
     df_convp_pwb: Vec<f32>,
     df_out: Linear,
 }
 
 impl Model {
     pub fn new(w: &Weights) -> Result<Self, WeightsError> {
-        let v = |n: &str, s: &[usize]| -> Result<Vec<f32>, WeightsError> { Ok(w.get(n, s)?.data.clone()) };
+        let v = |n: &str, s: &[usize]| -> Result<Vec<f32>, WeightsError> {
+            Ok(w.get(n, s)?.data.clone())
+        };
         Ok(Model {
+            half: 0,
             erb_norm_init: v("erb_norm_init", &[BINS])?,
             spec_norm_init: v("spec_norm_init", &[DF_BINS])?,
             erb_conv0_w: v("erb_conv0.w", &[9, CH])?,
             erb_conv0_b: v("erb_conv0.b", &[CH])?,
-            erb_conv: [SepConv::load(w, "erb_conv1")?, SepConv::load(w, "erb_conv2")?, SepConv::load(w, "erb_conv3")?],
-            dprnn_erb: [Dprnn::load(w, "dprnn_erb.0")?, Dprnn::load(w, "dprnn_erb.1")?],
+            erb_conv: [
+                SepConv::load(w, "erb_conv1")?,
+                SepConv::load(w, "erb_conv2")?,
+                SepConv::load(w, "erb_conv3")?,
+            ],
+            dprnn_erb: [
+                Dprnn::load(w, "dprnn_erb.0")?,
+                Dprnn::load(w, "dprnn_erb.1")?,
+            ],
             df_conv0_w: v("df_conv0.w", &[2, 9, 32])?,
             df_conv0_pw: v("df_conv0.pw", &[CH, CH])?,
+            df_conv0_pw16: h16(&v("df_conv0.pw", &[CH, CH])?),
             df_conv0_pwb: v("df_conv0.pwb", &[CH])?,
             df_conv1: SepConv::load(w, "df_conv1")?,
             dprnn_df: [Dprnn::load(w, "dprnn_df.0")?, Dprnn::load(w, "dprnn_df.1")?],
@@ -249,18 +481,47 @@ impl Model {
             enc_gru: Gru::load(w, "enc_gru.gru0", 256, 256)?,
             enc_lin_out: Linear::load(w, "enc_gru.lin_out", 16, 16, 32)?,
             erbdec_lin_in: Linear::load(w, "erbdec_gru.lin_in", 16, 32, 16)?,
-            erbdec_gru: [Gru::load(w, "erbdec_gru.gru0", 256, 256)?, Gru::load(w, "erbdec_gru.gru1", 256, 256)?],
+            erbdec_gru: [
+                Gru::load(w, "erbdec_gru.gru0", 256, 256)?,
+                Gru::load(w, "erbdec_gru.gru1", 256, 256)?,
+            ],
             erbdec_lin_out: Linear::load(w, "erbdec_gru.lin_out", 16, 16, 32)?,
             erbdec_fc_emb: Linear::load(w, "erbdec_fc_emb", 32, 16, 80)?,
-            convp: [Pathway::load(w, "conv3p")?, Pathway::load(w, "conv2p")?, Pathway::load(w, "conv1p")?, Pathway::load(w, "conv0p")?],
-            convt: [SubPixel::load(w, "convt3", 2)?, SubPixel::load(w, "convt2", 2)?, SubPixel::load(w, "convt1", 3)?],
+            convp: [
+                Pathway::load(w, "conv3p")?,
+                Pathway::load(w, "conv2p")?,
+                Pathway::load(w, "conv1p")?,
+                Pathway::load(w, "conv0p")?,
+            ],
+            convt: [
+                SubPixel::load(w, "convt3", 2)?,
+                SubPixel::load(w, "convt2", 2)?,
+                SubPixel::load(w, "convt1", 3)?,
+            ],
             conv0_out_w: v("conv0_out.w", &[3, CH])?,
             conv0_out_b: v("conv0_out.b", &[1])?[0],
             dfdec_lin_in: Linear::load(w, "dfdec_gru.lin_in", 8, 64, 32)?,
-            dfdec_gru: [Gru::load(w, "dfdec_gru.gru0", 256, 256)?, Gru::load(w, "dfdec_gru.gru1", 256, 256)?],
+            dfdec_gru: [
+                Gru::load(w, "dfdec_gru.gru0", 256, 256)?,
+                Gru::load(w, "dfdec_gru.gru1", 256, 256)?,
+            ],
             df_skip: Linear::load(w, "df_skip", 16, 32, 16)?,
-            df_convp_w: v("df_convp.w", &[2, 5, 32, 5])?,
-            df_convp_pw: v("df_convp.pw", &[10, 10])?,
+            df_convp_wt: {
+                let w = v("df_convp.w", &[2, 5, 32, 5])?;
+                let mut t = vec![0.0; w.len()];
+                for gt in 0..10 {
+                    for i in 0..32 {
+                        for o in 0..5 {
+                            t[gt * 160 + o * 32 + i] = w[gt * 160 + i * 5 + o];
+                        }
+                    }
+                }
+                t
+            },
+            df_convp_pwt: {
+                let w = v("df_convp.pw", &[10, 10])?;
+                (0..100).map(|j| w[(j % 10) * 10 + j / 10]).collect()
+            },
             df_convp_pwb: v("df_convp.pwb", &[10])?,
             df_out: Linear::load(w, "df_out", 16, 16, 60)?,
         })
@@ -278,7 +539,12 @@ struct Ring {
 
 impl Ring {
     fn new(cap: usize, frame: usize) -> Self {
-        Ring { data: vec![0.0; cap * frame], frame, cap, head: 0 }
+        Ring {
+            data: vec![0.0; cap * frame],
+            frame,
+            cap,
+            head: 0,
+        }
     }
     /// Replaces the oldest frame with `x`.
     fn push(&mut self, x: &[f32]) {
@@ -349,10 +615,23 @@ impl State {
     pub fn reset(&mut self, m: &Model) {
         self.erb_mu.copy_from_slice(&m.erb_norm_init);
         self.spec_s.copy_from_slice(&m.spec_norm_init);
-        for r in [&mut self.erb_hist, &mut self.df_hist, &mut self.convp_hist, &mut self.mask_hist, &mut self.coef_hist, &mut self.spec_hist] {
+        for r in [
+            &mut self.erb_hist,
+            &mut self.df_hist,
+            &mut self.convp_hist,
+            &mut self.mask_hist,
+            &mut self.coef_hist,
+            &mut self.spec_hist,
+        ] {
             r.reset();
         }
-        for v in self.dprnn_erb.iter_mut().chain(self.dprnn_df.iter_mut()).chain(self.erbdec_h.iter_mut()).chain(self.dfdec_h.iter_mut()) {
+        for v in self
+            .dprnn_erb
+            .iter_mut()
+            .chain(self.dprnn_df.iter_mut())
+            .chain(self.erbdec_h.iter_mut())
+            .chain(self.dfdec_h.iter_mut())
+        {
             v.fill(0.0);
         }
         self.enc_h.fill(0.0);
@@ -388,20 +667,8 @@ impl State {
         for v in self.erbdec_h.iter_mut().chain(self.dfdec_h.iter_mut()) {
             seg(flat, v, &mut off);
         }
-        // ONNX keeps the pathway history channel-major ([64][96]); ours is [96][64].
         for i in 0..5 {
-            let fr = self.convp_hist.get_mut(i);
-            for c in 0..CH {
-                for f in 0..DF_BINS {
-                    let o = &mut flat[off + c * DF_BINS + f];
-                    if to_onnx {
-                        *o = fr[f * CH + c];
-                    } else {
-                        fr[f * CH + c] = *o;
-                    }
-                }
-            }
-            off += CH * DF_BINS;
+            seg(flat, self.convp_hist.get_mut(i), &mut off);
         }
         for i in 0..3 {
             seg(flat, self.mask_hist.get_mut(i), &mut off);
@@ -472,12 +739,17 @@ impl Default for Scratch {
         Scratch {
             x: vec![0.0; BINS * 2],
             db: vec![0.0; BINS],
-            e: [vec![0.0; 480 * CH], vec![0.0; 160 * CH], vec![0.0; 80 * CH], vec![0.0; 40 * CH]],
+            e: [
+                vec![0.0; 480 * CH],
+                vec![0.0; 160 * CH],
+                vec![0.0; 80 * CH],
+                vec![0.0; 40 * CH],
+            ],
             e3d: vec![0.0; 40 * CH],
             tmp: vec![0.0; 480 * CH],
             c0: vec![0.0; 96 * CH],
             c1: vec![0.0; 48 * CH],
-            gi: vec![0.0; 48 * 3 * CH],
+            gi: vec![0.0; 48 * 6 * CH],
             gh: vec![0.0; 48 * 3 * CH],
             cat: vec![0.0; 48 * 2 * CH],
             t64: vec![0.0; 48 * CH],
@@ -497,6 +769,9 @@ impl Default for Scratch {
 
 /// One frame: `spec` (481 interleaved re/im pairs, unscaled rfft) -> `out` (same layout).
 pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], out: &mut [f32]) {
+    let hc = m.half & HALF_CONV != 0;
+    #[cfg(feature = "profile")]
+    prof::start();
     // Features: dB magnitude with a running mean, and the low band divided by its running magnitude.
     for i in 0..BINS * 2 {
         s.x[i] = spec[i] * WNORM;
@@ -521,80 +796,115 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
         df_in[DF_BINS + f] = s.x[2 * f + 1] / d;
     }
     st.df_hist.advance();
+    mark!(0);
 
     // ERB encoder: 3x3 conv over (3 frames, 480 bins) -> [480][64], then three strided separable convs.
     {
-        let e0 = &mut s.e[0];
-        for f in 0..480 {
-            let o = &mut e0[f * CH..(f + 1) * CH];
-            o.copy_from_slice(&m.erb_conv0_b);
-            for t in 0..3 {
-                let fr = st.erb_hist.get(t);
-                for k in 0..3 {
-                    let src = f as isize + k as isize - 1;
-                    if !(0..480).contains(&src) {
-                        continue;
-                    }
-                    let xv = fr[src as usize];
-                    let wr = &m.erb_conv0_w[(t * 3 + k) * CH..(t * 3 + k + 1) * CH];
-                    for c in 0..CH {
-                        o[c] += xv * wr[c];
-                    }
-                }
-            }
-            for v in o.iter_mut() {
-                *v = v.max(0.0);
+        // im2col: row f = the 3x3 (frame, bin) patch around bin f.
+        let cols = &mut s.tmp[..480 * 9];
+        for t in 0..3 {
+            let fr = &st.erb_hist.get(t)[..480];
+            for f in 0..480 {
+                let c = &mut cols[f * 9 + t * 3..f * 9 + t * 3 + 3];
+                c[0] = if f > 0 { fr[f - 1] } else { 0.0 };
+                c[1] = fr[f];
+                c[2] = if f + 1 < 480 { fr[f + 1] } else { 0.0 };
             }
         }
+        gemm(
+            cols,
+            480,
+            9,
+            &m.erb_conv0_w,
+            CH,
+            Some(&m.erb_conv0_b),
+            &mut s.e[0],
+            true,
+        );
     }
     for (i, (conv, stride)) in m.erb_conv.iter().zip([3, 2, 2]).enumerate() {
         let (lo, hi) = s.e.split_at_mut(i + 1);
         let rows_out = ERB_F[i + 1];
-        dw_conv3(&lo[i], ERB_F[i], CH, &conv.dw, stride, &mut s.tmp);
-        gemm(&s.tmp, rows_out, CH, &conv.pw, CH, Some(&conv.pwb), &mut hi[0], true);
+        dw_conv3(&lo[i], ERB_F[i], CH, &conv.dw, stride, &mut s.tmp, 1);
+        gemm_h(
+            &s.tmp,
+            rows_out,
+            CH,
+            &conv.pw,
+            CH,
+            Some(&conv.pwb),
+            &mut hi[0],
+            true,
+            sel(hc, &conv.pw16),
+        );
     }
+    mark!(1);
     s.e3d.copy_from_slice(&s.e[3]);
     for (b, blk) in m.dprnn_erb.iter().enumerate() {
         let mut h = std::mem::take(&mut st.dprnn_erb[b]);
         let mut x = std::mem::take(&mut s.e3d);
-        blk.run(&mut x, ERB_F[3], &mut h, s);
+        blk.run(&mut x, ERB_F[3], &mut h, s, m.half);
         s.e3d = x;
         st.dprnn_erb[b] = h;
     }
+    mark!(2);
 
     // DF encoder: grouped 3x3 conv on (re, im) of the low band, 1x1, then a strided separable conv.
     {
-        s.tmp[..96 * CH].fill(0.0);
+        let (cols, grouped) = s.tmp.split_at_mut(2 * DF_BINS * 9);
         for g in 0..2 {
+            let cg = &mut cols[g * DF_BINS * 9..(g + 1) * DF_BINS * 9];
             for t in 0..3 {
                 let fr = &st.df_hist.get(t)[g * DF_BINS..(g + 1) * DF_BINS];
                 for f in 0..DF_BINS {
-                    let o = &mut s.tmp[f * CH + g * 32..f * CH + g * 32 + 32];
-                    for k in 0..3 {
-                        let src = f as isize + k as isize - 1;
-                        if !(0..DF_BINS as isize).contains(&src) {
-                            continue;
-                        }
-                        let xv = fr[src as usize];
-                        let wr = &m.df_conv0_w[(g * 9 + t * 3 + k) * 32..(g * 9 + t * 3 + k + 1) * 32];
-                        for c in 0..32 {
-                            o[c] += xv * wr[c];
-                        }
-                    }
+                    let c = &mut cg[f * 9 + t * 3..f * 9 + t * 3 + 3];
+                    c[0] = if f > 0 { fr[f - 1] } else { 0.0 };
+                    c[1] = fr[f];
+                    c[2] = if f + 1 < DF_BINS { fr[f + 1] } else { 0.0 };
                 }
             }
+            Gemm::new(
+                cg,
+                DF_BINS,
+                9,
+                &m.df_conv0_w[g * 9 * 32..(g + 1) * 9 * 32],
+                32,
+            )
+            .run(&mut grouped[g * 32..], CH);
         }
-        gemm(&s.tmp, DF_BINS, CH, &m.df_conv0_pw, CH, Some(&m.df_conv0_pwb), &mut s.c0, true);
-        dw_conv3(&s.c0, DF_F[0], CH, &m.df_conv1.dw, 2, &mut s.tmp);
-        gemm(&s.tmp, DF_F[1], CH, &m.df_conv1.pw, CH, Some(&m.df_conv1.pwb), &mut s.c1, true);
+        gemm_h(
+            grouped,
+            DF_BINS,
+            CH,
+            &m.df_conv0_pw,
+            CH,
+            Some(&m.df_conv0_pwb),
+            &mut s.c0,
+            true,
+            sel(hc, &m.df_conv0_pw16),
+        );
+        dw_conv3(&s.c0, DF_F[0], CH, &m.df_conv1.dw, 2, &mut s.tmp, 1);
+        gemm_h(
+            &s.tmp,
+            DF_F[1],
+            CH,
+            &m.df_conv1.pw,
+            CH,
+            Some(&m.df_conv1.pwb),
+            &mut s.c1,
+            true,
+            sel(hc, &m.df_conv1.pw16),
+        );
     }
+    mark!(3);
     for (b, blk) in m.dprnn_df.iter().enumerate() {
         let mut h = std::mem::take(&mut st.dprnn_df[b]);
         let mut x = std::mem::take(&mut s.c1);
-        blk.run(&mut x, DF_F[1], &mut h, s);
+        blk.run(&mut x, DF_F[1], &mut h, s, m.half);
         s.c1 = x;
         st.dprnn_df[b] = h;
     }
+    mark!(4);
 
     // Embedding: [erb 512 | df 512] -> GRU 256 -> 512.
     {
@@ -603,15 +913,17 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
         m.df_fc_emb.run(&s.c1, b, true);
     }
     m.enc_lin_in.run(&s.emb_in, &mut s.v256, true);
-    m.enc_gru.step_batch(&s.v256, &mut st.enc_h, 1, &mut s.gi, &mut s.gh);
+    m.enc_gru
+        .step_batch(&s.v256, &mut st.enc_h, 1, &mut s.gi, &mut s.gh, false);
     m.enc_lin_out.run(&st.enc_h, &mut s.emb, true);
+    mark!(5);
 
     // ERB decoder -> per-bin gain mask.
     m.erbdec_lin_in.run(&s.emb, &mut s.v256, true);
-    m.erbdec_gru[0].step_batch(&s.v256, &mut st.erbdec_h[0], 1, &mut s.gi, &mut s.gh);
+    m.erbdec_gru[0].step_batch(&s.v256, &mut st.erbdec_h[0], 1, &mut s.gi, &mut s.gh, false);
     {
         let [h0, h1] = &mut st.erbdec_h;
-        m.erbdec_gru[1].step_batch(h0, h1, 1, &mut s.gi, &mut s.gh);
+        m.erbdec_gru[1].step_batch(h0, h1, 1, &mut s.gi, &mut s.gh, false);
     }
     m.erbdec_lin_out.run(&st.erbdec_h[1], &mut s.v512, true);
     m.erbdec_fc_emb.run(&s.v512, &mut s.dec[..40 * CH], true);
@@ -621,67 +933,89 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
         m.convp[lvl].add_into(&s.e[3 - lvl], &mut s.dec[..rows * CH]);
         let sp = &m.convt[lvl];
         for j in 0..sp.s {
-            dw_conv3(&s.dec, rows, CH, &sp.dw[j * 3 * CH..(j + 1) * 3 * CH], 1, &mut s.tmp);
-            for f in 0..rows {
-                let d = (f * sp.s + j) * CH;
-                s.up[d..d + CH].copy_from_slice(&s.tmp[f * CH..(f + 1) * CH]);
-            }
+            dw_conv3(
+                &s.dec,
+                rows,
+                CH,
+                &sp.dw[j * 3 * CH..(j + 1) * 3 * CH],
+                1,
+                &mut s.up[j * CH..],
+                sp.s,
+            );
         }
-        gemm(&s.up, rows * sp.s, CH, &sp.pw, CH, Some(&sp.pwb), &mut s.dec, true);
+        gemm_h(
+            &s.up,
+            rows * sp.s,
+            CH,
+            &sp.pw,
+            CH,
+            Some(&sp.pwb),
+            &mut s.dec,
+            true,
+            sel(hc, &sp.pw16),
+        );
     }
     m.convp[3].add_into(&s.e[0], &mut s.dec);
-    for f in 0..480 {
-        let mut acc = m.conv0_out_b;
-        for k in 0..3 {
-            let src = f as isize + k as isize - 1;
-            if !(0..480).contains(&src) {
-                continue;
-            }
-            let dr = &s.dec[src as usize * CH..(src as usize + 1) * CH];
-            let wr = &m.conv0_out_w[k * CH..(k + 1) * CH];
-            for c in 0..CH {
-                acc += dr[c] * wr[c];
-            }
-        }
-        s.mask[f] = sigmoid(acc);
+    // Rows f-1, f, f+1 are contiguous, so the 3-tap conv is one dot product of 192.
+    s.mask[0] = m.conv0_out_b + dot(&s.dec[..2 * CH], &m.conv0_out_w[CH..]);
+    for f in 1..479 {
+        s.mask[f] = m.conv0_out_b + dot(&s.dec[(f - 1) * CH..(f + 2) * CH], &m.conv0_out_w);
     }
+    s.mask[479] = m.conv0_out_b + dot(&s.dec[478 * CH..480 * CH], &m.conv0_out_w[..2 * CH]);
+    kernels::sigmoid(&mut s.mask[..480]);
     s.mask[480] = s.mask[478];
+    mark!(6);
 
     // DF decoder -> 5-tap complex filter for the low band.
     m.dfdec_lin_in.run(&s.emb, &mut s.v256, true);
-    m.dfdec_gru[0].step_batch(&s.v256, &mut st.dfdec_h[0], 1, &mut s.gi, &mut s.gh);
+    m.dfdec_gru[0].step_batch(&s.v256, &mut st.dfdec_h[0], 1, &mut s.gi, &mut s.gh, false);
     {
         let [h0, h1] = &mut st.dfdec_h;
-        m.dfdec_gru[1].step_batch(h0, h1, 1, &mut s.gi, &mut s.gh);
+        m.dfdec_gru[1].step_batch(h0, h1, 1, &mut s.gi, &mut s.gh, false);
     }
     m.df_skip.run(&s.emb, &mut s.dfc, false);
     for j in 0..256 {
         s.dfc[j] += st.dfdec_h[1][j];
     }
-    st.convp_hist.push(&s.c0);
+    #[cfg(feature = "profile")]
+    let t0 = std::time::Instant::now();
     {
-        // Grouped (5, 1) conv over the last five c0 frames: [96][10].
-        s.tmp[..DF_BINS * 10].fill(0.0);
-        for g in 0..2 {
-            for t in 0..5 {
-                let fr = st.convp_hist.get(t);
-                for f in 0..DF_BINS {
-                    let xr = &fr[f * CH + g * 32..f * CH + g * 32 + 32];
-                    let o = &mut s.tmp[f * 10 + g * 5..f * 10 + g * 5 + 5];
-                    for (i, &xv) in xr.iter().enumerate() {
-                        let wr = &m.df_convp_w[((g * 5 + t) * 32 + i) * 5..((g * 5 + t) * 32 + i + 1) * 5];
-                        for oo in 0..5 {
-                            o[oo] += xv * wr[oo];
-                        }
-                    }
-                }
+        // The history is channel-major ([64][96], as in the ONNX state), so the grouped (5, 1)
+        // conv over the last five frames is a wide GEMM: P^T [10][96].
+        let fr = st.convp_hist.next_mut();
+        for f in 0..DF_BINS {
+            for c in 0..CH {
+                fr[c * DF_BINS + f] = s.c0[f * CH + c];
             }
         }
-        gemm(&s.tmp, DF_BINS, 10, &m.df_convp_pw, 10, Some(&m.df_convp_pwb), &mut s.pconv, true);
+        st.convp_hist.advance();
+        let (pt, ot) = s.tmp.split_at_mut(10 * DF_BINS);
+        for g in 0..2 {
+            for t in 0..5 {
+                let gemm = Gemm::new(
+                    &m.df_convp_wt[(g * 5 + t) * 160..(g * 5 + t + 1) * 160],
+                    5,
+                    32,
+                    &st.convp_hist.get(t)[g * 32 * DF_BINS..],
+                    DF_BINS,
+                );
+                let gemm = if t > 0 { gemm.accumulate() } else { gemm };
+                gemm.run(&mut pt[g * 5 * DF_BINS..], DF_BINS);
+            }
+        }
+        Gemm::new(&m.df_convp_pwt, 10, 10, pt, DF_BINS).run(ot, DF_BINS);
+        for o in 0..10 {
+            for f in 0..DF_BINS {
+                s.pconv[f * 10 + o] = (ot[o * DF_BINS + f] + m.df_convp_pwb[o]).max(0.0);
+            }
+        }
     }
+    #[cfg(feature = "profile")]
+    prof::add(9, t0);
     m.df_out.run(&s.dfc, &mut s.coefs, false);
+    kernels::tanh(&mut s.coefs);
     for (c, p) in s.coefs.iter_mut().zip(&s.pconv) {
-        *c = c.tanh() + p;
+        *c += p;
     }
 
     // Apply: mask the spectrum from 2 frames ago, then the deep filter over the last 5 masked frames.
@@ -715,4 +1049,5 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
     for i in 2 * DF_BINS..2 * BINS {
         out[i] = mid[i] * INV_WNORM;
     }
+    mark!(7);
 }

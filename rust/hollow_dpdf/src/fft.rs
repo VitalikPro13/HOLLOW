@@ -16,34 +16,55 @@ pub struct C {
 impl C {
     #[inline(always)]
     fn add(self, o: C) -> C {
-        C { re: self.re + o.re, im: self.im + o.im }
+        C {
+            re: self.re + o.re,
+            im: self.im + o.im,
+        }
     }
     #[inline(always)]
     fn sub(self, o: C) -> C {
-        C { re: self.re - o.re, im: self.im - o.im }
+        C {
+            re: self.re - o.re,
+            im: self.im - o.im,
+        }
     }
     #[inline(always)]
     fn mul(self, o: C) -> C {
-        C { re: self.re * o.re - self.im * o.im, im: self.re * o.im + self.im * o.re }
+        C {
+            re: self.re * o.re - self.im * o.im,
+            im: self.re * o.im + self.im * o.re,
+        }
     }
     #[inline(always)]
     fn scale(self, s: f32) -> C {
-        C { re: self.re * s, im: self.im * s }
+        C {
+            re: self.re * s,
+            im: self.im * s,
+        }
     }
     #[inline(always)]
     fn conj(self) -> C {
-        C { re: self.re, im: -self.im }
+        C {
+            re: self.re,
+            im: -self.im,
+        }
     }
     /// Multiply by -i.
     #[inline(always)]
     fn mul_neg_i(self) -> C {
-        C { re: self.im, im: -self.re }
+        C {
+            re: self.im,
+            im: -self.re,
+        }
     }
 }
 
 fn cis(turns: f64) -> C {
     let a = -2.0 * PI * turns;
-    C { re: a.cos() as f32, im: a.sin() as f32 }
+    C {
+        re: a.cos() as f32,
+        im: a.sin() as f32,
+    }
 }
 
 /// Precomputed tables for the forward and inverse transforms; one per denoiser.
@@ -91,7 +112,10 @@ impl Fft {
 
     /// Forward complex FFT of `work_a` (480 points); the result lands in `work_a`.
     fn cfft(&mut self) {
-        let (mut x, mut y) = (std::mem::take(&mut self.work_a), std::mem::take(&mut self.work_b));
+        let (mut x, mut y) = (
+            std::mem::take(&mut self.work_a),
+            std::mem::take(&mut self.work_b),
+        );
         let mut n = M;
         let mut s = 1;
         for (stage, &r) in RADICES.iter().enumerate() {
@@ -115,7 +139,10 @@ impl Fft {
                             let d12 = a1.sub(a2);
                             let b0 = a0.add(s12);
                             let t = a0.add(s12.scale(c.re));
-                            let u = C { re: -d12.im * c.im, im: d12.re * c.im };
+                            let u = C {
+                                re: -d12.im * c.im,
+                                im: d12.re * c.im,
+                            };
                             y[out(0)] = b0;
                             y[out(1)] = t.add(u).mul(w[0]);
                             y[out(2)] = t.sub(u).mul(w[1]);
@@ -143,8 +170,14 @@ impl Fft {
                             // i * (sin terms); c.im carries the forward sign.
                             let u1 = d14.scale(c1.im).add(d23.scale(c2.im));
                             let u2 = d14.scale(c2.im).sub(d23.scale(c1.im));
-                            let iu1 = C { re: -u1.im, im: u1.re };
-                            let iu2 = C { re: -u2.im, im: u2.re };
+                            let iu1 = C {
+                                re: -u1.im,
+                                im: u1.re,
+                            };
+                            let iu2 = C {
+                                re: -u2.im,
+                                im: u2.re,
+                            };
                             y[out(0)] = a0.add(s14).add(s23);
                             y[out(1)] = t1.add(iu1).mul(w[0]);
                             y[out(2)] = t2.add(iu2).mul(w[1]);
@@ -166,7 +199,10 @@ impl Fft {
     /// `out` = rfft(`input`) without scaling, like `numpy.fft.rfft`.
     pub fn rfft(&mut self, input: &[f32; N], out: &mut [C; BINS]) {
         for n in 0..M {
-            self.work_a[n] = C { re: input[2 * n], im: input[2 * n + 1] };
+            self.work_a[n] = C {
+                re: input[2 * n],
+                im: input[2 * n + 1],
+            };
         }
         self.cfft();
         let z = &self.work_a;
@@ -191,7 +227,10 @@ impl Fft {
             let e = xk.add(xmk);
             // (X[k] - conj X[M-k]) / W^k, times i; the 1/2 is folded into the final scale.
             let o = xk.sub(xmk).mul(self.split_tw[k].conj());
-            let z = C { re: e.re - o.im, im: e.im + o.re };
+            let z = C {
+                re: e.re - o.im,
+                im: e.im + o.re,
+            };
             // Inverse via the forward transform of the conjugate.
             self.work_a[k] = z.conj();
         }
@@ -272,7 +311,11 @@ mod tests {
         f.rfft(&x, &mut spec);
         let mut y = [0f32; N];
         f.irfft(&spec, &mut y);
-        let err: f64 = x.iter().zip(&y).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+        let err: f64 = x
+            .iter()
+            .zip(&y)
+            .map(|(a, b)| ((a - b) as f64).powi(2))
+            .sum();
         let pow: f64 = x.iter().map(|a| (*a as f64).powi(2)).sum();
         assert!(10.0 * (pow / err).log10() > 120.0);
     }

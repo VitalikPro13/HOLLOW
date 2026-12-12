@@ -6,7 +6,9 @@ use hollow_dpdf::{Denoiser, Model, Weights, HOP};
 
 fn read_f32(path: &str) -> Vec<f32> {
     let b = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 fn snr(reference: &[f32], test: &[f32]) -> f64 {
@@ -32,7 +34,14 @@ fn best_lag(x: &[f32], y: &[f32], max: usize) -> usize {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let w = Weights::parse(&std::fs::read(&a[1]).unwrap()).unwrap();
-    let model = Model::new(&w).unwrap();
+    // HOLLOW_DPDF_HALF=<mask> overrides the fp16 layer groups (model::HALF_*) for experiments.
+    let model = match std::env::var("HOLLOW_DPDF_HALF")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(mask) => Model::with_half_mask(&w, mask).unwrap(),
+        None => Model::new(&w).unwrap(),
+    };
     for stem in &a[3..] {
         let x = read_f32(&format!("{}/{stem}_in.f32", a[2]));
         let r = read_f32(&format!("{}/{stem}_out.f32", a[2]));

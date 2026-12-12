@@ -10,7 +10,11 @@ pub enum WeightsError {
     BadVersion(u32),
     BadDtype(String),
     Missing(String),
-    Shape { name: String, want: Vec<usize>, got: Vec<usize> },
+    Shape {
+        name: String,
+        want: Vec<usize>,
+        got: Vec<usize>,
+    },
 }
 
 impl std::fmt::Display for WeightsError {
@@ -21,7 +25,9 @@ impl std::fmt::Display for WeightsError {
             Self::BadVersion(v) => write!(f, "unsupported weight file version {v}"),
             Self::BadDtype(n) => write!(f, "tensor {n} has an unknown dtype"),
             Self::Missing(n) => write!(f, "tensor {n} is missing"),
-            Self::Shape { name, want, got } => write!(f, "tensor {name} is {got:?}, expected {want:?}"),
+            Self::Shape { name, want, got } => {
+                write!(f, "tensor {name} is {got:?}, expected {want:?}")
+            }
         }
     }
 }
@@ -158,27 +164,56 @@ impl Weights {
         }
         let mut tensors = HashMap::with_capacity(count);
         for (name, dtype, shape) in heads {
-            r.p = r.p.checked_add((64 - r.p % 64) % 64).ok_or(WeightsError::Truncated)?;
-            let n = shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).ok_or(WeightsError::Truncated)?;
+            r.p =
+                r.p.checked_add((64 - r.p % 64) % 64)
+                    .ok_or(WeightsError::Truncated)?;
+            let n = shape
+                .iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d))
+                .ok_or(WeightsError::Truncated)?;
             let t = if dtype == 1 {
                 let raw = r.take(n.checked_mul(2).ok_or(WeightsError::Truncated)?)?;
-                let half: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                Tensor { shape, data: half.iter().map(|&h| f16_to_f32(h)).collect(), half: Some(half) }
+                let half: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                Tensor {
+                    shape,
+                    data: half.iter().map(|&h| f16_to_f32(h)).collect(),
+                    half: Some(half),
+                }
             } else {
                 let raw = r.take(n.checked_mul(4).ok_or(WeightsError::Truncated)?)?;
-                let data = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-                Tensor { shape, data, half: None }
+                let data = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                Tensor {
+                    shape,
+                    data,
+                    half: None,
+                }
             };
             tensors.insert(name, t);
         }
-        Ok(Weights { tensors, source_sha256 })
+        Ok(Weights {
+            tensors,
+            source_sha256,
+        })
     }
 
     /// The f32 values of `name`, which must have exactly `shape`.
     pub(crate) fn get(&self, name: &str, shape: &[usize]) -> Result<&Tensor, WeightsError> {
-        let t = self.tensors.get(name).ok_or_else(|| WeightsError::Missing(name.into()))?;
+        let t = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| WeightsError::Missing(name.into()))?;
         if t.shape != shape {
-            return Err(WeightsError::Shape { name: name.into(), want: shape.to_vec(), got: t.shape.clone() });
+            return Err(WeightsError::Shape {
+                name: name.into(),
+                want: shape.to_vec(),
+                got: t.shape.clone(),
+            });
         }
         Ok(t)
     }
@@ -207,7 +242,10 @@ mod tests {
     #[test]
     fn garbage_is_an_error_not_a_panic() {
         assert_eq!(Weights::parse(b"").err(), Some(WeightsError::Truncated));
-        assert_eq!(Weights::parse(b"NOPE0000").err(), Some(WeightsError::BadMagic));
+        assert_eq!(
+            Weights::parse(b"NOPE0000").err(),
+            Some(WeightsError::BadMagic)
+        );
         let mut b = b"HDPF".to_vec();
         b.extend_from_slice(&1u32.to_le_bytes());
         b.extend_from_slice(&u32::MAX.to_le_bytes());

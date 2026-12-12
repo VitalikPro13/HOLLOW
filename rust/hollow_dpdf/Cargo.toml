@@ -10,6 +10,10 @@ description = "Hand-written streaming inference for DPDFNet-2 48 kHz HR speech e
 # Standalone prototype: not a hollow_core dependency yet, no dependencies of its own.
 [dependencies]
 
+[features]
+# Per-stage timing of process_spec (examples/bench prints it); never for production builds.
+profile = []
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -19,3 +23,8 @@ codegen-units = 1
 inherits = "release"
 
 [workspace]
+
+[lints.clippy]
+# Kernels index fixed register arrays on purpose, and keep slice chunking that older toolchains have.
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"

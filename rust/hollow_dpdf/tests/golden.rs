@@ -1,20 +1,28 @@
 //! Golden vectors from ONNX Runtime and dpdfnet.StreamEnhancer (tools/make_golden.py).
 //! Needs the weight files from tools/convert_weights.py in weights/ (or $HOLLOW_DPDF_WEIGHTS).
 
-use hollow_dpdf::{Denoiser, Model, Weights, HOP, SPEC_LEN, STATE_LEN};
+use hollow_dpdf::{Denoiser, Model, Precision, Weights, HOP, SPEC_LEN, STATE_LEN};
 use std::sync::Arc;
 
 fn data(name: &str) -> Vec<f32> {
     let p = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
     let b = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
-    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 fn model(kind: &str) -> Arc<Model> {
-    let dir = std::env::var("HOLLOW_DPDF_WEIGHTS").unwrap_or_else(|_| format!("{}/weights", env!("CARGO_MANIFEST_DIR")));
+    Model::new(&weights(kind)).unwrap()
+}
+
+fn weights(kind: &str) -> Weights {
+    let dir = std::env::var("HOLLOW_DPDF_WEIGHTS")
+        .unwrap_or_else(|_| format!("{}/weights", env!("CARGO_MANIFEST_DIR")));
     let p = format!("{dir}/dpdfnet2_48khz_hr_{kind}.bin");
-    let b = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}; run tools/convert_weights.py first"));
-    Model::new(&Weights::parse(&b).unwrap()).unwrap()
+    let b = std::fs::read(&p)
+        .unwrap_or_else(|e| panic!("{p}: {e}; run tools/convert_weights.py first"));
+    Weights::parse(&b).unwrap()
 }
 
 fn snr(reference: &[f32], test: &[f32]) -> f64 {
@@ -32,7 +40,10 @@ fn run_graph(m: Arc<Model>) -> f64 {
     let want = data("golden_spece.f32");
     let mut d = Denoiser::new(m);
     let mut got = vec![0f32; spec.len()];
-    for (i, o) in spec.chunks_exact(SPEC_LEN).zip(got.chunks_exact_mut(SPEC_LEN)) {
+    for (i, o) in spec
+        .chunks_exact(SPEC_LEN)
+        .zip(got.chunks_exact_mut(SPEC_LEN))
+    {
         d.process_spec(i.try_into().unwrap(), o.try_into().unwrap());
     }
     snr(&want, &got)
@@ -69,14 +80,31 @@ fn stream_matches_stream_enhancer() {
 fn half_weights_stay_close() {
     let g = run_graph(model("f16"));
     let s = run_stream(model("f16"));
-    assert!(g >= 30.0 && s >= 30.0, "f16: spec_e {g:.2} dB, audio {s:.2} dB");
+    assert!(
+        g >= 30.0 && s >= 30.0,
+        "f16: spec_e {g:.2} dB, audio {s:.2} dB"
+    );
+}
+
+#[test]
+fn fp16_math_stays_close() {
+    let m = Model::with_precision(&weights("f16"), Precision::F16Math).unwrap();
+    let g = run_graph(m.clone());
+    let s = run_stream(m);
+    assert!(
+        g >= 30.0 && s >= 30.0,
+        "fp16 math: spec_e {g:.2} dB, audio {s:.2} dB"
+    );
 }
 
 #[test]
 fn state_round_trips_through_the_onnx_layout() {
     let m = model("f32");
     let spec = data("golden_spec.f32");
-    let frames: Vec<&[f32; SPEC_LEN]> = spec.chunks_exact(SPEC_LEN).map(|c| c.try_into().unwrap()).collect();
+    let frames: Vec<&[f32; SPEC_LEN]> = spec
+        .chunks_exact(SPEC_LEN)
+        .map(|c| c.try_into().unwrap())
+        .collect();
     let mut a = Denoiser::new(m.clone());
     let mut o = [0f32; SPEC_LEN];
     for f in &frames[..12] {
@@ -88,7 +116,10 @@ fn state_round_trips_through_the_onnx_layout() {
     b.import_state(&flat);
     let mut again = Box::new([0f32; STATE_LEN]);
     b.export_state(&mut again);
-    assert!(flat.iter().zip(again.iter()).all(|(x, y)| x.to_bits() == y.to_bits()));
+    assert!(flat
+        .iter()
+        .zip(again.iter())
+        .all(|(x, y)| x.to_bits() == y.to_bits()));
     let mut ob = [0f32; SPEC_LEN];
     for f in &frames[12..] {
         a.process_spec(f, &mut o);
