@@ -5,8 +5,8 @@
 // the AFTER.
 //
 // Run: flutter test test/screenshots/expressions_screenshot_test.dart
-// Output: $HOLLOW_SHOT_DIR, else <repo>/.team/shots (before images are read
-// from <repo>/.team/before).
+// Output: $HOLLOW_SHOT_DIR, else build/ui_screenshots/expressions (before
+// images are read from <repo>/.team/before when a worktree has them).
 
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -123,7 +123,7 @@ void main() {
   const shotKey = Key('shot-boundary');
   final sep = Platform.pathSeparator;
   final outDir = Platform.environment['HOLLOW_SHOT_DIR'] ??
-      '${Directory.current.path}$sep.team${sep}shots';
+      '${Directory.current.path}${sep}build${sep}ui_screenshots${sep}expressions';
   final beforeDir = '${Directory.current.path}$sep.team${sep}before';
   const pixelRatio = 2.0;
 
