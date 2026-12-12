@@ -1,3 +1,4 @@
 /target
 /weights/*.bin
 /target-x86
+/target-android

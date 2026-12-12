@@ -7,7 +7,15 @@ use hollow_dpdf::{Denoiser, Model, Weights, HOP, LATENCY_SAMPLES};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let w = Weights::parse(&std::fs::read(&a[1]).unwrap()).unwrap();
-    let mut d = Denoiser::new(Model::new(&w).unwrap());
+    // HOLLOW_DPDF_HALF=<mask> picks fp16 layer groups (7 = Precision::F16Math).
+    let model = match std::env::var("HOLLOW_DPDF_HALF")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(mask) => Model::with_half_mask(&w, mask).unwrap(),
+        None => Model::new(&w).unwrap(),
+    };
+    let mut d = Denoiser::new(model);
     let x: Vec<f32> = std::fs::read(&a[2])
         .unwrap()
         .chunks_exact(4)
