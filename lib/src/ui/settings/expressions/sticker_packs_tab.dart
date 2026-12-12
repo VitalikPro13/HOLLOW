@@ -571,7 +571,7 @@ class _StickerPackDetailState extends ConsumerState<StickerPackDetail> {
         .where((p) => !rows.any((r) => r.pack == p && r.hash == s.hash))
         .toList();
     return [
-      if (inPack.first.hash != s.hash)
+      if (_named && inPack.first.hash != s.hash)
         HollowMenuItem(
           icon: LucideIcons.star,
           label: 'Make it the pack picture',
@@ -656,7 +656,7 @@ class _StickerPackDetailState extends ConsumerState<StickerPackDetail> {
                   ],
                 ),
               ),
-              if (inPack.first.hash != s.hash)
+              if (_named && inPack.first.hash != s.hash)
                 item(LucideIcons.star, 'Make it the pack picture',
                     () => _reorder([s.hash])),
               if (targets.isNotEmpty)
@@ -850,7 +850,7 @@ class _StickerPackDetailState extends ConsumerState<StickerPackDetail> {
               return _StickerTile(
                 sticker: s,
                 side: side,
-                cover: i == 0 && !selecting,
+                cover: _named && i == 0 && !selecting,
                 selected: picked,
                 arranging: widget.arranging,
                 onTap: selecting
@@ -871,13 +871,15 @@ class _StickerPackDetailState extends ConsumerState<StickerPackDetail> {
             },
           );
 
+    // Ungrouped is no pack, so it has no picture to explain.
+    final picture =
+        _named ? ' The picker shows the pack by its first sticker.' : '';
     final note = touch
         ? (widget.arranging
             ? 'Drag to change the order. Tap Done when it looks right.'
-            : 'Hold a sticker to move or remove it. The picker shows the pack '
-                'by its first sticker.')
+            : 'Hold a sticker to move or remove it.$picture')
         : 'Drag to change the order, or right-click a sticker to move or '
-            'remove it. The picker shows the pack by its first sticker.';
+            'remove it.$picture';
 
     return SettingsPage(
       children: [

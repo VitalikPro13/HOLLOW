@@ -253,6 +253,19 @@ void main() {
       await tester.pump(const Duration(seconds: 4));
     });
 
+    testWidgets('Ungrouped has no pack picture to mark or explain',
+        (tester) async {
+      api.stickers = [...api.stickers, _s(6, ''), _s(2, '')];
+      await _pumpDesktop(tester);
+      await tester.tap(find.text('Ungrouped'));
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel(RegExp('the pack picture')), findsNothing);
+      expect(find.textContaining('by its first sticker'), findsNothing);
+      await _rightClick(tester, _tile('sticker 2'));
+      expect(find.text('Delete everywhere'), findsOneWidget);
+      expect(find.text('Make it the pack picture'), findsNothing);
+    });
+
     testWidgets('removing from Ungrouped asks first, with a count',
         (tester) async {
       api.stickers = [...api.stickers, _s(6, ''), _s(2, '')];
