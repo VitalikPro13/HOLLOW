@@ -16,7 +16,9 @@ use the graph's flat 56436-float state layout.
 
 ## Weights
 
-The weight files are generated, not committed:
+The f16 weight file (`weights/dpdfnet2_48khz_hr_f16.bin`, 5.2 MB, sha256
+`bebc168aa3a74879f8dda6b371950d205a1a6d1e387c254d378ddf35a972a250`) is committed: it is
+the shipping weight set. The f32 file stays generated, not committed. Both come from:
 
 ```
 python tools/convert_weights.py <dpdfnet2_48khz_hr.onnx> weights/
