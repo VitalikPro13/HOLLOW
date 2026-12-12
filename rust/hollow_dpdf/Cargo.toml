@@ -1,0 +1,21 @@
+[package]
+name = "hollow_dpdf"
+version = "0.1.0"
+edition = "2021"
+# The model (architecture and weights) is Ceva's DPDFNet, Apache-2.0; see NOTICE.
+license = "Apache-2.0"
+publish = false
+description = "Hand-written streaming inference for DPDFNet-2 48 kHz HR speech enhancement"
+
+# Standalone prototype: not a hollow_core dependency yet, no dependencies of its own.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+inherits = "release"
+
+[workspace]
