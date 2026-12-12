@@ -37,10 +37,12 @@ void main() {
       expect(saveAsDefaultName(_file('Cat.GIF', 'webp')), 'Cat.gif');
       expect(saveAsDefaultName(_file('frames.png', 'webp')), 'frames.png');
       expect(saveAsDefaultName(_file('clip.webp', 'webp')), 'clip.webp');
+      expect(saveAsDefaultName(_file('photo.jpg', 'webp')), 'photo.jpg');
+      expect(saveAsDefaultName(_file('Photo.JPEG', 'jpeg')), 'Photo.jpeg');
+      expect(saveAsDefaultName(_file('photo.jpg', 'jpg')), 'photo.jpg');
     });
 
     test('anything else defaults as before', () {
-      expect(saveAsDefaultName(_file('photo.jpg', 'webp')), 'photo.png');
       expect(saveAsDefaultName(_file('noext', 'webp')), 'noext.png');
       expect(saveAsDefaultName(_file('raw.gif', 'gif')), 'raw.gif');
       expect(saveAsDefaultName(_file('notes.txt', 'txt', image: false)),
@@ -62,7 +64,7 @@ void main() {
       expect(cyr, endsWith('\u0436.webp'));
       expect(utf8.encode(cyr).length, lessThanOrEqualTo(199));
       expect(saveAsDefaultName(_file('${'B' * 300}.jpg', 'webp')),
-          '${'B' * 195}.png');
+          '${'B' * 195}.jpg');
       expect(saveAsDefaultName(_file('cat.gif', 'webp')), 'cat.gif');
     });
 

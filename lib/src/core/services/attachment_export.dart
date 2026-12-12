@@ -73,6 +73,9 @@ String saveAsDefaultName(FileAttachment attachment) {
     return _named(base, 'gif');
   }
   if (stored == 'webp' && original == 'webp') return _named(base, 'webp');
+  // A photo sent as a JPEG comes back as one: the stored copy is a JPEG or a
+  // still WebP, and either saves as a JPEG without losing anything it showed.
+  if (original == 'jpg' || original == 'jpeg') return _named(base, original);
   return _named(base, 'png');
 }
 
