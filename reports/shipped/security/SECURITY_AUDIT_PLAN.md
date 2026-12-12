@@ -649,7 +649,7 @@ Retest:          date, commit, result
 
 - **Changed 2026-10-24:** the NLnet application was rejected. The route is now an
   application for an external audit after 0.13, with
-  the audit folder and SECURITY_AUDIT_2026_10.md as the readiness pack.
+  the audit folder and INTERNAL_SECURITY_REVIEW.md as the readiness pack.
 - **Decided 2026-09-26:** OTF Security Lab is too strict for us and NLnet
   Restack excludes AI projects, so the route is the pending NLnet application
   and its ROS audit. The notes below stay for reference.
@@ -839,7 +839,7 @@ extension's entitlements, regenerate its profile, and have the extension show
 nothing (an empty `UNNotificationContent`) for a stranger's or blocked sender's
 wake and for a fetch that leaves nothing to show, with `push_enrich` returning
 the verdict. `WHITEPAPER.md` security claims re-checked against `claims.md`. A
-report in the professional format (`SECURITY_AUDIT_2026_10.md` or whenever it
+report in the professional format (`INTERNAL_SECURITY_REVIEW.md` or whenever it
 lands): executive summary, scope with commit, method, coverage and
 non-findings, findings table, maturity scorecard. Release, merge, push,
 advisories with CVEs. Then the external audit application with this whole

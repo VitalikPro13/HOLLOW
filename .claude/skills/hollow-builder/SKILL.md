@@ -52,6 +52,16 @@ reviewer.
 - A permission, role, membership, ban, mute or channel-access decision.
 - Device vs master routing or attribution.
 
+**A flaw you find** (yours, the reviewer's, or one in code you read) goes at the top of your
+report with the TRIPWIRE line: what it is, which released versions have it (check the tags), the
+fix and its test. You never take an id; the lead does, by where the flaw lives. In a version
+someone could install (a tag has it, or the official relay ran it): an advisory,
+`bash scripts/hol_sec.sh take <session> --in <version|relay> "<title>"`, with a finding file in
+`reports/shipped/security/audit/findings/` and a place in the audit report. Only in code no
+release has carried yet: NOT an advisory, `bash scripts/hol_sec.sh review <session> <next
+version> "<title>"` gives `R-<version>-NN`, one row in `reports/shipped/security/reviews/<version>.md`
+(fix commit + test in Details), no finding file, no HOL-SEC number (Vitalii, Dec 10, 2026).
+
 **Principles** (the full rules are CLAUDE.md's CRITICAL lines):
 - Reject, never log-and-continue; fail closed. Live enforces, backfill tolerates.
 - Every remote change to an existing row passes its gate (`change_may_touch_row`, `op_allowed`,

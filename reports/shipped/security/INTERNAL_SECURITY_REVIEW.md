@@ -1,14 +1,14 @@
-# Hollow Internal Security Review 2026-10
+# Hollow Internal Security Review
 
 **Internal security review**\
 **Hollow version: 0.15.0**\
-**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4) and December 10, 2026 (0.15.0)**\
+**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4), December 10 (0.15.0) and December 12, 2026 (advisories only)**\
 **Scope: the 0.15.0 release, tag `v0.15.0-beta`**\
 **Review period: 2026-09-26 to 2026-12-10**\
 **Author: Vitalii Rovinskyi**\
 *This report was generated with the assistance of Claude (AI), and the review it describes was carried out with Claude agents directed by the author. Every decision on what Hollow must allow, every severity and every conclusion is the author's. This is not an audit by an independent firm.*
 
-*Revision note: this edition was revised for 0.15.0 on December 10, 2026. It describes Hollow at the 0.15.0 release. The 39 findings published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Findings that reached a released version (the advisories) are listed apart from those the reviews caught before a release (end of section 1). The findings table lists every number from 001 to 310. A number whose fix has not shipped is marked reserved until the release that carries it, and none is reserved at this edition. The 0.14.4 edition of December 5, 2026 stays in the repository's history (commit 87111789), and so does the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
+*Revision note: this edition was revised for 0.15.0 on December 10, 2026. It describes Hollow at the 0.15.0 release. The 37 advisories published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 310. A number whose fix has not shipped is marked reserved until the release that carries it, and none is reserved at this edition. The 0.14.4 edition of December 5, 2026 stays in the repository's history (commit 87111789), and so does the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
 
 ---
 
@@ -30,23 +30,28 @@ releases 0.12.0 (2026-10-05), 0.12.1 (2026-10-16), 0.12.2 (2026-10-20), the 0.13
 
 ### Headline numbers
 
-This edition reports 296 findings, numbered HOL-SEC-001 to HOL-SEC-310. The numbers 166 to
-169 were never used, and 290 to 299 are not used yet (see section 3.10). Every finding
-reported here is fixed. What a fix did not remove is recorded as a residual in the finding
-and, where it is a decision, in the accepted-risk register (section 6).
+This edition reports 270 advisories, numbered between HOL-SEC-001 and HOL-SEC-310. Each
+one was in a version of Hollow that people could install, or in the official relay while
+it ran the flawed code. The numbers 166 to 169 were never used, 290 to 299 are not used
+yet, and 26 numbers went to flaws the reviews caught before a release (see section 3.10).
+Every advisory reported here is fixed. What a fix did not remove is recorded as a residual
+in the finding and, where it is a decision, in the accepted-risk register (section 6).
 
-Of the 296 findings, 270 were in a released version or the official relay and are
-published advisories, and 26 were caught by the reviews before any release carried them.
-Twenty-four of those were in code written for 0.12.0 and 0.12.1 and two in code written
-for 0.15.0; each was fixed before its release. The two lists close section 1.
+The reviews also caught 26 flaws in code no release had carried yet, 24 written for 0.12.0
+and 0.12.1 and two for 0.15.0. Each was fixed before its release. They are not advisories,
+so the tables below leave them out, and the review records in
+`reports/shipped/security/reviews/` list them (end of section 1).
 
-| Kind | Critical | High | Medium | Low | Info | Total |
-|------------------------------------------|------|------|------|------|------|------|
-| Advisories (in a released version or the official relay) | 8 | 33 | 105 | 120 | 4 | 270 |
-| Caught before release | 0 | 2 | 9 | 14 | 1 | 26 |
-| Total | 8 | 35 | 114 | 134 | 5 | 296 |
+| Severity | Advisories |
+|---|---|
+| Critical | 8 |
+| High | 33 |
+| Medium | 105 |
+| Low | 120 |
+| Info | 4 |
+| Total | 270 |
 
-Every finding also has a class, so that the totals do not read as if every bug were a
+Every advisory also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
 
 - **C**: confidentiality, integrity or authenticity, access control included (someone
@@ -59,26 +64,26 @@ break of confidentiality:
 | Severity | C | A | P | S | Total |
 |---|---|---|---|---|---|
 | Critical | 7 | 1 | 0 | 0 | 8 |
-| High | 28 | 7 | 0 | 0 | 35 |
-| Medium | 61 | 38 | 14 | 1 | 114 |
-| Low | 73 | 42 | 18 | 1 | 134 |
-| Info | 3 | 0 | 2 | 0 | 5 |
-| Total | 172 | 88 | 34 | 2 | 296 |
+| High | 27 | 6 | 0 | 0 | 33 |
+| Medium | 55 | 35 | 14 | 1 | 105 |
+| Low | 66 | 36 | 17 | 1 | 120 |
+| Info | 2 | 0 | 2 | 0 | 4 |
+| Total | 157 | 78 | 33 | 2 | 270 |
 
 Where the fixes shipped:
 
-| Fixed in | Findings | Critical | High | Medium | Low | Info |
+| Fixed in | Advisories | Critical | High | Medium | Low | Info |
 |---|---|---|---|---|---|---|
-| 0.12.0 (relay fixes deployed ahead of it) | 162 | 8 | 29 | 68 | 55 | 2 |
-| 0.12.1 | 6 | 0 | 1 | 3 | 2 | 0 |
+| 0.12.0 (relay fixes deployed ahead of it) | 143 | 8 | 28 | 61 | 44 | 2 |
+| 0.12.1 | 1 | 0 | 0 | 1 | 0 | 0 |
 | 0.13 (relay deployed 2026-10-23) | 14 | 0 | 2 | 5 | 7 | 0 |
 | 0.14 (relay fixes deployed ahead of it) | 20 | 0 | 3 | 8 | 9 | 0 |
 | 0.14.1 | 2 | 0 | 0 | 0 | 2 | 0 |
 | 0.14.2 (relay setup fixes on `main` ahead of it) | 7 | 0 | 0 | 2 | 5 | 0 |
 | 0.14.3 (with relay 0.14.3; one relay setup fix on `main` ahead of it) | 30 | 0 | 0 | 9 | 20 | 1 |
 | 0.14.4 | 16 | 0 | 0 | 6 | 10 | 0 |
-| 0.15.0 (with relay 0.15.0; HOL-SEC-256 and 257 went with features 0.14.4 removed) | 39 | 0 | 0 | 13 | 24 | 2 |
-| Total | 296 | 8 | 35 | 114 | 134 | 5 |
+| 0.15.0 (with relay 0.15.0; HOL-SEC-256 and 257 went with features 0.14.4 removed) | 37 | 0 | 0 | 13 | 23 | 1 |
+| Total | 270 | 8 | 33 | 105 | 120 | 4 |
 
 ### Verdict
 
@@ -139,9 +144,8 @@ holder or a server admin could get past the file size caps (HOL-SEC-270). The me
 strip had never cleaned TIFF and four other formats, so their location left with them
 (HOL-SEC-277), and the same held for camera raw files (HOL-SEC-278).
 
-0.15.0 adds 39 findings, none Critical or High. Thirteen are Medium, 24 Low and two Info;
-16 are class C, 19 class A and four class P. Two of them were caught before any release
-had them (HOL-SEC-285, 287). Two more sat in Keep & Seed and the guest page view, which
+0.15.0 adds 37 advisories, none Critical or High. Thirteen are Medium, 23 Low and one Info;
+15 are class C, 19 class A and three class P. Two of them sat in Keep & Seed and the guest page view, which
 0.14.4 removed along with the flaws (HOL-SEC-256, 257). The largest group came from rebuilding history sync. A change to a channel post or a
 direct message that a device missed live never reached it (HOL-SEC-245, 247), and a sync
 page could stall a member's event loop or grow too big to arrive (HOL-SEC-255, 240). A
@@ -180,14 +184,19 @@ on an internal review, and the limits below are real.
 
 ### What changed since the 0.14.4 edition
 
-- **39 new findings**, HOL-SEC-209, 210, 240 to 243, 245 to 247, 250 to 266, 279 to 289,
-  300 and 310, published with 0.15.0. Every number reserved at the 0.14.4 edition is among
-  them. They came from the design and code reviews of the 0.15 history sync work, a review
-  of how far a member can grow server state, further reviews of the owner's restore and
-  the metadata strip, and harness measurements of the client's relay pacing. Thirty-seven
-  are advisories and two were caught before release. HOL-SEC-256 and 257 are advisories
-  fixed in 0.14.4, because that release removed the features they sat in. They sit in
-  sections 4 and 5, and the totals above count them.
+- **Advisories only.** Since December 12, 2026 the report lists only flaws that reached a
+  version someone could install. The 26 flaws the reviews caught before a release moved to
+  the review records in `reports/shipped/security/reviews/`. They keep their numbers, and
+  the findings table names each one's record (section 3.10).
+- **37 new advisories**, HOL-SEC-209, 210, 240 to 243, 245 to 247, 250 to 266, 279 to 284,
+  286, 288, 289, 300 and 310, published with 0.15.0. Every number reserved at the 0.14.4
+  edition is among them. They came from the design and code reviews of the 0.15 history
+  sync work, a review of how far a member can grow server state, further reviews of the
+  owner's restore and the metadata strip, and harness measurements of the client's relay
+  pacing. The same reviews caught HOL-SEC-285 and 287 before release; they are in the
+  0.15.0 review record. HOL-SEC-256 and 257 are advisories fixed in 0.14.4, because that
+  release removed the features they sat in. They sit in sections 4 and 5, and the totals
+  above count them.
 - **Accepted risks.** AR-41 is resolved: every retire's post window now reaches at least
   the removal time. The relay takes no new join-lock link without a counted device's proof
   (HOL-SEC-210), which closes the part of AR-38 a removed device could use, and the 0.15
@@ -546,36 +555,16 @@ These 270 findings were in a version of Hollow that people could install, or in 
 
 ### Caught before release
 
-The reviews also caught 26 defects in code that had not been released yet, and each was fixed before the release that would have carried it. No released version had them, so nobody was exposed and nobody has anything to update. That is why they are not advisories. They keep their numbers, files and entries in section 5 because they show what the reviews catch and which tests now keep each flaw out. Their files say `Affected: none (caught before release)`.
+The reviews also catch flaws in code that no release has carried yet. Each is fixed before
+the release that would have carried it, so no released version had it and nobody has
+anything to update. That is why these are not advisories and this report
+does not list them. Every release has a review record in `reports/shipped/security/reviews/`
+with one line per catch, under an id such as `R-0.15.1-03`.
 
-| ID | Title | Severity | Found by | Fixed before |
-|-------------|------------------------------------|--------|----------------|-----------|
-| HOL-SEC-287 | A damaged sound movie or Motion JPEG left with its location | Low | review of the HOL-SEC-283 fix | 0.15.0 |
-| HOL-SEC-285 | Which answer may tell a phone that a server it just joined is not 18+ | Info | join timing measurement | 0.15.0 |
-| HOL-SEC-172 | A device coming back to a full address could lose its own session to its own login | Low | resumable sessions review | 0.12.1 (relay) |
-| HOL-SEC-171 | Session bounds walked whole tables on hot paths, so full rings or a full table could stall the relay | Medium | resumable sessions review | 0.12.1 (relay) |
-| HOL-SEC-170 | Receivers that never ack could make the relay drop other people's waiting messages | Medium | resumable sessions review | 0.12.1 (relay) |
-| HOL-SEC-165 | A client could grow the relay's ack timer queue by one entry per heartbeat | Low | resumable sessions review | 0.12.1 (relay) |
-| HOL-SEC-164 | One small frame made the relay walk every room a session holds | High | resumable sessions review | 0.12.1 (relay) |
-| HOL-SEC-157 | A duress code typed at a Settings prompt wiped but left the session running, and Settings could show a dead duress code | Medium | phase E+F review | 0.12.0 |
-| HOL-SEC-153 | During the legacy window a forged recovery key could lock the owner's own devices out of their phrase | Medium | phase E+F review | 0.12.0 |
-| HOL-SEC-152 | A device whose clock stepped back forgot its recovery key for good | Medium | phase E+F review | 0.12.0 |
-| HOL-SEC-135 | A member could Welcome a leafless member into a group that seats an outsider | Low | phase E+F review | 0.12.0 |
-| HOL-SEC-132 | A member could repeatedly evict another member from a server's encryption group with that member's old KeyPackage | Medium | phase E+F review | 0.12.0 |
-| HOL-SEC-127 | A socket a locked server room hides still left channel copies and wakes | Low | phase B matrix | 0.12.0; relay Oct 4, 2026 |
-| HOL-SEC-125 | The bare master id came back into room presence through discovery | Low | matrix rebuild | 0.12.0 |
-| HOL-SEC-123 | Meetings took a device its identity's roster no longer counts | Medium | matrix rebuild | 0.12.0 |
-| HOL-SEC-122 | Anyone in the room could open an unlimited stream for a file we pulled | Low | matrix rebuild | 0.12.0 |
-| HOL-SEC-114 | A member removed while offline never learned it | Low | HOL-SEC-097 fix review | 0.12.0 |
-| HOL-SEC-109 | The standalone forwarder took unsealed and replayed frames | Low | phase B re-check | 0.12.0 |
-| HOL-SEC-093 | A member's snapshot of an older server set the joiner's roles and bans | Low | phase B re-check | 0.12.0 |
-| HOL-SEC-088 | A refused server op still moved our clock | Low | phase B re-check | 0.12.0 |
-| HOL-SEC-084 | A removed device still committed to MLS groups | Low | phase B re-check | 0.12.0 |
-| HOL-SEC-081 | Destroying a device dropped the devices it had linked | Low | ID-1R build | 0.12.0 |
-| HOL-SEC-080 | A removed device could bring a new device in through that device's own removal of it | Medium | ID-1R build | 0.12.0 |
-| HOL-SEC-079 | Statements from anyone could push a removal or a vouch out of a roster | High | ID-1R build | 0.12.0 |
-| HOL-SEC-059 | The push fetch node cleared every parked destroy order | Medium | design A inventory | 0.12.0 |
-| HOL-SEC-034 | An old destroy notice applied again after the identity returned, and any list said it had | Low | phase B review | 0.12.0 |
+Up to 0.15.0, 26 such catches were given HOL-SEC numbers, 19 in code written for 0.12.0,
+five for 0.12.1 and two for 0.15.0. They keep their numbers and finding files, the review
+records for those releases list them, and the findings table names each one's record
+(section 3.10).
 
 ## 2. Scope
 
@@ -808,6 +797,16 @@ The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 t
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
+From December 10, 2026 a HOL-SEC number goes only to a flaw in a version someone could
+install, or in the official relay while it ran the flawed code. A flaw the reviews catch
+before any release carries it takes a review record id instead, such as `R-0.15.1-03` (the
+release it would have shipped in, then a count), and a line in that release's record in
+`reports/shipped/security/reviews/`. Before that date 26 such flaws took HOL-SEC numbers
+(034, 059, 079 to 081, 084, 088, 093, 109, 114, 122, 123, 125, 127, 132, 135, 152, 153,
+157, 164, 165, 170 to 172, 285 and 287). They keep them, because commits and finding files
+name them. Section 4 lists each as not an advisory with its review record id, and section 5
+has no entry for them.
+
 ### 3.11 Disclosure and the external audit
 
 Findings, fixes and the threat model stayed on local branches until the release that fixed
@@ -829,7 +828,8 @@ this folder is written so that outside reviewers can start from it.
 The table lists every number from HOL-SEC-001 to HOL-SEC-310 in order. Status is Fixed for
 every finding reported here; a number whose fix has not shipped reads Reserved and carries
 no detail, and numbers never handed out read Not used, or Not used yet where a future
-finding may take them (section 3.10). "Fixed in" names the first release that carries the
+finding may take them (section 3.10). The 26 numbers given to flaws caught before a
+release read Not an advisory and name their review record. "Fixed in" names the first release that carries the
 fix, or the date a relay-only fix was deployed to the official relay, or for the relay
 setup the date its fix reached `main`, from where self-hosters install; where the finding
 file names commits, they are given. Each release's commits are on `main` since that
@@ -871,7 +871,7 @@ the client release.
 | HOL-SEC-031 | A revoked device could read its master's mailbox again after every relay restart | Medium | C | Fixed | Relay, 2026-09-27 |
 | HOL-SEC-032 | A revoked device came back through the sibling proof and after a restart | High | C | Fixed | 0.12.0 |
 | HOL-SEC-033 | A carried device list was taken as its master even when it did not bind the sender | Medium | C | Fixed | 0.12.0 |
-| HOL-SEC-034 | An old destroy notice applied again after the identity returned, and any list said it had | Low | C | Fixed | 0.12.0 |
+| HOL-SEC-034 | Caught before release (review record R-0.12.0-01) | | | Not an advisory | |
 | HOL-SEC-035 | The push path ignored blocks, key changes, the mention setting and who sent the wake | Medium | C | Fixed | 0.12.0 |
 | HOL-SEC-036 | Anyone could befriend us with an accept, and a block missed half the DM surface | High | C | Fixed | 0.12.0 |
 | HOL-SEC-037 | Call signals were bound by call id alone, and a share could be re-pointed by any participant | Medium | C | Fixed | 0.12.0 |
@@ -896,7 +896,7 @@ the client release.
 | HOL-SEC-056 | A sibling's server announce reopened a server we already held | High | C | Fixed | 0.12.0 |
 | HOL-SEC-057 | A full profile went to anyone who asked | Low | P | Fixed | 0.12.0 |
 | HOL-SEC-058 | Screen-share audio played from any open data channel | Medium | C | Fixed | 0.12.0 |
-| HOL-SEC-059 | The push fetch node cleared every parked destroy order | Medium | C | Fixed | 0.12.0 |
+| HOL-SEC-059 | Caught before release (review record R-0.12.0-02) | | | Not an advisory | |
 | HOL-SEC-060 | Any holder of a file could answer for it with other bytes | High | C | Fixed | 0.12.0 |
 | HOL-SEC-061 | Anyone in a meeting's room could run its lobby and admit the knocker | High | C | Fixed | 0.12.0 |
 | HOL-SEC-062 | The relay read friend lists, server state, profiles and join requests | Medium | P | Fixed | 0.12.0 (e39ed7cb, c54bcbe9, 73591cbe, daa9917f, 54aef252, 7b3cb37f) |
@@ -916,21 +916,21 @@ the client release.
 | HOL-SEC-076 | The recovery phrase and the device's Olm and MLS state rode every backup and link snapshot | High | C | Fixed | 0.12.0 |
 | HOL-SEC-077 | A stolen device or a leaked backup held the identity for good | Critical | C | Fixed | 0.12.0 |
 | HOL-SEC-078 | The relay let a master-key holder read a protected identity's inbox and lock its devices out | Medium | C | Fixed | 0.12.0; relay 2026-10-02 |
-| HOL-SEC-079 | Statements from anyone could push a removal or a vouch out of a roster | High | C | Fixed | 0.12.0 |
-| HOL-SEC-080 | A removed device could bring a new device in through that device's own removal of it | Medium | C | Fixed | 0.12.0 |
-| HOL-SEC-081 | Destroying a device dropped the devices it had linked | Low | A | Fixed | 0.12.0 |
+| HOL-SEC-079 | Caught before release (review record R-0.12.0-03) | | | Not an advisory | |
+| HOL-SEC-080 | Caught before release (review record R-0.12.0-04) | | | Not an advisory | |
+| HOL-SEC-081 | Caught before release (review record R-0.12.0-05) | | | Not an advisory | |
 | HOL-SEC-082 | A recovery did not restart a restored backup's seven days | High | C | Fixed | 0.12.0; relay 2026-10-02 |
 | HOL-SEC-083 | The master key alone could act as the bare master id | High | C | Fixed | 0.12.0 |
-| HOL-SEC-084 | A removed device still committed to MLS groups | Low | C | Fixed | 0.12.0 |
+| HOL-SEC-084 | Caught before release (review record R-0.12.0-06) | | | Not an advisory | |
 | HOL-SEC-085 | Any server member could make us forward a file to its gossip neighbours | Medium | C | Fixed | 0.12.0 |
 | HOL-SEC-086 | A push wake from anyone moved the live Android node into a room with them | Low | P | Fixed | 0.12.0 |
 | HOL-SEC-087 | A blocked friend could still pull our DM history | Low | C | Fixed | 0.12.0 |
-| HOL-SEC-088 | A refused server op still moved our clock | Low | C | Fixed | 0.12.0 |
+| HOL-SEC-088 | Caught before release (review record R-0.12.0-07) | | | Not an advisory | |
 | HOL-SEC-089 | A frame that failed to decrypt made us send its sender what we hold | Low | P | Fixed | 0.12.0 |
 | HOL-SEC-090 | Every server member learned who sat in a restricted voice channel | Low | P | Fixed | 0.12.0 |
 | HOL-SEC-091 | Anyone holding a server id saw who was in its room and when | Medium | P | Fixed | 0.12.0 |
 | HOL-SEC-092 | Any member could list anyone as a member of a server | Low | C | Fixed | 0.12.0 |
-| HOL-SEC-093 | A member's snapshot of an older server set the joiner's roles and bans | Low | C | Fixed | 0.12.0 |
+| HOL-SEC-093 | Caught before release (review record R-0.12.0-08) | | | Not an advisory | |
 | HOL-SEC-094 | A channel restricted after it was public stayed public | Medium | C | Fixed | 0.12.0 |
 | HOL-SEC-095 | A guest stored public posts unjudged and showed names any member chose | Low | C | Fixed | 0.12.0 |
 | HOL-SEC-096 | Junk from a few addresses could push a lost device's destroy order out | Medium | C | Fixed | 0.12.0; relay 2026-10-03 |
@@ -946,12 +946,12 @@ the client release.
 | HOL-SEC-106 | A recovery plan's content id reached a temp path unchecked | Low | C | Fixed | 0.12.0 |
 | HOL-SEC-107 | The push process had no file header size cap | Low | A | Fixed | 0.12.0 |
 | HOL-SEC-108 | Data channel answers paired with our offer by connection id alone | Low | C | Fixed | 0.12.0 |
-| HOL-SEC-109 | The standalone forwarder took unsealed and replayed frames | Low | C | Fixed | 0.12.0 |
+| HOL-SEC-109 | Caught before release (review record R-0.12.0-09) | | | Not an advisory | |
 | HOL-SEC-110 | Voice channel SDP and ICE over Olm had no signal rate limit | Low | A | Fixed | 0.12.0 |
 | HOL-SEC-111 | A key request from anyone minted a fresh one-time key | Low | A | Fixed | 0.12.0 |
 | HOL-SEC-112 | A friend request from before a removal came back | Low | C | Fixed | 0.12.0 |
 | HOL-SEC-113 | A sibling that missed a removal brought the friend back | Low | C | Fixed | 0.12.0 |
-| HOL-SEC-114 | A member removed while offline never learned it | Low | A | Fixed | 0.12.0 |
+| HOL-SEC-114 | Caught before release (review record R-0.12.0-10) | | | Not an advisory | |
 | HOL-SEC-115 | A friend removal reached only the device it happened on | Medium | C | Fixed | 0.12.0 |
 | HOL-SEC-116 | The Dart data channel receiver trusted every stream's size and sender | Medium | A | Fixed | 0.12.0 |
 | HOL-SEC-117 | A planted or wrong vault shard blocked a download for good | Medium | A | Fixed | 0.12.0 |
@@ -959,20 +959,20 @@ the client release.
 | HOL-SEC-119 | A channel delete or a refused reaction reached the screen unchecked | Info | C | Fixed | 0.12.0 |
 | HOL-SEC-120 | Leaving a voice channel while watching a share kept our forwarding offer | Low | C | Fixed | 0.12.0 |
 | HOL-SEC-121 | A member back from away answered a removed joiner's old parked ask | Low | C | Fixed | 0.12.0 |
-| HOL-SEC-122 | Anyone in the room could open an unlimited stream for a file we pulled | Low | A | Fixed | 0.12.0 |
-| HOL-SEC-123 | Meetings took a device its identity's roster no longer counts | Medium | C | Fixed | 0.12.0 |
+| HOL-SEC-122 | Caught before release (review record R-0.12.0-11) | | | Not an advisory | |
+| HOL-SEC-123 | Caught before release (review record R-0.12.0-12) | | | Not an advisory | |
 | HOL-SEC-124 | A re-sealed MLS commit or Welcome made us send what we hold | Low | P | Fixed | 0.12.0 |
-| HOL-SEC-125 | The bare master id came back into room presence through discovery | Low | C | Fixed | 0.12.0 |
+| HOL-SEC-125 | Caught before release (review record R-0.12.0-13) | | | Not an advisory | |
 | HOL-SEC-126 | Anyone could see who used a media forwarder and when | Medium | P | Fixed | Relay, 2026-10-04 |
-| HOL-SEC-127 | A socket a locked server room hides still left channel copies and wakes | Low | A | Fixed | Relay, 2026-10-04 |
+| HOL-SEC-127 | Caught before release (review record R-0.12.0-14) | | | Not an advisory | |
 | HOL-SEC-128 | One join frame from any identity crashed the relay and lost every buffer | High | A | Fixed | Relay, 2026-10-04 |
 | HOL-SEC-129 | A device-link code, a backup file or an archive from someone else could write files anywhere the user can | High | C | Fixed | 0.12.0 |
 | HOL-SEC-130 | A restored backup the owner refused gained the power to remove every owner device by waiting seven days | High | C | Fixed | 0.12.0; relay 2026-10-04 |
 | HOL-SEC-131 | Every Welcome into a server would fail once any member's leaf was 84 days old | Medium | A | Fixed | 0.12.0 |
-| HOL-SEC-132 | A member could repeatedly evict another member from a server's encryption group with that member's old KeyPackage | Medium | A | Fixed | 0.12.0 |
+| HOL-SEC-132 | Caught before release (review record R-0.12.0-15) | | | Not an advisory | |
 | HOL-SEC-133 | A member that missed one removal commit kept encrypting server content to the removed member | Medium | C | Fixed | 0.12.0 |
 | HOL-SEC-134 | A meeting guest could keep another guest out for good by spending its KeyPackage | Medium | A | Fixed | 0.12.0 |
-| HOL-SEC-135 | A member could Welcome a leafless member into a group that seats an outsider | Low | C | Fixed | 0.12.0 |
+| HOL-SEC-135 | Caught before release (review record R-0.12.0-16) | | | Not an advisory | |
 | HOL-SEC-136 | A meeting a participant left kept its secrets, SFrame key included, on disk | Low | C | Fixed | 0.12.0 |
 | HOL-SEC-137 | A crash or a burst could lose or bloat MLS state | Low | A | Fixed | 0.12.0 |
 | HOL-SEC-138 | A kicked or banned member, or a removed device, stayed in the server's voice call | Medium | C | Fixed | 0.12.0 |
@@ -989,24 +989,24 @@ the client release.
 | HOL-SEC-149 | A received video or voice note was decoded by ffmpeg with no tap | Medium | C | Fixed | 0.12.0 |
 | HOL-SEC-150 | Sent videos and some photos carried the sender's location | Medium | P | Fixed | 0.12.0 |
 | HOL-SEC-151 | Peer thumbnails reached Flutter's image decoder unchecked | Medium | C | Fixed | 0.12.0 |
-| HOL-SEC-152 | A device whose clock stepped back forgot its recovery key for good | Medium | C | Fixed | 0.12.0 |
-| HOL-SEC-153 | During the legacy window a forged recovery key could lock the owner's own devices out of their phrase | Medium | C | Fixed | 0.12.0 |
+| HOL-SEC-152 | Caught before release (review record R-0.12.0-17) | | | Not an advisory | |
+| HOL-SEC-153 | Caught before release (review record R-0.12.0-18) | | | Not an advisory | |
 | HOL-SEC-154 | A destroy order could be dated in the future, judged without our roster, or have its targets re-split | Low | C | Fixed | 0.12.0; relay 2026-10-04 |
 | HOL-SEC-155 | App Lock showed message content and a reply box in notifications, and a link could open above the lock | Medium | C | Fixed | 0.12.0 |
 | HOL-SEC-156 | A wipe left Hollow files, log lines and the push registration behind | Medium | C | Fixed | 0.12.0 |
-| HOL-SEC-157 | A duress code typed at a Settings prompt wiped but left the session running, and Settings could show a dead duress code | Medium | C | Fixed | 0.12.0 |
+| HOL-SEC-157 | Caught before release (review record R-0.12.0-19) | | | Not an advisory | |
 | HOL-SEC-158 | iOS backups carried Hollow's data and keys, and the recovery phrase could be captured on screen and in the clipboard | Medium | C | Fixed | 0.12.0 |
 | HOL-SEC-159 | A 4-digit App Lock PIN and a backup passphrase of any length fell quickly to an offline search | Medium | C | Fixed | 0.12.0 |
 | HOL-SEC-160 | The relay, the forwarder's disk and the shareable logs held more about people than they need | Low | P | Fixed | 0.12.0 |
 | HOL-SEC-161 | Olm sessions accepted the truncated MAC of v1 and keys of small order | Info | C | Fixed | 0.12.0 |
 | HOL-SEC-162 | The device-link screens never said the code is only for a device you hold | Low | C | Fixed | 0.12.0 |
 | HOL-SEC-163 | Saving a received file on iOS let its sender's name replace any file in the app's sandbox | Medium | C | Fixed | 0.12.1 |
-| HOL-SEC-164 | One small frame made the relay walk every room a session holds | High | A | Fixed | 0.12.1 (relay) |
-| HOL-SEC-165 | A client could grow the relay's ack timer queue by one entry per heartbeat | Low | A | Fixed | 0.12.1 (relay) |
+| HOL-SEC-164 | Caught before release (review record R-0.12.1-01) | | | Not an advisory | |
+| HOL-SEC-165 | Caught before release (review record R-0.12.1-02) | | | Not an advisory | |
 | HOL-SEC-166 to 169 | Not used | | | | |
-| HOL-SEC-170 | Receivers that never ack could make the relay drop other people's waiting messages | Medium | A | Fixed | 0.12.1 (relay) |
-| HOL-SEC-171 | Session bounds walked whole tables on hot paths, so full rings or a full table could stall the relay | Medium | A | Fixed | 0.12.1 (relay) |
-| HOL-SEC-172 | A device coming back to a full address could lose its own session to its own login | Low | A | Fixed | 0.12.1 (relay) |
+| HOL-SEC-170 | Caught before release (review record R-0.12.1-03) | | | Not an advisory | |
+| HOL-SEC-171 | Caught before release (review record R-0.12.1-04) | | | Not an advisory | |
+| HOL-SEC-172 | Caught before release (review record R-0.12.1-05) | | | Not an advisory | |
 | HOL-SEC-173 | A crafted WebP thumbnail in a stranger's friend-request card stopped the receiver's node | High | A | Fixed | 0.13 (a7263f6b) |
 | HOL-SEC-174 | Two devices of one identity could mint the same server op id, and replicas diverged for good | Medium | A | Fixed | 0.13 (6b612cb0) |
 | HOL-SEC-175 | The CRDT sync state vector could lose a server op for good | Medium | A | Fixed | 0.13 (98b4d842) |
@@ -1119,9 +1119,9 @@ the client release.
 | HOL-SEC-282 | A new server's posts were priced as the biggest server's until the first tick | Low | A | Fixed | 0.15.0 (ddbd3dc7) |
 | HOL-SEC-283 | A photo or video under an unlisted name left with all its metadata | Low | P | Fixed | 0.15.0 (c55908c1) |
 | HOL-SEC-284 | A big server's posts were priced below the relay's charge | Low | A | Fixed | 0.15.0 (3db362b0) |
-| HOL-SEC-285 | Which answer may tell a phone that a server it just joined is not 18+ | Info | C | Fixed | 0.15.0 (3f238680) |
+| HOL-SEC-285 | Caught before release (review record R-0.15.0-01) | | | Not an advisory | |
 | HOL-SEC-286 | A member an owner's restore dropped guessed its own standing, and its Leave could strand its seat | Low | A | Fixed | 0.15.0 (6662df59) |
-| HOL-SEC-287 | A damaged sound movie or Motion JPEG left with its location | Low | P | Fixed | 0.15.0 (10fbf4c3) |
+| HOL-SEC-287 | Caught before release (review record R-0.15.0-02) | | | Not an advisory | |
 | HOL-SEC-288 | A witness count flood keeps the honest restore point out of the check, and the thief's line becomes the pick | Medium | C | Fixed | 0.15.0 (ff8cdda2, c18351a1, 032e5750) |
 | HOL-SEC-289 | A JPEG kept any block of a kind it did not know, a damaged Exif block included | Low | P | Fixed | 0.15.0 (e3deace0) |
 | HOL-SEC-290 to 299 | Not used yet | | | | |
@@ -1139,7 +1139,7 @@ the client release.
 
 ## 5. Findings
 
-One section per finding, condensed from its file in `reports/shipped/security/audit/findings/`. Each gives the flaw, its impact, the fix, any residual and the tests that prove it. Its first line also names the released versions it affected, or `none (caught before release)`. The files hold the components, trust boundaries, attacker profiles and the claims each finding traces to. No section walks through an exploit.
+One section per finding, condensed from its file in `reports/shipped/security/audit/findings/`. Each gives the flaw, its impact, the fix, any residual and the tests that prove it. Its first line also names the released versions it affected. The files hold the components, trust boundaries, attacker profiles and the claims each finding traces to. No section walks through an exploit.
 
 ### HOL-SEC-001: Any identity could remotely wipe a device with its own signed device list
 
@@ -1539,18 +1539,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `authz_a_carried_roster_attributes_only_a_member`, `carried_roster_arms_stay_wired`.
 
-### HOL-SEC-034: An old destroy notice applied again after the identity returned, and any list said it had
-
-**Severity:** Low (Impact L, Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A replayed destroy notice re-raised a contact's destroyed banner and removed their verified mark, and any device list cleared it.
-
-**Description.** The banner stamp was cleared when the identity returned, so the old notice applied again, and any bindable list counted as a return.
-
-**Fix.** The newest applied notice keeps its own stamp, and only a new device for that identity counts as a return.
-
-**Test.** `authz_a_friend_destroy_order_applies_once_even_after_the_identity_returns`, `authz_only_a_new_member_means_a_destroyed_identity_returned`, `destroy_friend_announce_flips_verified_and_banner`.
-
 ### HOL-SEC-035: The push path ignored blocks, key changes, the mention setting and who sent the wake
 
 **Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** every release with push through 0.11.1.
@@ -1841,18 +1829,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `test/share_audio_gate_test.dart` (mutation pass of four gates, each failed).
 
-### HOL-SEC-059: The push fetch node cleared every parked destroy order
-
-**Severity:** Medium (Impact H, Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A lost phone's pending destroy order could be erased before it ran.
-
-**Description.** The push fetch node answered a junk order with a bare acknowledgment, which clears every parked order.
-
-**Fix.** A junk or refused order is acknowledged by its own stamp; a bare acknowledgment follows only a wipe.
-
-**Test.** `a_junk_kill_deposit_is_acked_alone`.
-
 ### HOL-SEC-060: Any holder of a file could answer for it with other bytes
 
 **Severity:** High (Impact H, Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** every release through 0.11.1.
@@ -2111,46 +2087,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `authz_the_master_key_alone_never_owns_a_protected_inbox`, `authz_a_removed_device_loses_the_inbox_at_once`, `mailbox_requires_a_roster_that_counts_the_device`, relay `test_roster.cpp` (117 vectors).
 
-### HOL-SEC-079: Statements from anyone could push a removal or a vouch out of a roster
-
-**Severity:** High (Impact H, Exploitability H). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** Anyone's roster statements could push a real removal or vouch out of a roster, so a removed device counted again at every contact.
-
-**Description.** Statements were kept up to per-kind ceilings in statement order, and a signer's standing in the roster was never checked.
-
-**Fix.** A vouch or removal counts only from a signer with standing, and the kept statements are ordered by the signer's distance from the phrase, so a flood pushes out nothing shallower. The relay mirrors the rule.
-
-**Residual.** A member that is not removed can still flood its own base; the phrase ends it.
-
-**Test.** `authz_a_strangers_flood_pushes_no_statement_out`, `authz_a_members_flood_never_displaces_a_signer_closer_to_the_phrase`, `authz_signer_rank_decides_what_a_full_roster_keeps`, `compaction_is_stable`, `the_largest_roster_fits_on_the_wire`.
-
-### HOL-SEC-080: A removed device could bring a new device in through that device's own removal of it
-
-**Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A removed device could keep adding devices that every contact counted as the person's.
-
-**Description.** The vouchees a removed device kept were the union over every removal of it, including one signed by its own new device.
-
-**Fix.** A removed device keeps only what every removal of it keeps (the intersection). The relay mirrors the rule.
-
-**Residual.** By default the app keeps current members the removed device vouched for.
-
-**Test.** `authz_a_removed_device_cannot_bring_a_device_back_through_its_own_removal`, `a_removed_device_keeps_only_what_every_removal_keeps`.
-
-### HOL-SEC-081: Destroying a device dropped the devices it had linked
-
-**Severity:** Low (Impact M, Exploitability L). **Class:** A. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** Destroying one device dropped the person's other devices it had linked.
-
-**Description.** The self-removal kept none of the device's vouchees.
-
-**Fix.** The self-removal keeps every current member the device vouched for.
-
-**Test.** `removing_itself_keeps_the_devices_it_linked`.
-
 ### HOL-SEC-082: A recovery did not restart a restored backup's seven days
 
 **Severity:** High (Impact H, Exploitability M). **Class:** C. **Fixed in:** 0.12.0; relay 2026-10-02. **Affected:** the official relay until Oct 2, 2026; no released client used it.
@@ -2174,18 +2110,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Fix.** A master id is a device only when the roster held for it counts it; frames from a bare master id are dropped everywhere except the roster notice.
 
 **Test.** `authz_the_master_key_alone_never_speaks_as_the_bare_master_id`, `authz_a_master_id_is_a_device_only_while_its_roster_counts_it`, `bare_master_gates_stay_wired`. Mutation pass 24/24.
-
-### HOL-SEC-084: A removed device still committed to MLS groups
-
-**Severity:** Low (Impact L, Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A removed device that still held a leaf could evict its identity's other devices from groups.
-
-**Description.** `commit_verdict` never asked whether the committer was revoked or disowned.
-
-**Fix.** Commits from, and rebinds into, a revoked or disowned leaf are refused.
-
-**Test.** `a_removed_disowned_or_bare_master_leaf_neither_commits_nor_is_added`.
 
 ### HOL-SEC-085: Any server member could make us forward a file to its gossip neighbours
 
@@ -2222,18 +2146,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Fix.** The responder refuses a blocked identity before reading the store.
 
 **Test.** `authz_a_blocked_friend_pulls_no_dm_history`.
-
-### HOL-SEC-088: A refused server op still moved our clock
-
-**Severity:** Low (Impact L, Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A refused op could still date our next server ops up to five minutes ahead.
-
-**Description.** The fold advanced our clock before asking whether the op's author may write.
-
-**Fix.** Only admitted ops move the clock.
-
-**Test.** `authz_only_an_admitted_op_moves_our_clock`.
 
 ### HOL-SEC-089: A frame that failed to decrypt made us send its sender what we hold
 
@@ -2284,18 +2196,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Fix.** The joiner signs an ask with its master key, the admitting op carries it, and each ask admits once.
 
 **Test.** `authz_member_added_names_only_someone_who_asked`, `authz_a_member_lists_only_someone_who_asked_to_join`.
-
-### HOL-SEC-093: A member's snapshot of an older server set the joiner's roles and bans
-
-**Severity:** Low (Impact L, Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** The member answering a join could, on the joiner's replica, make itself admin, ban others or make a channel public until the owner's checkpoint arrived.
-
-**Description.** A join snapshot from a member was taken whole apart from the owner check.
-
-**Fix.** A member's snapshot keeps only the owner's role and drops roles, bans, mutes, grants, labels and public flags.
-
-**Test.** `authz_a_join_snapshot_carries_no_authority`, `authz_a_members_snapshot_of_an_older_server_decides_nothing`.
 
 ### HOL-SEC-094: A channel restricted after it was public stayed public
 
@@ -2485,18 +2385,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `test/rtc_signal_pairing_test.dart` (three cases, all failed before).
 
-### HOL-SEC-109: The standalone forwarder took unsealed and replayed frames
-
-**Severity:** Low (Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** Replayed key requests could force re-keys at the standalone forwarder.
-
-**Description.** The forwarder accepted unsealed frames from new senders and checked neither seal time nor nonce.
-
-**Fix.** The forwarder judges frames with the same `frame_auth` code as the main node.
-
-**Test.** `fwd_refuses_an_unsealed_frame_from_a_first_contact`, `fwd_takes_a_key_request_once_and_only_while_fresh`, `fwd_answers_every_peer_sealed`.
-
 ### HOL-SEC-110: Voice channel SDP and ICE over Olm had no signal rate limit
 
 **Severity:** Low (Exploitability M). **Class:** A. **Fixed in:** 0.12.0. **Affected:** every release with voice channels through 0.11.1.
@@ -2546,20 +2434,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Fix.** The friend list arm skips an entry whose request predates the friendship's recorded end.
 
 **Test.** `authz_a_stale_siblings_friend_list_never_brings_back_a_removed_friend`.
-
-### HOL-SEC-114: A member removed while offline never learned it
-
-**Severity:** Low (Exploitability none needed). **Class:** A. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A member removed while offline kept a stale copy of the server and its group (no access granted).
-
-**Description.** Former members were served nothing, so they never learned their removal.
-
-**Fix.** A former member's device that asks gets the op that ended its membership and the ops its fold needs to admit it, and nothing later.
-
-**Residual.** A checkpoint that prunes the removal, and legacy servers past the log cap, leave such a member uninformed.
-
-**Test.** `authz_a_member_kicked_while_away_learns_it_when_it_asks_for_the_door`, `authz_a_member_banned_while_away_learns_it_from_its_sync`, `authz_a_former_member_is_told_its_removal_and_the_rank_behind_it_only`. Mutation pass 11/11.
 
 ### HOL-SEC-115: A friend removal reached only the device it happened on
 
@@ -2653,34 +2527,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `authz_a_member_back_from_away_gives_a_kicked_joiners_old_ask_nothing`, `authz_a_member_back_from_away_gives_a_banned_joiners_old_ask_nothing`, `authz_a_member_back_hidden_answers_no_direct_ask`, relay `test_catchup_end_mark`. Mutation passes 35/35 and 5/5.
 
-### HOL-SEC-122: Anyone in the room could open an unlimited stream for a file we pulled
-
-**Severity:** Low (Impact L, Exploitability M). **Class:** A. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** Anyone in a room could open an unlimited stream for a file we were pulling.
-
-**Description.** An explicit pull lifted the stream ceiling for whoever opened the stream.
-
-**Fix.** The unlimited ceiling goes only to the device our ask names.
-
-**Residual.** Any room device can still open a capped stream for that id and hold it for 10 s.
-
-**Test.** `a_stream_ceiling_follows_the_header_the_ask_or_the_link`.
-
-### HOL-SEC-123: Meetings took a device its identity's roster no longer counts
-
-**Severity:** Medium (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A device its identity's roster no longer counts could run a meeting's lobby, knock as that identity and stay in the call.
-
-**Description.** Meetings checked only the master's certificate, never the roster.
-
-**Fix.** `mls_authority::refused` applies to host frames, knocks, admits, chat and voice joins; the host commits out a dropped device and every participant closes its call.
-
-**Residual.** A host that holds no roster for the identity still trusts the certificate (AR-15).
-
-**Test.** `authz_a_device_the_hosts_roster_leaves_out_runs_no_lobby`, `authz_a_device_its_roster_leaves_out_never_joins_or_speaks_in_a_meeting`, `authz_the_host_unseats_a_device_its_roster_drops_mid_meeting`. Mutation passes 7/7 and 17/17.
-
 ### HOL-SEC-124: A re-sealed MLS commit or Welcome made us send what we hold
 
 **Severity:** Low (Impact L, Exploitability M). **Class:** P. **Fixed in:** 0.12.0. **Affected:** every release through 0.11.1.
@@ -2692,18 +2538,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Fix.** Syncs go to the committing leaf's own member device, or to a sender `sync_partner` admits.
 
 **Test.** `authz_a_held_commit_asks_only_a_member_to_sync`, `authz_a_welcome_asks_only_a_member_to_sync`.
-
-### HOL-SEC-125: The bare master id came back into room presence through discovery
-
-**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A bare master id re-entered room presence through discovery and received our key request.
-
-**Description.** The discovery arm did not filter bare master ids like the other presence arms.
-
-**Fix.** The discovery arm filters through `bare_presence.admits`.
-
-**Test.** `bare_master_gates_stay_wired` (extended).
 
 ### HOL-SEC-126: Anyone could see who used a media forwarder and when
 
@@ -2718,18 +2552,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Residual.** The forwarder itself sees everyone using it, by design.
 
 **Test.** Relay `test_relay_live` forwarder section and `test_fwd_room`; harness `authz_a_stranger_in_a_forwarder_room_meets_only_the_forwarder`. Mutation pass 21/21.
-
-### HOL-SEC-127: A socket a locked server room hides still left channel copies and wakes
-
-**Severity:** Low (Impact L, Exploitability M). **Class:** A. **Fixed in:** Relay, 2026-10-04. **Affected:** none (caught before release).
-
-**Impact.** A socket a locked room hides could still park channel copies and fire push wakes at members.
-
-**Description.** The 0x09 handler checked room presence, not whether the sender sees the room.
-
-**Fix.** Channel copies and wakes are kept only from a sender that sees the room.
-
-**Test.** Relay `test_relay_live` door-room section; harness `authz_a_socket_the_room_hides_leaves_no_channel_copy`.
 
 ### HOL-SEC-128: One join frame from any identity crashed the relay and lost every buffer
 
@@ -2779,20 +2601,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `a_welcome_still_installs_after_an_old_members_leaf_lifetime_ends`.
 
-### HOL-SEC-132: A member could repeatedly evict another member from a server's encryption group with that member's old KeyPackage
-
-**Severity:** Medium (Impact M, Exploitability H). **Class:** A. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A member could repeatedly evict another member from a server's group with that member's old KeyPackage.
-
-**Description.** Receivers accepted removing a leaf whenever the same commit re-added the device, with any KeyPackage of it.
-
-**Fix.** A re-add counts as a repair only with a KeyPackage minted for this group after the leaf it replaces; held commits get one slot per committer.
-
-**Residual.** A member can still force epochs with a self-update (AR-27).
-
-**Test.** `authz_a_member_cannot_evict_a_member_with_its_old_key_package`, `a_spent_or_foreign_key_package_repairs_nothing`, `a_held_commit_survives_another_committers_held_commit`. Mutation pass 15/15.
-
 ### HOL-SEC-133: A member that missed one removal commit kept encrypting server content to the removed member
 
 **Severity:** Medium (Impact H, Exploitability L/M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** every release through 0.11.1.
@@ -2816,18 +2624,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Fix.** A meeting Welcome is staged only from the certified host while we knock, unspent KeyPackages are put back, and re-knocks follow only a real spend.
 
 **Test.** `authz_a_guest_cannot_spend_another_guests_key_package`, `a_welcome_that_is_not_installed_spends_no_key_package`, `a_guest_who_left_a_meeting_is_admitted_again`. Mutation pass 18/18.
-
-### HOL-SEC-135: A member could Welcome a leafless member into a group that seats an outsider
-
-**Severity:** Low (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A member could Welcome a leafless member into a group that seats an outsider, until a probe repaired the fork.
-
-**Description.** A server Welcome was held only for a non-member sender or a banned leaf.
-
-**Fix.** Every bound leaf in a Welcome must pass the membership rule, else the Welcome is held and re-judged.
-
-**Test.** `welcome_rules`, `authz_a_welcome_never_seats_a_non_member`.
 
 ### HOL-SEC-136: A meeting a participant left kept its secrets, SFrame key included, on disk
 
@@ -3027,32 +2823,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `a_peer_thumb_is_reencoded_or_dropped`, `a_card_thumb_reaches_dart_only_reencoded`, `a_header_thumb_must_be_a_placeholder_sized_webp`.
 
-### HOL-SEC-152: A device whose clock stepped back forgot its recovery key for good
-
-**Severity:** Medium (Impact H, Exploitability L). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A device whose clock stepped back forgot its recovery key, so the master key alone again admitted devices there.
-
-**Description.** Stored rosters were re-judged against the current clock on every load and stripped.
-
-**Fix.** Held rosters are checked without the clock and keep the pinned key.
-
-**Test.** `authz_a_clock_behind_the_newest_recovery_keeps_the_phrase_pinned`, `a_held_roster_is_never_judged_by_the_clock_again`.
-
-### HOL-SEC-153: During the legacy window a forged recovery key could lock the owner's own devices out of their phrase
-
-**Severity:** Medium (Impact H, Exploitability L). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** During the legacy window a forged recovery key could lock the owner's own devices out of their phrase.
-
-**Description.** The owner's devices pinned the first recovery key any master-key holder published.
-
-**Fix.** A device holding the 0.11 stored phrase drops keys that phrase does not derive and, at its first 0.12 start, signs the identity's first recovery with it.
-
-**Residual.** Contacts and the relay still pin the first key seen for an identity none of whose devices kept the phrase (AR-15).
-
-**Test.** `authz_a_recovery_key_from_the_network_never_locks_out_our_own_phrase`, `authz_a_legacy_identity_pins_its_phrase_before_a_forger_can`, `authz_the_first_start_roots_a_legacy_identity_in_its_stored_phrase`.
-
 ### HOL-SEC-154: A destroy order could be dated in the future, judged without our roster, or have its targets re-split
 
 **Severity:** Low. **Class:** C. **Fixed in:** 0.12.0; relay 2026-10-04. **Affected:** the official relay until Oct 4, 2026; no released client used it.
@@ -3090,18 +2860,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Residual.** iOS without the filtering entitlement may still show a neutral banner; Google and Apple can link tokens through their own ids.
 
 **Test.** `a_wipe_leaves_nothing_hollow_wrote_under_the_root`, `no_log_line_tells_of_a_wipe_or_a_duress_code`, `a_wipe_in_the_fetch_node_drops_the_push_token`, Dart `wipe_traces_test.dart`. Mutation passes Rust 22/22, Dart 8/8.
-
-### HOL-SEC-157: A duress code typed at a Settings prompt wiped but left the session running, and Settings could show a dead duress code
-
-**Severity:** Medium (Impact H). **Class:** C. **Fixed in:** 0.12.0. **Affected:** none (caught before release).
-
-**Impact.** A duress code typed at a Settings prompt wiped the data but left the chats on screen.
-
-**Description.** Only the launch prompt checked the duress slot fully.
-
-**Fix.** One gate, `open_typed_secret`, serves every typed prompt and ends the session as a duress unlock does.
-
-**Test.** `a_duress_code_at_any_settings_prompt_wipes_like_the_launch_prompt`, `turning_the_password_off_and_on_never_reports_a_dead_duress_code`.
 
 ### HOL-SEC-158: iOS backups carried Hollow's data and keys, and the recovery phrase could be captured on screen and in the clipboard
 
@@ -3180,68 +2938,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Fix.** Every Save seeded with a remote name scrubs it with the node's `safe_file_name`, and iOS stages the copy in a fresh folder removed afterwards.
 
 **Test.** `test/save_name_guard_test.dart`, the Rust `safe_name_*` units.
-
-### HOL-SEC-164: One small frame made the relay walk every room a session holds
-
-**Severity:** High (Impact H, Exploitability H). **Class:** A. **Fixed in:** 0.12.1 (relay). **Affected:** none (caught before release).
-
-**Impact.** One small frame stalled the relay's event loop for every user; a burst could drop every socket.
-
-**Description.** `active` answered with a fresh member list for every room the session held, as often as a client sent it.
-
-**Fix.** The relay notes the rooms whose presence it withheld and `active` answers for those alone.
-
-**Test.** Relay live `hs_active_costs_what_was_withheld`, `test_bounds_active`. Mutation pass 4/5 (survivor bounds memory only).
-
-### HOL-SEC-165: A client could grow the relay's ack timer queue by one entry per heartbeat
-
-**Severity:** Low (Impact L, Exploitability H). **Class:** A. **Fixed in:** 0.12.1 (relay). **Affected:** none (caught before release).
-
-**Impact.** A client could grow the relay's ack timer queue by one entry per heartbeat, tens of MB at most.
-
-**Description.** Each ack window queued a deadline, and a heartbeat closed the window without removing it.
-
-**Fix.** A frame queues a deadline only when none is still to come.
-
-**Test.** Relay live `hs_one_ack_timer`, `test_session_hostile` "acks owed to a client that beats between frames".
-
-### HOL-SEC-170: Receivers that never ack could make the relay drop other people's waiting messages
-
-**Severity:** Medium (Impact M, Exploitability M). **Class:** A. **Fixed in:** 0.12.1 (relay). **Affected:** none (caught before release).
-
-**Impact.** Receivers that never ack could make the relay drop other people's waiting DMs and catch-up frames.
-
-**Description.** Session rings shared the offline budget, and holding charges landed on the sender's address share.
-
-**Fix.** Rings have their own pool; bytes are charged to the sender and holding to the receiving session's share.
-
-**Test.** `test_session_hostile` "receivers that never ack" and "the rings' pool under pressure", `test_session_bounds`.
-
-### HOL-SEC-171: Session bounds walked whole tables on hot paths, so full rings or a full table could stall the relay
-
-**Severity:** Medium (Impact M, Exploitability H). **Class:** A. **Fixed in:** 0.12.1 (relay). **Affected:** none (caught before release).
-
-**Impact.** Full rings or a full session table could stall the relay's single thread.
-
-**Description.** Three bound checks walked whole tables on hot paths.
-
-**Fix.** Rings and a session book keep ordered indexes so each choice costs logarithmic or constant time.
-
-**Residual.** Many address blocks held by one attacker cannot be told apart (phase G).
-
-**Test.** `test_session_hostile` "the ring against a model" and "the book that spares the caps a walk of the table", `relay-uws/bench/session_cost.cpp`.
-
-### HOL-SEC-172: A device coming back to a full address could lose its own session to its own login
-
-**Severity:** Low (Impact L, Exploitability H). **Class:** A. **Fixed in:** 0.12.1 (relay). **Affected:** none (caught before release).
-
-**Impact.** A device returning to a full shared address could lose its own session to its own login.
-
-**Description.** The relay ended a grace session before knowing who was arriving.
-
-**Fix.** A new socket enters only against a grace slot, and the address is settled after login.
-
-**Test.** Relay live "bounds: a full address and the grace slots it holds".
 
 ### HOL-SEC-173: A crafted WebP thumbnail in a stranger's friend-request card stopped the receiver's node
 
@@ -4773,18 +4469,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `room_bounds::tests::members_the_resolver_cannot_place_count_their_known_devices`, `a_member_counts_its_most_known_devices`, `the_node_counts_a_members_leaves_from_its_group`, `an_unsettled_server_is_priced_as_unknown_at_the_least`, `unsettled_reads_pending_joins_and_the_settled_mark`; harness `e15_pace284_a_hidden_co_member_device_never_bounds_a_room_below_the_relay`.
 
-### HOL-SEC-285: Which answer may tell a phone that a server it just joined is not 18+
-
-**Severity:** Info (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.0 (3f238680). **Affected:** none (caught before release).
-
-**Impact.** None in a release. The obvious way to speed up a join would have shown an 18+ server on a phone whose age gate is closed, whenever the join answer left the flag out.
-
-**Description.** A phone with the age gate closed hides a server it just joined until a member's catch-up settles whether the server is flagged 18+. That catch-up usually ends only after the MLS Welcome, so a joined server reached the Servers tab seconds late. The obvious speed-up was to settle the flag from the join answer's fold when it holds no `is_nsfw` register or holds it false. That is unsafe. An owner's join answer is byte-budgeted, so a big server's `is_nsfw = true` op can be missing from an honest answer, and any answerer can leave ops out. An absent register proves nothing.
-
-**Fix.** The join answer carries the owner's explicit word, `ReplyExt.adult`, which only an owner device of an anchored server sets, from its own fold. The joiner settles the flag from it only when the answer completes its own pending join and is live (not parked or refused, sealed within the last 15 s), when the server's roster view places the answering device under that owner, when the word says the server is not 18+, and when its own fold does not say 18+. A later `is_nsfw = true` op still hides the server at once. On a phone, Dart reads the hidden set again right before each list read.
-
-**Test.** `joinfix_only_the_anchored_owners_not_18_plus_settles_a_join`, `joinfix_a_stale_answer_settles_nothing`, `joinfix_only_the_anchored_owner_gives_its_word`; harness `joinfix_the_owners_answer_settles_a_clean_server_with_the_join`, `joinfix_an_18_plus_owners_answer_settles_nothing`, `joinfix_a_parked_joins_answer_settles_nothing`, `joinfix_a_strangers_join_is_settled_by_the_owners_word`; Dart `test/age_gate_test.dart`, `test/pending_join_test.dart`.
-
 ### HOL-SEC-286: A member an owner's restore dropped guessed its own standing, and its Leave could strand its seat
 
 **Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.15.0 (6662df59). **Affected:** 0.14.4.
@@ -4798,20 +4482,6 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 **Residual.** A member whose owner runs 0.14.x, which settles but never tells or answers, stays Restoring until it leaves, and that leave never resolves. An owner device on its own settled line that signs a false notice makes a step-back member's Leave drop the server with nothing sent, so if a later settling keeps that member, the others keep a seat for someone who asked to leave. Until the notice reaches a dropped member that its kept ops still list, that member's posts are refused by its peers.
 
 **Test.** `settled_out::tests::{the_signed_bytes_are_pinned, a_good_notice_is_accepted_and_every_rule_refuses_alone, an_opener_we_cannot_place_fails_closed, a_row_marks_only_the_hold_it_was_judged_against, only_a_settled_owner_on_the_settlings_line_answers, an_ask_never_rereads_our_checkpoints, the_answer_book_is_bounded, asks_back_off_to_a_ceiling, the_way_back_is_kept_only_for_whom_the_hold_names}`, `message_ops::hs286_tests::a_kept_leave_server_takes_no_live_post`, `fetch::tests::a_kept_leave_server_takes_no_pushed_post`, `age_gate::tests::hs286_a_kept_leave_is_muted_at_the_relay_and_no_age_move`; harness `a16g_a_member_past_the_floor_the_in_app_settling_keeps_is_never_listed_held_out` (RED before the fix), `a16g_a_member_a_settling_dropped_lists_its_server_held_out`, `f5lr_a_member_a_settling_dropped_leaves_the_server_without_an_op` and the `hs286_*` block, `forged_wrong_signer_notices_change_nothing` and `a_strangers_ask_is_never_answered` among them; widget `test/widget/restoring_server_test.dart`.
-
-### HOL-SEC-287: A damaged sound movie or Motion JPEG left with its location
-
-**Severity:** Low (Impact M, Exploitability L). **Class:** P. **Fixed in:** 0.15.0 (10fbf4c3). **Affected:** none (caught before release).
-
-**Impact.** None in a release. In the 0.15 code before this fix, the place a recording or a Motion JPEG clip was made would have reached every recipient when the file was damaged or laid out oddly. No released client is affected, because 0.14 sent such sound files whole (HOL-SEC-283) and ended a JPEG at its first end marker, so a later picture never left.
-
-**Description.** The HOL-SEC-283 fix taught the strip to clean movies of sound (M4A, M4B, 3GPP, QuickTime recordings) and to keep every picture of a Motion JPEG, each cleaned. A damaged file of either kind could still leave with its place. For sound, a walk that failed was ignored, and only a byte scan that knew few location shapes checked what was left. A recording cut inside its `moov`, one whose `moov` came first and ran past the end, one whose `mdat` size ran past the end, a key list that did not parse, or user data at the top level therefore kept its `loci` box or ISO 6709 coordinates. For Motion JPEG, a later picture whose walk failed was appended raw when the scan saw no Exif, XMP or IPTC mark, so its comment and maker blocks (GoPro's GPS in APP6 among them) left, and a walk that stopped early sent every byte after the stop unread.
-
-**Fix.** A failed walk refuses the file, and nothing the walk did not read leaves on a byte scan's word; the scan stays a second guard and now also knows `loci` headers and location keys. A `moov` that runs past the end is classified as a movie cut short and walked, so the walk refuses it, and a sound name over bytes no format claims is refused (except `.aac`, usually a raw ADTS stream). The one cut taken as whole is a last top-level `mdat` after a `moov` the walk read, and such a file leaves only when the walk found no place. Top-level user data is walked like the `moov`'s. In a Motion JPEG, a later picture whose walk fails ends the stream where the walk stopped, with only what it cleaned, when the stop is the file's end inside a kept block or the next picture's start; any other stop refuses the stream.
-
-**Residual.** Some files 0.14 sent whole are now refused, such as an M4A with an ID3v1 tag appended or with an empty `meta`. Damage to a place's own name (the `©xyz` kind, or the word "location" in a key) makes it an unknown box or key, which keeps its bytes. Under a name no format uses, a recording whose `ftyp` or `moov` header is itself damaged is bytes no format claims and leaves as it is. A recording laid out `moov`, `mdat`, then top-level user data, with its `mdat` size also damaged, hides that box where only the scan guards it.
-
-**Test.** `media_strip::hol287::a_damaged_movie_of_sound_holding_loci_is_refused`, `a_real_recording_cut_inside_its_movie_is_refused`, `a_movie_of_sound_whose_walk_fails_is_refused`, `a_key_list_that_does_not_parse_is_refused`, `a_meta_box_that_does_not_parse_is_refused`, `a_place_where_the_sound_walk_does_not_look_is_refused`, `a_clean_recording_cut_short_keeps_its_bytes`, `every_damaged_copy_of_a_located_recording_is_refused_or_clean`, `an_mdat_first_recording_whose_mdat_runs_past_the_end_is_refused`, `a_place_in_top_level_user_data_is_cleaned`, `capture_keys_whose_values_cannot_be_placed_are_refused`, `a_motion_jpeg_cut_inside_a_later_picture_loses_its_metadata`, `a_motion_jpeg_damaged_inside_a_later_picture_sends_nothing_unwalked`; `tests::a_motion_jpeg_keeps_every_picture`, `strip_answers_as_0_14_did`. Mutation pass 28/29; the survivor can only wrap on a 32-bit build.
 
 ### HOL-SEC-288: A witness count flood keeps the honest restore point out of the check, and the thief's line becomes the pick
 
@@ -5631,7 +5301,7 @@ examined and found sound, and what it did not examine. It is the `coverage.md` t
 requires before the audit can close (`reports/shipped/security/SECURITY_AUDIT_PLAN.md` section 3
 artifact table and section 6 exit criteria), in the style of a Cure53 work-package note,
 including "areas examined that yielded no findings". It is an appendix of the final report
-`SECURITY_AUDIT_2026_10.md`. It records the review up to the 0.13 close; what the 0.14 work
+`INTERNAL_SECURITY_REVIEW.md`. It records the review up to the 0.13 close; what the 0.14 work
 added is in "The 0.14 work" below, and the rows that 0.14 changed say so.
 
 #### Scope and how to read this

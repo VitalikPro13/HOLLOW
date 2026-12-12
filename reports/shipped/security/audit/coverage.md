@@ -5,7 +5,7 @@ examined and found sound, and what it did not examine. It is the `coverage.md` t
 requires before the audit can close (`reports/shipped/security/SECURITY_AUDIT_PLAN.md` section 3
 artifact table and section 6 exit criteria), in the style of a Cure53 work-package note,
 including "areas examined that yielded no findings". It is an appendix of the final report
-`SECURITY_AUDIT_2026_10.md`. It records the review up to the 0.13 close; what the 0.14 work
+`INTERNAL_SECURITY_REVIEW.md`. It records the review up to the 0.13 close; what the 0.14 work
 added is in "The 0.14 work" below, and the rows that 0.14 changed say so.
 
 ## Scope and how to read this

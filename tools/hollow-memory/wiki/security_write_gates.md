@@ -13,6 +13,12 @@ Rule of thumb for the whole surface: **the transport tells you WHO sent a
 frame; it never tells you who AUTHORED the content inside it.** Every hole in
 this file's history came from conflating the two.
 
+**Ids in this file:** a `HOL-SEC-NNN` names an advisory (a flaw in a released
+version or the official relay); since Dec 10, 2026 a flaw caught before any
+release carried it is named by its review id `R-<version>-NN` instead, from
+`scripts/hol_sec.sh review`, with its row in `reports/shipped/security/reviews/`.
+The 26 older pre-release catches keep their HOL-SEC numbers.
+
 ---
 
 ## 1. Gated by the message signature (v2, REQUIRED)

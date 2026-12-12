@@ -2363,7 +2363,7 @@ vectors in `test/test_join_lock.cpp` and the Rust test, changed in one commit.
     `relay_pace.rs` (its `lock_put` cost) and
     `breaker_vectors.json`, in one change (CLAUDE.md: the breaker and its client mirror
     change together). Until then a lock put is charged half its verify work. The breaker
-    runs in SHADOW today and its enforce switch is planned for 0.14 (`SECURITY_AUDIT_2026_10.md`
+    runs in SHADOW today and its enforce switch is planned for 0.14 (`INTERNAL_SECURITY_REVIEW.md`
     section 6.2), so this item ships no later than the relay deploy that flips it
     (section 17). Test: the regenerated
     `breaker_vectors.json` case for a 0.14 chain, replayed by Rust and the relay.
