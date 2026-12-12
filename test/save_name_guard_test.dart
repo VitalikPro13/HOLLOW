@@ -16,7 +16,8 @@ void main() {
     'lib/src/ui/settings/backup_section.dart',
     'lib/src/ui/settings/server_template.dart',
     'lib/src/ui/dialogs/export_to_file.dart',
-    'lib/src/ui/chat/sticker_picker.dart',
+    // A pack's own name, scrubbed by stickerPackFileName.
+    'lib/src/ui/chat/sticker_pack_actions.dart',
   };
 
   bool callsPicker(File f) => f

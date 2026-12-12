@@ -1444,6 +1444,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     await ref.read(stickerRecentsProvider.notifier).loadCached();
     await ref.read(stickerLastTabProvider.notifier).loadCached();
     await ref.read(stickerPacksProvider.notifier).loadCached();
+    await ref.read(stickerPackOrderProvider.notifier).loadCached();
     // Warmed late so the GIF picker opens without a spinner.
     Future.delayed(const Duration(seconds: 5), () {
       if (mounted) {

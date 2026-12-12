@@ -1,0 +1,211 @@
+{
+  "_": [
+    "a18-packs fix round on a phone (Android emulator, peer b): the Settings tab row,",
+    "Remove from a named pack keeps a sticker no other pack holds (it moves to Ungrouped),",
+    "and removing from Ungrouped asks first with a count. Run once at the emulator's own width",
+    "and once at 320 dp (adb shell wm density so the width is 320 dp). Fixture pushed to",
+    "/data/local/tmp/sticker_red.png first (adb push, chmod 644).",
+    "",
+    "run: pwsh scripts/fleet.ps1 -Scenario a18_packs_fix_mobile -Peers b=android:b"
+  ],
+  "peers": [
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Settings",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1200
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Stickers, GIFs & emotes",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Add pack from file",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a18f-01-tab-row"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:New pack",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "hint:Pack name",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Pack name",
+      "value": "alpha"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:alpha",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:alpha",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Arrange",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "arm_file_pick",
+      "path": "/data/local/tmp/sticker_red.png"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Upload",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:1 of 120",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "long_press",
+      "target": "type:_StickerTile",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Remove from “alpha”",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Remove from “alpha”",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Moved to Ungrouped, since no other pack has it",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a18f-02-removed-kept"
+    },
+    {
+      "peer": "b",
+      "op": "system_back"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Ungrouped",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a18f-03-ungrouped-holds-it"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Ungrouped",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Arrange",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "long_press",
+      "target": "type:_StickerTile",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Remove from “Ungrouped”",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Remove from “Ungrouped”",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Remove from Ungrouped?",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a18f-04-confirm"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Cancel",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a18f-05-kept-after-cancel"
+    }
+  ]
+}

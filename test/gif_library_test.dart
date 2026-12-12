@@ -211,4 +211,33 @@ void main() {
       expect(c.read(gifLibraryProvider).favorites.single.id, 'a');
     });
   });
+
+  group('own GIF recents (a18-packs)', () {
+    final hash = 'ab' * 32;
+
+    test('an own row round-trips by hash, with no media paths', () {
+      final lib = GifLibrary(recents: [SavedGif.own(hash: hash, w: 480, h: 270)]);
+      final back = GifLibrary.decode(lib.encode()).recents.single;
+      expect((back.isOwn, back.hash, back.w, back.h), (true, hash, 480, 270));
+      expect(back.stillPath, isEmpty);
+    });
+
+    test('a row naming anything but a 64-hex hash is dropped, alone', () {
+      final raw = '{"recents":[{"id":"x","w":4,"h":3,"hash":"../etc"},'
+          '{"id":"$hash","w":4,"h":3,"hash":"$hash"}]}';
+      final rows = GifLibrary.decode(raw).recents;
+      expect(rows.map((r) => r.hash), [hash]);
+    });
+
+    test('noteUsedOwn puts it first and keeps one copy', () {
+      final c = ProviderContainer();
+      addTearDown(c.dispose);
+      final n = c.read(gifLibraryProvider.notifier);
+      n.noteUsedOwn(hash, 480, 270);
+      n.noteUsedOwn('cd' * 32, 100, 100);
+      n.noteUsedOwn(hash, 480, 270);
+      expect(c.read(gifLibraryProvider).recents.map((r) => r.id),
+          [hash, 'cd' * 32]);
+    });
+  });
 }

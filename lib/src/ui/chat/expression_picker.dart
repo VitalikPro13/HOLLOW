@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/theme/hollow_shadows.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/ui/chat/emoji_picker.dart';
+import 'package:hollow/src/ui/chat/expression_manage.dart';
 import 'package:hollow/src/ui/chat/gif_picker.dart';
 import 'package:hollow/src/ui/chat/message_text_parser.dart';
 import 'package:hollow/src/ui/chat/sticker_picker.dart';
@@ -34,6 +36,7 @@ void showExpressionPicker({
   bool assets = true,
 }) {
   final overlay = Overlay.of(context);
+  final read = ProviderScope.containerOf(context, listen: false).read;
   late OverlayEntry entry;
   final anim = PopupAnimationController();
   // A dialog route renders BEHIND a raw OverlayEntry, so the picker steps
@@ -70,6 +73,12 @@ void showExpressionPicker({
           if (first) onEmoji(emoji);
         },
         onAsset: onAsset,
+        // Management lives in Settings: the picker closes and Settings opens
+        // over the chat, which it returns to on close.
+        onManage: (target) {
+          teardown();
+          openExpressionManageDesktop(read, target, serverId);
+        },
         onSharePack: onSharePack == null
             ? null
             : (path, name) async {
@@ -182,6 +191,9 @@ class ExpressionPanel extends StatefulWidget {
   final void Function(String token) onAsset;
   final Future<void> Function(String path, String fileName)? onSharePack;
 
+  /// Each tab's Manage button. Null hides them.
+  final ExpressionManage? onManage;
+
   const ExpressionPanel({
     super.key,
     required this.serverId,
@@ -190,6 +202,7 @@ class ExpressionPanel extends StatefulWidget {
     required this.onEmoji,
     required this.onAsset,
     required this.onSharePack,
+    this.onManage,
   });
 
   @override
@@ -213,6 +226,7 @@ class ExpressionPanelState extends State<ExpressionPanel> {
           key: const ValueKey(ExpressionTab.emoji),
           serverId: widget.serverId,
           onSelect: widget.onEmoji,
+          onManage: widget.onManage,
           onModalFlow: widget.hidden == null
               ? null
               : (busy) => widget.hidden!.value = busy,
@@ -221,12 +235,14 @@ class ExpressionPanelState extends State<ExpressionPanel> {
           key: const ValueKey(ExpressionTab.gifs),
           serverId: widget.serverId,
           onSelect: widget.onAsset,
+          onManage: widget.onManage,
         ),
       ExpressionTab.stickers => StickerPickerBody(
           key: const ValueKey(ExpressionTab.stickers),
           serverId: widget.serverId,
           onSelect: widget.onAsset,
           onSharePack: widget.onSharePack,
+          onManage: widget.onManage,
         ),
     };
     return Column(

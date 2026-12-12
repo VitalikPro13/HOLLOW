@@ -1,11 +1,10 @@
-import 'dart:io' show File, Platform;
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import 'package:path_provider/path_provider.dart' as path_provider;
 
 import '../../core/friendly_error.dart';
 import '../../core/providers/gif_provider.dart';
@@ -13,7 +12,6 @@ import '../../core/providers/member_panel_provider.dart';
 import '../../core/providers/server_provider.dart';
 import '../../core/providers/sticker_provider.dart';
 import '../../core/services/gif_thumb_cache.dart';
-import '../../core/services/image_pick.dart';
 import '../../rust/api/gifs.dart' as gifs_api;
 import '../../rust/api/stickers.dart' as stickers_api;
 import '../../theme/hollow_colors.dart';
@@ -31,24 +29,64 @@ import '../components/hollow_toast.dart';
 import '../components/popup_animator.dart';
 import 'emote_image.dart';
 import 'expression_preview.dart';
-import 'gif_picker.dart' show GifMenuItem, PickerListDropdown, showGifMenu;
-import 'sticker_pack_card.dart' show kStickerPackExtension;
+import 'gif_picker.dart' show GifMenuItem, showGifMenu;
+import 'expression_manage.dart';
+import 'picker_footer.dart';
+import 'sticker_pack_actions.dart';
+import '../components/hollow_icon_button.dart';
+import '../components/hollow_tooltip.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/overlay_hosts.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 
+/// Picks a file, makes it a sticker and keeps it in [pack]. The upload outlives
+/// the surface that started it (the picker closes mid-convert): the provider
+/// container is taken once, up front, and only the toasts wait for a mounted
+/// context. True when it landed.
+Future<bool> uploadStickerTo(BuildContext context, String pack) async {
+  final container = ProviderScope.containerOf(context, listen: false);
+  final processed = await pickAndProcessSticker(context);
+  if (processed == null) return false;
+  try {
+    await stickers_api.addPersonalSticker(
+      pack: pack,
+      hash: processed.hash,
+      name: '',
+      animated: processed.animated,
+      w: processed.w,
+      h: processed.h,
+      source: 'upload',
+    );
+    return true;
+  } catch (e) {
+    if (context.mounted) {
+      HollowToast.show(context,
+          friendlyError(e, fallback: "Couldn't add the sticker. Try again."),
+          type: HollowToastType.error);
+    }
+    return false;
+  } finally {
+    container.invalidate(personalStickersProvider);
+  }
+}
+
 /// Picks an image file and processes it at STICKER bounds (≤512px, ≤512 KB,
 /// alpha and animation preserved). Null on cancel, a toast on failure.
 ///
-/// No name prompt, unlike `pickAndNameEmote`: an emote is typed as `:name:` so
-/// its name is its identity, while a sticker is only ever picked visually.
+/// The file goes to Rust by PATH, so an oversized one is refused before it is
+/// read and Dart never holds its bytes. No name prompt, unlike
+/// `pickAndNameEmote`: a sticker is only ever picked visually.
 Future<stickers_api.ProcessedSticker?> pickAndProcessSticker(
     BuildContext context) async {
-  Uint8List? bytes;
+  String? path;
   try {
-    bytes = await pickImageBytes(
-        extensions: const ['png', 'jpg', 'jpeg', 'webp', 'gif']);
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['png', 'jpg', 'jpeg', 'webp', 'gif'],
+      dialogTitle: 'Upload a sticker',
+    );
+    path = result?.files.firstOrNull?.path;
   } catch (_) {
     if (context.mounted) {
       HollowToast.show(context, 'Could not open the file picker',
@@ -56,9 +94,9 @@ Future<stickers_api.ProcessedSticker?> pickAndProcessSticker(
     }
     return null;
   }
-  if (bytes == null) return null;
+  if (path == null) return null;
   try {
-    return await stickers_api.processAndStoreSticker(rawBytes: bytes);
+    return await stickers_api.processAndStoreStickerFile(path: path);
   } catch (e) {
     if (context.mounted) {
       HollowToast.show(
@@ -69,20 +107,6 @@ Future<stickers_api.ProcessedSticker?> pickAndProcessSticker(
     }
     return null;
   }
-}
-
-/// Plain-language result of a `.hollow-pack` import. Partial imports are normal
-/// (the vault caps), so this reports what landed rather than claiming success.
-String _importSummary(stickers_api.StickerPackImportResult r) {
-  final where = r.pack.isEmpty ? 'your stickers' : '“${r.pack}”';
-  if (r.added == 0 && r.skipped > 0 && r.rejected == 0) {
-    return 'Already in $where';
-  }
-  if (r.added == 0) return 'Nothing could be added from that pack';
-  final parts = <String>['Added ${r.added} to $where'];
-  if (r.skipped > 0) parts.add('${r.skipped} already there');
-  if (r.rejected > 0) parts.add('${r.rejected} skipped');
-  return parts.join(' · ');
 }
 
 /// The sticker picker (issue #29): the user's own vault, the server's pack, the
@@ -102,6 +126,7 @@ void showStickerPicker({
   required void Function(String token) onSelect,
   Future<void> Function(String path, String fileName)? onSharePack,
   String? serverId,
+  ExpressionManage? onManage,
 }) {
   final overlay = Overlay.of(context);
   late OverlayEntry entry;
@@ -137,6 +162,12 @@ void showStickerPicker({
               await onSharePack(path, name);
             },
       onDismiss: teardown,
+      onManage: onManage == null
+          ? null
+          : (target) {
+              teardown();
+              onManage(target);
+            },
     )),
   );
 
@@ -151,6 +182,7 @@ class _StickerPickerOverlay extends StatelessWidget {
   final Future<void> Function(String path, String fileName)? onSharePack;
   final VoidCallback onDismiss;
   final String? serverId;
+  final ExpressionManage? onManage;
 
   const _StickerPickerOverlay({
     required this.anchorPosition,
@@ -159,6 +191,7 @@ class _StickerPickerOverlay extends StatelessWidget {
     required this.onDismiss,
     this.onSharePack,
     this.serverId,
+    this.onManage,
   });
 
   @override
@@ -221,6 +254,7 @@ class _StickerPickerOverlay extends StatelessWidget {
                     onSelect: onSelect,
                     onSharePack: onSharePack,
                     serverId: serverId,
+                    onManage: onManage,
                   ),
                 ),
               ),
@@ -234,11 +268,6 @@ class _StickerPickerOverlay extends StatelessWidget {
 
 /// Browse modes. Only KLIPY talks to the proxy, and only while its tab shows.
 enum StickerPickerTab { mine, server, klipy, recent }
-
-/// Marks the inline name field as CREATING a pack rather than renaming one. A
-/// newline cannot survive `clean_label`, so it cannot collide with a real name,
-/// and `""` could not serve because that IS the Ungrouped pack.
-const String _kNewPackSentinel = '\n<new>';
 
 /// One grid entry, whatever its source. A KLIPY row carries the catalog item
 /// until it is picked; a local one pulls its bytes over the asset rail.
@@ -276,11 +305,16 @@ class StickerPickerBody extends ConsumerStatefulWidget {
   /// content rating for servers not flagged NSFW.
   final String? serverId;
 
+  /// Opens Settings > Stickers, GIFs & emotes (or the server's page). Null
+  /// hides the Manage buttons.
+  final ExpressionManage? onManage;
+
   const StickerPickerBody({
     super.key,
     required this.onSelect,
     this.onSharePack,
     this.serverId,
+    this.onManage,
   });
 
   @override
@@ -323,11 +357,15 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
   /// Selected pack on the Mine tab; null = all.
   String? _packFilter;
 
-  /// Non-null while the inline name field is open: the pack being renamed, or
-  /// [_kNewPackSentinel] while creating one. Inline rather than a dialog because
-  /// the picker is a raw OverlayEntry, and a dialog route renders BEHIND it.
-  String? _renamingPack;
+  /// The inline "New pack" field is open (from a sticker's "Add to pack").
+  /// Inline rather than a dialog because the desktop picker is a raw
+  /// OverlayEntry, and a dialog route renders BEHIND it.
+  bool _creatingPack = false;
+
+  /// The sticker that goes into the pack being created, if any.
+  stickers_api.PersonalSticker? _packSeed;
   final _packNameController = TextEditingController();
+  bool _uploading = false;
 
   /// Search only ever drives the KLIPY tab; local tabs filter in place.
   bool get _networkView => _tab == StickerPickerTab.klipy;
@@ -503,28 +541,13 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
     return t.length > max ? t.substring(0, max) : t;
   }
 
-  Future<void> _uploadOwnSticker() async {
-    final processed = await pickAndProcessSticker(context);
-    if (processed == null || !mounted) return;
+  Future<void> _uploadOwnSticker(String pack) async {
+    if (_uploading) return;
+    setState(() => _uploading = true);
     try {
-      await stickers_api.addPersonalSticker(
-        pack: _packFilter ?? '',
-        hash: processed.hash,
-        name: '',
-        animated: processed.animated,
-        w: processed.w,
-        h: processed.h,
-        source: 'upload',
-      );
-      ref.invalidate(personalStickersProvider);
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(
-            context,
-            friendlyError(e,
-                fallback: "Couldn't add the sticker. Try again."),
-            type: HollowToastType.error);
-      }
+      await uploadStickerTo(context, pack);
+    } finally {
+      if (mounted) setState(() => _uploading = false);
     }
   }
 
@@ -622,43 +645,61 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
   }
 
   Widget _serverTab(HollowTheme hollow) {
-    final provider = serverStickersProvider(widget.serverId!);
+    final serverId = widget.serverId!;
+    final provider = serverStickersProvider(serverId);
     final async = ref.watch(provider);
     final notLoaded = _notLoaded(async, "Server stickers didn't load",
         () => ref.invalidate(provider));
-    if (notLoaded != null) return notLoaded;
     final all = async.value ?? const <stickers_api.ServerSticker>[];
     final cells = [
       for (final s in all)
         if (_matches(s.name, s.pack))
           _Cell(hash: s.hash, w: s.w, h: s.h, label: s.name, pack: s.pack),
     ];
-    if (cells.isEmpty) {
-      return all.isEmpty
-          ? const HollowEmptyState(
-              title: 'No server stickers yet',
-              description: 'Admins add them in Server Settings.',
-            )
-          : const HollowEmptyState(title: 'No matches');
-    }
-    return _grid(hollow, cells);
+    // The link is a convenience; the permission gate stays on the page itself.
+    final canManage =
+        (ref.watch(myPermissionsProvider(serverId)).valueOrNull ?? 0) &
+                Permission.manageEmotes !=
+            0;
+    final manage = widget.onManage;
+    final grid = notLoaded ??
+        (cells.isEmpty
+            ? all.isEmpty
+                ? const HollowEmptyState(
+                    title: 'No server stickers yet',
+                    description: 'Admins add them in Server Settings.',
+                  )
+                : const HollowEmptyState(title: 'No matches')
+            : _grid(hollow, cells));
+    if (!canManage || manage == null) return grid;
+    return Column(
+      children: [
+        Expanded(child: grid),
+        Padding(
+          padding: const EdgeInsets.all(HollowSpacing.sm),
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: HollowIconButton(
+              icon: LucideIcons.slidersHorizontal,
+              label: 'Manage server stickers',
+              size: HollowChip.onTouchPlatform ? 44 : 32,
+              onPressed: () =>
+                  manage(ExpressionManageTarget.serverStickers),
+            ),
+          ),
+        ),
+      ],
+    );
   }
 
-  /// Every pack that should show a chip: the ones with rows, unioned with the
-  /// declared but still empty ones. `""` (Ungrouped) sorts first, so the default
-  /// group never moves as packs are added.
-  List<String> _visiblePacks(List<stickers_api.PersonalSticker> all) {
-    final packs = <String>{
-      for (final s in all) s.pack,
-      ...ref.watch(stickerPacksProvider),
-    }.toList()
-      ..sort((a, b) {
-        if (a.isEmpty) return -1;
-        if (b.isEmpty) return 1;
-        return a.toLowerCase().compareTo(b.toLowerCase());
-      });
-    return packs;
-  }
+  /// Every pack the strip shows: Ungrouped first while it holds stickers,
+  /// then the person's order, packs the order does not name yet after it.
+  List<String> _visiblePacks(List<stickers_api.PersonalSticker> all) =>
+      orderedStickerPacks(
+        rows: all,
+        declared: ref.watch(stickerPacksProvider),
+        order: ref.watch(stickerPackOrderProvider),
+      );
 
   Widget _mineTab(HollowTheme hollow) {
     final async = ref.watch(personalStickersProvider);
@@ -686,194 +727,103 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
             _Cell(hash: s.hash, w: s.w, h: s.h, label: s.name, pack: s.pack),
       ];
     }
+    final named = filter != null && filter.isNotEmpty;
+    final share = widget.onSharePack;
+    final manage = widget.onManage;
+    final packHasStickers = named && all.any((s) => s.pack == filter);
 
     return Column(
       children: [
-        if (_renamingPack != null)
-          _packNameField(hollow)
-        else
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-                HollowSpacing.sm, HollowSpacing.xs, HollowSpacing.sm, 0),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: PickerListDropdown(
-                label: _packLabel(filter),
-                semanticLabel: 'Sticker pack: ${_packLabel(filter)}',
-                optionsLabel: 'Pack options',
-                onOpen: (at) => _openPackPicker(packs, filter, at),
-                onOptions: filter == null || filter.isEmpty
-                    ? null
-                    : (at) => _packMenu(filter, at),
-              ),
-            ),
+        if (_creatingPack)
+          _packNameField(hollow, packs)
+        else if (packs.isNotEmpty)
+          _PackStrip(
+            packs: packs,
+            selected: filter,
+            covers: {
+              for (final p in packs)
+                if (p.isNotEmpty)
+                  p: all.where((s) => s.pack == p).firstOrNull,
+            },
+            onSelect: (pack) => setState(() => _packFilter = pack),
           ),
         Expanded(
-          child: notLoaded ?? (cells.isEmpty
-              ? all.isEmpty
-                  ? const HollowEmptyState(
-                      title: 'Your stickers work in every chat',
-                      description:
-                          'Upload artwork, or save some from the KLIPY tab.',
-                    )
-                  : filter != null
+          child: notLoaded ??
+              (cells.isEmpty
+                  ? all.isEmpty && filter == null
                       ? const HollowEmptyState(
-                          title: 'This pack is empty',
-                          description: 'Upload into it, or right-click a '
-                              'sticker to add it here.',
+                          title: 'Your stickers work in every chat',
+                          description:
+                              'Upload artwork, or save some from the KLIPY tab.',
                         )
-                      : const HollowEmptyState(title: 'No matches')
-              : _grid(hollow, cells, removable: true)),
+                      : filter != null && _search.isEmpty
+                          ? const HollowEmptyState(
+                              title: 'This pack is empty',
+                              description: 'Upload into it, or right-click a '
+                                  'sticker to add it here.',
+                            )
+                          : const HollowEmptyState(title: 'No matches')
+                  : _grid(hollow, cells, removable: true)),
         ),
-        Padding(
-          padding: const EdgeInsets.all(HollowSpacing.sm),
-          // Both labels are Flexible: HollowButton drops its child into a
-          // mainAxisSize.min Row, so an unwrapped Text takes its natural width
-          // and overflows however narrow the button gets.
-          child: Row(
-            children: [
-              Expanded(
-                child: HollowButton.ghost(
-                  icon: const Icon(LucideIcons.imagePlus, size: 14),
-                  onPressed: _uploadOwnSticker,
-                  compact: true,
-                  expand: true,
-                  semanticLabel: filter == null || filter.isEmpty
-                      ? 'Upload a sticker'
-                      : 'Upload a sticker to $filter',
-                  child: Flexible(
-                    child: Text(
-                      filter == null || filter.isEmpty
-                          ? 'Upload'
-                          : 'Upload to “$filter”',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
+        PickerFooter(
+          label: named ? 'Upload to “$filter”' : 'Upload a sticker',
+          semanticLabel:
+              named ? 'Upload a sticker to $filter' : 'Upload a sticker',
+          busy: _uploading,
+          onPressed: () => _uploadOwnSticker(filter ?? ''),
+          actions: [
+            // A pack is shared as a file into THIS chat; only the picker knows
+            // which chat that is.
+            if (named && share != null && packHasStickers)
+              PickerFooterAction(
+                icon: LucideIcons.share2,
+                label: 'Share “$filter” to this chat',
+                onPressed: () => shareStickerPackToChat(context, filter, share),
               ),
-              const SizedBox(width: HollowSpacing.xs),
-              // Packs are shared as FILES, so "add a pack" is a file picker:
-              // there is nothing to browse.
-              Expanded(
-                child: HollowButton.ghost(
-                  icon: const Icon(LucideIcons.packagePlus, size: 14),
-                  onPressed: _importPack,
-                  compact: true,
-                  expand: true,
-                  semanticLabel: 'Add a sticker pack from a file',
-                  child: const Flexible(
-                    child: Text(
-                      'Add pack',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
+            if (manage != null)
+              pickerManageAction('Manage stickers',
+                  () => manage(ExpressionManageTarget.stickers)),
+          ],
         ),
       ],
     );
   }
 
-  String _packLabel(String? pack) => pack == null
-      ? 'All packs'
-      : pack.isEmpty
-          ? 'Ungrouped'
-          : pack;
-
-  /// "New pack" names a pack that does not exist yet: a pack is a COLUMN on
-  /// the sticker rows, so an empty one lives in [stickerPacksProvider] until a
-  /// sticker lands in it.
-  void _openPackPicker(List<String> packs, String? filter, Offset at) {
-    showGifMenu(
-      context,
-      at,
-      header: 'Sticker packs',
-      items: [
-        GifMenuItem(
-          icon: LucideIcons.layers,
-          label: 'All packs',
-          checked: filter == null,
-          onTap: () => setState(() => _packFilter = null),
-        ),
-        for (final p in packs)
-          GifMenuItem(
-            icon: LucideIcons.package,
-            label: _packLabel(p),
-            checked: filter == p,
-            onTap: () => setState(() => _packFilter = p),
-          ),
-        GifMenuItem(
-          icon: LucideIcons.plus,
-          label: 'New pack',
-          onTap: () {
-            _packNameController.text = '';
-            setState(() => _renamingPack = _kNewPackSentinel);
-          },
-        ),
-      ],
-    );
-  }
-
-  /// Inline pack name field, shared by create and rename.
-  ///
-  /// Renaming ONTO an existing pack MERGES into it, which is what Rust does
-  /// instead of failing a unique constraint. Creating refuses a duplicate
-  /// instead, since a silent merge loses the distinction the user was drawing.
-  Widget _packNameField(HollowTheme hollow) {
-    final creating = _renamingPack == _kNewPackSentinel;
-
+  /// The inline "New pack" field a sticker's "Add to pack" opens. Creating
+  /// refuses a name already in use (any case): silently merging into an
+  /// existing pack loses the distinction the person was drawing.
+  Widget _packNameField(HollowTheme hollow, List<String> packs) {
     Future<void> submit() async {
-      final from = _renamingPack;
-      final to = _packNameController.text.trim();
-      setState(() => _renamingPack = null);
-      if (from == null || to.isEmpty) return;
-
-      if (creating) {
-        final ok = ref.read(stickerPacksProvider.notifier).declare(to);
-        if (!mounted) return;
-        if (!ok) {
-          HollowToast.show(context, 'You already have a pack called “$to”',
-              type: HollowToastType.error);
-          return;
-        }
-        setState(() => _packFilter = to);
+      final name = _packNameController.text.trim();
+      final seed = _packSeed;
+      setState(() {
+        _creatingPack = false;
+        _packSeed = null;
+      });
+      if (name.isEmpty) return;
+      if (!createStickerPack(ref, name, existing: packs)) {
+        HollowToast.show(context, 'You already have a pack called “$name”',
+            type: HollowToastType.error);
         return;
       }
-
-      if (to == from) return;
-      try {
-        await stickers_api.renamePersonalStickerPack(from: from, to: to);
-        // Keep the declared list in step, or an emptied pack comes back under
-        // its OLD name on the next open.
-        ref.read(stickerPacksProvider.notifier).rename(from, to);
-        ref.invalidate(personalStickersProvider);
-        if (mounted && _packFilter == from) {
-          setState(() => _packFilter = to);
-        }
-      } catch (e) {
-        if (mounted) {
-          HollowToast.show(
-              context,
-              friendlyError(e,
-                  fallback: "Couldn't rename the pack. Try again."),
-              type: HollowToastType.error);
-        }
-      }
+      if (seed != null) await _addTo(seed, name);
+      if (mounted) setState(() => _packFilter = name);
     }
+
+    void cancel() => setState(() {
+          _creatingPack = false;
+          _packSeed = null;
+        });
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(
-          HollowSpacing.sm, HollowSpacing.xs, HollowSpacing.sm, 0),
+          HollowSpacing.sm, HollowSpacing.sm, HollowSpacing.sm, 0),
       child: Row(
         children: [
           Expanded(
             child: HollowTextField(
               controller: _packNameController,
-              hintText: creating ? 'New pack name' : 'Rename pack',
+              hintText: 'New pack name',
               isDense: true,
               autofocus: true,
               maxLength: ref.read(stickerLimitsProvider).labelChars,
@@ -882,187 +832,19 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
             ),
           ),
           const SizedBox(width: HollowSpacing.xs),
-          HollowPressable(
-            onTap: submit,
-            semanticLabel: 'Save pack name',
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
-            padding: const EdgeInsets.all(HollowSpacing.xs),
-            child: Icon(LucideIcons.check, size: 15, color: hollow.accentText),
+          HollowIconButton(
+            icon: LucideIcons.check,
+            label: 'Create pack',
+            onPressed: submit,
           ),
-          HollowPressable(
-            onTap: () => setState(() => _renamingPack = null),
-            semanticLabel: 'Cancel rename',
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
-            padding: const EdgeInsets.all(HollowSpacing.xs),
-            child: Icon(LucideIcons.x, size: 15, color: hollow.textSecondary),
+          HollowIconButton(
+            icon: LucideIcons.x,
+            label: 'Cancel',
+            onPressed: cancel,
           ),
         ],
       ),
     );
-  }
-
-  void _packMenu(String pack, Offset globalPosition) {
-    showGifMenu(
-      context,
-      globalPosition,
-      header: pack,
-      items: [
-        GifMenuItem(
-          icon: LucideIcons.pencil,
-          label: 'Rename pack',
-          onTap: () => setState(() {
-            _renamingPack = pack;
-            _packNameController.text = pack;
-          }),
-        ),
-        if (widget.onSharePack != null)
-          GifMenuItem(
-            icon: LucideIcons.send,
-            label: 'Share to this chat',
-            onTap: () => _sharePackToChat(pack),
-          ),
-        GifMenuItem(
-          icon: LucideIcons.download,
-          label: 'Save pack to file…',
-          onTap: () => _exportPack(pack),
-        ),
-        GifMenuItem(
-          icon: LucideIcons.trash2,
-          label: 'Delete pack',
-          danger: true,
-          onTap: () async {
-            // Forget the declared name FIRST: a pack with no rows has nothing
-            // for Rust to delete, and the name would resurrect the chip.
-            ref.read(stickerPacksProvider.notifier).forget(pack);
-            try {
-              await stickers_api.removePersonalStickerPack(pack: pack);
-              ref.invalidate(personalStickersProvider);
-              if (mounted && _packFilter == pack) {
-                setState(() => _packFilter = null);
-              }
-            } catch (_) {
-              if (mounted) {
-                HollowToast.show(context, 'Could not delete pack',
-                    type: HollowToastType.error);
-              }
-            }
-          },
-        ),
-      ],
-    );
-  }
-
-  /// Writes the pack to a temp `.hollow-pack` and drops it into the open
-  /// conversation. The intended way to hand somebody a pack; "Save to file" is
-  /// the escape hatch for anywhere else.
-  Future<void> _sharePackToChat(String pack) async {
-    final share = widget.onSharePack;
-    if (share == null) return;
-    try {
-      final tmp = await path_provider.getTemporaryDirectory();
-      final fileName = _packFileName(pack);
-      final path = '${tmp.path}/$fileName';
-      await stickers_api.exportPersonalStickerPack(
-          pack: pack, outputPath: path);
-      await share(path, fileName);
-    } catch (e) {
-      if (!mounted) return;
-      HollowToast.show(
-          context,
-          friendlyError(e,
-              fallback: "Couldn't share the pack. Try again."),
-          type: HollowToastType.error);
-    }
-  }
-
-  /// A pack name is free-form, so it is scrubbed before becoming a filename.
-  String _packFileName(String pack) {
-    final safe = pack.replaceAll(RegExp(r'[^A-Za-z0-9 _-]'), '_').trim();
-    return '${safe.isEmpty ? 'stickers' : safe}.$kStickerPackExtension';
-  }
-
-  /// Writes a pack out as a `.hollow-pack` file. There is deliberately no pack
-  /// LINK: Hollow hosts no bytes, and a live vault link would tell the author
-  /// who added them (see `api/stickers.rs`).
-  ///
-  /// Mobile takes the temp-file detour because `saveFile` REQUIRES `bytes:` on
-  /// Android and iOS and throws without it, while Rust writes to a path.
-  Future<void> _exportPack(String pack) async {
-    final fileName = _packFileName(pack);
-    final isMobile = Platform.isAndroid || Platform.isIOS;
-    try {
-      String outputPath;
-      if (isMobile) {
-        final tmp = await path_provider.getTemporaryDirectory();
-        outputPath = '${tmp.path}/$fileName';
-      } else {
-        final picked = await FilePicker.platform.saveFile(
-          dialogTitle: 'Share sticker pack',
-          fileName: fileName,
-        );
-        if (picked == null) return;
-        outputPath = picked;
-      }
-
-      await stickers_api.exportPersonalStickerPack(
-          pack: pack, outputPath: outputPath);
-
-      if (isMobile) {
-        final bytes = await File(outputPath).readAsBytes();
-        final saved = await FilePicker.platform.saveFile(
-          dialogTitle: 'Share sticker pack',
-          fileName: fileName,
-          bytes: bytes,
-        );
-        try {
-          await File(outputPath).delete();
-        } catch (_) {}
-        if (saved == null) return;
-      }
-
-      if (!mounted) return;
-      HollowToast.show(context, 'Pack saved. Send it like any other file',
-          type: HollowToastType.success);
-    } catch (e) {
-      if (!mounted) return;
-      HollowToast.show(
-          context,
-          friendlyError(e,
-              fallback: "Couldn't save the pack. Try again."),
-          type: HollowToastType.error);
-    }
-  }
-
-  /// Imports a `.hollow-pack` picked from disk. Rust re-hashes and re-decodes
-  /// every blob, so nothing the file claims is taken on trust.
-  Future<void> _importPack() async {
-    try {
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        // A pack IS a ZIP and often comes back renamed from a mail client, so
-        // both extensions open.
-        allowedExtensions: const [kStickerPackExtension, 'zip'],
-        dialogTitle: 'Add a sticker pack',
-      );
-      final path = result?.files.single.path;
-      if (path == null) return;
-      final imported = await stickers_api.importStickerPack(
-          path: path, intoPack: '');
-      ref.invalidate(personalStickersProvider);
-      if (!mounted) return;
-      setState(() => _packFilter = imported.pack);
-      HollowToast.show(context, _importSummary(imported),
-          type: imported.added > 0
-              ? HollowToastType.success
-              : HollowToastType.info);
-    } catch (e) {
-      if (!mounted) return;
-      HollowToast.show(
-          context,
-          friendlyError(e,
-              fallback: "Couldn't add that pack. Try again."),
-          type: HollowToastType.error);
-    }
   }
 
   Widget _recentTab(HollowTheme hollow) {
@@ -1229,7 +1011,10 @@ class _StickerPickerBodyState extends ConsumerState<StickerPickerBody> {
           label: 'New pack…',
           onTap: () {
             _packNameController.text = '';
-            setState(() => _renamingPack = _kNewPackSentinel);
+            setState(() {
+              _creatingPack = true;
+              _packSeed = row;
+            });
           },
         ),
       ],
@@ -1486,6 +1271,116 @@ class _StickerCellState extends ConsumerState<_StickerCell> {
       decoration: BoxDecoration(
         color: hollow.elevated,
         borderRadius: BorderRadius.circular(hollow.radiusMd),
+      ),
+    );
+  }
+}
+
+/// The Mine tab's pack strip (Rong's carousel, #192): All packs, Ungrouped
+/// while it holds stickers, then one tile per pack showing its first sticker,
+/// in the person's order. It scrolls sideways past the panel.
+class _PackStrip extends StatelessWidget {
+  final List<String> packs;
+
+  /// null = All packs.
+  final String? selected;
+  final Map<String, stickers_api.PersonalSticker?> covers;
+  final ValueChanged<String?> onSelect;
+
+  const _PackStrip({
+    required this.packs,
+    required this.selected,
+    required this.covers,
+    required this.onSelect,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final touch = HollowChip.onTouchPlatform;
+    final side = touch ? 44.0 : 36.0;
+    return SizedBox(
+      height: side + HollowSpacing.sm * 2,
+      child: EdgeScrollRow(
+        semanticLabel: 'Sticker packs',
+        padding: const EdgeInsets.symmetric(
+            horizontal: HollowSpacing.sm, vertical: HollowSpacing.sm),
+        children: [
+          _PackTile(
+            side: side,
+            label: 'All packs',
+            icon: LucideIcons.layoutGrid,
+            selected: selected == null,
+            onTap: () => onSelect(null),
+          ),
+          for (final p in packs) ...[
+            const SizedBox(width: HollowSpacing.xs),
+            _PackTile(
+              side: side,
+              label: p.isEmpty ? 'Ungrouped' : p,
+              icon: p.isEmpty ? LucideIcons.inbox : LucideIcons.package,
+              cover: p.isEmpty ? null : covers[p],
+              selected: selected == p,
+              onTap: () => onSelect(p),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _PackTile extends StatelessWidget {
+  final double side;
+  final String label;
+  final IconData icon;
+  final stickers_api.PersonalSticker? cover;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _PackTile({
+    required this.side,
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+    this.cover,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final hollow = HollowTheme.of(context);
+    final inner = side - HollowSpacing.sm;
+    final art = cover;
+    return HollowTooltip(
+      message: label,
+      child: Semantics(
+        selected: selected,
+        child: HollowPressable(
+          onTap: onTap,
+          semanticLabel: cover == null && icon == LucideIcons.layoutGrid
+              ? label
+              : 'Sticker pack $label',
+          borderRadius: BorderRadius.circular(hollow.radiusMd),
+          backgroundColor: selected ? hollow.accentMuted : null,
+          hoverColor: hollow.hover,
+          padding: const EdgeInsets.all(HollowSpacing.xs),
+          child: SizedBox(
+            width: inner,
+            height: inner,
+            child: art != null
+                ? ChatAssetImage(
+                    kind: 's',
+                    hash: art.hash,
+                    aspect: art.w / art.h,
+                    width: inner,
+                    height: inner,
+                  )
+                : Icon(icon,
+                    size: side > 40 ? 20 : 16,
+                    color:
+                        selected ? hollow.accentText : hollow.textSecondary),
+          ),
+        ),
       ),
     );
   }

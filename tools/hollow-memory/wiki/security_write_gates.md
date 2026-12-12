@@ -224,8 +224,10 @@ Listed so a future sweep does not have to re-derive that they are safe:
 `set_peer_verified` / `remove_peer_verified` (`api/verification.rs`, user
 action), `add_personal_emote` / `remove_personal_emote` (`api/emotes.rs`),
 `add_personal_sticker` / `remove_personal_sticker` /
-`remove_personal_sticker_pack` / `rename_personal_sticker_pack`
-(`api/stickers.rs`, user action on a local-only vault),
+`remove_personal_sticker_pack` / `rename_personal_sticker_pack` /
+`reorder_personal_sticker_pack` (`api/stickers.rs`, user action on a local-only
+vault), the own-GIF list (`api/own_gifs.rs`: add, rename, remove, reorder; the
+picked-file and keep-from-a-message gates are §98),
 `upsert_conference` / `delete_conference` (`api/conference.rs`),
 `set_olm_key_pin` (`security_alerts`, local bookkeeping), `mark_file_complete` /
 `mark_chunk_received` (local download path), `prune_*` (local retention),
@@ -1876,3 +1878,26 @@ A post minted on 0.15 carries an m1 id (`node/mid_commit.rs`): `m1` + hex(12-byt
 | Cut-over (0.14-interop) | `mid_commit::live_legacy_held_back` at C1, D1, D2 sentinel, C2, D3 + push sentinel; `legacy_014::legacy_mid_live_ok` | True today. Once `legacy_014.rs` is deleted, a LIVE frame brings no NEW row under a legacy id (changes to held legacy rows still land); C1 and D1 queue a catch-up of the scope (`queue_catch_up`, one per scope a minute; a due ask that cannot start yet retries in 2 s), so the post lands as backfill. Backfill keeps taking legacy ids forever (R1). |
 | Mint FFIs | `api::network::mint_dm_message_id`, `mint_channel_message_id` (`frb(sync)`) | Local only: mint for our cached master and the caller's context; Err while the node is down. Dart's `generateMessageId` is gone; every send site mints through `NetworkService`. Dart's channel list dedups by id alone. |
 
+## 98. Own GIFs, picked stickers and emotes, and keeping a GIF or sticker from a message (track a18-packs, 0.15.1)
+
+GIFs you upload or keep from a chat (`personal_gifs`, 100 per device, local only, pinned in
+`referenced_asset_hashes`) travel exactly like a picked KLIPY GIF: an animated WebP on the
+rail at kind `gif`, sent as `[a:g:hash:w:h]`. No new wire message, `AssetKind`, token or
+ingest path: receivers pull it through the requested-only rail of §2 (recorded kind, 2 MB
+cap, hash check). No peer frame reaches any write below; each is the person's own action.
+
+| Write | Where | Gate |
+|---|---|---|
+| An uploaded own GIF (`save_asset_blob` kind `gif` + a `personal_gifs` row) | `api::own_gifs::process_and_store_own_gif(path)` | A picked file may be one someone sent, so it is stranger bytes. `node::upload_gate`: the count cap BEFORE reading; `read_source` refuses a file over 25 MB from its metadata before reading and reads at most one byte past the cap; `judge_source` takes the header ceiling (`validate_remote_image_header`: format allowlist, 4096 per side) and then the full pure-Rust check (`image_gate::check_bounded` under `Budget::UPLOAD`: 300 frames, 4096 per side, 30 s) BEFORE `process_gif_for_send`, so libwebp is never the first parser of a picked animated WebP; a still (fewer than 2 frames) is refused; frames times held pixels over 40 million (`MAX_OUTPUT_PIXELS`) is refused before the transcode (300 frames of 480 x 480 peaked at 590 MB, at the budget edge 313 MB). Held pixels = the output size for a GIF or animated WebP (shrunk as each frame decodes), the SOURCE size for an APNG (the shared decoder hands back whole frames, up to its 384 MB; `UploadKind::holds_source_frames`), so 46 frames of 1080p APNG are refused. Only the re-encoded WebP is stored; a hash already held as another kind is refused, never relabelled. |
+| A picked sticker (`save_asset_blob` kind `sticker`) | `api::stickers::process_and_store_sticker_file(path)` (the pickers), `process_and_store_sticker(bytes)` (kept, gated the same) | The same `upload_gate` chain at sticker bounds (stills allowed). |
+| A picked emote (`save_emote_blob`, kind `emote`) | `api::emotes::process_and_store_emote_file(path)` (Upload emote in the picker, Settings > Emotes, server emotes), `process_and_store_emote(bytes)` (the FFZ fetch, gated the same) | The same `upload_gate` chain at emote bounds (stills allowed, output 64 px); the emote path decodes a GIF whole too, so a GIF or APNG counts at its source size. Dart picks by PATH and shows a spinner until the converted emote is back: it never decodes the picked file itself. Avatars, banners and frames are NOT on this gate (they keep `load_bounded` and the frame ladder). |
+| Keeping a GIF from a message (a `personal_gifs` row, no bytes) | `api::own_gifs::save_gif_from_message(hash)` | Refused unless a blob is already stored under the hash AS kind `gif` (pulled under the GIF cap) and `image_gate::is_refused` does not hold it; size read from the stored WebP header, never from the message token. |
+| Keeping a sticker from a message (a `personal_stickers` row in Ungrouped) | `api::stickers::save_sticker_from_message(hash, pack)` | The same with kind `sticker`, so a 2 MB GIF blob never becomes a "sticker" receivers refuse at 512 KB. |
+| Any new sticker in the vault | `api::stickers::add_personal_sticker` | A hash enters the vault only as a `sticker`-kind blob; one already in it may join another pack. |
+| Sticker order, pack order | `reorder_personal_sticker_pack` (one transaction), the `sticker_pack_order` setting (Dart) | Local only. `position` is an additive column; older rows read 0 and keep their upload order. Export writes `items[]` in this order and import keeps the manifest's order (the signature already covers the order). A rename onto an existing pack (one transaction) keeps the target's row of a shared sticker and puts the moved rows after the target's own, in their order. |
+| Removing stickers from a pack | `remove_from_personal_sticker_pack(pack, hashes)` (one transaction) | Local only, never destroys artwork unasked: out of a named pack a sticker no other pack holds moves to the end of Ungrouped (refused whole if Ungrouped would pass 120); out of Ungrouped it leaves, and Dart confirms first with a count (`stickersLeavingWith`). Deleting a pack or Delete everywhere confirms with what leaves. Keeping a sticker you already keep writes nothing and names its pack. |
+
+Tests: `api::own_gifs::tests::*`, `node::upload_gate::tests::*` (`a_long_1080p_apng_is_refused_before_the_transcode`, `a_source_decoded_whole_counts_at_its_own_size`), the a18 blocks of
+`api::stickers::tests` and `api::emotes::tests`, `own_gifs_are_pinned_against_asset_eviction`; requirement R-AR-15.
+Residual: `Budget::UPLOAD.max_anim_pixels` (1 Gi canvas pixels) bounds the check's own work by
+time and frames, not the transcoder's; the transcoder is bounded by `MAX_OUTPUT_PIXELS`.

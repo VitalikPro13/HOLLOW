@@ -37,6 +37,8 @@ void showMobileMessageActions({
   /// `fileBarAction()` as the sheet opens.
   FileBarAction fileAction = FileBarAction.download,
   VoidCallback? onStopWaiting,
+  /// "Save to my GIFs" / "Save to my stickers" for a GIF or sticker message.
+  ({String label, VoidCallback onTap})? saveAsset,
 }) {
   showHollowSheet(
     context: context,
@@ -61,6 +63,7 @@ void showMobileMessageActions({
       serverId: serverId,
       fileAction: fileAction,
       onStopWaiting: onStopWaiting,
+      saveAsset: saveAsset,
     ),
   );
 }
@@ -85,6 +88,7 @@ class _MessageActionsSheet extends StatefulWidget {
   final String? serverId;
   final FileBarAction fileAction;
   final VoidCallback? onStopWaiting;
+  final ({String label, VoidCallback onTap})? saveAsset;
 
   const _MessageActionsSheet({
     required this.messageText,
@@ -104,6 +108,7 @@ class _MessageActionsSheet extends StatefulWidget {
     this.serverId,
     this.fileAction = FileBarAction.download,
     this.onStopWaiting,
+    this.saveAsset,
   });
 
   @override
@@ -201,6 +206,12 @@ class _MessageActionsSheetState extends State<_MessageActionsSheet> {
             onTap: () => run(widget.onCopy!),
           ),
         ?fileRow,
+        if (widget.saveAsset case final save?)
+          _ActionRow(
+            icon: LucideIcons.bookmarkPlus,
+            label: save.label,
+            onTap: () => run(save.onTap),
+          ),
         if (widget.onPin != null)
           _ActionRow(
             icon: widget.isPinned ? LucideIcons.pinOff : LucideIcons.pin,

@@ -1656,6 +1656,12 @@ fn referenced_asset_hashes(ms: &crate::storage::MessageStore) -> std::collection
             keep.insert(row.hash);
         }
     }
+    // Own GIFs: an upload has no other holder until someone it was sent to pulls it.
+    if let Ok(gifs) = ms.list_personal_gifs() {
+        for row in gifs {
+            keep.insert(row.hash);
+        }
+    }
     if let Ok(servers) = ms.load_all_servers() {
         for (_, state_json) in servers {
             let Ok(state) =
@@ -3411,6 +3417,32 @@ mod tests {
     fn with_store<T>(body: impl FnOnce(&crate::storage::MessageStore) -> T) -> T {
         let guard = get_store().lock().unwrap_or_else(|e| e.into_inner());
         body(guard.as_ref().expect("store installed"))
+    }
+
+    /// An own GIF has no other holder until someone it was sent to pulls it, so the
+    /// asset evictor keeps it.
+    #[test]
+    fn own_gifs_are_pinned_against_asset_eviction() {
+        let _lock = fresh_store();
+        let own = "cc".repeat(32);
+        let cached = "dd".repeat(32);
+        with_store(|ms| {
+            ms.save_asset_blob(&own, &vec![7u8; 4096], true, "gif").unwrap();
+            ms.save_asset_blob(&cached, &vec![9u8; 4096], true, "gif").unwrap();
+            ms.add_personal_gif(&crate::storage::PersonalGifRow {
+                hash: own.clone(),
+                name: "wave".into(),
+                w: 8,
+                h: 8,
+                source: "upload".into(),
+            })
+            .unwrap();
+        });
+        assert_eq!(clear_unreferenced_asset_blobs().expect("clear"), 4096);
+        with_store(|ms| {
+            assert!(ms.has_emote_blob(&own).unwrap(), "an own GIF must survive eviction");
+            assert!(!ms.has_emote_blob(&cached).unwrap());
+        });
     }
 
     /// Art bought from the artist shop is PINNED against the asset evictor: everything

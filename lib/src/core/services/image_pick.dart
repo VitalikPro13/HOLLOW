@@ -1,21 +1,22 @@
-import 'dart:io' show File, Platform, Process, ProcessResult;
-import 'dart:typed_data';
+import 'dart:io' show Platform, Process, ProcessResult;
 
 import 'package:file_picker/file_picker.dart';
 
 import '../../rust/api/network.dart' as network_api;
 
-/// Test-only seam: the UI probe arms this to answer the NEXT pick, because a
+/// Test-only seam: a widget test arms this to answer the NEXT pick, because a
 /// native picker is an OS modal no widget test can open or dismiss. Consumed
-/// once, so an armed pick never leaks into a later one.
-Future<Uint8List?> Function()? debugArmedImagePick;
+/// once, so an armed pick never leaks into a later one. (The fleet probe arms
+/// `FilePicker.platform` instead.)
+Future<String?> Function()? debugArmedImagePick;
 
-/// Picks one image and returns its bytes. Null means the user cancelled.
+/// Picks one image and returns its PATH, for Rust to read under its own size
+/// cap: Dart never holds a picked file's bytes. Null means the user cancelled.
 ///
 /// Linux sessions without an xdg-desktop-portal backend make file_picker throw,
 /// and that throw used to reach the zone handler with nothing on screen, so a
 /// command-line dialog stands in there.
-Future<Uint8List?> pickImageBytes({required List<String> extensions}) async {
+Future<String?> pickImagePath({required List<String> extensions}) async {
   final armed = debugArmedImagePick;
   if (armed != null) {
     debugArmedImagePick = null;
@@ -26,24 +27,15 @@ Future<Uint8List?> pickImageBytes({required List<String> extensions}) async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: extensions,
-      withData: true,
     );
     if (result == null || result.files.isEmpty) return null;
-    final picked = result.files.first;
-    // Some backends ignore withData and hand back only a path.
-    final bytes = picked.bytes;
-    if (bytes != null) return bytes;
-    final path = picked.path;
-    if (path == null) return null;
-    return await File(path).readAsBytes();
+    return result.files.first.path;
   } catch (e) {
     _log('[HOLLOW-PICK] native picker failed: $e');
     if (!Platform.isLinux) rethrow;
     final fallback = await _pickViaCommandLine(extensions);
     if (!fallback.ran) rethrow;
-    final path = fallback.path;
-    if (path == null) return null;
-    return await File(path).readAsBytes();
+    return fallback.path;
   }
 }
 

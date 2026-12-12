@@ -1178,10 +1178,10 @@ class ProbeRunner {
     if (path.isEmpty) throw _ProbeFailure('arm_image_pick needs a "path"');
     final file = File(path);
     if (!file.existsSync()) throw _ProbeFailure('no file at "$path"');
-    final bytes = await file.readAsBytes();
-    debugArmedImagePick = () async => bytes;
+    // Rust reads it by path, under its own size cap.
+    debugArmedImagePick = () async => path;
     final name = path.split(RegExp(r'[\\/]')).last;
-    return 'armed $name (${bytes.length} bytes)';
+    return 'armed $name (${file.lengthSync()} bytes)';
   }
 
   /// Answers the NEXT file pick or save with `path`: Welcome's backup restore

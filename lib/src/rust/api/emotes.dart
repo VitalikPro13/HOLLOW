@@ -6,17 +6,23 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ffz_query`, `normalize_name`, `parse_ffz_rows`, `request_asset_kind`, `sync_personal_emotes_to_siblings`
+// These functions are ignored because they are not marked as `pub`: `ffz_query`, `normalize_name`, `parse_ffz_rows`, `request_asset_kind`, `store_emote_source`, `sync_personal_emotes_to_siblings`
 
 /// Wire token for an emote, as inserted into message text / reactions.
 String emoteToken({required String name, required String hash}) =>
     RustLib.instance.api.crateApiEmotesEmoteToken(name: name, hash: hash);
 
-/// Process a user-picked image (PNG/JPG/WebP/GIF) into an emote blob and
-/// cache it locally. Caller then registers it via [add_personal_emote] or
-/// [add_server_emote].
+/// Process image bytes (PNG/JPG/WebP/GIF) into an emote blob and cache it locally.
+/// Caller then registers it via [add_personal_emote] or [add_server_emote].
+///
+/// The bytes pass the upload gates first (size, header, the pure-Rust decode), so the
+/// transcoder's own decoders never parse a file nobody checked.
 Future<ProcessedEmote> processAndStoreEmote({required List<int> rawBytes}) =>
     RustLib.instance.api.crateApiEmotesProcessAndStoreEmote(rawBytes: rawBytes);
+
+/// [process_and_store_emote] for a picked file, refused by its size before it is read.
+Future<ProcessedEmote> processAndStoreEmoteFile({required String path}) =>
+    RustLib.instance.api.crateApiEmotesProcessAndStoreEmoteFile(path: path);
 
 /// Cached rail bytes for a hash: None = not cached yet (trigger [request_emotes] and
 /// re-read on `EmoteAssetsReceived`); empty = refused by the image check, so show the

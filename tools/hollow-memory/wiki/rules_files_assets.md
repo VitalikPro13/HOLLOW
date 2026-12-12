@@ -238,6 +238,18 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   ids are BARE. **ONE block asset per message**, gated at send (`exceedsAssetLimit`),
   never on receive. Pack import re-hashes, never re-encodes. `project_stickers_phase5`,
   `feedback_antialiased_seam_bleed`.
+- A file picked to become a sticker, an own GIF or an emote is stranger bytes (a18-packs):
+  handed to Rust by PATH (never `withData`, never decoded in Dart), refused over 25 MB before
+  it is read, header-checked, then decoded whole by the pure-Rust check under `Budget::UPLOAD`
+  (300 frames, 40 M pixels for the transcode, counted at the SOURCE size where the transcoder
+  holds whole frames: APNG, and GIF on the emote path) BEFORE any transcoder decoder
+  (`node/upload_gate.rs`). Avatars, banners and frames are not on this gate. Removing a
+  sticker from a named pack never deletes it (no other pack = Ungrouped); only Ungrouped,
+  Delete everywhere and Delete pack take artwork, each after a confirm with a count. Keeping one from a
+  message moves no bytes: only a blob already stored AS that kind. Own GIFs ride
+  `[a:g:hash:w:h]`, NEVER a new token or `AssetKind` (0.15.0 would show raw text). Pack
+  management lives on Settings > Stickers, GIFs & emotes; the picker keeps pick, upload, share
+  to this chat and Manage. Wiki `emotes` "Pack management and own GIFs", `security_write_gates` §98.
 - Shop UI ONLY behind `shopAvailableProvider` (the store verdict, always on elsewhere
   since 0.12). CLI for packs: `rust/hollow_art`. `project_shop_app_client`.
 - The item dialog mirrors the website's item sheet (same content, same order; change both).

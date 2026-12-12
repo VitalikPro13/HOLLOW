@@ -311,6 +311,18 @@ pub(crate) struct HeldRefWrite<'a> {
     pub over: Option<&'a str>,
 }
 
+/// One own GIF: a rail blob of kind `gif` this device keeps for sending.
+#[derive(Clone, Debug)]
+pub(crate) struct PersonalGifRow {
+    pub hash: String,
+    /// A private label; no message carries it.
+    pub name: String,
+    pub w: u32,
+    pub h: u32,
+    /// `"upload"` | `"saved"`.
+    pub source: String,
+}
+
 /// One sticker of the user's personal vault. `pack` is a free-form group name (`""`
 /// = ungrouped) and `(pack, hash)` is the row identity, not the name.
 #[derive(Clone, Debug)]
@@ -2080,6 +2092,19 @@ impl MessageStore {
                 added_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (pack, hash)
             )"),
+            // Own GIFs (uploads and GIFs saved from a chat), local only like the sticker
+            // vault. Bytes live in emote_blobs under kind='gif'; `name` is a private label
+            // no message carries.
+            ("personal_gifs table",
+             "CREATE TABLE IF NOT EXISTS personal_gifs (
+                hash     TEXT PRIMARY KEY,
+                name     TEXT NOT NULL DEFAULT '',
+                w        INTEGER NOT NULL DEFAULT 0,
+                h        INTEGER NOT NULL DEFAULT 0,
+                source   TEXT NOT NULL DEFAULT '',
+                added_at INTEGER NOT NULL DEFAULT 0,
+                position INTEGER NOT NULL DEFAULT 0
+            )"),
             // MLS identity (singleton row, id=1).
             ("mls_identity table",
              "CREATE TABLE IF NOT EXISTS mls_identity (
@@ -2396,6 +2421,9 @@ impl MessageStore {
         // Asset rail: emote_blobs generalizes to every content-addressed kind. The kind
         // is LOCAL bookkeeping for caps and eviction and never rides the wire.
         migrate(conn, "ALTER TABLE emote_blobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'emote';");
+        // A sticker's place in its pack. Rows from before it all read 0 and keep their
+        // upload order through `added_at`.
+        migrate(conn, "ALTER TABLE personal_stickers ADD COLUMN position INTEGER NOT NULL DEFAULT 0;");
 
         // Stream overlay images (#97) live apart from the asset rail, so an overlay
         // write never claims a hash the rail serves and the rail never sees one.
@@ -10014,8 +10042,10 @@ impl MessageStore {
         self.conn
             .execute(
                 "INSERT INTO personal_stickers
-                     (pack, hash, name, animated, w, h, source, added_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     (pack, hash, name, animated, w, h, source, added_at, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                     (SELECT COALESCE(MAX(position), -1) + 1
+                        FROM personal_stickers WHERE pack = ?1))
                  ON CONFLICT(pack, hash) DO UPDATE SET
                      name = excluded.name, animated = excluded.animated,
                      w = excluded.w, h = excluded.h, source = excluded.source",
@@ -10057,15 +10087,96 @@ impl MessageStore {
     }
 
     /// Move every sticker of `from` into `to`. Rows already in `to` with the same hash
-    /// win, so a rename onto an existing pack merges instead of failing.
+    /// win, so a rename onto an existing pack merges instead of failing; the moved rows
+    /// keep their order after the ones `to` already held.
     pub fn rename_personal_sticker_pack(&self, from: &str, to: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE OR REPLACE personal_stickers SET pack = ?2 WHERE pack = ?1",
-                params![from, to],
+        let failed = |e: rusqlite::Error| format!("Failed to rename sticker pack: {e}");
+        let tx = self.conn.unchecked_transaction().map_err(failed)?;
+        tx.execute(
+            "DELETE FROM personal_stickers WHERE pack = ?1
+               AND hash IN (SELECT hash FROM personal_stickers WHERE pack = ?2)",
+            params![from, to],
+        )
+        .map_err(failed)?;
+        let offset: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM personal_stickers WHERE pack = ?1",
+                params![to],
+                |row| row.get(0),
             )
-            .map_err(|e| format!("Failed to rename sticker pack: {e}"))?;
-        Ok(())
+            .map_err(failed)?;
+        tx.execute(
+            "UPDATE personal_stickers SET pack = ?2, position = position + ?3 WHERE pack = ?1",
+            params![from, to, offset],
+        )
+        .map_err(failed)?;
+        tx.commit().map_err(failed)
+    }
+
+    /// Takes `hashes` out of `pack` in one transaction. A sticker no other pack holds
+    /// moves to the end of Ungrouped (`""`) when `pack` is named, and is deleted when
+    /// `pack` IS Ungrouped. Refused whole, nothing written, when the moves would put
+    /// Ungrouped past `ungrouped_cap`. Answers how many moved.
+    pub fn remove_from_personal_sticker_pack(
+        &self,
+        pack: &str,
+        hashes: &[String],
+        ungrouped_cap: usize,
+    ) -> Result<u32, String> {
+        let failed = |e: rusqlite::Error| format!("Failed to remove stickers: {e}");
+        let tx = self.conn.unchecked_transaction().map_err(failed)?;
+        let mut drop = Vec::new();
+        let mut keep = Vec::new();
+        for hash in hashes {
+            if drop.contains(hash) || keep.contains(hash) {
+                continue;
+            }
+            let (here, elsewhere): (i64, i64) = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(pack = ?1), 0), COALESCE(SUM(pack != ?1), 0)
+                       FROM personal_stickers WHERE hash = ?2",
+                    params![pack, hash],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(failed)?;
+            if here == 0 {
+                continue;
+            }
+            if elsewhere > 0 || pack.is_empty() {
+                drop.push(hash.clone());
+            } else {
+                keep.push(hash.clone());
+            }
+        }
+        if !keep.is_empty() {
+            let ungrouped: i64 = tx
+                .query_row("SELECT COUNT(*) FROM personal_stickers WHERE pack = ''", [], |row| row.get(0))
+                .map_err(failed)?;
+            if ungrouped.max(0) as usize + keep.len() > ungrouped_cap {
+                return Err(format!(
+                    "Ungrouped is full ({ungrouped_cap} stickers). Move some of them into a pack first."
+                ));
+            }
+        }
+        for hash in &drop {
+            tx.execute(
+                "DELETE FROM personal_stickers WHERE pack = ?1 AND hash = ?2",
+                params![pack, hash],
+            )
+            .map_err(failed)?;
+        }
+        for hash in &keep {
+            tx.execute(
+                "UPDATE personal_stickers SET pack = '',
+                     position = (SELECT COALESCE(MAX(position), -1) + 1
+                                   FROM personal_stickers WHERE pack = '')
+                   WHERE pack = ?1 AND hash = ?2",
+                params![pack, hash],
+            )
+            .map_err(failed)?;
+        }
+        tx.commit().map_err(failed)?;
+        Ok(keep.len() as u32)
     }
 
     /// The whole vault, pack-major and oldest-first inside each pack: upload order IS
@@ -10075,7 +10186,7 @@ impl MessageStore {
             .conn
             .prepare(
                 "SELECT pack, hash, name, animated, w, h, source, added_at
-                 FROM personal_stickers ORDER BY pack ASC, added_at ASC",
+                 FROM personal_stickers ORDER BY pack ASC, position ASC, added_at ASC",
             )
             .map_err(|e| format!("Failed to prepare sticker query: {e}"))?;
         let rows = stmt
@@ -10095,6 +10206,40 @@ impl MessageStore {
         collect_rows(rows, "sticker")
     }
 
+    /// Puts `hashes` first in `pack`, in that order; rows it does not name keep their
+    /// order after them. One transaction, so a crash never leaves half an order.
+    pub fn reorder_personal_sticker_pack(&self, pack: &str, hashes: &[String]) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("Failed to start reorder: {e}"))?;
+        let rest: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT hash FROM personal_stickers WHERE pack = ?1
+                     ORDER BY position ASC, added_at ASC",
+                )
+                .map_err(|e| format!("Failed to read pack order: {e}"))?;
+            let rows = stmt
+                .query_map(params![pack], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("Failed to read pack order: {e}"))?;
+            collect_rows(rows, "sticker")?
+        };
+        let named: std::collections::HashSet<&String> = hashes.iter().collect();
+        let order = hashes
+            .iter()
+            .filter(|h| rest.contains(h))
+            .chain(rest.iter().filter(|h| !named.contains(h)));
+        for (i, hash) in order.enumerate() {
+            tx.execute(
+                "UPDATE personal_stickers SET position = ?3 WHERE pack = ?1 AND hash = ?2",
+                params![pack, hash, i as i64],
+            )
+            .map_err(|e| format!("Failed to reorder stickers: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("Failed to save sticker order: {e}"))
+    }
+
     /// Row count, for the authoring-side vault cap.
     pub fn personal_sticker_count(&self) -> Result<u32, String> {
         self.conn
@@ -10102,6 +10247,96 @@ impl MessageStore {
                 Ok(row.get::<_, i64>(0)?.max(0) as u32)
             })
             .map_err(|e| format!("Failed to count stickers: {e}"))
+    }
+
+    // ── Own GIFs ──────────────────────────────────────────────────
+
+    /// Adds an own GIF first in the list, or renames it when it is already there.
+    pub fn add_personal_gif(&self, row: &PersonalGifRow) -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.conn
+            .execute(
+                "INSERT INTO personal_gifs (hash, name, w, h, source, added_at, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                     (SELECT COALESCE(MIN(position), 1) - 1 FROM personal_gifs))
+                 ON CONFLICT(hash) DO NOTHING",
+                params![row.hash, row.name, row.w as i64, row.h as i64, row.source, now],
+            )
+            .map_err(|e| format!("Failed to add GIF: {e}"))?;
+        Ok(())
+    }
+
+    pub fn rename_personal_gif(&self, hash: &str, name: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE personal_gifs SET name = ?2 WHERE hash = ?1",
+                params![hash, name],
+            )
+            .map_err(|e| format!("Failed to rename GIF: {e}"))?;
+        Ok(())
+    }
+
+    pub fn remove_personal_gif(&self, hash: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM personal_gifs WHERE hash = ?1", params![hash])
+            .map_err(|e| format!("Failed to remove GIF: {e}"))?;
+        Ok(())
+    }
+
+    /// Own GIFs in the order the person set, newest upload first by default.
+    pub fn list_personal_gifs(&self) -> Result<Vec<PersonalGifRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT hash, name, w, h, source FROM personal_gifs
+                 ORDER BY position ASC, added_at DESC",
+            )
+            .map_err(|e| format!("Failed to prepare GIF query: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PersonalGifRow {
+                    hash: row.get::<_, String>(0)?,
+                    name: row.get::<_, String>(1)?,
+                    w: row.get::<_, i64>(2)?.max(0) as u32,
+                    h: row.get::<_, i64>(3)?.max(0) as u32,
+                    source: row.get::<_, String>(4)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query GIFs: {e}"))?;
+        collect_rows(rows, "GIF")
+    }
+
+    pub fn personal_gif_count(&self) -> Result<u32, String> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM personal_gifs", [], |row| {
+                Ok(row.get::<_, i64>(0)?.max(0) as u32)
+            })
+            .map_err(|e| format!("Failed to count GIFs: {e}"))
+    }
+
+    /// Puts `hashes` first, in that order; GIFs it does not name keep their order after.
+    pub fn reorder_personal_gifs(&self, hashes: &[String]) -> Result<(), String> {
+        let current: Vec<String> = self.list_personal_gifs()?.into_iter().map(|r| r.hash).collect();
+        let named: std::collections::HashSet<&String> = hashes.iter().collect();
+        let order = hashes
+            .iter()
+            .filter(|h| current.contains(h))
+            .chain(current.iter().filter(|h| !named.contains(h)));
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("Failed to start reorder: {e}"))?;
+        for (i, hash) in order.enumerate() {
+            tx.execute(
+                "UPDATE personal_gifs SET position = ?2 WHERE hash = ?1",
+                params![hash, i as i64],
+            )
+            .map_err(|e| format!("Failed to reorder GIFs: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("Failed to save GIF order: {e}"))
     }
 
     // ── App Settings ──────────────────────────────────────────────

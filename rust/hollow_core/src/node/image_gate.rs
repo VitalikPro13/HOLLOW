@@ -80,6 +80,12 @@ fn run_marked(bytes: &[u8], slot_wait: Duration, started: impl FnOnce()) -> Outc
     run_on_thread(bytes, Budget::PEER, slot_wait, JOIN_SLACK, image_check::check_with, started)
 }
 
+/// The check under [budget] on its own thread and slot, keeping no verdict: for a file
+/// the person picked, judged before any other decoder parses it.
+pub(crate) fn check_bounded(bytes: &[u8], budget: Budget) -> Outcome {
+    run_on_thread(bytes, budget, SLOT_WAIT, JOIN_SLACK, image_check::check_with, || {})
+}
+
 #[cfg(test)]
 fn run_bounded_with(bytes: &[u8], budget: Budget) -> Outcome {
     run_on_thread(bytes, budget, SLOT_WAIT, JOIN_SLACK, image_check::check_with, || {})

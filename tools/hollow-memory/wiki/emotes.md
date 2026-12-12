@@ -110,7 +110,8 @@ The in-app picker over the GIF proxy. **STATUS: complete.** The "searches never 
 - **Transcode `image_convert::process_gif_for_send`**: NO animated-WebP passthrough (full.php prefers hd webp — oversized; re-encode IS sanitization). GIF via GifDecoder, animated WebP via `webp_animation::Decoder` (first use); frames resized during decode (MAX_FRAMES 300); quality→dimension ladder (480/Q80 → 480/Q65 → 400/Q55 → 320/Q45) until ≤2MB (== `AssetKind::Gif.recv_cap()`).
 - **Composer**: `EmoteComposerController` gained a parallel `ComposerAsset` map — `placeholderForAsset(kind,hash,w,h)`, `displayTextFor` maps `[a:...]` tokens, `expandedText()` emits them, buildTextSpan renders inline ChatAssetImage (36px). 1 PUA ↔ 1 WidgetSpan holds for assets.
 - **UI `ui/chat/gif_picker.dart`**: `showGifPicker` overlay (emoji-picker shell clone, teardown guard) + reusable `GifPickerBody`. Browse tabs = **Popular (default) / Favourites / Recent**, ALWAYS rendered; typing overrides the tab and simply DESELECTS all three (a row that vanishes as you type shifts the grid and hides where you came from). Tapping a tab while searching clears the field — including the already-active tab, so `_selectTab` must not early-return on `_tab == tab` while `_search` is non-empty; the clear fires the controller listener, which runs the query, so `_selectTab` must NOT also call `_runQuery` (two requests, one superseded). `_networkView` = search non-empty OR Popular; `_runQuery()` bumps the seq UNCONDITIONALLY so a Popular reply still in flight can never land on a library tab. Boot prefetch (hollow_shell, +5s) + `GifCatalog.peek()` sync warm-read = zero-spinner open. Search debounced 250ms with the seq re-checked BEFORE issuing (a stale query must never hit the proxy valve). Manual 2-col masonry from item w/h (aspect clamped 0.6..2.5); stills viewport-gated (±1 screen); **animation AUTOPLAYS on every platform** (2026-07-29 — hover-to-play felt bland), behind `gifAutoplayProvider` (ON by default, persisted, toggle in the GIF Search card): `wantsAnim = focused && (autoplay ? widget.visible : _hovering)`. Bounded to cells actually in the viewport (NOT the ±1-screen still-preload margin), only while the window is focused, and AnimatedGifImage freezes itself under reduce-motion. OFF = hover-to-play, which on mobile means stills only — that IS the point: the setting's real cost is DATA (autoplay fetches the animated variant for everything on screen, hover fetches one), which lands in the `GifThumbCache` 200 MB disk LRU, NOT in the asset-blob cap. Positions come from our own masonry math. Cost: the sm variant downloads for everything on screen, which is why stills still paint first and the animation swaps in as it lands. Pagination ≤5 pages gated on `maxScrollExtent > 0` (short content otherwise auto-paged every scroll tick); library grids never paginate. Pick = in-cell spinner → `gif_fetch_and_store` → `noteUsed` → `[a:g:hash:w:h]` via the panes' `_insertEmojiAtCursor`. Error state has a Retry button. "Search KLIPY" placeholder + "Powered by KLIPY" footer (attribution). Buttons: `composerGifButton` "GIF" text badge (chat_pane_shared) in both desktop panes; mobile = GIF row in the [+] attach sheet → 0.62-height bottom sheet. **The prefilled category chips are GONE** — `gif_categories()` FFI and `GifCatalog.categories()` remain (the proxy endpoint is fine) but nothing in the picker calls them.
-- **Favourites/recents (`core/providers/gif_library_provider.dart`)**: `SavedGif` + `GifCollection` + `GifLibrary`, one JSON blob in the encrypted settings store (`gif_library`), loaded from hollow_shell's boot sequence right AFTER the proxy URL. Recents 60 (newest first, deduped, written on pick), favourites 500, lists 20 with 32-char names. **CRITICAL — SavedGif stores media paths RELATIVE to the proxy base** (`m/<id>.(still|sm).<ext>`, `f/<id>`) and rebuilds absolute URLs against the live base on read: a stored absolute URL is a stored fetch target, so this keeps Rust's origin guarantee true through the local store, and a self-hoster who changes proxies keeps their favourites. **Direct-mode rows are the exception** — Klipy CDN paths are opaque and cannot be rebuilt from an id, so they store the absolute https URL. The guard MOVED rather than disappearing: `GifLibraryNotifier.revalidate()` asks Rust `gif_media_urls_permitted` (true under the active proxy base; in direct mode also for allowlisted hosts) on boot and on every source change, and refused rows go into `GifLibrary.hiddenLocations` — HIDDEN, never deleted, never persisted, so they return when you switch back. The case that matters: a CDN URL saved with your own key must not be fetched after you return to the proxy, which is the whole point of the proxy. Decode is tolerant per row. Star = corner button on every cell (hover-revealed on desktop, persistent once favourited, always on mobile). Right-click / long-press → `showGifMenu`, a TOPMOST OverlayEntry (the picker is itself a raw OverlayEntry, so a dialog route renders BEHIND it) with favourite toggle / per-list membership / remove-from-recent. Lists sort FAVOURITES only — unfavouriting evicts from every list; list create+rename use an INLINE field for the same z-order reason. **The lists are ONE dropdown chip** (`PickerListDropdown`, 2026-09-18): the chip shows the current list ("All lists" or its name) and opens `showGifMenu` with every list, the current one `checked`, and "New list" last (the chip keeps its one painted size and a 44 px touch target on phones; the row is one height with or without the button); rename/delete for the list it shows open from a visible options button beside the chip (#192; right-click / long-press on the chip opens the same menu, but a hidden gesture alone read as "removed"). The sticker picker's Mine tab uses the same chip for packs ("All packs", "Ungrouped", each pack, "New pack"; its "Pack options" button holds rename / share / save to file / delete). A row of chips stopped fitting the 360 px panel after two or three lists.
+- **Tabs since a18-packs: Popular / Mine / Favourites / Recent.** Mine = your own GIFs (see "Pack management and own GIFs"); its search filters by private name ("Search your GIFs") and never reaches KLIPY; "Powered by KLIPY" shows on every other view.
+- **Favourites/recents (`core/providers/gif_library_provider.dart`)**: `SavedGif` + `GifCollection` + `GifLibrary`, one JSON blob in the encrypted settings store (`gif_library`), loaded from hollow_shell's boot sequence right AFTER the proxy URL. Recents 60 (newest first, deduped, written on pick), favourites 500, lists 20 with 32-char names. **CRITICAL — SavedGif stores media paths RELATIVE to the proxy base** (`m/<id>.(still|sm).<ext>`, `f/<id>`) and rebuilds absolute URLs against the live base on read: a stored absolute URL is a stored fetch target, so this keeps Rust's origin guarantee true through the local store, and a self-hoster who changes proxies keeps their favourites. **Direct-mode rows are the exception** — Klipy CDN paths are opaque and cannot be rebuilt from an id, so they store the absolute https URL. The guard MOVED rather than disappearing: `GifLibraryNotifier.revalidate()` asks Rust `gif_media_urls_permitted` (true under the active proxy base; in direct mode also for allowlisted hosts) on boot and on every source change, and refused rows go into `GifLibrary.hiddenLocations` — HIDDEN, never deleted, never persisted, so they return when you switch back. The case that matters: a CDN URL saved with your own key must not be fetched after you return to the proxy, which is the whole point of the proxy. Decode is tolerant per row. Star = corner button on every cell (hover-revealed on desktop, persistent once favourited, always on mobile). Right-click / long-press → `showGifMenu`, a TOPMOST OverlayEntry (the picker is itself a raw OverlayEntry, so a dialog route renders BEHIND it) with favourite toggle / per-list membership / remove-from-recent. Lists sort FAVOURITES only — unfavouriting evicts from every list; list create+rename use an INLINE field for the same z-order reason. **The lists are ONE dropdown chip** (`PickerListDropdown`, 2026-09-18): the chip shows the current list ("All lists" or its name) and opens `showGifMenu` with every list, the current one `checked`, and "New list" last (the chip keeps its one painted size and a 44 px touch target on phones; the row is one height with or without the button); rename and delete of a list live in Settings > Stickers, GIFs & emotes > GIFs > Favourite lists since a18-packs (the chip keeps choosing a list and "New list"; `PickerListDropdown.onOptions` stays in the component, no picker passes it now). A row of chips stopped fitting the 360 px panel after two or three lists. (The sticker Mine tab used the same chip until a18-packs replaced it with the pack strip.)
 - **Chat sizing (`assetChatBox` in emote_image.dart)**: an asset token ALWAYS block-renders — GIFs fit 300x250 (the exact image-attachment box), stickers 160x160, never upscaled past the source pixels. Text sharing the token's line is a CAPTION: `_matchAssetToken` records atLineStart/atLineEnd (horizontal whitespace does not count as sharing) and the span builder injects a synthetic newline on whichever side needs it, trimming the caption's leading spaces. `ChatAssetImage` takes an explicit width+height; width null = inline mode (notification previews, composer). The old "480px wide alone / 2 line-heights with text" split is gone.
 - **`GifCatalog`** (`core/providers/gif_provider.dart`): session RAM cache (trending 10min / search 1h TTLs, inflight dedup, 25s hard timeout so a lost future frees the key), `prefetchTrending()` also warms the first 10 stills. Overridable for widget tests via `gifCatalogProvider`. `gifProxyUrlProvider` / `gifApiKeyProvider` / `gifRatingProvider` / `gifMediaHostsProvider` all follow the relayDomain pattern (SQLCipher-persisted, boot-pushed in that order before the library loads); `gifDirectModeProvider` derives from the key. Any SOURCE change (proxy URL, key, hosts) calls `_onGifSourceChanged` → `GifCatalog.clear()` + blocked-host refresh, because the two modes hand out different URLs for the same GIF id. `GifProxySettingsCard` (network_section.dart, shared desktop + mobile) now carries: rating segment, own-key field (obscured + reveal), media-host editor with Allow buttons for blocked hosts, and the self-hosted proxy URL.
 - **`GifThumbCache`** (`core/services/gif_thumb_cache.dart`): RAM ONLY since 2026-09-24 (200 entries AND 48 MB, LRU) + inflight dedup; the old 200 MB disk tier (`<app cache>/gif_thumbs`) held only stale previews, so `purgeLegacyDiskCache()` deletes it at every launch from `main()`; ONE shared keep-alive HttpClient + 4-slot FIFO download semaphore (unbounded parallel thumbs saturated the link AND Hostinger's PHP workers); client recreated on download exception (wedged keep-alive sockets). No Storage Manager segment any more: what a person keeps is an asset blob, counted under "Emotes & GIFs".
@@ -122,7 +123,7 @@ The in-app picker over the GIF proxy. **STATUS: complete.** The "searches never 
 
 - **`core/providers/emote_provider.dart`** — `emoteBytesProvider(hash)` (FutureProvider.family), `serverEmotesProvider(serverId)` (invalidated on ServerUpdated in event_provider `_refreshServerState`), `personalEmotesProvider`, `requestEmoteOnce()` (session-deduped fire-and-forget; sync try/catch AND .catchError). `EmoteAssetsReceived` event → `clearRequestedEmotes` + invalidate per-hash providers.
 - **`ui/chat/emote_image.dart`** — `EmoteScope` InheritedWidget (serverId/peerHint pull context; wrapped around ChatPane, ChannelChatPane, MobileChatRoute body) + `EmoteImage` (renders cached bytes via Image.memory gaplessPlayback; missing → `:name:` fallback + requestEmoteOnce).
-- **`ui/chat/emoji_picker.dart`** — unified picker (see ui_message_bubbles.md > EmojiPicker) + shared authoring helpers `pickAndNameEmote()` (pick → name dialog opens INSTANTLY with raw-bytes preview, WebP encode runs in a tracked background future, Save awaits it under a spinner, '' pop sentinel = processing failed → caller toasts) / `promptEmoteName()` (hash-preview variant, FFZ fallback). Removal UX = `_showEmoteContextMenu` (right-click OR long-press, anchored `showDialog` transparent-barrier menu — picker stays open behind it; NO confirm dialog): Mine tab → "Remove from my emotes"; Recently-used cells in the Emoji tab → "Remove from recents" (`_removeRecentEmoji` persists). FFZ tab empty-search default = `ffzCurated()` → falls back to `ffzGlobal()` on `[]` (old proxy).
+- **`ui/chat/emoji_picker.dart`** — unified picker (see ui_message_bubbles.md > EmojiPicker) + shared authoring helpers `pickAndNameEmote()` (pick by PATH → name dialog opens INSTANTLY with a spinner until the converted emote is back, WebP encode runs in a tracked background future, Save awaits it under a spinner, '' pop sentinel = processing failed → caller toasts) / `promptEmoteName()` (hash-preview variant, FFZ fallback). Removal UX = `_showEmoteContextMenu` (right-click OR long-press, anchored `showDialog` transparent-barrier menu — picker stays open behind it; NO confirm dialog): Mine tab → "Remove from my emotes"; Recently-used cells in the Emoji tab → "Remove from recents" (`_removeRecentEmoji` persists). FFZ tab empty-search default = `ffzCurated()` → falls back to `ffzGlobal()` on `[]` (old proxy).
 - **Unicode tofu fix** — bundled `assets/fonts/NotoColorEmoji.ttf` (10.2MB, CBDT) as `kEmojiFontFallback` in `hollow_typography.dart` `_base`, active ONLY on Windows/Linux (Win10 Segoe UI Emoji stops at Emoji ~12; picker data is Unicode 16). Flows through ThemeData.textTheme → DefaultTextStyle everywhere (no `inherit: false` in lib/). macOS/iOS/Android keep native emoji fonts. **The committed font is SUBSET emoji-only** (`scripts/subset_emoji_font.py` drops codepoints < U+00A9): upstream Noto maps space/CR/#/*/digits with emoji-wide advances, and a fallback next to `fontFamily: null` serves them — unsubset it explodes word spacing app-wide. Rerun the script after any upstream font refresh.
 - **Context menu z-order** — the picker is a raw OverlayEntry above navigator routes, so `showDialog` renders BEHIND it; `_showEmoteContextMenu` inserts its own topmost OverlayEntry (double-remove guarded) instead.
 - **`ui/chat/message_text_parser.dart`** — `_TokenKind.customEmote` WidgetSpan; **`reaction_bar.dart`** renders token reactions as EmoteImage pills.
@@ -369,14 +370,15 @@ column could only ever be set at upload time.
   first menu's full-screen barrier would otherwise eat the next tap.
   Leaving one pack and deleting everywhere are separate items on purpose —
   conflating them is how people lose artwork.
-- **Where the pack actions live:** the Mine tab's pack dropdown
-  (`PickerListDropdown`) carries a visible "Pack options" button (an
-  ellipsis) whenever a named pack is shown; right-click or a hold on the
-  dropdown opens the same menu (Rename, Share to this chat, Save pack to
-  file, Delete). "All packs" and "Ungrouped" have no pack actions. The button
-  came back in #192: since the dropdown fold (f132f2258, Sep 18) the menu was
-  reachable only by right-click or a hold, and testers took Save and Share
-  for removed. The GIF picker's lists share the component and the button.
+- **Where the pack actions live (a18-packs, Dec 12, #192):** the picker picks; Settings >
+  Stickers, GIFs & emotes organises. The Mine tab shows a pack STRIP (All packs, Ungrouped
+  while it holds stickers, then one tile per pack drawn from its first sticker, in the
+  person's order); its footer is `Upload to “<pack>”` (or `Upload a sticker`), a Share icon
+  for a named pack when the host passes `onSharePack`, and Manage. Rename, Save to file,
+  Delete, Add pack from file, New pack, sticker order and Select (move or remove many) live
+  on the Settings page; "Add to pack… > New pack…" in a sticker's menu stays (an inline
+  field, since a dialog renders behind the desktop picker). Never hide a pack capability:
+  #192 was "I can't find save/share". See "Pack management and own GIFs" below.
 - **"Share to this chat"** exports to a temp `.hollow-pack` and hands it to
   the host's `onSharePack`, which stages+sends it like a finished voice
   recording. The temp file is NOT deleted: our own bubble keeps reading its
@@ -561,7 +563,7 @@ log. Android is a bottom sheet (a route), so the dialog sits above it there.
   `TextEditingController` right after the pop future resolved hit the field's rebuild during
   the exit animation (debug assertion "used after being disposed", then a framework
   `_dependents.isEmpty` cascade). Pre-existing, reachable only once Save could be clicked.
-- **Linux pick path hardened** (`core/services/image_pick.dart`, `pickImageBytes`): file_picker's
+- **Linux pick path hardened** (`core/services/image_pick.dart`, `pickImagePath` since a18-packs, which returns the path for Rust to read): file_picker's
   Linux backend is the XDG portal over D-Bus and THROWS when no portal answers (bare WM,
   private session bus); the throw used to vanish into hollow_crash.log. Now: logged through
   `logFromDart` (`[HOLLOW-PICK]`), a zenity / qarma / kdialog fallback, and a toast
@@ -589,3 +591,61 @@ log. Android is a bottom sheet (a route), so the dialog sits above it there.
   after the stash and the replacement truncates the outbox, so the stash on disk is the
   proof and the mailbox is handed over at once) and an Escape-first settings close. Green
   18/18 on Windows and on the Linux VM, 2026-09-10.
+
+## Pack management and own GIFs (track a18-packs, 0.15.1)
+
+Design: `reports/planned/PACK_MANAGEMENT_AND_OWN_GIFS.md` (approved Dec 12, all five
+recommendations). Gates: `security_write_gates` §98, requirement R-AR-15.
+
+- **Settings > Stickers, GIFs & emotes** (`SettingsCategory.expressions`, App group, desktop
+  and phone; `settings/pages/expressions_page.dart`, tabs in `settings/expressions/`). Tabs
+  Stickers / GIFs / Emotes (`expressionsTabProvider`), short so a 320 px phone keeps one row;
+  their count hints drop below 360 px (each section shows its own count). Every picker footer has a Manage
+  icon (`ExpressionManage`, `chat/expression_manage.dart`): desktop closes the picker and
+  `openSettings` on that tab, the phone pops the sheet and pushes the page over the chat; the
+  Server tab links to the server's Emotes & stickers page only for a MANAGE_EMOTES holder.
+- **Pack order** = Dart setting `sticker_pack_order` (`StickerPackOrderNotifier`), read by
+  `orderedStickerPacks` for the strip AND the page: Ungrouped first while it holds stickers,
+  then the order, then unnamed-yet packs by name. Rename/delete/create keep it in step with
+  `sticker_packs` (`chat/sticker_pack_actions.dart` is the one place for both). Renaming
+  onto a pack you have merges: the target keeps its row of a shared sticker and its own
+  stickers first, the moved ones follow in their order.
+- **Sticker order** = `personal_stickers.position` (additive column; old rows 0, ordered by
+  `added_at`); a new row lands last; `reorder_personal_sticker_pack(pack, hashes)` puts the
+  named ones first in one transaction. The first sticker is the pack's picture (strip tile,
+  list row, star in the grid; "Make it the pack picture" = reorder with one hash). Export
+  writes in this order, import keeps the manifest order.
+- **Pack page:** desktop drag (`settings/expressions/reorder_grid.dart`, Draggable +
+  DragTarget) and right-click; phone = its own page with **Arrange / Done** in the bar (a hold
+  opens the sheet, so dragging needs a mode). Select moves or removes many; Delete
+  everywhere stays per sticker with a confirm. **Remove never deletes artwork unasked**
+  (`remove_from_personal_sticker_pack`, one transaction): out of a named pack a sticker no
+  other pack holds moves to Ungrouped (toast "Moved to Ungrouped, since no other pack has
+  it"; a full Ungrouped refuses the whole removal); out of Ungrouped it leaves, after a
+  confirm that counts what leaves ("2 stickers leave your stickers."). Delete pack counts the
+  same in its confirm. Single and Select actions share one path.
+- **Own GIFs** (`api/own_gifs.rs`, `personal_gifs`, 100 per device, local only, pinned
+  against eviction): uploaded by PATH (`own_gif_upload.dart`; Rust refuses an oversized file
+  before reading), converted by `process_gif_for_send` after the `node/upload_gate.rs`
+  checks (25 MB, header, full pure-Rust check, 2 to 300 frames, 40 M output pixels), sent as
+  `[a:g:hash:w:h]` like a KLIPY GIF (a 0.15.0 receiver cannot tell them apart). A "Converting"
+  cell shows per upload (`ownGifUploadsProvider`). Recents hold own rows by hash
+  (`SavedGif.own`; an older build drops such a row on load, this device only). Private names,
+  at most 32 characters, no message carries them.
+- **Save to my GIFs / my stickers** on a message showing one GIF or sticker
+  (`chat/save_asset_action.dart`; desktop message menu, phone hold sheet): no bytes move, Rust
+  keeps it only when the blob is stored as that kind; a sticker lands in Ungrouped, unless you
+  already keep it: then nothing is written and the toast says where ("Already in “Cats”").
+- **Uploads outlive their surface:** `uploadOwnGifs` and `uploadStickerTo` take the
+  `ProviderContainer` once before the first await (closing the picker mid-convert threw
+  "Cannot use ref after the widget was disposed", the GIF showed only after a restart and the
+  batch stopped); only toasts wait for a mounted context. `test/widget/own_gif_upload_test.dart`.
+- **Emote uploads** (picker Mine, Settings > Emotes, server emotes) go by path too
+  (`pickImagePath` -> `process_and_store_emote_file`) through the upload gate at emote bounds;
+  the name dialog shows a spinner until the converted emote is back, never the picked file.
+- **Sticker uploads** also go by path now (`process_and_store_sticker_file`) through the same
+  upload gate at sticker bounds.
+- Not this round (Vitalik, Dec 12): sticker and GIF sync between your own devices; GIF packs.
+- Tests: `test/widget/expressions_page_test.dart`, `own_gif_upload_test.dart`, `sticker_picker_test.dart`,
+  `gif_picker_test.dart`, `save_asset_action_test.dart`, `test/gif_library_test.dart`;
+  screenshots `test/screenshots/expressions_screenshot_test.dart`.

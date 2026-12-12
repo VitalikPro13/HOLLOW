@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -345,7 +344,7 @@ void main() {
   });
 
   both('emote_processing_failed', (t) async {
-    debugArmedImagePick = () async => base64Decode(_png);
+    debugArmedImagePick = () async => '/picked/emote.png';
     unawaited(pickAndNameEmote(host));
   }, then: (t) async {
     await t.enterText(find.byType(TextField), 'pe_wave');
@@ -498,8 +497,6 @@ void main() {
 
 }
 
-const _png =
-    'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAABNSURBVDhPY7hjY/OfEjycDfh/nQEDY1OH1QBsmmEYXS2GAdg0oWNk9dQ1AJtibBhZzyDzAgxj0wTD6GqxGgDCxGgGYZwGEIsH2gCb/wBSPnarPKl6tgAAAABJRU5ErkJggg==';
 
 storage_api.UserProfile _profile(String peer, String name) =>
     storage_api.UserProfile(
@@ -626,8 +623,8 @@ class _Servers extends ServerListNotifier {
 
 class _Api implements RustLibApi {
   @override
-  Future<ProcessedEmote> crateApiEmotesProcessAndStoreEmote(
-          {required List<int> rawBytes}) async =>
+  Future<ProcessedEmote> crateApiEmotesProcessAndStoreEmoteFile(
+          {required String path}) async =>
       throw StateError('decoder panic');
 
   @override

@@ -1,0 +1,698 @@
+{
+  "_": [
+    "a18-packs: your own GIFs and the pack strip order, desktop.",
+    "a uploads a GIF into GIFs > Mine (arm_file_pick, so Rust reads it by path), sends it to b;",
+    "b sees it as a GIF and keeps it with Save to my GIFs, then finds it in its own Mine.",
+    "a makes two sticker packs in Settings > Stickers, GIFs & emotes, puts a sticker in each,",
+    "drags the second above the first, and the picker strip follows the new order.",
+    "",
+    "Fixtures: a18_packs_fixtures/ beside this file (own_wave.gif: 16 frames 240x180;",
+    "sticker_red.png, sticker_blue.png), written by the ignored Rust test",
+    "write_own_gif_fixtures_for_the_fleet.",
+    "",
+    "run: pwsh scripts/fleet.ps1 -Scenario a18_own_gifs -Peers a=windows:g,b=windows:h",
+    "Fix round: Select, Remove from alpha moves its only sticker to Ungrouped (never deleted)."
+  ],
+  "peers": [
+    "a",
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "from": "provider",
+      "key": "peerId",
+      "as": "PEER_A"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > text:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Paste an ID, or type a nickname",
+      "value": "${PEER_A}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Send request",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Requests",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Accept friend request",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Accept friend request",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:probe-b",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:_FriendsManager > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "type:_FriendsManager",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:probe-b"
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:_FriendsManager",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:probe-a"
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "upload an own GIF: GIFs > Mine > Upload a GIF"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Emoji, GIFs and stickers",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:GIFs",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Mine GIFs tab",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Mine GIFs tab",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:No GIFs of your own yet",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-mine-empty"
+    },
+    {
+      "peer": "a",
+      "op": "arm_file_pick",
+      "path": "${REPO}/scripts/probe_scenarios/fleet/a18_packs_fixtures/own_wave.gif"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Upload a GIF",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Insert GIF own_wave",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-mine-uploaded"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Insert GIF own_wave",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "b",
+      "op": "log",
+      "message": "b receives it as a GIF, pulled over the rail at the GIF kind"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:GIF",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a18-b-received-gif"
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 350,
+      "why": "a second frame: the ball moves between the two shots while the GIF plays"
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a18-b-received-gif-2"
+    },
+    {
+      "peer": "b",
+      "op": "right_click",
+      "target": "semantics:GIF",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Save to my GIFs",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a18-b-message-menu"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Save to my GIFs",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Saved to your GIFs",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Emoji, GIFs and stickers",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:GIFs",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Mine GIFs tab",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Mine GIFs tab",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Insert GIF",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "a18-b-mine-saved"
+    },
+    {
+      "peer": "b",
+      "op": "key",
+      "value": "escape"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "two packs from Manage, a sticker in each, then drag beta above alpha (the picker is still open: a GIF pick sends and keeps it open, and Escape does not reach a raw overlay)"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Stickers",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Mine stickers tab",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Mine stickers tab",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Manage stickers",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Manage stickers",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Add pack from file",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-manage-empty"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:New pack",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "hint:Pack name",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "hint:Pack name",
+      "value": "alpha"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:alpha",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:New pack",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "hint:Pack name",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "hint:Pack name",
+      "value": "beta"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:beta",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:alpha",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Delete this pack",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "arm_file_pick",
+      "path": "${REPO}/scripts/probe_scenarios/fleet/a18_packs_fixtures/sticker_red.png"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Upload",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:1 of 120",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-pack-alpha"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Sticker packs",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Add pack from file",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:beta",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Delete this pack",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "arm_file_pick",
+      "path": "${REPO}/scripts/probe_scenarios/fleet/a18_packs_fixtures/sticker_blue.png"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Upload",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:1 of 120",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Sticker packs",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Add pack from file",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-manage-alpha-first"
+    },
+    {
+      "peer": "a",
+      "op": "drag_at",
+      "dy": -110,
+      "duration_ms": 900,
+      "x": 932,
+      "y": 326,
+      "why": "the probe adds dx/dy to an `of` anchor too, so the drag starts at the beta row's handle by its window position (1028 x 681 fleet window)"
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-manage-beta-first"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "back in the chat, the picker strip shows beta before alpha"
+    },
+    {
+      "peer": "a",
+      "op": "key",
+      "value": "escape"
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Emoji, GIFs and stickers",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Stickers",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Sticker pack beta",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Sticker pack beta",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-picker-strip-beta-first"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "fix round: Select, Remove from alpha keeps its only sticker in Ungrouped"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Manage stickers",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Add pack from file",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:alpha",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Delete this pack",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Select",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "peer": "a",
+      "op": "tap_at",
+      "x": 328,
+      "y": 280,
+      "why": "alpha's only sticker in select mode (its label drops the pack-picture part while selecting), by its window position in the 1028 x 681 fleet window"
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 500
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-select-one"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Remove from “alpha”",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Moved to Ungrouped, since no other pack has it",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-removed-kept"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Sticker packs",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Ungrouped",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "a18-a-ungrouped-holds-it"
+    },
+    {
+      "peer": "all",
+      "op": "dump",
+      "name": "a18-own-gifs-converged"
+    }
+  ],
+  "cleanup": [
+    {
+      "peer": "all",
+      "op": "log",
+      "message": "nothing to undo: fixture peers are throwaway identities."
+    }
+  ]
+}

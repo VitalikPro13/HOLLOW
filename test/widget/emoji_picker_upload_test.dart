@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -16,8 +15,6 @@ import 'package:hollow/src/ui/components/hollow_dialog.dart';
 // Its Save button could not be clicked, the click that reached the barrier
 // tore the picker down, and the upload silently never landed.
 
-const _png =
-    'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAABNSURBVDhPY7hjY/OfEjycDfh/nQEDY1OH1QBsmmEYXS2GAdg0oWNk9dQ1AJtibBhZzyDzAgxj0wTD6GqxGgDCxGgGYZwGEIsH2gCb/wBSPnarPKl6tgAAAABJRU5ErkJggg==';
 const _hash =
     '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -25,8 +22,8 @@ class _EmoteApi implements RustLibApi {
   final added = <String>[];
 
   @override
-  Future<ProcessedEmote> crateApiEmotesProcessAndStoreEmote(
-          {required List<int> rawBytes}) async =>
+  Future<ProcessedEmote> crateApiEmotesProcessAndStoreEmoteFile(
+          {required String path}) async =>
       const ProcessedEmote(hash: _hash, animated: false);
 
   @override
@@ -106,7 +103,7 @@ void main() {
     await tester.tap(find.text('Mine'));
     await tester.pumpAndSettle();
 
-    debugArmedImagePick = () async => base64Decode(_png);
+    debugArmedImagePick = () async => '/picked/emote.png';
     await tester.tap(find.text('Upload emote'));
     await tester.pumpAndSettle();
 

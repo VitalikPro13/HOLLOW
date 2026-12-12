@@ -294,3 +294,100 @@ class StickerPacksNotifier extends Notifier<List<String>> {
 final stickerPacksProvider =
     NotifierProvider<StickerPacksNotifier, List<String>>(
         StickerPacksNotifier.new);
+
+const _kPackOrderKey = 'sticker_pack_order';
+
+/// The person's order of their sticker packs, by name: the picker strip and the
+/// manage page both follow it. Local to this device, like the packs themselves.
+class StickerPackOrderNotifier extends Notifier<List<String>> {
+  @override
+  List<String> build() => const [];
+
+  /// Called from the shell's post-unlock boot sequence.
+  Future<void> loadCached() async {
+    try {
+      final raw = await storage_api.loadSetting(key: _kPackOrderKey);
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return;
+      state = decoded
+          .whereType<String>()
+          .where((s) => s.trim().isNotEmpty)
+          .toSet()
+          .take(_kMaxDeclaredPacks)
+          .toList();
+    } catch (_) {
+      // Non-fatal: packs fall back to their name order.
+    }
+  }
+
+  void setOrder(List<String> packs) {
+    state = packs.where((p) => p.isNotEmpty).toSet().toList();
+    _persist();
+  }
+
+  void rename(String from, String to) {
+    final clean = to.trim();
+    if (clean.isEmpty) return;
+    // A rename onto an existing pack merges the two, so the name stays once.
+    final renamed = <String>[];
+    for (final p in state) {
+      final name = p == from ? clean : p;
+      if (!renamed.contains(name)) renamed.add(name);
+    }
+    state = renamed;
+    _persist();
+  }
+
+  void forget(String name) {
+    state = state.where((p) => p != name).toList();
+    _persist();
+  }
+
+  void _persist() {
+    try {
+      storage_api
+          .saveSetting(key: _kPackOrderKey, value: jsonEncode(state))
+          .catchError((_) {});
+    } catch (_) {}
+  }
+}
+
+final stickerPackOrderProvider =
+    NotifierProvider<StickerPackOrderNotifier, List<String>>(
+        StickerPackOrderNotifier.new);
+
+/// Every pack to show: Ungrouped first while it holds stickers, then the named
+/// packs in the person's [order]; packs the order does not name yet (imports,
+/// older data) follow by name.
+List<String> orderedStickerPacks({
+  required Iterable<stickers_api.PersonalSticker> rows,
+  required List<String> declared,
+  required List<String> order,
+}) {
+  final named = <String>{
+    for (final s in rows)
+      if (s.pack.isNotEmpty) s.pack,
+    for (final p in declared)
+      if (p.isNotEmpty) p,
+  };
+  final placed = [
+    for (final p in order)
+      if (named.contains(p)) p,
+  ];
+  final rest = named.where((p) => !placed.contains(p)).toList()
+    ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+  return [
+    if (rows.any((s) => s.pack.isEmpty)) '',
+    ...placed,
+    ...rest,
+  ];
+}
+
+/// The stickers of [pack] in their order (the vault lists each pack in order).
+List<stickers_api.PersonalSticker> stickersInPack(
+        Iterable<stickers_api.PersonalSticker> rows, String pack) =>
+    [
+      for (final s in rows)
+        if (s.pack == pack) s,
+    ];

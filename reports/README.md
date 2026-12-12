@@ -12,6 +12,7 @@ Areas: `multi-device`, `relay-and-sync`, `security`, `performance`, `voice-and-m
 
 | Document | Area | What it is |
 |---|---|---|
+| `planned/PACK_MANAGEMENT_AND_OWN_GIFS.md` | profile-and-assets | Sticker, GIF and emote management moved out of the expression picker into a Settings page, a pack strip in the picker, and your own GIFs on the asset rail (no wire change). Designed 2026-12-12 (#192), awaiting Vitalik. |
 | `planned/relay-and-sync/MULTI_RELAY_CLIENT_PLAN.md` | relay-and-sync | One client holding sockets to several relays, servers and friendships bound to the relay they live on, no relay-to-relay protocol. Designed 2026-09-12. |
 | `planned/relay-and-sync/MEDIA_NODE_SWARM_PLAN.md` | relay-and-sync | The OVH box keeps the control plane while coturn and the forwarder move to a swarm of small unmetered boxes: the relay picks the node per call and share, the peer lock spans the swarm, one secret per node, hardened nodes from a template. Planned 2026-10-21. |
 | `planned/relay-and-sync/STORAGE_NODES_PLAN.md` | relay-and-sync | Always-on storage nodes that members bring: a Worker in front of a volunteer's own R2 bucket with an enforced quota and zero-bill guards, or a self-hosted blob service beside a relay or on a NAS; server pools and personal nodes, one protocol. Designed 2026-09-17. |

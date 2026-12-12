@@ -1,0 +1,382 @@
+{
+  "_": [
+    "a18-packs on phones: Settings > Stickers, GIFs & emotes, a pack page with a hold sheet and",
+    "Arrange, your GIFs, and the picker's strip and footer. Each peer works alone (no network",
+    "step beyond its own login).",
+    "",
+    "a = iOS Simulator (reads the Mac fixture path), b = Android emulator (fixtures pushed to",
+    "/data/local/tmp first: adb push a18_packs_fixtures/*.png and own_wave.gif, chmod 644).",
+    "",
+    "run (on the mini): FLEET_ANDROID_PEERS=b pwsh scripts/fleet.ps1 -Scenario a18_packs_mobile -Peers a,b"
+  ],
+  "peers": [
+    "a",
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "semantics:Settings",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 1200
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:Stickers, GIFs & emotes",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:Add pack from file",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "a18m-01-packs-empty"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:New pack",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "hint:Pack name",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "enter_text",
+      "target": "hint:Pack name",
+      "value": "alpha"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:alpha",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:New pack",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "hint:Pack name",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "enter_text",
+      "target": "hint:Pack name",
+      "value": "beta"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:beta",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:alpha",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:Arrange",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "arm_file_pick",
+      "path": "${REPO}/scripts/probe_scenarios/fleet/a18_packs_fixtures/sticker_red.png"
+    },
+    {
+      "peer": "b",
+      "op": "arm_file_pick",
+      "path": "/data/local/tmp/sticker_red.png"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:Upload",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:1 of 120",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "arm_file_pick",
+      "path": "${REPO}/scripts/probe_scenarios/fleet/a18_packs_fixtures/sticker_blue.png"
+    },
+    {
+      "peer": "b",
+      "op": "arm_file_pick",
+      "path": "/data/local/tmp/sticker_blue.png"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:Upload",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:2 of 120",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "a18m-02-pack-page"
+    },
+    {
+      "peer": "all",
+      "op": "long_press",
+      "target": "type:_StickerTile",
+      "index": 1
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:Make it the pack picture",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "a18m-03-hold-sheet"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:Make it the pack picture",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 1200
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "a18m-04-new-pack-picture"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:Arrange",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:Done",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "a18m-05-arrange"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:Done",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:Upload",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "system_back"
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:Add pack from file",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "a18m-06-packs"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:GIFs",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:Upload GIFs",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "arm_file_pick",
+      "path": "${REPO}/scripts/probe_scenarios/fleet/a18_packs_fixtures/own_wave.gif"
+    },
+    {
+      "peer": "b",
+      "op": "arm_file_pick",
+      "path": "/data/local/tmp/own_wave.gif"
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:Upload GIFs",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:own_wave",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 1000
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "a18m-07-gifs"
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "MEASURE: the pixel budget's edge (300 frames, 480 x 270) converts now; sample the app's resident memory"
+    },
+    {
+      "peer": "a",
+      "op": "arm_file_pick",
+      "path": "${REPO}/.team/fixtures/own_long.gif"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Upload GIFs",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:own_long",
+      "timeout_ms": 240000
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "MEASURE: convert done"
+    },
+    {
+      "peer": "all",
+      "op": "long_press",
+      "target": "text:own_wave",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:Remove from my GIFs",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "a18m-08-gif-sheet"
+    },
+    {
+      "peer": "all",
+      "op": "system_back"
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "text:Emotes",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "text:Upload emote",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "a18m-09-emotes"
+    },
+    {
+      "peer": "all",
+      "op": "dump",
+      "name": "a18m-done"
+    }
+  ],
+  "cleanup": [
+    {
+      "peer": "all",
+      "op": "log",
+      "message": "nothing to undo: fixture peers are throwaway identities."
+    }
+  ]
+}

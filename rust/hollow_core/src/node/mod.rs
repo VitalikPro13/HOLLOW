@@ -43,6 +43,7 @@ pub(crate) mod ice_privacy;
 pub(crate) mod image_check;
 pub(crate) mod image_convert;
 pub(crate) mod image_gate;
+pub(crate) mod upload_gate;
 pub(crate) mod join_hold;
 pub(crate) mod join_lane;
 pub(crate) mod join_stash;

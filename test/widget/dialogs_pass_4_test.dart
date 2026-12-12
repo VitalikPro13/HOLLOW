@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -340,7 +339,7 @@ void main() {
   testWidgets('an emote image that fails to process says so in the dialog',
       (tester) async {
     await pump(tester);
-    debugArmedImagePick = () async => base64Decode(_png);
+    debugArmedImagePick = () async => '/picked/emote.png';
     final result = pickAndNameEmote(host);
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'pe_test');
@@ -404,13 +403,11 @@ void main() {
   });
 }
 
-const _png =
-    'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAABNSURBVDhPY7hjY/OfEjycDfh/nQEDY1OH1QBsmmEYXS2GAdg0oWNk9dQ1AJtibBhZzyDzAgxj0wTD6GqxGgDCxGgGYZwGEIsH2gCb/wBSPnarPKl6tgAAAABJRU5ErkJggg==';
 
 class _Api implements RustLibApi {
   @override
-  Future<ProcessedEmote> crateApiEmotesProcessAndStoreEmote(
-          {required List<int> rawBytes}) async =>
+  Future<ProcessedEmote> crateApiEmotesProcessAndStoreEmoteFile(
+          {required String path}) async =>
       throw StateError('decoder panic: frame 3');
 
   @override

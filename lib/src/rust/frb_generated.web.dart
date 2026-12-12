@@ -19,6 +19,7 @@ import 'api/identity.dart';
 import 'api/network.dart';
 import 'api/overlay.dart';
 import 'api/overlay_server.dart';
+import 'api/own_gifs.dart';
 import 'api/push.dart';
 import 'api/recovery.dart';
 import 'api/roster.dart';
@@ -415,6 +416,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<PersonalEmote> dco_decode_list_personal_emote(dynamic raw);
 
   @protected
+  List<PersonalGif> dco_decode_list_personal_gif(dynamic raw);
+
+  @protected
   List<PersonalSticker> dco_decode_list_personal_sticker(dynamic raw);
 
   @protected
@@ -666,6 +670,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PersonalEmote dco_decode_personal_emote(dynamic raw);
+
+  @protected
+  PersonalGif dco_decode_personal_gif(dynamic raw);
 
   @protected
   PersonalSticker dco_decode_personal_sticker(dynamic raw);
@@ -1362,6 +1369,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<PersonalGif> sse_decode_list_personal_gif(SseDeserializer deserializer);
+
+  @protected
   List<PersonalSticker> sse_decode_list_personal_sticker(
     SseDeserializer deserializer,
   );
@@ -1697,6 +1707,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PersonalEmote sse_decode_personal_emote(SseDeserializer deserializer);
+
+  @protected
+  PersonalGif sse_decode_personal_gif(SseDeserializer deserializer);
 
   @protected
   PersonalSticker sse_decode_personal_sticker(SseDeserializer deserializer);
@@ -2571,6 +2584,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_personal_gif(
+    List<PersonalGif> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_personal_sticker(
     List<PersonalSticker> self,
     SseSerializer serializer,
@@ -3010,6 +3029,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_personal_emote(PersonalEmote self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_personal_gif(PersonalGif self, SseSerializer serializer);
 
   @protected
   void sse_encode_personal_sticker(

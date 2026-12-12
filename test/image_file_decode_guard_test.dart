@@ -43,8 +43,6 @@ const _allowed = <String, (int, String)>{
   ),
   'lib/src/ui/chat/dm_profile_panel.dart':
       (1, 'gated: banner via get_banner, its animation via rail_blob_shown'),
-  'lib/src/ui/chat/emoji_picker.dart':
-      (1, 'own: the picked file before processing'),
   'lib/src/ui/chat/emote_image.dart':
       (2, 'gated: rail blobs via get_emote_bytes (rail_blob_shown)'),
   'lib/src/ui/chat/file_attachment_widget.dart':

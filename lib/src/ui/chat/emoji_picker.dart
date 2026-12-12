@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io' show Platform;
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:hollow/src/ui/components/emoji_glyph.dart';
@@ -31,6 +30,8 @@ import '../components/hollow_text_field.dart';
 import '../components/hollow_toast.dart';
 import '../components/hollow_tooltip.dart';
 import 'emoji_data.dart';
+import 'expression_manage.dart';
+import 'picker_footer.dart';
 import 'expression_preview.dart';
 import 'gif_picker.dart' show GifMenuItem;
 import 'emote_image.dart';
@@ -283,11 +284,15 @@ class EmojiPickerBody extends ConsumerStatefulWidget {
   /// OverlayEntry): true while one of the picker's own dialogs is up.
   final void Function(bool busy)? onModalFlow;
 
+  /// Opens Settings > Stickers, GIFs & emotes on Emotes. Null hides Manage.
+  final ExpressionManage? onManage;
+
   const EmojiPickerBody({
     super.key,
     required this.serverId,
     required this.onSelect,
     this.onModalFlow,
+    this.onManage,
   });
 
   @override
@@ -528,25 +533,15 @@ class _EmojiPickerBodyState extends ConsumerState<EmojiPickerBody> {
                   ),
                 )),
         ),
-        Padding(
-          padding: const EdgeInsets.all(HollowSpacing.sm),
-          child: HollowPressable(
-            onTap: _uploadPersonalEmote,
-            semanticLabel: 'Upload a personal emote image',
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
-            padding: const EdgeInsets.symmetric(
-                horizontal: HollowSpacing.md, vertical: HollowSpacing.sm),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(LucideIcons.imagePlus, size: 14, color: hollow.textSecondary),
-                const SizedBox(width: HollowSpacing.xs),
-                Text('Upload emote',
-                    style: HollowTypography.caption
-                        .copyWith(color: hollow.textSecondary)),
-              ],
-            ),
-          ),
+        PickerFooter(
+          label: 'Upload emote',
+          semanticLabel: 'Upload a personal emote image',
+          onPressed: _uploadPersonalEmote,
+          actions: [
+            if (widget.onManage != null)
+              pickerManageAction('Manage emotes',
+                  () => widget.onManage!(ExpressionManageTarget.emotes)),
+          ],
         ),
       ],
     );
@@ -954,14 +949,16 @@ class _EmojiCell extends StatelessWidget {
 
 /// Picks an image file and prompts for a name while the emote is processed.
 ///
-/// The dialog opens instantly on the raw picked bytes, the encode runs in a
-/// tracked never-throwing future, and Save awaits it. Null on cancel, with a
-/// toast on a processing failure.
+/// The file goes to Rust by PATH, so the upload gates refuse an oversized one
+/// before it is read and no decoder sees it unchecked; the preview waits for
+/// the converted emote. The dialog opens at once, the encode runs in a tracked
+/// never-throwing future, and Save awaits it. Null on cancel, with a toast on
+/// a processing failure.
 Future<({emotes_api.ProcessedEmote processed, String name})?> pickAndNameEmote(
     BuildContext context) async {
-  Uint8List? picked;
+  String? picked;
   try {
-    picked = await pickImageBytes(
+    picked = await pickImagePath(
         extensions: const ['png', 'jpg', 'jpeg', 'webp', 'gif']);
   } catch (_) {
     if (context.mounted) {
@@ -971,18 +968,20 @@ Future<({emotes_api.ProcessedEmote processed, String name})?> pickAndNameEmote(
     return null;
   }
   if (picked == null) return null;
-  final bytes = picked;
+  final path = picked;
 
   Object? processError;
   // Listener-less once the dialog closes, so a late update is a no-op.
+  // Null while converting, empty once it failed.
   final processedHash = ValueNotifier<String?>(null);
   final processing = emotes_api
-      .processAndStoreEmote(rawBytes: bytes)
+      .processAndStoreEmoteFile(path: path)
       .then<emotes_api.ProcessedEmote?>((p) {
     processedHash.value = p.hash;
     return p;
   }).catchError((Object e) {
     processError = e;
+    processedHash.value = '';
     _logLine('[HOLLOW-EMOTE] processing failed: $e');
     return null;
   });
@@ -992,17 +991,15 @@ Future<({emotes_api.ProcessedEmote processed, String name})?> pickAndNameEmote(
     context,
     preview: ValueListenableBuilder<String?>(
       valueListenable: processedHash,
-      builder: (ctx, hash, _) => hash != null
-          ? EmoteImage(name: 'preview', hash: hash, size: 40)
-          : Image.memory(
-              bytes,
-              width: 40,
-              height: 40,
-              fit: BoxFit.contain,
-              gaplessPlayback: true,
-              errorBuilder: (ctx, _, _) => Icon(LucideIcons.imageOff,
-                  size: 24, color: HollowTheme.of(ctx).textTertiary),
-            ),
+      builder: (ctx, hash, _) => switch (hash) {
+        null => const SizedBox.square(
+            dimension: 40, child: Center(child: HollowSpinner())),
+        '' => SizedBox.square(
+            dimension: 40,
+            child: Icon(LucideIcons.imageOff,
+                size: 24, color: HollowTheme.of(ctx).textTertiary)),
+        _ => EmoteImage(name: 'preview', hash: hash, size: 40),
+      },
     ),
     processing: processing,
     processingError: () => friendlyError(processError ?? 'unknown',

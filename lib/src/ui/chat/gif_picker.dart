@@ -5,7 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../core/friendly_error.dart';
 import '../../core/providers/gif_library_provider.dart';
+import '../../core/providers/own_gif_provider.dart';
+import '../../rust/api/own_gifs.dart' as own_gifs_api;
 import '../../core/providers/gif_provider.dart';
 import '../../core/providers/member_panel_provider.dart';
 import '../../core/providers/server_provider.dart';
@@ -28,6 +31,10 @@ import '../components/edge_scroll_row.dart';
 import '../components/overlay_anchor.dart';
 import '../components/popup_animator.dart';
 import 'package:hollow/src/ui/chat/expression_preview.dart';
+import 'package:hollow/src/ui/chat/emote_image.dart';
+import 'package:hollow/src/ui/chat/expression_manage.dart';
+import 'package:hollow/src/ui/chat/own_gif_upload.dart';
+import 'package:hollow/src/ui/chat/picker_footer.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/overlay_hosts.dart';
@@ -44,6 +51,7 @@ void showGifPicker({
   required Offset anchorPosition,
   required void Function(String token) onSelect,
   String? serverId,
+  ExpressionManage? onManage,
 }) {
   final overlay = Overlay.of(context);
   late OverlayEntry entry;
@@ -73,6 +81,12 @@ void showGifPicker({
       // (issue #36), so sending two GIFs is not two trips through the button.
       onSelect: onSelect,
       onDismiss: teardown,
+      onManage: onManage == null
+          ? null
+          : (target) {
+              teardown();
+              onManage(target);
+            },
     )),
   );
 
@@ -86,6 +100,7 @@ class _GifPickerOverlay extends StatelessWidget {
   final void Function(String token) onSelect;
   final VoidCallback onDismiss;
   final String? serverId;
+  final ExpressionManage? onManage;
 
   const _GifPickerOverlay({
     required this.anchorPosition,
@@ -93,6 +108,7 @@ class _GifPickerOverlay extends StatelessWidget {
     required this.onSelect,
     required this.onDismiss,
     this.serverId,
+    this.onManage,
   });
 
   @override
@@ -149,7 +165,10 @@ class _GifPickerOverlay extends StatelessWidget {
                 ),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(hollow.radiusMd),
-                  child: GifPickerBody(onSelect: onSelect, serverId: serverId),
+                  child: GifPickerBody(
+                      onSelect: onSelect,
+                      serverId: serverId,
+                      onManage: onManage),
                 ),
               ),
             ),
@@ -160,9 +179,9 @@ class _GifPickerOverlay extends StatelessWidget {
   }
 }
 
-/// Browse modes shown when the search field is empty. Only Popular talks to
-/// the proxy; the other two read [gifLibraryProvider].
-enum GifPickerTab { popular, favorites, recent }
+/// Browse modes. Only Popular (and a search outside Mine) talks to the proxy;
+/// Mine reads your own GIFs, the other two [gifLibraryProvider].
+enum GifPickerTab { popular, mine, favorites, recent }
 
 class GifPickerBody extends ConsumerStatefulWidget {
   final void Function(String token) onSelect;
@@ -170,7 +189,11 @@ class GifPickerBody extends ConsumerStatefulWidget {
   /// Server the composer belongs to; feeds the content rating clamp only.
   final String? serverId;
 
-  const GifPickerBody({super.key, required this.onSelect, this.serverId});
+  /// Opens Settings > Stickers, GIFs & emotes on GIFs. Null hides Manage.
+  final ExpressionManage? onManage;
+
+  const GifPickerBody(
+      {super.key, required this.onSelect, this.serverId, this.onManage});
 
   @override
   ConsumerState<GifPickerBody> createState() => _GifPickerBodyState();
@@ -188,10 +211,10 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   /// Selected favourites list; null = All.
   String? _collectionId;
 
-  /// Non-null while the inline list-name field is open: '' creates a list,
-  /// otherwise the id being renamed. Inline rather than a dialog because the
-  /// picker is a raw OverlayEntry, and a dialog route renders BEHIND it.
-  String? _listEditId;
+  /// The inline "New list" field is open. Inline rather than a dialog because
+  /// the desktop picker is a raw OverlayEntry, and a dialog route renders
+  /// BEHIND it.
+  bool _creatingList = false;
 
   bool _loading = false;
   bool _loadingMore = false;
@@ -204,9 +227,11 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
 
   static const _maxPages = 5; // bounds the non-lazy masonry
 
-  /// True when the grid shows proxy results rather than the local library;
-  /// search always wins over the selected tab.
-  bool get _networkView => _search.isNotEmpty || _tab == GifPickerTab.popular;
+  /// True when the grid shows proxy results rather than the local library. A
+  /// search wins over every tab but Mine, where it filters your own GIFs.
+  bool get _networkView =>
+      _tab != GifPickerTab.mine &&
+      (_search.isNotEmpty || _tab == GifPickerTab.popular);
 
   /// Rating for the next request: the user's setting, clamped for a server not
   /// flagged NSFW. `build` listens for changes separately.
@@ -268,7 +293,7 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
     setState(() {
       _tab = tab;
       _collectionId = null;
-      _listEditId = null;
+      _creatingList = false;
       _scrollOffset = 0;
     });
     _resetScroll();
@@ -438,6 +463,7 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
     if (widget.serverId != null) {
       ref.listen(serverIsNsfwProvider(widget.serverId!), requery);
     }
+    final mine = _tab == GifPickerTab.mine;
     return Column(
       children: [
         Padding(
@@ -445,8 +471,9 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
               HollowSpacing.sm, HollowSpacing.sm, HollowSpacing.sm, 0),
           child: HollowTextField(
             controller: _searchController,
-            // KLIPY's attribution terms ask for this exact placeholder.
-            hintText: 'Search KLIPY',
+            // KLIPY's attribution terms ask for this exact placeholder
+            // wherever the search reaches KLIPY.
+            hintText: mine ? 'Search your GIFs' : 'Search KLIPY',
             isDense: true,
             prefixIcon: const Icon(LucideIcons.search, size: 14),
             // On mobile the autofocus summons the keyboard over the sheet.
@@ -458,13 +485,27 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
         _tabRow(hollow),
         const HollowDivider(),
         Expanded(child: _content(hollow)),
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: HollowSpacing.xs),
-          child: Text(
-            'Powered by KLIPY',
-            style: HollowTypography.micro.copyWith(color: hollow.textTertiary),
+        if (mine)
+          PickerFooter(
+            // The Converting cell in the grid shows the work; the button stays
+            // free for the next file.
+            label: 'Upload a GIF',
+            onPressed: () => uploadOwnGifs(context),
+            actions: [
+              if (widget.onManage != null)
+                pickerManageAction('Manage GIFs',
+                    () => widget.onManage!(ExpressionManageTarget.gifs)),
+            ],
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: HollowSpacing.xs),
+            child: Text(
+              'Powered by KLIPY',
+              style:
+                  HollowTypography.micro.copyWith(color: hollow.textTertiary),
+            ),
           ),
-        ),
       ],
     );
   }
@@ -478,6 +519,8 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
       children: [
         _tabItem(GifPickerTab.popular, 'Popular'),
         const SizedBox(width: HollowSpacing.sm),
+        _tabItem(GifPickerTab.mine, 'Mine'),
+        const SizedBox(width: HollowSpacing.sm),
         _tabItem(GifPickerTab.favorites, 'Favourites'),
         const SizedBox(width: HollowSpacing.sm),
         _tabItem(GifPickerTab.recent, 'Recent'),
@@ -488,9 +531,10 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   Widget _tabItem(GifPickerTab tab, String label) {
     return HollowChip(
       label: label,
-      // Searching is its own view, so nothing is selected while the field has
-      // text and tapping a tab is the way back out.
-      selected: _tab == tab && _search.isEmpty,
+      // A KLIPY search is its own view, so nothing is selected while the field
+      // has text and tapping a tab is the way back out. Mine's search filters
+      // Mine, which stays selected.
+      selected: _tab == tab && (_search.isEmpty || tab == GifPickerTab.mine),
       semanticLabel: '$label GIFs tab',
       onTap: () => _selectTab(tab),
     );
@@ -498,9 +542,11 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
 
   Widget _content(HollowTheme hollow) {
     if (!_networkView) {
-      return _tab == GifPickerTab.favorites
-          ? _favoritesView(hollow)
-          : _recentView(hollow);
+      return switch (_tab) {
+        GifPickerTab.mine => _mineView(hollow),
+        GifPickerTab.favorites => _favoritesView(hollow),
+        _ => _recentView(hollow),
+      };
     }
     if (_loading) {
       return const Center(child: HollowSpinner.medium(delayed: true));
@@ -515,7 +561,40 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
       );
     }
     if (_items.isEmpty) return const HollowEmptyState(title: 'No GIFs found');
-    return _grid(hollow, _items);
+    return _grid(hollow, [for (final i in _items) _Entry.remote(i)]);
+  }
+
+  /// Your own GIFs, with a "Converting" cell first for each upload under way.
+  Widget _mineView(HollowTheme hollow) {
+    final async = ref.watch(personalGifsProvider);
+    final converting = ref.watch(ownGifUploadsProvider);
+    if (!async.hasValue) {
+      if (!async.hasError) return const SizedBox.shrink();
+      return HollowEmptyState(
+        title: "Your GIFs didn't load",
+        action: HollowButton.ghost(
+          onPressed: () => ref.invalidate(personalGifsProvider),
+          child: const Text('Try again'),
+        ),
+      );
+    }
+    final all = async.value!;
+    final shown = _search.isEmpty
+        ? all
+        : all.where((g) => g.name.toLowerCase().contains(_search)).toList();
+    if (shown.isEmpty && converting == 0) {
+      return all.isEmpty
+          ? const HollowEmptyState(
+              title: 'No GIFs of your own yet',
+              description: 'Upload one from your files, or save a GIF someone '
+                  'sent you.',
+            )
+          : const HollowEmptyState(title: 'No matches');
+    }
+    return _grid(hollow, [
+      for (var i = 0; i < converting; i++) const _Entry.converting(),
+      for (final g in shown) _Entry.own(g.hash, g.w, g.h, g.name),
+    ], inMine: true);
   }
 
   Widget _favoritesView(HollowTheme hollow) {
@@ -536,15 +615,17 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
                       title: 'This list is empty',
                       description: 'Right-click a favourite to add it.',
                     )
-              : _grid(hollow, [for (final g in saved) g.toItem(base)],
+              : _grid(hollow, [for (final g in saved) _Entry.remote(g.toItem(base))],
                   inFavorites: true),
         ),
       ],
     );
   }
 
+  /// Choosing a list is picking, so it stays here; renaming and deleting a
+  /// list live in Settings > Stickers, GIFs & emotes.
   Widget _listRow(HollowTheme hollow, GifLibrary library) {
-    if (_listEditId != null) return _listNameField(hollow);
+    if (_creatingList) return _listNameField(hollow);
     final current = library.collections
         .where((c) => c.id == _collectionId)
         .firstOrNull;
@@ -558,9 +639,6 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
           label: label,
           semanticLabel: 'Favourites list: $label',
           onOpen: (at) => _openListPicker(library, at),
-          onOptions: current == null
-              ? null
-              : (at) => _showListMenu(current.id, current.name, at),
         ),
       ),
     );
@@ -590,7 +668,7 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
           label: 'New list',
           onTap: () {
             _listNameController.text = '';
-            setState(() => _listEditId = '');
+            setState(() => _creatingList = true);
           },
         ),
       ],
@@ -598,20 +676,14 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
   }
 
   Widget _listNameField(HollowTheme hollow) {
-    final creating = _listEditId!.isEmpty;
     void commit() {
-      final notifier = ref.read(gifLibraryProvider.notifier);
-      final name = _listNameController.text;
-      if (creating) {
-        final id = notifier.createCollection(name);
-        setState(() {
-          _listEditId = null;
-          if (id != null) _collectionId = id;
-        });
-      } else {
-        notifier.renameCollection(_listEditId!, name);
-        setState(() => _listEditId = null);
-      }
+      final id = ref
+          .read(gifLibraryProvider.notifier)
+          .createCollection(_listNameController.text);
+      setState(() {
+        _creatingList = false;
+        if (id != null) _collectionId = id;
+      });
     }
 
     return Padding(
@@ -622,7 +694,7 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
           Expanded(
             child: HollowTextField(
               controller: _listNameController,
-              hintText: creating ? 'New list name' : 'Rename list',
+              hintText: 'New list name',
               isDense: true,
               autofocus: true,
               maxLength: kMaxGifListNameLength,
@@ -630,52 +702,18 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
             ),
           ),
           const SizedBox(width: HollowSpacing.xs),
-          HollowPressable(
-            onTap: commit,
-            semanticLabel: creating ? 'Create list' : 'Rename list',
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
-            padding: const EdgeInsets.all(HollowSpacing.sm),
-            child: Icon(LucideIcons.check, size: 14, color: hollow.accentText),
+          HollowIconButton(
+            icon: LucideIcons.check,
+            label: 'Create list',
+            onPressed: commit,
           ),
-          HollowPressable(
-            onTap: () => setState(() => _listEditId = null),
-            semanticLabel: 'Cancel',
-            borderRadius: BorderRadius.circular(hollow.radiusMd),
-            padding: const EdgeInsets.all(HollowSpacing.sm),
-            child: Icon(LucideIcons.x, size: 14, color: hollow.textSecondary),
+          HollowIconButton(
+            icon: LucideIcons.x,
+            label: 'Cancel',
+            onPressed: () => setState(() => _creatingList = false),
           ),
         ],
       ),
-    );
-  }
-
-  void _showListMenu(String id, String name, Offset globalPosition) {
-    final notifier = ref.read(gifLibraryProvider.notifier);
-    showGifMenu(
-      context,
-      globalPosition,
-      header: name,
-      items: [
-        GifMenuItem(
-          icon: LucideIcons.pencil,
-          label: 'Rename list',
-          onTap: () {
-            _listNameController.text = name;
-            setState(() => _listEditId = id);
-          },
-        ),
-        GifMenuItem(
-          icon: LucideIcons.trash2,
-          label: 'Delete list',
-          danger: true,
-          onTap: () {
-            notifier.deleteCollection(id);
-            setState(() {
-              if (_collectionId == id) _collectionId = null;
-            });
-          },
-        ),
-      ],
     );
   }
 
@@ -688,17 +726,22 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
         description: 'GIFs you send show up here.',
       );
     }
-    return _grid(hollow, [for (final g in recents) g.toItem(base)],
-        inRecents: true);
+    return _grid(hollow, [
+      for (final g in recents)
+        g.isOwn
+            ? _Entry.own(g.hash!, g.w, g.h, g.title)
+            : _Entry.remote(g.toItem(base)),
+    ], inRecents: true);
   }
 
   static const _gap = 4.0;
 
   Widget _grid(
     HollowTheme hollow,
-    List<gifs_api.GifItem> items, {
+    List<_Entry> entries, {
     bool inFavorites = false,
     bool inRecents = false,
+    bool inMine = false,
   }) {
     return LayoutBuilder(builder: (context, constraints) {
       final colW =
@@ -708,8 +751,8 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
       // Masonry from known aspect ratios, so nothing reflows when bytes land.
       final colTops = [0.0, 0.0];
       final cols = [<Widget>[], <Widget>[]];
-      for (final item in items) {
-        final aspect = (item.w / item.h).clamp(0.6, 2.5);
+      for (final (n, entry) in entries.indexed) {
+        final aspect = (entry.w / entry.h).clamp(0.6, 2.5);
         final cellH = colW / aspect;
         final c = colTops[0] <= colTops[1] ? 0 : 1;
         final top = colTops[c];
@@ -720,9 +763,13 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
         // cells opens that many downloads the moment the picker opens.
         final nearViewport = top < _scrollOffset + viewport * 2 &&
             top + cellH > _scrollOffset - viewport;
-        cols[c].add(Padding(
-          padding: const EdgeInsets.only(bottom: _gap),
-          child: _GifCell(
+        final item = entry.item;
+        final Widget cell;
+        if (entry.converting) {
+          cell = _ConvertingCell(
+              key: ValueKey('converting-$n'), width: colW, height: cellH);
+        } else if (item != null) {
+          cell = _GifCell(
             key: ValueKey(item.id),
             item: item,
             width: colW,
@@ -734,7 +781,23 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
             onTap: () => _pick(item),
             actions: (_) => _cellActions(item,
                 inFavorites: inFavorites, inRecents: inRecents),
-          ),
+          );
+        } else {
+          cell = _OwnGifCell(
+            key: ValueKey('own-${entry.hash}'),
+            hash: entry.hash!,
+            name: entry.name,
+            width: colW,
+            height: cellH,
+            enabled: _pickingId == null,
+            onTap: () => _pickOwn(entry),
+            actions: (_) => _ownActions(entry,
+                inRecents: inRecents, inMine: inMine),
+          );
+        }
+        cols[c].add(Padding(
+          padding: const EdgeInsets.only(bottom: _gap),
+          child: cell,
         ));
         colTops[c] = top + cellH + _gap;
       }
@@ -761,6 +824,48 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
         ),
       );
     });
+  }
+
+  /// An own GIF is already a local blob: it sends as the same token a picked
+  /// KLIPY GIF does.
+  void _pickOwn(_Entry entry) {
+    ref
+        .read(gifLibraryProvider.notifier)
+        .noteUsedOwn(entry.hash!, entry.w, entry.h);
+    widget.onSelect('[a:g:${entry.hash}:${entry.w}:${entry.h}]');
+  }
+
+  List<GifMenuItem> _ownActions(_Entry entry,
+      {required bool inRecents, required bool inMine}) {
+    return [
+      if (inRecents)
+        GifMenuItem(
+          icon: LucideIcons.x,
+          label: 'Remove from recent',
+          onTap: () =>
+              ref.read(gifLibraryProvider.notifier).removeRecent(entry.hash!),
+        ),
+      if (inMine)
+        GifMenuItem(
+          icon: LucideIcons.trash2,
+          label: 'Remove from my GIFs',
+          danger: true,
+          onTap: () async {
+            try {
+              await own_gifs_api.removePersonalGif(hash: entry.hash!);
+              ref.invalidate(personalGifsProvider);
+            } catch (e) {
+              if (mounted) {
+                HollowToast.show(
+                    context,
+                    friendlyError(e,
+                        fallback: "Couldn't remove the GIF. Try again."),
+                    type: HollowToastType.error);
+              }
+            }
+          },
+        ),
+    ];
   }
 
   /// A cell's own actions, for its right-click menu and its kept preview.
@@ -796,7 +901,7 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
             label: 'New list…',
             onTap: () {
               _listNameController.text = '';
-              setState(() => _listEditId = '');
+              setState(() => _creatingList = true);
             },
           ),
         if (inRecents)
@@ -808,6 +913,38 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
           ),
     ];
   }
+}
+
+/// One masonry cell's content: a KLIPY row, one of your own GIFs, or an upload
+/// still converting.
+@immutable
+class _Entry {
+  final gifs_api.GifItem? item;
+  final String? hash;
+  final int w;
+  final int h;
+  final String name;
+  final bool converting;
+
+  _Entry.remote(gifs_api.GifItem this.item)
+      : hash = null,
+        w = item.w,
+        h = item.h,
+        name = '',
+        converting = false;
+
+  const _Entry.own(String this.hash, this.w, this.h, this.name)
+      : item = null,
+        converting = false;
+
+  /// A placeholder the size of a 4:3 GIF.
+  const _Entry.converting()
+      : item = null,
+        hash = null,
+        w = 4,
+        h = 3,
+        name = '',
+        converting = true;
 }
 
 // An OverlayEntry on top of the root overlay: the picker is itself a raw
@@ -1270,6 +1407,92 @@ class _GifCellState extends ConsumerState<_GifCell> {
           size: 16,
           color: isFavorite ? hollow.accent : HollowColors.onMedia,
         ),
+      ),
+    );
+  }
+}
+
+/// An upload still converting: a quiet placeholder the size of a GIF.
+class _ConvertingCell extends StatelessWidget {
+  final double width;
+  final double height;
+
+  const _ConvertingCell({super.key, required this.width, required this.height});
+
+  @override
+  Widget build(BuildContext context) {
+    final hollow = HollowTheme.of(context);
+    return Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        color: hollow.elevated,
+        borderRadius: BorderRadius.circular(hollow.radiusMd),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const HollowSpinner(),
+          const SizedBox(height: HollowSpacing.sm),
+          Text('Converting',
+              style:
+                  HollowTypography.caption.copyWith(color: hollow.textSecondary)),
+        ],
+      ),
+    );
+  }
+}
+
+/// One of your own GIFs: a local blob drawn through the image gate
+/// (`emoteBytesProvider`), never a URL.
+class _OwnGifCell extends StatelessWidget {
+  final String hash;
+  final String name;
+  final double width;
+  final double height;
+  final bool enabled;
+  final VoidCallback onTap;
+  final List<GifMenuItem> Function(Offset globalPosition) actions;
+
+  const _OwnGifCell({
+    super.key,
+    required this.hash,
+    required this.name,
+    required this.width,
+    required this.height,
+    required this.enabled,
+    required this.onTap,
+    required this.actions,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final hollow = HollowTheme.of(context);
+    final label = name.trim();
+    Widget image(double w, double h) => ChatAssetImage(
+          kind: 'g',
+          hash: hash,
+          aspect: w / h,
+          width: w,
+          height: h,
+          borderRadius: BorderRadius.circular(hollow.radiusMd),
+        );
+    final previewW = width >= height
+        ? kExpressionPreviewMedia
+        : kExpressionPreviewMedia * width / height;
+    return ExpressionPreviewTarget(
+      data: ExpressionPreviewData(
+        label: label.isEmpty ? 'GIF' : label,
+        media: (_) => image(previewW, previewW * height / width),
+      ),
+      onSend: enabled ? onTap : null,
+      actions: actions,
+      child: HollowPressable(
+        onTap: enabled ? onTap : null,
+        semanticLabel: label.isEmpty ? 'Insert GIF' : 'Insert GIF $label',
+        borderRadius: BorderRadius.circular(hollow.radiusMd),
+        padding: EdgeInsets.zero,
+        child: image(width, height),
       ),
     );
   }

@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 import 'gifs.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `clean_label`, `max_pack_file_bytes`, `open_pack`, `pack_blob_cap`, `pack_signature_is_valid`, `pack_signing_payload`, `pack_unpack_budget`, `send_command`
+// These functions are ignored because they are not marked as `pub`: `clean_label`, `max_pack_file_bytes`, `open_pack`, `pack_blob_cap`, `pack_signature_is_valid`, `pack_signing_payload`, `pack_unpack_budget`, `send_command`, `store_sticker_source`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `OpenPack`, `PackItem`, `PackManifest`
 
 /// Wire token for a sticker, as inserted into message text.
@@ -22,10 +22,42 @@ Uint32List stickerLimits() =>
 /// Process a user-picked image into a sticker blob and cache it locally. Re-encoding
 /// here IS the sanitization step, the same argument emotes and GIFs make. The caller
 /// then registers it via [add_personal_sticker] or [add_server_sticker].
+///
+/// The bytes pass the upload gates first (size, header, the pure-Rust decode), so the
+/// transcoder's own decoders never parse a file nobody checked.
 Future<ProcessedSticker> processAndStoreSticker({
   required List<int> rawBytes,
 }) => RustLib.instance.api.crateApiStickersProcessAndStoreSticker(
   rawBytes: rawBytes,
+);
+
+/// [process_and_store_sticker] for a picked file, refused by its size before it is read.
+Future<ProcessedSticker> processAndStoreStickerFile({required String path}) =>
+    RustLib.instance.api.crateApiStickersProcessAndStoreStickerFile(path: path);
+
+/// Keeps a sticker someone sent in `pack`. No bytes move: the blob must already be
+/// stored here AND stored as kind `sticker` (pulled under the sticker cap, so a GIF's
+/// 2 MB blob never becomes a sticker others refuse), and its size and motion are read
+/// from the stored WebP, never from the message.
+///
+/// A sticker the vault already holds is not kept twice: nothing is written and the
+/// answer names a pack it is in (`""` = Ungrouped). `None` = kept in `pack` now.
+Future<String?> saveStickerFromMessage({
+  required String hash,
+  required String pack,
+}) => RustLib.instance.api.crateApiStickersSaveStickerFromMessage(
+  hash: hash,
+  pack: pack,
+);
+
+/// Puts `hashes` first in `pack`, in that order: the picker strip shows a pack by its
+/// first sticker, and a saved pack lists them in this order.
+Future<void> reorderPersonalStickerPack({
+  required String pack,
+  required List<String> hashes,
+}) => RustLib.instance.api.crateApiStickersReorderPersonalStickerPack(
+  pack: pack,
+  hashes: hashes,
 );
 
 Future<void> addPersonalSticker({
@@ -52,6 +84,18 @@ Future<void> removePersonalSticker({
 }) => RustLib.instance.api.crateApiStickersRemovePersonalSticker(
   pack: pack,
   hash: hash,
+);
+
+/// Takes `hashes` out of `pack`. Out of a named pack, a sticker no other pack holds
+/// moves to Ungrouped instead of leaving your stickers; out of Ungrouped it leaves
+/// (the caller asks first). All or nothing: a full Ungrouped refuses the whole call.
+/// Answers how many moved to Ungrouped.
+Future<int> removeFromPersonalStickerPack({
+  required String pack,
+  required List<String> hashes,
+}) => RustLib.instance.api.crateApiStickersRemoveFromPersonalStickerPack(
+  pack: pack,
+  hashes: hashes,
 );
 
 /// Delete a whole pack. The blobs stay cached, because they are content-addressed and

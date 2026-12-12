@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::network::{get_http_runtime, get_node, get_runtime};
 use super::storage::get_store;
 use crate::node;
+use crate::node::upload_gate::{self, UploadKind};
 
 /// Base URL of the Hollow website's cached FFZ endpoint.
 const FFZ_ENDPOINT: &str = "https://hollow.anonlisten.com/ffz/search.php";
@@ -66,12 +67,27 @@ pub fn emote_token(name: String, hash: String) -> String {
 
 // ── Local processing + blob cache ─────────────────────────────────────
 
-/// Process a user-picked image (PNG/JPG/WebP/GIF) into an emote blob and
-/// cache it locally. Caller then registers it via [add_personal_emote] or
-/// [add_server_emote].
+/// Process image bytes (PNG/JPG/WebP/GIF) into an emote blob and cache it locally.
+/// Caller then registers it via [add_personal_emote] or [add_server_emote].
+///
+/// The bytes pass the upload gates first (size, header, the pure-Rust decode), so the
+/// transcoder's own decoders never parse a file nobody checked.
 #[frb]
 pub fn process_and_store_emote(raw_bytes: Vec<u8>) -> Result<ProcessedEmote, String> {
-    let (bytes, animated) = crate::node::image_convert::process_emote_image(&raw_bytes)?;
+    store_emote_source(&raw_bytes)
+}
+
+/// [process_and_store_emote] for a picked file, refused by its size before it is read.
+#[frb]
+pub fn process_and_store_emote_file(path: String) -> Result<ProcessedEmote, String> {
+    let raw = upload_gate::read_source(&path, UploadKind::Emote)?;
+    store_emote_source(&raw)
+}
+
+fn store_emote_source(raw: &[u8]) -> Result<ProcessedEmote, String> {
+    upload_gate::judge_source(raw, UploadKind::Emote)?;
+    let (bytes, animated) = crate::node::image_convert::process_emote_image(raw)
+        .map_err(|e| upload_gate::transcode_failed(UploadKind::Emote, &e))?;
     let hash = hex::encode(Sha256::digest(&bytes));
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
@@ -420,5 +436,64 @@ mod tests {
         let rows = parse_ffz_rows(&items);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, 1);
+    }
+
+    // a18-packs fix round: picked emote files pass the upload gates
+
+    fn emote_store() -> std::sync::MutexGuard<'static, ()> {
+        let lock = crate::api::storage::store_test_lock();
+        crate::api::storage::set_test_store(
+            crate::storage::MessageStore::open(":memory:", &"cd".repeat(32)).unwrap(),
+        );
+        lock
+    }
+
+    #[test]
+    fn an_emote_file_over_25_mb_is_refused_before_it_is_read() {
+        let _s = emote_store();
+        let work = crate::test_tmp::tempdir().unwrap();
+        let path = work.path().join("huge.png");
+        std::fs::File::create(&path).unwrap().set_len(upload_gate::MAX_SOURCE_BYTES + 1).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Unreadable, so only its size can refuse it.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let err = process_and_store_emote_file(path.to_string_lossy().into_owned()).err().unwrap();
+        assert!(err.contains("over 25 MB"), "{err}");
+        let err = process_and_store_emote(vec![0u8; (upload_gate::MAX_SOURCE_BYTES + 1) as usize]).err().unwrap();
+        assert!(err.contains("over 25 MB"), "the bytes path holds the same cap: {err}");
+    }
+
+    #[test]
+    fn an_emote_upload_the_check_refuses_never_reaches_the_transcoder() {
+        let _s = emote_store();
+        let long = crate::api::own_gifs::tests::gif(301, 8);
+        let err = process_and_store_emote(long).err().unwrap();
+        assert!(err.contains("more than 300 frames"), "{err}");
+        // The emote path decodes a GIF whole at its own size.
+        let big = upload_gate::tests::sparse_gif(1600, 20);
+        let err = process_and_store_emote(big).err().unwrap();
+        assert!(err.contains("too many frames for its size"), "{err}");
+        let mut junk = b"\x89PNG\r\n\x1a\n".to_vec();
+        junk.extend_from_slice(&[0u8; 64]);
+        let err = process_and_store_emote(junk).err().unwrap();
+        assert!(err.contains("can't read that file"), "{err}");
+    }
+
+    #[test]
+    fn a_picked_emote_file_is_converted_and_stored() {
+        let _s = emote_store();
+        let work = crate::test_tmp::tempdir().unwrap();
+        let path = work.path().join("pog.gif");
+        std::fs::write(&path, crate::api::own_gifs::tests::gif(4, 96)).unwrap();
+        let got = process_and_store_emote_file(path.to_string_lossy().into_owned()).unwrap();
+        assert!(got.animated);
+        let store = get_store();
+        let guard = store.lock().unwrap();
+        let (bytes, kind) = guard.as_ref().unwrap().load_asset_blob(&got.hash).unwrap().unwrap();
+        assert_eq!(kind, "emote");
+        assert_eq!(crate::node::image_convert::webp_header_dimensions(&bytes), Some((64, 64)));
     }
 }

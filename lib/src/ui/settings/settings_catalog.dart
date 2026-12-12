@@ -19,6 +19,7 @@ extension SettingsCategoryMeta on SettingsCategory {
         SettingsCategory.security => 'Security',
         SettingsCategory.devices => 'Devices',
         SettingsCategory.appearance => 'Appearance',
+        SettingsCategory.expressions => 'Stickers, GIFs & emotes',
         SettingsCategory.accessibility => 'Accessibility',
         SettingsCategory.notifications => 'Notifications',
         SettingsCategory.audio => 'Audio & video',
@@ -35,6 +36,7 @@ extension SettingsCategoryMeta on SettingsCategory {
         SettingsCategory.security => LucideIcons.shield,
         SettingsCategory.devices => LucideIcons.smartphone,
         SettingsCategory.appearance => LucideIcons.palette,
+        SettingsCategory.expressions => LucideIcons.sticker,
         SettingsCategory.accessibility => LucideIcons.accessibility,
         SettingsCategory.notifications => LucideIcons.bell,
         SettingsCategory.audio => LucideIcons.mic,
@@ -53,6 +55,7 @@ extension SettingsCategoryMeta on SettingsCategory {
         SettingsCategory.devices =>
           SettingsGroup.account,
         SettingsCategory.appearance ||
+        SettingsCategory.expressions ||
         SettingsCategory.accessibility ||
         SettingsCategory.notifications ||
         SettingsCategory.audio ||
@@ -138,6 +141,9 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Places', SettingsCategory.appearance, 'sidebar items dock rail hide hidden show home share archive conferences shop'),
   SettingsSearchEntry('Keep running when closed', SettingsCategory.appearance, 'tray minimize'),
   SettingsSearchEntry('Open full profiles', SettingsCategory.appearance, 'profile card expanded'),
+  SettingsSearchEntry('Sticker packs', SettingsCategory.expressions, 'sticker pack hollow-pack import export save file order'),
+  SettingsSearchEntry('Your GIFs', SettingsCategory.expressions, 'gif upload own animated favourite list'),
+  SettingsSearchEntry('Your emotes', SettingsCategory.expressions, 'emote emoji custom rename'),
   SettingsSearchEntry('Interface', SettingsCategory.accessibility, 'zoom scale size bigger'),
   SettingsSearchEntry('Chat text', SettingsCategory.accessibility, 'font text size bigger'),
   SettingsSearchEntry('Side panels', SettingsCategory.accessibility, 'panel size'),

@@ -7,6 +7,7 @@ enum SettingsCategory {
   security,
   devices,
   appearance,
+  expressions,
   accessibility,
   notifications,
   audio,
@@ -17,6 +18,13 @@ enum SettingsCategory {
   about,
   help,
 }
+
+/// The tab Settings > Stickers, GIFs & emotes shows; the pickers' Manage
+/// buttons set it before opening the page.
+enum ExpressionsTab { stickers, gifs, emotes }
+
+final expressionsTabProvider =
+    StateProvider<ExpressionsTab>((_) => ExpressionsTab.stickers);
 
 /// Whether Settings covers the centre. Written ONLY by [setShellTab]; open and
 /// close it through [openSettings] / [toggleSettings].

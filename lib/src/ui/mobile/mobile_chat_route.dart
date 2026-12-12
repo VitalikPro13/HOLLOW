@@ -1,4 +1,6 @@
-﻿import 'dart:async';
+﻿import 'package:hollow/src/ui/chat/save_asset_action.dart';
+import 'package:hollow/src/ui/chat/expression_manage.dart';
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -1299,6 +1301,12 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
               onSharePack: (path, name) async {
                 close();
                 await _shareFileToChat(path, name);
+              },
+              // The page goes over the chat, so back returns to it.
+              onManage: (target) {
+                close();
+                openExpressionManagePhone(context, ref, target,
+                    _isConference ? null : widget.serverId);
               },
             ),
           ),
@@ -2857,6 +2865,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     showMobileMessageActions(
       context: context,
       messageText: _dmPreview(msg),
+      saveAsset: _saveAssetFor(msg.text),
       senderName: senderName,
       timestamp: _formatTime(msg.timestamp),
       isMe: msg.isMe,
@@ -2908,6 +2917,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     showMobileMessageActions(
       context: context,
       messageText: _channelPreview(msg),
+      saveAsset: _saveAssetFor(msg.text),
       senderName: senderName,
       timestamp: _formatTime(msg.timestamp),
       isMe: msg.isMe,
@@ -2968,6 +2978,16 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       messageId != null && isMe && attachment == null
           ? () => _startEditing(messageId)
           : null;
+
+  /// "Save to my GIFs" / "Save to my stickers" for a message that shows one.
+  ({String label, VoidCallback onTap})? _saveAssetFor(String text) {
+    final asset = savableAssetIn(text);
+    if (asset == null) return null;
+    return (
+      label: saveAssetLabel(asset),
+      onTap: () => saveAssetFromMessage(context, ref, asset),
+    );
+  }
 
   VoidCallback? _copyActionFor(String text) =>
       text.isNotEmpty && !text.startsWith(_kFilePrefix)
