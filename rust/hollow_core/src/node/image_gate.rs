@@ -10,6 +10,8 @@ use std::collections::HashSet;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use image::ImageFormat;
+
 use super::image_check::{self, Budget, Facts, Refusal, RULE};
 use crate::storage::MessageStore;
 
@@ -113,7 +115,7 @@ fn run_job<T: Send + 'static>(
     budget: Budget,
     slot_wait: Duration,
     slack: Duration,
-    job: fn(&[u8], &Budget) -> Result<T, Refusal>,
+    job: impl FnOnce(&[u8], &Budget) -> Result<T, Refusal> + Send + 'static,
     started: impl FnOnce(),
 ) -> Ran<T> {
     let Some(slot) = Slot::take(slot_wait) else {
@@ -565,6 +567,188 @@ fn draw_later(bytes: Vec<u8>) {
     }
 }
 
+/// `image_verdicts` rule of a Save as conversion's marks. Its rows are keyed by
+/// [`save_key`], so they never replace the check's own row for the same bytes.
+pub(crate) const SAVE_RULE: i64 = 2;
+/// How long a Save waits for an image slot: the person tapped it and waits for
+/// this answer, and a check holds a slot at most `Budget::PEER.max_time`.
+pub(crate) const SAVE_SLOT_WAIT: Duration = Duration::from_secs(15);
+
+/// Save sentences a person reads (no colon, no generic size or time phrase).
+pub(crate) const SAVE_UNSAFE: &str =
+    "Hollow can't open this picture safely, so it can't change its format. Save it as WebP instead.";
+pub(crate) const SAVE_BUSY: &str = "Hollow is busy checking other pictures. Try saving again in a moment.";
+pub(crate) const SAVE_UNDER_WAY: &str = "Hollow is already saving this picture.";
+pub(crate) const SAVE_DIED: &str =
+    "Hollow closed more than once while saving this picture in another format. Save it as WebP instead.";
+
+/// The `image_verdicts` key of a Save as decode of the bytes hashing to `hash`,
+/// frame by frame or as one still. Keyed by that route, never by format: a still
+/// decodes the same way whatever it is saved as, an animation the same way for
+/// PNG and GIF, so a decode the process dies in counts once for all of them.
+pub(crate) fn save_key(hash: &str, frames: bool) -> String {
+    format!("save1:{}:{hash}", if frames { "frames" } else { "still" })
+}
+
+/// A Save's hold on its decode: the in-flight key and, once written, the run's
+/// mark. The caller and the job thread share it, and the thread can outlive a
+/// caller that stopped waiting: the last to let go clears the mark (the process
+/// outlived the decode) and only then frees the key, so a re-tap meanwhile is
+/// "under way", never a second decode, and a death meanwhile still counts.
+struct SaveHold<R: Fn(&str, i64, Option<i64>)> {
+    key: String,
+    marked: std::sync::atomic::AtomicBool,
+    record: R,
+}
+
+impl<R: Fn(&str, i64, Option<i64>)> Drop for SaveHold<R> {
+    fn drop(&mut self) {
+        if *self.marked.get_mut() {
+            (self.record)(&self.key, SAVE_RULE, None);
+        }
+        if let Ok(mut f) = in_flight().lock() {
+            f.remove(&self.key);
+        }
+    }
+}
+
+/// `bytes` converted to `format` for Save as, through the same door as every other
+/// decode of a peer's image: the check's verdict first (bytes it refused, or whose
+/// checks the process died in twice, are never decoded again), then the conversion
+/// in an image slot under its own death marks ([`step`]), one at a time per picture
+/// and decode route ([`save_key`]), given up at `image_convert::SAVE_MAX_TIME`.
+/// `lookup` and `record` take the row's key and rule.
+pub(crate) fn save_with(
+    bytes: &[u8],
+    format: ImageFormat,
+    slot_wait: Duration,
+    lookup: impl Fn(&str, i64) -> Option<(i64, i64)>,
+    record: impl Fn(&str, i64, Option<i64>) + Send + Sync + 'static,
+) -> Result<Vec<u8>, String> {
+    let waits = SaveWaits { slot: slot_wait, run: super::image_convert::SAVE_MAX_TIME, slack: JOIN_SLACK };
+    save_run(bytes, format, waits, super::image_convert::convert_for_save, lookup, record)
+}
+
+/// A Save's waits: for an image slot, for its own run, and the caller's slack past that.
+struct SaveWaits {
+    slot: Duration,
+    run: Duration,
+    slack: Duration,
+}
+
+/// [`save_with`] with its waits and conversion given (a test overruns them).
+fn save_run(
+    bytes: &[u8],
+    format: ImageFormat,
+    waits: SaveWaits,
+    convert: impl FnOnce(&[u8], ImageFormat, std::time::Instant) -> Result<Vec<u8>, String> + Send + 'static,
+    lookup: impl Fn(&str, i64) -> Option<(i64, i64)>,
+    record: impl Fn(&str, i64, Option<i64>) + Send + Sync + 'static,
+) -> Result<Vec<u8>, String> {
+    let slot_wait = waits.slot;
+    match judge_with(bytes, slot_wait, |h| lookup(h, RULE), |h, c| record(h, RULE, c)) {
+        Verdict::Pass => {}
+        Verdict::Refused => return Err(SAVE_UNSAFE.into()),
+        Verdict::NotYet => return Err(SAVE_BUSY.into()),
+    }
+    let hash = digest(bytes);
+    let frames = super::image_convert::save_decodes_frames(bytes, format);
+    let key = save_key(&hash, frames);
+    let mut mark = CODE_CHECKING;
+    if let Some((code, at)) = lookup(&key, SAVE_RULE) {
+        match step(&key, code, at) {
+            Step::Known(Verdict::NotYet) => return Err(SAVE_UNDER_WAY.into()),
+            Step::Known(Verdict::Refused) => return Err(SAVE_DIED.into()),
+            Step::Known(Verdict::Pass) => {}
+            Step::Try(m) => mark = m,
+            Step::Stop(code) => {
+                hollow_log!("[HOLLOW-SECURITY] No Save as for {}: the process died in it twice", &hash[..12]);
+                record(&key, SAVE_RULE, Some(code));
+                return Err(SAVE_DIED.into());
+            }
+        }
+    }
+    if !in_flight().lock().is_ok_and(|mut f| f.insert(key.clone())) {
+        return Err(SAVE_UNDER_WAY.into());
+    }
+    let hold = std::sync::Arc::new(SaveHold { key, marked: false.into(), record });
+    let in_job = hold.clone();
+    let budget = Budget { max_time: waits.run, ..Budget::PEER };
+    let ran = run_job(
+        bytes,
+        budget,
+        slot_wait,
+        waits.slack,
+        move |b, budget| {
+            let _hold = in_job;
+            let deadline = std::time::Instant::now() + budget.max_time;
+            Ok(convert(b, format, deadline))
+        },
+        || {
+            (hold.record)(&hold.key, SAVE_RULE, Some(mark));
+            hold.marked.store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+    );
+    drop(hold);
+    match ran {
+        Ran::Done(Ok(converted)) => converted,
+        // Outran its own deadline by the slack: its thread keeps the hold until it ends.
+        Ran::Done(Err(Refusal::OverTime)) if frames => Err(super::image_convert::save_deadline_error(format)),
+        Ran::Done(Err(Refusal::OverTime)) => Err(super::image_convert::save_still_deadline_error(format)),
+        Ran::Done(Err(why)) => {
+            hollow_log!("[HOLLOW-SECURITY] Save as of {} ended: it {why}", &hash[..12]);
+            Err(super::image_convert::SAVE_FAILED.into())
+        }
+        Ran::Busy => Err(SAVE_BUSY.into()),
+    }
+}
+
+/// [`save_with`] against a store this caller holds.
+#[cfg(test)]
+pub(crate) fn save_in(
+    store: &std::sync::Arc<Mutex<MessageStore>>,
+    bytes: &[u8],
+    format: ImageFormat,
+    slot_wait: Duration,
+) -> Result<Vec<u8>, String> {
+    let kept = store.clone();
+    save_with(bytes, format, slot_wait, |k, rule| store.lock().ok()?.image_verdict(k, rule), move |k, rule, code| {
+        let Ok(store) = kept.lock() else { return };
+        match code {
+            Some(code) => {
+                let _ = store.record_image_verdict(k, code, rule);
+            }
+            None => store.forget_image_verdict(k),
+        }
+    })
+}
+
+/// Save as of `bytes` in the format named by `target` (an extension), against the
+/// app's shared store, locked only around each lookup and record. Runs on Flutter's
+/// FFI pool: the person waits for this answer, so it may wait [`SAVE_SLOT_WAIT`].
+pub(crate) fn save_as(bytes: &[u8], target: &str) -> Result<Vec<u8>, String> {
+    let format = super::image_convert::save_format(target)?;
+    let store = crate::api::storage::get_store();
+    save_with(
+        bytes,
+        format,
+        SAVE_SLOT_WAIT,
+        |k, rule| store.lock().ok()?.as_ref()?.image_verdict(k, rule),
+        |k, rule, code| {
+            if let Ok(guard) = store.lock()
+                && let Some(ms) = guard.as_ref()
+            {
+                match code {
+                    Some(code) => {
+                        let _ = ms.record_image_verdict(k, code, rule);
+                    }
+                    None => ms.forget_image_verdict(k),
+                }
+            }
+        },
+    )
+}
+
 /// `bytes` when they pass, else `None` (refused or not judged yet): the shape of
 /// every optional image field crossing to Dart.
 pub(crate) fn shown(bytes: Option<Vec<u8>>) -> Option<Vec<u8>> {
@@ -782,6 +966,316 @@ mod tests {
         assert_eq!(store.image_verdict(&digest(&good), RULE).map(|r| r.0), Some(CODE_PASS));
         store.forget_image_verdict(&digest(&good));
         assert_eq!(store.image_verdict(&digest(&good), RULE), None);
+    }
+}
+
+/// Save as of a peer's picture through the gate (#195 review): the check's verdict,
+/// an image slot, its own death marks, one at a time.
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A looping GIF of two `w` x `h` frames; `seed` keeps each test's bytes (and
+    /// so its in-flight key) its own.
+    fn gif(w: u32, h: u32, seed: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+            for c in [200u8, 40] {
+                let frame = image::RgbaImage::from_pixel(w, h, image::Rgba([c, seed, 0, 255]));
+                enc.encode_frame(image::Frame::new(frame)).unwrap();
+            }
+        }
+        out
+    }
+
+    /// The rows a Save writes, shared with a job thread that may outlive its caller.
+    type Row = (String, i64, Option<i64>);
+
+    #[derive(Clone, Default)]
+    struct Rows(Arc<Mutex<Vec<Row>>>);
+
+    impl Rows {
+        fn borrow(&self) -> std::sync::MutexGuard<'_, Vec<Row>> {
+            self.0.lock().unwrap()
+        }
+
+        fn borrow_mut(&self) -> std::sync::MutexGuard<'_, Vec<Row>> {
+            self.borrow()
+        }
+
+        fn recorder(&self) -> impl Fn(&str, i64, Option<i64>) + Send + Sync + 'static {
+            let rows = self.clone();
+            move |k, rule, c| rows.borrow().push((k.to_string(), rule, c))
+        }
+
+        /// The newest row for `key` under `rule`, as a store would read it now.
+        fn latest(&self, key: &str, rule: i64) -> Option<(i64, i64)> {
+            self.borrow().iter().rev().find(|(k, r, _)| k == key && *r == rule).and_then(|(_, _, c)| c.map(|c| (c, now_ms())))
+        }
+    }
+
+    /// [`save_with`] as PNG against the rows given: `check` for the check's own
+    /// row, `save` for the conversion's.
+    fn save_png(bytes: &[u8], check: Option<i64>, save: Option<(i64, i64)>, rows: &Rows, wait: Duration) -> Result<Vec<u8>, String> {
+        save_with(
+            bytes,
+            ImageFormat::Png,
+            wait,
+            |_, rule| if rule == RULE { check.map(|c| (c, now_ms())) } else { save },
+            rows.recorder(),
+        )
+    }
+
+    /// [`save_run`] of bytes the check passed, against the rows recorded so far.
+    fn save_live(
+        bytes: &[u8],
+        format: ImageFormat,
+        waits: SaveWaits,
+        convert: impl FnOnce(&[u8], ImageFormat, std::time::Instant) -> Result<Vec<u8>, String> + Send + 'static,
+        rows: &Rows,
+    ) -> Result<Vec<u8>, String> {
+        let seen = rows.clone();
+        let lookup = move |k: &str, rule| if rule == RULE { Some((CODE_PASS, now_ms())) } else { seen.latest(k, rule) };
+        save_run(bytes, format, waits, convert, lookup, rows.recorder())
+    }
+
+    fn real_waits() -> SaveWaits {
+        SaveWaits { slot: SLOT_WAIT, run: super::super::image_convert::SAVE_MAX_TIME, slack: JOIN_SLACK }
+    }
+
+    fn still_png(seed: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([seed, 90, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_save_decodes_only_bytes_the_check_passed() {
+        let rows = Rows::default();
+        let mut bogus = b"GIF89a".to_vec();
+        bogus.extend_from_slice(&[0x5A; 64]);
+        assert_eq!(save_png(&bogus, None, None, &rows, SLOT_WAIT), Err(SAVE_UNSAFE.to_string()));
+        let h = digest(&bogus);
+        assert_eq!(*rows.borrow(), vec![(h.clone(), RULE, Some(CODE_CHECKING)), (h, RULE, Some(CODE_REFUSED))]);
+
+        // Decodes fine, but wider than any animation a receiver shows.
+        let wide = gif(Budget::PEER.max_anim_side + 1, 2, 1);
+        assert!(image::load_from_memory(&wide).is_ok(), "the fixture itself decodes");
+        assert_eq!(save_png(&wide, None, None, &rows, SLOT_WAIT), Err(SAVE_UNSAFE.to_string()));
+
+        // A kept refusal, or checks the process died in twice, decode nothing again.
+        let good = gif(8, 8, 2);
+        rows.borrow_mut().clear();
+        for kept in [CODE_REFUSED, CODE_DIED_TWICE] {
+            assert_eq!(save_png(&good, Some(kept), None, &rows, SLOT_WAIT), Err(SAVE_UNSAFE.to_string()));
+        }
+        assert!(rows.borrow().is_empty(), "{:?}", rows.borrow());
+        assert!(save_png(&good, Some(CODE_PASS), None, &rows, SLOT_WAIT).is_ok());
+    }
+
+    #[test]
+    fn a_save_marks_its_run_before_the_decode_and_clears_it_after() {
+        let rows = Rows::default();
+        let good = gif(8, 8, 3);
+        let png = save_png(&good, Some(CODE_PASS), None, &rows, SLOT_WAIT).expect("saves");
+        assert_eq!(super::super::image_check::check(&png).map(|f| f.frames), Ok(2), "an APNG of both frames");
+        let key = save_key(&digest(&good), true);
+        assert_eq!(*rows.borrow(), vec![(key.clone(), SAVE_RULE, Some(CODE_CHECKING)), (key, SAVE_RULE, None)]);
+    }
+
+    /// A Save the process died in (a phone's memory killer) is tried once more;
+    /// a second death holds it off, as the check's own ladder does.
+    #[test]
+    fn a_save_the_process_died_in_is_tried_once_more_then_refused() {
+        let rows = Rows::default();
+        let good = gif(8, 8, 4);
+        let key = save_key(&digest(&good), true);
+        assert!(save_png(&good, Some(CODE_PASS), Some((CODE_CHECKING, 1)), &rows, SLOT_WAIT).is_ok());
+        assert_eq!(*rows.borrow(), vec![(key.clone(), SAVE_RULE, Some(CODE_CHECKING_AGAIN)), (key.clone(), SAVE_RULE, None)]);
+
+        rows.borrow_mut().clear();
+        let died = save_png(&good, Some(CODE_PASS), Some((CODE_CHECKING_AGAIN, 1)), &rows, SLOT_WAIT);
+        assert_eq!(died, Err(SAVE_DIED.to_string()));
+        assert_eq!(*rows.borrow(), vec![(key, SAVE_RULE, Some(CODE_DIED_TWICE))]);
+
+        rows.borrow_mut().clear();
+        let held = save_png(&good, Some(CODE_PASS), Some((CODE_DIED_TWICE, now_ms())), &rows, SLOT_WAIT);
+        assert_eq!(held, Err(SAVE_DIED.to_string()));
+        assert!(rows.borrow().is_empty());
+    }
+
+    /// A second tap while the first Save of the picture runs gets a sentence, not
+    /// a second decode.
+    #[test]
+    fn one_save_of_a_picture_at_a_time() {
+        let rows = Rows::default();
+        let good = gif(8, 8, 5);
+        let key = save_key(&digest(&good), true);
+        in_flight().lock().unwrap().insert(key.clone());
+        let fresh = save_png(&good, Some(CODE_PASS), None, &rows, SLOT_WAIT);
+        let marked = save_png(&good, Some(CODE_PASS), Some((CODE_CHECKING, now_ms())), &rows, SLOT_WAIT);
+        in_flight().lock().unwrap().remove(&key);
+        assert_eq!(fresh, Err(SAVE_UNDER_WAY.to_string()));
+        assert_eq!(marked, Err(SAVE_UNDER_WAY.to_string()));
+        assert!(rows.borrow().is_empty());
+    }
+
+    /// The conversion takes one of the image slots like any check: none free is
+    /// "busy", with no mark written.
+    #[test]
+    fn a_save_holds_an_image_slot() {
+        // Holds every slot: never beside a test that needs one within the FFI wait.
+        let _l = crate::api::storage::store_test_lock();
+        let held: Vec<Slot> = (0..MAX_RUNNING).filter_map(|_| Slot::take(SLOT_WAIT)).collect();
+        assert_eq!(held.len(), MAX_RUNNING);
+        let rows = Rows::default();
+        let busy = save_png(&gif(8, 8, 6), Some(CODE_PASS), None, &rows, Duration::from_millis(20));
+        drop(held);
+        assert_eq!(busy, Err(SAVE_BUSY.to_string()));
+        assert!(rows.borrow().is_empty(), "{:?}", rows.borrow());
+    }
+
+    /// Through a real store: the check's verdict is kept, the Save's mark is not.
+    #[test]
+    fn a_finished_save_leaves_only_the_checks_verdict() {
+        let store = Arc::new(Mutex::new(MessageStore::open(":memory:", &"ef".repeat(32)).unwrap()));
+        let good = gif(8, 8, 7);
+        assert!(save_in(&store, &good, ImageFormat::Gif, SLOT_WAIT).unwrap().starts_with(b"GIF8"));
+        let store = store.lock().unwrap();
+        assert_eq!(store.image_verdict(&digest(&good), RULE).map(|r| r.0), Some(CODE_PASS));
+        assert_eq!(store.image_verdict(&save_key(&digest(&good), true), SAVE_RULE), None);
+    }
+
+    /// A Save its caller stopped waiting on stays ONE run until its thread ends: a
+    /// re-tap meanwhile is told so (no second decode in a second slot, no death
+    /// counted), a process death meanwhile still finds the mark, and the thread's
+    /// end clears it for a fresh try.
+    #[test]
+    fn a_save_its_caller_gave_up_on_holds_the_picture_until_its_thread_ends() {
+        let _l = crate::api::storage::store_test_lock();
+        let rows = Rows::default();
+        let good = gif(8, 8, 8);
+        let (release, gate) = mpsc::channel::<()>();
+        let short = SaveWaits { slot: SLOT_WAIT, run: Duration::from_millis(20), slack: Duration::from_millis(20) };
+        let overrun = move |_: &[u8], _, _| {
+            let _ = gate.recv();
+            Err(super::super::image_convert::SAVE_FAILED.to_string())
+        };
+        let gave_up = save_live(&good, ImageFormat::Png, short, overrun, &rows);
+        assert_eq!(gave_up, Err(super::super::image_convert::save_deadline_error(ImageFormat::Png)));
+        let mark = rows.borrow().clone();
+        assert_eq!(mark.len(), 1, "{mark:?}");
+        assert_eq!((mark[0].1, mark[0].2), (SAVE_RULE, Some(CODE_CHECKING)), "a death while it runs still counts");
+        let key = mark[0].0.clone();
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let again = save_live(&good, ImageFormat::Png, real_waits(), move |b: &[u8], f, d| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            super::super::image_convert::convert_for_save(b, f, d)
+        }, &rows);
+        assert_eq!(again, Err(SAVE_UNDER_WAY.to_string()));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(*rows.borrow(), mark, "no death counted for a run still under way");
+
+        release.send(()).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while in_flight().lock().unwrap().contains(&key) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rows.borrow().last(), Some(&(key.clone(), SAVE_RULE, None)), "the thread's end clears its mark");
+        assert!(!in_flight().lock().unwrap().contains(&key));
+
+        rows.borrow_mut().clear();
+        assert!(save_live(&good, ImageFormat::Png, real_waits(), super::super::image_convert::convert_for_save, &rows).is_ok());
+        assert_eq!(rows.borrow().first(), Some(&(key, SAVE_RULE, Some(CODE_CHECKING))), "a fresh first try");
+    }
+
+    /// The sentence for a Save given up on names what it was turning: an animation
+    /// or a picture.
+    #[test]
+    fn a_save_given_up_on_names_what_it_was_turning() {
+        use super::super::image_convert as ic;
+        let _l = crate::api::storage::store_test_lock();
+        let cases = [(still_png(2), ic::save_still_deadline_error(ImageFormat::Png)), (gif(8, 8, 10), ic::save_deadline_error(ImageFormat::Png))];
+        for (bytes, said) in cases {
+            let (release, gate) = mpsc::channel::<()>();
+            let short = SaveWaits { slot: SLOT_WAIT, run: Duration::from_millis(20), slack: Duration::from_millis(20) };
+            let overrun = move |_: &[u8], _, _| {
+                let _ = gate.recv();
+                Ok(Vec::new())
+            };
+            let got = save_live(&bytes, ImageFormat::Png, short, overrun, &Rows::default());
+            drop(release);
+            assert_eq!(got, Err(said));
+        }
+    }
+
+    /// Deaths count per decode, not per format: a still decodes the same way for
+    /// every format, an animation the same way for PNG and GIF. Two deaths on one
+    /// refuse every format on that decode, and leave the other decode its own tries.
+    #[test]
+    fn deaths_in_one_format_refuse_every_format_on_the_same_decode() {
+        let twice = |bytes: &[u8], format, rows: &Rows| {
+            let died = save_with(bytes, format, SLOT_WAIT, |_, rule| Some((if rule == RULE { CODE_PASS } else { CODE_CHECKING_AGAIN }, now_ms())), rows.recorder());
+            assert_eq!(died, Err(SAVE_DIED.to_string()));
+        };
+        let rows = Rows::default();
+        let still = still_png(1);
+        twice(&still, ImageFormat::Png, &rows);
+        for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Bmp, ImageFormat::Gif] {
+            let convert = super::super::image_convert::convert_for_save;
+            assert_eq!(save_live(&still, format, real_waits(), convert, &rows), Err(SAVE_DIED.to_string()), "{format:?}");
+        }
+
+        let rows = Rows::default();
+        let moving = gif(8, 8, 9);
+        twice(&moving, ImageFormat::Gif, &rows);
+        let convert = super::super::image_convert::convert_for_save;
+        assert_eq!(save_live(&moving, ImageFormat::Png, real_waits(), convert, &rows), Err(SAVE_DIED.to_string()));
+        let first_frame = save_live(&moving, ImageFormat::Jpeg, real_waits(), convert, &rows);
+        assert!(first_frame.is_ok_and(|j| j.starts_with(&[0xFF, 0xD8])), "a first-frame still decodes on its own route");
+    }
+
+    /// Every Save sentence reaches the person word for word: `friendlyError`
+    /// swaps a line with a colon-like debug tell or a generic phrase ("too long",
+    /// "timed out", "invalid") for advice that does not fit.
+    #[test]
+    fn save_sentences_pass_friendly_error_word_for_word() {
+        use super::super::image_convert as ic;
+        let all = [
+            SAVE_UNSAFE.to_string(),
+            SAVE_BUSY.to_string(),
+            SAVE_UNDER_WAY.to_string(),
+            SAVE_DIED.to_string(),
+            ic::SAVE_UNSUPPORTED.to_string(),
+            ic::SAVE_FAILED.to_string(),
+            ic::SAVE_NO_FRAMES.to_string(),
+            ic::save_cap_error(),
+            ic::save_deadline_error(ImageFormat::Png),
+            ic::save_deadline_error(ImageFormat::Gif),
+            ic::save_still_deadline_error(ImageFormat::Png),
+            ic::save_still_deadline_error(ImageFormat::Jpeg),
+            ic::save_still_deadline_error(ImageFormat::Bmp),
+        ];
+        let generic = [
+            "too large", "too big", "too long", "exceeds", "timed out", "timeout", "deadline", "invalid",
+            "malformed", "failed to", "not found", "not allowed", "permission", "already exists", "duplicate",
+            "relay", "unreachable", "not valid", "parse",
+        ];
+        let tells = ["::", "{", "}", "\n", "\\", "`", "0x", "Exception", "Error:", "error:", "os error", "panic"];
+        for s in &all {
+            let lower = s.to_lowercase();
+            assert!(s.len() >= 8 && s.len() <= 160 && s.starts_with(|c: char| c.is_ascii_uppercase()), "{s}");
+            assert!(s.ends_with('.') && !s.contains(':') && !s.contains('\u{2014}'), "{s}");
+            assert!(!generic.iter().any(|g| lower.contains(g)), "{s}");
+            assert!(!tells.iter().any(|t| s.contains(t)), "{s}");
+        }
     }
 }
 

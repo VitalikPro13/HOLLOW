@@ -118,7 +118,6 @@ import 'package:hollow/src/core/services/voice_message_recorder.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
-import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/ui/components/hollow_sheet.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
@@ -1417,33 +1416,21 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   Future<void> _saveFile(FileAttachment attachment) async {
     if (attachment.diskPath == null) return;
 
-    try {
-      Uint8List bytes;
-      String fileName = attachment.fileName;
-      if (attachment.isImage && attachment.fileExt == 'webp') {
-        bytes = await network_api.convertImageFormat(
-          sourcePath: attachment.diskPath!,
-          targetFormat: 'png',
-        );
-        final base = fileName.contains('.')
-            ? fileName.substring(0, fileName.lastIndexOf('.'))
-            : fileName;
-        fileName = '$base.png';
-      } else {
-        bytes = await AtRest.read(attachment.diskPath!);
-      }
+    await oneSavePerFile(attachment.fileId, () async {
+      try {
+        final copy = await phoneSaveCopy(attachment);
+        final savePath = await saveBytesFromPhone(copy.name, copy.bytes);
+        if (savePath == null) return;
 
-      final savePath = await saveBytesFromPhone(fileName, bytes);
-      if (savePath == null) return;
-
-      if (mounted) {
-        HollowToast.show(context, 'File saved', type: HollowToastType.success);
+        if (mounted) {
+          HollowToast.show(context, 'File saved', type: HollowToastType.success);
+        }
+      } catch (e) {
+        if (mounted) {
+          HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
+        }
       }
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
-      }
-    }
+    });
   }
 
   Future<void> _requestFileFromPeer(FileAttachment attachment, String senderId) async {

@@ -1,11 +1,7 @@
-import 'dart:typed_data';
-
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
-import 'package:hollow/src/core/services/at_rest.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
-import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -17,22 +13,14 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 bool _picking = false;
 
 /// Saves an archived file on a phone. The platform save sheet takes the BYTES
-/// (there is no path to copy to), and a WebP image leaves as a PNG.
+/// (there is no path to copy to); [phoneSaveCopy] picks them and the name.
 Future<void> saveArchivedAttachmentMobile(
     BuildContext context, FileAttachment attachment) async {
   if (_picking || attachment.diskPath == null) return;
   _picking = true;
   try {
-    final asPng = attachment.isImage && attachment.fileExt == 'webp';
-    final Uint8List bytes = asPng
-        ? await network_api.convertImageFormat(
-            sourcePath: attachment.diskPath!, targetFormat: 'png')
-        : await AtRest.read(attachment.diskPath!);
-    final name = attachment.fileName;
-    final base =
-        name.contains('.') ? name.substring(0, name.lastIndexOf('.')) : name;
-
-    final saved = await saveBytesFromPhone(asPng ? '$base.png' : name, bytes);
+    final copy = await phoneSaveCopy(attachment);
+    final saved = await saveBytesFromPhone(copy.name, copy.bytes);
     if (saved != null && context.mounted) {
       HollowToast.show(context, 'File saved', type: HollowToastType.success);
     }

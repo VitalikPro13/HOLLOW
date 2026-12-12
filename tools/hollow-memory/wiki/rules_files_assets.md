@@ -202,6 +202,25 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 - Avatar frames (#54): the profile carries an ID (`""` / `b:<hue>` / 64-hex), the art
   rides the ASSET RAIL (`AssetKind::Frame`), NEVER the push. Zero layout cost, none on
   voice/call surfaces, hover = the ROW (3 CI guards). `project_avatar_frames`.
+- The frame encoder's `FRAME_LADDER` sizes are fractions of the SOURCE's own square (capped
+  at 512), floored at `FRAME_MIN_SIDE` 128: ceilings on 512 never shrank a 224 px source, so
+  a busy animation only lost quality and was refused (#196). Every rung is tried: what a lower
+  quality saves depends on the art (fine noise lost three quarters from 80 to 50, coarse noise
+  a fifth), so no size over the cap rules out a later rung. The 1 MiB cap is the `AssetKind::Frame` receipt cap: NEVER
+  raise it (0.15.0 receivers enforce it). Refusal copy names the limit and the fix and avoids
+  "too large"/"too big"/"too long"/"exceeds", which `friendlyError` swaps for a generic line.
+- Save as of a stored picture goes through `image_gate::save_as` (FFI `convert_image_format`):
+  the check's verdict first (refused or died twice = never decoded), then
+  `image_convert::convert_for_save` as an image-slot job with its own death marks (`save1:` rows,
+  rule 2), keyed by DECODE ROUTE (still, or frame by frame), never by format: every format of a
+  still decodes alike, so deaths count once for all. One run per route; a run whose caller gave
+  up keeps its mark and key until its THREAD ends (never a second decode, a death meanwhile
+  still counts). Stopped between frames at 30 s, a still after its decode. Suggested Save names
+  keep their extension: the base is shortened under `safe_file_name`'s 200-byte cut. An
+  animation becomes an APNG or animated GIF, never frame 0 (#195), capped at 128 MiB. Phones
+  never convert a moving WebP: they save the stored bytes as `.webp` (`phoneSaveCopy`), and a
+  still that cannot become a PNG saves as WebP too. Desktop defaults follow the sent name
+  (`saveAsDefaultName`: `.gif` stays GIF, `.webp` stays WebP, else PNG).
 - User avatar/banner ANIMATION rides the rail (`AssetKind::Profile`), only the STILL
   rides the push: hash absent = PRESERVE, `""` = clear; the hash is signed with every
   other profile field (`hollow-profile2`, 0.12); ceilings

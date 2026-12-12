@@ -1343,17 +1343,12 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     _isPicking = true;
     try {
       final isImage = attachment.isImage;
-      final isGif = attachment.fileExt.toLowerCase() == 'gif';
       final allowedExtensions = isImage
           ? ['png', 'jpg', 'jpeg', 'webp', 'gif']
           : [attachment.fileExt];
 
-      final baseName = attachment.fileName.contains('.')
-          ? attachment.fileName.substring(0, attachment.fileName.lastIndexOf('.'))
-          : attachment.fileName;
-
       final savePath = await pickSavePathFor(
-        isImage ? (isGif ? '$baseName.gif' : '$baseName.png') : attachment.fileName,
+        saveAsDefaultName(attachment),
         allowedExtensions: allowedExtensions,
       );
       if (savePath == null) return;

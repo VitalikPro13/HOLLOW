@@ -4098,7 +4098,8 @@ pub fn convert_image_format(
     target_format: String,
 ) -> Result<Vec<u8>, String> {
     let data = crate::node::at_rest::read_all(std::path::Path::new(&source_path))?;
-    crate::node::image_convert::convert_from_webp(&data, &target_format)
+    // A peer's bytes: the image gate's verdict, slots and death marks, never a bare decode.
+    crate::node::image_gate::save_as(&data, &target_format)
 }
 
 /// Get the files directory path.

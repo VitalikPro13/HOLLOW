@@ -689,7 +689,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     try {
       final isImage = attachment.isImage;
       final savePath = await pickSavePathFor(
-        _saveDialogFileName(attachment),
+        saveAsDefaultName(attachment),
         allowedExtensions:
             isImage ? ['png', 'jpg', 'jpeg', 'webp', 'gif'] : [attachment.fileExt],
       );
@@ -714,18 +714,6 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     } finally {
       _isPicking = false;
     }
-  }
-
-  /// Default filename for the save dialog: images normalise to .png, gifs stay
-  /// .gif, everything else keeps its original name.
-  String _saveDialogFileName(FileAttachment attachment) {
-    if (!attachment.isImage) return attachment.fileName;
-    final baseName = attachment.fileName.contains('.')
-        ? attachment.fileName.substring(0, attachment.fileName.lastIndexOf('.'))
-        : attachment.fileName;
-    return attachment.fileExt.toLowerCase() == 'gif'
-        ? '$baseName.gif'
-        : '$baseName.png';
   }
 
   /// Writes the attachment to [savePath], converting a stored WebP image when

@@ -332,6 +332,38 @@ void main() {
           'That name is taken.');
     });
 
+    test('an avatar frame refusal says what to change, word for word', () {
+      // image_convert::frame_anim_over_cap_error / frame_still_over_cap_error
+      // (#196): the generic "too large" line told nobody what to shrink.
+      const anim = 'This animation is still over 1 MB after Hollow shrinks '
+          'it. Try a shorter one, or one with fewer colours.';
+      const still = 'This picture is still over 256 KB after Hollow shrinks '
+          'it. Try one with fewer colours or less fine detail.';
+      expect(friendlyError(anim), anim);
+      expect(friendlyError(AnyhowException(still)), still);
+    });
+
+    test('a Save as refusal reads word for word, never as size or time', () {
+      // image_gate / image_convert save sentences (#195 review): a timeout
+      // once read "That's too large", a colon once hid a sentence.
+      const sentences = [
+        "Hollow can't open this picture safely, so it can't change its format. Save it as WebP instead.",
+        'Hollow is busy checking other pictures. Try saving again in a moment.',
+        'Hollow is already saving this picture.',
+        'Hollow closed more than once while saving this picture in another format. Save it as WebP instead.',
+        'Hollow saves pictures as PNG, JPEG, GIF or WebP. Pick one of those.',
+        "Hollow couldn't convert this picture. Save it as WebP instead.",
+        'This animation has no frames to save.',
+        'This animation would pass 128 MB as a PNG or GIF. Save it as WebP instead.',
+        'Turning this animation into a PNG ran past 30 seconds, so Hollow stopped. Save it as WebP instead.',
+        'Turning this animation into a GIF ran past 30 seconds, so Hollow stopped. Save it as WebP instead.',
+        'Turning this picture into a JPEG ran past 30 seconds, so Hollow stopped. Save it as WebP instead.',
+      ];
+      for (final s in sentences) {
+        expect(friendlyError(AnyhowException(s)), s);
+      }
+    });
+
     test('debug text becomes the generic line, or the caller fallback', () {
       expect(friendlyError(AnyhowException('called `Option::unwrap()`')),
           kGenericErrorSentence);

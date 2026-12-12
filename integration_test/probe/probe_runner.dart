@@ -2549,6 +2549,8 @@ class _ProbeFilePicker extends FilePicker {
   }) async {
     FilePicker.platform = real;
     if (bytes != null) File(path).writeAsBytesSync(bytes);
+    // The name the app suggested, for scenarios that check a Save's default.
+    if (fileName != null) File('$path.suggested').writeAsStringSync(fileName);
     return path;
   }
 }

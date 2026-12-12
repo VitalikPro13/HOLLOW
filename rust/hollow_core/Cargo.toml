@@ -55,6 +55,8 @@ openmls_basic_credential = "0.6"
 openmls_traits = "0.6"
 openmls_memory_storage = "0.6"
 image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg", "gif", "bmp"] }
+# APNG encoding for Save as: `image` writes only still PNGs. The same release `image` already pulls in.
+png = "0.18.1"
 webp-animation = "0.9"
 # Direct libwebp for animated encodes: webp-animation 0.9 never applies
 # `method` and defaults `segments` to 1, so the animated path could not reach

@@ -1865,6 +1865,7 @@ dependencies = [
  "openmls_rust_crypto",
  "openmls_traits",
  "p256",
+ "png",
  "reed-solomon-erasure",
  "reqwest",
  "rusqlite",

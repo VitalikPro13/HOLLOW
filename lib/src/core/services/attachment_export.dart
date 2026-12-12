@@ -1,8 +1,13 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:hollow/src/core/models/file_attachment.dart';
+import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/ui/components/animated_gif_image.dart'
+    show isAnimatedImageBytes;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -25,6 +30,94 @@ String _folderOf(String destPath) {
     return p.basename(File(destPath).parent.path);
   } catch (_) {
     return destPath;
+  }
+}
+
+String _baseName(String fileName) => fileName.contains('.')
+    ? fileName.substring(0, fileName.lastIndexOf('.'))
+    : fileName;
+
+/// Bytes a suggested name may take: Rust `safe_file_name` keeps 200 UTF-8 bytes
+/// and may prefix one `_` (a reserved device name) before cutting again.
+const _maxSaveNameBytes = 199;
+
+/// [base] with the extension Save chose, the base shortened (whole characters)
+/// so the cut a long name gets never lands in that extension.
+String _named(String base, String ext) {
+  final room = _maxSaveNameBytes - utf8.encode('.$ext').length;
+  var used = 0;
+  final kept = StringBuffer();
+  for (final rune in base.runes) {
+    final size = utf8.encode(String.fromCharCode(rune)).length;
+    if (used + size > room) break;
+    used += size;
+    kept.writeCharCode(rune);
+  }
+  return '$kept.$ext';
+}
+
+/// The name a desktop Save dialog suggests for [attachment].
+///
+/// Every send stores a picture as WebP under its original name, so a stored
+/// WebP defaults to that name's format where Save writes it as it was: a sent
+/// GIF as an animated GIF, a WebP as its own bytes (#195). Anything else
+/// defaults to PNG, an animated one as APNG.
+String saveAsDefaultName(FileAttachment attachment) {
+  if (!attachment.isImage) return attachment.fileName;
+  final name = attachment.fileName;
+  final base = _baseName(name);
+  final stored = attachment.fileExt.toLowerCase();
+  final original =
+      name.contains('.') ? name.split('.').last.toLowerCase() : '';
+  if (stored == 'gif' || (stored == 'webp' && original == 'gif')) {
+    return _named(base, 'gif');
+  }
+  if (stored == 'webp' && original == 'webp') return _named(base, 'webp');
+  return _named(base, 'png');
+}
+
+/// What a phone hands its save sheet for [attachment] (the sheet takes bytes).
+///
+/// A stored WebP that moves leaves as itself under a `.webp` name: turning a
+/// long clip into a PNG took tens of seconds and could pass the size cap, and
+/// the Files apps on both phones keep a WebP as it is. A still one becomes a
+/// PNG; when that fails the stored bytes go instead, so a phone can always
+/// save what it shows.
+Future<({Uint8List bytes, String name})> phoneSaveCopy(
+  FileAttachment attachment, {
+  Future<Uint8List> Function(String path)? toPng,
+}) async {
+  final path = attachment.diskPath!;
+  final stored = await AtRest.read(path);
+  if (!attachment.isImage || attachment.fileExt.toLowerCase() != 'webp') {
+    return (bytes: stored, name: attachment.fileName);
+  }
+  final base = _baseName(attachment.fileName);
+  if (isAnimatedImageBytes(stored)) {
+    return (bytes: stored, name: _named(base, 'webp'));
+  }
+  try {
+    final png = await (toPng ?? _storedAsPng)(path);
+    return (bytes: png, name: _named(base, 'png'));
+  } catch (_) {
+    return (bytes: stored, name: _named(base, 'webp'));
+  }
+}
+
+Future<Uint8List> _storedAsPng(String path) =>
+    network_api.convertImageFormat(sourcePath: path, targetFormat: 'png');
+
+final _savingFiles = <String>{};
+
+/// Runs [save] unless a Save of [fileId] is already under way, and says
+/// whether it ran: a second tap would convert the same picture twice.
+Future<bool> oneSavePerFile(String fileId, Future<void> Function() save) async {
+  if (!_savingFiles.add(fileId)) return false;
+  try {
+    await save();
+    return true;
+  } finally {
+    _savingFiles.remove(fileId);
   }
 }
 
