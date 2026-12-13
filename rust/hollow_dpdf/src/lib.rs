@@ -221,13 +221,14 @@ pub mod __bench {
         let b16: Vec<u16> = b.iter().map(|&v| crate::weights::f32_to_f16(v)).collect();
         let bias = vec![0.1f32; n];
         let mut c = vec![0f32; m * n];
+        let mut a16 = vec![0u16; m * k];
         let mut v = Vec::new();
         for _ in 0..2000 {
             let t = Instant::now();
             Gemm::new(&a, m, k, &b, n)
                 .bias(&bias)
                 .half(Some(&b16))
-                .run(&mut c, n);
+                .run_a16(&mut c, n, &mut a16);
             v.push(t.elapsed().as_nanos() as f64);
         }
         v.sort_by(|x, y| x.partial_cmp(y).unwrap());

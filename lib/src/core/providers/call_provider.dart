@@ -23,6 +23,7 @@ import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
 import 'package:hollow/src/core/providers/lost_call_provider.dart';
+import 'package:hollow/src/core/providers/call_delay_provider.dart';
 import 'package:hollow/src/core/providers/media_route_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
@@ -52,6 +53,7 @@ import 'package:hollow/src/core/services/screen_share_service.dart';
 import 'package:hollow/src/core/services/sdp_sections.dart';
 import 'package:hollow/src/core/services/share_sframe.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
+import 'package:hollow/src/core/services/voice_chain_native.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
 import 'package:hollow/src/core/viewer_display.dart';
 import 'package:hollow/src/ui/app.dart' show hollowNavigatorKey;
@@ -497,23 +499,12 @@ class CallNotifier extends Notifier<CallState> {
         ref.read(audioOutputDeviceProvider).valueOrNull;
     _voiceService!.preferredCameraDeviceId =
         ref.read(cameraDeviceProvider).valueOrNull;
-    _voiceService!.micGain =
-        ref.read(micGainProvider).valueOrNull ?? kMicGainDefault;
-    _voiceService!.voiceEnhance =
-        ref.read(voiceEnhanceProvider).valueOrNull ?? true;
-    _voiceService!.enhanceMakeupDb = enhanceStrengthToMakeupDb(
-        ref.read(voiceEnhanceStrengthProvider).valueOrNull ??
-            kEnhanceStrengthDefault);
-    _voiceService!.enhanceDynamic =
-        ref.read(voiceEnhanceDynamicProvider).valueOrNull ?? true;
+    _voiceService!.voiceChain =
+        ref.read(voiceChainSettingsProvider).valueOrNull ??
+            VoiceChainSettings.defaults;
     // Loading these hands the input threshold to the capture processor.
     ref.read(inputThresholdEnabledProvider);
     ref.read(inputThresholdDbProvider);
-    _voiceService!.noiseSuppressAi =
-        ref.read(noiseSuppressAiProvider).valueOrNull ?? kNoiseSuppressAiDefault;
-    _voiceService!.noiseSuppressEngine = noiseSuppressEngineToNative(
-        ref.read(noiseSuppressEngineProvider).valueOrNull ??
-            kNoiseSuppressEngineRnnoise);
     return _voiceService!;
   }
 
@@ -738,18 +729,27 @@ class CallNotifier extends Notifier<CallState> {
         _scheduleIceRepair(peerId);
         _startLinkWatch(peerId);
 
-        // AI-NS fallback check for calls that STARTED with the toggle on; the
-        // toggle listener only covers mid-call flips.
+        // Voice chain checks for the call's life once frames flow: log its
+        // state (frames > 0 is the proof it ran) and fall back to WebRTC NS
+        // when its noise suppression cannot run here, a late create failure
+        // or a mid-call panic included.
         final nsService = _voiceService;
-        if (nsService != null && nsService.noiseSuppressAi) {
-          unawaited(Future.delayed(const Duration(seconds: 4), () async {
-            try {
-              final again = await nsService.reconcileNoiseSuppressAi();
-              if (again) await _sendDeviceSwitchReneg('ai-ns-fallback');
-            } catch (e) {
-              _callLog('[HOLLOW-CALL] AI-NS call-start check failed: $e');
-            }
-          }));
+        if (nsService != null) {
+          unawaited(VoiceChainWatch.run(
+            judge: () async {
+              try {
+                final again = await nsService.reconcileVoiceChain();
+                if (again) await _sendDeviceSwitchReneg('voice-ns-fallback');
+              } catch (e) {
+                _callLog('[HOLLOW-CALL] Voice chain check failed: $e');
+              }
+              return nsService.lastVoiceChainState;
+            },
+            keepGoing: () =>
+                identical(_voiceService, nsService) &&
+                state.status == CallStatus.active &&
+                !nsService.voiceChainFallbackOn,
+          ));
         }
 
         // A phone call starts loud (#154; a headset still wins); "Start calls
@@ -840,37 +840,13 @@ class CallNotifier extends Notifier<CallState> {
       ShareAudioLevel.setDuckEnabled(next.valueOrNull ?? true);
     });
 
-    ref.listen(micGainProvider, (_, next) {
-      final gain = next.valueOrNull ?? kMicGainDefault;
-      _voiceService?.updateMicGain(gain);
-    });
-
-    ref.listen(voiceEnhanceProvider, (_, next) {
-      final enabled = next.valueOrNull ?? true;
-      _voiceService?.updateVoiceEnhance(enabled);
-    });
-    ref.listen(voiceEnhanceStrengthProvider, (_, next) {
-      final pct = next.valueOrNull ?? kEnhanceStrengthDefault;
-      _voiceService?.updateVoiceEnhanceStrength(enhanceStrengthToMakeupDb(pct));
-    });
-    ref.listen(voiceEnhanceDynamicProvider, (_, next) {
-      final enabled = next.valueOrNull ?? true;
-      _voiceService?.updateVoiceEnhanceDynamic(enabled);
-    });
-
-    // AI noise suppression flips the native DFN engine AND the WebRTC-NS capture
-    // constraint, so mid-call it means a re-capture + reneg: guard on prev==next.
-    ref.listen(noiseSuppressAiProvider, (prev, next) {
-      if (prev?.valueOrNull == next.valueOrNull) return;
-      unawaited(_applyNoiseSuppressAiChange(next.valueOrNull ?? false));
-    });
-
-    // AI-NS engine switch: the native side swaps the handle in place (no reneg),
-    // but a heavier engine can prove unable to run once frames flow.
-    ref.listen(noiseSuppressEngineProvider, (prev, next) {
-      if (prev?.valueOrNull == next.valueOrNull) return;
-      unawaited(_applyNoiseSuppressEngineChange(
-          next.valueOrNull ?? kNoiseSuppressEngineRnnoise));
+    // Voice chain settings: a live native update; when its noise
+    // suppression flips, the WebRTC-NS capture constraint flips with it, so
+    // mid-call that means a re-capture + reneg. Guard on prev==next.
+    ref.listen(voiceChainSettingsProvider, (prev, next) {
+      final settings = next.valueOrNull;
+      if (settings == null || prev?.valueOrNull == settings) return;
+      unawaited(_applyVoiceChainChange(settings));
     });
 
     // Live device switching mid-call (Settings > Audio & Video pickers).
@@ -891,46 +867,27 @@ class CallNotifier extends Notifier<CallState> {
     });
   }
 
-  /// AI-NS engine switch: live native handle swap, then the delayed fallback check.
-  Future<void> _applyNoiseSuppressEngineChange(String engine) async {
+  /// Voice chain change: update the service (re-captures the mic in-call
+  /// when WebRTC NS flips, same reneg contract as a device switch), then
+  /// schedule the fallback check, because a call must never sit with NO
+  /// noise suppression while WebRTC NS is off.
+  Future<void> _applyVoiceChainChange(VoiceChainSettings settings) async {
     final service = _voiceService;
-    if (service == null) return; // no service yet — next call seeds from it
+    if (service == null) return; // no service yet: the next call seeds from it
+    final nsWasOn = service.voiceChain.ns.on;
     try {
-      await service
-          .updateNoiseSuppressEngine(noiseSuppressEngineToNative(engine));
+      final swapped = await service.updateVoiceChain(settings);
+      if (swapped) await _sendDeviceSwitchReneg('voice-ns');
     } catch (e) {
-      _callLog('[HOLLOW-CALL] AI-NS engine switch failed: $e');
+      _callLog('[HOLLOW-CALL] Voice chain update failed: $e');
     }
-    if (!service.noiseSuppressAi) return;
+    if (!settings.ns.on || nsWasOn) return;
     unawaited(Future.delayed(const Duration(seconds: 4), () async {
       try {
-        final again = await service.reconcileNoiseSuppressAi();
-        if (again) await _sendDeviceSwitchReneg('ai-ns-fallback');
+        final again = await service.reconcileVoiceChain();
+        if (again) await _sendDeviceSwitchReneg('voice-ns-fallback');
       } catch (e) {
-        _callLog('[HOLLOW-CALL] AI-NS fallback check failed: $e');
-      }
-    }));
-  }
-
-  /// AI-NS toggle: update the service (re-captures the mic in-call, same reneg
-  /// contract as a device switch), then schedule the fallback check, because a
-  /// call must never sit with NO noise suppression while legacy NS is off.
-  Future<void> _applyNoiseSuppressAiChange(bool enabled) async {
-    final service = _voiceService;
-    if (service == null) return; // no service yet — next call seeds from it
-    try {
-      final swapped = await service.updateNoiseSuppressAi(enabled);
-      if (swapped) await _sendDeviceSwitchReneg('ai-ns');
-    } catch (e) {
-      _callLog('[HOLLOW-CALL] AI noise suppression toggle failed: $e');
-    }
-    if (!enabled) return;
-    unawaited(Future.delayed(const Duration(seconds: 4), () async {
-      try {
-        final again = await service.reconcileNoiseSuppressAi();
-        if (again) await _sendDeviceSwitchReneg('ai-ns-fallback');
-      } catch (e) {
-        _callLog('[HOLLOW-CALL] AI-NS fallback check failed: $e');
+        _callLog('[HOLLOW-CALL] Voice chain fallback check failed: $e');
       }
     }));
   }
@@ -1036,6 +993,7 @@ class CallNotifier extends Notifier<CallState> {
   /// network-driven decision, including the one case that ends the call.
   void _startLinkWatch(String peerId) {
     _setupFailure.cancel();
+    CaptureChainDelay.reset();
     _linkWatch?.stop();
     _linkWatch = LinkWatchdog(
       label: 'CALL-LINK',
@@ -1047,6 +1005,7 @@ class CallNotifier extends Notifier<CallState> {
       onHealth: (snapshot) =>
           ref.read(callLinkHealthProvider.notifier).set(snapshot),
       onRoute: (route) => ref.read(callMediaRouteProvider.notifier).set(route),
+      onDelay: (delay) => ref.read(callNetworkDelayProvider.notifier).set(delay),
       onRecoverLink: _restartMediaSession,
       onApplyRung: (rung) => _service.applyVideoRung(rung),
       // A recovery after an ICE restart can rebuild the transport without any SDP
@@ -3397,6 +3356,7 @@ class CallNotifier extends Notifier<CallState> {
     ref.read(callLinkHealthProvider.notifier).clear();
     ref.read(callMediaRouteProvider.notifier).clear();
     ref.read(callShareRouteProvider.notifier).clear();
+    ref.read(callNetworkDelayProvider.notifier).clear();
     // _undeliveredEnd is deliberately NOT cleared here: _cleanup runs as part of
     // the teardown that queued it. It is cleared on delivery.
     _iceRepairTimer?.cancel();

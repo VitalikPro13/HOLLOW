@@ -2,7 +2,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart' show Helper;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/services/engine_gone_hang_up.dart';
@@ -1376,19 +1375,6 @@ class _HollowShellState extends ConsumerState<HollowShell>
       await ref.read(reduceMotionProvider.future);
       if (ReduceMotionController.instance.isReduced) {
         if (!_shellFade.isCompleted) _shellFade.value = 1.0;
-      }
-    } catch (_) {}
-
-    // Engine create is a one-time per-process cost: instant for RNNoise, but
-    // DFN3's model load measured 15 SECONDS on a Pixel, and kicked at first call
-    // it eats the start of the call with undenoised frames.
-    try {
-      final aiNs = await ref.read(noiseSuppressAiProvider.future);
-      if (aiNs) {
-        final engine = noiseSuppressEngineToNative(
-            await ref.read(noiseSuppressEngineProvider.future));
-        unawaited(Helper.setNoiseSuppressAi(true, engine: engine)
-            .catchError((_) {}));
       }
     } catch (_) {}
 

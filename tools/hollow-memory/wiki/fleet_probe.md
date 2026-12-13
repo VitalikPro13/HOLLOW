@@ -185,6 +185,8 @@ debuggable.
 
 **`cleanup` runs whatever happened**, and never stops on its own failures. Leaving a fleet server
 alive is worse than a noisy log.
+A cleanup tap for something a passing run already closed (leave the call or room) carries
+`"ifPresent": true` with `"soft": true`: nothing to tap is then a pass, not a FAIL line in a green run. Cleanup only: fleet.ps1 refuses a scenario whose `steps` use it, and the probe refuses it without `soft`.
 
 ## Three ops the fleet needed
 
@@ -1919,8 +1921,11 @@ relay without TURN leaves strangers with no leg at all.
   `inAudioBytes` = inbound audio bytes so far, rising = the peer's voice still arrives). Native growth
   = RSS minus the Dart heap.
 - **`voice_pref`** sets a voice setting through the same notifier the Settings page writes:
-  `key` = `noise_ai` | `noise_engine` (`rnnoise`/`dfn3`) | `enhance_strength` (percent) |
-  `mic_gain` | `enhance` | `enhance_dynamic`.
+  `key` = `noise_ai` | `noise_engine` (`auto`/`dpdfnet`/`rnnoise`) | `ns_strength` (0..1) |
+  `enhance` | `enhance_dynamic` (automatic level) | `gain_db` | `preset`
+  (`default`/`natural`/`broadcast`) | `chain` (the whole chain v2 settings JSON) |
+  `input_threshold` | `input_threshold_db`. `enhance_strength` and `mic_gain` went with chain v2
+  and fail the step.
 - Several fleets in ONE worktree share its peer registry: letters registered as `windows:a..c`
   route a bare `a` to the PC even under `FLEET_BACKEND=macos`. Give each concurrent fleet its own
   letters, or run them one after another.

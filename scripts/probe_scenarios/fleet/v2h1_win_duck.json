@@ -1,0 +1,51 @@
+{
+  "_": [
+      "V2-H1 / #118: a DM call on the DEFAULT speakers must not make Windows duck other apps.",
+      "Both peers capture the (silent) VB-Audio cable and play on the system default speaker, so",
+      "the call is digital silence. The duck probe (silent, D:/dev/v2h1/duck_probe.ps1) logs every",
+      "ducking notification Windows sends while the call runs (duck.jsonl in a's out folder): a",
+      "'duck' line naming the app's exe = RED. Run before and after any change to the Windows ADM.",
+      "run: FLEET_BACKEND=macos pwsh scripts/fleet.ps1 -Scenario v2h1_win_duck -Peers a=windows:u,b=windows:v"
+  ],
+  "peers": ["a", "b"],
+  "steps": [
+    {"peer": "all", "op": "wait_for", "provider": "connection", "equals": "connected", "timeout_ms": 120000},
+    {"peer": "a", "op": "capture", "from": "provider", "key": "peerId", "as": "PEER_A"},
+    {"peer": "b", "op": "capture", "from": "provider", "key": "peerId", "as": "PEER_B"},
+    {"peer": "all", "op": "webrtc_log"},
+    {"peer": "all", "op": "audio_device", "kind": "input", "name": "CABLE Output"},
+    {"peer": "all", "op": "audio_device", "kind": "output", "name": ""},
+    {"peer": "b", "op": "tap", "target": "semantics:Add friend", "index": 0},
+    {"peer": "b", "op": "tap", "target": "type:_FriendsManager > text:Add friend", "index": 0},
+    {"peer": "b", "op": "enter_text", "target": "hint:Paste an ID, or type a nickname", "value": "${PEER_A}"},
+    {"peer": "b", "op": "tap", "target": "text:Send request", "index": 0},
+    {"peer": "a", "op": "wait_for", "target": "text:Needs Attention", "timeout_ms": 60000},
+    {"peer": "a", "op": "tap", "target": "text:Accept", "index": 0},
+    {"peer": "b", "op": "wait_for", "target": "text:probe-a", "timeout_ms": 60000},
+    {"peer": "b", "op": "tap", "target": "type:_FriendsManager > semantics:Close", "index": 0},
+    {"peer": "b", "op": "wait_for", "gone": "type:_FriendsManager", "timeout_ms": 10000},
+    {"peer": "b", "op": "tap", "target": "semantics:probe-a"},
+    {"peer": "b", "op": "wait", "ms": 1500},
+    {"peer": "b", "op": "enter_text", "target": "field", "value": "duck check ${RUN}"},
+    {"peer": "b", "op": "key", "value": "enter"},
+    {"peer": "a", "op": "wait_for", "target": "semantics:probe-b", "timeout_ms": 60000},
+    {"peer": "a", "op": "tap", "target": "semantics:probe-b"},
+    {"peer": "a", "op": "wait_for", "target": "text:duck check ${RUN}", "timeout_ms": 60000},
+    {"peer": "a", "op": "spawn", "exe": "powershell.exe", "args": ["-MTA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "D:/dev/v2h1/duck_probe.ps1", "-Seconds", "75", "-Out", "duck.jsonl"]},
+    {"peer": "a", "op": "wait", "ms": 3000, "why": "The duck probe registers before the call opens any stream."},
+    {"peer": "a", "op": "tap", "target": "semantics:Start voice call", "index": 0},
+    {"peer": "b", "op": "wait_for", "target": "text:Accept", "timeout_ms": 30000},
+    {"peer": "b", "op": "tap", "target": "text:Accept", "index": 0},
+    {"peer": "all", "op": "wait_for", "provider": "callStatus", "equals": "active", "timeout_ms": 30000},
+    {"peer": "all", "op": "wait", "ms": 15000, "why": "Ducking starts when the streams open; give it time to show."},
+    {"peer": "all", "op": "capture_status"},
+    {"peer": "a", "op": "tap", "target": "semantics:Leave the call", "index": 0},
+    {"peer": "all", "op": "wait_for", "provider": "callStatus", "equals": "idle", "timeout_ms": 20000},
+    {"peer": "a", "op": "wait", "ms": 3000},
+    {"peer": "a", "op": "spawn_stop"}
+  ],
+  "cleanup": [
+    {"peer": "a", "op": "tap", "target": "semantics:Leave the call", "index": 0, "soft": true},
+    {"peer": "a", "op": "spawn_stop", "soft": true}
+  ]
+}

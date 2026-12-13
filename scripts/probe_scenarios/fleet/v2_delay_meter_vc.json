@@ -1,0 +1,548 @@
+{
+  "_": [
+    "Call delay meter, the voice room half (call audio chain v2 section 7).",
+    "",
+    "a creates a server and a voice room, b and c join, all three sit in it",
+    "(every peer first allows direct connections with non-friends). The stage",
+    "bar carries the route badge and the delay badge, the room's SLOWEST",
+    "measured leg; hovering it shows the rows (that person's name above",
+    "Network, Jitter buffer, Voice processing, Opus packets, Sound devices, Total).",
+    "",
+    "Needs FRESH Windows peers on the test relay.",
+    "",
+    "run: FLEET_BACKEND=macos pwsh scripts/fleet.ps1 -Scenario v2_delay_meter_vc -Peers a=windows:<x>,b=windows:<y>,c=windows:<z>"
+  ],
+  "peers": [
+    "a",
+    "b",
+    "c"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "all",
+      "op": "log",
+      "message": "strangers connect directly only with Direct connections with non-friends on (HOL-SEC-237): every peer turns it on (no dialog outside a call)"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Settings",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:SettingsPlace",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:SettingsPlace > text:Security",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "reveal",
+      "target": "semantics:Direct connections with non-friends",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Direct connections with non-friends",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "key",
+      "value": "escape"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Settings",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:SettingsPlace",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:SettingsPlace > text:Security",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "reveal",
+      "target": "semantics:Direct connections with non-friends",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Direct connections with non-friends",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "key",
+      "value": "escape"
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Settings",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "type:SettingsPlace",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "type:SettingsPlace > text:Security",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "reveal",
+      "target": "semantics:Direct connections with non-friends",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Direct connections with non-friends",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "key",
+      "value": "escape"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "hint:My Awesome Server",
+      "value": "route-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "server:route-${RUN}",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "open_server",
+      "name": "route-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "channel:general",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Create channel",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Voice",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "dialog > type:TextField",
+      "value": "room"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "channel:room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "right_click",
+      "target": "server:route-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "menu > text:Invite people"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:HollowCopyField",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "target": "type:HollowCopyField",
+      "as": "INVITE"
+    },
+    {
+      "peer": "a",
+      "op": "key",
+      "value": "escape"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Invite link",
+      "value": "${INVITE}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Join",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "c",
+      "op": "enter_text",
+      "target": "hint:Invite link",
+      "value": "${INVITE}"
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "text:Join",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "server:route-${RUN}",
+      "timeout_ms": 90000
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "server:route-${RUN}",
+      "timeout_ms": 90000
+    },
+    {
+      "peer": "b",
+      "op": "open_server",
+      "name": "route-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "channel:room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "c",
+      "op": "open_server",
+      "name": "route-${RUN}"
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "channel:room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "open_channel",
+      "name": "room"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "open_channel",
+      "name": "room"
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 1500,
+      "why": "A second open shows the room stage; the first only joins."
+    },
+    {
+      "peer": "b",
+      "op": "open_channel",
+      "name": "room"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "open_channel",
+      "name": "room"
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1500,
+      "why": "A second open shows the room stage; the first only joins."
+    },
+    {
+      "peer": "c",
+      "op": "open_channel",
+      "name": "room"
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "c",
+      "op": "open_channel",
+      "name": "room"
+    },
+    {
+      "peer": "c",
+      "op": "wait",
+      "ms": 1500,
+      "why": "A second open shows the room stage; the first only joins."
+    },
+    {
+      "peer": "all",
+      "op": "log",
+      "message": "every leg is host to host on one machine: the bar says Direct"
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "type:CallStageBar > text:Direct",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "target": "type:CallStageBar > contains: ms",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 6000,
+      "why": "A few watchdog samples on every leg."
+    },
+    {
+      "peer": "all",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "all",
+      "op": "shot",
+      "name": "dv-01-room-bar"
+    },
+    {
+      "peer": "all",
+      "op": "dump",
+      "name": "dv-01-room-bar"
+    },
+    {
+      "peer": "a",
+      "op": "hover",
+      "target": "type:CallStageBar > contains: ms",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "hover",
+      "target": "type:CallStageBar > contains: ms",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait",
+      "ms": 1200,
+      "why": "The tooltip opens after its hover delay."
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "dv-02-room-tooltip"
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "dv-02-room-tooltip"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Opus packets"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "26.5 ms"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Sound devices"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Total"
+    },
+    {
+      "peer": "a",
+      "op": "expect_no_text",
+      "value": "between"
+    },
+    {
+      "peer": "b",
+      "op": "expect_text",
+      "value": "Opus packets"
+    },
+    {
+      "peer": "b",
+      "op": "expect_text",
+      "value": "26.5 ms"
+    },
+    {
+      "peer": "b",
+      "op": "expect_text",
+      "value": "Sound devices"
+    },
+    {
+      "peer": "b",
+      "op": "expect_text",
+      "value": "Total"
+    },
+    {
+      "peer": "b",
+      "op": "expect_no_text",
+      "value": "between"
+    },
+    {
+      "peer": "all",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "all",
+      "op": "tap",
+      "target": "semantics:Leave the room",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "gone": "semantics:Leave the room",
+      "timeout_ms": 30000
+    }
+  ],
+  "cleanup": [
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Leave the room",
+      "index": 0,
+      "soft": true,
+      "ifPresent": true
+    },
+    {
+      "peer": "a",
+      "op": "right_click",
+      "target": "server:route-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "menu > text:Server settings"
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 400
+    },
+    {
+      "peer": "a",
+      "op": "reveal",
+      "target": "text:Delete server",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Delete server",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Delete server",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "server:route-${RUN}",
+      "timeout_ms": 30000
+    }
+  ]
+}

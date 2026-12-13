@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -5,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/services/input_gate.dart';
 import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
+import 'package:hollow/src/core/voice/voice_chain_settings.dart';
 import 'package:hollow/src/core/voice_note_name.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
@@ -14,6 +16,7 @@ import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 /// here because every existing caller imports this file for it.
 export 'package:hollow/src/core/voice_note_name.dart'
     show isVoiceMessageFile;
+export 'package:hollow/src/core/voice/voice_chain_settings.dart';
 
 /// Whether closing the window minimizes to the tray instead of quitting. Default true.
 final minimizeToTrayProvider =
@@ -259,50 +262,6 @@ class AudioQualityNotifier extends AsyncNotifier<AudioQualityPreset> {
   }
 }
 
-/// Microphone input gain, the LINEAR multiplier applied post-APM by the
-/// native capture processor. With voice enhancement ON it is the chain's input
-/// trim (2.0x = "100%"); with it OFF, the legacy flat makeup gain. Ignored
-/// while Dynamic mode auto-levels. See [kMicGainDisplayUnit] for the % mapping.
-final micGainProvider =
-    AsyncNotifierProvider<MicGainNotifier, double>(MicGainNotifier.new);
-
-/// Mic gain bounds (linear multiplier). The slider goes both ways around the
-/// default: down to 34% (0.68x, a non-zero floor so it can't mute the mic) and
-/// up to 200% (4.0x, where the limiter still prevents clipping).
-const double kMicGainMin = 0.68;
-const double kMicGainMax = 4.0;
-
-/// The gain the UI shows as "100%". Display % = round(gain /
-/// kMicGainDisplayUnit * 100), so 0.68x→34%, 2.0x→100%, 4.0x→200%.
-const double kMicGainDisplayUnit = 2.0;
-
-/// Default gain: 50% (0.5x trim into the enhancement chain). Unity trim
-/// overdrives the chain on decent mics, and a good hot mic wanted 34%.
-/// Dynamic mode, the default, ignores this and auto-levels instead.
-const double kMicGainDefault = 1.0;
-
-class MicGainNotifier extends AsyncNotifier<double> {
-  @override
-  Future<double> build() async {
-    // v2 key: the rescale changed both the range and the meaning, so reading the
-    // old 'mic_gain' key would pin pre-rescale users at its old clamp floor.
-    // Everyone restarts at the 100% default instead.
-    final val = await storage_api.loadSetting(key: 'mic_gain_v2');
-    if (val == null || val.isEmpty) return kMicGainDefault;
-    return (double.tryParse(val) ?? kMicGainDefault)
-        .clamp(kMicGainMin, kMicGainMax);
-  }
-
-  Future<void> setGain(double gain) async {
-    final clamped = gain.clamp(kMicGainMin, kMicGainMax);
-    await storage_api.saveSetting(
-      key: 'mic_gain_v2',
-      value: clamped.toStringAsFixed(2),
-    );
-    state = AsyncData(clamped);
-  }
-}
-
 /// The manual input threshold (#160): off by default, so a mic that never
 /// met the setting sends everything it hears, as before.
 final inputThresholdEnabledProvider =
@@ -422,89 +381,98 @@ class ShareAudioDuckNotifier extends AsyncNotifier<bool> {
   }
 }
 
-/// Voice enhancement: the native EQ + compressor + limiter chain applied to the
-/// mic AFTER WebRTC's AGC. Default ON, which is what makes any mic land at a
-/// consistent full loudness with no setup; OFF falls back to flat makeup gain
-/// + limiter. All parameters are static, so the two paths can be A/B'd live.
-final voiceEnhanceProvider =
-    AsyncNotifierProvider<VoiceEnhanceNotifier, bool>(VoiceEnhanceNotifier.new);
+/// The call voice chain (chain v2), one versioned JSON value under
+/// [kVoiceChainKey]. Per DEVICE: mics differ, so it never syncs to siblings.
+/// Its first load moves the pre-v2 settings over once
+/// ([migrateLegacyVoiceSettings]); the old keys are never written again, so
+/// an older build reading them still finds what was set before.
+final voiceChainSettingsProvider =
+    AsyncNotifierProvider<VoiceChainSettingsNotifier, VoiceChainSettings>(
+        VoiceChainSettingsNotifier.new);
 
-class VoiceEnhanceNotifier extends AsyncNotifier<bool> {
+const String kVoiceChainKey = 'voice_chain';
+
+class VoiceChainSettingsNotifier extends AsyncNotifier<VoiceChainSettings> {
+  /// A slider's value saved while it still moves, so a drag that never ends
+  /// (the page closed under it) is not lost.
+  Timer? _dragSave;
+
   @override
-  Future<bool> build() async {
-    final val = await storage_api.loadSetting(key: 'voice_enhance');
-    if (val == null || val.isEmpty) return true;
-    return val != 'false';
-  }
-
-  Future<void> setEnabled(bool enabled) async {
-    await storage_api.saveSetting(
-      key: 'voice_enhance',
-      value: enabled ? 'true' : 'false',
+  Future<VoiceChainSettings> build() async {
+    ref.onDispose(() => _dragSave?.cancel());
+    final raw = await storage_api.loadSetting(key: kVoiceChainKey);
+    if (raw != null && raw.isNotEmpty) {
+      return VoiceChainSettings.fromStored(raw);
+    }
+    Future<String?> old(String key) => storage_api.loadSetting(key: key);
+    final migrated = migrateLegacyVoiceSettings(
+      noiseSuppressAi: await old('noise_suppress_ai'),
+      noiseSuppressEngine: await old('noise_suppress_engine'),
+      voiceEnhance: await old('voice_enhance'),
+      voiceEnhanceDynamic: await old('voice_enhance_dynamic'),
+      voiceEnhanceStrength: await old('voice_enhance_strength'),
+      micGain: await old('mic_gain_v2'),
     );
-    state = AsyncData(enabled);
-  }
-}
-
-/// Voice-enhancement strength, in UI percent, driving the compressor makeup
-/// gain live: 100% = +12 dB, 0% = no loudness boost, 150% = +18 dB (the -1 dBFS
-/// limiter still caps peaks). Default 30%, the device-tested clarity setting.
-const double kEnhanceStrengthMin = 0.0;
-const double kEnhanceStrengthMax = 150.0;
-const double kEnhanceStrengthDefault = 30.0;
-
-/// The makeup gain (dB) the native chain applies at 100% strength.
-const double kEnhanceMakeupDbAt100 = 12.0;
-
-/// Maps the strength percent to the native chain's makeup gain in dB.
-double enhanceStrengthToMakeupDb(double percent) =>
-    kEnhanceMakeupDbAt100 * percent / 100.0;
-
-final voiceEnhanceStrengthProvider =
-    AsyncNotifierProvider<VoiceEnhanceStrengthNotifier, double>(
-        VoiceEnhanceStrengthNotifier.new);
-
-class VoiceEnhanceStrengthNotifier extends AsyncNotifier<double> {
-  @override
-  Future<double> build() async {
-    final val = await storage_api.loadSetting(key: 'voice_enhance_strength');
-    if (val == null || val.isEmpty) return kEnhanceStrengthDefault;
-    return (double.tryParse(val) ?? kEnhanceStrengthDefault)
-        .clamp(kEnhanceStrengthMin, kEnhanceStrengthMax);
-  }
-
-  Future<void> setStrength(double percent) async {
-    final clamped = percent.clamp(kEnhanceStrengthMin, kEnhanceStrengthMax);
     await storage_api.saveSetting(
-      key: 'voice_enhance_strength',
-      value: clamped.toStringAsFixed(0),
-    );
-    state = AsyncData(clamped);
-  }
-}
-
-/// Dynamic mode, the auto-level: a slow speech-gated RMS meter servos the input
-/// trim so any mic converges to the calibrated speech level, at 30% strength.
-/// Locks the manual gain/strength sliders while active. Default ON.
-final voiceEnhanceDynamicProvider =
-    AsyncNotifierProvider<VoiceEnhanceDynamicNotifier, bool>(
-        VoiceEnhanceDynamicNotifier.new);
-
-class VoiceEnhanceDynamicNotifier extends AsyncNotifier<bool> {
-  @override
-  Future<bool> build() async {
-    final val = await storage_api.loadSetting(key: 'voice_enhance_dynamic');
-    if (val == null || val.isEmpty) return true;
-    return val != 'false';
+        key: kVoiceChainKey, value: migrated.toJsonString());
+    return migrated;
   }
 
-  Future<void> setEnabled(bool enabled) async {
-    await storage_api.saveSetting(
-      key: 'voice_enhance_dynamic',
-      value: enabled ? 'true' : 'false',
-    );
-    state = AsyncData(enabled);
+  /// The loaded value. A first load that failed (storage not open yet) is
+  /// tried once more, and a second failure throws: writing over it would skip
+  /// the migration of the old keys for good.
+  Future<VoiceChainSettings> _loaded() async {
+    try {
+      final v = await future;
+      return state.valueOrNull ?? v;
+    } catch (_) {
+      final v = await build();
+      state = AsyncData(v);
+      return v;
+    }
   }
+
+  /// Applies [next] at once; [persist] false while a slider is still moving
+  /// (saved shortly after it stops). Rethrows a load or persistence failure;
+  /// call sites show it.
+  Future<void> set(VoiceChainSettings next, {bool persist = true}) async {
+    await _loaded();
+    state = AsyncData(next);
+    _dragSave?.cancel();
+    if (!persist) {
+      _dragSave = Timer(const Duration(milliseconds: 800), () {
+        final v = state.valueOrNull;
+        if (v == null) return;
+        storage_api
+            .saveSetting(key: kVoiceChainKey, value: v.toJsonString())
+            .catchError((_) {});
+      });
+      return;
+    }
+    await storage_api.saveSetting(key: kVoiceChainKey, value: next.toJsonString());
+  }
+
+  /// Edits the current value and names the result (a preset it equals, else
+  /// Custom).
+  Future<void> edit(
+    VoiceChainSettings Function(VoiceChainSettings) change, {
+    bool persist = true,
+  }) async {
+    final current = await _loaded();
+    await set(current.edit(change), persist: persist);
+  }
+
+  /// Puts a named preset's values in place.
+  Future<void> applyPreset(VoicePreset preset) async {
+    final values = VoiceChainSettings.ofPreset(preset);
+    if (values == null) return;
+    final current = await _loaded();
+    // The manual gain is the mic's, not the preset's.
+    await set(values.copyWith(gainDb: current.gainDb));
+  }
+
+  /// Back to Default.
+  Future<void> reset() => applyPreset(VoicePreset.defaults);
 }
 
 /// Whether a phone's 1:1 voice call starts on the loudspeaker (#154); off = the
@@ -557,68 +525,6 @@ class AskBeforeVoiceSwitchNotifier extends AsyncNotifier<bool> {
       value: enabled ? 'true' : 'false',
     );
     state = AsyncData(enabled);
-  }
-}
-
-/// AI noise suppression: removes keyboard/fan/room noise from the outgoing mic
-/// at the HEAD of the capture chain (post-AEC). While ON, WebRTC's legacy NS is
-/// disabled in the capture constraints (double suppression = artifacts) and the
-/// services fall back to it when the engine can't run.
-final noiseSuppressAiProvider =
-    AsyncNotifierProvider<NoiseSuppressAiNotifier, bool>(
-        NoiseSuppressAiNotifier.new);
-
-/// On for everyone who never chose: the enhancement chain's speech gate reads RNNoise's
-/// voice probability, and without it the upward boost lifts fans and breath.
-const bool kNoiseSuppressAiDefault = true;
-
-class NoiseSuppressAiNotifier extends AsyncNotifier<bool> {
-  @override
-  Future<bool> build() async {
-    final val = await storage_api.loadSetting(key: 'noise_suppress_ai');
-    if (val == null || val.isEmpty) return kNoiseSuppressAiDefault;
-    return val == 'true';
-  }
-
-  Future<void> setEnabled(bool enabled) async {
-    await storage_api.saveSetting(
-      key: 'noise_suppress_ai',
-      value: enabled ? 'true' : 'false',
-    );
-    state = AsyncData(enabled);
-  }
-}
-
-/// AI noise-suppression engine ('rnnoise' | 'dfn3'). RNNoise is the default
-/// everywhere (instant init, ~1 MB, trivial CPU); DeepFilterNet3 stays behind
-/// the desktop advanced selector (better quality, slow model load, ~10x CPU).
-/// Switching mid-call swaps the engine in place: no re-capture, no reneg.
-const kNoiseSuppressEngineRnnoise = 'rnnoise';
-const kNoiseSuppressEngineDfn3 = 'dfn3';
-
-/// Maps the persisted engine pref onto the native engine id
-/// (Helper.nsEngineRnnoise / Helper.nsEngineDfn3 in the fork).
-int noiseSuppressEngineToNative(String engine) =>
-    engine == kNoiseSuppressEngineDfn3 ? 1 : 0;
-
-final noiseSuppressEngineProvider =
-    AsyncNotifierProvider<NoiseSuppressEngineNotifier, String>(
-        NoiseSuppressEngineNotifier.new);
-
-class NoiseSuppressEngineNotifier extends AsyncNotifier<String> {
-  @override
-  Future<String> build() async {
-    final val = await storage_api.loadSetting(key: 'noise_suppress_engine');
-    if (val == kNoiseSuppressEngineDfn3) return kNoiseSuppressEngineDfn3;
-    return kNoiseSuppressEngineRnnoise;
-  }
-
-  Future<void> setEngine(String engine) async {
-    await storage_api.saveSetting(
-      key: 'noise_suppress_engine',
-      value: engine,
-    );
-    state = AsyncData(engine);
   }
 }
 

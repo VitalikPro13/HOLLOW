@@ -101,16 +101,16 @@ spake2 = "0.4"
 # Pure-Rust Opus (libopus transpiled via c2rust) — decodes screen-share audio
 # packets on mobile. Pure Rust = no cmake/NDK, rides the existing cross-compile.
 unsafe-libopus = "0.2"
-# DeepFilterNet3 AI noise suppression engine (HOLLOW_PLAN ~2008). The C ABI
-# the capture-processor ports bind lives in src/dfn_ffi.rs; the engine +
-# offline harness live in the sibling crate.
-hollow_dfn = { path = "../hollow_dfn" }
+# The capture voice chain (noise suppression, filters, dynamics). The C ABI the
+# capture-processor ports bind lives in src/voice_ffi.rs; the chain and its offline
+# render live in the sibling crate.
+hollow_voice = { path = "../hollow_voice" }
 # Ringtone trim waveform (audio_peaks.rs): pure-Rust decode of the formats the
 # ringtone picker accepts, so it rides every cross-compile with no native lib.
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "ogg", "vorbis", "wav", "pcm", "adpcm", "flac"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# JNI exports for the fork's DfnBridge.java (see dfn_ffi.rs).
+# JNI exports for the fork's VoiceBridge.java (see voice_ffi.rs).
 jni = "0.21"
 
 # Forwarder deps are DESKTOP-ONLY: the `forwarder` feature flag is passed to
@@ -206,43 +206,12 @@ opt-level = 3
 [profile.dev.package.symphonia-bundle-flac]
 opt-level = 3
 
-# AI noise suppression (hollow_dfn → nnnoiseless / deep_filter → tract):
-# runs on the REALTIME capture audio thread — 10 ms budget per frame. Same
-# dev-profile trap as unsafe-libopus: unoptimized inference cannot hit
-# realtime in debug builds.
-[profile.dev.package.hollow_dfn]
+# The voice chain (hollow_voice -> hollow_dpdf, nnnoiseless) runs on the REALTIME
+# capture audio thread, 10 ms budget per frame. Same dev-profile trap as
+# unsafe-libopus: unoptimized inference cannot keep up in debug builds.
+[profile.dev.package.hollow_voice]
+opt-level = 3
+[profile.dev.package.hollow_dpdf]
 opt-level = 3
 [profile.dev.package.nnnoiseless]
-opt-level = 3
-[profile.dev.package.deep_filter]
-opt-level = 3
-[profile.dev.package.tract-core]
-opt-level = 3
-[profile.dev.package.tract-linalg]
-opt-level = 3
-[profile.dev.package.tract-onnx]
-opt-level = 3
-[profile.dev.package.tract-onnx-opl]
-opt-level = 3
-[profile.dev.package.tract-hir]
-opt-level = 3
-[profile.dev.package.tract-pulse]
-opt-level = 3
-[profile.dev.package.tract-pulse-opl]
-opt-level = 3
-[profile.dev.package.tract-nnef]
-opt-level = 3
-[profile.dev.package.tract-data]
-opt-level = 3
-[profile.dev.package.ndarray]
-opt-level = 3
-[profile.dev.package.matrixmultiply]
-opt-level = 3
-[profile.dev.package.rustfft]
-opt-level = 3
-[profile.dev.package.realfft]
-opt-level = 3
-[profile.dev.package.num-complex]
-opt-level = 3
-[profile.dev.package.half]
 opt-level = 3

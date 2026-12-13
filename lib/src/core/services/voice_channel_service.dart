@@ -9,6 +9,8 @@ import 'package:hollow/src/core/services/camera_sframe.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/gossip_forward.dart';
 import 'package:hollow/src/core/services/input_gate.dart';
+import 'package:hollow/src/core/services/voice_chain_native.dart';
+import 'package:hollow/src/core/voice/voice_chain_settings.dart';
 import 'package:hollow/src/core/services/ice_privacy.dart';
 import 'package:hollow/src/core/services/ice_repair.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
@@ -19,6 +21,7 @@ import 'package:hollow/src/core/services/video_quality_ladder.dart';
 import 'package:hollow/src/core/services/video_receiver_in_use.dart';
 import 'package:hollow/src/core/services/remote_track_volume.dart';
 import 'package:hollow/src/core/services/local_meter_loopback.dart';
+import 'package:hollow/src/core/services/call_delay.dart';
 import 'package:hollow/src/core/services/local_speaking_detector.dart';
 import 'package:hollow/src/core/services/mic_swap.dart';
 import 'package:hollow/src/core/services/overlay_mic.dart';
@@ -73,32 +76,25 @@ class VoiceChannelService {
   String? preferredAudioOutputDeviceId;
   String? preferredCameraDeviceId;
 
-  /// Microphone input gain (0.0-2.0). Applied via SetVolume on local audio track.
-  double micGain = 1.0;
+  /// The voice chain's settings; see the twin field in voice_service.
+  VoiceChainSettings voiceChain = VoiceChainSettings.defaults;
 
-  /// Voice enhancement: EQ+compressor+limiter chain in the native capture
-  /// post-processor (default on; off = legacy flat makeup gain).
-  bool voiceEnhance = true;
+  /// TRUE when the chain's noise suppression cannot run here and WebRTC's
+  /// own NS was re-enabled in the capture constraints as the fallback.
+  bool _nsFallbackOn = false;
 
-  /// Enhancement strength = the chain's compressor makeup gain in dB
-  /// (0 = no loudness boost, 12 = 100% on the slider).
-  double enhanceMakeupDb = 3.6;
+  /// WebRTC's own NS is wanted whenever the chain's isn't (or can't be)
+  /// doing the job.
+  bool get _wantWebrtcNs => !voiceChain.ns.on || _nsFallbackOn;
 
-  /// Dynamic mode: the native auto-level servo (ignores micGain/makeup).
-  bool enhanceDynamic = true;
+  /// Whether WebRTC's own NS stands in for the chain's (latched for the
+  /// service's life once the chain could not run).
+  bool get voiceChainFallbackOn => _nsFallbackOn;
 
-  /// AI noise suppression preference; see the twin fields in voice_service.
-  bool noiseSuppressAi = false;
-
-  /// Which engine: RNNoise by default, or DFN3.
-  int noiseSuppressEngine = Helper.nsEngineRnnoise;
-
-  /// TRUE when DFN cannot run here and WebRTC's legacy NS was re-enabled in
-  /// the capture constraints as the fallback.
-  bool _dfnFallbackNsOn = false;
-
-  /// WebRTC's own NS is wanted whenever DFN isn't (or can't be) doing the job.
-  bool get _wantWebrtcNs => !noiseSuppressAi || _dfnFallbackNsOn;
+  /// The chain's state at the last reconcile (`loading`, `ready`, ...), or
+  /// null before one ran; [VoiceChainWatch] paces its checks by it.
+  String? lastVoiceChainState;
+  String? _lastVoiceChainKey;
 
   /// VAD: set of currently speaking peer IDs (updated every 200ms).
   final Set<String> _speakingPeers = {};
@@ -340,6 +336,9 @@ class VoiceChannelService {
   /// Publish a peer leg's route for the UI; null once the leg is gone.
   void Function(String peerId, MediaRoute? route)? onLinkRoute;
 
+  /// Publish a peer leg's network delay for the UI; null once the leg is gone.
+  void Function(String peerId, NetworkDelay? delay)? onLinkDelay;
+
   /// A leg spent its whole hold-open window without connecting.
   void Function(String peerId)? onLegGiveUp;
 
@@ -497,18 +496,18 @@ class VoiceChannelService {
       onSframeCryptorState?.call(peerId, kind, isReceiver, state);
     };
 
-    // Kick the DFN3 engine and decide the WebRTC-NS fallback BEFORE building
-    // constraints (see the matching note in voice_service.dart).
-    await _syncNoiseSuppressAiEngine();
+    // Send the chain's settings and decide the WebRTC-NS fallback BEFORE
+    // building constraints (see the matching note in voice_service.dart).
+    await _syncVoiceChain();
     final audioConstraints = <String, dynamic>{
       'echoCancellation': true,
-      // Legacy NS off while DFN3 owns suppression (unless fallback re-armed).
+      // WebRTC NS off while the chain suppresses (unless fallback re-armed).
       'noiseSuppression': _wantWebrtcNs,
       'googNoiseSuppression': _wantWebrtcNs,
       // AGC OFF, see the matching note in voice_service.dart: WebRTC's AGC
-      // was fighting our enhancement chain with a conservative -18 dBFS
-      // target, leaving the mic quiet. We own loudness in the post-APM
-      // chain; AEC and NS stay on. project_voice_agc_loudness_rvox.
+      // fought the voice chain's leveler with a conservative -18 dBFS
+      // target, leaving the mic quiet. The chain owns loudness; AEC stays
+      // on. project_voice_agc_loudness_rvox.
       'autoGainControl': false,
       'googAutoGainControl': false,
     };
@@ -544,19 +543,12 @@ class VoiceChannelService {
         }
       }
 
-      // Mic gain rides the native post-APM capture processor (makeup gain
-      // plus a -3 dBFS limiter). Process-global, so always set it; at 1.0 it
-      // is transparent. NOT setVolume(), which only scales remote tracks.
+      // The input threshold rides the same process-global processor; NOT
+      // setVolume(), which only scales remote tracks.
       try {
-        await Helper.setCaptureGain(micGain);
-        await Helper.setVoiceEnhance(voiceEnhance,
-            makeupDb: enhanceMakeupDb, dynamicMode: enhanceDynamic);
         await InputGate.reapply();
-        _vcLog('[HOLLOW-VC] Applied capture gain: ${micGain.toStringAsFixed(2)} '
-            'enhance=$voiceEnhance makeup=${enhanceMakeupDb.toStringAsFixed(1)}dB '
-            'dynamic=$enhanceDynamic');
       } catch (e) {
-        _vcLog('[HOLLOW-VC] Failed to apply capture gain: $e');
+        _vcLog('[HOLLOW-VC] Failed to apply the input threshold: $e');
       }
 
       // Do NOT bypass Apple's Voice-Processing IO: it kills Apple's hardware
@@ -857,6 +849,7 @@ class VoiceChannelService {
     // Callers that mean to keep a flair up republish it straight after.
     onLinkHealth?.call(peerId, const LinkHealthSnapshot());
     onLinkRoute?.call(peerId, null);
+    onLinkDelay?.call(peerId, null);
     final pc = _peerConnections.remove(peerId);
     if (pc != null) {
       unawaited(_reconcileAloneMeter());
@@ -1354,103 +1347,85 @@ class VoiceChannelService {
     }
   }
 
-  Future<void> updateMicGain(double gain) async {
-    micGain = gain;
-    // Live mid-session update, process-global and atomic, so it works
-    // without a local stream too.
-    await Helper.setCaptureGain(gain);
-    _vcLog('[HOLLOW-VC] Updated capture gain: ${gain.toStringAsFixed(2)}');
-  }
-
-  Future<void> updateVoiceEnhance(bool enabled) async {
-    voiceEnhance = enabled;
-    // Live mid-session A/B toggle — same process-global atomic as the gain.
-    await Helper.setVoiceEnhance(enabled,
-        makeupDb: enhanceMakeupDb, dynamicMode: enhanceDynamic);
-    _vcLog('[HOLLOW-VC] Updated voice enhance: $enabled');
-  }
-
-  Future<void> updateVoiceEnhanceStrength(double makeupDb) async {
-    enhanceMakeupDb = makeupDb;
-    await Helper.setVoiceEnhance(voiceEnhance,
-        makeupDb: makeupDb, dynamicMode: enhanceDynamic);
-    _vcLog('[HOLLOW-VC] Updated voice enhance strength: '
-        '${makeupDb.toStringAsFixed(1)}dB');
-  }
-
-  Future<void> updateVoiceEnhanceDynamic(bool enabled) async {
-    enhanceDynamic = enabled;
-    await Helper.setVoiceEnhance(voiceEnhance,
-        makeupDb: enhanceMakeupDb, dynamicMode: enabled);
-    _vcLog('[HOLLOW-VC] Updated voice enhance dynamic: $enabled');
-  }
-
-  /// Toggles AI noise suppression live. In a session it re-captures the mic,
-  /// and the mesh swap plus renegotiation happen internally, unlike the DM
-  /// service's caller contract.
-  Future<void> updateNoiseSuppressAi(bool enabled) async {
-    noiseSuppressAi = enabled;
-    _dfnFallbackNsOn = false;
-    await _syncNoiseSuppressAiEngine();
-    _vcLog('[HOLLOW-VC] Updated AI noise suppression: $enabled');
+  /// Applies new voice chain settings live. When the chain's noise
+  /// suppression flips, WebRTC's own NS (a capture constraint) flips with it:
+  /// in a session the mic is re-captured, and the mesh swap plus
+  /// renegotiation happen internally, unlike the DM service's caller
+  /// contract.
+  Future<void> updateVoiceChain(VoiceChainSettings settings) async {
+    final wasWebrtcNs = _wantWebrtcNs;
+    voiceChain = settings;
+    // Judged now, not after the native hop: a change that lands meanwhile
+    // flips it back, and each flip owns its re-capture.
+    final flipped = _wantWebrtcNs != wasWebrtcNs;
+    try {
+      if (!await VoiceChainNative.apply(settings)) {
+        _vcLog('[HOLLOW-VC] Voice chain refused the settings');
+      }
+    } catch (e) {
+      _vcLog('[HOLLOW-VC] Voice chain update failed: $e');
+    }
+    _vcLog('[HOLLOW-VC] Updated voice chain: preset=${settings.preset.wire} '
+        'ns=${settings.ns.on}');
+    if (!flipped) return;
     if (_localAudioStream == null) return;
     await _recaptureMic(_capturedAudioInputDeviceId);
   }
 
-  /// Switches the AI-NS engine. Native swaps the engine handle in place,
-  /// with no constraint flip, re-capture or mesh reneg, so it is safe
-  /// mid-session. Behaviour-identical to voice_service.
-  Future<void> updateNoiseSuppressEngine(int engine) async {
-    noiseSuppressEngine = engine;
-    if (!noiseSuppressAi) return;
-    _dfnFallbackNsOn = false;
-    await _syncNoiseSuppressAiEngine();
-    _vcLog('[HOLLOW-VC] Updated AI-NS engine: $engine');
-  }
+  /// Turns the chain's noise suppression on or off, keeping the rest; see
+  /// [updateVoiceChain].
+  Future<void> updateNoiseSuppression(bool on) => updateVoiceChain(
+      voiceChain.edit((s) => s.copyWith(ns: s.ns.copyWith(on: on))));
 
-  /// Post-enable safety net: if the engine reports it cannot run here while
-  /// legacy NS is off, re-arm WebRTC NS and re-capture. See
-  /// voice_service.reconcileNoiseSuppressAi.
-  Future<void> reconcileNoiseSuppressAi() async {
-    if (!noiseSuppressAi || _dfnFallbackNsOn) return;
-    Map<String, dynamic> st;
+  /// Post-start safety net: if the chain reports its noise suppression cannot
+  /// run here while WebRTC NS is off, re-arm WebRTC NS and re-capture. See
+  /// voice_service.reconcileVoiceChain.
+  Future<void> reconcileVoiceChain() async {
+    Map<String, dynamic> level;
     try {
-      st = await Helper.getNoiseSuppressAiActive();
+      level = await Helper.getCaptureLevel();
     } catch (_) {
       return;
     }
-    // ALWAYS log — see the matching note in voice_service.dart.
-    _vcLog('[HOLLOW-VC] AI-NS reconcile status: $st');
-    if (st.isEmpty) return;
-    final cannotRun = st['available'] != true ||
-        st['bailed'] == true ||
-        st['formatOk'] == false;
-    if (!cannotRun) return;
-    _dfnFallbackNsOn = true;
-    _vcLog('[HOLLOW-VC] DFN cannot run here — falling back to WebRTC NS');
+    _noteVoiceChain(level);
+    if (!voiceChain.ns.on || _nsFallbackOn) return;
+    if (!VoiceChainNative.noiseSuppressionDown(level)) return;
+    _nsFallbackOn = true;
+    _vcLog('[HOLLOW-VC] Voice chain noise suppression cannot run here; '
+        'falling back to WebRTC NS');
     if (_localAudioStream == null) return;
     await _recaptureMic(_capturedAudioInputDeviceId);
   }
 
-  /// Pushes the AI-NS preference into the native engine and refreshes the
-  /// fallback decision from its latched status flags.
-  Future<void> _syncNoiseSuppressAiEngine() async {
+  /// Records the chain's state and logs the reading when it moved; see the
+  /// twin in voice_service.dart.
+  void _noteVoiceChain(Map<String, dynamic> level) {
+    lastVoiceChainState = VoiceChainNative.voiceOf(level)?['state'] as String?;
+    final key = VoiceChainNative.stateKey(level);
+    if (key == _lastVoiceChainKey) return;
+    _lastVoiceChainKey = key;
+    _vcLog('[HOLLOW-VC] Voice chain: ${VoiceChainNative.describe(level)}');
+  }
+
+  /// Pushes the chain's settings into the native chain and decides the
+  /// fallback before the mic opens: it waits (bounded) for a chain still
+  /// being created, and a chain that failed, or is still loading past the
+  /// bound, gets WebRTC NS from the first frame.
+  Future<void> _syncVoiceChain() async {
     try {
-      await Helper.setNoiseSuppressAi(noiseSuppressAi,
-          engine: noiseSuppressEngine);
-      if (noiseSuppressAi) {
-        final st = await Helper.getNoiseSuppressAiActive();
-        _dfnFallbackNsOn = st.isNotEmpty &&
-            (st['available'] != true ||
-                st['bailed'] == true ||
-                st['formatOk'] == false);
-        _vcLog('[HOLLOW-VC] AI-NS engine status at capture: $st '
-            '(webrtcNsFallback=$_dfnFallbackNsOn)');
-      } else {
-        _dfnFallbackNsOn = false;
-      }
+      await VoiceChainNative.apply(voiceChain);
+      final waited = Stopwatch()..start();
+      final level = await VoiceChainNative.settledLevel();
+      // Still loading past the bound: WebRTC NS covers this capture (never
+      // raw input); the fallback then holds for the service's life.
+      _nsFallbackOn = voiceChain.ns.on &&
+          (VoiceChainNative.noiseSuppressionDown(level) ||
+              VoiceChainNative.stillLoading(level));
+      _vcLog('[HOLLOW-VC] Voice chain at capture: '
+          '${VoiceChainNative.describe(level)} (webrtcNsFallback=$_nsFallbackOn, '
+          'waited ${waited.elapsedMilliseconds} ms)');
     } catch (e) {
-      _vcLog('[HOLLOW-VC] AI-NS engine sync failed: $e');
+      _vcLog('[HOLLOW-VC] Voice chain sync failed: $e');
     }
   }
 
@@ -1881,9 +1856,7 @@ class VoiceChannelService {
 
     // Re-assert the capture chain (process-global, but defensive).
     try {
-      await Helper.setCaptureGain(micGain);
-      await Helper.setVoiceEnhance(voiceEnhance,
-          makeupDb: enhanceMakeupDb, dynamicMode: enhanceDynamic);
+      await VoiceChainNative.apply(voiceChain);
       await InputGate.reapply();
     } catch (_) {}
 
@@ -1906,7 +1879,7 @@ class VoiceChannelService {
   Future<MediaStream?> _captureMicSwitchStream(String? deviceId) async {
     final audioConstraints = <String, dynamic>{
       'echoCancellation': true,
-      // Legacy NS off while DFN3 owns suppression (unless fallback re-armed).
+      // WebRTC NS off while the chain suppresses (unless fallback re-armed).
       'noiseSuppression': _wantWebrtcNs,
       'googNoiseSuppression': _wantWebrtcNs,
       // AGC stays OFF — see startAudio.
@@ -2679,7 +2652,8 @@ class VoiceChannelService {
   bool _vadStatsLogged = false;
 
   /// Our own speaking state, from the native capture meter (issue #37).
-  final _localSpeakingDetector = LocalSpeakingDetector();
+  final _localSpeakingDetector =
+      LocalSpeakingDetector(read: CaptureChainDelay.readCaptureLevel);
 
   void _logVadStatsOnce(List<StatsReport> stats) {
     if (_vadStatsLogged) return;
@@ -2971,6 +2945,7 @@ class VoiceChannelService {
       isPolite: shouldInitiateIceRepair(localPeerId, peerId),
       onHealth: (snapshot) => onLinkHealth?.call(peerId, snapshot),
       onRoute: (route) => onLinkRoute?.call(peerId, route),
+      onDelay: (delay) => onLinkDelay?.call(peerId, delay),
       onRecoverLink: () => _rebuildLeg(peerId),
       onApplyRung: (rung) => applyVideoRungFor(peerId, rung),
       canSignal: canSignal,

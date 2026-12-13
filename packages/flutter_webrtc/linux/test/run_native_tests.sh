@@ -21,11 +21,29 @@
 #                never Hollow, the capturer, anything above them, another
 #                Hollow or a session/shell host; Hollow's streams never ride
 #                one. Fake process tables on any host, the live /proc on Linux.
-#   dfn-swap     #176: an AI noise suppression engine swap frees the old
-#                engine once the audio thread left it (TSan + ASan, the real
-#                capture processor, a fake engine ABI).
-#   dfn-swap-darwin  the same for the darwin port (macOS only, needs the
+#   voice-swap   #176: a voice chain handle the processor replaces (the
+#                capture rate moved) is freed once the audio thread and every
+#                settings/stats call left it (TSan + ASan, the real capture
+#                processor and its create loop, a fake voice ABI).
+#   voice-glue   the glue rules around the handle (ASan + UBSan, a fake voice
+#                ABI): a frame Rust never saw is reported, a refused JSON is
+#                never kept, a failed create is not retried per poll, teardown
+#                never frees the processor under its create thread, a panic
+#                latch belongs to its handle, the offline render reports a
+#                chain that could not run.
+#   voice-glue-darwin  the same rules for the darwin port, read through
+#                captureLevel (macOS only, ASan, needs the WebRTC pod).
+#   voice-swap-darwin  the same for the darwin port (macOS only, needs the
 #                WebRTC pod in macos/Pods; skipped elsewhere).
+#   voice-abi-real  the same binding and processor against hollow_core's REAL
+#                chain: HOLLOW_CORE_LIB=<path to libhollow_core.so/.dylib>
+#                (skipped without it).
+#   voice-real-darwin  the darwin processor against the REAL chain, linked in
+#                (HOLLOW_CORE_LIB=<libhollow_core.dylib>; macOS only).
+#   voice-abi    the real runtime binding against a passthrough stub of
+#                hollow_core's voice ABI (built as libhollow_core.so): frames,
+#                stats, flags and rc paths reach it; a wrong ABI version or a
+#                missing symbol leaves it unbound and frames untouched.
 #   input-gate   #160: the manual input threshold in the real capture
 #                processor (ASan + UBSan): off leaves the audio bit for bit,
 #                under the line is silence, a word passes whole.
@@ -100,7 +118,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux dfn-swap dfn-swap-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -210,7 +228,7 @@ share_target_linux() {
     "$dir/share_target_linux_test"
 }
 
-dfn_swap() {
+voice_swap() {
   local dir san
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
@@ -218,14 +236,93 @@ dfn_swap() {
     # shellcheck disable=SC2086
     "$cxx" -std=c++17 -g -O1 -fno-omit-frame-pointer "-fsanitize=$san" \
       -I"$common/include" -I"$libwebrtc" ${CXXFLAGS_EXTRA:-} \
-      "$here/dfn_swap_test.cc" "$common/src/flutter_capture_gain_processor.cc" \
-      -o "$dir/dfn_swap_$san" -lpthread
+      "$here/voice_swap_test.cc" "$common/src/flutter_capture_gain_processor.cc" \
+      -o "$dir/voice_swap_$san" -lpthread
     local leaks=1
     [ "$(uname -s)" = Darwin ] && leaks=0
     TSAN_OPTIONS="halt_on_error=1" \
       ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=$leaks}" \
-      "$dir/dfn_swap_$san" || return 1
+      "$dir/voice_swap_$san" || return 1
   done
+}
+
+voice_glue() {
+  local dir
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  # shellcheck disable=SC2086
+  "$cxx" -std=c++17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined \
+    -I"$common/include" -I"$libwebrtc" ${CXXFLAGS_EXTRA:-} \
+    "$here/voice_glue_test.cc" "$common/src/flutter_capture_gain_processor.cc" \
+    -o "$dir/voice_glue" -lpthread || return 1
+  local leaks=1
+  [ "$(uname -s)" = Darwin ] && leaks=0
+  ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=$leaks}" \
+    UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}" \
+    "$dir/voice_glue"
+}
+
+voice_abi() {
+  local dir variant cc
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  cc="${CC:-clang}"
+  # shellcheck disable=SC2086
+  "$cxx" -std=c++17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined \
+    -I"$common/include" -I"$libwebrtc" ${CXXFLAGS_EXTRA:-} \
+    "$here/voice_abi_test.cc" "$common/src/flutter_capture_gain_processor.cc" \
+    "$common/src/hollow_voice_binding.cc" -o "$dir/voice_abi" -lpthread -ldl || return 1
+  local leaks=1
+  [ "$(uname -s)" = Darwin ] && leaks=0
+  for variant in bound abi2 nofree; do
+    mkdir -p "$dir/$variant"
+    case "$variant" in
+      bound) flags="" ;;
+      abi2) flags="-DSTUB_ABI=2" ;;
+      nofree) flags="-DSTUB_NO_FREE" ;;
+    esac
+    # shellcheck disable=SC2086
+    "$cc" -shared -fPIC -O1 $flags "$here/voice_abi_stub.c" \
+      -o "$dir/$variant/libhollow_core.so" || return 1
+    local expect=unbound
+    [ "$variant" = bound ] && expect=bound
+    LD_LIBRARY_PATH="$dir/$variant" DYLD_LIBRARY_PATH="$dir/$variant" \
+      ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=$leaks}" \
+      UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}" \
+      "$dir/voice_abi" "$expect" || return 1
+  done
+}
+
+voice_abi_real() {
+  if [ -z "${HOLLOW_CORE_LIB:-}" ]; then echo "SKIP: HOLLOW_CORE_LIB not set"; return 77; fi
+  local dir
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  # shellcheck disable=SC2086
+  "$cxx" -std=c++17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined \
+    -I"$common/include" -I"$libwebrtc" ${CXXFLAGS_EXTRA:-} \
+    "$here/voice_abi_test.cc" "$common/src/flutter_capture_gain_processor.cc" \
+    "$common/src/hollow_voice_binding.cc" -o "$dir/voice_abi" -lpthread -ldl || return 1
+  ln -s "$HOLLOW_CORE_LIB" "$dir/libhollow_core.so"
+  LD_LIBRARY_PATH="$dir" DYLD_LIBRARY_PATH="$dir" \
+    ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1:detect_leaks=0}" \
+    UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}" \
+    "$dir/voice_abi" real
+}
+
+voice_real_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
+  if [ -z "${HOLLOW_CORE_LIB:-}" ]; then echo "SKIP: HOLLOW_CORE_LIB not set"; return 77; fi
+  local fw classes dir
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  classes="$plugin/common/darwin/Classes"
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -framework WebRTC -framework Foundation \
+    -Wl,-rpath,"$fw" -Wl,-rpath,"$(dirname "$HOLLOW_CORE_LIB")" -Wl,-export_dynamic \
+    "$plugin/common/darwin/test/voice_real_test.m" "$classes/CaptureGainProcessor.m" \
+    "$HOLLOW_CORE_LIB" -o "$dir/voice_real_darwin" && "$dir/voice_real_darwin"
 }
 
 input_gate() {
@@ -245,10 +342,10 @@ input_gate() {
 }
 
 input_gate_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw classes dir
-  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
-  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod (pod install in macos/)"; return 0; fi
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
@@ -258,22 +355,39 @@ input_gate_darwin() {
     -o "$dir/input_gate_darwin" && "$dir/input_gate_darwin"
 }
 
-dfn_swap_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+voice_glue_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw classes dir
-  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
-  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod (pod install in macos/)"; return 0; fi
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
   clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -framework WebRTC -framework Foundation \
     -Wl,-rpath,"$fw" -Wl,-export_dynamic \
-    "$plugin/common/darwin/test/dfn_swap_test.m" "$classes/CaptureGainProcessor.m" \
-    -o "$dir/dfn_swap_darwin" && "$dir/dfn_swap_darwin"
+    "$plugin/common/darwin/test/voice_glue_test.m" "$classes/CaptureGainProcessor.m" \
+    -o "$dir/voice_glue_darwin" && "$dir/voice_glue_darwin" "$@"
+}
+
+voice_swap_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
+  local fw classes dir san
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  classes="$plugin/common/darwin/Classes"
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' RETURN
+  for san in thread address; do
+    clang -fobjc-arc -g "-fsanitize=$san" -F"$fw" -I"$classes" -framework WebRTC -framework Foundation \
+      -Wl,-rpath,"$fw" -Wl,-export_dynamic \
+      "$plugin/common/darwin/test/voice_swap_test.m" "$classes/CaptureGainProcessor.m" \
+      -o "$dir/voice_swap_darwin_$san" && TSAN_OPTIONS="halt_on_error=1" \
+      "$dir/voice_swap_darwin_$san" || return 1
+  done
 }
 
 rec_audio_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local classes dir
   classes="$plugin/macos/Classes"
   dir="$(mktemp -d)"
@@ -286,10 +400,10 @@ rec_audio_darwin() {
 }
 
 rec_call_tap_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw classes dir
-  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
-  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod (pod install in macos/)"; return 0; fi
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
@@ -303,10 +417,10 @@ rec_call_tap_darwin() {
 }
 
 adm_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw classes dir rc
-  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
-  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod (pod install in macos/)"; return 0; fi
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   clang -fobjc-arc -g -F"$fw" -I"$classes" -I"$plugin/macos/Classes" -framework WebRTC \
@@ -323,11 +437,11 @@ adm_darwin() {
 }
 
 gum_source_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw flutter_fw classes body
-  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
   flutter_fw="$(ls -d "$(dirname "$(readlink -f "$(command -v flutter)")")"/cache/artifacts/engine/darwin-x64/FlutterMacOS.xcframework/macos* 2>/dev/null | head -1)"
-  if [ -z "$fw" ] || [ -z "$flutter_fw" ]; then echo "skipped: no WebRTC pod or FlutterMacOS framework"; return 0; fi
+  if [ -z "$fw" ] || [ -z "$flutter_fw" ]; then echo "SKIP: no WebRTC pod or FlutterMacOS framework"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   body="$(clang -E -fobjc-arc -F"$fw" -F"$flutter_fw" -I"$classes" -I"$plugin/macos/Classes" \
     "$classes/FlutterRTCMediaStream.m" |
@@ -341,10 +455,10 @@ gum_source_darwin() {
 }
 
 log_sink_severity_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw dir
   fw="$(ls -d "$repo"/ios/Pods/WebRTC-SDK/WebRTC.xcframework/macos* "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
-  if [ -z "$fw" ]; then echo "skipped: no WebRTC pod"; return 0; fi
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod"; return 77; fi
   dir="$(mktemp -d)"
   awk '/^-\(void\) initLoggerCallback:/{on=1} on{print} on&&/^}/{exit}' \
     "${PLUGIN_SRC:-$plugin/common/darwin/Classes/FlutterWebRTCPlugin.m}" > "$dir/init_logger_callback.inc"
@@ -363,7 +477,7 @@ log_sink_severity_darwin() {
 }
 
 broadcast_parser_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local dir
   dir="$(mktemp -d)"
   clang -Wall -Wextra -g -fsanitize=address,undefined -I"$plugin/ios/Classes/Broadcast" \
@@ -372,7 +486,7 @@ broadcast_parser_darwin() {
 }
 
 broadcast_socket_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local dir
   dir="$(mktemp -d)"
   swiftc "${SOCKET_SRC:-$repo/ios/BroadcastExtension/BroadcastSocketConnection.swift}" \
@@ -381,7 +495,7 @@ broadcast_socket_darwin() {
 }
 
 broadcast_log_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local dir
   dir="$(mktemp -d)"
   swiftc "${LOG_SRC:-$repo/ios/BroadcastExtension/BroadcastLog.swift}" \
@@ -391,7 +505,7 @@ broadcast_log_darwin() {
 }
 
 broadcast_math_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local dir
   dir="$(mktemp -d)"
   swiftc "$repo/ios/BroadcastExtension/BroadcastFrameMath.swift" \
@@ -400,11 +514,11 @@ broadcast_math_darwin() {
 }
 
 share_windows_darwin() {
-  if [ "$(uname -s)" != Darwin ]; then echo "skipped: not macOS"; return 0; fi
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw flutter_fw classes dir rc src list added
-  fw="$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
   flutter_fw="$(ls -d "$(dirname "$(readlink -f "$(command -v flutter)")")"/cache/artifacts/engine/darwin-x64/FlutterMacOS.xcframework/macos* 2>/dev/null | head -1)"
-  if [ -z "$fw" ] || [ -z "$flutter_fw" ]; then echo "skipped: no WebRTC pod or FlutterMacOS framework"; return 0; fi
+  if [ -z "$fw" ] || [ -z "$flutter_fw" ]; then echo "SKIP: no WebRTC pod or FlutterMacOS framework"; return 77; fi
   classes="$plugin/common/darwin/Classes"
   src="${DESKTOP_CAPTURER_SRC:-$classes/FlutterRTCDesktopCapturer.m}"
   dir="$(mktemp -d)"
@@ -430,79 +544,115 @@ share_windows_darwin() {
 
 built=0
 status=0
+skipped=""
+# A mode that could not run here (no pod, no real library, not this OS)
+# returns 77: it reads SKIPPED, never as a pass. HOLLOW_NATIVE_REQUIRE_ALL=1
+# turns a skip into a failure.
+judge() {
+  local rc=0
+  ( "$@" ) || rc=$?
+  if [ "$rc" = 77 ]; then
+    echo "SKIPPED: $mode"
+    skipped="$skipped $mode"
+    if [ "${HOLLOW_NATIVE_REQUIRE_ALL:-0}" = 1 ]; then status=1; fi
+  elif [ "$rc" != 0 ]; then
+    echo "FAILED: $mode"
+    status=1
+  fi
+}
 for mode in $modes; do
   echo "== $mode"
   case "$mode" in
     ice-servers)
-      if ! ice_servers; then echo "FAILED: $mode"; status=1; fi
+      judge ice_servers
       continue
       ;;
     share-pick)
-      if ! share_pick; then echo "FAILED: $mode"; status=1; fi
+      judge share_pick
       continue
       ;;
     share-target-linux)
-      if ! share_target_linux; then echo "FAILED: $mode"; status=1; fi
+      judge share_target_linux
       continue
       ;;
-    dfn-swap)
-      if ! dfn_swap; then echo "FAILED: $mode"; status=1; fi
+    voice-swap)
+      judge voice_swap
+      continue
+      ;;
+    voice-glue)
+      judge voice_glue
+      continue
+      ;;
+    voice-abi)
+      judge voice_abi
+      continue
+      ;;
+    voice-abi-real)
+      judge voice_abi_real
+      continue
+      ;;
+    voice-real-darwin)
+      judge voice_real_darwin
       continue
       ;;
     input-gate)
-      if ! input_gate; then echo "FAILED: $mode"; status=1; fi
+      judge input_gate
       continue
       ;;
     input-gate-darwin)
-      if ! input_gate_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge input_gate_darwin
       continue
       ;;
-    dfn-swap-darwin)
-      if ! dfn_swap_darwin; then echo "FAILED: $mode"; status=1; fi
+    voice-glue-darwin)
+      judge voice_glue_darwin
+      continue
+      ;;
+    voice-swap-darwin)
+      judge voice_swap_darwin
       continue
       ;;
     rec-audio-darwin)
-      if ! rec_audio_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge rec_audio_darwin
       continue
       ;;
     rec-call-tap-darwin)
-      if ! rec_call_tap_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge rec_call_tap_darwin
       continue
       ;;
     adm-rate-darwin)
-      if ! adm_darwin rate; then echo "FAILED: $mode"; status=1; fi
+      judge adm_darwin rate
       continue
       ;;
     adm-device-darwin)
-      if ! adm_darwin devices; then echo "FAILED: $mode"; status=1; fi
+      judge adm_darwin devices
       continue
       ;;
     gum-source-darwin)
-      if ! gum_source_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge gum_source_darwin
       continue
       ;;
     share-windows-darwin)
-      if ! share_windows_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge share_windows_darwin
       continue
       ;;
     log-sink-severity-darwin)
-      if ! log_sink_severity_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge log_sink_severity_darwin
       continue
       ;;
     broadcast-parser-darwin)
-      if ! broadcast_parser_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge broadcast_parser_darwin
       continue
       ;;
     broadcast-math-darwin)
-      if ! broadcast_math_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge broadcast_math_darwin
       continue
       ;;
     broadcast-socket-darwin)
-      if ! broadcast_socket_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge broadcast_socket_darwin
       continue
       ;;
     broadcast-log-darwin)
-      if ! broadcast_log_darwin; then echo "FAILED: $mode"; status=1; fi
+      judge broadcast_log_darwin
       continue
       ;;
     lifetime|renderer|firstframe|vector|string) binary=registrar_asan ;;
@@ -522,4 +672,5 @@ for mode in $modes; do
     status=1
   fi
 done
+if [ -n "$skipped" ]; then echo "SKIPPED (did not run):$skipped"; fi
 exit $status

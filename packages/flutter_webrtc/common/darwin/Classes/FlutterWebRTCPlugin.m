@@ -246,8 +246,8 @@ static NSString* HollowStringArg(id value) {
 
   RTC_OBJC_TYPE(RTCCallbackLogger) * loggerCallback;
 
-  // Hollow fork: post-APM capture makeup gain + limiter, driven by
-  // setCaptureGain. Registered on the shared capture-post-processing adapter.
+  // Hollow fork: post-APM voice chain glue, driven by setVoiceChain.
+  // Registered on the shared capture-post-processing adapter.
   CaptureGainProcessor* _captureGainProcessor;
 
   // Hollow fork: media-path PCM player for received screen-share audio, driven
@@ -351,10 +351,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     [_screenAudioEventChannel setStreamHandler:_screenAudioStreamHandler];
     _audioManager = AudioManager.sharedInstance;
 
-    // Hollow fork: install the post-APM makeup gain + limiter so calls aren't
-    // left at WebRTC's conservative AGC target. The capturePostProcessingAdapter
-    // is process-global, so this covers DM calls and voice channels alike.
-    // Gain is driven live via setCaptureGain.
+    // Hollow fork: install the post-APM voice chain glue (hollow_core's Rust
+    // chain). The capturePostProcessingAdapter is process-global, so this
+    // covers DM calls and voice channels alike. Driven via setVoiceChain.
     _captureGainProcessor = [[CaptureGainProcessor alloc] init];
     [_audioManager.capturePostProcessingAdapter addProcessing:_captureGainProcessor];
 
@@ -1817,14 +1816,23 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     } else {
       result([FlutterError errorWithCode:@"setVolume" message:@"receiver not found" details:nil]);
     }
-  } else if ([@"setCaptureGain" isEqualToString:call.method]) {
-    // Hollow fork: live makeup gain for the post-APM capture processor.
+  } else if ([@"setVoiceChain" isEqualToString:call.method]) {
+    // Hollow fork: the whole voice chain's settings (one versioned JSON) for
+    // the capture post-processor; sent at every capture start and on every
+    // change. Answers NO when Rust could not parse it (chain unchanged).
     NSDictionary* argsMap = call.arguments;
-    NSNumber* gain = argsMap[@"gain"];
-    if (gain != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor setGain:[gain floatValue]];
+    NSString* json = argsMap[@"json"];
+    if (![json isKindOfClass:[NSString class]] || json.length == 0) {
+      result([FlutterError errorWithCode:@"Bad Arguments"
+                                 message:@"setVoiceChain() No json provided"
+                                 details:nil]);
+      return;
     }
-    result(nil);
+    BOOL ok = NO;
+    if (_captureGainProcessor != nil) {
+      ok = [_captureGainProcessor setVoiceChain:json];
+    }
+    result(@(ok));
   } else if ([@"setInputGate" isEqualToString:call.method]) {
     // Hollow fork (#160): the manual input threshold in the capture
     // processor. Off leaves the audio untouched.
@@ -1837,26 +1845,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
            thresholdDb:thresholdDb != nil ? [thresholdDb floatValue] : -50.0f];
     }
     result(nil);
-  } else if ([@"setVoiceEnhance" isEqualToString:call.method]) {
-    // Hollow fork: toggles the EQ+compressor+limiter voice chain in the
-    // post-APM capture processor (OFF = legacy flat gain + limiter).
-    NSDictionary* argsMap = call.arguments;
-    NSNumber* enabled = argsMap[@"enabled"];
-    NSNumber* makeupDb = argsMap[@"makeupDb"];
-    NSNumber* dynamic = argsMap[@"dynamic"];
-    if (enabled != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor setEnhance:[enabled boolValue]];
-    }
-    if (makeupDb != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor setEnhanceMakeup:[makeupDb floatValue]];
-    }
-    if (dynamic != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor setEnhanceDynamic:[dynamic boolValue]];
-    }
-    result(nil);
   } else if ([@"setCaptureMuted" isEqualToString:call.method]) {
-    // Hollow fork: mic mute state for the capture processor — freezes the
-    // dynamic servo so it can't adapt to non-call audio while muted.
+    // Hollow fork: mic mute state for the capture processor: the chain's
+    // leveler must not adapt to non-call audio while muted.
     NSDictionary* argsMap = call.arguments;
     NSNumber* muted = argsMap[@"muted"];
     if (muted != nil && _captureGainProcessor != nil) {
@@ -1864,42 +1855,19 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     }
     result(nil);
   } else if ([@"setCaptureServoHold" isEqualToString:call.method]) {
-    // Hollow fork: share audio active (sending or playing) — freeze the
-    // dynamic servo so continuous music bleed can't re-calibrate it.
+    // Hollow fork: share audio active (sending or playing): the chain's
+    // adaptation holds so continuous music bleed can't re-calibrate it.
     NSDictionary* argsMap = call.arguments;
     NSNumber* hold = argsMap[@"hold"];
     if (hold != nil && _captureGainProcessor != nil) {
       [_captureGainProcessor setServoHold:[hold boolValue]];
     }
     result(nil);
-  } else if ([@"setNoiseSuppressAi" isEqualToString:call.method]) {
-    // Hollow fork: AI noise suppression (RNNoise default / DFN3 via
-    // `engine`) at the head of the capture chain (hollow_core C ABI via
-    // dlsym; background engine create).
-    NSDictionary* argsMap = call.arguments;
-    NSNumber* enabled = argsMap[@"enabled"];
-    NSNumber* engine = argsMap[@"engine"];
-    NSNumber* attenLim = argsMap[@"attenLimDb"];
-    NSNumber* pfBeta = argsMap[@"postFilterBeta"];
-    if (enabled != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor
-          setNoiseSuppressAi:[enabled boolValue]
-                      engine:engine != nil ? [engine intValue] : 0
-                  attenLimDb:attenLim != nil ? [attenLim floatValue] : 100.0f
-              postFilterBeta:pfBeta != nil ? [pfBeta floatValue] : 0.0f];
-    }
-    result(nil);
   } else if ([@"getCaptureLevel" isEqualToString:call.method]) {
-    // Hollow fork: live mic loudness for the speaking indicator (issue #37).
+    // Hollow fork: live mic readouts (speaking indicator, threshold bar,
+    // delay meter) and the voice chain's state and stats.
     if (_captureGainProcessor != nil) {
       result([_captureGainProcessor captureLevel]);
-    } else {
-      result(@{});
-    }
-  } else if ([@"getNoiseSuppressAiActive" isEqualToString:call.method]) {
-    // Hollow fork: DFN status snapshot for the Dart WebRTC-NS fallback.
-    if (_captureGainProcessor != nil) {
-      result([_captureGainProcessor noiseSuppressAiStatus]);
     } else {
       result(@{});
     }

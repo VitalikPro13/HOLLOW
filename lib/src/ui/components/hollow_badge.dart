@@ -5,7 +5,8 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 
 /// What a badge is saying. The kind picks the colour; it never picks a shape,
 /// a size or a radius, because those are the same for every badge.
-enum HollowBadgeKind { neutral, accent, success, warning, error, mono }
+/// [successSoft] is good but not best (a calmer green beside [success]).
+enum HollowBadgeKind { neutral, accent, success, successSoft, warning, error, mono }
 
 /// A static statement of fact: a kind, a count, a status, a role.
 ///
@@ -121,6 +122,7 @@ class HollowBadge extends StatelessWidget {
         HollowBadgeKind.mono => hollow.textSecondary,
         HollowBadgeKind.accent => hollow.accentText,
         HollowBadgeKind.success => hollow.success,
+        HollowBadgeKind.successSoft => hollow.successSoft,
         HollowBadgeKind.warning => hollow.warning,
         HollowBadgeKind.error => hollow.error,
       };

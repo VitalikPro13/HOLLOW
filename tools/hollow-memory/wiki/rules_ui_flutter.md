@@ -118,7 +118,7 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
 - The chat scrollbar (`ChatScrollRail`) is sized from MEASURED row heights, never from the
   count of visible rows, and a thumb drag scrolls by pixels (#158: a narrow voice-room chat's
   thumb resized and the list flicked under a still pointer). Wiki `ui_chat_pane_shared`.
-- No long-press tooltips on touch: a control must be understandable from its icon/label; tooltips are hover-only (Vitalik 11-18; `HollowTooltip` is hover-only, the theme's Material `TooltipThemeData` is `triggerMode: manual`; `ui_polish_0141_test` "no long-press tooltips on touch").
+- No long-press tooltips on touch: a control must be understandable from its icon/label; tooltips are hover-only (Vitalik 11-18; `HollowTooltip` is hover-only, the theme's Material `TooltipThemeData` is `triggerMode: manual`; `ui_polish_0141_test` "no long-press tooltips on touch"). A tooltip whose text moves while it is read (a live readout) takes `HollowTooltip(live: true)`: the default closes on a new message and stays closed until the pointer leaves and returns. A readout of several values passes `content:` (rows only, design language 4.3a, never prose); controls in a floating bar sit under `HollowTooltipAnchor` so their tooltips clear the bar's edge.
 - Per-item opacity: `AnimatedOpacity` (GPU-composited), never the `Opacity` widget.
 - A card that returns `SizedBox.shrink()` once `!controller.isAnimating` must rebuild when its
   exit ends (a `dismissed` status listener): nothing else rebuilds it, so the faded card keeps

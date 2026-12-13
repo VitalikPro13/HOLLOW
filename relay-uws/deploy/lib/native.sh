@@ -758,7 +758,7 @@ source_build_into() {
     install -d -m 0750 -o root -g root "$BUILD_DIR/src"
     local parts
     read -r -a parts <<<"$RELAY_SOURCE_PARTS"
-    [ "$with_fwd" = yes ] && parts+=(rust/hollow_core rust/hollow_dfn)
+    [ "$with_fwd" = yes ] && parts+=(rust/hollow_core rust/hollow_voice rust/hollow_dpdf)
     tar -C "$src" "${SOURCE_EXCLUDES[@]}" -cf - "${parts[@]}" | tar -C "$BUILD_DIR/src" -xf -
     chown -R "$BUILD_USER:$BUILD_USER" "$BUILD_DIR/src"
 

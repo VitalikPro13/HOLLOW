@@ -143,10 +143,10 @@ void main() {
         final leg = legOf('a');
         final gate = Completer<void>();
         beforeCapture = () => gate.future; // NS off: the OS answers late
-        unawaited(a.updateNoiseSuppressAi(false));
+        unawaited(a.updateNoiseSuppression(false));
         await Future<void>.delayed(const Duration(milliseconds: 50));
         beforeCapture = null;
-        await a.updateNoiseSuppressAi(true).timeout(const Duration(seconds: 3));
+        await a.updateNoiseSuppression(true).timeout(const Duration(seconds: 3));
         await pump(wire, members);
         final newer = micOn(leg);
         gate.complete(); // the NS-off capture lands after the lock bound
@@ -175,9 +175,9 @@ void main() {
         final leg = legOf('a') as SlowStepPc;
         final gate = Completer<void>();
         leg.sendersGate = gate;
-        unawaited(a.updateNoiseSuppressAi(false));
+        unawaited(a.updateNoiseSuppression(false));
         await Future<void>.delayed(const Duration(milliseconds: 50));
-        await a.updateNoiseSuppressAi(true).timeout(const Duration(seconds: 3));
+        await a.updateNoiseSuppression(true).timeout(const Duration(seconds: 3));
         await pump(wire, members);
         final newer = micOn(leg);
         gate.complete();
@@ -199,14 +199,14 @@ void main() {
         final leg = legOf('a') as SlowStepPc;
         leg.slowOffer = const Duration(milliseconds: 400); // > nativeStepBound
         await a
-            .updateNoiseSuppressAi(false)
+            .updateNoiseSuppression(false)
             .timeout(const Duration(seconds: 3));
         await Future<void>.delayed(const Duration(milliseconds: 500));
         await pump(wire, members);
         // Both re-capture again later; an honest leg settles.
-        await b.updateNoiseSuppressAi(false);
+        await b.updateNoiseSuppression(false);
         await pump(wire, members);
-        await a.updateNoiseSuppressAi(true);
+        await a.updateNoiseSuppression(true);
         await pump(wire, members);
         final pa = legOf('a'), pb = legOf('b');
         expect(
@@ -236,7 +236,7 @@ void main() {
         final leg = legOf('a') as SlowStepPc;
         leg.slowCreate = const Duration(milliseconds: 400); // > nativeStepBound
         await a
-            .updateNoiseSuppressAi(false)
+            .updateNoiseSuppression(false)
             .timeout(const Duration(seconds: 3));
         await Future<void>.delayed(const Duration(milliseconds: 1500));
         await pump(wire, members);
@@ -264,7 +264,7 @@ void main() {
             leg.slowOffer = late;
           }
           await a
-              .updateNoiseSuppressAi(false)
+              .updateNoiseSuppression(false)
               .timeout(const Duration(seconds: 3));
           await Future<void>.delayed(const Duration(milliseconds: 400));
           await pump(wire, members);
@@ -286,9 +286,9 @@ void main() {
         final leg = legOf('a') as SlowStepPc;
         final gate = Completer<void>();
         leg.addTrackGate = gate;
-        unawaited(a.updateNoiseSuppressAi(false));
+        unawaited(a.updateNoiseSuppression(false));
         await Future<void>.delayed(const Duration(milliseconds: 50));
-        await a.updateNoiseSuppressAi(true).timeout(const Duration(seconds: 3));
+        await a.updateNoiseSuppression(true).timeout(const Duration(seconds: 3));
         final newer = micOn(leg);
         gate.complete();
         await Future<void>.delayed(const Duration(milliseconds: 300));
@@ -301,7 +301,7 @@ void main() {
       await up(newMember);
       final legs = built.length;
       legOf('a').createOfferHangs = true;
-      await a.updateNoiseSuppressAi(false).timeout(const Duration(seconds: 3));
+      await a.updateNoiseSuppression(false).timeout(const Duration(seconds: 3));
       await Future<void>.delayed(const Duration(milliseconds: 400));
       await pump(wire, members);
       expect(built.length, legs + 2, reason: 'both ends hold a fresh leg');
@@ -315,13 +315,13 @@ void main() {
       () async {
         await up(slowMember);
         await a
-            .updateNoiseSuppressAi(false)
+            .updateNoiseSuppression(false)
             .timeout(const Duration(seconds: 3));
         await Future<void>.delayed(const Duration(milliseconds: 500));
         await pump(wire, members);
-        await b.updateNoiseSuppressAi(false);
+        await b.updateNoiseSuppression(false);
         await pump(wire, members);
-        await a.updateNoiseSuppressAi(true);
+        await a.updateNoiseSuppression(true);
         await pump(wire, members);
         final pa = legOf('a'), pb = legOf('b');
         expect(pa.signalingState, RTCSignalingState.RTCSignalingStateStable);
@@ -368,11 +368,11 @@ void main() {
       () async {
         final gate = Completer<void>();
         pc.sendersGate = gate;
-        final stale = svc.updateNoiseSuppressAi(false);
+        final stale = svc.updateNoiseSuppression(false);
         await Future<void>.delayed(const Duration(milliseconds: 50));
         expect(
           await svc
-              .updateNoiseSuppressAi(true)
+              .updateNoiseSuppression(true)
               .timeout(const Duration(seconds: 3)),
           isTrue,
         );
@@ -392,11 +392,11 @@ void main() {
       () async {
         final gate = Completer<void>();
         pc.addTrackGate = gate;
-        final stale = svc.updateNoiseSuppressAi(false);
+        final stale = svc.updateNoiseSuppression(false);
         await Future<void>.delayed(const Duration(milliseconds: 50));
         expect(
           await svc
-              .updateNoiseSuppressAi(true)
+              .updateNoiseSuppression(true)
               .timeout(const Duration(seconds: 3)),
           isTrue,
         );
@@ -456,12 +456,12 @@ void main() {
       () async {
         final gate = Completer<void>();
         beforeCapture = () => gate.future;
-        final stale = svc.updateNoiseSuppressAi(false);
+        final stale = svc.updateNoiseSuppression(false);
         await Future<void>.delayed(const Duration(milliseconds: 50));
         beforeCapture = null;
         expect(
           await svc
-              .updateNoiseSuppressAi(true)
+              .updateNoiseSuppression(true)
               .timeout(const Duration(seconds: 3)),
           isTrue,
         );

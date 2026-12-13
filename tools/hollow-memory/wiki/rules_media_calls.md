@@ -308,10 +308,47 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   signalling (follows the call's route), media otherwise. A new audioplayers player on Android that calls
   `setAudioContext` (or `AudioPlayer.global.setAudioContext`) brings the bug back.
   `test/sound_service_native_test.dart`, wiki `services_media_storage` (SoundService).
-- Mic gain/loudness: WebRTC APM AGC is DISABLED, NEVER re-enable it. Voice Enhancement
-  owns loudness (`setCaptureGain`/`setVoiceEnhance`; `setVolume()` = NO-OP); NEVER a
-  per-sample leveler or a bypass of iOS VPIO. Chain/servo/3 ports + g++ harness:
-  `project_voice_agc_loudness_rvox`.
+- Mic gain/loudness: WebRTC APM AGC is DISABLED, NEVER re-enable it, and never bypass iOS
+  VPIO. The voice chain owns loudness (call audio chain v2, `reports/planned/CALL_AUDIO_CHAIN_V2.md`):
+  noise suppression, high-pass, EQ, de-esser, leveler, upward compressor, compressor and limiter are
+  ONE Rust implementation (`rust/hollow_voice`, C ABI `hollow_core/src/voice_ffi.rs`, Android JNI
+  `VoiceBridge`), run once per 10 ms capture frame by the capture post-processor of every port
+  (`flutter_capture_gain_processor.{h,cc}` + `hollow_voice_binding.cc` for Windows/Linux,
+  `common/darwin/Classes/CaptureGainProcessor.{h,m}` for macOS/iOS,
+  `android/.../audio/CaptureGainProcessor.java` + `VoiceApi`/`VoiceBridge`). The ports keep ONLY glue:
+  the settings hand-off, the handle's lifetime, the #160 gate, the level readouts, the record tap and
+  offline render (desktop), the sentinels. Settings are ONE versioned JSON (`setVoiceChain {json}`,
+  `VoiceChainSettings.toNativeJson()`), sent at every capture start (the first send creates the handle
+  on a background thread; frames pass through untouched until it exists) and on every change;
+  `setVolume()` = NO-OP on local tracks. The samples cross the ABI in int16 scale (+/-32768). The
+  binding is resolved at runtime (Windows GetModuleHandle/LoadLibrary, Linux `dlopen("libhollow_core.so")`
+  because Dart's open is RTLD_LOCAL, darwin `dlsym(RTLD_DEFAULT)`, Android `System.loadLibrary`), behind
+  an ABI version handshake (1): a mismatch or a missing symbol = no chain, frames untouched, never broken
+  audio. Renaming `VoiceBridge` or a native method silently unbinds Android. `project_voice_agc_loudness_rvox`.
+- Windows capture path (V2-H1, 0.15.1): our libwebrtc never creates Microsoft's Voice Capture
+  DMO (`hollow-win-capture.patch`, `BUILDING.md`). With the DMO, `WebRtcVoiceEngine` dropped AEC3
+  for it ("Disabling EC since built-in EC will be used instead") and every Windows mic reached the
+  chain at 16 kHz mono, nothing above 8 kHz. Now AEC3 runs in the APM at the device rate (capture
+  post-processor rate 48000, bufferSize 480, bands 3 on a 48 kHz mic; a 16 kHz webcam stays 16000;
+  a mic off libwebrtc's rate ladder, e.g. 192 or 24 kHz, opens at 48 kHz through the engine's
+  AUTOCONVERTPCM, where it used to get no mic at all); the APM's internal rate stays upstream's
+  32000, so content ends at 16 kHz. AEC3's reference is the WASAPI LOOPBACK of the endpoint Hollow
+  plays to (`HollowLoopbackReference` -> `hollow::LoopbackFrames`, any endpoint rate resampled to
+  10 ms 48 kHz frames in the playout mix's layout -> `hollow_loopback_reverse.h` ->
+  `AudioTransportImpl`; log "Hollow loopback reference: 44100 Hz, 2 ch -> 48000 Hz, 2 ch,
+  evented"). The transport skips its own mix ONLY while the APM takes the loopback frames: any
+  refusal hands the reference back at once (the first build fed 44.1 kHz frames the APM refused and
+  cancelled nothing on 44.1 kHz speakers). Other apps, the entire-screen share's voice render child
+  and received share audio on the SAME endpoint are cancelled as the DMO did (real speakers ~43 dB
+  median; AEC3 on its own mix left them at 0.3 dB). Sound on ANOTHER endpoint (render child or share
+  renderer on the console default while Hollow plays to a different device) is covered by neither.
+  On a zero-latency virtual output that loops into the mic digitally the loopback arrives no earlier
+  than the echo (VB-cable rig: first gaps uncancelled, DMO+AEC3 did better). Proof: native
+  `loopback_probe` (converter + hook contract), fleet `v2h1_win_share_speaker` (real speakers,
+  quiet room, analyze.py marks CLEAN/NOISY/NO_ECHO), `v2h1_win_capture` (cable), `v2h1_win_f2`
+  (off-ladder mic), `v2h1_win_duck` (#118: a loopback stream does not duck; only a playout stream
+  on the comms ROLE does). Never let the reverse stream change format between the two references
+  (re-initializes the whole APM) or interleave them (breaks the delay estimate).
 - The manual input threshold (#160, 0.15) is a gate in the capture post-processor, all three
   ports alike (`flutter_capture_gain_processor.{h,cc}` for Windows and Linux,
   `common/darwin/Classes/CaptureGainProcessor.{h,m}` for macOS and iOS,
@@ -319,7 +356,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `flutter_webrtc.cc`, `FlutterWebRTCPlugin.m`, `MethodCallHandlerImpl.java`). It judges the capture
   AS IT REACHES the processor (after the platform's echo canceller and WebRTC's pre-processing:
   APM/AEC on desktop, VPIO + its AGC on iOS, the VOICE_COMMUNICATION source on Android; before the
-  denoiser and the chain) in 2.5 ms blocks of the first band, opening from the first block over the
+  voice chain) in 2.5 ms blocks of the first band, opening from the first block over the
   line (an onset late in a frame is never lost), and scales the PROCESSED frame after the chain, one
   ramp per band segment (never one ramp run across concatenated bands): 5 ms open ramp, 400 ms hold
   (40 frames), 25 ms close fade. A stream's first frame starts closed; a gate switched ON mid-stream
@@ -332,7 +369,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `inputThresholdEnabledProvider`/`inputThresholdDbProvider` (a change waits for the stored value's
   load, else the late load writes the old value back into the switch AND the gate), held for the
   process by `InputGate`,
-  sent again at every capture start (`InputGate.reapply()` beside `setVoiceEnhance`; Android makes
+  sent again at every capture start (`InputGate.reapply()` beside `setVoiceChain`; Android makes
   its processor only with the factory). Share audio never passes this processor; the mic test's
   offline render gates with the current setting (`audio_section.dart` passes `inputGate`, guarded
   by `input_threshold_settings_test`). Never add an adaptive stage to it
@@ -351,15 +388,85 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   bar (the recorder would take the audio session and focus from other apps): outside a call it
   says the level shows during a call (`input_threshold_rows.dart`,
   `test/widget/input_threshold_test.dart`, `test/overlay_mic_test.dart`).
-- AI noise suppression is LIVE: RNNoise default (DFN3 = desktop selector), ABI v3; WebRTC
-  NS auto-disabled; its VAD gates upward boost; `frames>0` or the test didn't happen;
-  capture buffers ALWAYS fullband mono. `project_dfn3_noise_suppression`,
-  `project_voice_enhance_chain`.
-- An engine swap FREES the old engine only through the port's retire path (#176): the audio
-  thread brackets every handle use with its seq counter, the swapper frees after an even read
-  past the swap, under the lock that also guards parameter staging. Never free a handle any
-  other way, never read it outside the bracket. Each leaked DFN3 engine was 12-17 MB.
-  `run_native_tests.sh dfn-swap` (TSan + ASan) and `dfn-swap-darwin`.
+- The capture post-chain is ONE Rust crate since 0.15.1 (`rust/hollow_voice`, design
+  `reports/planned/CALL_AUDIO_CHAIN_V2.md` section 3): sanitize, trim, noise suppression
+  (DPDFNet-2 via `hollow_dpdf` by default, RNNoise light engine, automatic = RNNoise at
+  <= 16 kHz input or when DPDFNet cannot keep up; a live "too slow" verdict needs two bad
+  5 s windows in a row and is retried after a backoff, never sticky), high-pass, EQ, de-esser, leveler, upward
+  compressor (OBS floor), compressor, true-peak limiter, tanh safety. The ports keep only glue
+  and the #160 gate; DFN3 is gone. Settings = ONE seam-1 JSON (`settings.rs`, every field
+  `#[serde(default)]`, clamped never refused, `tests/settings_vectors.json` read by Rust AND
+  Dart); C ABI `voice_ffi.rs` (ABI 1, int16-scale floats, any supported rate on any handle,
+  JNI class `VoiceBridge`). Traps: `process` allocates nothing after its first frame on a
+  thread (RNNoise's thread-local FFT plan), so never `Box`/`Vec`, a lazily grown buffer or
+  thread-local scratch (DPDFNet's fp16 GEMM had one) or reset RNNoise on the audio thread
+  (`tests/no_alloc.rs`, incl. DPDFNet first running mid-stream); a non-finite DPDFNet output resets its state (NaN poisons it
+  for good); settings ride a triple buffer and every change ramps or crossfades over one
+  frame (no zipper, `settings_changes_never_step_the_output`); the leveler learns only on
+  speech (RNNoise's voice probability, for DPDFNet a probe RNNoise on the suppressed
+  signal) and never while muted or held; it starts warm (the meter is the mean of the speech
+  heard so far, the first 2 s of speech move 4x faster, again after `reset`) and holds inside a
+  2 dB dead band with hysteresis (starts moving past 2 dB, keeps moving until within 0.5 dB;
+  a changed target or limit settles without the band, never by clearing the warm count,
+  which would re-seed the meter from one frame); riding every phrase cost the most on the
+  eval set. A power-domain meter beat a dB-domain one in the warm window (the dB mean
+  over-boosts, then steps down up to 3.4 dB when the window ends). The upward compressor
+  boosts ONLY speech frames, so pauses, breaths and knocks are never lifted
+  (`upward_never_lifts_non_speech_in_the_chain`, `upward_lifts_quiet_speech_in_the_chain`);
+  RNNoise's voice probability is reported one frame late, with the audio it describes
+  (its output is one frame behind its input). Default values (Dec 13, send level chosen by
+  Vitalik, about -21 LUFS out): leveler -18 dBFS speech at 2 dB/s, upward -29 dB, compressor
+  -12 dB 2.5:1 release 120 ms, makeup 0 (limiter active on about 0.5% of frames); Rust
+  defaults, the vector file and Dart's Default preset move together; JSON null makeup or
+  floor = automatic, a non-finite number takes the field's default. DPDFNet's 50 ms is inherent (window framing plus
+  the model's 40 ms look-ahead, measured: 2400 samples either way). WebRTC NS stays on only
+  while ours is off or failed; `frames>0` or the test didn't happen.
+  `project_dfn3_noise_suppression` (history), `project_voice_enhance_chain`.
+- Noise suppression = DPDFNet-2 (Rust port, default) or RNNoise inside the chain (DFN3 is GONE). WebRTC's
+  own NS is on exactly while the chain's is off or cannot run: `_wantWebrtcNs = !voiceChain.ns.on ||
+  _nsFallbackOn` in both services. It FAILS CLOSED: the fallback latches when getCaptureLevel has no
+  `voice` map, the state is `failed`/`unavailable`/`bypassed`, the last frame answered rc 3 or 4, the
+  chain runs with engine `off`, or it reads `ready` while capture flows (`seen` >= 100) and Rust counted
+  no frame (`VoiceChainNative.noiseSuppressionDown`). A capture start WAITS for a chain still being
+  created (`VoiceChainNative.settledLevel`, bounded by `readyBound` 1.5 s; the first create in a
+  process measured 63 ms on the PC, 260-500 ms on a busy M4, 0.9-1.2 s on the Android emulator, later
+  ones about 1 ms) and a chain still loading past the bound opens the mic WITH WebRTC NS: no call
+  starts with raw input (`raw` in the `voice` map counts frames that left with no handle). Never warm
+  the engine at app start: the prepared model costs about 53 MB of RAM for people who never call.
+  It is judged at capture start and by
+  `VoiceChainWatch` for the call's or session's whole life (4 s, every 2 s while loading, every 15 s
+  after): a single check at 4 s missed a create still loading, a late failure and a mid-call panic.
+  Only a flip of that rule re-captures the mic (it is a getUserMedia constraint); every other setting
+  is live. `frames>0` in the log (the reconcile logs `Voice chain: state=... frames=...` on the first
+  reading and on every change) or the test didn't happen. Capture buffers are ALWAYS fullband mono and
+  each frame runs at its OWN 10 ms rate (`samples * 100`; the announced stream rate can disagree); a
+  size naming no rate (or an Android non-direct buffer) passes untouched but is REPORTED (rc 4,
+  `skipped`), never silent. `getCaptureLevel` = `levelDb` (pre-chain), `vad`, `gateOpen`, `inputDb`,
+  `voice` {state, engine, fallback, frames, rc, skipped, seen, raw, and only with a live handle nsMs, vad,
+  inputDb, outputDb, levelerDb, upwardDb, compGrDb, limiterGrDb, deessGrDb, delayMs: a missing delayMs
+  = unknown}, plus rate, bufferSize and the sentinels. Settings are kept for the next create only once
+  Rust took them (a refused JSON changes nothing), and a failed create is retried only by a capture
+  start, never by the level poll (a rate-move create included). Mute and share-audio hold reach Rust
+  (`set_muted`/`set_hold`: the leveler never learns from non-call audio). A Rust panic (rc 3) leaves
+  that handle alone for good (state `bypassed`, WebRTC NS); the latch is keyed to THAT handle (a swap
+  racing the panicking frame must not mark its successor). The offline mic-test render fails with a
+  reason when the chain is unavailable, cannot start or stops mid-take: never the raw take played
+  back as "processed".
+- A voice handle the port replaces (the live capture rate moved, so one is made at the new rate) is
+  FREED only through the port's retire path (#176): the audio thread brackets every handle use with its
+  seq counter, the swapper frees after an even read past the swap, after a barrier on the lock that
+  every platform-thread call into the handle (settings, mute, hold, stats) holds. Never free a handle
+  any other way, never call into it outside the bracket or the lock. A create that races a settings,
+  mute or hold change hands the newest to the new handle after publishing it. The C++ plugin deletes
+  the processor only once `CreateRunning()` (live create THREADS, each one's decrement its last touch)
+  reads false: a flag cleared under the create lock let the delete free that lock under the thread.
+  Android binds `VoiceBridge` only when all nine natives resolve at load (`VoiceBridge.probe`), never an
+  UnsatisfiedLinkError on the audio thread. `run_native_tests.sh voice-glue` (+ `voice-glue-darwin`),
+  `voice-swap` (TSan + ASan), `voice-swap-darwin`, `voice-abi` (the real binding vs a passthrough stub
+  with the real contract, wrong ABI, missing symbol), `voice-abi-real` (`HOLLOW_CORE_LIB=<real lib>`),
+  `input-gate(-darwin)`; a mode that cannot run here prints SKIPPED, never a pass
+  (`HOLLOW_NATIVE_REQUIRE_ALL=1` fails it); Android `CaptureGainProcessorGlueTest`,
+  `CaptureGainProcessorVoiceTest`, `CaptureGainProcessorInputGateTest`.
 - Mic re-captures (noise suppression flip, device switch, AI-NS fallback) run ONE AT A TIME
   (`_micSwapLock`, both services): interleaved, each found the old sender and a leg kept two
   live mic senders, heard twice by the peer. The lock frees after `micSwapBound` (20 s) whatever
@@ -559,7 +666,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
   `packages/flutter_webrtc/linux/test/run_native_tests.sh` (24 modes: 10 registrar modes under
-  TSan + ASan, any host with GLib, plus `ice-servers`, `share-pick`, `share-target-linux`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin`, `share-windows-darwin`, `broadcast-parser-darwin`, `broadcast-math-darwin`, `broadcast-socket-darwin`, `broadcast-log-darwin` and `log-sink-severity-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  TSan + ASan, any host with GLib, plus `ice-servers`, `share-pick`, `share-target-linux`, `voice-swap`, `voice-swap-darwin`, `voice-abi`, `voice-abi-real`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin`, `share-windows-darwin`, `broadcast-parser-darwin`, `broadcast-math-darwin`, `broadcast-socket-darwin`, `broadcast-log-darwin` and `log-sink-severity-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
 
 ## Screen share

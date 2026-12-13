@@ -1,0 +1,12 @@
+import("../webrtc.gni")
+
+# Harness for hollow-win-capture.patch (Windows echo reference): the loopback
+# frame converter and the reverse-stream hook's contract. Exit 0 = PASS.
+rtc_executable("loopback_probe") {
+  sources = [ "loopback_probe.cc" ]
+  deps = [
+    "//api/audio:audio_frame_api",
+    "//common_audio",
+    "//rtc_base/synchronization:mutex",
+  ]
+}

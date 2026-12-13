@@ -123,6 +123,7 @@ impl Gru {
         gi: &mut [f32],
         gh: &mut [f32],
         half: bool,
+        a16: &mut [u16],
     ) {
         let g3 = 3 * self.hid;
         if rows == 1 && self.stored_half {
@@ -139,6 +140,7 @@ impl Gru {
                 gi,
                 false,
                 sel(half, &self.wih16),
+                a16,
             );
             gemm_h(
                 h,
@@ -150,6 +152,7 @@ impl Gru {
                 gh,
                 false,
                 sel(half, &self.whh16),
+                a16,
             );
         }
         for r in 0..rows {
@@ -335,6 +338,7 @@ impl Dprnn {
             &mut s.gi,
             false,
             sel(hg, &self.wih_both16),
+            &mut s.a16,
         );
         #[cfg(feature = "profile")]
         let t0 = std::time::Instant::now();
@@ -371,6 +375,7 @@ impl Dprnn {
             &mut s.t64,
             false,
             sel(hg, &self.fc_intra16),
+            &mut s.a16,
         );
         for (xr, tr) in x
             .chunks_exact_mut(CH)
@@ -384,7 +389,7 @@ impl Dprnn {
         }
         // Inter (along time): one GRU cell per frequency row.
         self.inter
-            .step_batch(x, h, rows, &mut s.gi, &mut s.gh, false);
+            .step_batch(x, h, rows, &mut s.gi, &mut s.gh, false, &mut s.a16);
         gemm_h(
             h,
             rows,
@@ -395,6 +400,7 @@ impl Dprnn {
             &mut s.t64,
             false,
             sel(hg, &self.fc_inter16),
+            &mut s.a16,
         );
         for (xr, tr) in x
             .chunks_exact_mut(CH)
@@ -732,7 +738,13 @@ pub struct Scratch {
     dfc: Vec<f32>,
     pconv: Vec<f32>,
     coefs: Vec<f32>,
+    /// `a` of an fp16 GEMM converted to f16; sized for the largest (`A16_LEN`), since the
+    /// audio thread must never grow it.
+    a16: Vec<u16>,
 }
+
+/// Largest `m * k` of any fp16 GEMM: the last ERB decoder upsampling, 480 rows of 64.
+const A16_LEN: usize = 480 * CH;
 
 impl Default for Scratch {
     fn default() -> Self {
@@ -763,6 +775,7 @@ impl Default for Scratch {
             dfc: vec![0.0; 256],
             pconv: vec![0.0; DF_BINS * 10],
             coefs: vec![0.0; DF_BINS * 10],
+            a16: vec![0; A16_LEN],
         }
     }
 }
@@ -836,6 +849,7 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
             &mut hi[0],
             true,
             sel(hc, &conv.pw16),
+            &mut s.a16,
         );
     }
     mark!(1);
@@ -882,6 +896,7 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
             &mut s.c0,
             true,
             sel(hc, &m.df_conv0_pw16),
+            &mut s.a16,
         );
         dw_conv3(&s.c0, DF_F[0], CH, &m.df_conv1.dw, 2, &mut s.tmp, 1);
         gemm_h(
@@ -894,6 +909,7 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
             &mut s.c1,
             true,
             sel(hc, &m.df_conv1.pw16),
+            &mut s.a16,
         );
     }
     mark!(3);
@@ -913,17 +929,32 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
         m.df_fc_emb.run(&s.c1, b, true);
     }
     m.enc_lin_in.run(&s.emb_in, &mut s.v256, true);
-    m.enc_gru
-        .step_batch(&s.v256, &mut st.enc_h, 1, &mut s.gi, &mut s.gh, false);
+    m.enc_gru.step_batch(
+        &s.v256,
+        &mut st.enc_h,
+        1,
+        &mut s.gi,
+        &mut s.gh,
+        false,
+        &mut s.a16,
+    );
     m.enc_lin_out.run(&st.enc_h, &mut s.emb, true);
     mark!(5);
 
     // ERB decoder -> per-bin gain mask.
     m.erbdec_lin_in.run(&s.emb, &mut s.v256, true);
-    m.erbdec_gru[0].step_batch(&s.v256, &mut st.erbdec_h[0], 1, &mut s.gi, &mut s.gh, false);
+    m.erbdec_gru[0].step_batch(
+        &s.v256,
+        &mut st.erbdec_h[0],
+        1,
+        &mut s.gi,
+        &mut s.gh,
+        false,
+        &mut s.a16,
+    );
     {
         let [h0, h1] = &mut st.erbdec_h;
-        m.erbdec_gru[1].step_batch(h0, h1, 1, &mut s.gi, &mut s.gh, false);
+        m.erbdec_gru[1].step_batch(h0, h1, 1, &mut s.gi, &mut s.gh, false, &mut s.a16);
     }
     m.erbdec_lin_out.run(&st.erbdec_h[1], &mut s.v512, true);
     m.erbdec_fc_emb.run(&s.v512, &mut s.dec[..40 * CH], true);
@@ -953,6 +984,7 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
             &mut s.dec,
             true,
             sel(hc, &sp.pw16),
+            &mut s.a16,
         );
     }
     m.convp[3].add_into(&s.e[0], &mut s.dec);
@@ -968,10 +1000,18 @@ pub fn process_spec(m: &Model, st: &mut State, s: &mut Scratch, spec: &[f32], ou
 
     // DF decoder -> 5-tap complex filter for the low band.
     m.dfdec_lin_in.run(&s.emb, &mut s.v256, true);
-    m.dfdec_gru[0].step_batch(&s.v256, &mut st.dfdec_h[0], 1, &mut s.gi, &mut s.gh, false);
+    m.dfdec_gru[0].step_batch(
+        &s.v256,
+        &mut st.dfdec_h[0],
+        1,
+        &mut s.gi,
+        &mut s.gh,
+        false,
+        &mut s.a16,
+    );
     {
         let [h0, h1] = &mut st.dfdec_h;
-        m.dfdec_gru[1].step_batch(h0, h1, 1, &mut s.gi, &mut s.gh, false);
+        m.dfdec_gru[1].step_batch(h0, h1, 1, &mut s.gi, &mut s.gh, false, &mut s.a16);
     }
     m.df_skip.run(&s.emb, &mut s.dfc, false);
     for j in 0..256 {

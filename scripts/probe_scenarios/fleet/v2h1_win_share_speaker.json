@@ -1,0 +1,444 @@
+{
+ "_": [
+  "V2-H1: echo on REAL SPEAKERS, incl. a Windows entire-screen share with audio (AUDIBLE: plays speech",
+  "on the PC's speakers; run only with the lead's go, in a quiet room). a = measured peer: mic C920,",
+  "speaker Speakers (High Definition Audio Device), the console default the render child plays on.",
+  "b = far end: mic = the VB-Audio cable, speaker = a silent sink. a's helper plays the far-end speech",
+  "into the cable (only b hears it), b sends it, a plays it on the speakers, the C920 hears it: a pure",
+  "far-end echo. Three cases: plain call (hollow.exe plays b), another app (a second voice played",
+  "straight on the speakers, not through Hollow), and an entire-screen share with audio (b watches:",
+  "the share audio and the voice redirect start only for a watcher, so b's voice moves to the render",
+  "child; b's share renderer also plays on these speakers). raw_mic_<case>.wav = the C920 as the room",
+  "hears it, tap_a_<case>.wav = what a would send. Analysis: analyze.py far <dir> stim_far5.wav <dll>",
+  "call|share and analyze.py far <dir> stim_other5.wav <dll> other. Both stimuli open with 5 s of",
+  "silence (the room check) and leave long gaps: a case is CLEAN, NOISY (room or gaps over the floor)",
+  "or NO_ECHO (the far end never reached the mic); only CLEAN cases count.",
+  "run: FLEET_BACKEND=macos HOLLOW_WEBRTC_LOG=info pwsh scripts/fleet.ps1 -Scenario v2h1_win_share_speaker",
+  "-Peers a=windows:u,b=windows:v (fresh onboard first)"
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_A"
+  },
+  {
+   "peer": "b",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_B"
+  },
+  {
+   "peer": "all",
+   "op": "webrtc_log"
+  },
+  {
+   "peer": "a",
+   "op": "audio_device",
+   "kind": "input",
+   "name": "HD Pro Webcam C920"
+  },
+  {
+   "peer": "a",
+   "op": "audio_device",
+   "kind": "output",
+   "name": "Speakers (High Definition Audio"
+  },
+  {
+   "peer": "b",
+   "op": "audio_device",
+   "kind": "input",
+   "name": "CABLE Output"
+  },
+  {
+   "peer": "b",
+   "op": "audio_device",
+   "kind": "output",
+   "name": "MOTIV Mix Virtual Input"
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_ai",
+   "value": false
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "enhance",
+   "value": false
+  },
+  {
+   "peer": "b",
+   "op": "voice_pref",
+   "key": "enhance",
+   "value": false
+  },
+  {
+   "peer": "b",
+   "op": "voice_pref",
+   "key": "mic_gain",
+   "value": 0.68
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_A}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Needs Attention",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:probe-a",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:probe-a"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "field",
+   "value": "capture check ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:probe-b",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:probe-b"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:capture check ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000,
+   "why": "Media flows and the capture shape settles."
+  },
+  {
+   "peer": "all",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "SPEAKER 1: plain call, b's voice from hollow.exe on the speakers"
+  },
+  {
+   "peer": "a",
+   "op": "capture_record",
+   "action": "start",
+   "name": "tap_a_call.wav"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "D:/dev/v2h1/venv/Scripts/python.exe",
+   "args": [
+    "D:/dev/v2h1/cable_play.py",
+    "D:/dev/v2h1/stim_far5.wav",
+    "raw_mic_call.wav",
+    "CABLE Input",
+    "C920"
+   ],
+   "wait": true,
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture_record",
+   "action": "stop",
+   "name": "tap_a_call.wav"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "SPEAKER OTHER: another app plays a voice on the same speakers (not through Hollow)"
+  },
+  {
+   "peer": "a",
+   "op": "capture_record",
+   "action": "start",
+   "name": "tap_a_other.wav"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "D:/dev/v2h1/venv/Scripts/python.exe",
+   "args": [
+    "D:/dev/v2h1/cable_play.py",
+    "D:/dev/v2h1/stim_other5.wav",
+    "raw_mic_other.wav",
+    "Speakers (High Definition",
+    "C920"
+   ],
+   "wait": true,
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "capture_record",
+   "action": "stop",
+   "name": "tap_a_other.wav"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "SPEAKER 2: a shares Screen 1 WITH audio: b's voice moves to the render child (console default)"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Share your screen",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > semantics:Share audio",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "spk-01-dialog-audio-on"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Share",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:ScreenShareDialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Stop sharing",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Watch",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Watch",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:ShareTile",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 5000,
+   "why": "The share audio (and the voice redirect) starts once b watches."
+  },
+  {
+   "peer": "all",
+   "op": "shot",
+   "name": "spk-02-sharing"
+  },
+  {
+   "peer": "a",
+   "op": "capture_record",
+   "action": "start",
+   "name": "tap_a_share.wav"
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "D:/dev/v2h1/venv/Scripts/python.exe",
+   "args": [
+    "D:/dev/v2h1/cable_play.py",
+    "D:/dev/v2h1/stim_far5.wav",
+    "raw_mic_share.wav",
+    "CABLE Input",
+    "C920"
+   ],
+   "wait": true,
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture_record",
+   "action": "stop",
+   "name": "tap_a_share.wav"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Stop sharing",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Share your screen",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "all",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "idle",
+   "timeout_ms": 20000
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Stop sharing",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "spawn_stop",
+   "soft": true
+  }
+ ]
+}

@@ -1,5 +1,5 @@
 # cargo-deny policy for every Rust crate in the repo: hollow_core (with the
-# `forwarder` feature), hollow_dfn, hollow_art and hollow_manifest. Each has
+# `forwarder` feature), hollow_voice, hollow_dpdf, hollow_art and hollow_manifest. Each has
 # its own Cargo.lock, so CI runs it once per crate:
 #   cargo deny --manifest-path rust/<crate>/Cargo.toml --config rust/deny.toml check
 #
@@ -23,13 +23,9 @@ unmaintained = "all"
 unsound = "all"
 yanked = "deny"
 ignore = [
-  { id = "RUSTSEC-2026-0217", reason = "tract-nnef OOB read on NNEF tensor parse, via deep_filter: reached only by loading a model file, and the only model we load is the DeepFilterNet3 blob we ship. deep_filter v0.5.6 pins the tract 0.19 line; the fix is in 0.21+." },
-  { id = "RUSTSEC-2026-0186", reason = "memmap2 0.5 unchecked pointer offset in advise_range/flush_range, via tract-onnx via deep_filter: tract maps our own bundled model file and never calls those functions with an attacker's range." },
   { id = "RUSTSEC-2026-0253", reason = "lru 0.7 use-after-free when a key's Drop panics inside pop(), via reed-solomon-erasure 6.0: its one cache maps Vec<usize> to Arc<Matrix>, and neither Drop can panic." },
-  { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, via tract-linalg via deep_filter: a build-time proc macro that ships no code." },
   { id = "RUSTSEC-2024-0384", reason = "instant unmaintained, via parking_lot 0.11 via reed-solomon-erasure 6.0: a wasm shim, std::time on our six native targets." },
   { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 unmaintained, via hax-lib-macros under libcrux (the openmls crypto provider): build-time only, carried upstream." },
-  { id = "RUSTSEC-2026-0319", reason = "anymap2 unmaintained, via liquid-core, a build-dependency of tract-linalg's build script under deep_filter: build-time only, no code ships." },
   { id = "RUSTSEC-2026-0381", reason = "webpki-roots 0.26.11 (via tokio-tungstenite and ureq 2) is a shim with no certificates of its own: it re-exports webpki-roots 1.x, locked at 1.0.10, which drops the emSign root. No 0.26 release past 0.26.11 exists and tokio-tungstenite 0.30 still requires the 0.26 shim." },
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint timing branches. 0.7 is at the patched 0.7.6+; the 0.5.5 copy comes from elliptic-curve 0.13 (p256/p384 under openmls and hpke-rs, which pin 0.13) and has no patched 0.5 release. Our only P-256 secrets are the phone's push-wake ECDH key (crypto/push_seal.rs) and the hardware-key path (identity/hw_key.rs): p256 0.13 multiplies scalars with its own field arithmetic, crypto-bigint only decodes and range-checks them, on the device, with no remote timing. Revisit when p256 0.14 reaches openmls." },
   { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 (IFMA) backend scalar-mult bug. 5.x is at the fixed 5.1.0; 4.1.3 stays because ed25519-dalek 2, x25519-dalek 2, spake2, openmls_rust_crypto 0.6, openmls_basic_credential 0.6 and hpke-rs-rust-crypto 0.7 require 4.x and no fixed 4.x exists. In 4.1.3 the IFMA code is gated only by cfg(nightly), which its build.rs emits only when the compiling rustc is a nightly, and a stray --cfg nightly on stable fails with E0554 instead of compiling it (checked: a stable x86_64 build has 0 ifma/avx512 symbols). Every shipped build is stable: cargokit builds with `stable` or the pinned HOLLOW_RUST_TOOLCHAIN (X.Y.Z only; on Android it adds only -L paths to CARGO_ENCODED_RUSTFLAGS), the relay builder image pins 1.95.0, Dockerfile.forwarder uses stable rust:1, hollow_manifest builds on the default stable toolchain, and nothing sets RUSTC_BOOTSTRAP or a nightly cfg. Only the fuzz crate (cargo +nightly fuzz) can compile it, and it never ships. Revisit if a fixed 4.1.x ships or any shipped build goes nightly or sets RUSTC_BOOTSTRAP / --cfg nightly; drop when `cargo tree -i curve25519-dalek@4` is empty for hollow_core and hollow_manifest." },
@@ -85,5 +81,4 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# deep_filter 0.5.x was never published to crates.io (see hollow_dfn/Cargo.toml).
-allow-git = ["https://github.com/Rikorose/DeepFilterNet"]
+allow-git = []

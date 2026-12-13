@@ -2282,9 +2282,9 @@ t_source_build_outputs() {
     local S=$TMP/srcbuild calls=$TMP/srcbuild.calls
     REPO=$S/repo BUILD_DIR=$S/bld STATE_DIR=$S/state BUILD_USER=$(id -un) CFG_FORWARDER=yes DRY_RUN=0
     mkdir -p "$REPO/relay-uws/src" "$REPO/relay-uws/uWebSockets/src" "$REPO/relay-uws/uSockets" \
-        "$REPO/rust/hollow_core" "$REPO/rust/hollow_dfn" "$S/installed"
+        "$REPO/rust/hollow_core" "$REPO/rust/hollow_voice" "$REPO/rust/hollow_dpdf" "$S/installed"
     touch "$REPO/relay-uws/src/main.cpp" "$REPO/relay-uws/CMakeLists.txt" "$REPO/relay-uws/uWebSockets/src/App.h" \
-        "$REPO/relay-uws/uSockets/Makefile" "$REPO/rust/hollow_core/Cargo.toml" "$REPO/rust/hollow_dfn/lib.rs"
+        "$REPO/relay-uws/uSockets/Makefile" "$REPO/rust/hollow_core/Cargo.toml" "$REPO/rust/hollow_voice/lib.rs" "$REPO/rust/hollow_dpdf/lib.rs"
     printf '#define HOLLOW_RELAY_VERSION "9.9.9"\n' >"$REPO/relay-uws/src/version.h"
     step() { :; }
     apt_install() { :; }

@@ -74,9 +74,17 @@ impl<'a> Gemm<'a> {
         self
     }
 
-    /// Runs into `c` with row stride `ldc`. Panics on slices too short for the shape, which is
-    /// what keeps the SIMD kernels' raw pointer reads in bounds.
+    /// Runs into `c` with row stride `ldc`, in f32 (no buffer for an fp16 copy of `a`).
     pub fn run(&self, c: &mut [f32], ldc: usize) {
+        self.run_a16(c, ldc, &mut [])
+    }
+
+    /// [`Gemm::run`] that may take the fp16 path, converting `a` into `a16`, the caller's
+    /// buffer: the audio thread must never allocate one. A buffer shorter than `m * k`
+    /// keeps the product in f32. Panics on slices too short for the shape, which is what
+    /// keeps the SIMD kernels' raw pointer reads in bounds.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+    pub fn run_a16(&self, c: &mut [f32], ldc: usize, a16: &mut [u16]) {
         let (m, n, k) = (self.m, self.n, self.k);
         if m == 0 || n == 0 {
             return;
@@ -98,6 +106,11 @@ impl<'a> Gemm<'a> {
             self.lda >= k && self.ldb >= n && ldc >= n,
             "gemm: bad strides"
         );
+        debug_assert!(
+            self.b16.is_none() || a16.is_empty() || a16.len() >= m * k,
+            "gemm: fp16 A buffer {} < {m}x{k}",
+            a16.len()
+        );
         #[cfg(target_arch = "aarch64")]
         if let Some(b16) = self.b16 {
             if half::available()
@@ -106,37 +119,32 @@ impl<'a> Gemm<'a> {
                 && n % 32 == 0
                 && self.ldb == n
                 && b16.len() >= k * n
+                && a16.len() >= m * k
             {
-                HALF_A.with(|buf| {
-                    let mut buf = buf.borrow_mut();
-                    if buf.len() < m * k {
-                        buf.resize(m * k, 0);
-                    }
-                    for i in 0..m {
-                        // SAFETY: row i of `a` holds k floats (checked above), buf holds m*k.
-                        unsafe {
-                            half::to_f16(
-                                self.a.as_ptr().add(i * self.lda),
-                                buf.as_mut_ptr().add(i * k),
-                                k,
-                            )
-                        };
-                    }
-                    let p = half::HalfGemm {
-                        m,
-                        n,
-                        k,
-                        a: buf.as_ptr(),
-                        lda: k,
-                        b: b16.as_ptr(),
-                        ldb: n,
-                        bias: self.bias,
-                        relu: self.relu,
-                        accumulate: self.accumulate,
+                for i in 0..m {
+                    // SAFETY: row i of `a` holds k floats (checked above), a16 holds m*k.
+                    unsafe {
+                        half::to_f16(
+                            self.a.as_ptr().add(i * self.lda),
+                            a16.as_mut_ptr().add(i * k),
+                            k,
+                        )
                     };
-                    // SAFETY: shapes checked above and in the asserts; FEAT_FP16 detected.
-                    unsafe { half::gemm(&p, c.as_mut_ptr(), ldc) };
-                });
+                }
+                let p = half::HalfGemm {
+                    m,
+                    n,
+                    k,
+                    a: a16.as_ptr(),
+                    lda: k,
+                    b: b16.as_ptr(),
+                    ldb: n,
+                    bias: self.bias,
+                    relu: self.relu,
+                    accumulate: self.accumulate,
+                };
+                // SAFETY: shapes checked above and in the asserts; FEAT_FP16 detected.
+                unsafe { half::gemm(&p, c.as_mut_ptr(), ldc) };
                 return;
             }
         }
@@ -204,11 +212,6 @@ pub fn tanh(x: &mut [f32]) {
     generic::tanh(x)
 }
 
-#[cfg(target_arch = "aarch64")]
-thread_local! {
-    static HALF_A: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// Which kernel family runs on this CPU.
 pub fn simd_name() -> &'static str {
     #[cfg(target_arch = "aarch64")]
@@ -249,10 +252,11 @@ pub fn gemm(
     out: &mut [f32],
     relu: bool,
 ) {
-    gemm_h(a, m, k, w, n, bias, out, relu, None)
+    gemm_h(a, m, k, w, n, bias, out, relu, None, &mut [])
 }
 
-/// [`gemm`] with optional f16 weights for the fp16 path.
+/// [`gemm`] with optional f16 weights for the fp16 path, `a16` its buffer for `a` in fp16
+/// (see [`Gemm::run_a16`]).
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_h(
     a: &[f32],
@@ -264,12 +268,13 @@ pub fn gemm_h(
     out: &mut [f32],
     relu: bool,
     half: Option<&[u16]>,
+    a16: &mut [u16],
 ) {
     let mut g = Gemm::new(a, m, k, w, n).relu(relu).half(half);
     if let Some(b) = bias {
         g = g.bias(b);
     }
-    g.run(out, n);
+    g.run_a16(out, n, a16);
 }
 
 /// `out = bias + x * w` for one row, `w` `[k][n]` stored as IEEE f16 bits; f32 arithmetic.
@@ -623,7 +628,7 @@ mod tests {
                 .relu(true)
                 .accumulate()
                 .half(Some(&w16))
-                .run(&mut got, n);
+                .run_a16(&mut got, n, &mut vec![0u16; m * k]);
             generic::gemm_half(
                 &Gemm::new(&a, m, k, &w, n).bias(&b).relu(true).accumulate(),
                 &mut want,

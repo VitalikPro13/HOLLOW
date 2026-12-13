@@ -1,5 +1,6 @@
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import 'call_delay.dart';
 import 'ice_route_probe.dart';
 import 'video_quality_ladder.dart';
 
@@ -19,6 +20,7 @@ class MediaQualityProbe {
   /// Cumulative counters from the previous sample, for the inbound rate.
   int? _prevPacketsLost;
   int? _prevPacketsReceived;
+  final NetworkDelaySampler _delay = NetworkDelaySampler();
 
   /// Forgets the previous sample, for a rebuilt peer connection: its counters
   /// restart at zero, and subtracting the old ones yields a negative rate that
@@ -26,6 +28,7 @@ class MediaQualityProbe {
   void reset() {
     _prevPacketsLost = null;
     _prevPacketsReceived = null;
+    _delay.reset();
   }
 
   /// Takes one sample. Null when the connection is gone or stats are
@@ -88,6 +91,7 @@ class MediaQualityProbe {
       availableOutgoingBps: availableOut,
       isSendingVideo: sendingVideo,
       route: iceRouteFromStats(stats),
+      delay: _delay.read(stats),
     );
   }
 
@@ -154,6 +158,9 @@ class MediaQualitySample {
   /// costs no extra native round trip.
   final IceRoute? route;
 
+  /// The network half of the call delay meter, from the same reading.
+  final NetworkDelay? delay;
+
   const MediaQualitySample({
     this.audioLossOut,
     this.audioLossIn,
@@ -162,6 +169,7 @@ class MediaQualitySample {
     this.availableOutgoingBps,
     this.isSendingVideo = false,
     this.route,
+    this.delay,
   });
 
   /// The worst loss figure in either direction. What the flair keys on: the

@@ -12,13 +12,14 @@ import 'package:hollow/src/core/services/input_gate.dart';
 /// Not the `record` package either: it opens a SECOND handle on the mic, and
 /// `record_linux` shells out to `parecord`, which PipeWire systems lack.
 class LocalSpeakingDetector {
-  /// Speech floor in dBFS against the capture RMS, measured pre-chain. -45
-  /// sits below conversational speech and above room tone; the AI denoiser
-  /// runs BEFORE the meter, so with it on the floor is mostly moot.
+  /// Speech floor in dBFS against the capture RMS, measured before the voice
+  /// chain (so before noise suppression). -45 sits below conversational
+  /// speech and above room tone; while the chain's noise suppression runs its
+  /// voice probability decides and the floor only rules out a quiet mic.
   static const double speakingFloorDb = -45.0;
 
-  /// Voice probability at which the denoiser's VAD counts as speech. One
-  /// notch below the chain's upward-boost gate, so the indicator lights first.
+  /// Voice probability (the chain's noise suppressor reports it) at which a
+  /// frame counts as speech.
   static const double vadSpeechProb = 0.6;
 
   /// Below this the reading is "no meter", not silence: the native default is
@@ -94,7 +95,8 @@ class LocalSpeakingDetector {
       return _speaking;
     }
 
-    // Prefer the denoiser's VAD: it beats a level threshold on steady noise.
+    // Prefer the chain's voice probability: it beats a level threshold on
+    // steady noise. -1 = none (noise suppression off or not running).
     final vad = (level['vad'] as num?)?.toDouble() ?? -1.0;
     _speaking = vad >= 0.0
         ? vad >= vadSpeechProb && levelDb > speakingFloorDb

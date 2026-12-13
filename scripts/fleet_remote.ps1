@@ -324,6 +324,8 @@ function Get-FleetAgentLaunch($agent) {
             $target = if ($env:FLEET_PC_SSH) { $env:FLEET_PC_SSH } else { 'pc' }
             $set = ''
             if ($env:FLEET_LAUNCH_BUDGET) { $set = "`$env:FLEET_LAUNCH_BUDGET='$($env:FLEET_LAUNCH_BUDGET)'; " }
+            # A diagnosis run's libwebrtc log level reaches the Windows peers too.
+            if ($env:HOLLOW_WEBRTC_LOG -match '^[a-z]+$') { $set += "`$env:HOLLOW_WEBRTC_LOG='$($env:HOLLOW_WEBRTC_LOG)'; " }
             $line = "Set-Location '$tree'; New-Item -ItemType Directory -Force .team | Out-Null; ${set}& .\scripts\fleet_agent_attach.ps1 $agent $($script:FleetAgentSession) 2>> .team\agent-$agent.err"
             return [pscustomobject]@{ Ssh = $sshArgs + @($target); Line = $line; Target = $target; Local = $false }
         }

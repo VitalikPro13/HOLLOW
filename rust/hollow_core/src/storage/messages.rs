@@ -6747,7 +6747,8 @@ impl MessageStore {
                  DELETE FROM channel_cleared_days;
                  DELETE FROM channel_cleared_files;
                  DELETE FROM channel_window_marks;
-                 DELETE FROM app_settings WHERE key = 'history_window_days';",
+                 DELETE FROM app_settings WHERE key = 'history_window_days';
+                 DELETE FROM app_settings WHERE key IN ('voice_chain', 'noise_suppress_ai', 'noise_suppress_engine', 'voice_enhance', 'voice_enhance_dynamic', 'voice_enhance_strength', 'mic_gain_v2');",
             )
             .map_err(|e| format!("Failed to scrub device secrets: {e}"))?;
         self.conn
@@ -12087,6 +12088,24 @@ mod tests {
         for key in keys {
             assert_eq!(store.load_setting(key).unwrap(), None, "a copy carried {key}");
         }
+    }
+
+    /// Voice processing is tuned to this device's microphone (call audio v2, decision 4):
+    /// a link snapshot or backup lands without it, and without the pre-v2 keys the app
+    /// would migrate it from, so the new device starts from the defaults.
+    #[test]
+    fn a_staged_database_loses_its_voice_settings() {
+        let store = mem_store();
+        let keys = ["voice_chain", "noise_suppress_ai", "noise_suppress_engine", "voice_enhance", "voice_enhance_dynamic", "voice_enhance_strength", "mic_gain_v2"];
+        for key in keys {
+            store.save_setting(key, "x").unwrap();
+        }
+        store.save_setting("voice_chainx", "kept").unwrap();
+        store.scrub_device_secrets().unwrap();
+        for key in keys {
+            assert_eq!(store.load_setting(key).unwrap(), None, "a copy carried {key}");
+        }
+        assert_eq!(store.load_setting("voice_chainx").unwrap().as_deref(), Some("kept"));
     }
 
     /// A removal this device held for its retire round is this device's own work: a

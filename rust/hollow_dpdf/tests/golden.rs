@@ -86,6 +86,35 @@ fn half_weights_stay_close() {
     );
 }
 
+/// The fp16 GEMMs really run in fp16 where the CPU has it (the f16 copy of each GEMM's
+/// input lives in the denoiser's own scratch): with only the convolution GEMMs in fp16
+/// (mask 1 = `HALF_CONV`), the output is not the f32 path's.
+#[test]
+fn fp16_math_takes_the_fp16_path() {
+    if !Model::has_fp16_math() {
+        return;
+    }
+    let w = weights("f16");
+    let mut a = Denoiser::new(Model::new(&w).unwrap());
+    let mut b = Denoiser::new(Model::with_half_mask(&w, 1).unwrap());
+    let (mut ya, mut yb) = ([0f32; HOP], [0f32; HOP]);
+    let mut diff = 0f32;
+    for f in 0..20 {
+        let x: [f32; HOP] = std::array::from_fn(|i| {
+            let n = (f * HOP + i) as f32;
+            0.2 * (n * 0.023).sin() + 0.05 * (n * 12.9898).sin().fract()
+        });
+        a.process_frame(&x, &mut ya);
+        b.process_frame(&x, &mut yb);
+        assert!(yb.iter().all(|v| v.is_finite()));
+        diff = ya
+            .iter()
+            .zip(&yb)
+            .fold(diff, |m, (p, q)| m.max((p - q).abs()));
+    }
+    assert!(diff > 0.0, "the fp16 GEMMs ran in f32");
+}
+
 #[test]
 fn fp16_math_stays_close() {
     let m = Model::with_precision(&weights("f16"), Precision::F16Math).unwrap();

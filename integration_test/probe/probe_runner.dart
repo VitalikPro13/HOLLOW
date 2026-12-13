@@ -27,12 +27,8 @@ import 'package:hollow/src/core/providers/settings_provider.dart'
     show
         inputThresholdDbProvider,
         inputThresholdEnabledProvider,
-        micGainProvider,
-        noiseSuppressAiProvider,
-        noiseSuppressEngineProvider,
-        voiceEnhanceDynamicProvider,
-        voiceEnhanceProvider,
-        voiceEnhanceStrengthProvider;
+        voiceChainSettingsProvider;
+import 'package:hollow/src/core/voice/voice_chain_settings.dart';
 import 'package:hollow/src/core/providers/overlay_mic_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/overlay_runtime_provider.dart';
@@ -64,6 +60,7 @@ import 'package:vm_service/vm_service_io.dart' as vm;
 import 'package:hollow/src/ui/shop/hollowpack_import.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import 'probe_audio_ops.dart';
 import 'probe_dump.dart';
 import 'probe_env.dart';
 import 'probe_session_ops.dart';
@@ -108,6 +105,7 @@ import 'probe_targets.dart';
 /// | `focus_state` | | who owns the keyboard, in Flutter and in Win32 |
 /// | `expect_window_same` | `name` | fails unless the window matches a snapshot |
 /// | `zoom` | `value` (1.5 = 150%) | sets the interface zoom, not saved |
+/// | `text_scale` | `value` (2.0 = 200%) | the OS text size as the app sees it |
 /// | `overlay_listen` | `value` (`on`, `off`) | listening for the stream overlay |
 /// | `overlay_server` | `value` (`on`, `off`) | the OBS overlay server; links in the dump |
 /// | `overlay_look` | `value` (`set`, `clear`), `images`, `effects` | our own look from fixture files |
@@ -122,7 +120,10 @@ import 'probe_targets.dart';
 /// Targets use the [ProbeTargets] grammar. Any step may carry `"soft": true`
 /// to record a failure and keep going, and a pointer step may carry
 /// `"allowMiss": true` to skip the check that its click actually lands on the
-/// widget it found (see [ProbeRunner._requireHittable]).
+/// widget it found (see [ProbeRunner._requireHittable]). A cleanup's `tap`
+/// may carry `"ifPresent": true` (with `"soft": true`): nothing on screen to
+/// tap is then a pass (leaving a call the run already ended). fleet.ps1
+/// refuses it in `steps`.
 ///
 /// Every string in a step is `${VAR}`-substituted before it runs, from values
 /// captured by [captured] first and the environment second. That is what lets
@@ -141,6 +142,7 @@ class ProbeRunner {
   final String outDir;
   final GlobalKey shotKey;
   final ProviderContainer? container;
+  late final ProbeAudioOps _audioOps = ProbeAudioOps(outDir);
 
   /// Screenshot after every step. On in the live loop, where looking at the
   /// result IS the point; off for scripts, which ask for shots by name.
@@ -505,31 +507,46 @@ class ProbeRunner {
 
   /// Drives the voice settings a soak cycles, through the same notifiers the
   /// Settings page writes: `{"op":"voice_pref","key":"noise_ai","value":true}`.
-  /// Keys: noise_ai, noise_engine (rnnoise|dfn3), enhance_strength (percent),
-  /// mic_gain, enhance, enhance_dynamic, input_threshold (bool),
-  /// input_threshold_db (dBFS).
+  /// Keys: noise_ai, noise_engine (auto|dpdfnet|rnnoise), ns_strength (0..1),
+  /// enhance, enhance_dynamic (automatic level), gain_db,
+  /// preset (default|natural|broadcast), chain (the whole settings JSON),
+  /// input_threshold (bool), input_threshold_db (dBFS).
   Future<String> _voicePref(Map<String, dynamic> step) async {
     final c = container;
     if (c == null) throw _ProbeFailure('voice_pref needs the provider container');
     final key = '${step['key']}';
     final value = step['value'];
+    final chain = c.read(voiceChainSettingsProvider.notifier);
     switch (key) {
       case 'noise_ai':
-        await c.read(noiseSuppressAiProvider.notifier).setEnabled(value == true);
+        await chain.edit((s) => s.copyWith(ns: s.ns.copyWith(on: value == true)));
       case 'noise_engine':
-        await c.read(noiseSuppressEngineProvider.notifier).setEngine('$value');
-      case 'enhance_strength':
-        await c
-            .read(voiceEnhanceStrengthProvider.notifier)
-            .setStrength((value as num).toDouble());
-      case 'mic_gain':
-        await c.read(micGainProvider.notifier).setGain((value as num).toDouble());
+        final engine =
+            NsEngine.values.where((e) => e.wire == '$value').firstOrNull;
+        if (engine == null) {
+          throw _ProbeFailure('voice_pref: noise_engine "$value" is not '
+              'auto, dpdfnet or rnnoise (dfn3 went with chain v2)');
+        }
+        await chain.edit((s) => s.copyWith(ns: s.ns.copyWith(engine: engine)));
+      case 'ns_strength':
+        await chain.edit((s) => s.copyWith(
+            ns: s.ns.copyWith(strength: (value as num).toDouble())));
       case 'enhance':
-        await c.read(voiceEnhanceProvider.notifier).setEnabled(value == true);
+        await chain.edit((s) => s.withEnhancement(value == true));
       case 'enhance_dynamic':
-        await c
-            .read(voiceEnhanceDynamicProvider.notifier)
-            .setEnabled(value == true);
+        await chain.edit((s) =>
+            s.copyWith(leveler: s.leveler.copyWith(on: value == true)));
+      case 'gain_db':
+        await chain.edit((s) => s.copyWith(gainDb: (value as num).toDouble()));
+      case 'preset':
+        await chain.applyPreset(VoicePreset.fromWire('$value'));
+      case 'chain':
+        await chain.set(value is String
+            ? VoiceChainSettings.fromJsonString(value)
+            : VoiceChainSettings.fromJson(value));
+      case 'enhance_strength' || 'mic_gain':
+        throw _ProbeFailure('voice_pref: "$key" is gone with chain v2 '
+            '(use gain_db, ns_strength or chain)');
       case 'input_threshold':
         await c
             .read(inputThresholdEnabledProvider.notifier)
@@ -661,6 +678,17 @@ class ProbeRunner {
       case 'zoom':
         return _zoom(step);
 
+      case 'text_scale':
+        // The OS text size, as the platform reports it; 1 (or none) clears it.
+        final value = (step['value'] as num?)?.toDouble() ?? 1.0;
+        if (value == 1.0) {
+          tester.platformDispatcher.clearTextScaleFactorTestValue();
+        } else {
+          tester.platformDispatcher.textScaleFactorTestValue = value;
+        }
+        await settle(frames: step['frames'] as int? ?? 20);
+        return 'text scale x$value';
+
       case 'chat_text':
         return _chatText(step);
 
@@ -675,6 +703,15 @@ class ProbeRunner {
         return 'opened channel "$name"';
 
       case 'tap':
+        if (step['ifPresent'] == true) {
+          // A cleanup's tap only: a check that may find nothing proves nothing.
+          if (step['soft'] != true) {
+            throw _ProbeFailure('"ifPresent" needs "soft": true (cleanups only)');
+          }
+          if (ProbeTargets.resolve('${step['target']}').evaluate().isEmpty) {
+            return 'nothing to tap: ${step['target']}';
+          }
+        }
         final finder = _finder(step);
         _requireHittable(finder, step);
         await tester.tap(finder, warnIfMissed: false);
@@ -1029,6 +1066,31 @@ class ProbeRunner {
 
       case 'audio_state':
         return _audioState(step);
+
+      case 'webrtc_log':
+        return _audioOps.webrtcLog();
+
+      case 'capture_status':
+        return _audioOps.captureStatus();
+
+      case 'capture_record':
+        return _audioOps.captureRecord(step);
+
+      case 'audio_device':
+        final c = container;
+        if (c == null) throw _ProbeFailure('audio_device needs the provider container');
+        return _audioOps.audioDevice(c, step);
+
+      case 'call_volume':
+        final cv = container;
+        if (cv == null) throw _ProbeFailure('call_volume needs the provider container');
+        return _audioOps.callVolume(cv, step);
+
+      case 'spawn':
+        return _audioOps.spawn(step);
+
+      case 'spawn_stop':
+        return _audioOps.spawnStop(step);
 
       case 'share_frames':
         return _shareFrames(step);

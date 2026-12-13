@@ -1,0 +1,589 @@
+diff --git a/api/audio/hollow_loopback_reverse.h b/api/audio/hollow_loopback_reverse.h
+new file mode 100644
+index 0000000..9f87cad
+--- /dev/null
++++ b/api/audio/hollow_loopback_reverse.h
+@@ -0,0 +1,86 @@
++/*
++ *  Hollow: the Windows audio device module hands the audio processing module
++ *  the render endpoint's loopback as the echo canceller's reference, in place
++ *  of libwebrtc's own playout mix (hollow-win-capture.patch).
++ */
++
++#ifndef API_AUDIO_HOLLOW_LOOPBACK_REVERSE_H_
++#define API_AUDIO_HOLLOW_LOOPBACK_REVERSE_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++#include "rtc_base/synchronization/mutex.h"
++
++namespace webrtc {
++namespace hollow {
++
++// One per process (the function-local instance is shared by every file of
++// the library). The transport attaches its reverse-stream sink; the device
++// module delivers 10 ms frames at 48 kHz in the playout mix's layout, and
++// while the sink takes them the transport stops feeding its own mix (two
++// interleaved references would break the echo canceller's delay estimate).
++class LoopbackReverse {
++ public:
++  // Returns the audio processing module's error code, 0 = taken.
++  using Sink = int (*)(void* owner,
++                       const int16_t* data,
++                       size_t samples_per_channel,
++                       size_t channels,
++                       int sample_rate_hz);
++
++  static LoopbackReverse& Get() {
++    static LoopbackReverse* const instance = new LoopbackReverse();
++    return *instance;
++  }
++
++  // One transport per process (Hollow builds one factory); a second Attach
++  // replaces the first.
++  void Attach(void* owner, Sink sink) {
++    MutexLock lock(&mutex_);
++    owner_ = owner;
++    sink_ = sink;
++  }
++
++  void Detach(void* owner) {
++    MutexLock lock(&mutex_);
++    if (owner_ == owner) {
++      owner_ = nullptr;
++      sink_ = nullptr;
++      feeding_.store(false, std::memory_order_release);
++    }
++  }
++
++  // True while the loopback is the reference.
++  bool feeding() const { return feeding_.load(std::memory_order_acquire); }
++  void SetFeeding(bool on) { feeding_.store(on, std::memory_order_release); }
++
++  // True only when the sink took the frame; any refusal (no transport, an
++  // APM error) hands the reference back to the transport's own mix at once.
++  // The sink runs under the lock, so a transport never goes away mid-call.
++  bool Deliver(const int16_t* data,
++               size_t samples_per_channel,
++               size_t channels,
++               int sample_rate_hz) {
++    MutexLock lock(&mutex_);
++    const bool taken =
++        sink_ != nullptr &&
++        sink_(owner_, data, samples_per_channel, channels, sample_rate_hz) == 0;
++    feeding_.store(taken, std::memory_order_release);
++    return taken;
++  }
++
++ private:
++  LoopbackReverse() = default;
++
++  Mutex mutex_;
++  void* owner_ = nullptr;
++  Sink sink_ = nullptr;
++  std::atomic<bool> feeding_{false};
++};
++
++}  // namespace hollow
++}  // namespace webrtc
++
++#endif  // API_AUDIO_HOLLOW_LOOPBACK_REVERSE_H_
+diff --git a/audio/audio_transport_impl.cc b/audio/audio_transport_impl.cc
+index 38ebf3a..8f52115 100644
+--- a/audio/audio_transport_impl.cc
++++ b/audio/audio_transport_impl.cc
+@@ -20,6 +20,7 @@
+ 
+ #include "api/audio/audio_frame.h"
+ #include "api/audio/audio_mixer.h"
++#include "api/audio/hollow_loopback_reverse.h"
+ #include "api/audio/audio_view.h"
+ #include "audio/remix_resample.h"
+ #include "audio/utility/audio_frame_operations.h"
+@@ -109,9 +110,28 @@ AudioTransportImpl::AudioTransportImpl(
+               : nullptr),
+       mixer_(mixer) {
+   RTC_DCHECK(mixer);
++  hollow::LoopbackReverse::Get().Attach(this, &OnLoopbackReverse);
+ }
+ 
+-AudioTransportImpl::~AudioTransportImpl() {}
++AudioTransportImpl::~AudioTransportImpl() {
++  hollow::LoopbackReverse::Get().Detach(this);
++}
++
++int AudioTransportImpl::OnLoopbackReverse(void* owner,
++                                          const int16_t* data,
++                                          size_t samples_per_channel,
++                                          size_t channels,
++                                          int sample_rate_hz) {
++  auto* self = static_cast<AudioTransportImpl*>(owner);
++  if (self->audio_processing_ == nullptr) {
++    return AudioProcessing::kNullPointerError;
++  }
++  AudioFrame& frame = self->loopback_frame_;
++  frame.UpdateFrame(0, data, samples_per_channel, sample_rate_hz,
++                    AudioFrame::kNormalSpeech, AudioFrame::kVadUnknown,
++                    channels);
++  return ProcessReverseAudioFrame(self->audio_processing_, &frame);
++}
+ 
+ int32_t AudioTransportImpl::RecordedDataIsAvailable(
+     const void* audio_data,
+@@ -240,7 +260,9 @@ int32_t AudioTransportImpl::NeedMorePlayData(const size_t nSamples,
+   *elapsed_time_ms = mixed_frame_.elapsed_time_ms_;
+   *ntp_time_ms = mixed_frame_.ntp_time_ms_;
+ 
+-  if (audio_processing_) {
++  // Hollow: while the device module feeds the endpoint's loopback, that is
++  // the reference (it holds every sound the speaker plays, not only ours).
++  if (audio_processing_ && !hollow::LoopbackReverse::Get().feeding()) {
+     const auto error =
+         ProcessReverseAudioFrame(audio_processing_, &mixed_frame_);
+     RTC_DCHECK_EQ(error, AudioProcessing::kNoError);
+diff --git a/audio/audio_transport_impl.h b/audio/audio_transport_impl.h
+index da57475..3162f15 100644
+--- a/audio/audio_transport_impl.h
++++ b/audio/audio_transport_impl.h
+@@ -93,6 +93,14 @@ class AudioTransportImpl : public AudioTransport {
+  private:
+   void SendProcessedData(std::unique_ptr<AudioFrame> audio_frame);
+ 
++  // Hollow: the device module's loopback frames, as the reverse stream.
++  static int OnLoopbackReverse(void* owner,
++                               const int16_t* data,
++                               size_t samples_per_channel,
++                               size_t channels,
++                               int sample_rate_hz);
++  AudioFrame loopback_frame_;
++
+   // Shared.
+   AudioProcessing* audio_processing_ = nullptr;
+ 
+diff --git a/modules/audio_device/win/audio_device_core_win.cc b/modules/audio_device/win/audio_device_core_win.cc
+index f21f7aa..5b8f751 100644
+--- a/modules/audio_device/win/audio_device_core_win.cc
++++ b/modules/audio_device/win/audio_device_core_win.cc
+@@ -27,6 +27,11 @@
+ 
+ #include <iomanip>
+ 
++#include <atomic>
++#include <vector>
++
++#include "api/audio/hollow_loopback_reverse.h"
++#include "modules/audio_device/win/hollow_loopback_frames.h"
+ #include "api/make_ref_counted.h"
+ #include "rtc_base/checks.h"
+ #include "rtc_base/logging.h"
+@@ -34,6 +39,7 @@
+ #include "rtc_base/string_utils.h"
+ #include "rtc_base/thread.h"
+ #include "rtc_base/thread_annotations.h"
++#include "rtc_base/time_utils.h"
+ 
+ // Macro that calls a COM method returning HRESULT value.
+ #define EXIT_ON_ERROR(hres) \
+@@ -71,6 +77,165 @@ typedef struct tagTHREADNAME_INFO {
+ } THREADNAME_INFO;
+ 
+ namespace webrtc {
++
++// Hollow: captures the render endpoint we play to in loopback and hands it to
++// the audio processing module as the echo canceller's reference, so AEC3
++// cancels every sound that speaker plays (other apps, Hollow's out-of-process
++// renderers), as the Voice Capture DMO did, at the capture's full rate.
++class HollowLoopbackReference {
++ public:
++  HollowLoopbackReference() = default;
++  ~HollowLoopbackReference() { Stop(); }
++
++  // `out_channels` = the playout's channel count, the layout of the
++  // transport's own mix.
++  void Start(IMMDevice* device, int out_channels) {
++    Stop();
++    if (device == nullptr) {
++      return;
++    }
++    device->AddRef();
++    device_ = device;
++    out_channels_ = out_channels;
++    stop_.store(false);
++    thread_ = PlatformThread::SpawnJoinable(
++        [this] { Run(); }, "hollow_loopback_ref",
++        ThreadAttributes().SetPriority(ThreadPriority::kRealtime));
++  }
++
++  void Stop() {
++    stop_.store(true);
++    if (!thread_.empty()) {
++      thread_.Finalize();
++    }
++    hollow::LoopbackReverse::Get().SetFeeding(false);
++    SAFE_RELEASE(device_);
++  }
++
++ private:
++  void Run() {
++    ScopedCOMInitializer com(ScopedCOMInitializer::kMTA);
++    if (!com.Succeeded()) {
++      return;
++    }
++    IAudioClient* client = nullptr;
++    IAudioCaptureClient* capture = nullptr;
++    WAVEFORMATEX* format = nullptr;
++    HANDLE ready = nullptr;
++    bool is_float = false;
++    UINT16 tag = 0;
++    HRESULT hr = device_->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
++                                   reinterpret_cast<void**>(&client));
++    if (FAILED(hr) || FAILED(client->GetMixFormat(&format))) {
++      RTC_LOG(LS_WARNING) << "Hollow loopback reference: no mix format";
++      SAFE_RELEASE(client);
++      return;
++    }
++    tag = format->wFormatTag;
++    if (tag == WAVE_FORMAT_EXTENSIBLE && format->cbSize >= 22) {
++      tag = static_cast<UINT16>(
++          reinterpret_cast<WAVEFORMATEXTENSIBLE*>(format)->SubFormat.Data1);
++    }
++    is_float = tag == WAVE_FORMAT_IEEE_FLOAT && format->wBitsPerSample == 32;
++    hollow::LoopbackFrames frames_out;
++    if ((!is_float && !(tag == WAVE_FORMAT_PCM && format->wBitsPerSample == 16)) ||
++        !frames_out.Configure(static_cast<int>(format->nSamplesPerSec),
++                              format->nChannels, is_float, out_channels_)) {
++      RTC_LOG(LS_WARNING) << "Hollow loopback reference: unsupported format "
++                          << format->nSamplesPerSec << " Hz, own mix stays";
++      CoTaskMemFree(format);
++      SAFE_RELEASE(client);
++      return;
++    }
++    // Event-driven where Windows allows it for loopback, else polled.
++    ready = CreateEvent(nullptr, FALSE, FALSE, nullptr);
++    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
++                            AUDCLNT_STREAMFLAGS_LOOPBACK |
++                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
++                            2000000, 0, format, nullptr);
++    bool evented = SUCCEEDED(hr) && SUCCEEDED(client->SetEventHandle(ready));
++    if (!evented) {
++      SAFE_RELEASE(client);
++      device_->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
++                        reinterpret_cast<void**>(&client));
++      hr = client ? client->Initialize(AUDCLNT_SHAREMODE_SHARED,
++                                       AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0,
++                                       format, nullptr)
++                  : E_FAIL;
++    }
++    if (FAILED(hr) ||
++        FAILED(client->GetService(__uuidof(IAudioCaptureClient),
++                                  reinterpret_cast<void**>(&capture))) ||
++        FAILED(client->Start())) {
++      RTC_LOG(LS_WARNING) << "Hollow loopback reference: start failed " << hr;
++      SAFE_RELEASE(capture);
++      SAFE_RELEASE(client);
++      CoTaskMemFree(format);
++      CloseHandle(ready);
++      return;
++    }
++    RTC_LOG(LS_INFO) << "Hollow loopback reference: "
++                     << format->nSamplesPerSec << " Hz, " << format->nChannels
++                     << " ch -> " << hollow::LoopbackFrames::kOutRate << " Hz, "
++                     << frames_out.out_channels() << " ch, "
++                     << (evented ? "evented" : "polled");
++    int64_t last_data_ms = TimeMillis();
++    auto& hook = hollow::LoopbackReverse::Get();
++    bool refused_logged = false;
++    auto deliver = [&](const int16_t* data, size_t samples_per_channel) {
++      if (!hook.Deliver(data, samples_per_channel, frames_out.out_channels(),
++                        hollow::LoopbackFrames::kOutRate) &&
++          !refused_logged) {
++        refused_logged = true;
++        RTC_LOG(LS_WARNING)
++            << "Hollow loopback reference refused, own mix is the reference";
++      }
++    };
++    while (!stop_.load()) {
++      WaitForSingleObject(ready, evented ? 20 : 2);
++      UINT32 packet = 0;
++      if (FAILED(capture->GetNextPacketSize(&packet))) {
++        break;
++      }
++      if (packet == 0) {
++        // A stalled loopback (no packets at all) hands the reference back.
++        if (hook.feeding() && TimeMillis() - last_data_ms > 120) {
++          hook.SetFeeding(false);
++        }
++        continue;
++      }
++      while (packet > 0 && !stop_.load()) {
++        BYTE* data = nullptr;
++        UINT32 frames = 0;
++        DWORD flags = 0;
++        if (FAILED(capture->GetBuffer(&data, &frames, &flags, nullptr,
++                                      nullptr))) {
++          packet = 0;
++          break;
++        }
++        frames_out.Push(data, frames,
++                        (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0, deliver);
++        capture->ReleaseBuffer(frames);
++        last_data_ms = TimeMillis();
++        if (FAILED(capture->GetNextPacketSize(&packet))) {
++          packet = 0;
++        }
++      }
++    }
++    hook.SetFeeding(false);
++    client->Stop();
++    SAFE_RELEASE(capture);
++    SAFE_RELEASE(client);
++    CoTaskMemFree(format);
++    CloseHandle(ready);
++  }
++
++  IMMDevice* device_ = nullptr;
++  int out_channels_ = 2;
++  std::atomic<bool> stop_{true};
++  PlatformThread thread_;
++};
++
+ namespace {
+ 
+ enum { COM_THREADING_MODEL = COINIT_MULTITHREADED };
+@@ -450,7 +615,6 @@ AudioDeviceWindowsCore::AudioDeviceWindowsCore()
+ 
+   _deviceStateListener = new DeviceStateListener();
+ 
+-  HRESULT hr;
+ 
+   // We know that this API will work since it has already been verified in
+   // CoreAudioIsSupported, hence no need to check for errors here as well.
+@@ -465,20 +629,11 @@ AudioDeviceWindowsCore::AudioDeviceWindowsCore()
+ 
+   _ptrEnumerator->RegisterEndpointNotificationCallback(_deviceStateListener);
+ 
+-  // DMO initialization for built-in WASAPI AEC.
+-  {
+-    IMediaObject* ptrDMO = NULL;
+-    hr = CoCreateInstance(CLSID_CWMAudioAEC, NULL, CLSCTX_INPROC_SERVER,
+-                          IID_IMediaObject, reinterpret_cast<void**>(&ptrDMO));
+-    if (FAILED(hr) || ptrDMO == NULL) {
+-      // Since we check that _dmo is non-NULL in EnableBuiltInAEC(), the
+-      // feature is prevented from being enabled.
+-      _builtInAecEnabled = false;
+-      _TraceCOMError(hr);
+-    }
+-    _dmo = ptrDMO;
+-    SAFE_RELEASE(ptrDMO);
+-  }
++  // Hollow: no Voice Capture DMO. Its output is fixed at 16 kHz mono and
++  // the voice engine prefers it over AEC3 whenever it exists, so every
++  // Windows mic reached the voice chain narrowband. Without it _dmo stays
++  // NULL, BuiltInAECIsAvailable() is false and AEC3 runs at the device rate.
++  _builtInAecEnabled = false;
+ }
+ 
+ // ----------------------------------------------------------------------------
+@@ -488,6 +643,7 @@ AudioDeviceWindowsCore::AudioDeviceWindowsCore()
+ AudioDeviceWindowsCore::~AudioDeviceWindowsCore() {
+   RTC_DLOG(LS_INFO) << __FUNCTION__ << " destroyed";
+ 
++  _hollowLoopback.reset();
+   Terminate();
+ 
+   _ptrEnumerator->UnregisterEndpointNotificationCallback(_deviceStateListener);
+@@ -2227,6 +2383,23 @@ int32_t AudioDeviceWindowsCore::InitRecording() {
+       break;
+   }
+ 
++  // Hollow: a mic whose shared-mode rate is off the ladder (192, 88.2, 24,
++  // 22.05 kHz) had no format left once the DMO (which resampled) was gone:
++  // let the audio engine convert it to 48 kHz instead.
++  bool hollowAutoConvert = false;
++  if (hr != S_OK) {
++    Wfx.Format.nChannels = _recChannelsPrioList[0];
++    Wfx.Format.nSamplesPerSec = 48000;
++    Wfx.Format.nBlockAlign =
++        Wfx.Format.nChannels * Wfx.Format.wBitsPerSample / 8;
++    Wfx.Format.nAvgBytesPerSec =
++        Wfx.Format.nSamplesPerSec * Wfx.Format.nBlockAlign;
++    hollowAutoConvert = true;
++    hr = S_OK;
++    RTC_LOG(LS_INFO) << "Hollow: no ladder capture rate, engine converts to "
++                        "48000 Hz";
++  }
++
+   if (hr == S_OK) {
+     _recAudioFrameSize = Wfx.Format.nBlockAlign;
+     _recSampleRate = Wfx.Format.nSamplesPerSec;
+@@ -2254,9 +2427,12 @@ int32_t AudioDeviceWindowsCore::InitRecording() {
+       AUDCLNT_SHAREMODE_SHARED,  // share Audio Engine with other applications
+       AUDCLNT_STREAMFLAGS_EVENTCALLBACK |  // processing of the audio buffer by
+                                            // the client will be event driven
+-          AUDCLNT_STREAMFLAGS_NOPERSIST,   // volume and mute settings for an
++          AUDCLNT_STREAMFLAGS_NOPERSIST |  // volume and mute settings for an
+                                            // audio session will not persist
+                                            // across system restarts
++          (hollowAutoConvert ? AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
++                                   AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
++                             : 0),
+       0,                    // required for event-driven shared mode
+       0,                    // periodicity
+       (WAVEFORMATEX*)&Wfx,  // selected wave format
+@@ -2512,6 +2688,11 @@ int32_t AudioDeviceWindowsCore::StartPlayout() {
+   _playing = true;
+   RTC_LOG(LS_VERBOSE) << "rendering audio stream has now started...";
+ 
++  if (!_hollowLoopback) {
++    _hollowLoopback = std::make_unique<HollowLoopbackReference>();
++  }
++  _hollowLoopback->Start(_ptrDeviceOut, static_cast<int>(_playChannels));
++
+   return 0;
+ }
+ 
+@@ -2520,6 +2701,9 @@ int32_t AudioDeviceWindowsCore::StartPlayout() {
+ // ----------------------------------------------------------------------------
+ 
+ int32_t AudioDeviceWindowsCore::StopPlayout() {
++  if (_hollowLoopback) {
++    _hollowLoopback->Stop();
++  }
+   if (!_playIsInitialized) {
+     return 0;
+   }
+diff --git a/modules/audio_device/win/audio_device_core_win.h b/modules/audio_device/win/audio_device_core_win.h
+index c7194e6..07a1144 100644
+--- a/modules/audio_device/win/audio_device_core_win.h
++++ b/modules/audio_device/win/audio_device_core_win.h
+@@ -23,6 +23,8 @@
+ #include <comdef.h>
+ #include <objbase.h>
+ 
++#include <memory>
++
+ #include "api/scoped_refptr.h"
+ #include "modules/audio_device/audio_device_generic.h"
+ #include "rtc_base/synchronization/mutex.h"
+@@ -45,6 +47,8 @@ const float MIN_CORE_MICROPHONE_VOLUME = 0.0f;
+ const uint16_t CORE_SPEAKER_VOLUME_STEP_SIZE = 1;
+ const uint16_t CORE_MICROPHONE_VOLUME_STEP_SIZE = 1;
+ 
++class HollowLoopbackReference;
++
+ class AudioDeviceWindowsCore : public AudioDeviceGeneric {
+  public:
+   AudioDeviceWindowsCore();
+@@ -250,6 +254,8 @@ class AudioDeviceWindowsCore : public AudioDeviceGeneric {
+   int32_t InitRecordingDMO();
+ 
+   ScopedCOMInitializer _comInit;
++  // Hollow: the echo canceller's reference while playout runs.
++  std::unique_ptr<HollowLoopbackReference> _hollowLoopback;
+   AudioDeviceBuffer* _ptrAudioBuffer;
+   mutable Mutex mutex_;
+   mutable Mutex volume_mutex_ RTC_ACQUIRED_AFTER(mutex_);
+diff --git a/modules/audio_device/win/hollow_loopback_frames.h b/modules/audio_device/win/hollow_loopback_frames.h
+new file mode 100644
+index 0000000..af6f398
+--- /dev/null
++++ b/modules/audio_device/win/hollow_loopback_frames.h
+@@ -0,0 +1,96 @@
++/*
++ *  Hollow: turns WASAPI loopback packets into the echo canceller's reference
++ *  frames (hollow-win-capture.patch).
++ */
++
++#ifndef MODULES_AUDIO_DEVICE_WIN_HOLLOW_LOOPBACK_FRAMES_H_
++#define MODULES_AUDIO_DEVICE_WIN_HOLLOW_LOOPBACK_FRAMES_H_
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++#include "api/audio/audio_view.h"
++#include "common_audio/resampler/include/push_resampler.h"
++
++namespace webrtc {
++namespace hollow {
++
++// Any endpoint rate and channel count in, 10 ms frames at 48 kHz out in the
++// playout mix's layout (FL/FR, or mono), so the reverse stream never changes
++// format when the reference moves between the loopback and the transport's
++// own mix (a format change re-initializes the whole APM).
++class LoopbackFrames {
++ public:
++  static constexpr int kOutRate = 48000;
++  static constexpr size_t kOutFrame = kOutRate / 100;
++
++  // False when the endpoint rate has no whole 10 ms frame (22.05 kHz,
++  // 11.025 kHz): such an endpoint is never fed and the own mix stays the
++  // reference.
++  bool Configure(int in_rate, int in_channels, bool is_float, int out_channels) {
++    if (in_rate <= 0 || in_rate % 100 != 0 || in_channels <= 0) {
++      return false;
++    }
++    in_rate_ = in_rate;
++    in_channels_ = in_channels;
++    is_float_ = is_float;
++    out_channels_ = out_channels >= 2 ? 2 : 1;
++    in_frame_ = static_cast<size_t>(in_rate / 100);
++    in_.assign(in_frame_ * out_channels_, 0);
++    out_.assign(kOutFrame * out_channels_, 0);
++    fill_ = 0;
++    return true;
++  }
++
++  size_t out_channels() const { return out_channels_; }
++
++  // `frames` interleaved samples per channel from one loopback packet;
++  // calls emit(const int16_t* data, size_t samples_per_channel) per 10 ms.
++  template <typename Emit>
++  void Push(const void* data, size_t frames, bool silent, Emit&& emit) {
++    for (size_t i = 0; i < frames; ++i) {
++      for (size_t c = 0; c < out_channels_; ++c) {
++        // Mono endpoints feed both sides; wider ones give FL and FR only.
++        const size_t src = std::min(c, static_cast<size_t>(in_channels_ - 1));
++        float v = 0.f;
++        if (!silent) {
++          const size_t k = i * in_channels_ + src;
++          v = is_float_ ? static_cast<const float*>(data)[k] * 32767.f
++                        : static_cast<float>(static_cast<const int16_t*>(data)[k]);
++        }
++        v = v > 32767.f ? 32767.f : (v < -32768.f ? -32768.f : v);
++        in_[fill_ * out_channels_ + c] = static_cast<int16_t>(v);
++      }
++      if (++fill_ == in_frame_) {
++        fill_ = 0;
++        if (in_frame_ == kOutFrame) {
++          emit(in_.data(), kOutFrame);
++        } else {
++          resampler_.Resample(
++              InterleavedView<const int16_t>(in_.data(), in_frame_,
++                                             out_channels_),
++              InterleavedView<int16_t>(out_.data(), kOutFrame, out_channels_));
++          emit(out_.data(), kOutFrame);
++        }
++      }
++    }
++  }
++
++ private:
++  int in_rate_ = 0;
++  int in_channels_ = 0;
++  bool is_float_ = false;
++  size_t out_channels_ = 2;
++  size_t in_frame_ = 0;
++  size_t fill_ = 0;
++  std::vector<int16_t> in_;
++  std::vector<int16_t> out_;
++  PushResampler<int16_t> resampler_;
++};
++
++}  // namespace hollow
++}  // namespace webrtc
++
++#endif  // MODULES_AUDIO_DEVICE_WIN_HOLLOW_LOOPBACK_FRAMES_H_

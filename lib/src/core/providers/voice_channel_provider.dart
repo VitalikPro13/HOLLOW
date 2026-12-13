@@ -21,9 +21,11 @@ import 'package:hollow/src/core/providers/no_turn_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/link_health_provider.dart';
+import 'package:hollow/src/core/providers/call_delay_provider.dart';
 import 'package:hollow/src/core/providers/media_route_provider.dart';
 import 'package:hollow/src/core/services/call_audio_hold.dart';
 import 'package:hollow/src/core/services/realtime_session_flag.dart';
+import 'package:hollow/src/core/services/voice_chain_native.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/speaking_provider.dart';
@@ -1000,19 +1002,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     svc.opusBitrate = preset.bitrate;
     svc.opusStereo = preset.stereo;
 
-    svc.micGain = await ref.read(micGainProvider.future);
-    svc.voiceEnhance = await ref.read(voiceEnhanceProvider.future);
-    svc.enhanceMakeupDb = enhanceStrengthToMakeupDb(
-        await ref.read(voiceEnhanceStrengthProvider.future));
-    svc.enhanceDynamic =
-        await ref.read(voiceEnhanceDynamicProvider.future);
+    svc.voiceChain = await ref.read(voiceChainSettingsProvider.future);
     // Loading these hands the input threshold to the capture processor.
     await ref.read(inputThresholdEnabledProvider.future);
     await ref.read(inputThresholdDbProvider.future);
-    svc.noiseSuppressAi =
-        await ref.read(noiseSuppressAiProvider.future);
-    svc.noiseSuppressEngine = noiseSuppressEngineToNative(
-        await ref.read(noiseSuppressEngineProvider.future));
 
     // Bail before opening the mic if the channel is already behind us.
     if (await _joinSuperseded(gen, svc)) return;
@@ -1042,6 +1035,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         ref.read(vcLinkHealthProvider.notifier).setFor(peerId, snapshot);
     svc.onLinkRoute = (peerId, route) =>
         ref.read(vcMediaRouteProvider.notifier).setFor(peerId, route);
+    svc.onLinkDelay = (peerId, delay) =>
+        ref.read(vcNetworkDelayProvider.notifier).setFor(peerId, delay);
+    CaptureChainDelay.reset();
     svc.onLegGiveUp = (_) => _warnNoTurnOnce();
     // See the DM twin: an ICE restart offer needs the relay to carry it, so a
     // restart fired while our own relay link is down is a wasted attempt.
@@ -1157,34 +1153,42 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
     });
 
-    // AI-NS fallback check for sessions that STARTED with the toggle on.
-    if (_service?.noiseSuppressAi == true) {
-      unawaited(Future.delayed(const Duration(seconds: 4), () {
-        return _service?.reconcileNoiseSuppressAi().catchError((_) {}) ??
-            Future.value();
-      }));
-    }
+    // Voice chain checks for the session's life once frames flow: log its
+    // state (frames > 0 is the proof it ran) and fall back to WebRTC NS when
+    // its noise suppression cannot run here, a late create failure or a
+    // mid-session panic included.
+    unawaited(VoiceChainWatch.run(
+      judge: () async {
+        await svc.reconcileVoiceChain().catchError((_) {});
+        return svc.lastVoiceChainState;
+      },
+      keepGoing: () =>
+          identical(_service, svc) &&
+          !_leaving &&
+          state.isInVoiceChannel &&
+          !svc.voiceChainFallbackOn,
+    ));
 
     // Registered ONCE: this join path re-runs per join and would stack duplicate
     // listeners (#176: nine joins applied every slider step nine times). Guard
     // on prev==next because AsyncNotifier fires on initial load.
     if (!_deviceListenersWired) {
       _deviceListenersWired = true;
-      ref.listen(micGainProvider, (_, next) {
-        final gain = next.valueOrNull ?? kMicGainDefault;
-        _service?.updateMicGain(gain);
-      });
-      ref.listen(voiceEnhanceProvider, (_, next) {
-        final enabled = next.valueOrNull ?? true;
-        _service?.updateVoiceEnhance(enabled);
-      });
-      ref.listen(voiceEnhanceStrengthProvider, (_, next) {
-        final pct = next.valueOrNull ?? kEnhanceStrengthDefault;
-        _service?.updateVoiceEnhanceStrength(enhanceStrengthToMakeupDb(pct));
-      });
-      ref.listen(voiceEnhanceDynamicProvider, (_, next) {
-        final enabled = next.valueOrNull ?? true;
-        _service?.updateVoiceEnhanceDynamic(enabled);
+      // Voice chain settings: a live native update; a noise suppression
+      // flip re-captures the mesh mic, so this must not stack per join.
+      ref.listen(voiceChainSettingsProvider, (prev, next) {
+        final settings = next.valueOrNull;
+        if (settings == null || prev?.valueOrNull == settings) return;
+        final svc = _service;
+        if (svc == null) return;
+        final nsWasOn = svc.voiceChain.ns.on;
+        unawaited(svc.updateVoiceChain(settings).catchError((_) {}));
+        if (settings.ns.on && !nsWasOn) {
+          unawaited(Future.delayed(const Duration(seconds: 4), () {
+            return _service?.reconcileVoiceChain().catchError((_) {}) ??
+                Future.value();
+          }));
+        }
       });
       ref.listen(audioInputDeviceProvider, (prev, next) {
         if (prev?.valueOrNull == next.valueOrNull) return;
@@ -1203,35 +1207,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
                 ?.setAudioOutputDevice(next.valueOrNull)
                 .catchError((_) {}) ??
             Future.value());
-      });
-      // AI noise suppression re-captures the mesh mic, so it must not stack per join.
-      ref.listen(noiseSuppressAiProvider, (prev, next) {
-        if (prev?.valueOrNull == next.valueOrNull) return;
-        final enabled = next.valueOrNull ?? false;
-        unawaited(
-            _service?.updateNoiseSuppressAi(enabled).catchError((_) {}) ??
-                Future.value());
-        if (enabled) {
-          unawaited(Future.delayed(const Duration(seconds: 4), () {
-            return _service?.reconcileNoiseSuppressAi().catchError((_) {}) ??
-                Future.value();
-          }));
-        }
-      });
-      // Live native handle swap: no re-capture, no mesh reneg.
-      ref.listen(noiseSuppressEngineProvider, (prev, next) {
-        if (prev?.valueOrNull == next.valueOrNull) return;
-        final engine = noiseSuppressEngineToNative(
-            next.valueOrNull ?? kNoiseSuppressEngineRnnoise);
-        unawaited(
-            _service?.updateNoiseSuppressEngine(engine).catchError((_) {}) ??
-                Future.value());
-        if (_service?.noiseSuppressAi == true) {
-          unawaited(Future.delayed(const Duration(seconds: 4), () {
-            return _service?.reconcileNoiseSuppressAi().catchError((_) {}) ??
-                Future.value();
-          }));
-        }
       });
     }
 
@@ -1477,6 +1452,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     ref.read(vcLinkHealthProvider.notifier).clear();
     ref.read(vcMediaRouteProvider.notifier).clear();
     ref.read(vcShareRouteProvider.notifier).clear();
+    ref.read(vcNetworkDelayProvider.notifier).clear();
   }
 
   /// A phase that throws must not skip the ones after it: each owns peer

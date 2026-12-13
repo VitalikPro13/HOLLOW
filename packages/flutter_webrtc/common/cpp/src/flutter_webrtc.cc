@@ -1,7 +1,7 @@
 #include "flutter_webrtc.h"
 #include "flutter_capture_gain_processor.h"
 #include "flutter_data_channel.h"
-#include "hollow_dfn_binding.h"
+#include "hollow_voice_binding.h"
 
 #include <mutex>
 #include <thread>
@@ -20,6 +20,67 @@
 namespace flutter_webrtc_plugin {
 
 static EventChannelProxy* eventChannelProxy = nullptr;
+
+// getCaptureLevel's `voice` map (seam 3). The numbers appear only with a live
+// handle: a missing delayMs means "unknown", never zero.
+// `skipped` (frames whose size named no rate) and `seen` (frames offered to
+// the handle since its publish or the stream restart) let the app tell a
+// chain that runs from one that only reads "ready"; `raw` counts frames that
+// left with no handle at all.
+static EncodableMap VoiceStatusMap(FlutterCaptureGainProcessor::VoiceState state,
+                                   const HollowVoiceStats* st, int last_rc,
+                                   int skipped, int seen, int raw) {
+  using State = FlutterCaptureGainProcessor::VoiceState;
+  EncodableMap m;
+  const char* state_name = "loading";
+  switch (state) {
+    case State::kReady: state_name = "ready"; break;
+    case State::kFailed: state_name = "failed"; break;
+    case State::kUnavailable: state_name = "unavailable"; break;
+    case State::kBypassed: state_name = "bypassed"; break;
+    case State::kLoading: break;
+  }
+  m[EncodableValue("state")] = EncodableValue(std::string(state_name));
+  m[EncodableValue("rc")] = EncodableValue(last_rc);
+  m[EncodableValue("skipped")] = EncodableValue(skipped);
+  m[EncodableValue("seen")] = EncodableValue(seen);
+  m[EncodableValue("raw")] = EncodableValue(raw);
+  if (st == nullptr) {
+    const bool broken = state != State::kLoading;
+    m[EncodableValue("engine")] = EncodableValue(std::string("off"));
+    m[EncodableValue("fallback")] =
+        EncodableValue(std::string(broken ? "error" : "none"));
+    m[EncodableValue("frames")] = EncodableValue(0);
+    return m;
+  }
+  static const char* const kEngines[] = {"off", "dpdfnet", "rnnoise"};
+  static const char* const kFallbacks[] = {"none", "narrowband", "slow",
+                                           "error"};
+  const int e = st->engine >= 0 && st->engine <= 2 ? st->engine : 0;
+  const int f = st->fallback >= 0 && st->fallback <= 3 ? st->fallback : 3;
+  m[EncodableValue("engine")] = EncodableValue(std::string(kEngines[e]));
+  m[EncodableValue("fallback")] = EncodableValue(std::string(kFallbacks[f]));
+  m[EncodableValue("nsMs")] = EncodableValue(static_cast<double>(st->ns_ms_ema));
+  m[EncodableValue("nsMsP99")] =
+      EncodableValue(static_cast<double>(st->ns_ms_p99));
+  m[EncodableValue("vad")] = EncodableValue(static_cast<double>(st->vad));
+  m[EncodableValue("inputDb")] = EncodableValue(static_cast<double>(st->input_db));
+  m[EncodableValue("outputDb")] =
+      EncodableValue(static_cast<double>(st->output_db));
+  m[EncodableValue("levelerDb")] =
+      EncodableValue(static_cast<double>(st->leveler_db));
+  m[EncodableValue("upwardDb")] =
+      EncodableValue(static_cast<double>(st->upward_db));
+  m[EncodableValue("compGrDb")] =
+      EncodableValue(static_cast<double>(st->comp_gr_db));
+  m[EncodableValue("limiterGrDb")] =
+      EncodableValue(static_cast<double>(st->limiter_gr_db));
+  m[EncodableValue("deessGrDb")] =
+      EncodableValue(static_cast<double>(st->deess_gr_db));
+  m[EncodableValue("delayMs")] = EncodableValue(static_cast<double>(st->delay_ms));
+  m[EncodableValue("frames")] = EncodableValue(static_cast<int64_t>(st->frames));
+  return m;
+}
 
 FlutterWebRTC::FlutterWebRTC(FlutterWebRTCPlugin* plugin)
     : FlutterWebRTCBase::FlutterWebRTCBase(plugin->messenger(),
@@ -634,45 +695,26 @@ void FlutterWebRTC::HandleMethodCall(
       return;
     }
     result->Success();
-  } else if (method_call.method_name().compare("setCaptureGain") == 0) {
-    // Hollow fork: live makeup gain for the post-APM capture processor.
+  } else if (method_call.method_name().compare("setVoiceChain") == 0) {
+    // Hollow fork: the whole voice chain's settings (one versioned JSON) for
+    // the capture post-processor; sent at every capture start and on every
+    // change. Answers false when Rust could not parse it (chain unchanged).
     auto args = method_call.arguments();
     if (!args) {
-      result->Error("Bad Arguments", "setCaptureGain() Null arguments received");
+      result->Error("Bad Arguments", "setVoiceChain() Null arguments received");
       return;
     }
     const EncodableMap params = GetValue<EncodableMap>(*args);
-    const std::optional<double> gain = maybeFindDouble(params, "gain");
-    if (!gain.has_value()) {
-      result->Error("Bad Arguments", "setCaptureGain() No gain provided");
+    const std::string json = findString(params, "json");
+    if (json.empty()) {
+      result->Error("Bad Arguments", "setVoiceChain() No json provided");
       return;
     }
+    bool ok = false;
     if (capture_gain_processor()) {
-      capture_gain_processor()->SetGain(static_cast<float>(gain.value()));
+      ok = capture_gain_processor()->SetVoiceChain(json);
     }
-    result->Success();
-  } else if (method_call.method_name().compare("setVoiceEnhance") == 0) {
-    // Hollow fork: toggles the EQ+compressor+limiter voice chain in the
-    // post-APM capture processor (OFF = legacy flat gain + limiter).
-    auto args = method_call.arguments();
-    if (!args) {
-      result->Error("Bad Arguments",
-                    "setVoiceEnhance() Null arguments received");
-      return;
-    }
-    const EncodableMap params = GetValue<EncodableMap>(*args);
-    const bool enabled = findBoolean(params, "enabled");
-    const bool dynamic = findBoolean(params, "dynamic");
-    const std::optional<double> makeup_db = maybeFindDouble(params, "makeupDb");
-    if (capture_gain_processor()) {
-      capture_gain_processor()->SetEnhance(enabled);
-      capture_gain_processor()->SetEnhanceDynamic(dynamic);
-      if (makeup_db.has_value()) {
-        capture_gain_processor()->SetEnhanceMakeup(
-            static_cast<float>(makeup_db.value()));
-      }
-    }
-    result->Success();
+    result->Success(EncodableValue(ok));
   } else if (method_call.method_name().compare("setInputGate") == 0) {
     // Hollow fork (#160): the manual input threshold in the capture
     // processor. Off leaves the audio untouched.
@@ -734,42 +776,17 @@ void FlutterWebRTC::HandleMethodCall(
       result->Error("Bad Arguments", "hollowRenderVoiceWav() paths missing");
       return;
     }
-    const double rv_gain = maybeFindDouble(params, "gain").value_or(1.0);
-    const bool rv_enhance = findBoolean(params, "enhance");
-    const double rv_makeup = maybeFindDouble(params, "makeupDb").value_or(12.0);
-    const bool rv_dynamic = findBoolean(params, "dynamic");
-    const bool rv_ai_ns = findBoolean(params, "aiNs");
-    int rv_engine = findInt(params, "engine");
-    if (rv_engine < 0) rv_engine = hollow_dfn::kEngineRnnoise;
+    const std::string rv_json = findString(params, "json");
     // The input gate renders only when the caller passes it (#160).
     const bool rv_gate = findBoolean(params, "inputGate");
     const double rv_gate_db =
         maybeFindDouble(params, "inputGateDb").value_or(-50.0);
     auto shared = std::shared_ptr<MethodResultProxy>(result.release());
-    std::thread([in_path, out_path, rv_gain, rv_enhance, rv_makeup,
-                 rv_dynamic, rv_ai_ns, rv_engine, rv_gate, rv_gate_db,
-                 shared]() {
-      // ONE cached offline engine per process (a DFN3 model load per render
-      // would cost seconds); an engine change frees the old one, which only
-      // these serialized renders ever touch.
-      static std::mutex offline_mtx;
-      static void* offline_dfn = nullptr;
-      static int offline_engine = -1;
-      std::lock_guard<std::mutex> lock(offline_mtx);
-      void* handle = nullptr;
-      if (rv_ai_ns && hollow_dfn::Bind()) {
-        if (offline_dfn == nullptr || offline_engine != rv_engine) {
-          hollow_dfn::FreeEngine(offline_dfn);
-          offline_dfn = hollow_dfn::CreateEngine(rv_engine);
-          offline_engine = rv_engine;
-        }
-        handle = offline_dfn;
-      }
+    std::thread([in_path, out_path, rv_json, rv_gate, rv_gate_db, shared]() {
       std::string err;
-      const bool ok = RenderVoiceWavOffline(
-          in_path, out_path, static_cast<float>(rv_gain), rv_enhance,
-          static_cast<float>(rv_makeup), rv_dynamic, handle, rv_engine, &err,
-          rv_gate, static_cast<float>(rv_gate_db));
+      const bool ok = RenderVoiceWavOffline(in_path, out_path, rv_json, &err,
+                                            rv_gate,
+                                            static_cast<float>(rv_gate_db));
       if (ok) {
         shared->Success(EncodableValue(true));
       } else {
@@ -806,128 +823,40 @@ void FlutterWebRTC::HandleMethodCall(
       capture_gain_processor()->SetServoHold(hold);
     }
     result->Success();
-  } else if (method_call.method_name().compare("setNoiseSuppressAi") == 0) {
-    // Hollow fork: AI noise suppression (RNNoise default / DFN3 via the
-    // `engine` param) at the HEAD of the capture chain (post-AEC), via
-    // hollow_core's C ABI. The first enable spawns a one-shot background
-    // create (RNNoise is instant; DFN3's tract model load takes 100-500 ms);
-    // frames pass through untouched until the handle is published. A later
-    // call with a DIFFERENT engine performs a LIVE SWAP: the new handle is
-    // created in the background, published over the old one, and the old
-    // one is freed once the audio thread has left it (RetireDfnHandle).
-    // Enable/disable itself is a live atomic flip.
-    auto args = method_call.arguments();
-    if (!args) {
-      result->Error("Bad Arguments",
-                    "setNoiseSuppressAi() Null arguments received");
-      return;
-    }
-    const EncodableMap params = GetValue<EncodableMap>(*args);
-    const bool enabled = findBoolean(params, "enabled");
-    int engine = findInt(params, "engine");
-    if (engine < 0) engine = hollow_dfn::kEngineRnnoise;
-    const std::optional<double> atten = maybeFindDouble(params, "attenLimDb");
-    const std::optional<double> beta =
-        maybeFindDouble(params, "postFilterBeta");
-    auto* proc = capture_gain_processor();
-    if (proc) {
-      proc->SetNoiseSuppressAi(enabled);
-      if (enabled && hollow_dfn::Bind()) {
-        FlutterCaptureGainProcessor::DfnWant want;
-        want.engine = engine;
-        want.atten_db = static_cast<float>(atten.value_or(100.0));
-        want.beta = static_cast<float>(beta.value_or(0.0));
-        // Right engine already loaded: apply parameter updates live.
-        const bool loaded = proc->ApplyDfnParams(
-            engine, atten.has_value() ? &want.atten_db : nullptr,
-            beta.has_value() ? &want.beta : nullptr);
-        (void)loaded;
-        // A true answer owns the in-flight create: it must start the thread.
-        if (proc->WantDfnEngine(want)) {
-          // proc outlives this thread: the plugin's teardown leaves it alive
-          // while DfnCreateRunning(), and NextDfnCreate returning false is
-          // this thread's last touch of it.
-          std::thread([proc, want]() {
-            FlutterCaptureGainProcessor::DfnWant now = want;
-            for (;;) {
-              void* h2 = hollow_dfn::CreateEngine(now.engine);
-              if (h2 != nullptr) {
-                // Each engine starts with the parameters asked with it.
-                hollow_dfn::SetAttenLim(h2, now.atten_db);
-                hollow_dfn::SetPostFilterBeta(h2, now.beta);
-                proc->RetireDfnHandle(proc->PublishDfnHandle(h2, now.engine));
-              }
-              if (!proc->NextDfnCreate(now.engine, h2 != nullptr, &now)) return;
-            }
-          }).detach();
-        }
-      }
-    }
-    result->Success();
   } else if (method_call.method_name().compare("getCaptureLevel") == 0) {
-    // Hollow fork: live mic loudness for the speaking indicator (issue #37).
-    // Deliberately its OWN call and not part of the status map above — this
-    // one is polled several times a second during a call, so it stays a
-    // couple of atomic loads with nothing else attached.
-    //
-    // levelDb: decaying peak-hold of the capture RMS, dBFS (-100 = silence).
-    // vad: DFN/RNNoise voice probability 0..1, or -1 when the denoiser is
-    // not running. Dart prefers the VAD when it is there and falls back to
-    // thresholding levelDb otherwise.
+    // Hollow fork: live mic readouts, polled several times a second in a
+    // call (speaking indicator, threshold bar, delay meter).
+    //   levelDb: decaying peak-hold of the capture RMS before the chain,
+    //     dBFS (-100 = silence).
+    //   vad: the chain's voice probability 0..1, -1 when it has none.
+    //   gateOpen / inputDb (#160): whether the input gate passed the last
+    //     frame (true while off) and the level it judges (-100 while off).
+    //   voice: the chain's own state and stats (frames > 0 is THE proof it
+    //     ran); rate, bufferSize, chainEmaMs, captureGaps, worstGapMs: the
+    //     stream shape and the sentinels.
     EncodableMap res;
     auto* proc = capture_gain_processor();
+    if (proc) proc->EnsureVoice(/*retry_failed=*/false);
+    HollowVoiceStats st{};
+    const bool have_stats = proc && proc->VoiceStats(&st);
     res[EncodableValue("levelDb")] = EncodableValue(
         proc ? static_cast<double>(proc->CaptureLevelDb()) : -100.0);
-    res[EncodableValue("vad")] = EncodableValue(
-        proc ? static_cast<double>(proc->DfnVad()) : -1.0);
-    // #160: whether the input gate passed the last frame (true while off),
-    // and the level it judges (-100 while off).
+    res[EncodableValue("vad")] =
+        EncodableValue(have_stats ? static_cast<double>(st.vad) : -1.0);
     res[EncodableValue("gateOpen")] =
         EncodableValue(proc ? proc->InputGateOpen() : true);
     res[EncodableValue("inputDb")] = EncodableValue(
         proc ? static_cast<double>(proc->InputGateLevelDb()) : -100.0);
-    result->Success(EncodableValue(res));
-  } else if (method_call.method_name().compare("getNoiseSuppressAiActive") ==
-             0) {
-    // Hollow fork: DFN status snapshot so Dart can fall back to WebRTC NS
-    // when DFN can't run here (unbound symbols, unsupported capture shape,
-    // realtime bail) instead of leaving a call with NO noise suppression.
-    EncodableMap res;
-    auto* proc = capture_gain_processor();
-    const bool available = hollow_dfn::IsBound();
-    const bool enabled = proc && proc->NoiseSuppressAiEnabled();
-    const bool ready = proc && proc->DfnReady();
-    const bool bailed = proc && proc->DfnBailed();
-    const bool format_ok = proc && proc->DfnFormatOk();
-    res[EncodableValue("available")] = EncodableValue(available);
-    res[EncodableValue("enabled")] = EncodableValue(enabled);
-    res[EncodableValue("ready")] = EncodableValue(ready);
-    res[EncodableValue("bailed")] = EncodableValue(bailed);
-    res[EncodableValue("formatOk")] = EncodableValue(format_ok);
-    res[EncodableValue("active")] = EncodableValue(
-        enabled && ready && !bailed && format_ok);
-    // frames > 0 is the PROOF the engine is actually denoising the mic —
-    // Dart logs this map so a field test is never ambiguous again.
-    res[EncodableValue("frames")] =
-        EncodableValue(proc ? proc->DfnFramesProcessed() : 0);
-    res[EncodableValue("emaMs")] = EncodableValue(
-        proc ? static_cast<double>(proc->DfnMsEma()) : 0.0);
-    // Engine id of the published handle (-1 = none): 0 RNNoise, 1 DFN3.
-    res[EncodableValue("engine")] =
-        EncodableValue(proc ? proc->DfnEngine() : -1);
-    // Voice probability of the last denoised frame (-1 = none) — proves
-    // the RNNoise VAD is feeding the chain's speech gate.
-    res[EncodableValue("vad")] = EncodableValue(
-        proc ? static_cast<double>(proc->DfnVad()) : -1.0);
-    // Raw capture shape — says WHY a format was rejected.
-    res[EncodableValue("rate")] = EncodableValue(proc ? proc->SampleRate() : 0);
-    res[EncodableValue("channels")] =
-        EncodableValue(proc ? proc->Channels() : 0);
-    res[EncodableValue("bands")] = EncodableValue(proc ? proc->LastBands() : 0);
+    res[EncodableValue("voice")] = EncodableValue(VoiceStatusMap(
+        proc ? proc->State()
+             : FlutterCaptureGainProcessor::VoiceState::kUnavailable,
+        have_stats ? &st : nullptr, proc ? proc->LastProcessRc() : 0,
+        proc ? proc->ShapeSkips() : 0, proc ? proc->HandleFrames() : 0,
+        proc ? proc->RawFrames() : 0));
+    res[EncodableValue("rate")] =
+        EncodableValue(proc ? proc->SampleRate() : 0);
     res[EncodableValue("bufferSize")] =
         EncodableValue(proc ? proc->LastBufferSize() : 0);
-    // Performance sentinels: smoothed WHOLE-chain cost per 10 ms frame, and
-    // capture-gap count/worst (>30 ms between Process() calls) this session.
     res[EncodableValue("chainEmaMs")] = EncodableValue(
         proc ? static_cast<double>(proc->ChainMsEma()) : 0.0);
     res[EncodableValue("captureGaps")] =

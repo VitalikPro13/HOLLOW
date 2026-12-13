@@ -79,8 +79,9 @@ if (-not (Test-ServerAlive)) {
     }
     foreach ($name in 'req', 'run', 'ans') { New-Item -ItemType Directory -Path (Join-Path $dir $name) -Force | Out-Null }
     [System.IO.File]::WriteAllText($sessionFile, $Session, $utf8)
-    # The task carries none of this connection's environment: FLEET_* goes in a file.
-    $envLines = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'FLEET_*' } | ForEach-Object { "$($_.Name)=$($_.Value)" })
+    # The task carries none of this connection's environment: FLEET_* (and a
+    # diagnosis run's HOLLOW_WEBRTC_LOG) goes in a file.
+    $envLines = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'FLEET_*' -or $_.Name -eq 'HOLLOW_WEBRTC_LOG' } | ForEach-Object { "$($_.Name)=$($_.Value)" })
     [System.IO.File]::WriteAllText((Join-Path $dir 'env.txt'), (($envLines -join "`n") + "`n"), $utf8)
     $log = Join-Path $repoRoot ".team\agent-$Agent.log"
     $server = Join-Path $PSScriptRoot 'fleet_remote_agent.ps1'

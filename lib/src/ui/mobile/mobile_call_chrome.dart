@@ -216,12 +216,17 @@ class MobileCallTopBar extends ConsumerWidget {
   /// Null where the call has no chat to open.
   final VoidCallback? onOpenChat;
 
+  /// Opens the call details (route and delay) from a tap on the title, the
+  /// phone's stand-in for the desktop's hover.
+  final VoidCallback? onOpenDetails;
+
   const MobileCallTopBar({
     super.key,
     required this.title,
     required this.onMinimise,
     this.subtitle,
     this.onOpenChat,
+    this.onOpenDetails,
   });
 
   @override
@@ -244,7 +249,7 @@ class MobileCallTopBar extends ConsumerWidget {
               onPressed: onMinimise,
             ),
             Expanded(
-              child: Column(
+              child: _details(hollow, Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
@@ -265,7 +270,7 @@ class MobileCallTopBar extends ConsumerWidget {
                       child: subtitle!,
                     ),
                 ],
-              ),
+              )),
             ),
             if (openChat != null)
               HollowIconButton(
@@ -279,6 +284,21 @@ class MobileCallTopBar extends ConsumerWidget {
               const SizedBox.square(dimension: MobileCallMetrics.touch),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _details(HollowTheme hollow, Widget titles) {
+    final open = onOpenDetails;
+    if (open == null) return titles;
+    return HollowPressable(
+      onTap: open,
+      subtle: true,
+      semanticLabel: 'Call details',
+      borderRadius: BorderRadius.circular(hollow.radiusMd),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: MobileCallMetrics.touch),
+        child: Center(child: titles),
       ),
     );
   }

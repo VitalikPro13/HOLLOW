@@ -1,0 +1,31 @@
+[package]
+name = "hollow_voice"
+version = "0.1.0"
+edition = "2021"
+# MIT for this crate's own code; nnnoiseless is BSD-3-Clause, the DPDFNet model
+# (through hollow_dpdf) Apache-2.0.
+license = "MIT AND BSD-3-Clause AND Apache-2.0"
+publish = false
+description = "Hollow's capture voice chain: noise suppression, filters and dynamics, 48 kHz internally"
+
+# The whole capture post-chain (CALL_AUDIO_CHAIN_V2.md section 3), one Rust
+# implementation for every platform. hollow_core re-exports it through the C ABI in
+# src/voice_ffi.rs; keep this crate free of hollow_core so the offline render
+# (examples/voice_render.rs) builds standalone.
+[dependencies]
+hollow_dpdf = { path = "../hollow_dpdf" }
+# RNNoise (pure Rust port): the light engine, and the speech probe for DPDFNet.
+nnnoiseless = { version = "0.5.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# WAV I/O for the offline render only.
+hound = "3.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[workspace]

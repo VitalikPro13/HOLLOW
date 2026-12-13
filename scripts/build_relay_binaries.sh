@@ -450,7 +450,7 @@ out="$(cd "$out" && pwd)"
 src="$(mktemp -d "${TMPDIR:-/tmp}/hollow-relay-src.XXXXXX")"
 trap 'rm -rf "$src"' EXIT
 # Exactly the commit: tracked files of HEAD and of each submodule at its recorded commit.
-git -C "$ROOT_DIR" archive --format=tar HEAD -- relay-uws push-sidecar rust/hollow_core rust/hollow_dfn rust/hollow_manifest \
+git -C "$ROOT_DIR" archive --format=tar HEAD -- relay-uws push-sidecar rust/hollow_core rust/hollow_voice rust/hollow_dpdf rust/hollow_manifest \
   scripts/build_relay_binaries.sh scripts/relay_binaries.Dockerfile legal/manifest.json | tar -x -C "$src"
 while read -r _ path _; do
   git -C "$ROOT_DIR/$path" archive --format=tar --prefix="$path/" HEAD | tar -x -C "$src"

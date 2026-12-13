@@ -126,8 +126,8 @@ void main() {
           return {'keyProviderId': 'kp'};
         case 'getCaptureLevel':
           return {'levelDb': -100.0};
-        case 'getNoiseSuppressAiActive':
-          return {'available': true, 'bailed': false, 'formatOk': true};
+        case 'setVoiceChain':
+          return true;
       }
       return null;
     });
@@ -152,8 +152,8 @@ void main() {
     svc.debugAdoptPeer('peer', pc);
 
     await Future.wait([
-      svc.updateNoiseSuppressAi(false),
-      svc.updateNoiseSuppressAi(true),
+      svc.updateNoiseSuppression(false),
+      svc.updateNoiseSuppression(true),
     ]);
 
     expect(pc.live.length, 1,

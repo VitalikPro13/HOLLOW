@@ -32,7 +32,7 @@ updates:
   - package-ecosystem: cargo
     directories:
       - "/rust/hollow_core"
-      - "/rust/hollow_dfn"
+      - "/rust/hollow_voice"
       - "/rust/hollow_art"
       - "/rust/hollow_manifest"
     schedule:

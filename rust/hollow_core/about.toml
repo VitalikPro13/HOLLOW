@@ -1,9 +1,8 @@
 # Generates assets/rust_licenses.txt, the Rust half of the app's licenses page.
 # Run from rust/hollow_core with the features the app ships (cargokit.yaml):
 #   cargo about generate --locked --features forwarder about.hbs -o ../../assets/rust_licenses.txt
-# cargo-about 0.6.6 drops deep_filter's optional rust-ini subtree (rust-ini,
-# ordered-multimap, dlv-list, hashbrown 0.13, const-random); those are
-# credited by hand in assets/extra_licenses.txt, with the native libraries.
+# The native libraries, and the DPDFNet model's own Apache-2.0 notice (Ceva, in
+# hollow_dpdf/NOTICE), are credited by hand in assets/extra_licenses.txt.
 
 accepted = [
     "MIT",
@@ -21,3 +20,8 @@ accepted = [
     "BlueOak-1.0.0",
     "CDLA-Permissive-2.0",
 ]
+
+# SQLCipher's source crate bundles SQLite (the SQLite blessing) and LibTomCrypt
+# (WTFPL), as rust/deny.toml allows for that crate only.
+[sqlcipher-src]
+accepted = ["blessing", "WTFPL"]

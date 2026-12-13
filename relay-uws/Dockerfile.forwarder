@@ -10,7 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 COPY rust/hollow_core rust/hollow_core
-COPY rust/hollow_dfn rust/hollow_dfn
+COPY rust/hollow_voice rust/hollow_voice
+COPY rust/hollow_dpdf rust/hollow_dpdf
 
 # No debug info: it would double the link step's memory for nothing.
 ENV CARGO_PROFILE_RELEASE_DEBUG=false

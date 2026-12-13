@@ -1,0 +1,381 @@
+{
+  "_": [
+    "Call delay meter on a phone (call audio chain v2 section 7).",
+    "",
+    "b (desktop) befriends a (an iPhone simulator) and messages it; a calls b, b answers.",
+    "a shoots the call's top bar (timer, route badge, delay badge), opens Call details",
+    "(bare rows: Network ... Total, no prose), then sets the OS text size to 200% and",
+    "shoots both again: the delay badge goes first, the route badge stays.",
+    "",
+    "Needs FRESH peers on the test relay.",
+    "",
+    "run: pwsh scripts/fleet.ps1 -Scenario v2_delay_meter_mobile -Peers a=<sim letter>,b=windows:<x>"
+  ],
+  "peers": [
+    "a",
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "from": "provider",
+      "key": "peerId",
+      "as": "PEER_A"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > text:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Paste an ID, or type a nickname",
+      "value": "${PEER_A}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Send request",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Friends, 1 friend request",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Friends",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Accept friend request",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Accept friend request",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:_FriendsManager",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:probe-a"
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "field",
+      "value": "delay check ${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "key",
+      "value": "enter"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Chats",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:delay check ${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:probe-b"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "field",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "all",
+      "op": "log",
+      "message": "a (the iPhone) places the call; b (desktop) answers: a simulator that answers sits behind the notification alert and ends the call (callbar_dm_mobile)"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Voice call",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Accept",
+      "timeout_ms": 45000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Accept",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "active",
+      "timeout_ms": 45000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:MobileCallTopBar > contains: ms",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 6000,
+      "why": "A few watchdog samples, so the jitter figure is a window change."
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "dm-01-topbar"
+    },
+    {
+      "peer": "a",
+      "op": "dump",
+      "name": "dm-01-topbar"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Call details",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Opus packets",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 800,
+      "why": "The sheet settles."
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "dm-02-details"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Network"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Jitter buffer"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Voice processing"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Opus packets"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "26.5 ms"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Sound devices"
+    },
+    {
+      "peer": "a",
+      "op": "expect_text",
+      "value": "Total"
+    },
+    {
+      "peer": "a",
+      "op": "expect_no_text",
+      "value": "hearing it",
+      "why": "the old delay headline; the Connection section's route sentence is not the delay's"
+    },
+    {
+      "peer": "a",
+      "op": "expect_no_text",
+      "value": "conversation"
+    },
+    {
+      "peer": "a",
+      "op": "system_back"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "text:Opus packets",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "the OS text size at 200%: the top bar sheds the delay first and keeps the route"
+    },
+    {
+      "peer": "a",
+      "op": "text_scale",
+      "value": 2.0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "dm-03-topbar-x2"
+    },
+    {
+      "peer": "a",
+      "op": "dump",
+      "name": "dm-03-topbar-x2"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Call details",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Opus packets",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 800
+    },
+    {
+      "peer": "a",
+      "op": "shot",
+      "name": "dm-04-details-x2"
+    },
+    {
+      "peer": "a",
+      "op": "system_back"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "text:Opus packets",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "text_scale",
+      "value": 1.0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Leave the call",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "idle",
+      "timeout_ms": 30000
+    }
+  ],
+  "cleanup": [
+    {
+      "peer": "a",
+      "op": "text_scale",
+      "value": 1.0,
+      "soft": true
+    },
+    {
+      "peer": "a",
+      "op": "system_back",
+      "soft": true,
+      "why": "a sheet left open would take the tap"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Leave the call",
+      "index": 0,
+      "ifPresent": true,
+      "soft": true,
+      "allowMiss": true
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Leave the call",
+      "index": 0,
+      "ifPresent": true,
+      "soft": true
+    }
+  ]
+}

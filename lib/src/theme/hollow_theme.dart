@@ -43,6 +43,9 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
   final Color error;
   final Color errorFill;
   final Color success;
+  /// A calmer green for "good, not ideal" (the call delay meter's 150 to
+  /// 300 ms band): green, never read as a warning.
+  final Color successSoft;
   final Color warning;
   /// Series colours for a chart or a split bar, in fixed order: never cycled,
   /// never the accent, and never beside a value without its label.
@@ -74,6 +77,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
     required this.error,
     required this.errorFill,
     required this.success,
+    required this.successSoft,
     required this.warning,
     required this.categorical,
     required this.radiusXs,
@@ -95,6 +99,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
         error: HollowColors.error,
         errorFill: HollowColors.errorFill,
         success: HollowColors.success,
+        successSoft: HollowColors.successSoft,
         warning: HollowColors.warning,
         categorical: HollowColors.categorical,
       );
@@ -115,6 +120,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
         error: HollowColors.errorLight,
         errorFill: HollowColors.errorFillLight,
         success: HollowColors.successLight,
+        successSoft: HollowColors.successSoftLight,
         warning: HollowColors.warningLight,
         categorical: HollowColors.categoricalLight,
       );
@@ -150,6 +156,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
     required Color error,
     required Color errorFill,
     required Color success,
+    required Color successSoft,
     required Color warning,
     required List<Color> categorical,
   }) {
@@ -178,6 +185,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       error: legible(error),
       errorFill: errorFill,
       success: success,
+      successSoft: legible(successSoft),
       warning: warning,
       categorical: [for (final c in categorical) legible(c, 3.0)],
       radiusXs: HollowRadius.xs,
@@ -294,6 +302,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
     Color? error,
     Color? errorFill,
     Color? success,
+    Color? successSoft,
     Color? warning,
     List<Color>? categorical,
     double? radiusXs,
@@ -322,6 +331,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       error: error ?? this.error,
       errorFill: errorFill ?? this.errorFill,
       success: success ?? this.success,
+      successSoft: successSoft ?? this.successSoft,
       warning: warning ?? this.warning,
       categorical: categorical ?? this.categorical,
       radiusXs: radiusXs ?? this.radiusXs,
@@ -355,6 +365,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       error: Color.lerp(error, other.error, t)!,
       errorFill: Color.lerp(errorFill, other.errorFill, t)!,
       success: Color.lerp(success, other.success, t)!,
+      successSoft: Color.lerp(successSoft, other.successSoft, t)!,
       warning: Color.lerp(warning, other.warning, t)!,
       categorical: [
         for (var i = 0; i < categorical.length; i++)

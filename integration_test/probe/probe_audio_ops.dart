@@ -1,0 +1,143 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc_helper;
+import 'package:hollow/src/core/providers/call_provider.dart'
+    show callProvider;
+import 'package:hollow/src/core/services/webrtc_native_log.dart';
+import 'package:hollow/src/core/providers/settings_provider.dart'
+    show audioInputDeviceProvider, audioOutputDeviceProvider;
+import 'package:win32audio/win32audio.dart' as win32audio;
+
+/// Capture-path probe ops for desktop audio measurements (Windows capture
+/// rate, echo and ducking rigs). Thrown messages become step failures.
+class ProbeAudioOps {
+  ProbeAudioOps(this.outDir);
+
+  final String outDir;
+  final Map<int, Process> _spawned = {};
+
+  /// `{"op":"webrtc_log"}`: libwebrtc's own log lines into hollow_debug.log
+  /// at HOLLOW_WEBRTC_LOG's level, as `main()` does (the probe skips it).
+  String webrtcLog() {
+    WebRtcNativeLog.start();
+    return 'webrtc_log ${Platform.environment['HOLLOW_WEBRTC_LOG'] ?? 'warning'}';
+  }
+
+  /// `{"op":"capture_status"}`: the capture processor's reading as
+  /// getCaptureLevel gives it: rate, bufferSize, the level and the voice
+  /// chain's `voice` map (state, engine, fallback, frames, rc, delayMs).
+  Future<String> captureStatus() async {
+    final level = await webrtc_helper.Helper.getCaptureLevel();
+    return 'capture_status ${jsonEncode(level)}';
+  }
+
+  /// `{"op":"capture_record","action":"start","name":"tap.wav"}` records the
+  /// processed capture (what Opus encodes) into the peer's out folder;
+  /// `"action":"stop"` finalizes it and reports its size.
+  Future<String> captureRecord(Map<String, dynamic> step) async {
+    final action = '${step['action'] ?? 'start'}';
+    final name = '${step['name'] ?? 'capture_tap.wav'}';
+    if (name.contains('/') || name.contains('\\') || name.contains('..')) {
+      throw StateError('capture_record: name must be a bare file name');
+    }
+    final path = '$outDir${Platform.pathSeparator}$name';
+    if (action == 'start') {
+      final ok = await webrtc_helper.Helper.startCaptureRecord(path);
+      if (!ok) throw StateError('capture_record: start refused for $path');
+      return 'capture_record started $path';
+    }
+    await webrtc_helper.Helper.stopCaptureRecord();
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    final file = File(path);
+    final size = file.existsSync() ? file.lengthSync() : -1;
+    return 'capture_record stopped $path bytes=$size';
+  }
+
+  /// `{"op":"audio_device","kind":"input|output","name":"CABLE Output"}`
+  /// picks the first Windows endpoint whose name contains `name` through the
+  /// same providers Settings writes; `"name":""` goes back to the default.
+  Future<String> audioDevice(
+      ProviderContainer c, Map<String, dynamic> step) async {
+    if (!Platform.isWindows) return 'audio_device unsupported';
+    final kind = '${step['kind']}';
+    final want = '${step['name'] ?? ''}';
+    final input = kind == 'input';
+    if (!input && kind != 'output') {
+      throw StateError('audio_device: kind must be input or output');
+    }
+    String? id;
+    var label = 'default';
+    if (want.isNotEmpty) {
+      final devices = await win32audio.Audio.enumDevices(input
+              ? win32audio.AudioDeviceType.input
+              : win32audio.AudioDeviceType.output) ??
+          const [];
+      final hit = devices.where((d) => d.name.contains(want)).toList();
+      if (hit.isEmpty) {
+        throw StateError('audio_device: no $kind named like "$want" among '
+            '${devices.map((d) => d.name).join(' | ')}');
+      }
+      id = hit.first.id;
+      label = hit.first.name;
+    }
+    if (input) {
+      await c.read(audioInputDeviceProvider.notifier).setDevice(id);
+    } else {
+      await c.read(audioOutputDeviceProvider.notifier).setDevice(id);
+    }
+    return 'audio_device $kind=$label';
+  }
+
+  /// `{"op":"call_volume","value":0.3}`: how loud this peer hears the DM
+  /// call's far end (the slider's path).
+  Future<String> callVolume(
+      ProviderContainer c, Map<String, dynamic> step) async {
+    final v = (step['value'] as num).toDouble();
+    await c.read(callProvider.notifier).setRemoteVolume(v);
+    return 'call_volume $v';
+  }
+
+  /// `{"op":"spawn","exe":"...","args":[...],"wait":true,"timeout_ms":60000}`
+  /// starts a measuring helper in the peer's own desktop session (a player
+  /// or a listener); with `wait` it returns its exit code and output tail,
+  /// else its pid for a later `{"op":"spawn_stop","pid":N}`.
+  Future<String> spawn(Map<String, dynamic> step) async {
+    final exe = '${step['exe']}';
+    final args = [for (final a in (step['args'] as List? ?? const [])) '$a'];
+    final process = await Process.start(exe, args, workingDirectory: outDir);
+    final out = StringBuffer();
+    process.stdout.transform(utf8.decoder).listen(out.write);
+    process.stderr.transform(utf8.decoder).listen(out.write);
+    if (step['wait'] != true) {
+      _spawned[process.pid] = process;
+      return 'spawn pid=${process.pid}';
+    }
+    final ms = step['timeout_ms'] as int? ?? 120000;
+    final code = await process.exitCode
+        .timeout(Duration(milliseconds: ms), onTimeout: () {
+      process.kill();
+      return -1;
+    });
+    final text = out.toString().trim();
+    final tail =
+        text.length > 600 ? text.substring(text.length - 600) : text;
+    if (code != 0) throw StateError('spawn exit=$code $tail');
+    return 'spawn exit=0 $tail';
+  }
+
+  Future<String> spawnStop(Map<String, dynamic> step) async {
+    final pid = step['pid'] as int?;
+    final targets = pid == null ? [..._spawned.keys] : [pid];
+    for (final p in targets) {
+      final process = _spawned.remove(p);
+      if (process == null) continue;
+      process.kill();
+      await process.exitCode.timeout(const Duration(seconds: 5),
+          onTimeout: () => -1);
+    }
+    return 'spawn_stop ${targets.join(',')}';
+  }
+}

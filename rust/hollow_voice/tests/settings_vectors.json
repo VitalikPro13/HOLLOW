@@ -1,0 +1,1913 @@
+{
+ "_doc": "Seam 1 settings vectors, read by rust/hollow_voice/tests/settings.rs and Dart's voice_chain_settings test. cases: input -> expect (the clamped settings, every field); rust_rejects: inputs Rust refuses whole (settings unchanged, rc 1).",
+ "cases": [
+  {
+   "name": "empty object is the default",
+   "input": {},
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "the default round-trips",
+   "input": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "unknown fields are ignored",
+   "input": {
+    "future": 1,
+    "ns": {
+     "on": true,
+     "denoise_v9": [
+      1,
+      2
+     ]
+    },
+    "v": 2
+   },
+   "expect": {
+    "v": 2,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "preset is kept but means nothing",
+   "input": {
+    "preset": "broadcast"
+   },
+   "expect": {
+    "v": 1,
+    "preset": "broadcast",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "unknown engine reads as auto",
+   "input": {
+    "ns": {
+     "engine": "deepfilter"
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "rnnoise engine",
+   "input": {
+    "ns": {
+     "engine": "rnnoise",
+     "strength": 0.4
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "rnnoise",
+     "strength": 0.4
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "ns off",
+   "input": {
+    "ns": {
+     "on": false,
+     "engine": "dpdfnet"
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": false,
+     "engine": "dpdfnet",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "numbers above range clamp to the top",
+   "input": {
+    "gain_db": 99,
+    "ns": {
+     "strength": 3
+    },
+    "hpf": {
+     "hz": 1000
+    },
+    "deess": {
+     "amount": 2
+    },
+    "leveler": {
+     "target_db": 0,
+     "max_boost_db": 40,
+     "max_cut_db": 40,
+     "rate_db_s": 50
+    },
+    "upward": {
+     "threshold_db": 0,
+     "ratio": 2,
+     "knee_db": 40,
+     "attack_ms": 1000,
+     "release_ms": 9999,
+     "floor_db": 0
+    },
+    "comp": {
+     "threshold_db": 10,
+     "ratio": 50,
+     "attack_ms": 1000,
+     "release_ms": 9999,
+     "makeup_db": 99
+    },
+    "limiter": {
+     "ceiling_db": 6,
+     "release_ms": 9999
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 20.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 150.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 1.0
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -6.0,
+     "max_boost_db": 24.0,
+     "max_cut_db": 24.0,
+     "rate_db_s": 10.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -10.0,
+     "ratio": 1.0,
+     "knee_db": 20.0,
+     "attack_ms": 100.0,
+     "release_ms": 1000.0,
+     "floor_db": -20.0
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": 0.0,
+     "ratio": 10.0,
+     "attack_ms": 100.0,
+     "release_ms": 1000.0,
+     "makeup_db": 24.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": 0.0,
+     "release_ms": 500.0
+    }
+   }
+  },
+  {
+   "name": "numbers below range clamp to the bottom",
+   "input": {
+    "gain_db": -99,
+    "ns": {
+     "strength": -1
+    },
+    "hpf": {
+     "hz": 0
+    },
+    "deess": {
+     "amount": -1
+    },
+    "leveler": {
+     "target_db": -99,
+     "max_boost_db": -5,
+     "max_cut_db": -5,
+     "rate_db_s": 0
+    },
+    "upward": {
+     "threshold_db": -99,
+     "ratio": 0,
+     "knee_db": -1,
+     "attack_ms": 0,
+     "release_ms": 0,
+     "floor_db": -200
+    },
+    "comp": {
+     "threshold_db": -99,
+     "ratio": 0,
+     "attack_ms": 0,
+     "release_ms": 0,
+     "makeup_db": -5
+    },
+    "limiter": {
+     "ceiling_db": -40,
+     "release_ms": 0
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": -20.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 0.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 60.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.0
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -30.0,
+     "max_boost_db": 0.0,
+     "max_cut_db": 0.0,
+     "rate_db_s": 0.5
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -60.0,
+     "ratio": 0.3,
+     "knee_db": 0.0,
+     "attack_ms": 1.0,
+     "release_ms": 10.0,
+     "floor_db": -90.0
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -40.0,
+     "ratio": 1.0,
+     "attack_ms": 0.5,
+     "release_ms": 10.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -6.0,
+     "release_ms": 10.0
+    }
+   }
+  },
+  {
+   "name": "hpf snaps to the nearest step, a tie goes down",
+   "input": {
+    "hpf": {
+     "hz": 90
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "hpf snaps up when nearer",
+   "input": {
+    "hpf": {
+     "hz": 112
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 120.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "hpf tie between 120 and 150 goes down",
+   "input": {
+    "hpf": {
+     "hz": 135
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 120.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "hpf off keeps its frequency",
+   "input": {
+    "hpf": {
+     "on": false,
+     "hz": 100
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": false,
+     "hz": 100.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "eq bands clamp and unknown kinds drop",
+   "input": {
+    "eq": {
+     "bands": [
+      {
+       "kind": "high_shelf",
+       "hz": 30000,
+       "gain_db": 20,
+       "q": 50
+      },
+      {
+       "kind": "notch",
+       "hz": 1000,
+       "gain_db": 3,
+       "q": 1
+      },
+      {
+       "kind": "peak",
+       "hz": 5,
+       "gain_db": -20,
+       "q": 0.01
+      }
+     ]
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "high_shelf",
+       "hz": 20000.0,
+       "gain_db": 12.0,
+       "q": 10.0
+      },
+      {
+       "kind": "peak",
+       "hz": 20.0,
+       "gain_db": -12.0,
+       "q": 0.1
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "more than eight bands keeps the first eight",
+   "input": {
+    "eq": {
+     "bands": [
+      {
+       "kind": "peak",
+       "hz": 100.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 200.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 300.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 400.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 500.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 600.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 700.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 800.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 900.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 1000.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      }
+     ]
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "peak",
+       "hz": 100.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 200.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 300.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 400.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 500.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 600.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 700.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      },
+      {
+       "kind": "peak",
+       "hz": 800.0,
+       "gain_db": 1.0,
+       "q": 1.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "an empty band list is a flat EQ",
+   "input": {
+    "eq": {
+     "on": true,
+     "bands": []
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": []
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "a band missing fields takes band defaults",
+   "input": {
+    "eq": {
+     "bands": [
+      {
+       "hz": 500
+      }
+     ]
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "peak",
+       "hz": 500.0,
+       "gain_db": 0.0,
+       "q": 1.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "explicit floor and makeup stay",
+   "input": {
+    "upward": {
+     "floor_db": -50
+    },
+    "comp": {
+     "makeup_db": 3
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": -50.0
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 3.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "null floor and makeup mean auto",
+   "input": {
+    "upward": {
+     "floor_db": null
+    },
+    "comp": {
+     "makeup_db": null
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 6.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -3.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 2.0,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 3.5,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": true,
+     "amount": 0.5
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": null
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  }
+ ],
+ "rust_rejects": [
+  {
+   "name": "invalid JSON",
+   "input": "{not json"
+  },
+  {
+   "name": "a string where a number goes",
+   "input": "{\"gain_db\": \"loud\"}"
+  },
+  {
+   "name": "a top-level array",
+   "input": "[1, 2]"
+  },
+  {
+   "name": "on is not a bool",
+   "input": "{\"ns\": {\"on\": 1}}"
+  }
+ ]
+}

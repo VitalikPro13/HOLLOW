@@ -91,46 +91,27 @@ class NativeAudioManagement {
     });
   }
 
-  /// Set the post-APM capture makeup gain (Hollow fork addition).
-  ///
-  /// Drives a native capture-post-processor that runs AFTER WebRTC's
-  /// AGC/NS/EC on the local microphone, applying makeup gain followed by a
-  /// soft limiter (~-3 dBFS ceiling). [gain] is a linear multiplier
-  /// (1.0 = transparent). Process-global: affects every local audio track,
-  /// so a single call covers both DM calls and server voice channels. No-op
-  /// on web (no native APM hook).
-  static Future<void> setCaptureGain(double gain) async {
-    if (kIsWeb) return;
-    await WebRTC.invokeMethod('setCaptureGain', <String, dynamic>{
-      'gain': gain,
+  /// The voice chain's settings (Hollow fork addition): one versioned JSON
+  /// value (seam 1 of reports/planned/CALL_AUDIO_CHAIN_V2.md) for the
+  /// capture post-processor, whose chain (noise suppression, high-pass, EQ,
+  /// de-esser, leveler, upward compressor, compressor, limiter) is hollow_core's
+  /// Rust implementation. Send it at every capture start (the first one
+  /// creates the chain in the background; frames pass through until it is
+  /// ready) and on every change. Returns false when Rust could not parse it
+  /// (the chain keeps its settings) or no processor exists. Process-global,
+  /// live. No-op false on web.
+  static Future<bool> setVoiceChain(String json) async {
+    if (kIsWeb) return false;
+    final ok = await WebRTC.invokeMethod('setVoiceChain', <String, dynamic>{
+      'json': json,
     });
-  }
-
-  /// Toggle the EQ+compressor+limiter voice chain in the capture
-  /// post-processor (Hollow fork addition).
-  ///
-  /// When enabled, the processor runs a STATIC broadcast voice chain (highpass
-  /// + presence EQ -> compressor -> -1 dBFS limiter) instead of the legacy
-  /// flat makeup gain, and [setCaptureGain]'s value becomes an input trim
-  /// (2.0 = unity). [makeupDb] is the compressor's makeup gain — the chain's
-  /// loudness/"strength" knob (0 = no boost, 12 = default). [dynamicMode]
-  /// enables the auto-level servo: a slow speech-gated RMS meter drives the
-  /// trim so any mic lands at the calibrated level, ignoring the manual
-  /// gain/strength knobs. Process-global, live mid-call. No-op on web.
-  static Future<void> setVoiceEnhance(bool enabled,
-      {double makeupDb = 12.0, bool dynamicMode = false}) async {
-    if (kIsWeb) return;
-    await WebRTC.invokeMethod('setVoiceEnhance', <String, dynamic>{
-      'enabled': enabled,
-      'makeupDb': makeupDb,
-      'dynamic': dynamicMode,
-    });
+    return ok == true;
   }
 
   /// The manual input threshold in the capture post-processor (Hollow fork
   /// addition, #160): on, the capture leaves as silence until a 2.5 ms block
   /// of it, as it reaches the processor (after the platform's echo canceller,
-  /// before the AI denoiser and the voice chain), rises to [thresholdDb]
+  /// before the voice chain), rises to [thresholdDb]
   /// dBFS, and closes once a short hold runs out; off, the processor leaves
   /// the audio untouched. Process-global, live. No-op on web.
   static Future<void> setInputGate(bool enabled, double thresholdDb) async {
@@ -141,8 +122,8 @@ class NativeAudioManagement {
     });
   }
 
-  /// Record the PROCESSED capture signal (post AI-NS + enhance chain —
-  /// exactly what a remote peer receives pre-Opus) to a mono 16-bit WAV at
+  /// Record the PROCESSED capture signal (after the voice chain and the
+  /// input gate: what a remote peer receives pre-Opus) to a mono 16-bit WAV at
   /// [path] (Hollow fork addition, issue #40 mic test). The capture pipeline
   /// must be LIVE (a PeerConnection carrying the local track) or nothing is
   /// written. Returns true when recording started. No-op false on web.
@@ -163,45 +144,36 @@ class NativeAudioManagement {
   }
 
   /// Offline-render a RAW mono 16-bit PCM WAV through a FRESH instance of
-  /// the native capture chain (AI-NS + EQ + gate/upward + compressor +
-  /// de-esser + limiter, dynamic servo included — the same C++ live calls
-  /// run) and write the processed WAV to [outPath] (Hollow fork addition,
-  /// issue #40 mic test). No live WebRTC session involved or required.
-  /// Blocking work happens on a native background thread. No-op false on
-  /// web.
+  /// the native capture processor (the same voice chain live calls run, set
+  /// to [json]; the input gate when [inputGate]) and write the processed WAV
+  /// to [outPath] (Hollow fork addition, issue #40 mic test). No live WebRTC
+  /// session involved. Without the chain the output is the input, which is
+  /// also what a call would send. Desktop (Windows, Linux) only; elsewhere
+  /// the call fails with MissingPluginException. No-op false on web.
   static Future<bool> renderVoiceWav({
     required String inPath,
     required String outPath,
-    double gain = 1.0,
-    bool enhance = true,
-    double makeupDb = 12.0,
-    bool dynamicMode = false,
-    bool aiNs = false,
-    int engine = nsEngineRnnoise,
+    required String json,
     bool inputGate = false,
     double inputGateDb = -50.0,
   }) async {
     if (kIsWeb) return false;
     final ok = await WebRTC.invokeMethod('hollowRenderVoiceWav', {
-      'inputGate': inputGate,
-      'inputGateDb': inputGateDb,
       'inPath': inPath,
       'outPath': outPath,
-      'gain': gain,
-      'enhance': enhance,
-      'makeupDb': makeupDb,
-      'dynamic': dynamicMode,
-      'aiNs': aiNs,
-      'engine': engine,
+      'json': json,
+      'inputGate': inputGate,
+      'inputGateDb': inputGateDb,
     });
     return ok == true;
   }
 
   /// Tell the capture post-processor whether the mic is MUTED (Hollow fork
   /// addition). The APM keeps processing real mic input while the outbound
-  /// track is disabled, so without this the dynamic servo adapts to whatever
-  /// the room plays while muted (e.g. shared music on speakers) and the voice
-  /// comes back buried on unmute. Process-global, live. No-op on web.
+  /// track is disabled, so without this the chain's leveler adapts to
+  /// whatever the room plays while muted (e.g. shared music on speakers) and
+  /// the voice comes back buried on unmute. Process-global, live. No-op on
+  /// web.
   static Future<void> setCaptureMuted(bool muted) async {
     if (kIsWeb) return;
     await WebRTC.invokeMethod('setCaptureMuted', <String, dynamic>{
@@ -211,10 +183,10 @@ class NativeAudioManagement {
 
   /// Tell the capture post-processor that screen-share AUDIO is active on
   /// this device — either sending a share with audio or playing a received
-  /// one (Hollow fork addition). Freezes the dynamic servo for the whole
-  /// share: continuous speaker/room music bleed passes the servo's speech
-  /// floor and would re-calibrate the mic trim to the music, burying the
-  /// voice. Process-global, live. No-op on web.
+  /// one (Hollow fork addition). Holds the chain's adaptation for the whole
+  /// share: continuous speaker/room music bleed would otherwise re-calibrate
+  /// the leveler to the music, burying the voice. Process-global, live.
+  /// No-op on web.
   static Future<void> setCaptureServoHold(bool hold) async {
     if (kIsWeb) return;
     await WebRTC.invokeMethod('setCaptureServoHold', <String, dynamic>{
@@ -222,87 +194,36 @@ class NativeAudioManagement {
     });
   }
 
-  /// AI noise-suppression engine ids — MUST match hollow_dfn::EngineKind
-  /// in Rust (Hollow fork addition).
-  static const int nsEngineRnnoise = 0;
-  static const int nsEngineDfn3 = 1;
-
-  /// Toggle AI noise suppression at the HEAD of the capture post-processor
-  /// chain (Hollow fork addition). Runs post-AEC, before the enhancement
-  /// chain, via hollow_core's C ABI bound at runtime; the Rust adapter
-  /// converts whatever capture shape the APM delivers (48 kHz fullband,
-  /// 3-band split, 16 kHz mono). [engine] picks the suppressor —
-  /// [nsEngineRnnoise] (default: instant init, trivial CPU) or
-  /// [nsEngineDfn3] (higher quality, expensive init) — and a later call
-  /// with a different engine performs a live swap. The first enable
-  /// triggers a one-shot background engine create; frames pass through
-  /// untouched until it's ready. [attenLimDb] caps the maximum suppression
-  /// (100 = uncapped); [postFilterBeta] enables the model's post-filter
-  /// (0 = off) — both DFN3-only. Callers must ALSO disable WebRTC's legacy
-  /// NS in the getUserMedia constraints while this is on (double
-  /// suppression = artifacts) — see [getNoiseSuppressAiActive] for the
-  /// fallback check. Process-global, live. No-op on web.
-  static Future<void> setNoiseSuppressAi(bool enabled,
-      {int engine = nsEngineRnnoise,
-      double attenLimDb = 100.0,
-      double postFilterBeta = 0.0}) async {
-    if (kIsWeb) return;
-    await WebRTC.invokeMethod('setNoiseSuppressAi', <String, dynamic>{
-      'enabled': enabled,
-      'engine': engine,
-      'attenLimDb': attenLimDb,
-      'postFilterBeta': postFilterBeta,
-    });
-  }
-
-  /// Snapshot of the DFN3 engine state (Hollow fork addition): bool keys
-  /// `available` (symbols bound), `enabled`, `ready` (model loaded),
-  /// `bailed` (realtime watchdog latched bypass), `formatOk` (capture shape
-  /// processable), `active` (all of the above — actually denoising), plus
-  /// diagnostics `frames` (int — frames denoised this session; > 0 is the
-  /// PROOF the engine is in the audio path) and `emaMs` (double — smoothed
-  /// per-frame cost). Callers use this to fall back to WebRTC NS when DFN
-  /// can't run here. Returns an empty map on web/unsupported.
-  static Future<Map<String, dynamic>> getNoiseSuppressAiActive() async {
-    if (kIsWeb) return const {};
-    try {
-      final res = await WebRTC.invokeMethod('getNoiseSuppressAiActive');
-      if (res is Map) {
-        return res.map((k, v) => MapEntry(k.toString(), v));
-      }
-      return const {};
-    } on PlatformException {
-      return const {};
-    } on MissingPluginException {
-      return const {};
-    }
-  }
-
-  /// Live microphone loudness from the capture post-processor (Hollow fork
-  /// addition) — the source for speaking indicators.
+  /// Live microphone readouts from the capture post-processor (Hollow fork
+  /// addition): the source for speaking indicators, the threshold bar and
+  /// the call delay meter. Polled several times a second during a call.
   ///
-  /// Returns `levelDb` (double — a decaying peak-hold of the capture RMS in
-  /// dBFS; -100 means silence) and `vad` (double — the AI denoiser's voice
-  /// probability 0..1, or -1 when it isn't running). Measured on the audio
-  /// thread right after the denoiser and BEFORE the voice chain, so it
-  /// follows the voice rather than the auto-level servo's output target.
+  /// - `levelDb` (double): decaying peak-hold of the capture RMS as it
+  ///   reaches the processor (before the chain), dBFS; -100 = silence.
+  /// - `vad` (double): the chain's voice probability 0..1, -1 without one.
+  /// - `gateOpen` / `inputDb` (#160): whether the input gate passed the last
+  ///   frame (true while off) and the level it judges (-100 while off).
+  /// - `voice` (a `Map<String, dynamic>`): `state` (loading, ready, failed,
+  ///   unavailable, bypassed), `engine` (dpdfnet, rnnoise, off), `fallback`
+  ///   (none, narrowband, slow, error), `frames` (> 0 is THE proof the chain
+  ///   ran) and, only while a chain runs, `nsMs`, `nsMsP99`, `vad`,
+  ///   `inputDb`, `outputDb`, `levelerDb`, `upwardDb`, `compGrDb`,
+  ///   `limiterGrDb`, `deessGrDb`, `delayMs` (a missing `delayMs` means
+  ///   unknown), plus `rc` (the last process return code).
+  /// - `rate`, `bufferSize`, `chainEmaMs`, `captureGaps`, `worstGapMs`: the
+  ///   stream shape and the capture sentinels.
   ///
-  /// This exists because getStats is not a usable source for the LOCAL
-  /// level: `audioLevel` is only specified on media-source and inbound-rtp,
-  /// and desktop reports no outgoing level at all. Process-global, so one
-  /// call covers DM calls and voice channels, and it works with no peer
-  /// connected. Returns an empty map on web/unsupported.
-  ///
-  /// With the input threshold (#160) it also carries `gateOpen` (whether the
-  /// gate passed the last frame; true while the gate is off) and `inputDb`
-  /// (the pre-denoiser level the gate judges, a decaying peak-hold in dBFS;
-  /// -100 while the gate is off).
+  /// getStats is no source for the LOCAL level: desktop reports no outgoing
+  /// level at all. Process-global, works with no peer connected. Returns an
+  /// empty map on web/unsupported.
   static Future<Map<String, dynamic>> getCaptureLevel() async {
     if (kIsWeb) return const {};
     try {
       final res = await WebRTC.invokeMethod('getCaptureLevel');
       if (res is Map) {
-        return res.map((k, v) => MapEntry(k.toString(), v));
+        return res.map((k, v) => MapEntry(
+            k.toString(),
+            v is Map ? v.map((k2, v2) => MapEntry(k2.toString(), v2)) : v));
       }
       return const {};
     } on PlatformException {

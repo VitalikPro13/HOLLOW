@@ -18,7 +18,6 @@ import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
-import 'package:hollow/src/ui/components/drop_when_tight.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
@@ -126,6 +125,15 @@ class DmCallRow extends ConsumerWidget {
     final link = ref.watch(callLinkHealthProvider);
     final trouble = link.health == LinkHealth.healthy ? null : link.label;
     final offer = data.shares.where((s) => s.isOffer).firstOrNull;
+    final title = Text(
+      trouble ?? 'Voice call',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: HollowTypography.label.copyWith(
+          color: trouble == null
+              ? hollow.textPrimary
+              : linkTroubleColor(hollow, link.health)),
+    );
 
     return Row(
       children: [
@@ -140,22 +148,11 @@ class DmCallRow extends ConsumerWidget {
         const SizedBox(width: HollowSpacing.md),
         Expanded(
           child: _titles(
-            DropWhenTight(
-              gap: HollowSpacing.sm,
-              lead: Text(
-                trouble ?? 'Voice call',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: HollowTypography.label.copyWith(
-                    color: trouble == null
-                        ? hollow.textPrimary
-                        : linkTroubleColor(hollow, link.health)),
-              ),
-              extra: active
-                  ? CallRouteIndicator(
-                      DmCallRoute(dmCallPeerName(ref, peerMaster)))
-                  : const SizedBox.shrink(),
-            ),
+            active
+                ? CallRouteIndicator(
+                    DmCallRoute(dmCallPeerName(ref, peerMaster)),
+                    lead: title)
+                : title,
             active && call.startedAt != null
                 ? CallDurationText(
                     startedAt: call.startedAt!,

@@ -94,7 +94,7 @@ ios/Runner.xcworkspace/xcuserdata/
 
 # Rust
 rust/hollow_core/target/
-rust/hollow_dfn/target/
+rust/hollow_voice/target/
 rust/hollow_art/target/
 rust/hollow_manifest/target/
 rust/target/

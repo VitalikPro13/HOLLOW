@@ -66,7 +66,7 @@ docker_copy_stack() {
     local parts=(relay-uws/CMakeLists.txt relay-uws/src relay-uws/uWebSockets relay-uws/uSockets
         relay-uws/Dockerfile relay-uws/Dockerfile.forwarder relay-uws/Dockerfile.forwarder.dockerignore
         relay-uws/docker-compose.yml relay-uws/deploy push-sidecar)
-    [ "$CFG_FORWARDER" = yes ] && parts+=(rust/hollow_core rust/hollow_dfn)
+    [ "$CFG_FORWARDER" = yes ] && parts+=(rust/hollow_core rust/hollow_voice rust/hollow_dpdf)
     local tmp
     tmp=$(mktemp -d "$DOCKER_DIR/new.XXXXXX")
     tar -C "$REPO" "${SOURCE_EXCLUDES[@]}" -cf - "${parts[@]}" | tar -C "$tmp" -xf -

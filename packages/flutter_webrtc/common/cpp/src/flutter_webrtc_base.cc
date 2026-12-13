@@ -180,9 +180,9 @@ FlutterWebRTCBase::FlutterWebRTCBase(BinaryMessenger* messenger,
   video_device_ = factory_->GetVideoDevice();
   desktop_device_ = factory_->GetDesktopDevice();
   audio_processing_ = factory_->GetAudioProcessing();
-  // Hollow fork: install the post-APM makeup gain + limiter so calls aren't
-  // left at WebRTC's conservative AGC target. Process-global — covers DM
-  // calls and voice channels alike. Gain is driven live via setCaptureGain.
+  // Hollow fork: install the post-APM voice chain glue (hollow_core's Rust
+  // chain). Process-global: covers DM calls and voice channels alike. Driven
+  // live via setVoiceChain.
   if (audio_processing_) {
     capture_gain_processor_ = new FlutterCaptureGainProcessor();
     audio_processing_->SetCapturePostProcessing(capture_gain_processor_);
@@ -211,11 +211,11 @@ FlutterWebRTCBase::~FlutterWebRTCBase() {
   }
   LibWebRTC::Terminate();
   // Deleted after Terminate() so the audio pipeline no longer references it,
-  // unless a detached engine create still runs: at exit it is left to the OS
+  // unless a detached voice handle create still runs: at exit it is left to the OS
   // rather than freed under that thread (no new create can start, they begin
   // on this thread).
   if (capture_gain_processor_) {
-    if (!capture_gain_processor_->DfnCreateRunning()) {
+    if (!capture_gain_processor_->CreateRunning()) {
       delete capture_gain_processor_;
     }
     capture_gain_processor_ = nullptr;
