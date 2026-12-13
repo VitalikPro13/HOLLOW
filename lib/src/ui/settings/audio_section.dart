@@ -459,7 +459,7 @@ class _AudioVideoSettingsViewState
             ),
             SettingsSwitchRow(
               title: 'Voice enhancement',
-              subtitle: 'EQ and gentle compression for a clear, even voice.',
+              subtitle: 'Gentle compression for a clear, even voice.',
               value: chain.enhancementOn,
               onChanged: (v) => _editChain((s) => s.withEnhancement(v)),
             ),

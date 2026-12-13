@@ -391,8 +391,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - The capture post-chain is ONE Rust crate since 0.15.1 (`rust/hollow_voice`, design
   `reports/planned/CALL_AUDIO_CHAIN_V2.md` section 3): sanitize, trim, noise suppression
   (DPDFNet-2 via `hollow_dpdf` by default, RNNoise light engine, automatic = RNNoise at
-  <= 16 kHz input or when DPDFNet cannot keep up; a live "too slow" verdict needs two bad
-  5 s windows in a row and is retried after a backoff, never sticky), high-pass, EQ, de-esser, leveler, upward
+  <= 16 kHz input or when DPDFNet cannot keep real time; an engine CHOSEN by name is never
+  judged on time, only a failure moves it; "cannot keep real time" = two 5 s windows in a
+  row with median > 5 ms AND p99 > 8 ms of the 10 ms frame, retried after a backoff, or a
+  calibration whose fast frames take > 5 ms, re-timed in the background so app-start load
+  never sticks; a paced capture thread runs ~5x slower than back-to-back calibration on an
+  idle Mac (clock scaling), so never judge live frames against the calibration), high-pass, EQ, de-esser, leveler, upward
   compressor (OBS floor), compressor, true-peak limiter, tanh safety. The ports keep only glue
   and the #160 gate; DFN3 is gone. Settings = ONE seam-1 JSON (`settings.rs`, every field
   `#[serde(default)]`, clamped never refused, `tests/settings_vectors.json` read by Rust AND
@@ -416,7 +420,20 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   RNNoise's voice probability is reported one frame late, with the audio it describes
   (its output is one frame behind its input). Default values (Dec 13, send level chosen by
   Vitalik, about -21 LUFS out): leveler -18 dBFS speech at 2 dB/s, upward -29 dB, compressor
-  -12 dB 2.5:1 release 120 ms, makeup 0 (limiter active on about 0.5% of frames); Rust
+  -12 dB 2.5:1 release 120 ms, makeup 0 (limiter active on about 0.5% of frames), EQ and
+  de-esser OFF (blind test Dec 13: Studio's +6 dB shelf boomed on plosives and its top fed the
+  de-esser, whose fixed ratio detector gives an ordinary "s" the full cut, so speech lisped).
+  Their defaults when turned on: the "Gentle" curve (Studio at about half gain) and de-esser
+  0.15 (3 dB most cut); Broadcast runs both. Natural = Default without the upward stage (it
+  levels; the old level-free Natural was too quiet). Loud keep (`ns.keep_loud`, `ns.rs`
+  `LoudKeep`, "Keep laughter" in Customize, off in every preset): both engines cut a laugh's
+  breathy bursts 20-50 dB; a frame 20-35 dB over the noise floor (5th quietest counted frame of
+  1.5 s; digitally silent frames never count) within 1 s of a SPEECH frame gets up to
+  `keep_loud` of the delay-aligned original back. Trap: the speech that opens it is judged on
+  the engine output BEFORE the strength and keep mix and needs a pitch and a kept frame
+  (output within 4 dB of input) besides the probe: the gate's own share or leaked noise
+  refreshing the hang, or RNNoise's own probability (it calls loud broadband noise speech and
+  then keeps some), made loud noise with no speech come back. keep_loud 0 changes no sample. Rust
   defaults, the vector file and Dart's Default preset move together; JSON null makeup or
   floor = automatic, a non-finite number takes the field's default. DPDFNet's 50 ms is inherent (window framing plus
   the model's 40 ms look-ahead, measured: 2400 samples either way). WebRTC NS stays on only

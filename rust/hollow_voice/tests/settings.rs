@@ -93,11 +93,13 @@ fn non_finite_numbers_take_their_default() {
         ..Default::default()
     };
     s.hpf.hz = f32::INFINITY;
+    s.ns.keep_loud = f32::NAN;
     s.upward.floor_db = Some(f32::NAN);
     s.comp.makeup_db = Some(f32::NEG_INFINITY);
     let c = s.clamped();
     assert_eq!(c.gain_db, 0.0);
     assert_eq!(c.hpf.hz, 80.0);
+    assert_eq!(c.ns.keep_loud, 0.0);
     assert_eq!(c.upward.floor_db, None);
     // A non-finite makeup takes the field's default (0 dB); only JSON null means auto.
     assert_eq!(c.comp.makeup_db, Some(0.0));
@@ -137,4 +139,3 @@ fn a_newer_version_parses_field_by_field() {
     assert!(Settings::from_json(r#"[{"v": 2}]"#).is_err());
     assert!(Settings::from_json(r#"{"v": 1, "gain_db": "loud"}"#).is_err());
 }
-

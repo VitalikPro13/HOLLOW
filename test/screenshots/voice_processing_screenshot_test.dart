@@ -157,6 +157,8 @@ void main() {
 
   Future<void> openAdvanced(WidgetTester tester) async {
     final f = find.bySemanticsLabel('Show advanced settings');
+    // A preset other than Default shows Advanced already.
+    if (f.evaluate().isEmpty) return;
     await tester.ensureVisible(f);
     await tester.tap(f);
     await tester.pumpAndSettle();
@@ -199,6 +201,8 @@ void main() {
   });
 
   testWidgets('desktop customize, EQ bands open', (tester) async {
+    // Default runs no EQ; Broadcast does.
+    api.saved[kVoiceChainKey] = VoiceChainSettings.broadcast.toJsonString();
     await pump(tester, size: const Size(1280, 900), body: page());
     await customize(tester);
     final show = find.descendant(

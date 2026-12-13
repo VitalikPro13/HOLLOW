@@ -84,6 +84,7 @@ class VoiceRange {
 abstract final class VoiceRanges {
   static const gainDb = VoiceRange(-20, 20);
   static const nsStrength = VoiceRange(0, 1);
+  static const keepLoud = VoiceRange(0, 1);
   static const hpfHz = <int>[60, 80, 100, 120, 150];
   static const eqMaxBands = 8;
   static const eqHz = VoiceRange(20, 20000);
@@ -141,7 +142,19 @@ class NsSettings {
   /// 0..1: how much of the noise goes (an attenuation limit).
   final double strength;
 
-  const NsSettings({this.on = true, this.engine = NsEngine.auto, this.strength = 1.0});
+  /// 0..1: how much of the original comes back in loud stretches right after
+  /// speech that the engine would cut (a laugh, a shout); 0 = off.
+  final double keepLoud;
+
+  const NsSettings({
+    this.on = true,
+    this.engine = NsEngine.auto,
+    this.strength = 1.0,
+    this.keepLoud = 0.0,
+  });
+
+  /// Whether the "Keep laughter" switch is on.
+  bool get keepsLaughter => keepLoud > 0;
 
   factory NsSettings.fromJson(Object? json, NsSettings d) {
     final m = _obj(json);
@@ -149,21 +162,39 @@ class NsSettings {
       on: _bool(m['on'], d.on),
       engine: m.containsKey('engine') ? NsEngine.fromWire(m['engine']) : d.engine,
       strength: _num(m['strength'], d.strength, VoiceRanges.nsStrength),
+      keepLoud: _num(m['keep_loud'], d.keepLoud, VoiceRanges.keepLoud),
     );
   }
 
-  Map<String, dynamic> toJson() =>
-      {'on': on, 'engine': engine.wire, 'strength': strength};
+  Map<String, dynamic> toJson() => {
+        'on': on,
+        'engine': engine.wire,
+        'strength': strength,
+        'keep_loud': keepLoud,
+      };
 
-  NsSettings copyWith({bool? on, NsEngine? engine, double? strength}) => NsSettings(
+  NsSettings copyWith({
+    bool? on,
+    NsEngine? engine,
+    double? strength,
+    double? keepLoud,
+  }) =>
+      NsSettings(
         on: on ?? this.on,
         engine: engine ?? this.engine,
         strength: VoiceRanges.nsStrength.clamp(strength ?? this.strength),
+        keepLoud: VoiceRanges.keepLoud.clamp(keepLoud ?? this.keepLoud),
       );
 
   bool sameAs(NsSettings o) =>
-      on == o.on && engine == o.engine && _near(strength, o.strength);
+      on == o.on &&
+      engine == o.engine &&
+      _near(strength, o.strength) &&
+      _near(keepLoud, o.keepLoud);
 }
+
+/// What the "Keep laughter" switch sets `keep_loud` to.
+const double kKeepLaughterAmount = 0.25;
 
 class HpfSettings {
   final bool on;
@@ -231,6 +262,7 @@ class EqBand {
 /// the bands ([EqSettings.curve]).
 enum EqCurve {
   flat('Flat'),
+  gentle('Gentle'),
   studio('Studio'),
   warm('Warm'),
   bright('Bright'),
@@ -241,6 +273,7 @@ enum EqCurve {
 
   /// The bands of a named curve; empty for [flat] and [custom].
   List<EqBand> get bands => switch (this) {
+        EqCurve.gentle => kGentleEqBands,
         EqCurve.studio => kStudioEqBands,
         EqCurve.warm => kWarmEqBands,
         EqCurve.bright => kBrightEqBands,
@@ -248,8 +281,18 @@ enum EqCurve {
       };
 }
 
-/// Today's static EQ, kept exactly ("Studio"), from the capture processor's
-/// `SetupFilters` (the shelf's slope S = 1 is Q 0.7071).
+/// Studio's shape at about half its gains: Broadcast's curve, and where the
+/// EQ starts when it is turned on (Rust's `gentle_bands`).
+const List<EqBand> kGentleEqBands = [
+  EqBand(kind: EqKind.lowShelf, hz: 110, gainDb: 2.0, q: 0.7071),
+  EqBand(kind: EqKind.peak, hz: 291, gainDb: -1.5, q: 1.5),
+  EqBand(kind: EqKind.peak, hz: 3000, gainDb: 1.5, q: 1.5),
+  EqBand(kind: EqKind.peak, hz: 7005, gainDb: 2.0, q: 2.0),
+  EqBand(kind: EqKind.peak, hz: 12000, gainDb: 1.5, q: 2.0),
+];
+
+/// The 0.15 chain's static EQ, kept exactly ("Studio"), from the capture
+/// processor's `SetupFilters` (the shelf's slope S = 1 is Q 0.7071).
 const List<EqBand> kStudioEqBands = [
   EqBand(kind: EqKind.lowShelf, hz: 110, gainDb: 6.0, q: 0.7071),
   EqBand(kind: EqKind.peak, hz: 291, gainDb: -3.0, q: 1.5),
@@ -278,7 +321,8 @@ class EqSettings {
   final bool on;
   final List<EqBand> bands;
 
-  const EqSettings({this.on = true, this.bands = kStudioEqBands});
+  /// Off in the Default preset, as Rust's default.
+  const EqSettings({this.on = false, this.bands = kGentleEqBands});
 
   factory EqSettings.fromJson(Object? json, EqSettings d) {
     final m = _obj(json);
@@ -327,7 +371,8 @@ class DeessSettings {
   final bool on;
   final double amount;
 
-  const DeessSettings({this.on = true, this.amount = 0.5});
+  /// Off in the Default preset, as Rust's default.
+  const DeessSettings({this.on = false, this.amount = 0.15});
 
   factory DeessSettings.fromJson(Object? json, DeessSettings d) {
     final m = _obj(json);
@@ -625,20 +670,20 @@ class VoiceChainSettings {
   /// The seam's defaults, the Default preset.
   static const VoiceChainSettings defaults = VoiceChainSettings();
 
-  /// Noise suppression and the high-pass filter; the limiter stays as a
-  /// safety, so nothing ever clips.
+  /// Default without the upward compressor: noise suppression, the high-pass,
+  /// automatic level and the compressor, so the voice keeps its own dynamics
+  /// but not a quiet send level.
   static const VoiceChainSettings natural = VoiceChainSettings(
     preset: VoicePreset.natural,
-    eq: EqSettings(on: false),
-    deess: DeessSettings(on: false),
-    leveler: LevelerSettings(on: false),
     upward: UpwardSettings(on: false),
-    comp: CompSettings(on: false),
   );
 
-  /// Default with firmer compression, for a radio-like, even voice.
+  /// Default with the Gentle EQ, the de-esser and firmer compression, for a
+  /// radio-like, even voice.
   static const VoiceChainSettings broadcast = VoiceChainSettings(
     preset: VoicePreset.broadcast,
+    eq: EqSettings(on: true),
+    deess: DeessSettings(on: true),
     leveler: LevelerSettings(targetDb: -17.0),
     upward: UpwardSettings(thresholdDb: -27.0, ratio: 0.6),
     comp: CompSettings(thresholdDb: -14.0, ratio: 3.5, attackMs: 5.0, releaseMs: 120.0),
@@ -727,10 +772,12 @@ class VoiceChainSettings {
   /// compressors. The limiter is a safety and stays out of it.
   bool get enhancementOn => eq.on || deess.on || upward.on || comp.on;
 
-  /// Turns the enhancement stages on or off together.
+  /// Turns the enhancement stages off together, or back on as the Default
+  /// preset has them (both compressors; the EQ and de-esser only if Default
+  /// uses them), so off then on lands on Default again.
   VoiceChainSettings withEnhancement(bool on) => edit((s) => s.copyWith(
-        eq: s.eq.copyWith(on: on),
-        deess: s.deess.copyWith(on: on),
+        eq: s.eq.copyWith(on: on && defaults.eq.on),
+        deess: s.deess.copyWith(on: on && defaults.deess.on),
         upward: s.upward.copyWith(on: on),
         comp: s.comp.copyWith(on: on),
       ));

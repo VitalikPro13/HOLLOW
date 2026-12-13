@@ -11,37 +11,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -53,8 +54,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -178,7 +179,8 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
@@ -274,37 +276,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -316,8 +319,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -362,37 +365,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -404,8 +408,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -452,37 +456,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -494,8 +499,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -543,37 +548,38 @@
     "ns": {
      "on": true,
      "engine": "rnnoise",
-     "strength": 0.4
+     "strength": 0.4,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -585,8 +591,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -634,37 +640,38 @@
     "ns": {
      "on": false,
      "engine": "dpdfnet",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -676,8 +683,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -756,37 +763,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 150.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -798,7 +806,7 @@
      ]
     },
     "deess": {
-     "on": true,
+     "on": false,
      "amount": 1.0
     },
     "leveler": {
@@ -878,37 +886,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 0.0
+     "strength": 0.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 60.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -920,7 +929,7 @@
      ]
     },
     "deess": {
-     "on": true,
+     "on": false,
      "amount": 0.0
     },
     "leveler": {
@@ -968,37 +977,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -1010,8 +1020,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1058,37 +1068,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 120.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -1100,8 +1111,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1148,37 +1159,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 120.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -1190,8 +1202,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1239,37 +1251,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": false,
      "hz": 100.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -1281,8 +1294,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1348,14 +1361,15 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "high_shelf",
@@ -1372,8 +1386,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1481,14 +1495,15 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "peak",
@@ -1541,8 +1556,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1590,7 +1605,8 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
@@ -1601,8 +1617,8 @@
      "bands": []
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1653,14 +1669,15 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "peak",
@@ -1671,8 +1688,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1722,37 +1739,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -1764,8 +1782,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1815,37 +1833,38 @@
     "ns": {
      "on": true,
      "engine": "auto",
-     "strength": 1.0
+     "strength": 1.0,
+     "keep_loud": 0.0
     },
     "hpf": {
      "on": true,
      "hz": 80.0
     },
     "eq": {
-     "on": true,
+     "on": false,
      "bands": [
       {
        "kind": "low_shelf",
        "hz": 110.0,
-       "gain_db": 6.0,
+       "gain_db": 2.0,
        "q": 0.7071
       },
       {
        "kind": "peak",
        "hz": 291.0,
-       "gain_db": -3.0,
+       "gain_db": -1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 3000.0,
-       "gain_db": 2.0,
+       "gain_db": 1.5,
        "q": 1.5
       },
       {
        "kind": "peak",
        "hz": 7005.0,
-       "gain_db": 3.5,
+       "gain_db": 2.0,
        "q": 2.0
       },
       {
@@ -1857,8 +1876,8 @@
      ]
     },
     "deess": {
-     "on": true,
-     "amount": 0.5
+     "on": false,
+     "amount": 0.15
     },
     "leveler": {
      "on": true,
@@ -1883,6 +1902,188 @@
      "attack_ms": 6.0,
      "release_ms": 120.0,
      "makeup_db": null
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "keep_loud clamps into 0..1 (high)",
+   "input": {
+    "ns": {
+     "keep_loud": 3.0
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0,
+     "keep_loud": 1.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": false,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 2.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -1.5,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 1.5,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 2.0,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": false,
+     "amount": 0.15
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
+    },
+    "limiter": {
+     "on": true,
+     "ceiling_db": -1.0,
+     "release_ms": 60.0
+    }
+   }
+  },
+  {
+   "name": "keep_loud clamps into 0..1 (low)",
+   "input": {
+    "ns": {
+     "keep_loud": -1.0
+    }
+   },
+   "expect": {
+    "v": 1,
+    "preset": "default",
+    "gain_db": 0.0,
+    "ns": {
+     "on": true,
+     "engine": "auto",
+     "strength": 1.0,
+     "keep_loud": 0.0
+    },
+    "hpf": {
+     "on": true,
+     "hz": 80.0
+    },
+    "eq": {
+     "on": false,
+     "bands": [
+      {
+       "kind": "low_shelf",
+       "hz": 110.0,
+       "gain_db": 2.0,
+       "q": 0.7071
+      },
+      {
+       "kind": "peak",
+       "hz": 291.0,
+       "gain_db": -1.5,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 3000.0,
+       "gain_db": 1.5,
+       "q": 1.5
+      },
+      {
+       "kind": "peak",
+       "hz": 7005.0,
+       "gain_db": 2.0,
+       "q": 2.0
+      },
+      {
+       "kind": "peak",
+       "hz": 12000.0,
+       "gain_db": 1.5,
+       "q": 2.0
+      }
+     ]
+    },
+    "deess": {
+     "on": false,
+     "amount": 0.15
+    },
+    "leveler": {
+     "on": true,
+     "target_db": -18.0,
+     "max_boost_db": 12.0,
+     "max_cut_db": 12.0,
+     "rate_db_s": 2.0
+    },
+    "upward": {
+     "on": true,
+     "threshold_db": -29.0,
+     "ratio": 0.7,
+     "knee_db": 10.0,
+     "attack_ms": 10.0,
+     "release_ms": 100.0,
+     "floor_db": null
+    },
+    "comp": {
+     "on": true,
+     "threshold_db": -12.0,
+     "ratio": 2.5,
+     "attack_ms": 6.0,
+     "release_ms": 120.0,
+     "makeup_db": 0.0
     },
     "limiter": {
      "on": true,

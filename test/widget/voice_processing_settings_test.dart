@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
+import 'package:hollow/src/core/voice/voice_chain_settings.dart';
 import 'package:hollow/src/core/voice/voice_live_stats.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
@@ -215,7 +216,9 @@ void main() {
       await tester.pump();
       expect(current().preset, VoicePreset.broadcast);
       expect(stored(), current());
-      expect(find.text('Firmer compression for an even, radio-style voice.'),
+      expect(
+          find.text(
+              'Firmer compression and a gentle EQ for an even, radio-style voice.'),
           findsOneWidget);
 
       // Any edit: the Custom chip appears selected.
@@ -241,9 +244,19 @@ void main() {
 
     testWidgets('desktop: the dialog lays out at 800 px and text scale 1.5',
         (tester) async {
+      // Broadcast runs every stage, so every section lays out.
+      api.saved[kVoiceChainKey] = VoiceChainSettings.broadcast.toJsonString();
       await pump(tester, size: const Size(800, 700), textScale: 1.5);
       await openCustomize(tester);
-      for (final t in ['Cutoff', 'Curve', 'Max boost', 'Knee', 'Ceiling']) {
+      for (final t in [
+        'Keep laughter',
+        'Cutoff',
+        'Curve',
+        'Amount',
+        'Max boost',
+        'Knee',
+        'Ceiling',
+      ]) {
         await tester.ensureVisible(find.text(t).last);
         await tester.pump();
       }
@@ -290,6 +303,25 @@ void main() {
       expect(current().preset, VoicePreset.custom);
     });
 
+    testWidgets('Keep laughter is off by default and sets the loud keep',
+        (tester) async {
+      await pump(tester);
+      await openCustomize(tester);
+      final keep = toggleOf('Keep laughter');
+      await tester.ensureVisible(keep);
+      expect(tester.widget<HollowToggle>(keep).value, isFalse);
+      await tester.tap(keep);
+      await tester.pump();
+      expect(stored().ns.keepLoud, kKeepLaughterAmount);
+      expect(current().preset, VoicePreset.custom);
+      expect(tester.widget<HollowToggle>(toggleOf('Keep laughter')).value,
+          isTrue);
+      await tester.tap(toggleOf('Keep laughter'));
+      await tester.pump();
+      expect(stored().ns.keepLoud, 0);
+      expect(current().preset, VoicePreset.defaults);
+    });
+
     testWidgets('a stage switched off hides its settings', (tester) async {
       await pump(tester);
       await openCustomize(tester);
@@ -306,6 +338,11 @@ void main() {
         (tester) async {
       await pump(tester);
       await openCustomize(tester);
+      final eq = toggleOf('EQ');
+      await tester.ensureVisible(eq);
+      await tester.tap(eq);
+      await tester.pump();
+      expect(current().eq.curve, EqCurve.gentle, reason: 'EQ starts Gentle');
       final warm = find.widgetWithText(HollowChip, 'Warm');
       await tester.ensureVisible(warm);
       await tester.tap(warm);
@@ -443,11 +480,46 @@ void main() {
       expect(engineStatusLine(true, st('rnnoise', 'narrowband')),
           contains('narrowband audio'));
       expect(engineStatusLine(true, st('rnnoise', 'slow')),
-          'Using RNNoise because DPDFNet is too slow on this device.');
+          "Using RNNoise because this device can't keep up with DPDFNet.");
       expect(engineStatusLine(true, st('rnnoise', 'error')),
           contains('stopped with an error'));
       expect(engineStatusLine(true, st('off', 'error')),
           contains("couldn't start"));
+    });
+    test('never gives a timing or mic reason against a choice by name', () {
+      for (final why in ['slow', 'narrowband']) {
+        final line = engineStatusLine(true, st('rnnoise', why, 0.3),
+            chosen: NsEngine.dpdfnet);
+        expect(line, 'Running RNNoise (0.3 ms per frame)', reason: why);
+      }
+      expect(
+          engineStatusLine(true, st('rnnoise', 'error'),
+              chosen: NsEngine.dpdfnet),
+          'Using RNNoise because DPDFNet stopped with an error.');
+      expect(
+          engineStatusLine(true, st('dpdfnet', 'none', 2.4),
+              chosen: NsEngine.dpdfnet),
+          'Running DPDFNet (2.4 ms per frame)');
+      expect(
+          engineStatusLine(true, st('rnnoise', 'slow'),
+              chosen: NsEngine.rnnoise),
+          'Running RNNoise');
+      expect(
+          engineStatusLine(true, st('rnnoise', 'error', 0.3),
+              chosen: NsEngine.rnnoise),
+          'Running RNNoise (0.3 ms per frame)',
+          reason: 'a stale DPDFNet error under RNNoise by name');
+    });
+    test('DPDFNet by name on a device too slow for it says so', () {
+      const slow = "This device can't keep up with DPDFNet, so others may hear "
+          'your voice break up. Automatic would switch to RNNoise.';
+      expect(
+          engineStatusLine(true, st('dpdfnet', 'slow', 9.1),
+              chosen: NsEngine.dpdfnet),
+          slow);
+      expect(engineStatusLine(true, st('dpdfnet', 'slow', 9.1)),
+          'Running DPDFNet (9.1 ms per frame)',
+          reason: 'a stale readout under Automatic');
     });
     test('nothing while off, or for an engine it does not know', () {
       expect(engineStatusLine(false, st('dpdfnet')), isNull);

@@ -55,9 +55,9 @@ String voicePresetLine(VoicePreset p) => switch (p) {
 String _presetMeaning(VoicePreset p) => switch (p) {
       VoicePreset.defaults => 'Tuned for most mics and rooms.',
       VoicePreset.natural =>
-        'Noise suppression and the high-pass filter, with the limiter kept on.',
+        'Noise suppression and a steady level, with no EQ and less compression.',
       VoicePreset.broadcast =>
-        'Firmer compression for an even, radio-style voice.',
+        'Firmer compression and a gentle EQ for an even, radio-style voice.',
       VoicePreset.custom => 'Your own settings. Pick a preset to start over.',
     };
 
@@ -298,7 +298,8 @@ class _VoiceProcessingEditorState extends ConsumerState<VoiceProcessingEditor> {
 
   Widget _nsSection(VoiceChainSettings s, VoiceLiveStats? stats) {
     final ns = s.ns;
-    final running = stats == null ? null : _engineLine(ns.on, stats);
+    final running =
+        stats == null ? null : _engineLine(ns.on, stats, chosen: ns.engine);
     return SettingsSection(children: [
       _StageSwitch(
         title: 'Noise suppression',
@@ -334,6 +335,14 @@ class _VoiceProcessingEditorState extends ConsumerState<VoiceProcessingEditor> {
           onChanged: (v, persist) => _edit(
               (x) => x.copyWith(ns: x.ns.copyWith(strength: v)),
               persist: persist),
+        ),
+        SettingsSwitchRow(
+          title: 'Keep laughter',
+          subtitle: 'Lets a laugh or a shout through right after you speak. '
+              'A loud noise next to your voice can get through too.',
+          value: ns.keepsLaughter,
+          onChanged: (v) => _edit((x) => x.copyWith(
+              ns: x.ns.copyWith(keepLoud: v ? kKeepLaughterAmount : 0))),
         ),
       ],
     ]);
@@ -737,12 +746,17 @@ class _VoiceProcessingEditorState extends ConsumerState<VoiceProcessingEditor> {
 }
 
 /// What noise suppression is running, in plain words, or why it fell back.
-/// Null when the readout says nothing worth a line.
+/// Null when the readout says nothing worth a line. An engine [chosen] by name
+/// only ever falls back on an error, so a timing or mic reason is never shown
+/// against it (a readout from before the choice reached the chain says only
+/// what runs); DPDFNet chosen by name on a device too slow for it says so.
 @visibleForTesting
-String? engineStatusLine(bool nsOn, VoiceLiveStats stats) =>
-    _engineLine(nsOn, stats);
+String? engineStatusLine(bool nsOn, VoiceLiveStats stats,
+        {NsEngine chosen = NsEngine.auto}) =>
+    _engineLine(nsOn, stats, chosen: chosen);
 
-String? _engineLine(bool nsOn, VoiceLiveStats stats) {
+String? _engineLine(bool nsOn, VoiceLiveStats stats,
+    {required NsEngine chosen}) {
   if (!nsOn) return null;
   final engine = stats.engine;
   if (engine == null) return null;
@@ -756,14 +770,22 @@ String? _engineLine(bool nsOn, VoiceLiveStats stats) {
     _ => null,
   };
   if (name == null) return null;
+  final auto = chosen == NsEngine.auto;
   final why = switch (stats.fallback) {
-    'narrowband' => 'this mic sends narrowband audio, like a Bluetooth '
-        'headset in call mode',
-    'slow' => 'DPDFNet is too slow on this device',
-    'error' => 'DPDFNet stopped with an error',
+    'narrowband' when auto => 'this mic sends narrowband audio, like a '
+        'Bluetooth headset in call mode',
+    'slow' when auto => "this device can't keep up with DPDFNet",
+    'error' when chosen != NsEngine.rnnoise => 'DPDFNet stopped with an error',
     _ => null,
   };
   if (why != null && engine == 'rnnoise') return 'Using RNNoise because $why.';
+  // DPDFNet chosen by name keeps running on a device that falls behind.
+  if (engine == 'dpdfnet' &&
+      chosen == NsEngine.dpdfnet &&
+      stats.fallback == 'slow') {
+    return "This device can't keep up with DPDFNet, so others may hear your "
+        'voice break up. Automatic would switch to RNNoise.';
+  }
   final ms = stats.nsMs;
   return ms == null
       ? 'Running $name'

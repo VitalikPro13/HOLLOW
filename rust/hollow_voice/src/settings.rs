@@ -50,6 +50,9 @@ pub struct Ns {
     pub engine: Engine,
     /// 1 = full suppression; lower values mix the original back (attenuation limit).
     pub strength: f32,
+    /// Share of the original mixed back into loud stretches next to speech that the engine
+    /// would cut (laughter, a shout); 0 = off. Pauses and noise alone stay suppressed.
+    pub keep_loud: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -164,6 +167,7 @@ impl Default for Ns {
             on: true,
             engine: Engine::Auto,
             strength: 1.0,
+            keep_loud: 0.0,
         }
     }
 }
@@ -205,11 +209,33 @@ pub fn studio_bands() -> Vec<Band> {
     ]
 }
 
+/// The default EQ bands ("Gentle", Broadcast's curve): Studio's shape at about half its
+/// gains. Studio's +6 dB low shelf booms on close-mic plosives, and its top feeds the
+/// de-esser.
+#[allow(clippy::approx_constant)]
+pub fn gentle_bands() -> Vec<Band> {
+    let b = |kind, hz, gain_db, q| Band {
+        kind: Some(kind),
+        hz,
+        gain_db,
+        q,
+    };
+    vec![
+        b(BandKind::LowShelf, 110.0, 2.0, 0.7071),
+        b(BandKind::Peak, 291.0, -1.5, 1.5),
+        b(BandKind::Peak, 3000.0, 1.5, 1.5),
+        b(BandKind::Peak, 7005.0, 2.0, 2.0),
+        b(BandKind::Peak, 12000.0, 1.5, 2.0),
+    ]
+}
+
 impl Default for Eq {
     fn default() -> Self {
+        // Off in the Default preset (Vitalik's blind test, Dec 13: no EQ or de-esser sounded
+        // most natural); turning it on starts from the Gentle curve.
         Eq {
-            on: true,
-            bands: studio_bands(),
+            on: false,
+            bands: gentle_bands(),
         }
     }
 }
@@ -217,8 +243,9 @@ impl Default for Eq {
 impl Default for Deess {
     fn default() -> Self {
         Deess {
-            on: true,
-            amount: 0.5,
+            on: false,
+            // Most cut 3 dB: at 0.5 (10 dB) every ordinary "s" took the full cut.
+            amount: 0.15,
         }
     }
 }
@@ -317,6 +344,7 @@ fn c(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 pub mod range {
     pub const GAIN_DB: (f32, f32) = (-20.0, 20.0);
     pub const STRENGTH: (f32, f32) = (0.0, 1.0);
+    pub const KEEP_LOUD: (f32, f32) = (0.0, 1.0);
     /// The high-pass snaps to the nearest of these (a tie goes down).
     pub const HPF_HZ: [f32; 5] = [60.0, 80.0, 100.0, 120.0, 150.0];
     pub const BAND_HZ: (f32, f32) = (20.0, 20000.0);
@@ -370,6 +398,7 @@ impl Settings {
         let d = Settings::default();
         self.gain_db = c(self.gain_db, GAIN_DB.0, GAIN_DB.1, d.gain_db);
         self.ns.strength = c(self.ns.strength, STRENGTH.0, STRENGTH.1, d.ns.strength);
+        self.ns.keep_loud = c(self.ns.keep_loud, KEEP_LOUD.0, KEEP_LOUD.1, d.ns.keep_loud);
         self.hpf.hz = if self.hpf.hz.is_finite() {
             let hz = self.hpf.hz;
             HPF_HZ.iter().copied().fold(HPF_HZ[0], |best, v| {

@@ -85,7 +85,7 @@ fn eq_bands_match_their_design() {
     }];
     assert!((gain_at(&s, 1000.0) - 6.0).abs() < 0.05);
     assert!(gain_at(&s, 100.0).abs() < 0.2);
-    // The Studio curve: the simulated chain equals the product of its bands' responses.
+    // The Default curve: the simulated chain equals the product of its bands' responses.
     let mut st = all_off();
     st.eq.on = true;
     let fs = 48000.0;
@@ -278,7 +278,11 @@ fn leveler_moves_only_on_unfrozen_speech() {
         l.run(&mut frame(1.0), 0.95, false);
     }
     assert!(l.gain_db < g1 - 8.0, "cut {}", l.gain_db);
-    assert!(l.gain_db > g1 - 9.2, "cut faster than 9 dB/s: {}", l.gain_db);
+    assert!(
+        l.gain_db > g1 - 9.2,
+        "cut faster than 9 dB/s: {}",
+        l.gain_db
+    );
     assert!(l.gain_db >= -12.0);
 }
 
@@ -300,7 +304,10 @@ fn leveler_holds_inside_its_dead_band() {
     for _ in 0..500 {
         l.run(&mut frame(b), 0.9, false);
     }
-    assert_eq!(l.gain_db, g, "moved inside the {LEVEL_DEADBAND_DB} dB dead band");
+    assert_eq!(
+        l.gain_db, g,
+        "moved inside the {LEVEL_DEADBAND_DB} dB dead band"
+    );
     // It rises 5 dB: outside the band, the gain follows. The meter creeps toward the new
     // level (2 s time constant), so the gain trails it by less than the band, never more.
     let c = a * 10f64.powf(5.0 / 20.0);
@@ -338,18 +345,30 @@ fn leveler_follows_a_target_change_after_warm() {
     for _ in 0..1000 {
         l.run(&mut frame(a), 0.9, false);
     }
-    assert!((l.gain_db - 9.0).abs() < 0.5, "3 dB change landed at {}", l.gain_db);
+    assert!(
+        (l.gain_db - 9.0).abs() < 0.5,
+        "3 dB change landed at {}",
+        l.gain_db
+    );
     l.target_db = -22.5;
     for _ in 0..1000 {
         l.run(&mut frame(a), 0.9, false);
     }
-    assert!((l.gain_db - 7.5).abs() < 0.5, "1.5 dB change landed at {}", l.gain_db);
+    assert!(
+        (l.gain_db - 7.5).abs() < 0.5,
+        "1.5 dB change landed at {}",
+        l.gain_db
+    );
     // A lower max boost is a limit change too: the gain settles under it.
     l.max_boost_db = 6.5;
     for _ in 0..1000 {
         l.run(&mut frame(a), 0.9, false);
     }
-    assert!((l.gain_db - 6.5).abs() < 0.5, "limit change landed at {}", l.gain_db);
+    assert!(
+        (l.gain_db - 6.5).abs() < 0.5,
+        "limit change landed at {}",
+        l.gain_db
+    );
 }
 
 #[test]
@@ -363,7 +382,11 @@ fn leveler_meter_starts_from_the_mean_not_one_frame() {
     for _ in 0..100 {
         l.run(&mut frame(10f64.powf(-27.0 / 20.0)), 0.9, false);
     }
-    assert!(l.gain_db.abs() < 0.5, "chased the first frame: {}", l.gain_db);
+    assert!(
+        l.gain_db.abs() < 0.5,
+        "chased the first frame: {}",
+        l.gain_db
+    );
 }
 
 #[test]
@@ -412,7 +435,10 @@ fn upward_never_lifts_non_speech_in_the_chain() {
         }
         y.extend_from_slice(&f);
     }
-    assert!(speechy < 3, "the probe called settled noise speech {speechy} times");
+    assert!(
+        speechy < 3,
+        "the probe called settled noise speech {speechy} times"
+    );
     assert!(most < 0.3, "upward lifted non-speech by {most:.2} dB");
     let g = db(rms(&y[48000..]) / rms(&x[48000..]));
     assert!(g.abs() < 0.3, "noise level moved {g:.2} dB");
@@ -441,8 +467,162 @@ fn upward_lifts_quiet_speech_in_the_chain() {
         most = most.max(st.upward_db);
         speechy += (st.vad >= 0.5) as usize;
     }
-    assert!(speechy > 50, "the probe called the quiet voice speech only {speechy} times");
-    assert!(most > 1.0, "upward never lifted quiet speech ({most:.2} dB)");
+    assert!(
+        speechy > 50,
+        "the probe called the quiet voice speech only {speechy} times"
+    );
+    assert!(
+        most > 1.0,
+        "upward never lifted quiet speech ({most:.2} dB)"
+    );
+}
+
+/// Deterministic white noise source: `amp` is the peak.
+fn white(seed: u32) -> impl FnMut(f32) -> f32 {
+    let mut seed = seed;
+    move |amp: f32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        amp * ((seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0)
+    }
+}
+
+/// Peak of white noise at `db` dBFS RMS.
+fn white_amp(db: f32) -> f32 {
+    10f32.powf(db / 20.0) * 3f32.sqrt()
+}
+
+/// Noise suppression alone on `engine`, with the loud-keep gate at `keep`.
+fn ns_only(engine: Engine, keep: f32) -> Settings {
+    let mut s = all_off();
+    s.ns.on = true;
+    s.ns.engine = engine;
+    s.ns.keep_loud = keep;
+    s
+}
+
+fn ns_delay(engine: Engine) -> usize {
+    let ns = match engine {
+        Engine::Rnnoise => hollow_voice::ns::RNN_DELAY,
+        _ => hollow_voice::ns::DPDF_DELAY,
+    };
+    ns + hollow_voice::dynamics::LIM_DELAY
+}
+
+/// Output level minus input level over `from..to` of the input, in dB.
+fn level_change(s: Settings, engine: Engine, x: &[f32], from: usize, to: usize) -> f64 {
+    let mut v = Voice::new(48000, s).unwrap();
+    let y = run(&mut v, x, 48000);
+    let d = ns_delay(engine);
+    db(rms(&y[from + d..to + d])) - db(rms(&x[from..to]))
+}
+
+#[test]
+fn keep_loud_gives_back_a_loud_burst_next_to_speech() {
+    // Speech, then a loud noise burst 0.2 s after it (a laugh's breath, which the engine
+    // cuts): the gate gives the original back, aligned (no comb filter: the level comes
+    // back toward the input's). The pause after it stays as suppressed as without the gate.
+    let fs = 48000usize;
+    let mut white = white(0x1234_5678);
+    let voice = speechish(fs * 4);
+    let a = (3.6 * fs as f64) as usize;
+    let blen = fs / 5;
+    let x: Vec<f32> = (0..fs * 7)
+        .map(|i| {
+            let v = if i < (3.4 * fs as f64) as usize {
+                voice[i]
+            } else {
+                0.0
+            };
+            let loud = (a..a + blen).contains(&i);
+            v + white(white_amp(if loud { -24.0 } else { -70.0 }))
+        })
+        .collect();
+    // DPDFNet removes this synthetic voice outright, so only RNNoise can show it here.
+    let engine = Engine::Rnnoise;
+    let out = |keep: f32| {
+        let s = || ns_only(engine, keep);
+        (
+            level_change(s(), engine, &x, a + fs / 50, a + blen),
+            level_change(s(), engine, &x, 5 * fs, 6 * fs),
+        )
+    };
+    let (a0, p0) = out(0.0);
+    let (a1, p1) = out(0.6);
+    assert!(
+        a0 < -6.0,
+        "{engine:?} must cut the burst for this test to mean anything: {a0:.1}"
+    );
+    // Share 0.6 of the original alone is -4.4 dB.
+    assert!(
+        a1 - a0 > 4.0 && a1 > -4.6,
+        "{engine:?}, burst next to speech: {a0:.1} -> {a1:.1} dB"
+    );
+    assert!(
+        (p1 - p0).abs() < 0.5,
+        "{engine:?}, pause after: {p0:.1} -> {p1:.1} dB"
+    );
+}
+
+/// A loud noise with no speech anywhere stays suppressed with the gate on. RNNoise's own
+/// probability reads the raw input and calls loud broadband noise speech (and RNNoise then
+/// keeps some of it), so the gate's speech is judged on the engine's output and needs a
+/// pitch.
+#[test]
+fn keep_loud_never_opens_on_loud_noise_alone() {
+    let fs = 48000usize;
+    let mut white = white(0x0bad_5eed);
+    // 3 s of a quiet room, then 1 s of loud noise.
+    let a = 3 * fs;
+    let x: Vec<f32> = (0..5 * fs)
+        .map(|i| {
+            white(white_amp(if (a..a + fs).contains(&i) {
+                -24.0
+            } else {
+                -70.0
+            }))
+        })
+        .collect();
+    for engine in [Engine::Rnnoise, Engine::Dpdfnet] {
+        let level = |keep: f32| level_change(ns_only(engine, keep), engine, &x, a + fs / 5, a + fs);
+        let (off, on) = (level(0.0), level(0.6));
+        assert!(off < -6.0, "{engine:?} must cut the noise: {off:.1}");
+        assert!(
+            (on - off).abs() < 1.0,
+            "{engine:?}, loud noise with no speech came back: {off:.1} -> {on:.1} dB"
+        );
+    }
+}
+
+/// At a strength under 1 the leaked noise and the gate's own share never read as speech:
+/// bursts with no speech (typing, a dog) stay suppressed however long they go on.
+#[test]
+fn keep_loud_noise_bursts_alone_never_open_the_gate() {
+    let fs = 48000usize;
+    let mut white = white(0x1357_9bdf);
+    // Quiet room 2 s, then 150 ms bursts every 300 ms for 6 s.
+    let a = 2 * fs;
+    let x: Vec<f32> = (0..9 * fs)
+        .map(|i| {
+            let on = i >= a && i < a + 6 * fs && ((i - a) % (fs * 3 / 10)) < fs * 15 / 100;
+            white(white_amp(if on { -24.0 } else { -70.0 }))
+        })
+        .collect();
+    for engine in [Engine::Dpdfnet, Engine::Rnnoise] {
+        let level = |keep: f32| {
+            let mut s = ns_only(engine, keep);
+            s.ns.strength = 0.7;
+            level_change(s, engine, &x, a + 4 * fs, a + 6 * fs)
+        };
+        let (off, on) = (level(0.0), level(0.6));
+        assert!(
+            off < -6.0,
+            "{engine:?} at strength 0.7 must cut the bursts: {off:.1}"
+        );
+        assert!(
+            (on - off).abs() < 1.0,
+            "{engine:?}, bursts 4-6 s into a run with no speech came back: {off:.1} -> {on:.1} dB"
+        );
+    }
 }
 
 /// A speech-like test signal: a glottal pulse train through two formant resonators,

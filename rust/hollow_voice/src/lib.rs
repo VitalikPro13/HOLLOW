@@ -368,6 +368,7 @@ impl Voice {
         self.s_engine = s.ns.engine;
         self.trim_target = from_db(s.gain_db);
         self.strength_target = s.ns.strength;
+        self.ns.keep_loud = s.ns.keep_loud;
         let k = Bank::design(s);
         if first {
             self.banks[self.cur].k = k;

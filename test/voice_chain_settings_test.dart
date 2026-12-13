@@ -6,25 +6,25 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
-/// The seam-1 defaults, with the EQ and de-esser values taken from today's
-/// chain (the capture processor's SetupFilters), as v2-core's Rust defaults.
+/// The seam-1 defaults, as Rust's: the EQ (Gentle bands) and de-esser off
+/// (Vitalik's blind test, Dec 13), the loud keep off.
 const _seamDefaults = {
   'v': 1,
   'preset': 'default',
   'gain_db': 0.0,
-  'ns': {'on': true, 'engine': 'auto', 'strength': 1.0},
+  'ns': {'on': true, 'engine': 'auto', 'strength': 1.0, 'keep_loud': 0.0},
   'hpf': {'on': true, 'hz': 80},
   'eq': {
-    'on': true,
+    'on': false,
     'bands': [
-      {'kind': 'low_shelf', 'hz': 110.0, 'gain_db': 6.0, 'q': 0.7071},
-      {'kind': 'peak', 'hz': 291.0, 'gain_db': -3.0, 'q': 1.5},
-      {'kind': 'peak', 'hz': 3000.0, 'gain_db': 2.0, 'q': 1.5},
-      {'kind': 'peak', 'hz': 7005.0, 'gain_db': 3.5, 'q': 2.0},
+      {'kind': 'low_shelf', 'hz': 110.0, 'gain_db': 2.0, 'q': 0.7071},
+      {'kind': 'peak', 'hz': 291.0, 'gain_db': -1.5, 'q': 1.5},
+      {'kind': 'peak', 'hz': 3000.0, 'gain_db': 1.5, 'q': 1.5},
+      {'kind': 'peak', 'hz': 7005.0, 'gain_db': 2.0, 'q': 2.0},
       {'kind': 'peak', 'hz': 12000.0, 'gain_db': 1.5, 'q': 2.0},
     ],
   },
-  'deess': {'on': true, 'amount': 0.5},
+  'deess': {'on': false, 'amount': 0.15},
   'leveler': {
     'on': true,
     'target_db': -18.0,
@@ -161,7 +161,7 @@ void main() {
     test('every number is clamped to its range', () {
       final s = _parse({
         'gain_db': 99,
-        'ns': {'strength': -2},
+        'ns': {'strength': -2, 'keep_loud': 5},
         'hpf': {'hz': 10000},
         'eq': {
           'bands': [
@@ -194,6 +194,10 @@ void main() {
       });
       expect(s.gainDb, 20);
       expect(s.ns.strength, 0);
+      expect(s.ns.keepLoud, 1);
+      expect(_parse({'ns': {'keep_loud': -1}}).ns.keepLoud, 0);
+      expect(
+          const NsSettings().copyWith(keepLoud: 7).keepLoud, 1, reason: 'copyWith clamps');
       expect(s.hpf.hz, 150);
       expect(s.eq.bands.single.hz, 20);
       expect(s.eq.bands.single.gainDb, 12);
@@ -266,12 +270,27 @@ void main() {
       }
     });
 
-    test('Natural keeps only noise suppression, the high-pass and the limiter',
-        () {
+    test('Natural is Default without the upward compressor', () {
       const n = VoiceChainSettings.natural;
-      expect(n.ns.on && n.hpf.on && n.limiter.on, isTrue);
-      expect(n.eq.on || n.deess.on || n.leveler.on || n.upward.on || n.comp.on,
+      expect(
+          n.ns.on && n.hpf.on && n.leveler.on && n.comp.on && n.limiter.on,
+          isTrue);
+      expect(n.eq.on || n.deess.on || n.upward.on || n.ns.keepsLaughter,
           isFalse);
+      expect(
+          n.sameStages(VoiceChainSettings.defaults
+              .copyWith(upward: const UpwardSettings(on: false))),
+          isTrue);
+    });
+
+    test('Default runs no EQ or de-esser; Broadcast runs Gentle and 0.15', () {
+      const d = VoiceChainSettings.defaults;
+      expect(d.eq.on || d.deess.on || d.ns.keepsLaughter, isFalse);
+      const b = VoiceChainSettings.broadcast;
+      expect(b.eq.on && b.deess.on, isTrue);
+      expect(b.eq.curve, EqCurve.gentle);
+      expect(b.deess.amount, 0.15);
+      expect(b.ns.keepLoud, 0);
     });
 
     test('Broadcast compresses more than Default', () {
@@ -297,13 +316,26 @@ void main() {
       expect(s.preset, VoicePreset.natural);
     });
 
-    test('enhancement off then automatic level off is Natural', () {
-      final s = VoiceChainSettings.defaults
-          .withEnhancement(false)
-          .edit((s) => s.copyWith(leveler: s.leveler.copyWith(on: false)));
-      expect(s.preset, VoicePreset.natural);
+    test('enhancement off then on is Default again', () {
+      final s = VoiceChainSettings.defaults.withEnhancement(false);
+      expect(s.preset, VoicePreset.custom);
       expect(s.enhancementOn, isFalse);
-      expect(s.withEnhancement(true).enhancementOn, isTrue);
+      expect(s.upward.on || s.comp.on, isFalse);
+      final back = s.withEnhancement(true);
+      expect(back.enhancementOn, isTrue);
+      expect(back.preset, VoicePreset.defaults);
+    });
+
+    test('the laughter switch makes it Custom, off names it again', () {
+      const d = VoiceChainSettings.defaults;
+      final on = d.edit((s) =>
+          s.copyWith(ns: s.ns.copyWith(keepLoud: kKeepLaughterAmount)));
+      expect(on.preset, VoicePreset.custom);
+      expect(on.ns.keepsLaughter, isTrue);
+      expect(jsonDecode(on.toNativeJson())['ns']['keep_loud'],
+          kKeepLaughterAmount);
+      final off = on.edit((s) => s.copyWith(ns: s.ns.copyWith(keepLoud: 0)));
+      expect(off.preset, VoicePreset.defaults);
     });
 
     test('EQ curves are named by their bands', () {
@@ -312,9 +344,10 @@ void main() {
         expect(EqSettings(bands: c.bands).curve, c);
       }
       final moved = VoiceChainSettings.defaults.eq.bands.toList()
-        ..[1] = kStudioEqBands[1].copyWith(gainDb: -2);
+        ..[1] = kGentleEqBands[1].copyWith(gainDb: -2);
       expect(EqSettings(bands: moved).curve, EqCurve.custom);
-      expect(VoiceChainSettings.defaults.eq.curve, EqCurve.studio);
+      expect(VoiceChainSettings.defaults.eq.curve, EqCurve.gentle);
+      expect(const EqSettings(bands: kStudioEqBands).curve, EqCurve.studio);
     });
   });
 
@@ -408,7 +441,8 @@ void main() {
         expect(s.ns.on, ns);
         expect(s.ns.engine, NsEngine.auto, reason: 'every engine is Automatic');
         expect(s.enhancementOn, enh);
-        expect(s.eq.on && s.deess.on && s.upward.on && s.comp.on, enh);
+        expect(s.upward.on && s.comp.on, enh);
+        expect(s.eq.on || s.deess.on, isFalse, reason: 'as Default');
         expect(s.leveler.on, lev);
         expect(s.gainDb, closeTo(gain, 1e-3));
         expect(s.hpf.on && s.limiter.on, isTrue);
@@ -416,9 +450,11 @@ void main() {
       });
     }
 
-    test('enhancement and automatic level off is Natural', () {
-      expect(migrateLegacyVoiceSettings(voiceEnhance: 'false').preset,
-          VoicePreset.natural);
+    test('enhancement and automatic level off keep only the cleanup stages',
+        () {
+      final s = migrateLegacyVoiceSettings(voiceEnhance: 'false');
+      expect(s.preset, VoicePreset.custom);
+      expect(s.leveler.on || s.comp.on || s.upward.on, isFalse);
       expect(migrateLegacyVoiceSettings().preset, VoicePreset.defaults);
     });
   });
