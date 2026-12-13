@@ -1,5 +1,11 @@
 [
   {
+    "id": "2026-12-13-v0151",
+    "date": "December 13, 2026",
+    "title": "v0.15.1 - New Voice Chain, Screen Share Fixes & Sticker Settings",
+    "body": "Quick patch and my long-awaited voice chain upgrade/expansion for audio calls. Windows got the biggest upgrade in terms of it now recording at 16 kHz rather than its default 8 kHz, so the quality should be better. Head to Settings > Audio & video > Advanced, there is a big editor for the entire voice processing that you can customize however you want. Also, the default Noise Cancellation is now DPDFNet with our custom Rust port that makes it much more optimized for all devices. I'll still look into optimizing the latency too (and hope that it will be possible). Changelog is present and iOS is finally on the way too. Thanks!"
+  },
+  {
     "id": "2026-12-10-v0150",
     "date": "December 10, 2026",
     "title": "v0.15 - Faster History, Input Threshold & Middle-Button Scrolling",

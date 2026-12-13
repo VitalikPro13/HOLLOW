@@ -2,11 +2,12 @@
 
 Our reviews (see [How we review](../../../../SECURITY.md#how-we-review)) sometimes find a security flaw in code that no release has carried yet. It is fixed before the release and gets a line in that release's review record, under an id such as `R-0.15.1-03`, which names the release it would have shipped in and then counts up.
 
-These are not advisories. No released version had these flaws, so nobody was exposed and nobody needs to update for them. Advisories cover flaws in a version someone could install. They have HOL-SEC numbers and are listed in the [Internal Security Review](../SECURITY_AUDIT_2026_10.pdf), and [SECURITY.md](../../../../SECURITY.md) explains how the two lists differ.
+These are not advisories. No released version had these flaws, so nobody was exposed and nobody needs to update for them. Advisories cover flaws in a version someone could install. They have HOL-SEC numbers and are listed in the [Internal Security Review](../INTERNAL_SECURITY_REVIEW.pdf), and [SECURITY.md](../../../../SECURITY.md) explains how the two lists differ.
 
 | Release | Released | Caught before release |
 |---------|----------|-----------------------|
-| [0.15.1](0.15.1.md) | not yet | 0 |
+| [0.15.2](0.15.2.md) | not yet | 0 |
+| [0.15.1](0.15.1.md) | December 13, 2026 | 0 |
 | [0.15.0](0.15.0.md) | December 10, 2026 | 2 |
 | [0.12.1](0.12.1.md) | October 16, 2026 | 5 |
 | [0.12.0](0.12.0.md) | October 5, 2026 | 19 |

@@ -88,7 +88,7 @@ The relay is written in C++ on uWebSockets. It handles TLS 1.3 itself, with no r
 - [Privacy Policy](legal/PRIVACY_POLICY.md): what data exists, where, and what we can access (nothing)
 - [Terms of Use](legal/TERMS_OF_USE.md): plain-language terms
 - [Relay Documentation](relay-uws/README.md): relay architecture, benchmarks, deployment
-- [Internal Security Review](reports/shipped/security/INTERNAL_SECURITY_REVIEW.pdf): advisories for released versions, as of 0.15.0, revised Dec 12, 2026 (PDF). What the reviews caught before a release is in the [review records](reports/shipped/security/reviews/README.md)
+- [Internal Security Review](reports/shipped/security/INTERNAL_SECURITY_REVIEW.pdf): advisories for released versions, as of 0.15.1, revised Dec 13, 2026 (PDF). What the reviews caught before a release is in the [review records](reports/shipped/security/reviews/README.md)
 - [Legality Research](legal/legality.md): age verification, illegal-content/CSAM liability, encryption regulations, legal precedents (US/UK/EU)
 - [Transparency Report](legal/transparency_report.md): legal requests received and data disclosure
 

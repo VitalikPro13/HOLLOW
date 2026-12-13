@@ -1,14 +1,14 @@
 # Hollow Internal Security Review
 
 **Internal security review**\
-**Hollow version: 0.15.0**\
-**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4), December 10 (0.15.0) and December 12, 2026 (advisories only)**\
-**Scope: the 0.15.0 release, tag `v0.15.0-beta`**\
-**Review period: 2026-09-26 to 2026-12-10**\
+**Hollow version: 0.15.1**\
+**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4), December 10 (0.15.0), December 12 (advisories only) and December 13, 2026 (0.15.1)**\
+**Scope: the 0.15.1 release, tag `v0.15.1-beta`**\
+**Review period: 2026-09-26 to 2026-12-13**\
 **Author: Vitalii Rovinskyi**\
 *This report was generated with the assistance of Claude (AI), and the review it describes was carried out with Claude agents directed by the author. Every decision on what Hollow must allow, every severity and every conclusion is the author's. This is not an audit by an independent firm.*
 
-*Revision note: this edition was revised for 0.15.0 on December 10, 2026. It describes Hollow at the 0.15.0 release. The 37 advisories published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 310. A number whose fix has not shipped is marked reserved until the release that carries it, and none is reserved at this edition. The 0.14.4 edition of December 5, 2026 stays in the repository's history (commit 87111789), and so does the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
+*Revision note: this edition was revised for 0.15.1 on December 13, 2026. It describes Hollow at the 0.15.1 release. The three advisories fixed in 0.15.1, the 37 published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 310. A number whose fix has not shipped is marked reserved until the release that carries it, and none is reserved at this edition. The 0.15.0 edition of December 10, 2026, revised on December 12 to list advisories only, stays in the repository's history (commit a525eab2), and so do the 0.14.4 edition of December 5, 2026 (commit 87111789) and the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
 
 ---
 
@@ -21,18 +21,19 @@ Hollow is a distributed, end-to-end encrypted chat and voice application: Rust c
 (`relay-uws`) that members or Hollow run. This review covered the Rust core, the relay and
 its host, the parts of the Flutter app that make security decisions or handle untrusted
 input, the push path, the release and update signing, the macOS app bundle and the
-self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-10, across the
+self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-13, across the
 releases 0.12.0 (2026-10-05), 0.12.1 (2026-10-16), 0.12.2 (2026-10-20), the 0.13 wave
 (2026-10-22 to 2026-10-24, released as 0.13.0 on 2026-10-30), the 0.14 work
 (2026-10-31 to 2026-11-15) and the patch releases 0.14.1 (2026-11-19), 0.14.2
 (2026-11-21), 0.14.3 (2026-11-24) and 0.14.4 (2026-12-05), and the 0.15 work (2026-11-20 to
-2026-12-10), released as 0.15.0 on 2026-12-10.
+2026-12-10), released as 0.15.0 on 2026-12-10, and 0.15.1 (2026-12-11 to 2026-12-13),
+released on 2026-12-13.
 
 ### Headline numbers
 
-This edition reports 270 advisories, numbered between HOL-SEC-001 and HOL-SEC-310. Each
+This edition reports 273 advisories, numbered between HOL-SEC-001 and HOL-SEC-310. Each
 one was in a version of Hollow that people could install, or in the official relay while
-it ran the flawed code. The numbers 166 to 169 were never used, 290 to 299 are not used
+it ran the flawed code. The numbers 166 to 169 were never used, 293 to 299 are not used
 yet, and 26 numbers went to flaws the reviews caught before a release (see section 3.10).
 Every advisory reported here is fixed. What a fix did not remove is recorded as a residual
 in the finding and, where it is a decision, in the accepted-risk register (section 6).
@@ -47,9 +48,9 @@ so the tables below leave them out, and the review records in
 | Critical | 8 |
 | High | 33 |
 | Medium | 105 |
-| Low | 120 |
+| Low | 123 |
 | Info | 4 |
-| Total | 270 |
+| Total | 273 |
 
 Every advisory also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -66,9 +67,9 @@ break of confidentiality:
 | Critical | 7 | 1 | 0 | 0 | 8 |
 | High | 27 | 6 | 0 | 0 | 33 |
 | Medium | 55 | 35 | 14 | 1 | 105 |
-| Low | 66 | 36 | 17 | 1 | 120 |
+| Low | 68 | 37 | 17 | 1 | 123 |
 | Info | 2 | 0 | 2 | 0 | 4 |
-| Total | 157 | 78 | 33 | 2 | 270 |
+| Total | 159 | 79 | 33 | 2 | 273 |
 
 Where the fixes shipped:
 
@@ -83,7 +84,8 @@ Where the fixes shipped:
 | 0.14.3 (with relay 0.14.3; one relay setup fix on `main` ahead of it) | 30 | 0 | 0 | 9 | 20 | 1 |
 | 0.14.4 | 16 | 0 | 0 | 6 | 10 | 0 |
 | 0.15.0 (with relay 0.15.0; HOL-SEC-256 and 257 went with features 0.14.4 removed) | 37 | 0 | 0 | 13 | 23 | 1 |
-| Total | 270 | 8 | 33 | 105 | 120 | 4 |
+| 0.15.1 | 3 | 0 | 0 | 0 | 3 | 0 |
+| Total | 273 | 8 | 33 | 105 | 123 | 4 |
 
 ### Verdict
 
@@ -158,7 +160,14 @@ make the thief's line the pick (HOL-SEC-288). The metadata strip sent photos and
 under a name it did not list with all their metadata (HOL-SEC-283), and kept JPEG blocks
 of a kind it did not know, a damaged Exif block among them (HOL-SEC-289).
 
-We believe Hollow 0.15.0 keeps the promises in `audit/claims.md` as far as
+0.15.1 adds three advisories, all Low; two are class C and one class A. In a DM call,
+every screen-share leg after the first ran on DTLS-SRTP alone, without SFrame
+(HOL-SEC-290). On macOS the debug log took libwebrtc's INFO lines, each call's ICE
+password among them (HOL-SEC-292). During an owner's recovery, a member that had written
+nothing in a server stopped counting itself until an unrelated rebuild, which fails
+closed (HOL-SEC-291).
+
+We believe Hollow 0.15.1 keeps the promises in `audit/claims.md` as far as
 tests can show, with the residuals listed per finding and in section 6. This belief rests
 on an internal review, and the limits below are real.
 
@@ -181,6 +190,18 @@ on an internal review, and the limits below are real.
 - **The authorisation matrix is agent-built.** Its citations were checked mechanically
   (1,737 citations, none wrong) and the open rows and a sample of fixed rows were re-read
   by hand; the other rows are agent-verified, and the matrix says so.
+
+### What changed since the 0.15.0 edition
+
+- **Three new advisories**, HOL-SEC-290 to 292, all Low and all fixed in 0.15.1. A
+  hostile review of the screen-share work found HOL-SEC-290, a multi-node harness test
+  HOL-SEC-291, and the iPhone screen-share work HOL-SEC-292. They sit in sections 4 and
+  5, and the totals above count them. HOL-SEC-293 to 299 are not used yet, and the
+  0.15.1 review record lists no catch.
+- **Accepted risks.** AR-22 is narrowed: since 0.15.1 Android releases are signed with
+  APK signature scheme v3 only, by a password-protected release key that rotates from
+  the old certificate. The rest of the register, the claims and the code-maturity
+  ratings are as at 0.15.0 (sections 6 and 7).
 
 ### What changed since the 0.14.4 edition
 
@@ -278,10 +299,13 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 270 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 273 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
+| HOL-SEC-292 | The macOS native log sink forwarded libwebrtc INFO lines, ICE passwords among them, into the debug log | Low | macOS, 0.11.1 to 0.15.0 | 0.15.1 |
+| HOL-SEC-291 | Our own floor mark read as Missing when we authored nothing in the server, so the member stepped out of its own fold | Low | 0.14.0 to 0.15.0 | 0.15.1 |
+| HOL-SEC-290 | In a DM call, every screen-share leg after the first ran without SFrame | Low | every release through 0.15.0 | 0.15.1 |
 | HOL-SEC-310 | A HEIF image sequence's item list was freed and its Exif left behind | Info | 0.12.0 through 0.14.4 | 0.15.0 |
 | HOL-SEC-300 | A message id named no author, so a member could take a post's place | Medium | every release through 0.14.4 | 0.15.0 |
 | HOL-SEC-289 | A JPEG kept any block of a kind it did not know, a damaged Exif block included | Low | 0.12.0 through 0.14.4 | 0.15.0 |
@@ -677,6 +701,8 @@ group authentication is mistaken for authority over the object a message names.
   round for every track of the history sync work and the rest of the release, a review of
   every part of server state a member can grow, and further reviews of the owner's restore
   and the metadata strip.
+- **0.15.1** (2026-12-11 to 2026-12-13): a hostile review and one fix round for every
+  track, the full suites, and a Windows fleet run of the DM screen-share fix.
 
 ### 3.4 Severity
 
@@ -792,8 +818,9 @@ blocks, so the numbers after 206 were not filed in order. From 2026-11-25 one sh
 counter hands out the lowest free number, so new findings fill the free numbers first.
 The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 took 279 to
 289, and 0.15.0 also ships 310 and every number reserved at 0.14.4 (209, 210, 240 to 243,
-245 to 247, 250 to 266 and 300), so no number is reserved at this edition. HOL-SEC-290 to
-299 are listed as not used yet. A number taken by a finding
+245 to 247, 250 to 266 and 300). Those of 0.15.1 took 290 to 292, all three flaws in
+released code, so no number is reserved at this edition. HOL-SEC-293 to 299 are listed as
+not used yet. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
@@ -817,7 +844,7 @@ GHSA-rp8v-8rcw-gj6x, GHSA-3jhj-9w4q-rqjw) and two await CVE numbers. The eight C
 findings of this review are covered by seven draft advisories (HOL-SEC-001 and 006 share
 one). 0.13.0 shipped the fixes on 2026-10-30; the advisories publish once their CVE numbers
 are assigned. 0.14 ships the fixes for HOL-SEC-187 to 206, and their advisories publish
-with it. For the findings fixed in 0.14.1 to 0.15.0, this report and their finding files
+with it. For the findings fixed in 0.14.1 to 0.15.1, this report and their finding files
 serve as the advisories, and the same holds for later patch releases. The `image-webp` panic behind HOL-SEC-173 was
 reported upstream independently (image-rs/image-webp#182) and a fix waits in an open pull
 request; Hollow keeps decoding inside its panic guard until a fixed release ships. An external audit is planned, and
@@ -1124,7 +1151,10 @@ the client release.
 | HOL-SEC-287 | Caught before release (review record R-0.15.0-02) | | | Not an advisory | |
 | HOL-SEC-288 | A witness count flood keeps the honest restore point out of the check, and the thief's line becomes the pick | Medium | C | Fixed | 0.15.0 (ff8cdda2, c18351a1, 032e5750) |
 | HOL-SEC-289 | A JPEG kept any block of a kind it did not know, a damaged Exif block included | Low | P | Fixed | 0.15.0 (e3deace0) |
-| HOL-SEC-290 to 299 | Not used yet | | | | |
+| HOL-SEC-290 | In a DM call, every screen-share leg after the first ran without SFrame | Low | C | Fixed | 0.15.1 (4e89f078, 1dc2bc97, 75eb49d1) |
+| HOL-SEC-291 | Our own floor mark read as Missing when we authored nothing in the server, so the member stepped out of its own fold | Low | A | Fixed | 0.15.1 (5f9efa36) |
+| HOL-SEC-292 | The macOS native log sink forwarded libwebrtc INFO lines, ICE passwords among them, into the debug log | Low | C | Fixed | 0.15.1 (8e5dcdf7, 85b32394) |
+| HOL-SEC-293 to 299 | Not used yet | | | | |
 | HOL-SEC-300 | A message id named no author, so a member could take a post's place | Medium | C | Fixed | 0.15.0 (8891c359, 2c8dffd6) |
 | HOL-SEC-301 | A WebP of many EXIF chunks made the metadata strip run for hours | Low | A | Fixed | 0.14.3 (d2cd7ae4) |
 | HOL-SEC-302 | The metadata strip held about 24 bytes for every sample of a GPS track | Low | A | Fixed | 0.14.3 (d2cd7ae4, 73f9d9e0) |
@@ -4511,6 +4541,48 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `media_strip::hol289::a_damaged_exif_or_comment_marker_never_keeps_its_block` (every value of the marker bytes), `a_reserved_or_extension_marker_refuses_the_picture`, `a_well_formed_picture_keeps_every_block_a_decoder_reads`, `a_block_unlike_its_own_fields_refuses_the_picture`, `a_picture_start_inside_a_picture_refuses_it`, `a_damaged_length_never_lets_a_kept_block_carry_metadata`, `kept_blocks_leave_as_their_fields_define`, `a_later_picture_with_a_damaged_comment_marker_keeps_no_metadata`, `a_damaged_first_marker_is_still_a_jpeg_under_any_name`, `a_picture_without_its_end_keeps_no_trailer`, `a_frame_without_its_end_keeps_the_frames_after_it`, `a_jpeg_inside_a_tiff_with_a_damaged_marker_is_refused`, `strip_answers_as_0_14_did`.
 
+### HOL-SEC-290: In a DM call, every screen-share leg after the first ran without SFrame
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.1 (4e89f078, 1dc2bc97, 75eb49d1). **Affected:** every release through 0.15.0.
+
+**Impact.** A re-watched, restarted or rebuilt screen share in a DM call kept only DTLS-SRTP, without the SFrame layer every media path promises. Its fingerprints ride Olm, so the relay and TURN still saw only ciphertext. No attacker was needed; it happened by itself.
+
+**Description.** A DM call carries each screen share on its own leg. Its SFrame cryptors were named per peer, enabling one did nothing when a cryptor of that name existed, and nothing dropped them when a leg closed. So only the first leg of each kind in a call was sealed: a re-watch, a share stopped and started or a re-offer at a new size ran unsealed. A media rebuild disposed every share cryptor, so a live share ran unsealed after it too. Both ends did the same, so no picture froze and nobody noticed.
+
+**Fix.** Share legs have their own cryptor service, tied to the call and untouched by a media rebuild, and each leg has its own cryptor name, dropped when the leg closes. Only senders and receivers that carry a track get a cryptor, since native crashes on a trackless one, which Windows lists beside the screen's. Voice room share legs use the same filter. A share offer's session name says what its leg seals, the viewer opens exactly that, and its answer names the offer it answers. Beside a 0.15.0 peer, which seals only its first leg of each kind, each leg is sealed at both ends or at neither, and a media rebuild beside one offers and watches its shares again, sealed afresh. A leg that cannot be sealed or opened is never offered or answered.
+
+**Residual.** Beside a 0.15.0 peer, a second leg built before the first leg's answer arrives can freeze until it is watched again. It is never sent in the clear.
+
+**Test.** `test/dm_share_sframe_rewatch_test.dart` (RED before the fix), `test/dm_share_sframe_test.dart`, `test/share_sframe_test.dart`, `test/vc_share_stop_keeps_watch_test.dart`, unit `scrub_keeps_a_share_offers_session_name`, Windows fleet `dmsf_share_rewatch`.
+
+### HOL-SEC-291: Our own floor mark read as Missing when we authored nothing in the server, so the member stepped out of its own fold
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** A. **Fixed in:** 0.15.1 (5f9efa36). **Affected:** 0.14.0 to 0.15.0.
+
+**Impact.** During an owner recovery hold, a member that had never written an op in the server stopped counting itself until an unrelated rebuild, and handed out no key or link meanwhile. It fails closed, and nobody gains anything.
+
+**Description.** When an owner's recovery drops the only device that wrote a server's checkpoint, each member writes a floor mark and holds every seat until the recovery ends. A member minted its own mark and folded it at once. The authority view is rebuilt from the authority set, so a member with no op of its own in the server had no view entry, and its own mark read as Missing. The member's fold stepped back and no longer counted the member. A fold that took checkpoint rosters it did not hold dropped the entry again mid-fold.
+
+**Fix.** `own_floor_mark` fills our own view entry before it creates the mark, as `author_checked` does for our other ops, and the round end, the mark after a restart and the trigger path all use it. A fold that takes new checkpoint rosters refills the judged authors after its view refresh.
+
+**Residual.** None known.
+
+**Test.** `our_own_floor_mark_counts_when_our_view_held_no_entry_of_ours`, `our_own_mark_after_a_restart_counts_when_our_view_held_no_entry_of_ours`, `our_own_floor_mark_counts_in_a_fold_that_takes_new_checkpoint_rosters`, `our_own_mark_at_a_trigger_without_a_round_counts_when_our_view_held_no_entry_of_ours`; harness `sec234b_a_kept_member_and_its_newcomer_get_the_key_during_the_hold`.
+
+### HOL-SEC-292: The macOS native log sink forwarded libwebrtc INFO lines, ICE passwords among them, into the debug log
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.1 (8e5dcdf7, 85b32394). **Affected:** macOS, 0.11.1 to 0.15.0.
+
+**Impact.** On macOS the ICE password of each call leg reached the local debug log, which a person may send to support, and only a substring filter kept SFrame key lines off the disk. An ICE password is useless once its call ends.
+
+**Description.** Hollow forwards libwebrtc's own log lines into `hollow_debug.log` at warning level. The darwin plugin started its log sink before setting its severity, and the engine fixes a sink's severity at start, so on macOS every INFO line was forwarded whatever the app asked for. Those lines include each leg's ICE password and every SFrame key derivation. The filter added for HOL-SEC-142 in 0.12.0 dropped the key lines; in 0.11.1, before it, they reached the log on macOS too.
+
+**Fix.** The darwin sink takes its severity before it starts and restarts on a change, and the plugin's initialize call no longer replaces the asked severity with its default of "none". The filter also drops ICE passwords and libsrtp key and salt dumps, so a run widened by hand keeps them off the disk.
+
+**Residual.** On a run widened by hand, the substring filter is still what keeps key lines off the disk.
+
+**Test.** `run_native_tests.sh log-sink-severity-darwin` (the real method bodies against the WebRTC pod), `test/webrtc_native_log_test.dart`.
+
 ### HOL-SEC-300: A message id named no author, so a member could take a post's place
 
 **Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.15.0 (8891c359, 2c8dffd6). **Affected:** every release through 0.14.4.
@@ -4670,9 +4742,9 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 ### 6.1 Accepted risks
 
 What Hollow knowingly does not defend against, with the reason and a review date, is kept
-in `audit/accepted_risks.md`. Its rows at the 0.15.0 release follow, then the entries closed since they were first
+in `audit/accepted_risks.md`. Its rows at the 0.15.1 release follow, then the entries closed since they were first
 accepted. Since 0.14.4, AR-41 is resolved, and the relay no longer leaves AR-38's window open to a removed device
-(HOL-SEC-210). The other rows are as at 0.14.
+(HOL-SEC-210). 0.15.1 narrowed AR-22 with a new Android release key. The other rows are as at 0.14.
 
 #### AR-01
 
@@ -4836,13 +4908,13 @@ accepted. Since 0.14.4, AR-41 is resolved, and the relay no longer leaves AR-38'
 
 #### AR-22
 
-**Risk.** Every Android release is signed with a debug-named certificate from a keystore generated on the release machine, under the Android default password, so possession of that one file is the whole signing key (phase E+F distribution C-DIST-03).
+**Risk.** Up to 0.15.0 every Android release was signed with a debug-named certificate (b18fce37) under the Android default password, so possession of that one file was the whole signing key (phase E+F distribution C-DIST-03). Since 0.15.1 releases are signed APK v3 only by a password-protected release key with a signed rotation lineage from that certificate (old signer: installed data and permission capabilities only). The old file keeps power only over Android 7 to 8.1 installs, which get no further updates, and on Android 9 to 12 an app it signs can be granted Hollow's receiver-guard signature permission.
 
-**Decision.** Accepted (2026-10-04)
+**Decision.** Narrowed (2026-12-11)
 
-**Reason.** The key was generated by the SDK on the release machine, is never in the repo, and has two backup copies, one on an offline disk and one on the second workstation; nobody can sign an update that installs over Hollow without the file. Changing the key breaks every upgrade unless done through APK signature scheme v3 key rotation.
+**Reason.** Every supported install (Android 9+) accepts only the release key after its first rotated update; rollback is off. The old key file is off the build machine and kept only in two backups (an offline disk and the second workstation); the release key and lineage have the same two backups, and its password is kept apart from every copy. Release APKs are checked against the committed pins by `scripts/android_signing.ps1` and signed only in Vitalii's own terminal.
 
-**Next review.** Before a Play Store or F-Droid listing, or at the next key rotation.
+**Next review.** Before a Play Store listing, or at the next key rotation.
 
 #### AR-23
 
@@ -5035,7 +5107,7 @@ These risks were accepted at first and fixed since. They stay in the register fo
 
 ### 6.2 Open items
 
-These are known and not fixed at the 0.15.0 release. None is a finding. Each is a hardening
+These are known and not fixed at the 0.15.1 release. None is a finding. Each is a hardening
 step, or a residual already stated in a finding or an accepted risk.
 
 - **Media.** Forwarding voice along a large channel's gossip tree ships off, so a voice
@@ -5096,6 +5168,9 @@ step, or a residual already stated in a finding or an accepted risk.
   metadata in audio outside ISO movies, MPEG-TS and AVCHD, WMV, FLV, JPEG 2000 and photos
   inside an SVG (HOL-SEC-283), and a movie whose place box name or location key is itself
   damaged keeps the place (HOL-SEC-287).
+- **From 0.15.1.** Beside a 0.15.0 peer, a DM share leg built before the first leg's
+  answer arrives can freeze until it is watched again; it is never sent in the clear
+  (HOL-SEC-290).
 - **Assurance.** An external audit, a formal model of at least one protocol, and property
   tests for the Dart link parsers.
 
@@ -5145,7 +5220,8 @@ arithmetic across the code.
 
 **Auditing and logging: Satisfactory, kept.** One logging macro (`hollow_log!`) and a rule
 that log lines carry no names, codes, keys or message content (claim C-37, HOL-SEC-160),
-with key lines dropped from libwebrtc's logs (HOL-SEC-142). The relay writes nothing about
+with key lines dropped from libwebrtc's logs (HOL-SEC-142) and, since 0.15.1, the macOS
+sink held to the warning level like the others (HOL-SEC-292). The relay writes nothing about
 clients to disk (HOL-SEC-075) and a wipe leaves no log trace (HOL-SEC-156). Refusals are
 logged where a test can see them. The 0.14 code follows the same rule: the macOS keychain
 move logs one status line per item and never key bytes, and the relay's denylist counts
@@ -5863,6 +5939,17 @@ changed behaviour.
 | Message ids | Who a message id names | HOL-SEC-300 | R-CH-22, R-CH-26, R-AR-08 |
 | Metadata strip | Unlisted names, damaged sound movies, unknown JPEG blocks, HEIF image sequences | HOL-SEC-283, 287, 289, 310 | R-AR-11, R-RB-04 |
 
+#### 0.15.1 (2026-12-11 to 2026-12-13)
+
+Each track went through a hostile code review and one fix round, its targeted tests and
+the full suites, and a fleet run where it changed behaviour.
+
+| Work | Examined | Found | Source |
+|---|---|---|---|
+| DM call screen shares | Which share legs of a DM call carry SFrame, and what a media rebuild leaves | HOL-SEC-290 | R-ME-01 |
+| Owner recovery holds | A member's own floor mark when it wrote nothing in the server | HOL-SEC-291 | R-CR-14 |
+| iPhone screen shares | What the darwin log sink forwards | HOL-SEC-292 | R-ME-16 |
+
 #### Exit criteria against the record
 
 | Criterion (PLAN section 6) | State in the record |
@@ -5935,7 +6022,9 @@ changed behaviour.
 | 2026-11-25 to 2026-12-05 | 0.14.4 | HOL-SEC-233 to 239, 270 to 278; released 2026-12-05 |
 | 2026-12-04 | The 0.14.4 edition | the 0.14.4 findings added |
 | 2026-11-20 to 2026-12-10 | 0.15.0 | HOL-SEC-209, 210, 240 to 243, 245 to 247, 250 to 266, 279 to 289, 300, 310; released 2026-12-10 |
-| 2026-12-10 | This edition | the 0.15.0 findings added; no number reserved |
+| 2026-12-10 | The 0.15.0 edition | the 0.15.0 findings added; no number reserved; advisories only from 2026-12-12 |
+| 2026-12-11 to 2026-12-13 | 0.15.1 | HOL-SEC-290 to 292; released 2026-12-13 |
+| 2026-12-13 | This edition | the 0.15.1 findings added |
 
 ### Appendix B: Whitepaper claims check
 
