@@ -273,6 +273,14 @@ repeated more than three times is a list of `HollowListRow`, not a grid of
 cards, unless the item **is** the art (the Shop, a gallery), where the art is
 the card: full bleed, title and price beneath.
 
+**Tooltips and hover cards hold no prose** (Vitalik, Dec 13: "nobody will read a wall of
+text"). A tooltip is a label: the control's name, or a short fact. A readout of several values is a
+compact list, one row per thing, label left in `textSecondary` and value right in tabular figures
+(`Jitter buffer` ... `10 ms`), at most a short title above it. No headline sentence, no
+explanation of what each row means or how it is measured, no parenthetical notes, no verdict
+sentence; meaning comes from the row's label and the badge colour. Never a dash as the separator
+in copy. If something truly needs explaining, it belongs in Help, not in a hover.
+
 Already-settled surfaces: `showHollowMenu` via
 `ContextMenuTarget`, `HollowToast`, `HollowScrollBehavior`.
 
@@ -364,6 +372,8 @@ never the padding numbers in code** (he once measured 10 vs 20 px himself).
   seam; a hover bar stays attached to its row through a scroll; an image reserves its size before
   it decodes; every action shows busy, success or failure, never a silent wait; a failed load never
   looks like "none yet"; status shows by exception, and nothing appears twice on one screen.
+- **Tooltips:** a tooltip that holds sentences or more than one short line per value fails; it is a
+  label or a label/value list (see Tooltips above).
 - **Controls:** a show/hide toggle keeps one position in both states; a control that opens a panel
   closes it when pressed again; a card or popup has one primary plus an icon strip, never a stack
   of full-width buttons; a section's Save sits below every field it saves.

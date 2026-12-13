@@ -12,6 +12,7 @@ Areas: `multi-device`, `relay-and-sync`, `security`, `performance`, `voice-and-m
 
 | Document | Area | What it is |
 |---|---|---|
+| `planned/CALL_AUDIO_CHAIN_V2.md` | voice-and-media | Call audio chain v2: DPDFNet-2 noise suppression (own Rust port), new dynamics without pause lift, full voice-processing settings with presets, call delay meter. Drafted and approved 2026-12-12; build next. |
 | `planned/PACK_MANAGEMENT_AND_OWN_GIFS.md` | profile-and-assets | Sticker, GIF and emote management moved out of the expression picker into a Settings page, a pack strip in the picker, and your own GIFs on the asset rail (no wire change). Designed 2026-12-12 (#192), awaiting Vitalik. |
 | `planned/relay-and-sync/MULTI_RELAY_CLIENT_PLAN.md` | relay-and-sync | One client holding sockets to several relays, servers and friendships bound to the relay they live on, no relay-to-relay protocol. Designed 2026-09-12. |
 | `planned/relay-and-sync/MEDIA_NODE_SWARM_PLAN.md` | relay-and-sync | The OVH box keeps the control plane while coturn and the forwarder move to a swarm of small unmetered boxes: the relay picks the node per call and share, the peer lock spans the swarm, one secret per node, hardened nodes from a template. Planned 2026-10-21. |

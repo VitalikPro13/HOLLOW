@@ -500,7 +500,7 @@ By contrast, **no operator of a default-E2EE, no-content-storage messaging servi
 
 | Posture | Example | Liable? |
 |---------|---------|---------|
-| **No technical capability to know** (cannot decrypt, stores nothing) | Signal, Hollow | The lawful conduit position |
+| **No technical capability to know** (cannot decrypt, keeps no readable content) | Signal, Hollow | The lawful conduit position |
 | **Willful blindness** (deliberately structuring to avoid knowledge of *specific known* activity) | — | Risk zone |
 | **Knowingly facilitating** (has knowledge/control, continues anyway) | Tornado Cash, Telegram | Charged |
 
@@ -524,7 +524,7 @@ The way to make the no-capability position unambiguous, and to demonstrate good 
 
 ### Why Hollow Is in the Clear
 
-1. **The relay is infrastructure, not a platform.** It transmits encrypted blobs it cannot read. It stores nothing to disk. It's the digital equivalent of a telephone switch or postal sorting facility. [46]
+1. **The relay is infrastructure, not a platform.** It transmits encrypted blobs it cannot read. It writes nothing readable to disk. It's the digital equivalent of a telephone switch or postal sorting facility. [46]
 
 2. **No master key exists.** Unlike Lavabit [63], there is no single key that decrypts all traffic. Each user has their own Ed25519 keypair. The relay literally cannot comply with a decryption order.
 
@@ -532,7 +532,7 @@ The way to make the no-capability position unambiguous, and to demonstrate good 
 
 4. **Explicit legal carve-outs protect private messaging.** KOSA exempts direct messaging services [1]. The DSA excludes interpersonal communication from "online platform" definitions [44]. State age verification laws target social media with algorithmic curation [5][6].
 
-5. **Open source (AGPL-3.0) provides transparency.** Anyone can verify the relay stores nothing. This is stronger than any privacy policy claim.
+5. **Open source (AGPL-3.0) provides transparency.** Anyone can verify what the relay keeps and that none of it is readable. This is stronger than any privacy policy claim.
 
 6. **Strong precedent.** Windscribe (RAM-only, acquitted) [28][29], Signal (cannot comply, accepted by courts) [31], Podchasov (backdoors violate human rights) [34], Bernstein (encryption is speech) [59].
 
@@ -567,9 +567,9 @@ Hollow's relay meets all three conditions by design. It cannot even inspect the 
 
 ## Recommendations
 
-1. **Transparency report page on hollow.anonlisten.com.** "We have received 0 legal requests. Our relay architecture stores no user data." Signal does this [31]; it's cheap credibility and the single best response to skeptics. *(Partly done: a public **Safety** page at `hollow.anonlisten.com/safety` now states the no-scanning position, cites § 2258A(f) and the mere-conduit provisions inline, and links the transparency report and this document. The transparency report itself remains repo-only.)*
+1. **Transparency report page on hollow.anonlisten.com.** "We have received 0 legal requests. Our relay keeps nothing about users on disk except an anonymous count of reports and our list of refused servers, accounts and networks." Signal does this [31]; it's cheap credibility and the single best response to skeptics. *(Partly done: a public **Safety** page at `hollow.anonlisten.com/safety` now states the no-scanning position, cites § 2258A(f) and the mere-conduit provisions inline, and links the transparency report and this document. The transparency report itself remains repo-only.)*
 
-2. **Keep the Terms of Use and Privacy Policy updated.** They should clearly state the relay stores nothing and content cannot be accessed by anyone other than the intended recipients.
+2. **Keep the Terms of Use and Privacy Policy updated.** They should clearly state what the relay keeps (encrypted offline buffers and push tokens in memory, an anonymous abuse counter, the refusal list) and that content cannot be accessed by anyone other than the intended recipients.
 
 3. **Maintain the zero-knowledge architecture.** The technical design is the strongest legal protection. Don't add logging, accounts, or metadata storage.
 

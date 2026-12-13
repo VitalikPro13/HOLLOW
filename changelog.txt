@@ -1,3 +1,62 @@
+v0.15.1 - New Voice Chain, Screen Share Fixes & Sticker Settings
+
+No breaking changes, so 0.15.0 and 0.15.1 work together. Self-hosters, update your relay too, so a direct message sent seconds after another still wakes the phone, and notifications waiting to go out are sent before the relay restarts.
+
+SECURITY
+
+- EEvery screen share in a direct call now gets the extra SFrame end-to-end encryption, not only the first one
+- Fixed a member who never posted in a server getting stuck while the owner restores the server
+- macOS no longer writes call connection details to the debug log
+
+VOICE & CALLS
+
+- Calls use a new voice chain with DPDFNet noise suppression by default
+- You can pick a voice preset (Default, Natural or Broadcast) or adjust each step on a new Customize page with a mic test
+- A new Keep laughter option, off by default, lets laughs through noise suppression
+- Windows now records your mic at full quality and cancels echo from what your speakers play, replacing the old Windows voice processing
+- A delay meter next to the connection badge shows where a call's delay comes from (you can hover it for more details)
+- Moving between a voice room and a meeting now always asks first, and so does ending your own meeting for everyone
+
+SCREEN SHARING
+
+- Stopping your own share no longer freezes a share you're watching (#194)
+- Hiding the people above a share now holds in full screen too (#194)
+- Clicking your own tile in full screen shows your share in the window (#194)
+- Relayed shares no longer blink or restart a few seconds after they connect
+- iPhone shares reach watchers at up to 30 frames per second and at a larger size
+- An iPhone share no longer freezes partway, and stopping it outside Hollow ends it for watchers
+
+MESSAGES
+
+- Direct messages on a new or restored device load newest first, and older ones fill in behind them
+- You can scroll up through all the older direct messages your device holds, not just the newest 200
+- The image viewer keeps its controls up while you're using them (#193)
+- Saving an animated PNG or GIF keeps its animation (#195)
+- Saving a photo sent as a JPEG keeps it a JPEG
+
+STICKERS, GIFS & EMOTES
+
+- You can save and share sticker packs again, from the picker or a new Stickers, GIFs & emotes page in Settings (#192)
+- That page also sorts packs, moves or removes many stickers at once and manages emotes
+- You can upload your own GIFs and save GIFs and stickers you see in a chat
+
+PROFILES
+
+- Busy animated avatar frames now shrink to fit instead of being refused as too big (#196)
+
+PHONES
+
+- Hollow for iPhone now uses the scene lifecycle that current iOS versions expect
+- Phones no longer show a banner for a message they already have
+- Tapping a Hollow notification on iPhone now opens its chat every time
+- An iPhone that hangs up a call while Hollow is in the background now shows as away
+- On phones the media viewer stays clear of the notch and keeps its actions in one toolbar
+
+ANDROID
+
+- The Android app is now signed with a new release key, and it updates over earlier versions as usual
+- Hollow for Android now needs Android 9 or newer, so phones on Android 7 to 8.1 stay on 0.15.0 without further updates
+
 v0.15 - Faster History, Input Threshold & Middle-Button Scrolling
 
 No breaking changes, so 0.14.4 and 0.15.0 work together, and 0.15.0 also works on a relay that hasn't updated yet. Self-hosters, update your relay too, so apps older than 0.14 can no longer stall server joins. The new relay turns those apps away until they update.

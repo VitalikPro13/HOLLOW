@@ -105,7 +105,7 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 - The README says "The Hollow name, logo, and branding are trademarks of AnonListen and are not covered by the open-source license." Trademark reservation is normal, but "not covered by the open-source license" can read as a non-free logo file. Fix: license the artwork files (icon, mark) under CC-BY-SA-4.0 or the AGPL for copyright, keep the trademark reserved, and say that unmodified builds from the official F-Droid recipe may use the name. The recipe's source edits come from our own `prepare.sh`, so the F-Droid build is an official variant, not a third-party modification (compare the Firefox/Fennec history).
 - License field: the README says AGPL v3. Confirm whether that means `AGPL-3.0-only` or `AGPL-3.0-or-later`, since fdroiddata needs the SPDX id. No SPDX headers exist in `lib/` or `rust/hollow_core/src/`.
 - Fonts (Onest, Geist Mono, Noto Color Emoji under OFL; Simple Icons under CC0) and icons (Lucide, ISC) are fine.
-- DeepFilterNet3 weights: `hollow_dfn` uses `deep_filter` (git tag v0.5.6) with `default-model`, which `include_bytes!`s `models/DeepFilterNet3_onnx.tar.gz` (MIT/Apache-2.0) from the git checkout cargo fetches. The scanner never sees it, because it lives in `~/.cargo`, outside the build dir. F-Droid's policy says nothing about pre-trained model weights (UNVERIFIED). Disclose it in MaintainerNotes. If a reviewer objects, the fallback is to drop `deep_filter` in the F-Droid build and keep RNNoise (`nnnoiseless`, the default engine).
+- DPDFNet-2 weights (since 0.15.1): `hollow_dpdf` embeds its f16 weights with `include_bytes!` from files committed in this repo (Apache-2.0, Ceva; NOTICE in `rust/hollow_dpdf`), so the scanner sees them in the build dir. F-Droid's policy says nothing about pre-trained model weights (UNVERIFIED). Disclose it in MaintainerNotes. If a reviewer objects, the fallback is to drop `hollow_dpdf` in the F-Droid build and keep RNNoise (`nnnoiseless`), which the chain already uses on slow devices.
 
 ### 2.7 Build plumbing that has to exist (not policy, but the build fails without it)
 
@@ -123,7 +123,7 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 
 | Component | What it is | F-Droid status | Fix |
 |---|---|---|---|
-| `flutter_webrtc` (fork of 1.5.2, `packages/flutter_webrtc`) | WebRTC plugin, our Java/Kotlin + `DfnBridge` JNI into hollow_core | Source in repo: OK | none |
+| `flutter_webrtc` (fork of 1.5.2, `packages/flutter_webrtc`) | WebRTC plugin, our Java/Kotlin + `VoiceBridge` JNI into hollow_core | Source in repo: OK | none |
 | `io.github.webrtc-sdk:android:144.7559.01` | Prebuilt libwebrtc AAR, Maven Central, BSD-3 | Accepted in practice (FluffyChat, Conversations, Jitsi) | none (see 2.1) |
 | audioswitch (davidliu 89582c47) | Audio routing, vendored Kotlin source, Apache-2.0 | Built from source, no JitPack, no binary | none |
 | `firebase_core` 3.15.2, `firebase_messaging` 15.2.10 | FCM | **Non-free, scanner error** | Remove in F-Droid variant (2.2) |
@@ -146,8 +146,8 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 | Flutter engine artifacts (storage.googleapis.com) | Flutter SDK | Allowed by policy ("Android SDK, Flutter SDK") | `srclibs: flutter@<tag>` |
 | hollow_core via `rust_builder/cargokit` | Our Rust core, built from source by cargokit | OK; precedent: FluffyChat's `flutter_vodozemac` | Pin toolchain (2.7) |
 | `rusqlite` `bundled-sqlcipher` + committed `libcrypto.a` | SQLCipher crypto | **Prebuilt static lib, scanner error** | 2.4 option A |
-| `deep_filter` (git, DeepFilterNet v0.5.6) + `default-model` weights | AI noise suppression | Source; weights MIT/Apache; policy silent (UNVERIFIED) | Disclose; fallback drop |
-| `libwebp-sys2`, `ring`, `unsafe-libopus`, `tract-*`, `symphonia`, `openmls`, `vodozemac`, `reqwest`/`rustls`/`webpki-roots`, `jni`, `socket2` | Rust crates from crates.io | OK (compiled from source; `ring` ships pregenerated asm, accepted widely) | none |
+| `hollow_dpdf` (in repo) + DPDFNet-2 f16 weights | AI noise suppression | Source + weights in repo; weights Apache-2.0; policy silent (UNVERIFIED) | Disclose; fallback drop |
+| `libwebp-sys2`, `ring`, `unsafe-libopus`, `symphonia`, `openmls`, `vodozemac`, `reqwest`/`rustls`/`webpki-roots`, `jni`, `socket2` | Rust crates from crates.io | OK (compiled from source; `ring` ships pregenerated asm, accepted widely) | none |
 | `str0m`, `aws-lc-sys`, `toml` (forwarder) | Desktop only, target-scoped | Not built for Android | none |
 | Fonts, Lucide icons | OFL, CC0, ISC | OK | none |
 | `assets/sounds/*.wav` | "Free to use", no license file | **Risk: NonFreeAssets** | Get CC0/CC-BY in writing (2.6) |
@@ -264,7 +264,7 @@ MaintainerNotes: |-
   firebase_messaging and fvp (closed MDK SDK) from pubspec.yaml and swaps two Dart files
   for stubs; HOLLOW_FDROID hides the shop, Klipy/IGDB/FFZ search and the update check.
   WebRTC comes from io.github.webrtc-sdk:android on Maven Central (BSD-3), as in FluffyChat.
-  hollow_dfn embeds DeepFilterNet3 weights (MIT/Apache-2.0) from the DeepFilterNet git tag.
+  hollow_dpdf embeds DPDFNet-2 weights (Apache-2.0, committed in the repo).
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags ^v\d+\.\d+\.\d+(\+\d+)?(-beta)?$
@@ -353,6 +353,10 @@ Why v3 only: fdroidserver's `get_first_signer_certificate` (common.py) collects 
 | versionCodes | Independent of ours | Our website APKs must adopt the same `10 * c + abi` per-ABI scheme, or users bounce between codes (a website 66 after an F-Droid 652 is a downgrade) |
 
 **What is left for the F-Droid listing.** The reproducible build is the long tail: Flutter + Rust + cargokit with a 60 MB Rust library, where one non-deterministic byte silently skips a release (painful at a weekly cadence, especially across protocol breaks). Open items: the per-ABI versionCode scheme on our side; whether F-Droid's signature copy (apksigcopier) carries a v3 block with a lineage intact is UNVERIFIED until the first recipe build, so test it then. Signing no longer blocks IzzyOnDroid either; what it still needs is in step 15 of section 8 (the F-Droid variant, per-ABI APKs, size).
+
+**Open item, investigate with the F-Droid work (Vitalik, Dec 11 2026): the old key keeps the PERMISSION capability in the lineage.** The key-rotation review asked for a lineage where the old debug key keeps only `installed-data` (permission, shared-uid, auth and rollback off). That broke every upgrade on API 28, 31 and 37 with `INSTALL_FAILED_DUPLICATE_PERMISSION ... redeclare permission com.anonlisten.hollow.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`: AndroidX core declares that signature permission in our merged manifest (it protects receivers registered with `ContextCompat.registerReceiver(..., RECEIVER_NOT_EXPORTED)` below API 33), and Android 9+ lets the rotated APK redeclare it only if the old signer keeps the permission capability. So the shipped lineage keeps `installed-data` + `permission`; rollback, shared-uid and auth are off, and `Assert-AndroidLineage` (`scripts/android_signing.ps1`) refuses a lineage WITHOUT permission so the broken variant cannot ship.
+- Residual: on Android 9 to 12 an app signed by the old debug key can be granted that permission and send broadcasts to Hollow's "not exported" dynamic receivers (Android 13+ enforces `RECEIVER_NOT_EXPORTED` itself). It needs the old keystore file; after the ceremony that file lives only in the backups (mini `~/.signing-backup-pc`, Vitalik's external drive), never on the PC's default debug-key path (runbook the release skill 4.5).
+- Accepted for 0.15.1 by Vitalik; to be investigated together with the F-Droid build. Questions: which of our receivers (and which plugins') rely on that permission below 33; whether the declaration can be dropped or renamed (`tools:node="remove"` plus the receivers registered another way) without leaving them exported; and whether a later lineage update can then turn the capability off for the old key. Prove any change with the API 28/31/37 upgrade run from runbook §8.
 
 ---
 

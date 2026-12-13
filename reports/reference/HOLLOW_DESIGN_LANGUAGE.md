@@ -295,6 +295,14 @@ Consequences worth stating, because these are the observed inconsistencies:
 
 **Cards.** A card is a background step (`elevated`) and nothing else: no hairline, no shadow, in both themes. Cards do not nest. A coloured strip on a card edge is forbidden; status is a dot or a word. Anything repeated more than three times is a list of `HollowListRow`, not a grid of cards, unless the item **is** the art (the Shop, a gallery), in which case the art is the card: full bleed, title and price beneath it.
 
+### 4.3a Tooltips and hover cards
+
+A tooltip is a label, never prose. It names the control or states one short fact. A readout of several
+values is a compact list: one row per thing, the label left in `textSecondary`, the value right in
+tabular figures, at most a short title above. No headline sentence, no notes on how a value is
+measured, no verdict sentence: meaning comes from the label and the badge colour. A dash is never the
+separator. Anything that needs explaining goes in Help. (Vitalik, Dec 13, on the call delay tooltip.)
+
 ### 4.4 Dialogs
 
 One route, one frame, one action rule.
