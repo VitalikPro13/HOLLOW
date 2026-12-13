@@ -2334,6 +2334,10 @@ impl ServerState {
         let mut plan = self.plan(fresh.clone(), now_ms);
         if self.took_cp_rosters(&plan) {
             self.refresh_view();
+            // The rebuild keeps only stored authors: put back what `fresh` was judged by
+            // (our own floor mark, a batch's admitted authors), as `fold_remote` filled it.
+            let judged = self.judged_authors(&fresh);
+            self.fill_view(judged.iter().map(|&i| &fresh[i]));
             plan = self.plan(fresh.clone(), now_ms);
         }
         // A counted settle mark decides: the round under the previous view has no more
@@ -2366,7 +2370,7 @@ impl ServerState {
                 && let Some(cp) = r.base.clone()
             {
                 r.floor_b = r.base_op.clone();
-                let mark = self.create_op(CrdtPayload::FloorMark { cp });
+                let mark = self.own_floor_mark(cp);
                 let mut fresh = fresh.clone();
                 fresh.push(mark);
                 plan = self.plan(fresh, now_ms);

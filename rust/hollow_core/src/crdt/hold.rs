@@ -843,7 +843,7 @@ impl ServerState {
             // B's own id: B may be an answer or a base no longer held, with a variant
             // held at its key (HOL-SEC-225).
             let cp = hex::encode(b.content_hash());
-            fresh.push(self.create_op(CrdtPayload::FloorMark { cp: cp.clone() }));
+            fresh.push(self.own_floor_mark(cp.clone()));
             if super::authority::base_content_for(self, &cp).is_none() {
                 fresh.push(b.clone());
             }
@@ -857,6 +857,15 @@ impl ServerState {
         Some(out)
     }
 
+    /// Our floor mark on `cp`, our own entry in the view that judges it: a view rebuilt
+    /// from the authority set lacks us when we authored nothing here, so the mark would
+    /// count as Missing and we would step out of our own fold until an unrelated rebuild.
+    pub(super) fn own_floor_mark(&mut self, cp: String) -> CrdtOp {
+        let mark = self.create_op(CrdtPayload::FloorMark { cp });
+        self.fill_view(std::iter::once(&mark));
+        mark
+    }
+
     /// A recovery loaded after a restart that lost its round, or one triggered while
     /// this replica could not sign: mark the pre-trigger base now (8.8 item 1).
     pub(crate) fn mark_after_restart(&mut self) -> Option<super::fold::Ingested> {
@@ -866,7 +875,7 @@ impl ServerState {
         }
         let b = r.base_op.clone()?;
         let cp = hex::encode(b.content_hash());
-        let mut fresh = vec![self.create_op(CrdtPayload::FloorMark { cp: cp.clone() })];
+        let mut fresh = vec![self.own_floor_mark(cp.clone())];
         if super::authority::base_content_for(self, &cp).is_none() {
             fresh.push(b.clone());
         }
@@ -2960,5 +2969,90 @@ pub(crate) mod tests {
         m.op_log_dedup.remove(&(ban.author.clone(), ban.hlc.clone()));
         m.ingest_remote(std::slice::from_ref(&ban));
         assert_eq!(row(&m), Some(RowKind::Dormant), "the door keeps the hold's row");
+    }
+
+    /// A member that authored nothing in the server has no entry of its own in a view the
+    /// node judges from its store (`refresh_view` keeps only the authority set): MEMBER's
+    /// replica of the world, judged that way, hears of the recovery (its round open where it signs).
+    fn unauthored_member_in_round(w: &World, signs: bool) -> ServerState {
+        let (before, after) = owner_rosters();
+        let mut m = replica(&w.owner.server_id, MEMBER, MEMBER_PHONE, signs);
+        m.authority = view(&before);
+        m.ingest_remote(&w.log);
+        let source = view(&after);
+        m.set_view_source(super::super::verdict::ViewSource(Arc::new(move |_: &ServerState, x: &str| source.entry(x).cloned())));
+        hears_of_recovery_in_round(&mut m);
+        assert!(m.in_recovery() && m.floor_round_open() == signs, "precondition: the trigger opens a round where we sign");
+        assert!(m.authority.entry(&keys(MEMBER).1).is_none(), "precondition: the view holds no entry of ours");
+        m
+    }
+
+    /// The node's live case (harness sec234b on the VM): a member whose view held no entry
+    /// of its own judged its own fresh mark Missing, stepped back with the mark stored
+    /// uncounted and stayed out of its own fold until an unrelated rebuild. Its mark is
+    /// judged by its own roster, so the floor holds at once.
+    #[test]
+    fn our_own_floor_mark_counts_when_our_view_held_no_entry_of_ours() {
+        let w = world();
+        let cp1 = w.cp1.content_hash();
+        let mut m = unauthored_member_in_round(&w, true);
+        m.end_floor_round(&[]).expect("the round ends");
+        assert_eq!(named_by_marks(&m), vec![hex::encode(cp1)], "precondition: our mark names cp1");
+        assert!(m.floor_holds() && base_of(&m) == Some(cp1), "our own mark holds the floor on cp1");
+        assert!(m.is_member(&keys(MEMBER).1), "we stay in our own fold");
+    }
+
+    /// As above, for the mark a recovery loaded after a restart sends.
+    #[test]
+    fn our_own_mark_after_a_restart_counts_when_our_view_held_no_entry_of_ours() {
+        let w = world();
+        let cp1 = w.cp1.content_hash();
+        let mut m = unauthored_member_in_round(&w, false);
+        assert!(marks_of(&m).is_empty() && !m.floor_holds(), "precondition: unsigned, no mark, stepped back");
+        let (kp, _, pk) = keys(MEMBER);
+        m.set_signer(kp, pk);
+        m.set_device_signer(keys(MEMBER_PHONE).0);
+        m.mark_after_restart().expect("the mark goes out");
+        assert_eq!(named_by_marks(&m), vec![hex::encode(cp1)], "precondition: our mark names cp1");
+        assert!(m.floor_holds() && base_of(&m) == Some(cp1), "our own mark holds the floor on cp1");
+    }
+
+    /// HOL-SEC-291, the fold's own view rebuild: a round-end fold whose plan takes
+    /// checkpoint rosters we did not hold rebuilds the view from the stored authors,
+    /// which our fresh mark is not yet among; our entry must survive it.
+    #[test]
+    fn our_own_floor_mark_counts_in_a_fold_that_takes_new_checkpoint_rosters() {
+        let w = world();
+        let cp1 = w.cp1.content_hash();
+        let mut m = unauthored_member_in_round(&w, true);
+        let (before, _) = owner_rosters();
+        // Stand-in for a plan whose checkpoint rosters differ from the held ones.
+        m.cp_rosters = Arc::new(vec![before]);
+        m.end_floor_round(&[]).expect("the round ends");
+        assert!(m.floor_holds() && base_of(&m) == Some(cp1), "our own mark holds the floor on cp1 after the fold rebuilt the view");
+        assert!(m.is_member(&keys(MEMBER).1), "we stay in our own fold");
+    }
+
+    /// HOL-SEC-291, the trigger that opens no round (the base's writers all still count,
+    /// here because a settle base we hold no checkpoint of decides): the mark goes out
+    /// inside the trigger's fold and is judged by our own entry there.
+    #[test]
+    fn our_own_mark_at_a_trigger_without_a_round_counts_when_our_view_held_no_entry_of_ours() {
+        let w = world();
+        let cp1 = w.cp1.content_hash();
+        let (before, _) = owner_rosters();
+        let mut m = replica(&w.owner.server_id, MEMBER, MEMBER_PHONE, true);
+        m.authority = view(&before);
+        m.ingest_remote(&w.log);
+        let source = view(&before);
+        m.set_view_source(super::super::verdict::ViewSource(Arc::new(move |_: &ServerState, x: &str| source.entry(x).cloned())));
+        m.refresh_view();
+        assert!(m.authority.entry(&keys(MEMBER).1).is_none(), "precondition: the view holds no entry of ours");
+        assert_eq!(base_of(&m), Some(cp1), "precondition: cp1 is the base");
+        m.settle_base = Some([9u8; 32]);
+        let _ = m.rebuild_now();
+        assert!(m.in_recovery() && !m.floor_round_open(), "precondition: a trigger with no round");
+        assert_eq!(named_by_marks(&m), vec![hex::encode(cp1)], "precondition: our mark names cp1");
+        assert!(m.floor_holds() && base_of(&m) == Some(cp1), "our own mark holds the floor on cp1");
     }
 }

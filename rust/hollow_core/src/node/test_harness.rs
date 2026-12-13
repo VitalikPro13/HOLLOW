@@ -81164,9 +81164,9 @@ async fn sec234b_a_kept_member_and_its_newcomer_get_the_key_during_the_hold() {
     let w = f5sl_world([171, 172, 173, 174, 175, 176], false).await;
     let f = f5sl_offered(&w, (174, 177)).await;
     let (j, sid) = (&w.j, &w.sid);
-    // J's floor round can end in a short step back to no base (J out of its own fold)
-    // before the members' marks hold the floor again: that fails closed and is waited
-    // out. K taking a secret at any point of the hold fails at once.
+    // J's floor round ends with its own mark holding the floor (`own_floor_mark`); a step
+    // back that outlived it was the bug this waits past. K taking a secret at any point of
+    // the hold fails at once.
     let kept = wait_until(30, async || {
         let Some(held) = j.live_server_state(sid).await else { return false };
         assert!(!(held.in_recovery() && held.takes_secrets(&w.k.master_id)), "K, whom the settling drops, takes secrets during J's hold: {}", sec234b_hold_line(&held, &w));
