@@ -455,8 +455,14 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   after): a single check at 4 s missed a create still loading, a late failure and a mid-call panic.
   Only a flip of that rule re-captures the mic (it is a getUserMedia constraint); every other setting
   is live. `frames>0` in the log (the reconcile logs `Voice chain: state=... frames=...` on the first
-  reading and on every change) or the test didn't happen. Capture buffers are ALWAYS fullband mono and
-  each frame runs at its OWN 10 ms rate (`samples * 100`; the announced stream rate can disagree); a
+  reading and on every change) or the test didn't happen. The chain runs on ONE channel (channel 0, the
+  only one the adapter hands over) and its output is what EVERY channel of the track carries: a 48 kHz
+  capture runs it on the APM's fullband buffer, which keeps the stream's channel count, and a stereo send
+  (Music or Hi-Fi call quality = stereo Opus, with a device opened in stereo: every Windows mic since
+  0.15.1, a stereo Pulse source) sent channel 1 unprocessed, a doubled voice 50 ms apart with DPDFNet
+  (#205). Desktop copies channel 0 over the others in the wrapper's capture adapter (`BUILDING.md` item 9,
+  `capture_channels_probe`), darwin in `CaptureGainProcessor.m`; never run the chain per channel (twice
+  the CPU for a mono voice). Each frame runs at its OWN 10 ms rate (`samples * 100`; the announced stream rate can disagree); a
   size naming no rate (or an Android non-direct buffer) passes untouched but is REPORTED (rc 4,
   `skipped`), never silent. `getCaptureLevel` = `levelDb` (pre-chain), `vad`, `gateOpen`, `inputDb`,
   `voice` {state, engine, fallback, frames, rc, skipped, seen, raw, and only with a live handle nsMs, vad,
@@ -716,6 +722,18 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   size and `stride()`, never a window rect, and leaves at the share's ONE output size (first
   real frame), letterboxed (#165, `BUILDING.md` item 5). A change there means a DLL rebuild on
   the PC's warm tree and a `.so` rebuild on the VM; the patch file moves with both.
+- That capturer's loop paces by absolute slots (#201, `BUILDING.md` item 10): "capture, then wait
+  1000/fps ms" ran at the process's TIMER RESOLUTION (a 60 fps share about 32 fps at Windows'
+  15.6 ms, near 55 once anything held 1 ms, a 30 fps share about 21), so the rate swung with other
+  software. Slots are read from `hollow::PaceNowUs` (steady_clock = QPC), NEVER
+  `webrtc::TimeMicros` (timeGetTime on Windows: whole ticks, 15.6 ms on a quiet machine, gap sd
+  ~6 ms at 60 fps). Windows waits on a high-resolution waitable timer at EVERY rate, held only
+  while the capture runs, woken by Stop and the destructor; `timeBeginPeriod(1)` (above 30 fps)
+  only where that timer cannot be made or fails mid-share, one release per take on every end;
+  never a fixed-delay re-post again. `pace_probe` (fake capturer, both resolutions, clock grain,
+  Stop latency, timer failure); `pace_probe_coarse` = the stepped-clock RED. A 30 fps share
+  ENCODES 27-29 of its 30 captured frames (0.15.1's ~32 fps "60" lost 1 too): NOT the encoding's
+  `maxFramerate` (a cap of 38 changed nothing, Dec 14); the dropper is still unidentified.
 - A Windows WINDOW share starts only if that capturer can raise the window
   (`FocusOnSelectedSource`: `BringWindowToTop` + `SetForegroundWindow`), so it needs Hollow to
   be the foreground process (a click on Share is); otherwise getDisplayMedia throws `desktop

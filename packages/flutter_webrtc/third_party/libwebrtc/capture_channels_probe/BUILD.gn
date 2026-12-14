@@ -1,0 +1,24 @@
+import("../webrtc.gni")
+
+# Harness for hollow-screencast.patch item 9: the capture post-processor's
+# channel 0 reaches every output channel. Builds the wrapper's real adapter
+# into a real APM. Exit 0 = PASS.
+rtc_executable("capture_channels_probe") {
+  sources = [
+    "../libwebrtc/src/rtc_audio_processing_impl.cc",
+    "capture_channels_probe.cc",
+  ]
+  include_dirs = [
+    "../libwebrtc",
+    "../libwebrtc/include",
+    "../libwebrtc/src",
+  ]
+  deps = [
+    "//api/audio:builtin_audio_processing_builder",
+    "//api/environment:environment_factory",
+    "//modules/audio_processing",
+    "//modules/audio_processing:api",
+    "//rtc_base:logging",
+    "//rtc_base/synchronization:mutex",
+  ]
+}
