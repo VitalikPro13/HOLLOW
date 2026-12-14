@@ -480,13 +480,15 @@ void main() {
           contains('narrowband audio'));
       expect(engineStatusLine(true, st('rnnoise', 'slow')),
           "Using RNNoise because this device can't keep up with DPDFNet.");
+      expect(engineStatusLine(true, st('rnnoise', 'few_cores')),
+          'Using RNNoise because this device has few processor cores.');
       expect(engineStatusLine(true, st('rnnoise', 'error')),
           contains('stopped with an error'));
       expect(engineStatusLine(true, st('off', 'error')),
           contains("couldn't start"));
     });
     test('never gives a timing or mic reason against a choice by name', () {
-      for (final why in ['slow', 'narrowband']) {
+      for (final why in ['slow', 'narrowband', 'few_cores']) {
         final line = engineStatusLine(true, st('rnnoise', why, 0.3),
             chosen: NsEngine.dpdfnet);
         expect(line, 'Running RNNoise (0.3 ms per frame)', reason: why);

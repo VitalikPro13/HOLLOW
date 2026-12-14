@@ -739,6 +739,7 @@ fn every_rate_passes_a_tone_at_its_level() {
 #[test]
 fn automatic_mode_uses_rnnoise_on_narrowband_input() {
     let mut v = Voice::new(16000, Settings::default()).unwrap();
+    v.set_cpu_threads(Some(8));
     let mut f = vec![0f32; 160];
     v.process(&mut f, 16000);
     let s = v.last_stats();
@@ -752,11 +753,64 @@ fn automatic_mode_uses_rnnoise_on_narrowband_input() {
     assert_eq!(v.last_stats().engine, Active::Dpdf as i32);
     // A device switch to 48 kHz moves automatic mode to DPDFNet.
     let mut v = Voice::new(16000, Settings::default()).unwrap();
+    v.set_cpu_threads(Some(8));
     let x = speechish(4800);
     run(&mut v, &x[..1600], 16000);
     run(&mut v, &speechish(48000), 48000);
     let s = v.last_stats();
     assert_eq!((s.engine, s.fallback), (Active::Dpdf as i32, 0));
+}
+
+/// Automatic mode keeps a low-end device (4 or fewer logical CPU threads) on RNNoise at
+/// full band; 5 or more threads, or a count the OS will not give, run DPDFNet.
+#[test]
+fn automatic_mode_uses_rnnoise_on_few_cores() {
+    let x = speechish(4800);
+    let rnn = (Active::Rnn as i32, 4);
+    let dpdf = (Active::Dpdf as i32, 0);
+    for (threads, want) in [
+        (Some(1), rnn),
+        (Some(2), rnn),
+        (Some(4), rnn),
+        (Some(5), dpdf),
+        (Some(16), dpdf),
+        (None, dpdf),
+    ] {
+        let mut v = Voice::new(48000, Settings::default()).unwrap();
+        v.set_cpu_threads(threads);
+        run(&mut v, &x, 48000);
+        let s = v.last_stats();
+        assert_eq!((s.engine, s.fallback), want, "{threads:?} threads");
+    }
+}
+
+/// An engine chosen by name runs on a low-end device; turning Automatic back on moves the
+/// same handle to RNNoise mid-stream.
+#[test]
+fn engine_chosen_by_name_ignores_the_core_count() {
+    let x = speechish(4800);
+    for (engine, active) in [
+        (Engine::Dpdfnet, Active::Dpdf),
+        (Engine::Rnnoise, Active::Rnn),
+    ] {
+        let mut s = Settings::default();
+        s.ns.engine = engine;
+        let mut v = Voice::new(48000, s.clone()).unwrap();
+        v.set_cpu_threads(Some(2));
+        run(&mut v, &x, 48000);
+        let st = v.last_stats();
+        assert_eq!((st.engine, st.fallback), (active as i32, 0), "{engine:?}");
+
+        s.ns.engine = Engine::Auto;
+        v.control().set_settings(s);
+        run(&mut v, &x, 48000);
+        let st = v.last_stats();
+        assert_eq!(
+            (st.engine, st.fallback),
+            (Active::Rnn as i32, 4),
+            "{engine:?} then Automatic"
+        );
+    }
 }
 
 /// Largest sample-to-sample step relative to what a sine of `hz` at the local peak
@@ -911,9 +965,12 @@ fn control_works_from_other_threads_while_audio_runs() {
     let mut v = Voice::new(48000, Settings::default()).unwrap();
     let c = v.control();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Audio starts only once both writers have made a round: on RNNoise (a low-end
+    // host's automatic choice) the whole run can end before a writer is scheduled.
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let writers: Vec<_> = (0..2)
         .map(|t| {
-            let (c, stop) = (c.clone(), stop.clone());
+            let (c, stop, ready) = (c.clone(), stop.clone(), ready.clone());
             std::thread::spawn(move || {
                 let mut k = 0u32;
                 let mut last = 0u64;
@@ -935,11 +992,17 @@ fn control_works_from_other_threads_while_audio_runs() {
                     assert!(st.frames >= last, "frames went back");
                     last = st.frames;
                     k += 1;
+                    if k == 1 {
+                        ready.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
                 }
                 k
             })
         })
         .collect();
+    while ready.load(std::sync::atomic::Ordering::Acquire) < 2 {
+        std::thread::yield_now();
+    }
     let x = speechish(48000 * 2);
     let y = run(&mut v, &x, 48000);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);

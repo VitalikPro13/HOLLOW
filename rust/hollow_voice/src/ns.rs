@@ -44,6 +44,10 @@ pub const LIVE_P99_MS: f32 = 8.0;
 /// half the frame time mean the device cannot keep up once paced (emulators: 70 to 170 ms);
 /// anything subtler is left to the live verdict.
 pub const CALIB_SLOW_MS: f32 = 5.0;
+/// At or below this many logical CPU threads, automatic mode stays on RNNoise: a 2-core
+/// sharer kept DPDFNet in real time yet lost about 18% of its screen share frame rate to
+/// it (Dec 14 fleet A/B), which no timing verdict sees.
+pub const FEW_CORES_MAX_THREADS: usize = 4;
 /// A slow calibration is timed again after these waits (seconds from the verdict), in
 /// case app start loaded the machine; the first fast re-time clears it for every chain.
 const RETIME_AFTER_S: [u64; 4] = [20, 60, 180, 600];
@@ -261,6 +265,8 @@ pub enum Fallback {
     Narrowband = 1,
     Slow = 2,
     Error = 3,
+    /// A low-end device (`FEW_CORES_MAX_THREADS`): automatic mode never runs DPDFNet here.
+    FewCores = 4,
 }
 
 /// The process-wide DPDFNet model and what its calibration found.
@@ -273,6 +279,71 @@ pub struct DpdfShared {
     /// The calibration verdict now: a later re-time may clear it, and every chain reads
     /// it each frame.
     pub slow: AtomicBool,
+}
+
+/// A device with `threads` logical CPU threads is low-end; an unknown count is not.
+pub fn few_cores(threads: Option<usize>) -> bool {
+    threads.is_some_and(|n| n <= FEW_CORES_MAX_THREADS)
+}
+
+/// This device's logical CPU threads, read once (None when the OS will not say). The
+/// HARDWARE count: on Linux and Android `available_parallelism` reads the calling
+/// thread's affinity and cgroup quota, and a phone answering a call from the background
+/// sits in a small cpuset, which would mark an 8-core phone low-end for the process's
+/// life. Windows (`GetSystemInfo`) and Apple (online cores) already count the hardware.
+pub fn cpu_threads() -> Option<usize> {
+    static THREADS: OnceLock<Option<usize>> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let sys = |f: &str| {
+            if cfg!(any(target_os = "linux", target_os = "android")) {
+                std::fs::read_to_string(format!("/sys/devices/system/cpu/{f}")).ok()
+            } else {
+                None
+            }
+        };
+        hardware_threads(
+            sys("present").as_deref(),
+            sys("possible").as_deref(),
+            std::thread::available_parallelism().ok().map(|n| n.get()),
+        )
+    })
+}
+
+/// The kernel's `present` CPU list, else its `possible` list, else `fallback` (the
+/// scheduler's count). `possible` can name hot-plug slots a VM never fills, so it is
+/// only the second choice.
+pub fn hardware_threads(
+    present: Option<&str>,
+    possible: Option<&str>,
+    fallback: Option<usize>,
+) -> Option<usize> {
+    present
+        .and_then(cpu_list_len)
+        .or_else(|| possible.and_then(cpu_list_len))
+        .or(fallback)
+}
+
+/// How many CPUs a sysfs CPU list ("0-7", "0,2-3") names; None for anything else.
+pub fn cpu_list_len(list: &str) -> Option<usize> {
+    let mut n = 0usize;
+    for part in list.trim().split(',') {
+        let (lo, hi) = match part.split_once('-') {
+            Some((a, b)) => (a.parse::<usize>().ok()?, b.parse::<usize>().ok()?),
+            None => {
+                let c = part.parse::<usize>().ok()?;
+                (c, c)
+            }
+        };
+        n = n.checked_add(hi.checked_sub(lo)?.checked_add(1)?)?;
+    }
+    Some(n)
+}
+
+/// A slow calibration is re-timed only where automatic mode could use DPDFNet: on a
+/// low-end device the timing runs would cost CPU during the very calls and shares the
+/// few-cores rule protects.
+pub fn retime_wanted(slow: bool, threads: Option<usize>) -> bool {
+    slow && !few_cores(threads)
 }
 
 /// A slow calibration verdict says so (`CALIB_SLOW_MS`).
@@ -301,7 +372,7 @@ pub fn dpdf_shared() -> Result<&'static DpdfShared, String> {
                 }
             }
             let slow = calib_says_slow(best.3);
-            if slow {
+            if retime_wanted(slow, cpu_threads()) {
                 retime_later();
             }
             Ok(DpdfShared {
@@ -532,6 +603,9 @@ pub struct Ns {
     calib_slow: &'static AtomicBool,
     /// The settings ask for automatic choice: the only mode judged on time.
     auto: bool,
+    /// A low-end device (`few_cores`): automatic mode keeps off DPDFNet for the handle's
+    /// life, whatever a timing verdict or re-time says.
+    few_cores: bool,
     /// Live verdict: DPDFNet stays out until this frame, then is tried again.
     slow_until: u64,
     retry_wait: u64,
@@ -593,6 +667,7 @@ impl Ns {
             fallback: Fallback::None,
             calib_slow,
             auto: true,
+            few_cores: few_cores(cpu_threads()),
             slow_until: 0,
             retry_wait: RETRY_FIRST,
             bad_windows: 0,
@@ -638,7 +713,11 @@ impl Ns {
             match engine {
                 Engine::Rnnoise => Active::Rnn,
                 Engine::Dpdfnet | Engine::Auto => {
-                    if self.failed {
+                    // Before every timing verdict: no re-time or retry may undo it.
+                    if self.auto && self.few_cores {
+                        fb = Fallback::FewCores;
+                        Active::Rnn
+                    } else if self.failed {
                         fb = Fallback::Error;
                         Active::Rnn
                     } else if self.auto && self.slow() {
@@ -694,6 +773,11 @@ impl Ns {
     /// A timing verdict (calibration or live) keeps automatic mode off DPDFNet now.
     fn slow(&self) -> bool {
         !self.offline && (self.calib_slow.load(Ordering::Relaxed) || self.frames < self.slow_until)
+    }
+
+    /// Judges this handle by `threads` logical CPU threads instead of the machine's.
+    pub fn set_cpu_threads(&mut self, threads: Option<usize>) {
+        self.few_cores = few_cores(threads);
     }
 
     /// Offline render: drops the slow verdict (calibration or live) and takes no new one.
@@ -1300,6 +1384,7 @@ mod tests {
         let mut n = Ns::new();
         assert!(n.dpdf.is_some(), "DPDFNet model");
         n.calib_slow = Box::leak(Box::new(AtomicBool::new(false)));
+        n.set_cpu_threads(Some(8));
         n
     }
 
@@ -1764,6 +1849,131 @@ mod tests {
         verdict.store(true, Ordering::Relaxed);
         n.set_offline(true);
         assert_eq!((next(&mut n), n.fallback), (Active::Dpdf, Fallback::None));
+    }
+
+    /// A low-end device stays off DPDFNet in automatic mode whatever the timing says: a
+    /// re-time clearing the calibration verdict, a live retry coming due, an offline render.
+    /// Chosen by name DPDFNet runs, and only its own failure moves it.
+    #[test]
+    fn few_cores_never_flip_automatic_back_to_dpdfnet() {
+        let mut n = ns();
+        let verdict: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(true)));
+        n.calib_slow = verdict;
+        n.test_ms = Some(1.0);
+        n.set_cpu_threads(Some(4));
+        assert_eq!(
+            (next(&mut n), n.fallback),
+            (Active::Rnn, Fallback::FewCores)
+        );
+        assert!(
+            rejudge(verdict, Some(0.1)),
+            "a fast re-time clears the verdict"
+        );
+        assert_eq!(run(&mut n, 3 * WINDOW as u64 + RETRY_FIRST), 0);
+        assert_eq!(
+            (next(&mut n), n.fallback),
+            (Active::Rnn, Fallback::FewCores)
+        );
+        assert_eq!(
+            (n.want(true, Engine::Auto, true), n.fallback),
+            (Active::Rnn, Fallback::FewCores),
+            "narrowband too: the device is the reason that lasts"
+        );
+        n.set_offline(true);
+        assert_eq!(
+            (next(&mut n), n.fallback),
+            (Active::Rnn, Fallback::FewCores)
+        );
+        n.set_offline(false);
+
+        assert!(
+            run_e(&mut n, Engine::Dpdfnet, 50) > 0,
+            "DPDFNet by name runs"
+        );
+        assert_eq!(n.fallback, Fallback::None);
+        assert_eq!(
+            (next(&mut n), n.fallback),
+            (Active::Rnn, Fallback::FewCores)
+        );
+        n.failed = true;
+        assert_eq!(
+            (next(&mut n), n.fallback),
+            (Active::Rnn, Fallback::FewCores)
+        );
+        assert_eq!(
+            (n.want(true, Engine::Dpdfnet, false), n.fallback),
+            (Active::Rnn, Fallback::Error)
+        );
+
+        n.failed = false;
+        n.set_cpu_threads(Some(5));
+        assert_eq!((next(&mut n), n.fallback), (Active::Dpdf, Fallback::None));
+    }
+
+    #[test]
+    fn few_cores_means_four_threads_or_fewer() {
+        for t in 1..=4 {
+            assert!(few_cores(Some(t)), "{t}");
+        }
+        for t in [5, 6, 8, 64] {
+            assert!(!few_cores(Some(t)), "{t}");
+        }
+        assert!(!few_cores(None), "an unknown count is not low-end");
+    }
+
+    /// A new chain judges this machine's own thread count.
+    #[test]
+    fn chains_read_this_machines_threads() {
+        let t = cpu_threads();
+        assert!(t.is_some_and(|n| n > 0), "every test machine says: {t:?}");
+        if !cfg!(any(target_os = "linux", target_os = "android")) {
+            let sched = std::thread::available_parallelism().ok().map(|n| n.get());
+            assert_eq!(t, sched);
+        } else if let Ok(present) = std::fs::read_to_string("/sys/devices/system/cpu/present") {
+            assert_eq!(t, cpu_list_len(&present), "the kernel's list: {present:?}");
+        }
+        assert_eq!(Ns::new().few_cores, few_cores(t));
+    }
+
+    /// The hardware count comes from the kernel's CPU lists, never the cpuset a thread
+    /// happens to sit in.
+    #[test]
+    fn hardware_threads_read_the_kernel_cpu_lists() {
+        assert_eq!(cpu_list_len("0-7\n"), Some(8));
+        assert_eq!(cpu_list_len("0"), Some(1));
+        assert_eq!(cpu_list_len("0,2-3"), Some(3));
+        assert_eq!(cpu_list_len("0-3,8-11"), Some(8));
+        for bad in [
+            "",
+            "\n",
+            "x",
+            "3-1",
+            "0-",
+            "-1",
+            "0,,1",
+            "0-18446744073709551615",
+        ] {
+            assert_eq!(cpu_list_len(bad), None, "{bad:?}");
+        }
+        // A phone in a background cpuset: the scheduler sees 2, the kernel lists 8.
+        assert_eq!(hardware_threads(Some("0-7"), Some("0-7"), Some(2)), Some(8));
+        assert_eq!(
+            hardware_threads(Some("0-3"), Some("0-63"), Some(4)),
+            Some(4)
+        );
+        assert_eq!(hardware_threads(None, Some("0-5"), Some(2)), Some(6));
+        assert_eq!(hardware_threads(Some("junk"), None, Some(2)), Some(2));
+        assert_eq!(hardware_threads(None, None, None), None);
+    }
+
+    /// A low-end device never re-times a slow calibration; others do, an unknown count too.
+    #[test]
+    fn few_cores_skip_the_retime() {
+        assert!(!retime_wanted(true, Some(4)));
+        assert!(!retime_wanted(true, Some(2)));
+        assert!(retime_wanted(true, Some(5)));
+        assert!(retime_wanted(true, None));
+        assert!(!retime_wanted(false, Some(8)));
     }
 
     /// A new chain reads the process's verdict, the one a re-time clears.

@@ -26,7 +26,8 @@ static const int kDefaultRate = 48000;
 typedef struct {
   uint32_t size;
   int32_t engine;    // 0 off, 1 dpdfnet, 2 rnnoise
-  int32_t fallback;  // 0 none, 1 narrowband, 2 too slow, 3 engine error
+  int32_t fallback;  // 0 none, 1 narrowband, 2 too slow, 3 engine error,
+                     // 4 few CPU threads
   float ns_ms_ema;
   float ns_ms_p99;
   float vad;
@@ -148,7 +149,7 @@ static int HollowVoiceFrameRate(int samples) {
 
 static NSString *const kVoiceEngines[] = {@"off", @"dpdfnet", @"rnnoise"};
 static NSString *const kVoiceFallbacks[] = {@"none", @"narrowband", @"slow",
-                                            @"error"};
+                                            @"error", @"few_cores"};
 
 @implementation CaptureGainProcessor {
   _Atomic(BOOL) _muted;
@@ -479,7 +480,7 @@ static NSString *const kVoiceFallbacks[] = {@"none", @"narrowband", @"slow",
     };
   }
   const int e = st->engine >= 0 && st->engine <= 2 ? st->engine : 0;
-  const int f = st->fallback >= 0 && st->fallback <= 3 ? st->fallback : 3;
+  const int f = st->fallback >= 0 && st->fallback <= 4 ? st->fallback : 3;
   return @{
     @"state" : state,
     @"rc" : @(rc),

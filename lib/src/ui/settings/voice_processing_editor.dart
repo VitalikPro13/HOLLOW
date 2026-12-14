@@ -747,9 +747,10 @@ class _VoiceProcessingEditorState extends ConsumerState<VoiceProcessingEditor> {
 
 /// What noise suppression is running, in plain words, or why it fell back.
 /// Null when the readout says nothing worth a line. An engine [chosen] by name
-/// only ever falls back on an error, so a timing or mic reason is never shown
-/// against it (a readout from before the choice reached the chain says only
-/// what runs); DPDFNet chosen by name on a device too slow for it says so.
+/// only ever falls back on an error, so a timing, mic or core-count reason is
+/// never shown against it (a readout from before the choice reached the chain
+/// says only what runs); DPDFNet chosen by name on a device too slow for it
+/// says so.
 @visibleForTesting
 String? engineStatusLine(bool nsOn, VoiceLiveStats stats,
         {NsEngine chosen = NsEngine.auto}) =>
@@ -775,6 +776,7 @@ String? _engineLine(bool nsOn, VoiceLiveStats stats,
     'narrowband' when auto => 'this mic sends narrowband audio, like a '
         'Bluetooth headset in call mode',
     'slow' when auto => "this device can't keep up with DPDFNet",
+    'few_cores' when auto => 'this device has few processor cores',
     'error' when chosen != NsEngine.rnnoise => 'DPDFNet stopped with an error',
     _ => null,
   };

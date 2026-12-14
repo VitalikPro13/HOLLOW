@@ -346,6 +346,14 @@ impl Voice {
         self.ns.set_offline(on);
     }
 
+    /// Judges the engine choice by `threads` logical CPU threads instead of this machine's
+    /// (tests; the app always uses the machine's).
+    #[doc(hidden)]
+    pub fn set_cpu_threads(&mut self, threads: Option<usize>) {
+        self.ns.set_cpu_threads(threads);
+        self.choose_engine();
+    }
+
     pub fn control(&self) -> Arc<Control> {
         self.ctl.clone()
     }
