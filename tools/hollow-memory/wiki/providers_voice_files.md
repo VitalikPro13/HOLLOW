@@ -788,7 +788,16 @@ Root cause: on video-call connect BOTH peers auto-enabled cameras ~300ms later â
   count moves (in a call); a key the port does not send shows nothing. The desktop mic test is
   shared by the page and the dialog (`MicTestController`, one holder of the mic) and re-renders a
   held take 400 ms after a settings change; a render compares what it rendered with the settings
-  when it ends and renders again if they moved. A double click starts or finishes once; a call or
+  when it ends and renders again if they moved. A re-render (a slider pausing mid-drag) changes
+  nothing on screen (#203): the review row keeps its line and buttons (the spinner slot beside the
+  line is always held, filled only after a second, so the line never wraps when a render starts),
+  each render writes a file of its own and swaps it in, and it holds no mic (`busy` = recording
+  only), so the threshold bar keeps its meter. "Play processed" pressed during a re-render waits
+  and plays the NEW take (`playPending`, the button reads Stop): the file being replaced is never
+  opened, and a playing path is named before the player opens it, so a landing render stops it
+  before deleting. Leftover takes (a crash) go with the boot's `wipe_temp_dir`. Re-record and Discard work during it; the dropped take's render lands
+  nowhere (`_take`). The page never `setState`s for the test: only the rows that read it listen
+  (`test/widget/mic_test_drag_steady_test.dart`). A double click starts or finishes once; a call or
   voice room starting stops a recording at once (`cancelForCall`, from the page's listeners). Its
   panel's leave action is "Discard" (one Done per dialog). Phones show no Live section outside a
   call. Hover help is desktop only; phones show it as the row's
