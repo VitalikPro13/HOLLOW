@@ -5914,7 +5914,18 @@ pub(crate) fn keep_prune_step(
 /// One pass of [`keep_prune_step`]: the channels it took rows from, an entry per prune,
 /// a prune that failed partway included.
 fn keep_prune_once(servers: &[(String, Option<(i64, u32)>)], path: &str, pass: &str) -> Vec<crate::storage::messages::PrunedChannel> {
+    keep_prune_once_in(servers, path, pass, &mut crate::storage::messages::PacedTurns::new(&mut std::thread::sleep))
+}
+
+/// [`keep_prune_once`], its prunes taking the write lock in one `turns`.
+pub(crate) fn keep_prune_once_in(
+    servers: &[(String, Option<(i64, u32)>)],
+    path: &str,
+    pass: &str,
+    turns: &mut crate::storage::messages::PacedTurns,
+) -> Vec<crate::storage::messages::PrunedChannel> {
     let Ok(store) = crate::storage::MessageStore::lease(path, pass) else { return Vec::new() };
+    let peer_now = crate::storage::messages::peer_now();
     let now = super::types::now_ms();
     let mut pruned = Vec::new();
     for (sid, policy) in servers {
@@ -5923,13 +5934,13 @@ fn keep_prune_once(servers: &[(String, Option<(i64, u32)>)], path: &str, pass: &
             hollow_log!("[HOLLOW-RETENTION] {e}");
             continue;
         }
-        let done = what_it_took(store.prune_retention(sid, now), "[HOLLOW-RETENTION]");
+        let done = what_it_took(store.prune_retention_in(sid, now, peer_now, turns), "[HOLLOW-RETENTION]");
         if done.messages > 0 {
             hollow_log!("[HOLLOW-RETENTION] Pruned {} channel messages of {sid}", done.messages);
         }
         pruned.push(done);
     }
-    let done = what_it_took(store.prune_below_window(now), "[HOLLOW-STORAGE]");
+    let done = what_it_took(store.prune_below_window_in(now, peer_now, turns), "[HOLLOW-STORAGE]");
     if done.messages > 0 {
         hollow_log!("[HOLLOW-STORAGE] Pruned {} channel messages below the history window", done.messages);
     }

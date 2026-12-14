@@ -1514,6 +1514,9 @@ pub fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
 /// and nothing is sent, so every other member keeps their copy.
 #[frb]
 pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessages, String> {
+    // Held across the whole clear, apart from the store's lock so reads still get in
+    // between its batches.
+    let _one_clear = SETTINGS_CLEAR.lock().unwrap_or_else(|p| p.into_inner());
     let db = crate::identity::data_dir()?.join("messages.db");
     let on_disk = || -> u64 {
         ["", "-wal"]
@@ -1537,8 +1540,10 @@ pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessage
         })
         .flatten()
         .collect();
-    let cleared = ms.clear_history_in(server_id.as_deref(), &channels, crate::node::frame_auth::now_ms())?;
+    ms.mark_cleared_history(server_id.as_deref(), &channels, crate::node::frame_auth::now_ms())?;
+    let clear = ms.start_clear_finish()?;
     drop(guard);
+    let cleared = finish_clear_between_calls(store, clear)?;
     if cleared.messages > 0 {
         release_pages_between_calls(store);
     }
@@ -1552,6 +1557,33 @@ pub fn clear_server_messages(server_id: Option<String>) -> Result<ClearedMessage
         messages: cleared.messages,
         bytes_freed: before.saturating_sub(on_disk()) + file_bytes,
     })
+}
+
+/// One Settings clear at a time: two at once take turns on the app store's connection,
+/// sharing its temp tables between their batches, and each reports only the rows its own
+/// batches took.
+static SETTINGS_CLEAR: Mutex<()> = Mutex::new(());
+
+/// Delete a marked clear's rows a batch at a time, taking the store's lock only for each
+/// batch: held across the batches and the writers' pauses, it would keep every read of
+/// the open chat and the lists waiting for the whole clear. A store closed meanwhile
+/// leaves the rest to the next start (`finish_interrupted_clear`).
+fn finish_clear_between_calls(
+    store: &Mutex<Option<MessageStore>>,
+    clear: Option<crate::storage::messages::ClearFinish>,
+) -> Result<crate::storage::messages::ClearedHistory, String> {
+    let Some(mut clear) = clear else { return Ok(Default::default()) };
+    let with_store = |f: &mut dyn FnMut(&MessageStore) -> Result<bool, String>| -> Result<bool, String> {
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        f(guard.as_ref().ok_or("Message store is not open")?)
+    };
+    while with_store(&mut |ms| ms.clear_finish_step(&mut clear))? {
+        if clear.turns.pause_due() {
+            std::thread::sleep(crate::storage::messages::WRITER_GAP);
+        }
+    }
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    guard.as_ref().ok_or("Message store is not open")?.end_clear_finish(clear)
 }
 
 /// Give a clear's pages back a step at a time, taking the store's lock only for each step:
@@ -1581,10 +1613,16 @@ pub(crate) fn others_write_at_start() -> bool {
 /// Finish a history clear a crash or kill cut short, at start before anything shows
 /// the rows it had still to delete, and unlink the downloads it had still to unlink.
 pub(crate) fn finish_interrupted_clear(store: &MessageStore) {
-    match store.finish_cleared_history() {
+    let paced = others_write_at_start();
+    let mut pause = |d: std::time::Duration| {
+        if paced {
+            std::thread::sleep(d);
+        }
+    };
+    match store.finish_cleared_history_paced(&mut pause) {
         Ok(rest) if rest.messages > 0 || !rest.files.is_empty() => {
             if rest.messages > 0 {
-                store.release_cleared_pages(others_write_at_start());
+                store.release_cleared_pages(paced);
             }
             let (_, settled) = unlink_cleared_files(&rest);
             let _ = store.forget_cleared_files(&settled);
