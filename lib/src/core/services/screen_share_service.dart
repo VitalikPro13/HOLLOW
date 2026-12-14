@@ -16,6 +16,7 @@ import 'mac_sck_screen_audio_capturer.dart';
 import 'mobile_screen_audio_capturer.dart';
 import 'macos_version.dart';
 import 'setup_failure_grace.dart';
+import 'share_blind_leg.dart';
 import 'share_recv_stats.dart';
 
 /// Method channel exposed by the forked `flutter_webrtc` for the macOS-only
@@ -81,6 +82,11 @@ class ScreenShareService {
   String? _publishedRoute;
   void Function()? onRemoteTrackReady;
   void Function()? onScreenShareEnded; // Track ended (window closed)
+
+  /// An incoming leg is connected and fed yet shows nothing ([ShareBlindLeg]);
+  /// once per peer connection, with the reason. The PC stays open: the owner
+  /// asks for the share again (#202).
+  void Function(String why)? onBlind;
 
   /// How long a `failed` before this link's first connect is held, waiting
   /// for a late candidate, before it counts as a setup failure.
@@ -1402,6 +1408,7 @@ class ScreenShareService {
         _noteRouteIn(stats);
         _noteSendStatsIn(stats);
         _noteRecvStatsIn(stats);
+        _noteBlindIn(stats);
       }
       final pairs = [
         for (final r in stats)
@@ -1626,6 +1633,22 @@ class ScreenShareService {
     }
     final line = _recvStats?.note(stats, debugNow());
     if (line != null) _log('[HOLLOW-SCREEN] Recv stats: $line');
+  }
+
+  ShareBlindLeg? _blind;
+  RTCPeerConnection? _blindPc;
+
+  void _noteBlindIn(List<StatsReport> stats) {
+    if (_capFps != null) return; // Outgoing leg.
+    final pc = _pc;
+    if (!identical(pc, _blindPc)) {
+      _blindPc = pc;
+      _blind = ShareBlindLeg();
+    }
+    final why = _blind?.note(stats, debugNow());
+    if (why == null) return;
+    _log('[HOLLOW-SCREEN] Blind leg: $why');
+    onBlind?.call(why);
   }
 
   /// How often an outgoing leg logs what it sends, from the stats reading the

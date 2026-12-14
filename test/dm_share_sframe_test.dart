@@ -688,6 +688,21 @@ void main() {
       expect(b.currentIn, isNot(same(first)));
       _expectSealed(a, b, sealed: true);
     });
+
+    test('#202: a watched leg that is connected, fed and black is watched '
+        'again', () async {
+      final (a, b) = _newPair(wire);
+      await a.share();
+      await wire.flush();
+      await b.call.watchRemoteScreenShare();
+      await wire.flush();
+      final first = b.currentIn!;
+      expect(first.onBlind, isNotNull);
+      first.onBlind!('400 KiB arrived in 8s, no video packet read');
+      await wire.flush();
+      expect(b.currentIn, isNot(same(first)));
+      _expectSealed(a, b, sealed: true);
+    });
   });
 }
 

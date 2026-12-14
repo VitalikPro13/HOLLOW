@@ -11,7 +11,8 @@ import 'package:flutter_webrtc/flutter_webrtc.dart'
         MediaStreamTrack,
         RTCPeerConnection,
         RTCRtpReceiver,
-        RTCRtpSender;
+        RTCRtpSender,
+        RTCVideoRenderer;
 import 'package:hollow/src/core/providers/forwarder_info_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/providers/webrtc_provider.dart';
@@ -324,6 +325,100 @@ void main() {
     expect(api.signals.last.peer, 'bob');
   });
 
+  group('#202: a watched leg that is connected, fed and black', () {
+    Future<(_Rig, _Leg)> onForwarderLeg() async {
+      final r = await bothSharing(vps: true);
+      final egress = _Leg();
+      r.vc.debugIncomingLegFactory = () => egress;
+      final origin = {'peer': 'bob', 'kind': 'screen', 'stream': 's1'};
+      await r.vc.handleSignal(
+          'bob',
+          'screen_assign',
+          jsonEncode({'origin': origin, 'forwarder': 'fwd-vps'}),
+          'srv',
+          'vc');
+      await r.vc.handleForwarderSignal('fwd-vps', 'fwd_egress_offer',
+          jsonEncode({'origin': origin, 'sdp': 'v=0\r\n'}));
+      await pumpEventQueue();
+      expect(r.vc.getScreenShareRenderer('bob'), isNull,
+          reason: 'the fake leg renders nothing');
+      api.fwdSignals.clear();
+      api.signals.clear();
+      return (r, egress);
+    }
+
+    test('on a forwarder leg asks bob for another route, once', () async {
+      final (r, egress) = await onForwarderLeg();
+      expect(egress.onBlind, isNotNull);
+      egress.onBlind!('400 KiB arrived in 8s, no video packet read');
+      await pumpEventQueue();
+      expect(api.fwdSignals.where((s) => s.startsWith('fwd_detach:')),
+          hasLength(1));
+      final watches = [
+        for (final s in api.signals)
+          if (s.type == 'screen_watch') s.payload['route'],
+      ];
+      expect(watches, ['direct_failed'],
+          reason: 'bob skips that forwarder for us');
+      expect(r.vc.debugAssignedToForwarder('bob'), isFalse);
+      // The detached leg dying is not a second failure.
+      egress.onDisconnected?.call();
+      await pumpEventQueue();
+      expect(api.signals.where((s) => s.type == 'screen_watch'), hasLength(1));
+    });
+
+    test('a blind forwarder leg whose fallback brings no offer is noticed '
+        '(unwatched or watched again)', () async {
+      VoiceChannelNotifier.watchNoShow = const Duration(milliseconds: 60);
+      addTearDown(
+          () => VoiceChannelNotifier.watchNoShow = const Duration(seconds: 20));
+      final r = await bothSharing(vps: true);
+      final egress = _RenderingLeg();
+      r.vc.debugIncomingLegFactory = () => egress;
+      final origin = {'peer': 'bob', 'kind': 'screen', 'stream': 's1'};
+      await r.vc.handleSignal('bob', 'screen_assign',
+          jsonEncode({'origin': origin, 'forwarder': 'fwd-vps'}), 'srv', 'vc');
+      await r.vc.handleForwarderSignal('fwd-vps', 'fwd_egress_offer',
+          jsonEncode({'origin': origin, 'sdp': 'v=0\r\n'}));
+      await pumpEventQueue();
+      expect(r.vc.getScreenShareRenderer('bob'), isNotNull,
+          reason: 'onTrack made a renderer, as on the #202 leg');
+      api.signals.clear();
+      egress.onBlind!('400 KiB arrived in 8s, no video packet read');
+      await pumpEventQueue();
+      // bob never answers the direct_failed watch (signal lost, or bob at its
+      // outgoing cap); the forwarder ends the detached leg.
+      egress.onDisconnected?.call();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await pumpEventQueue();
+      final watches =
+          api.signals.where((s) => s.type == 'screen_watch').length;
+      final stillWatching = r.vc.state.watchingScreenShares.contains('bob');
+      expect(!stillWatching || watches > 1, isTrue,
+          reason: 'after the fallback nothing ever happened: $watches '
+              'screen_watch sent, still watching a dead black leg');
+    });
+
+    test('on a direct leg watches the share again from scratch', () async {
+      final r = await bothSharing();
+      api.signals.clear();
+      r.vc.debugIncomingLegFactory = _Leg.new;
+      await r.vc.handleSignal(
+          'bob', 'screen_offer', jsonEncode({'sdp': 'v=0\r\n'}), 'srv', 'vc');
+      await pumpEventQueue();
+      final leg = r.vc.debugIncomingLeg('bob')! as _Leg;
+      api.signals.clear();
+      leg.onBlind!('12 frame(s) arrived in 8s, none decoded');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await pumpEventQueue();
+      final watches = [
+        for (final s in api.signals)
+          if (s.type == 'screen_watch') s.payload['want'],
+      ];
+      expect(watches, [false, true]);
+    });
+  });
+
   test('a re-watch landing while the old leg closes keeps its decryptor',
       () async {
     final r = await bothSharing();
@@ -580,6 +675,10 @@ class _Api implements RustLibApi {
   Future<String?> crateApiNetworkGetLocalDevicePeerId() async => 'me-device';
 
   @override
+  Future<String?> crateApiStorageLoadSetting({required String key}) async =>
+      null;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) =>
       invocation.memberName.toString().contains('crateApi')
           ? Future<void>.value()
@@ -625,6 +724,15 @@ class _Leg extends ScreenShareService {
   Completer<void>? closeGate;
 
   @override
+  Future<String> handleOffer(String sdp) async =>
+      'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n';
+
+  @override
+  Future<String?> gatheredLocalSdp(
+          {Duration timeout = const Duration(seconds: 10)}) async =>
+      null;
+
+  @override
   Future<bool> updateResolutionCap(int maxWidth, int maxHeight) async => true;
 
   @override
@@ -643,6 +751,12 @@ class _Leg extends ScreenShareService {
     closes++;
     await closeGate?.future;
   }
+}
+
+class _RenderingLeg extends _Leg {
+  final RTCVideoRenderer _r = RTCVideoRenderer();
+  @override
+  RTCVideoRenderer? get remoteRenderer => _r;
 }
 
 class _Capture extends MediaStream {

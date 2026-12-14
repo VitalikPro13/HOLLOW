@@ -326,6 +326,8 @@ function Get-FleetAgentLaunch($agent) {
             if ($env:FLEET_LAUNCH_BUDGET) { $set = "`$env:FLEET_LAUNCH_BUDGET='$($env:FLEET_LAUNCH_BUDGET)'; " }
             # A diagnosis run's libwebrtc log level reaches the Windows peers too.
             if ($env:HOLLOW_WEBRTC_LOG -match '^[a-z]+$') { $set += "`$env:HOLLOW_WEBRTC_LOG='$($env:HOLLOW_WEBRTC_LOG)'; " }
+            # The forwarder lane (wiki fleet_probe): viewers report route=relay.
+            if ($env:HOLLOW_FORCE_RELAY_ROUTE -eq '1') { $set += "`$env:HOLLOW_FORCE_RELAY_ROUTE='1'; " }
             $line = "Set-Location '$tree'; New-Item -ItemType Directory -Force .team | Out-Null; ${set}& .\scripts\fleet_agent_attach.ps1 $agent $($script:FleetAgentSession) 2>> .team\agent-$agent.err"
             return [pscustomobject]@{ Ssh = $sshArgs + @($target); Line = $line; Target = $target; Local = $false }
         }
