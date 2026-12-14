@@ -1355,7 +1355,10 @@ release". New journeys and scenarios, and what each needs:
   `regress_busy_join` (a, b, c), `regress_two_device_file` (attach to
   `fleet_device_link.ps1 -KeepUp`), and on the phones `mobile_call`, `mobile_voice_kick`.
 - The forwarder lane: `HOLLOW_FORCE_RELAY_ROUTE=1` in the environment of
-  `fleet.ps1 -Scenario regress_voice3` makes the viewer report `route=relay`.
+  `fleet.ps1 -Scenario regress_voice3` makes the viewer report `route=relay`. `windows:` peers get it
+  through the PC agent (`fleet_remote.ps1` sets it on the attach line, `fleet_agent_attach.ps1` puts it
+  in `env.txt`). Never drive a SHARE fleet by running fleet.ps1 inside an ssh session on the PC: its
+  peers land outside the desktop session and the picker shows "No screens found" (#202, Dec 14).
 - A 0.11.1 fleet: `git worktree add --detach D:/dev/wt/s36-legacy v0.11.1-beta`, then run
   that tree's own `fleet.ps1 -Build` and `fleet_device_link.ps1 -KeepUp` with `TEMP` and
   `TMP` set to a scratch folder: fixtures and run dirs follow `$env:TEMP` and Stop-Fleet

@@ -1,0 +1,693 @@
+{
+ "_": [
+  "Issue #202. a shares Screen 1 in a voice room; b and c watch. With one direct copy per share,",
+  "the second viewer rides a forwarder branch; with HOLLOW_FORCE_RELAY_ROUTE=1 both ride the relay's",
+  "forwarder. After 20 minutes the share's RTP seq has wrapped at the ingest;",
+  "both viewers stop watching and watch again. Before the fix the forwarder-served viewer stays black",
+  "(its log: 'Failed to unprotect SRTP packet, err=7' on every packet, share_frames fails); after it,",
+  "both play. Read every peer's hollow_debug.log for 'Assigned to', '[HOLLOW-FWD]', 'Blind leg',",
+  "'shows nothing' and 'Failed to unprotect'. Screen 1 only, on an UNLOCKED desktop. Runs on the official relay with",
+  "-AllowProduction and throwaway fixtures (Vitalik, Dec 14); a long watch, never a flood.",
+  "run (PC, FLEET_LANE=1): powershell -File scripts/fleet.ps1 -Scenario issue202_fwd_rewatch -Peers a,b,c -AllowProduction",
+  "(Run A sets HOLLOW_FORCE_RELAY_ROUTE=1 so both viewers ride the relay's forwarder; Run B leaves it unset)"
+ ],
+ "peers": [
+  "a",
+  "b",
+  "c"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "b",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_B"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:My Awesome Server",
+   "value": "s202-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "server:s202-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "s202-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Create channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Create channel",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > type:TextField",
+   "value": "stage202-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:stage202-${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "right_click",
+   "target": "server:s202-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Invite people"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:HollowCopyField",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "target": "type:HollowCopyField",
+   "as": "INVITE"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:s202-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "s202-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:stage202-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Create a server"
+  },
+  {
+   "peer": "c",
+   "op": "enter_text",
+   "target": "hint:Invite link",
+   "value": "${INVITE}"
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Join",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "server:s202-${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "c",
+   "op": "open_server",
+   "name": "s202-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "channel:stage202-${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "stage202-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "open_channel",
+   "name": "stage202-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "stage202-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "stage202-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "open_channel",
+   "name": "stage202-${RUN}"
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Leave the room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "c",
+   "op": "open_channel",
+   "name": "stage202-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "count": 3,
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "count": 3,
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "type:_VoiceParticipantRow",
+   "count": 3,
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 6000,
+   "why": "Legs connect."
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "#202: a shares Screen 1; b and c watch (one direct copy, so one viewer rides an embedded forwarder)"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Share your screen",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Screen 1",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ScreenShareDialog > text:Share",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "type:ScreenShareDialog",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Stop sharing",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Watch probe-a's screen",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Watch probe-a's screen",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:RTCVideoView",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Watch probe-a's screen",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Watch probe-a's screen",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "type:RTCVideoView",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 8000,
+   "why": "The watch legs settle, the second viewer onto a forwarder branch."
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "a's share plays on b at the first watch"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "a's share plays on c at the first watch"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "#202: the share runs long enough for its 16-bit RTP seq to wrap at the forwarder's ingest (65,536 packets)"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 1 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 2 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 3 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 4 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 5 of 20"
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "still plays on b, minute 5"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "still plays on c, minute 5"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 6 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 7 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 8 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 9 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 10 of 20"
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "still plays on b, minute 10"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "still plays on c, minute 10"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 11 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 12 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 13 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 14 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 15 of 20"
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "still plays on b, minute 15"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "still plays on c, minute 15"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 16 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 17 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 18 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 19 of 20"
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 60000,
+   "why": "share running, minute 20 of 20"
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "still plays on b, minute 20"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 4000,
+   "why": "still plays on c, minute 20"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "PROOF #202: b and c stop watching and watch again; each must play again within 25 s (fixed forwarder: at once; unfixed forwarder: through the blind-leg heal)"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Stop watching",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Watch probe-a's screen",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Watch probe-a's screen",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:RTCVideoView",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "text:Stop watching",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "semantics:Watch probe-a's screen",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "c",
+   "op": "tap",
+   "target": "semantics:Watch probe-a's screen",
+   "index": 0
+  },
+  {
+   "peer": "c",
+   "op": "wait_for",
+   "target": "type:RTCVideoView",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 25000,
+   "why": "On the unfixed relay forwarder the re-attached leg is blind (SRTP err=7); the blind-leg heal (8 s) walks the ladder to another route."
+  },
+  {
+   "peer": "b",
+   "op": "share_frames",
+   "advancing_ms": 3000,
+   "why": "a's share plays on b after the re-watch"
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "rewatch_b"
+  },
+  {
+   "peer": "c",
+   "op": "share_frames",
+   "advancing_ms": 3000,
+   "why": "a's share plays on c after the re-watch"
+  },
+  {
+   "peer": "c",
+   "op": "shot",
+   "name": "rewatch_c"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "#202 done"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Stop sharing",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 2000
+  }
+ ]
+}

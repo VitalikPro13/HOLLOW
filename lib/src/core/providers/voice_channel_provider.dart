@@ -487,6 +487,21 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   @visibleForTesting
   static Duration shareDecryptGrace = const Duration(seconds: 4);
 
+  /// How long a watch waits for a share it was promised (an assignment, a
+  /// fallback) to show before walking on.
+  @visibleForTesting
+  static Duration watchNoShow = const Duration(seconds: 20);
+
+  /// Incoming legs we gave up on as blind (#202): they keep a renderer until
+  /// a new leg replaces them, but never count as showing the share.
+  final Expando<bool> _blindLegs = Expando('blind share legs');
+
+  /// Whether [originPeer]'s share shows on a leg we have not given up on.
+  bool _showsShare(String originPeer) {
+    final leg = _incomingScreenShares[originPeer];
+    return leg?.remoteRenderer != null && _blindLegs[leg!] != true;
+  }
+
   /// Cached SFrame keys from MLS epoch changes, applied when the service is
   /// (re)created. channelId == null is the server-wide group key; a non-null one
   /// is a restricted channel's MLS SUBGROUP key and applies ONLY to that voice
@@ -571,6 +586,14 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// Test seam: builds the direct per-viewer share leg.
   @visibleForTesting
   ScreenShareService Function()? debugDirectLegFactory;
+
+  /// Test seam: builds the leg a share we watch arrives on.
+  @visibleForTesting
+  ScreenShareService Function()? debugIncomingLegFactory;
+
+  @visibleForTesting
+  ScreenShareService? debugIncomingLeg(String originPeer) =>
+      _incomingScreenShares[originPeer];
 
   @visibleForTesting
   ScreenShareService? debugDirectLeg(String viewer) =>
@@ -2685,11 +2708,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       await _dropShareReceivers(originPeer);
     }
 
-    final service = ScreenShareService(
-      localPeerId: localPeerId,
-      iceServers: iceConfig,
-      forwarderLeg: viaForwarder,
-    );
+    final service = debugIncomingLegFactory?.call() ??
+        ScreenShareService(
+          localPeerId: localPeerId,
+          iceServers: iceConfig,
+          forwarderLeg: viaForwarder,
+        );
     if (!viaForwarder) _incomingShareDeliverer[originPeer] = delivererPeer;
 
     service.preferredAudioOutputDeviceId =
@@ -2742,6 +2766,26 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         _rerequestDirectShare(originPeer);
       };
     }
+
+    // Connected, fed, and black (#202): ask for the share again. A forwarder
+    // leg walks the ladder (the sharer skips that forwarder for us), and once
+    // the ladder is spent, or on a direct leg, fresh legs at both ends.
+    service.onBlind = (why) {
+      if (_incomingScreenShares[originPeer] != service) return;
+      _vcLog('[HOLLOW-VC] Share leg from $originPeer shows nothing ($why)');
+      if (viaForwarder &&
+          _screenAssignments.containsKey(originPeer) &&
+          (_fwdFallbackCount[originPeer] ?? 0) < 2) {
+        // The detach ends this leg at the forwarder: its death is not a
+        // second failure. The sharer's next offer replaces it; until then
+        // the no-show timer must not take this leg for the share.
+        service.onDisconnected = null;
+        _blindLegs[service] = true;
+        _fallbackToDirect(originPeer);
+      } else {
+        _rewatchShare(originPeer);
+      }
+    };
 
     _incomingScreenShares[originPeer] = service;
     _incomingShareOrigins[originPeer] = (
@@ -4024,12 +4068,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// retired. No-op when a renderer is already live; the fired timer re-checks.
   void _armWatchNoShowTimer(String originPeer) {
     if (!state.watchingScreenShares.contains(originPeer)) return;
-    if (getScreenShareRenderer(originPeer) != null) return;
+    if (_showsShare(originPeer)) return;
     _watchConnectTimers.remove(originPeer)?.cancel();
-    _watchConnectTimers[originPeer] = Timer(const Duration(seconds: 20), () {
+    _watchConnectTimers[originPeer] = Timer(watchNoShow, () {
       _watchConnectTimers.remove(originPeer);
       if (!state.watchingScreenShares.contains(originPeer)) return;
-      if (getScreenShareRenderer(originPeer) != null) return;
+      if (_showsShare(originPeer)) return;
       if ((_fwdFallbackCount[originPeer] ?? 0) < 2) {
         _fallbackToDirect(originPeer);
         return;
@@ -4379,10 +4423,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         .catchError((_) {});
     // Fresh 20 s window for the direct offer to land.
     _watchConnectTimers.remove(originPeer)?.cancel();
-    _watchConnectTimers[originPeer] = Timer(const Duration(seconds: 20), () {
+    _watchConnectTimers[originPeer] = Timer(watchNoShow, () {
       _watchConnectTimers.remove(originPeer);
       if (!state.watchingScreenShares.contains(originPeer)) return;
-      if (getScreenShareRenderer(originPeer) != null) return;
+      if (_showsShare(originPeer)) return;
       debugPrint('[HOLLOW-VC] Direct fallback for $originPeer timed out — reverting');
       stopWatchingScreenShare(originPeer);
       _toast("Couldn't connect to the screen share", HollowToastType.error);
@@ -4472,10 +4516,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // If no offer produces a live track in time, revert so the tile doesn't
     // spin forever. A dead forwarder assignment walks the ladder first.
     _watchConnectTimers.remove(peerId)?.cancel();
-    _watchConnectTimers[peerId] = Timer(const Duration(seconds: 20), () {
+    _watchConnectTimers[peerId] = Timer(watchNoShow, () {
       _watchConnectTimers.remove(peerId);
       if (!state.watchingScreenShares.contains(peerId)) return;
-      if (getScreenShareRenderer(peerId) != null) return;
+      if (_showsShare(peerId)) return;
       if (_screenAssignments.containsKey(peerId) &&
           (_fwdFallbackCount[peerId] ?? 0) < 2) {
         _fallbackToDirect(peerId);

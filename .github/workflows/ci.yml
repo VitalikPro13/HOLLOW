@@ -282,6 +282,43 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # The media forwarder sits behind the `forwarder` feature, which the suite
+  # above never builds: its tests (SRTP numbering, admission, the real-pump
+  # loopback) run here, with clippy on the same build.
+  forwarder:
+    name: Forwarder tests (--features forwarder)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools (aws-lc)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cmake
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$HOLLOW_RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$HOLLOW_RUST_TOOLCHAIN"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/hollow_core -> target
+          key: forwarder
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Forwarder tests
+        working-directory: rust/hollow_core
+        run: "cargo test --locked --lib --features forwarder -- forwarder:: node::embedded_forwarder::"
+
+      - name: Clippy with the forwarder
+        working-directory: rust/hollow_core
+        run: cargo clippy --locked --lib --tests --features forwarder
+
   supply-chain:
     # Dependencies, secrets and these workflows (SECURITY_AUDIT_PLAN.md 2.8,
     # items 1-2). Its own job so a new advisory or leak reads as its own red

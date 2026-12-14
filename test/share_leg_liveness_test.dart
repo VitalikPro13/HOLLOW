@@ -143,6 +143,36 @@ void main() {
     expect(dead, isNull);
   });
 
+  test('#202: a leg fed 400 KB/s that reads no video packet is reported '
+      'blind once, and stays open for its owner to replace', () {
+    final blindAt = <int>[];
+    int? deadAt;
+    fakeAsync((async) {
+      final start = DateTime(2026, 12, 14);
+      ScreenShareService.debugNow = () => start.add(async.elapsed);
+      final pc = _Pc(() => [
+            _pair('P2',
+                t: 1 + async.elapsed.inSeconds,
+                bytes: 3000 + 400000 * async.elapsed.inSeconds),
+          ]);
+      final leg = ScreenShareService(localPeerId: 'me', iceServers: const {})
+        ..debugAdoptIncomingPc(pc)
+        ..onBlind = ((_) => blindAt.add(async.elapsed.inSeconds))
+        ..onDisconnected = () => deadAt ??= async.elapsed.inSeconds;
+      leg.debugConnectionState(
+          RTCPeerConnectionState.RTCPeerConnectionStateConnected);
+      async.elapse(const Duration(seconds: 40));
+      leg.onDisconnected = null;
+      leg.debugConnectionState(
+          RTCPeerConnectionState.RTCPeerConnectionStateClosed);
+      async.flushTimers();
+    });
+    expect(blindAt, hasLength(1));
+    expect(blindAt.single, inInclusiveRange(8, 10));
+    expect(deadAt, isNull, reason: 'packets arrive: the transport is alive');
+    expect(_logs.where((l) => l.contains('Blind leg:')), hasLength(1));
+  });
+
   test('a pair that drops out of the reading is no sign of life', () {
     const silentFrom = 10;
     final dead = runLeg((s) => [

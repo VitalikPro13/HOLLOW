@@ -749,6 +749,20 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   relayed leg dead 3 s after connect (in a room that re-watched the share, a visible blink).
   Only a counter that rose counts; a pair dropping out of the reading is no sign of life.
   `test/share_leg_liveness_test.dart`, wiki `services_voice_webrtc` "Share leg liveness".
+- A forwarder egress leg's RTP sequence is the LEG's own: it starts in rollover 0 and never
+  jumps (`forwarder/simulcast.rs` `LayerSelect`, #202). Never hand str0m the ingest's extended
+  seq as is: a viewer's SRTP starts at ROC 0, so every leg attached after the share's seq wrapped
+  fails authentication on every packet, forever, while its transport looks healthy. A forwarder
+  fix reaches the relay's forwarder only by its own deploy (the embedded one rides the app).
+- A watched share leg that is connected and fed but shows nothing is BLIND (`ShareBlindLeg`,
+  `share_blind_leg.dart`): bytes on the pairs beyond its audio while the video receiver counts no
+  packet, or frames that arrive and never decode, as a RATE within one 8 s window (a window short of
+  its count starts over: a still share's RTCP must never add up to blind). Once per leg, `onBlind`:
+  a VC forwarder leg walks the ladder (`_fallbackToDirect`, its own `onDisconnected` cleared first:
+  the detach is not a second failure; the leg is marked so no no-show timer takes its renderer for
+  the share, `_showsShare`), a direct leg or a spent ladder re-watches (`_rewatchShare`, 3 per share),
+  a DM leg uses the call's 3 re-watches. The liveness watchdog can never see this: packets arrive.
+  `test/share_blind_leg_test.dart`, `vc_share_stop_keeps_watch_test.dart` "#202".
 - A capture that fails for good (shared window closed) ends the share through the ONE existing
   path: wrapper `OnError` -> plugin `desktopCaptureEnded` -> track `muted` -> the 2 s share
   pollers -> `stopScreenShare()`. Never a second stop path. Wiki `services_voice_webrtc`.

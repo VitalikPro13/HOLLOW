@@ -3161,6 +3161,21 @@ class CallNotifier extends Notifier<CallState> {
       state = state.copyWith();
     };
 
+    // Connected, fed and black (#202): fresh legs at both ends, from the same
+    // three re-watches a failing decryptor gets.
+    incoming.onBlind = (why) {
+      if (lost() || !state.watchingRemoteShare) return;
+      if (_shareRewatches >= 3) {
+        _callLog('[HOLLOW-CALL] The share we watch shows nothing ($why); '
+            'not watching it again');
+        return;
+      }
+      _shareRewatches++;
+      _callLog('[HOLLOW-CALL] The share we watch shows nothing ($why); '
+          'watching it again');
+      unawaited(_rewatchRemoteShare().catchError((Object _) {}));
+    };
+
     try {
       final output = await ref.read(audioOutputDeviceProvider.future);
       incoming.preferredAudioOutputDeviceId = output;
