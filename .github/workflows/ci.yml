@@ -319,6 +319,37 @@ jobs:
         working-directory: rust/hollow_core
         run: cargo clippy --locked --lib --tests --features forwarder
 
+  commit-headers:
+    # Every new commit's subject is a Conventional Commits header in the form
+    # the comrules skill asks for (scripts/check_commit_headers.sh). Commits
+    # made before the checker existed are skipped, so old history and branches
+    # started before it never turn this red.
+    name: Commit headers
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check commit headers
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            range="$PR_BASE..$PR_HEAD"
+          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && ! [[ $PUSH_BEFORE =~ ^0+$ ]]; then
+            range="$PUSH_BEFORE..$SHA"
+          else
+            range="$SHA^!"
+          fi
+          bash scripts/check_commit_headers.sh "$range"
+
   supply-chain:
     # Dependencies, secrets and these workflows (SECURITY_AUDIT_PLAN.md 2.8,
     # items 1-2). Its own job so a new advisory or leak reads as its own red
