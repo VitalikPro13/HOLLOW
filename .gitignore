@@ -176,6 +176,10 @@ packages/flutter_webrtc/third_party/**
 !packages/flutter_webrtc/third_party/libwebrtc/capture_probe/**
 !packages/flutter_webrtc/third_party/libwebrtc/vector_probe/
 !packages/flutter_webrtc/third_party/libwebrtc/vector_probe/**
+!packages/flutter_webrtc/third_party/libwebrtc/capture_channels_probe/
+!packages/flutter_webrtc/third_party/libwebrtc/capture_channels_probe/**
+!packages/flutter_webrtc/third_party/libwebrtc/pace_probe/
+!packages/flutter_webrtc/third_party/libwebrtc/pace_probe/**
 !packages/flutter_webrtc/third_party/libwebrtc/hollow-wayland-desktop-capture.patch
 !packages/flutter_webrtc/third_party/libwebrtc/include/
 !packages/flutter_webrtc/third_party/libwebrtc/include/**
