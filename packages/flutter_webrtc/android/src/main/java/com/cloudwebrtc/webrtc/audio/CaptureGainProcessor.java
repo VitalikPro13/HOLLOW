@@ -35,7 +35,7 @@ public class CaptureGainProcessor
     private static final float LEVEL_DECAY_DB_PER_FRAME = 0.4f;
     private static final float LEVEL_FLOOR_DB = -100.0f;
     private static final String[] ENGINES = {"off", "dpdfnet", "rnnoise"};
-    private static final String[] FALLBACKS = {"none", "narrowband", "slow", "error"};
+    private static final String[] FALLBACKS = {"none", "narrowband", "slow", "error", "few_cores"};
 
     private final VoiceApi api;
 
@@ -355,7 +355,7 @@ public class CaptureGainProcessor
         final int e = (int) st[0];
         final int f = (int) st[1];
         m.put("engine", ENGINES[e >= 0 && e <= 2 ? e : 0]);
-        m.put("fallback", FALLBACKS[f >= 0 && f <= 3 ? f : 3]);
+        m.put("fallback", FALLBACKS[f >= 0 && f <= 4 ? f : 3]);
         m.put("nsMs", (double) st[2]);
         m.put("nsMsP99", (double) st[3]);
         m.put("vad", (double) st[4]);

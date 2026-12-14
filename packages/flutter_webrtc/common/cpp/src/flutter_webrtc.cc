@@ -55,9 +55,9 @@ static EncodableMap VoiceStatusMap(FlutterCaptureGainProcessor::VoiceState state
   }
   static const char* const kEngines[] = {"off", "dpdfnet", "rnnoise"};
   static const char* const kFallbacks[] = {"none", "narrowband", "slow",
-                                           "error"};
+                                           "error", "few_cores"};
   const int e = st->engine >= 0 && st->engine <= 2 ? st->engine : 0;
-  const int f = st->fallback >= 0 && st->fallback <= 3 ? st->fallback : 3;
+  const int f = st->fallback >= 0 && st->fallback <= 4 ? st->fallback : 3;
   m[EncodableValue("engine")] = EncodableValue(std::string(kEngines[e]));
   m[EncodableValue("fallback")] = EncodableValue(std::string(kFallbacks[f]));
   m[EncodableValue("nsMs")] = EncodableValue(static_cast<double>(st->ns_ms_ema));

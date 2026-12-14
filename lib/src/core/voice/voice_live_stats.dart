@@ -6,7 +6,7 @@ class VoiceLiveStats {
   /// "dpdfnet", "rnnoise" or "off".
   final String? engine;
 
-  /// "none", "narrowband", "slow" or "error".
+  /// "none", "narrowband", "slow", "error" or "few_cores".
   final String? fallback;
   final double? nsMs;
   final double? vad;

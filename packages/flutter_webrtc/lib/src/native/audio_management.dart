@@ -205,7 +205,7 @@ class NativeAudioManagement {
   ///   frame (true while off) and the level it judges (-100 while off).
   /// - `voice` (a `Map<String, dynamic>`): `state` (loading, ready, failed,
   ///   unavailable, bypassed), `engine` (dpdfnet, rnnoise, off), `fallback`
-  ///   (none, narrowband, slow, error), `frames` (> 0 is THE proof the chain
+  ///   (none, narrowband, slow, error, few_cores), `frames` (> 0 is THE proof the chain
   ///   ran) and, only while a chain runs, `nsMs`, `nsMsP99`, `vad`,
   ///   `inputDb`, `outputDb`, `levelerDb`, `upwardDb`, `compGrDb`,
   ///   `limiterGrDb`, `deessGrDb`, `delayMs` (a missing `delayMs` means

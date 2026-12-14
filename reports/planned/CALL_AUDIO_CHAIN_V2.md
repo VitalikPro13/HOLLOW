@@ -74,6 +74,9 @@ Rules that come from the measurements:
   lift <= 0" and "knock lift <= 0" pin this.
 - Narrowband input (capture or device at 16 kHz or less, Bluetooth hands-free) uses RNNoise
   in Automatic mode; DPDFNet is fullband-trained and does worse there.
+- Low-end devices (0.15.2, Vitalik Dec 14): Automatic uses RNNoise where the OS reports 4 or
+  fewer logical CPU threads. DPDFNet kept real time on a 2-core sharer, so no timing verdict
+  fired, yet it cost about 18% of the screen share frame rate. A choice by name is kept.
 - Weak devices: Automatic only. A device that cannot keep real time (calibration fast frames
   over 5 ms, re-timed later; or live median over 5 ms and p99 over 8 ms in two 5 s windows)
   falls back to RNNoise and Settings says so. An engine chosen by name is never judged on time

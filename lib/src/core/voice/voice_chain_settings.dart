@@ -35,8 +35,8 @@ enum VoicePreset {
       );
 }
 
-/// Noise suppression engine. [auto] = DPDFNet, RNNoise on narrowband or
-/// slow devices.
+/// Noise suppression engine. [auto] = DPDFNet, RNNoise on narrowband input,
+/// slow devices or ones with 4 or fewer CPU threads (Rust decides).
 enum NsEngine {
   auto('auto', 'Automatic'),
   dpdfnet('dpdfnet', 'DPDFNet'),

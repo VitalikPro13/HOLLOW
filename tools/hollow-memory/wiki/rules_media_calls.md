@@ -390,8 +390,11 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `test/widget/input_threshold_test.dart`, `test/overlay_mic_test.dart`).
 - The capture post-chain is ONE Rust crate since 0.15.1 (`rust/hollow_voice`, design
   `reports/planned/CALL_AUDIO_CHAIN_V2.md` section 3): sanitize, trim, noise suppression
-  (DPDFNet-2 via `hollow_dpdf` by default, RNNoise light engine, automatic = RNNoise at
-  <= 16 kHz input or when DPDFNet cannot keep real time; an engine CHOSEN by name is never
+  (DPDFNet-2 via `hollow_dpdf` by default, RNNoise light engine, automatic = RNNoise on a
+  device with 4 or fewer logical CPU threads (fallback 4 `few_cores`; the HARDWARE count,
+  Linux/Android from sysfs `present`, never the thread's cpuset; checked before every timing
+  verdict so no re-time undoes it, and such a device never re-times; tests pin the count with
+  `Voice::set_cpu_threads`, CI runners have 4), at <= 16 kHz input or when DPDFNet cannot keep real time; an engine CHOSEN by name is never
   judged on time, only a failure moves it; "cannot keep real time" = two 5 s windows in a
   row with median > 5 ms AND p99 > 8 ms of the 10 ms frame, retried after a backoff, or a
   calibration whose fast frames take > 5 ms, re-timed in the background so app-start load

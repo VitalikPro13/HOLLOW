@@ -131,6 +131,7 @@ fn dpdfnet_first_frame_after_rnnoise_allocates_nothing() {
     hollow_voice::ns::dpdf_shared().unwrap();
     std::thread::spawn(|| {
         let mut v = chain(16000, Settings::default());
+        v.set_cpu_threads(Some(8));
         let mut f16 = vec![0f32; 160];
         let mut f48 = vec![0f32; 480];
         fill(&mut f16, 0);

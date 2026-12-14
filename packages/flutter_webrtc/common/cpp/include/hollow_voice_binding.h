@@ -20,7 +20,8 @@
 struct HollowVoiceStats {
   uint32_t size;
   int32_t engine;    // 0 off, 1 dpdfnet, 2 rnnoise
-  int32_t fallback;  // 0 none, 1 narrowband, 2 too slow, 3 engine error
+  int32_t fallback;  // 0 none, 1 narrowband, 2 too slow, 3 engine error,
+                     // 4 few CPU threads
   float ns_ms_ema;
   float ns_ms_p99;
   float vad;  // 0..1, -1 unknown
