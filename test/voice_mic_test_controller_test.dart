@@ -1,6 +1,7 @@
 // The desktop microphone test: a take renders through the chain as set, and
 // a settings change while the take is held renders it again with the new
 // values (so Customize plays what the change sounds like).
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -141,5 +142,87 @@ void main() {
     expect(renders, isEmpty);
     expect(notes.single, contains('a call started'));
     c.dispose();
+  });
+
+  // #203: a re-render keeps the review on screen, so its buttons stay live.
+  group('during a re-render', () {
+    Future<MicTestController> held() async {
+      final c = controller();
+      await c.start();
+      for (var i = 0; i < 20; i++) {
+        mic.feed(8000);
+      }
+      await Future<void>.delayed(Duration.zero);
+      await c.finish();
+      return c;
+    }
+
+    late Completer<void> gate;
+    Future<void> slowRenders() async {
+      gate = Completer<void>();
+      MicTestController.render = (inPath, outPath, s) async {
+        renders.add(s);
+        await gate.future;
+        File(outPath).writeAsBytesSync(File(inPath).readAsBytesSync());
+        return true;
+      };
+    }
+
+    Future<void> startRerender(MicTestController c) async {
+      current = VoiceChainSettings.natural;
+      c.settingsChanged();
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      expect(c.rendering, isTrue);
+    }
+
+    test('the review stays, the old take plays, the mic stays free', () async {
+      final c = await held();
+      final before = c.processedPath;
+      await slowRenders();
+      await startRerender(c);
+      expect(c.rerendering, isTrue);
+      expect(c.reviewing, isTrue);
+      expect(c.idle, isFalse);
+      expect(c.busy, isFalse, reason: 'an offline render holds no device');
+      expect(c.processedPath, before);
+      expect(File(before!).existsSync(), isTrue);
+
+      gate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(c.rendering, isFalse);
+      expect(c.processedPath, isNot(before));
+      expect(File(c.processedPath!).existsSync(), isTrue);
+      expect(File(before).existsSync(), isFalse, reason: 'swapped, not kept');
+      c.dispose();
+    });
+
+    test('Discard drops the take and the render lands nowhere', () async {
+      final c = await held();
+      await slowRenders();
+      await startRerender(c);
+      c.discard();
+      expect(c.idle, isTrue);
+      gate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(c.idle, isTrue, reason: 'the late render brings nothing back');
+      expect(c.processedPath, isNull);
+      expect(dir.listSync(), isEmpty, reason: 'no file left behind');
+      c.dispose();
+    });
+
+    test('Re-record starts a new take at once', () async {
+      final c = await held();
+      await slowRenders();
+      await startRerender(c);
+      await c.start();
+      expect(c.recording, isTrue);
+      expect(c.rendering, isFalse);
+      gate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(c.recording, isTrue, reason: 'the old render leaves it alone');
+      expect(c.reviewing, isFalse);
+      await c.finish();
+      c.dispose();
+    });
   });
 }

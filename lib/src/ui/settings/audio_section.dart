@@ -158,11 +158,7 @@ class _AudioVideoSettingsViewState
     notify: (message, type) {
       if (mounted) HollowToast.show(context, message, type: type);
     },
-  )..addListener(_micTestChanged);
-
-  void _micTestChanged() {
-    if (mounted) setState(() {});
-  }
+  );
 
   @override
   void initState() {
@@ -420,6 +416,7 @@ class _AudioVideoSettingsViewState
       if (prev?.valueOrNull != next.valueOrNull) _micTest.settingsChanged();
     });
     final chainState = ref.watch(voiceChainSettingsProvider);
+    final inputDeviceId = ref.watch(audioInputDeviceProvider).valueOrNull;
     final chain = chainState.valueOrNull ?? VoiceChainSettings.defaults;
     final releaseState = _isDesktop ? ref.watch(pttReleaseDelayProvider) : null;
     final releaseMs = releaseState?.valueOrNull ?? kPttReleaseDefaultMs;
@@ -483,9 +480,13 @@ class _AudioVideoSettingsViewState
                     _editChain((s) => s.copyWith(gainDb: v), persist: false),
                 onChangeEnd: (v) => _editChain((s) => s.copyWith(gainDb: v)),
               ),
-            InputThresholdRows(
-              micBusy: _micTest.busy,
-              inputDeviceId: ref.watch(audioInputDeviceProvider).valueOrNull,
+            // Only the bar follows the test; the page never rebuilds for it.
+            ListenableBuilder(
+              listenable: _micTest,
+              builder: (context, _) => InputThresholdRows(
+                micBusy: _micTest.busy,
+                inputDeviceId: inputDeviceId,
+              ),
             ),
           ],
         ),

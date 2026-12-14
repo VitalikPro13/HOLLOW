@@ -119,6 +119,11 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   count of visible rows, and a thumb drag scrolls by pixels (#158: a narrow voice-room chat's
   thumb resized and the list flicked under a still pointer). Wiki `ui_chat_pane_shared`.
 - No long-press tooltips on touch: a control must be understandable from its icon/label; tooltips are hover-only (Vitalik 11-18; `HollowTooltip` is hover-only, the theme's Material `TooltipThemeData` is `triggerMode: manual`; `ui_polish_0141_test` "no long-press tooltips on touch"). A tooltip whose text moves while it is read (a live readout) takes `HollowTooltip(live: true)`: the default closes on a new message and stays closed until the pointer leaves and returns. A readout of several values passes `content:` (rows only, design language 4.3a, never prose); controls in a floating bar sit under `HollowTooltipAnchor` so their tooltips clear the bar's edge.
+- Work a control starts while it is held (a slider pausing mid-drag re-rendering the mic-test take)
+  never swaps a row for a busy line or changes a height above or beside the control: the row under
+  the pointer jumps and the page flickers on every pause (#203). Keep the row, show a slow job with
+  a `delayed` spinner, and rebuild only what reads the job (a `ListenableBuilder`, never a page
+  `setState`). `test/widget/mic_test_drag_steady_test.dart`.
 - Per-item opacity: `AnimatedOpacity` (GPU-composited), never the `Opacity` widget.
 - A card that returns `SizedBox.shrink()` once `!controller.isAnimating` must rebuild when its
   exit ends (a `dismissed` status listener): nothing else rebuilds it, so the faded card keeps

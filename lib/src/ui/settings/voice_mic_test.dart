@@ -76,9 +76,21 @@ class MicTestController extends ChangeNotifier {
   MicLevelCapture? _capture;
   BytesBuilder? _pcm;
   String? _rawPath;
+
+  /// The newest finished render of the take; a re-render writes a file of
+  /// its own and swaps it in, so the one on screen stays playable meanwhile.
   String? _outPath;
+  int _renderSeq = 0;
+
+  /// Bumped when a take is dropped, so a render still running for it lands
+  /// nowhere.
+  int _take = 0;
   AudioPlayer? _player;
   String? _playingPath;
+
+  /// "Play processed" pressed during a re-render: the new take plays once it
+  /// lands, so the file being replaced is never opened.
+  bool _playWhenRendered = false;
   Timer? _capTimer;
   Timer? _rerenderTimer;
 
@@ -94,12 +106,19 @@ class MicTestController extends ChangeNotifier {
   bool get reviewing => _reviewing;
   bool get idle => !_recording && !_rendering && !_reviewing;
 
-  /// The mic is taken by the test.
-  bool get busy => _recording || _rendering;
+  /// The mic is taken by the test. A render reads the take from disk and
+  /// holds no device, so the threshold bar keeps its mic through one.
+  bool get busy => _recording;
+
+  /// A held take is rendered again after a settings change: the review stays
+  /// on screen as it is, so a slider drag never moves the page (#203).
+  bool get rerendering => _rendering && _reviewing;
   bool get processedOk => _processedOk;
   String? get rawPath => _rawPath;
+
   String? get processedPath => _processedOk ? _outPath : null;
   String? get playingPath => _playingPath;
+  bool get playPending => _playWhenRendered;
 
   void _changed() {
     if (!_disposed) notifyListeners();
@@ -113,7 +132,10 @@ class MicTestController extends ChangeNotifier {
   }
 
   Future<void> start() async {
-    if (_recording || _rendering || _starting || _disposed) return;
+    // Re-record stays open through a re-render; it drops that render's take.
+    if (_recording || (_rendering && !_reviewing) || _starting || _disposed) {
+      return;
+    }
     _starting = true;
     try {
       await _start();
@@ -246,11 +268,8 @@ class MicTestController extends ChangeNotifier {
     final stamp = DateTime.now().millisecondsSinceEpoch;
     final rawPath = '${dir.path}${Platform.pathSeparator}'
         'mic_test_${stamp}_raw.wav';
-    final outPath =
-        '${dir.path}${Platform.pathSeparator}mic_test_$stamp.wav';
     File(rawPath).writeAsBytesSync(wavFromPcm16(pcm, _recRate));
     _rawPath = rawPath;
-    _outPath = outPath;
     await _render(reportFailure: true);
   }
 
@@ -279,8 +298,10 @@ class MicTestController extends ChangeNotifier {
 
   Future<void> _render({required bool reportFailure}) async {
     final raw = _rawPath;
-    final out = _outPath;
-    if (raw == null || out == null) return;
+    if (raw == null) return;
+    final take = _take;
+    final out =
+        '${raw.substring(0, raw.length - '.wav'.length)}_p${++_renderSeq}.wav';
     final s = settings();
     _rendering = true;
     _changed();
@@ -290,13 +311,32 @@ class MicTestController extends ChangeNotifier {
     } catch (e) {
       _log('render failed: $e');
     }
-    _processedOk = ok && File(out).existsSync() && File(out).lengthSync() > 44;
-    _log('render: ok=$_processedOk ns=${s.ns.on} '
+    ok = ok && File(out).existsSync() && File(out).lengthSync() > 44;
+    _log('render: ok=$ok ns=${s.ns.on} '
         'enhance=${s.enhancementOn} leveler=${s.leveler.on}');
-    if (_disposed) return;
+    final previous = _outPath;
+    if (take == _take &&
+        !_disposed &&
+        previous != null &&
+        _playingPath == previous) {
+      await stopPlayback();
+    }
+    if (take != _take || _disposed) {
+      _deleteQuietly(out);
+      return;
+    }
+    if (previous != null && previous != out) _deleteQuietly(previous);
+    // A failed render leaves no processed take: the old one is not what the
+    // settings now send.
+    _outPath = ok ? out : null;
+    if (!ok) _deleteQuietly(out);
+    _processedOk = ok;
     _rendering = false;
     _reviewing = true;
+    final playNew = _playWhenRendered && ok;
+    _playWhenRendered = false;
     _changed();
+    if (playNew) unawaited(play(out));
     if (!_processedOk && reportFailure) {
       notify('Voice processing failed. Only the raw recording is available.',
           HollowToastType.error);
@@ -305,21 +345,39 @@ class MicTestController extends ChangeNotifier {
   }
 
   Future<void> play(String path) async {
+    if (rerendering && path == _outPath) {
+      await stopPlayback();
+      _playWhenRendered = true;
+      _changed();
+      return;
+    }
     await stopPlayback();
+    if (_disposed) return;
     final player = AudioPlayer();
     _player = player;
+    // Named before the open, so a render landing meanwhile sees what plays.
+    _playingPath = path;
+    _changed();
     player.onPlayerComplete.listen((_) {
+      if (_player != player) return;
       _playingPath = null;
       _changed();
     });
-    await player.play(DeviceFileSource(path));
-    _playingPath = path;
-    _changed();
+    try {
+      await player.play(DeviceFileSource(path));
+    } catch (e) {
+      _log('play failed: $e');
+      if (_player == player) await stopPlayback();
+    }
   }
 
   Future<void> stopPlayback() async {
     final player = _player;
     _player = null;
+    if (_playWhenRendered) {
+      _playWhenRendered = false;
+      _changed();
+    }
     if (player != null) {
       try {
         await player.stop();
@@ -334,21 +392,27 @@ class MicTestController extends ChangeNotifier {
     }
   }
 
-  /// Drops the held takes and their files.
+  static void _deleteQuietly(String path) {
+    try {
+      File(path).deleteSync();
+    } catch (_) {}
+  }
+
+  /// Drops the held takes and their files, and any render still running for
+  /// them.
   void discard() {
     _rerenderTimer?.cancel();
     for (final path in [_rawPath, _outPath]) {
-      if (path != null) {
-        try {
-          File(path).deleteSync();
-        } catch (_) {}
-      }
+      if (path != null) _deleteQuietly(path);
     }
+    _take++;
+    _playWhenRendered = false;
     _rawPath = null;
     _outPath = null;
     _processedOk = false;
-    if (_reviewing) {
+    if (_reviewing || _rendering) {
       _reviewing = false;
+      _rendering = false;
       _changed();
     }
   }
@@ -438,7 +502,7 @@ class MicTestPanel extends StatelessWidget {
         HollowTypography.bodySmall.copyWith(color: hollow.textSecondary);
     final c = controller;
 
-    if (c.rendering) {
+    if (c.rendering && !c.rerendering) {
       return Padding(
         padding: const EdgeInsets.only(bottom: HollowSpacing.sm),
         child: Row(
@@ -464,7 +528,9 @@ class MicTestPanel extends StatelessWidget {
       ];
     } else {
       Widget playButton(String label, String? path) {
-        final active = path != null && c.playingPath == path;
+        final active = path != null &&
+            (c.playingPath == path ||
+                (c.playPending && path == c.processedPath));
         return HollowButton.ghost(
           onPressed: path == null
               ? null
@@ -502,7 +568,18 @@ class MicTestPanel extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(line, style: lineStyle),
+          Row(
+            children: [
+              Flexible(child: Text(line, style: lineStyle)),
+              // The slot is always held, so a line that just fits never
+              // wraps when a render starts; only a slow render fills it.
+              const SizedBox(width: HollowSpacing.sm),
+              SizedBox.square(
+                dimension: HollowSpinner.dimensionOf(HollowSpinnerSize.small),
+                child: c.rerendering ? const HollowSpinner(delayed: true) : null,
+              ),
+            ],
+          ),
           const SizedBox(height: HollowSpacing.sm),
           Wrap(
             spacing: HollowSpacing.sm,
