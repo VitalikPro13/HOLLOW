@@ -349,12 +349,12 @@ mod dm_holes;
 pub(crate) use dm_holes::DmHole;
 mod dm_pane_page;
 mod keep_window;
-pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
+pub(crate) use keep_window::{peer_now, window_bound, KEEP_GRACE_MS};
 mod mid_sweep;
 #[cfg(test)]
 pub(crate) use mid_sweep::{no_reask_for_test, Swept, REASK_IDS_MAX};
 #[cfg(test)]
-pub(crate) use keep_window::{clock_trusted, peer_now, retention_arm, trust_clock_for_test};
+pub(crate) use keep_window::{clock_trusted, retention_arm, trust_clock_for_test};
 pub(crate) use change_keys::{differing as differing_change_days, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX, REFRESH_BATCH};
 
 /// Encrypted SQLite message store.
@@ -730,8 +730,8 @@ pub struct HistoryCoverage {
 /// Ids one by-id read names at most.
 pub const BY_ID_MAX: usize = 64;
 
-/// Rows one history-clear transaction deletes, so the node's writers never wait on
-/// the whole clear.
+/// Rows one history-clear or prune transaction deletes at most, so the node's writers
+/// never wait on the whole clear; a slow batch halves the next ([`LockTurns`]).
 const CLEAR_BATCH_ROWS: i64 = 2000;
 
 /// Cleared ids a channel remembers within `CLEAR_SKEW_MS` of its floor; past it the
@@ -846,13 +846,122 @@ pub(crate) fn release_free_pages_in_steps(conn: &Connection) {
 /// The next step's page count: doubled after a quick step, halved after one that held
 /// the lock past [`FREE_STEP_HOLD`], so a step holds it about that long on any device.
 pub(crate) fn next_free_step(pages: u32, took: std::time::Duration) -> u32 {
+    scaled_step(pages.into(), took, 16, 16_384) as u32
+}
+
+/// `n` doubled after a step quicker than a quarter of [`FREE_STEP_HOLD`], halved after
+/// one past it, within `min..=max`.
+fn scaled_step(n: i64, took: std::time::Duration, min: i64, max: i64) -> i64 {
     if took < FREE_STEP_HOLD / 4 {
-        pages.saturating_mul(2).min(16_384)
+        n.saturating_mul(2).min(max)
     } else if took > FREE_STEP_HOLD {
-        (pages / 2).max(16)
+        (n / 2).max(min)
     } else {
-        pages
+        n
     }
+}
+
+/// The rows of the batch after one of `rows` that held the lock `took`.
+pub(crate) fn clear_batch_after(rows: i64, took: std::time::Duration) -> i64 {
+    scaled_step(rows, took, 128, CLEAR_BATCH_ROWS)
+}
+
+/// The write lock shared by the batches of a clear or prune and every other connection:
+/// batches run back to back until together they held it [`FREE_STEP_HOLD`], then a
+/// [`WRITER_GAP`] pause lets a waiting writer in. Back to back, a writer sleeping in its
+/// busy handler misses every gap between two batches and waits for the whole clear, past
+/// `busy_timeout` on a slow device ("database is locked").
+pub(crate) struct LockTurns {
+    rows: i64,
+    held: std::time::Duration,
+}
+
+impl LockTurns {
+    pub(crate) fn new() -> Self {
+        Self { rows: CLEAR_BATCH_ROWS, held: std::time::Duration::ZERO }
+    }
+
+    /// One batch transaction; `body` gets the rows it may take. A batch that held the
+    /// lock past [`FREE_STEP_HOLD`] halves the next, a quick one doubles it, never past
+    /// [`CLEAR_BATCH_ROWS`].
+    fn batch<T>(&mut self, conn: &Connection, body: impl FnOnce(&Connection, i64) -> Result<T, String>) -> Result<T, String> {
+        let rows = self.rows;
+        let (out, took) = in_write_tx_timed(conn, |c| body(c, rows));
+        self.held += took;
+        self.rows = clear_batch_after(rows, took);
+        out
+    }
+
+    /// Count `took` of other work under the write lock into this turn.
+    pub(crate) fn charge(&mut self, took: std::time::Duration) {
+        self.held += took;
+    }
+
+    /// Whether the writers' pause is due before the next batch (it then starts a new turn).
+    pub(crate) fn pause_due(&mut self) -> bool {
+        let due = self.held >= FREE_STEP_HOLD;
+        if due {
+            self.held = std::time::Duration::ZERO;
+        }
+        due
+    }
+}
+
+/// [`LockTurns`] with the writers' pause they take when one is due, shared by every
+/// prune of one keep pass (each server's retention, then the window) and their page
+/// releases: a turn per prune let many small ones run back to back with no gap.
+pub(crate) struct PacedTurns<'a> {
+    turns: LockTurns,
+    pause: &'a mut dyn FnMut(std::time::Duration),
+}
+
+impl<'a> PacedTurns<'a> {
+    pub(crate) fn new(pause: &'a mut dyn FnMut(std::time::Duration)) -> Self {
+        Self { turns: LockTurns::new(), pause }
+    }
+
+    /// The writers' pause, when one is due.
+    pub(crate) fn before_batch(&mut self) {
+        if self.turns.pause_due() {
+            (self.pause)(WRITER_GAP);
+        }
+    }
+
+    /// One batch transaction after the pause due, as [`LockTurns`] runs it.
+    pub(crate) fn batch<T>(&mut self, conn: &Connection, body: impl FnOnce(&Connection, i64) -> Result<T, String>) -> Result<T, String> {
+        self.before_batch();
+        self.turns.batch(conn, body)
+    }
+
+    /// Count `took` of other work under the write lock into this turn.
+    pub(crate) fn charge(&mut self, took: std::time::Duration) {
+        self.turns.charge(took);
+    }
+
+    /// Every free page back in [`FreePages`] steps, the writers' pause after each but the
+    /// last as [`release_free_pages_in_steps`] takes it (a step is sized to hold the lock
+    /// about a turn); the last step's hold stays in the turn for what follows.
+    pub(crate) fn release_free_pages(&mut self, conn: &Connection) {
+        let mut release = FreePages::new();
+        self.before_batch();
+        loop {
+            let started = std::time::Instant::now();
+            let more = release.step(conn);
+            self.charge(started.elapsed());
+            if !more {
+                break;
+            }
+            self.turns.held = std::time::Duration::ZERO;
+            (self.pause)(WRITER_GAP);
+        }
+    }
+}
+
+/// A clear's finish driven a batch at a time, so a caller can let go of its own lock
+/// between two batches ([`MessageStore::clear_finish_step`]).
+pub(crate) struct ClearFinish {
+    pub(crate) turns: LockTurns,
+    messages: u64,
 }
 
 /// [`release_free_pages_in_steps`], each pause through `pause` (a test seam).
@@ -997,12 +1106,21 @@ fn note_share_path(conn: &Connection, path: &str, partial: bool) -> Result<(), S
 /// Run `body` in one `BEGIN IMMEDIATE` transaction: committed whole, or rolled back
 /// whole on any error.
 fn in_write_tx<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
-    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("begin: {e}"))?;
+    in_write_tx_timed(conn, body).0
+}
+
+/// [`in_write_tx`], with how long it held the write lock: from the lock taken (a wait for
+/// it is not this transaction's hold) through the commit, whose WAL writes hold it too.
+fn in_write_tx_timed<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T, String>) -> (Result<T, String>, std::time::Duration) {
+    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE") {
+        return (Err(format!("begin: {e}")), std::time::Duration::ZERO);
+    }
+    let started = std::time::Instant::now();
     let done = body(conn).and_then(|out| conn.execute_batch("COMMIT").map(|_| out).map_err(|e| format!("commit: {e}")));
     if done.is_err() {
         let _ = conn.execute_batch("ROLLBACK");
     }
-    done
+    (done, started.elapsed())
 }
 
 /// Remember the ids a clear takes within `CLEAR_SKEW_MS` of a channel's floor (the
@@ -5011,6 +5129,14 @@ impl MessageStore {
     /// (`release_cleared_pages`, or a step at a time outside its own lock). Nothing is
     /// sent: other members keep theirs.
     pub fn clear_history_in(&self, server_id: Option<&str>, channels: &[(String, String)], now_ms: i64) -> Result<ClearedHistory, String> {
+        self.mark_cleared_history(server_id, channels, now_ms)?;
+        self.finish_cleared_history()
+    }
+
+    /// The first half of [`Self::clear_history_in`]: the floors, remembered ids and
+    /// dropped holes, in one transaction committed before any row goes, so a clear cut
+    /// short anywhere after it finishes at the next start.
+    pub(crate) fn mark_cleared_history(&self, server_id: Option<&str>, channels: &[(String, String)], now_ms: i64) -> Result<(), String> {
         in_write_tx(&self.conn, |conn| {
             let err = |what: &'static str| move |e: rusqlite::Error| format!("{what}: {e}");
             conn.execute(
@@ -5056,20 +5182,37 @@ impl MessageStore {
             }
             Ok(())
         })
-        .map_err(|e| format!("Failed to mark the cleared history: {e}"))?;
-        self.finish_cleared_history()
+        .map_err(|e| format!("Failed to mark the cleared history: {e}"))
     }
 
     /// Delete every row the floors refuse, with its edits, deletions, reactions and file
-    /// rows, a batch per transaction; the pages go back after (`release_cleared_pages`).
-    /// The second half of a clear, and at start the rest of one a crash or kill cut short.
+    /// rows, a batch per transaction with the writers' pauses between ([`LockTurns`]);
+    /// the pages go back after (`release_cleared_pages`). The second half of a clear, and
+    /// at start the rest of one a crash or kill cut short.
     pub fn finish_cleared_history(&self) -> Result<ClearedHistory, String> {
+        self.finish_cleared_history_paced(&mut std::thread::sleep)
+    }
+
+    /// [`Self::finish_cleared_history`], each writers' pause through `pause` (a test seam,
+    /// or nothing where no other connection writes meanwhile).
+    pub(crate) fn finish_cleared_history_paced(&self, pause: &mut dyn FnMut(std::time::Duration)) -> Result<ClearedHistory, String> {
+        let Some(mut clear) = self.start_clear_finish()? else { return Ok(ClearedHistory::default()) };
+        while self.clear_finish_step(&mut clear)? {
+            if clear.turns.pause_due() {
+                pause(WRITER_GAP);
+            }
+        }
+        self.end_clear_finish(clear)
+    }
+
+    /// Ready [`Self::finish_cleared_history`]'s batches; `None` when no clear is pending.
+    pub(crate) fn start_clear_finish(&self) -> Result<Option<ClearFinish>, String> {
         let pending: bool = self
             .conn
             .query_row("SELECT EXISTS (SELECT 1 FROM channel_floors) OR EXISTS (SELECT 1 FROM channel_cleared_files)", [], |r| r.get(0))
             .map_err(|e| format!("Failed to read the floors: {e}"))?;
         if !pending {
-            return Ok(ClearedHistory::default());
+            return Ok(None);
         }
         self.conn
             .execute_batch(
@@ -5079,14 +5222,17 @@ impl MessageStore {
             )
             .map_err(|e| format!("Failed to prepare the clear: {e}"))?;
         self.mark_cleared_near_floors().map_err(|e| format!("Failed to find the cleared rows: {e}"))?;
-        let mut cleared = ClearedHistory::default();
-        loop {
-            let batch = in_write_tx(&self.conn, |conn| {
+        Ok(Some(ClearFinish { turns: LockTurns::new(), messages: 0 }))
+    }
+
+    /// One batch of a clear's finish; whether it deleted rows (another batch follows).
+    pub(crate) fn clear_finish_step(&self, clear: &mut ClearFinish) -> Result<bool, String> {
+        let batch = clear
+            .turns
+            .batch(&self.conn, |conn, limit| {
                 let run = |sql: &str| conn.execute_batch(sql).map_err(|e| e.to_string());
                 run("DELETE FROM temp.clear_batch")?;
-                let rows = conn
-                    .execute(CLEAR_BATCH_SELECT, [CLEAR_BATCH_ROWS])
-                    .map_err(|e| e.to_string())?;
+                let rows = conn.execute(CLEAR_BATCH_SELECT, [limit]).map_err(|e| e.to_string())?;
                 if rows > 0 {
                     count_cleared_batch(conn).map_err(|e| e.to_string())?;
                     run(CLEAR_BATCH_DELETE)?;
@@ -5094,11 +5240,13 @@ impl MessageStore {
                 Ok(rows)
             })
             .map_err(|e| format!("Failed to clear messages: {e}"))?;
-            if batch == 0 {
-                break;
-            }
-            cleared.messages += batch as u64;
-        }
+        clear.messages += batch as u64;
+        Ok(batch > 0)
+    }
+
+    /// What a finished clear took: its rows, and every cleared file still to unlink.
+    pub(crate) fn end_clear_finish(&self, clear: ClearFinish) -> Result<ClearedHistory, String> {
+        let mut cleared = ClearedHistory { messages: clear.messages, ..ClearedHistory::default() };
         let mut stmt = self
             .conn
             .prepare("SELECT file_id, file_ext FROM channel_cleared_files")
