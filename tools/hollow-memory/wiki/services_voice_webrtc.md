@@ -195,7 +195,7 @@ A voice channel is a full mesh up to 16 people (the app's voice leg cap `maxVoic
 
 ### SDP Opus Munging
 
-`_mungeOpusParams(sdp)`: Finds the Opus payload type from `a=rtpmap` lines, then replaces or inserts `a=fmtp` line with: `minptime=10`, `useinbandfec=1`, `maxaveragebitrate=$opusBitrate`, and optionally `stereo=1;sprop-stereo=1`.
+`_mungeOpusParams(sdp)`: Finds the Opus payload type from `a=rtpmap` lines, then replaces or inserts `a=fmtp` line with: `minptime=10`, `useinbandfec=1`, `maxaveragebitrate=$opusBitrate`, and optionally `stereo=1;sprop-stereo=1`. Every offer and answer, renegotiations included (`_sendRenegotiationOffer`, `_handleRenegOffer`), is munged: the peer's encoder follows our `stereo=1` (`test/voice_reneg_opus_stereo_test.dart` keeps the room path so).
 
 ### Peer Cleanup
 
@@ -356,7 +356,7 @@ Caller (CallNotifier) triggers SDP renegotiation after toggleVideo returns (a no
 
 ### SDP Opus Munging
 
-Identical to VoiceChannelService's `_mungeOpusParams()`. Finds Opus payload type, replaces/inserts `a=fmtp` line with bitrate and stereo params.
+Identical to VoiceChannelService's `_mungeOpusParams()`. Finds Opus payload type, replaces/inserts `a=fmtp` line with bitrate and stereo params. EVERY description this end sets goes through it: the first offer and answer AND every renegotiation offer and answer (`createRenegotiationOffer`, `handleRenegotiationOffer`). The far end's encoder follows what OUR description asks (`stereo=1`), and libwebrtc writes its default `minptime=10;useinbandfec=1` in each new offer or answer; until 0.15.2 the 1:1 re-offer and its answer skipped the munge, so a Music or Hi-Fi call went mono for good after the first mid-call noise suppression switch, device switch or camera toggle (`test/voice_reneg_opus_stereo_test.dart`).
 
 ### SDP Dump Logging
 
