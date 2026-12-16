@@ -117,24 +117,28 @@ pub(crate) async fn run_fetch(
     }
     let relay_url = format!("wss://{relay_domain}/ws");
     // The push payload names the server; one we are not a member of is never
-    // joined, or the payload steers our socket into any room (J4).
-    if let Some(sid) = server_room
-        && stored_server_state(db_path, db_passphrase, sid).is_none_or(|s| !s.members.contains_key(local_master))
-    {
-        hollow_log!("[HOLLOW-FETCH] Channel wake for a server we are not a member of, nothing fetched");
-        return Ok(Vec::new());
-    }
-    if let Some(sid) = server_room
-        && wake_age_hidden(db_path, db_passphrase, sid)
-    {
-        hollow_log!("[HOLLOW-FETCH] Channel wake for a server this phone hides as age-restricted, nothing fetched");
-        return Ok(Vec::new());
+    // joined, or the payload steers our socket into any room (J4). An empty answer
+    // says the wake holds nothing (the iOS extension then shows nothing), so a store
+    // that will not read is an error, never "not a member".
+    if let Some(sid) = server_room {
+        let state = stored_server_state(db_path, db_passphrase, sid)
+            .inspect_err(|_| hollow_log!("[HOLLOW-FETCH] The server's stored state is unreadable, nothing fetched"))?;
+        if state.is_none_or(|s| !s.members.contains_key(local_master)) {
+            hollow_log!("[HOLLOW-FETCH] Channel wake for a server we are not a member of, nothing fetched");
+            return Ok(Vec::new());
+        }
+        if wake_age_hidden(db_path, db_passphrase, sid)
+            .inspect_err(|_| hollow_log!("[HOLLOW-FETCH] The age gate is unreadable, nothing fetched"))?
+        {
+            hollow_log!("[HOLLOW-FETCH] Channel wake for a server this phone hides as age-restricted, nothing fetched");
+            return Ok(Vec::new());
+        }
     }
     let (room, mut wake) = match server_room {
         Some(sid) => (sid.to_string(), Wake::channel(sid)),
         None => {
             let store = crate::storage::MessageStore::open(db_path, db_passphrase)?;
-            let Some(room) = dm_wake_room(&store, local_master, sender_peer_id) else {
+            let Some(room) = dm_wake_room(&store, local_master, sender_peer_id)? else {
                 hollow_log!("[HOLLOW-FETCH] DM wake from someone who is not a friend, nothing fetched");
                 return Ok(Vec::new());
             };
@@ -265,14 +269,19 @@ pub(crate) fn fetch_relay_domain(given: &str, db_path: &str, db_passphrase: &str
 /// accepted friend we have not blocked. Anyone else is a stranger or a forged wake, and
 /// a live node that joined would show itself there and start a key exchange (A-T12).
 /// Masters on both ends: the resolver is warm in every process that calls this.
-pub(crate) fn dm_wake_room(store: &crate::storage::MessageStore, local_master: &str, sender: &str) -> Option<String> {
+pub(crate) fn dm_wake_room(
+    store: &crate::storage::MessageStore,
+    local_master: &str,
+    sender: &str,
+) -> Result<Option<String>, String> {
     let master = crate::node::resolver::resolve(sender);
     if crate::node::blocklist::is_blocked(sender) {
-        return None;
+        return Ok(None);
     }
     let ours = master == local_master;
-    let friend = store.get_friend_status(&master).ok().flatten().as_deref() == Some("accepted");
-    (ours || friend).then(|| crate::node::types::dm_room_code(local_master, &master))
+    // A friend list that will not read is no stranger.
+    let friend = ours || store.get_friend_status(&master)?.as_deref() == Some("accepted");
+    Ok(friend.then(|| crate::node::types::dm_room_code(local_master, &master)))
 }
 
 // After the first message the relay replays its whole buffer back-to-back, so a
@@ -615,7 +624,7 @@ impl Wake {
 
     fn server_state(&mut self, db_path: &str, db_passphrase: &str) -> Option<&crate::crdt::server_state::ServerState> {
         let sid = self.server.as_deref()?;
-        self.state.get_or_insert_with(|| stored_server_state(db_path, db_passphrase, sid)).as_ref()
+        self.state.get_or_insert_with(|| stored_server_state(db_path, db_passphrase, sid).ok().flatten()).as_ref()
     }
 }
 
@@ -767,7 +776,7 @@ fn try_process_channel_msg(
             let envelope_str = String::from_utf8_lossy(&plaintext);
             // A newer sender's new kind: this build cannot tell a post from anything else.
             let Ok(envelope) = serde_json::from_str::<MessageEnvelope>(&envelope_str) else { return unread() };
-            let state = stored_server_state(db_path, db_passphrase, &server_id);
+            let state = stored_server_state(db_path, db_passphrase, &server_id).ok().flatten();
             let restricted = |cid: &str| state.as_ref().is_some_and(|s| s.channel_uses_subgroup(cid));
             if !crate::node::crypto_handler::mls_envelope_fits_group(
                 &envelope, &server_id, channel_id.as_deref(), restricted,
@@ -990,43 +999,48 @@ fn filter_by_notification_level(
 
 /// Effective local level: the channel's own setting, else the server's, else the
 /// never-set default "mentions" (as Dart's `defaultServerLevel`; a stored "default"
-/// means never set).
+/// means never set). A setting that will not read is "all": unjudged, everything
+/// shows, since a filtered-out post reads as nothing new.
 pub(crate) fn channel_notification_level(
     store: &crate::storage::MessageStore,
     server_id: &str,
     channel_id: &str,
 ) -> String {
-    let own = store.load_setting(&format!("notif:{server_id}:{channel_id}")).unwrap_or(None);
-    match own.as_deref() {
-        Some("all") | Some("mentions") | Some("nothing") => own.unwrap_or_default(),
-        _ => store
-            .load_setting(&format!("notif:{server_id}"))
-            .unwrap_or(None)
-            .filter(|v| v == "all" || v == "mentions" || v == "nothing")
-            .unwrap_or_else(|| "mentions".to_string()),
+    let level = |key: String| -> Result<Option<String>, String> {
+        Ok(store.load_setting(&key)?.filter(|v| v == "all" || v == "mentions" || v == "nothing"))
+    };
+    let chosen = level(format!("notif:{server_id}:{channel_id}")).and_then(|own| match own {
+        Some(own) => Ok(Some(own)),
+        None => level(format!("notif:{server_id}")),
+    });
+    match chosen {
+        Ok(Some(level)) => level,
+        Ok(None) => "mentions".to_string(),
+        Err(_) => "all".to_string(),
     }
 }
 
-/// Our stored view of a server: the fetch node runs no CRDT of its own.
-/// Whether this phone hides `server_id` as age-restricted; a store that will not open
-/// hides it.
-fn wake_age_hidden(db_path: &str, db_passphrase: &str, server_id: &str) -> bool {
+/// Whether this phone hides `server_id` as age-restricted; `Err` when what that needs
+/// will not read.
+fn wake_age_hidden(db_path: &str, db_passphrase: &str, server_id: &str) -> Result<bool, String> {
     let platform = super::age_gate::Platform::current();
     if platform == super::age_gate::Platform::Desktop {
-        return false;
+        return Ok(false);
     }
-    crate::storage::MessageStore::open(db_path, db_passphrase)
-        .map_or(true, |store| super::age_gate::server_hidden_in(&store, platform, server_id))
+    let store = crate::storage::MessageStore::open(db_path, db_passphrase)?;
+    super::age_gate::server_hidden_verdict(&store, platform, server_id).ok_or_else(|| "the age gate is unreadable".to_owned())
 }
 
+/// Our stored view of a server (the fetch node runs no CRDT of its own): `Ok(None)` when
+/// we hold none, `Err` when the store or the state will not read.
 fn stored_server_state(
     db_path: &str,
     db_passphrase: &str,
     server_id: &str,
-) -> Option<crate::crdt::server_state::ServerState> {
-    let store = crate::storage::MessageStore::open(db_path, db_passphrase).ok()?;
-    let json = store.load_server_state(server_id).ok()??;
-    serde_json::from_str(&json).ok()
+) -> Result<Option<crate::crdt::server_state::ServerState>, String> {
+    let store = crate::storage::MessageStore::open(db_path, db_passphrase)?;
+    let Some(json) = store.load_server_state(server_id)? else { return Ok(None) };
+    serde_json::from_str(&json).map(Some).map_err(|e| format!("stored server state: {e}"))
 }
 
 /// A direct frame in a channel wake that is not a post: the app gets it if it is durable
@@ -2919,6 +2933,9 @@ mod tests {
         assert_eq!(channel_notification_level(&store, "srv-all", "c"), "all");
         store.save_setting("notif:srv-unset:loud", "all").unwrap();
         assert_eq!(channel_notification_level(&store, "srv-unset", "loud"), "all");
+        // A level that will not read filters nothing: a dropped post reads as nothing new.
+        store.conn_for_test().execute_batch("DROP TABLE app_settings").unwrap();
+        assert_eq!(channel_notification_level(&store, "srv-unset", "c"), "all");
     }
 
     /// J4. The push payload names the server room, and a server we are not a
@@ -2977,6 +2994,47 @@ mod tests {
         );
     }
 
+    /// An empty answer tells the iOS extension the wake holds nothing, so it shows
+    /// nothing: a server state or age gate this install cannot read is an error (the
+    /// generic banner), never "not a member" or "hidden".
+    #[tokio::test]
+    async fn a_channel_wake_it_cannot_judge_is_an_error_not_an_empty_answer() {
+        let me = kp(185);
+        let proto = me.to_protobuf_encoding().unwrap();
+        let fetch = |path: String, pass: String, sid: &'static str| {
+            let proto = proto.clone();
+            let me = kp(185);
+            async move {
+                let mut olm = OlmManager::new();
+                let mut mls = None;
+                let crypto_store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+                crate::node::age_gate::set_test_platform(Some(crate::node::age_gate::Platform::Ios));
+                let out = run_fetch(
+                    "127.0.0.1:9", &me.peer_id(), &me.peer_id(), &proto, &pk_b64(&me), None,
+                    &kp(186).peer_id(), Some(sid), Duration::from_secs(2),
+                    &mut olm, &mut mls, &crypto_store, &path, &pass,
+                )
+                .await;
+                crate::node::age_gate::set_test_platform(None);
+                out
+            }
+        };
+
+        let (_a, path, pass) = temp_store();
+        crate::storage::MessageStore::open(&path, &pass).unwrap().save_server_state("srv-broken", "not a server").unwrap();
+        let out = fetch(path, pass, "srv-broken").await;
+        assert!(out.is_err(), "an unreadable server state read as not a member: {:?}", out.map(|v| v.len()));
+
+        let (_b, path, pass) = temp_store();
+        let state = server_with("srv-gate", &[(&me.peer_id(), "me")]);
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        store.save_server_state("srv-gate", &serde_json::to_string(&state).unwrap()).unwrap();
+        store.save_setting(crate::node::age_gate::PHONES_KEY, "{broken").unwrap();
+        drop(store);
+        let out = fetch(path, pass, "srv-gate").await;
+        assert!(out.is_err(), "an unreadable age gate read as hidden: {:?}", out.map(|v| v.len()));
+    }
+
     /// A-T12. A DM wake names its sender, and only our own identity or an accepted,
     /// unblocked friend is worth a room: anyone else is a stranger or a forged wake.
     #[tokio::test]
@@ -3017,13 +3075,18 @@ mod tests {
         let friend_dev = kp(195).peer_id();
         crate::node::resolver::update_many(&friend, [friend_dev.as_str()]);
 
-        let room = |sender: &str| dm_wake_room(&store, &me, sender);
+        let room = |sender: &str| dm_wake_room(&store, &me, sender).unwrap();
         assert_eq!(room(&friend), Some(crate::node::types::dm_room_code(&me, &friend)));
         assert_eq!(room(&friend_dev), Some(crate::node::types::dm_room_code(&me, &friend)), "a friend's device");
         assert_eq!(room(&me), Some(crate::node::types::dm_room_code(&me, &me)), "our own identity");
         assert_eq!(room(&kp(196).peer_id()), None, "a stranger");
         assert_eq!(room(&pending), None, "a request we never accepted");
         assert_eq!(room(&blocked), None, "a blocked friend");
+        // The iOS extension shows nothing for an empty answer: a friend list that will
+        // not read must not pass for a stranger.
+        store.conn_for_test().execute_batch("DROP TABLE friends").unwrap();
+        assert!(dm_wake_room(&store, &me, &friend).is_err(), "an unreadable friend list read as a stranger");
+        assert_eq!(dm_wake_room(&store, &me, &blocked), Ok(None), "a blocked sender needs no read");
 
         let api = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/network.rs")).unwrap();
         let start = api.find("pub fn nudge_live_dm_fetch(").expect("nudge_live_dm_fetch");

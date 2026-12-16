@@ -108,7 +108,7 @@ void main() {
   test('the extension trusts two beats', () {
     final nse = File('ios/NotificationService/NotificationService.swift')
         .readAsStringSync();
-    expect(nse, contains('ts) < 10.0'));
+    expect(nse, contains('return age >= 0 && age < 10.0'));
     expect(kIosPushHeartbeatEvery * 2, _nseFresh);
   });
 }

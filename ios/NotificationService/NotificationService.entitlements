@@ -6,5 +6,9 @@
 	<array>
 		<string>$(HOLLOW_APP_GROUP)</string>
 	</array>
+	<!-- Apple granted the filtering entitlement to the production extension only;
+	     Hollow Dev signs with NotificationServiceDev.entitlements. -->
+	<key>com.apple.developer.usernotifications.filtering</key>
+	<true/>
 </dict>
 </plist>

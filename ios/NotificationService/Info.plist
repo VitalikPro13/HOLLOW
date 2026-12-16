@@ -24,6 +24,10 @@
 	     (HOLLOW_APP_GROUP, Flutter/Variant-*.xcconfig); Swift reads it here. -->
 	<key>HollowAppGroup</key>
 	<string>$(HOLLOW_APP_GROUP)</string>
+	<!-- YES only where the extension is signed with Apple's notification
+	     filtering entitlement (HOLLOW_NSE_FILTERING, Flutter/Variant-*.xcconfig). -->
+	<key>HollowNseFiltering</key>
+	<string>$(HOLLOW_NSE_FILTERING)</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

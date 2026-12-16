@@ -46,14 +46,33 @@ char *hollow_push_fetch_and_decrypt(const char *data_dir,
                                     uint32_t timeout_secs,
                                     const char *server_room);
 
+// hollow_push_open_wake status values.
+#define HOLLOW_WAKE_OPENED 0
+// The wake is known to hold nothing for this install (not sealed to it, altered
+// or replayed): the extension may show nothing.
+#define HOLLOW_WAKE_REFUSED 1
+// This install could not judge the wake (its key file or replay record unreadable,
+// as before the phone's first unlock, or ours but outside the time window): the
+// generic alert stays.
+#define HOLLOW_WAKE_UNREADABLE 2
+
 // The wake a push carries, as a JSON object of strings ("type", "sender",
 // "server", "channel", "mention"), or NULL when it must name nobody: once the
 // install registered its wake key set, only a fresh block sealed to it counts,
-// and the extension acts on each block once.
+// and the extension acts on each block once. *status (status may be NULL) says
+// which of the HOLLOW_WAKE_* values applies.
 // fields_json is a JSON object of the push's userInfo string fields; data_dir as
 // above. Free the result with hollow_push_string_free.
-char *hollow_push_open_wake(const char *data_dir, const char *fields_json);
+char *hollow_push_open_wake(const char *data_dir, const char *fields_json, int32_t *status);
 
+// hollow_push_server_hidden values.
+#define HOLLOW_SERVER_HIDDEN 1
+#define HOLLOW_SERVER_SHOWN 0
+#define HOLLOW_SERVER_UNKNOWN (-1)
+
+// Whether this phone hides server_id as age-restricted: HOLLOW_SERVER_HIDDEN,
+// HOLLOW_SERVER_SHOWN, or HOLLOW_SERVER_UNKNOWN when what it needs could not be
+// read. Only a definite hidden may show nothing; anything but shown names nothing.
 int32_t hollow_push_server_hidden(const char *data_dir, const char *server_id);
 // 1 when a channel wake for server_id whose posts were not read must name nothing
 // (flagged 18+, not yet known not to be, or nothing to judge with), else 0.
