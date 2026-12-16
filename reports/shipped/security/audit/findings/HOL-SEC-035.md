@@ -70,6 +70,24 @@ that we are a member.
   runs; without Apple's notification filtering entitlement the extension cannot
   withhold it. A stranger who knows a device id can still cause generic banners
   within the relay's push budget. Decision for Vitalii: request the entitlement.
+- Closed in 0.15.2: Apple granted the entitlement (Dec 16 2026) and the production
+  extension now shows nothing for a wake it knows holds nothing (`showNothing`): one
+  Rust refuses (not sealed to this install, altered or replayed), one whose
+  fetch reads the room and finds nothing new (a stranger's or a blocked sender's
+  included), one for a server Rust knows this phone hides, any wake while the app is
+  on screen. What it merely cannot read keeps the banner: no App Group or no
+  identity in it (a group missing from the profile, an app whose data stayed in its
+  own folder, a wiped install), a key file or replay record that will not read (an
+  iPhone not unlocked since it started) or a wake of ours outside the time window
+  show the generic alert, an age gate that will not read shows the neutral one, and
+  a fetch that fails or a notification level that will not read shows what it can.
+- Residual after the fix: with App Lock on and the app off screen, the extension
+  opens no conversation, so a stranger's correctly sealed wake still shows the
+  generic banner, as does any wake before the phone's first unlock. The generic APNs
+  alert also still shows if the extension crashes or runs out of time. Accepted
+  (Vitalii, Dec 16): a friend's brand-new device this phone has not learned yet
+  reads as a stranger, so its first wake shows nothing in production; the message
+  arrives when the app opens, and opening the chat teaches the phone the device.
 
 ## Test
 

@@ -2886,7 +2886,8 @@ pub fn nudge_live_dm_fetch(sender_peer_id: String) -> Result<bool, String> {
     if get_node().lock().map_err(|e| format!("Lock poisoned: {e}"))?.is_none() {
         return Ok(false);
     }
-    let Some(room) = node::fetch::dm_wake_room(&open_local_store()?, &local_master, &sender_peer_id) else {
+    // Unreadable or no friend: the fetch node answers, and judges it again.
+    let Ok(Some(room)) = node::fetch::dm_wake_room(&open_local_store()?, &local_master, &sender_peer_id) else {
         hollow_log!("[HOLLOW-PUSH] nudge_live_dm_fetch: the wake names no friend of ours, ignored");
         return Ok(false);
     };

@@ -82,9 +82,18 @@ pub unsafe extern "C" fn hollow_push_fetch_and_decrypt(
     }
 }
 
-/// iOS NSE: whether a channel wake for `server_id` must show nothing that names it or
-/// leads to it, because this phone hides the server as age-restricted. 1 = hide,
-/// 0 = show; anything unreadable hides.
+/// `hollow_push_server_hidden`: the phone hides the server as age-restricted.
+pub const SERVER_HIDDEN: i32 = 1;
+/// `hollow_push_server_hidden`: the phone shows the server.
+pub const SERVER_SHOWN: i32 = 0;
+/// `hollow_push_server_hidden`: what this judgement needs could not be read.
+pub const SERVER_UNKNOWN: i32 = -1;
+
+/// iOS NSE: whether this phone hides `server_id` as age-restricted, so a channel wake
+/// for it must show nothing that names it or leads to it: [`SERVER_HIDDEN`],
+/// [`SERVER_SHOWN`], or [`SERVER_UNKNOWN`] when anything it needs could not be read.
+/// Only a definite hidden lets the extension show nothing at all; anything but shown
+/// still names nothing.
 ///
 /// # Safety
 /// Both pointers must be valid NUL-terminated C strings for the call.
@@ -93,14 +102,19 @@ pub unsafe extern "C" fn hollow_push_server_hidden(data_dir: *const c_char, serv
     crate::crash_dumps::keep_secrets_out();
     crate::open_files::raise_soft_limit();
     let (Some(dir), Some(sid)) = (unsafe { cstr(data_dir) }, unsafe { cstr(server_id) }) else {
-        return 1;
+        return SERVER_UNKNOWN;
     };
-    i32::from(judge_server(&dir, &sid, |store, sid| {
-        crate::node::age_gate::server_hidden_in(store, crate::node::age_gate::Platform::current(), sid)
-    }).unwrap_or(true))
+    let verdict = judge_server(&dir, &sid, |store, sid| {
+        crate::node::age_gate::server_hidden_verdict(store, crate::node::age_gate::Platform::current(), sid)
+    });
+    match verdict.flatten() {
+        Some(true) => SERVER_HIDDEN,
+        Some(false) => SERVER_SHOWN,
+        None => SERVER_UNKNOWN,
+    }
 }
 
-/// iOS NSE: whether a channel wake whose posts could not be read must still name
+/// iOS NSE: whether a channel wake whose posts were not read must still name
 /// nothing, because `server_id` is flagged 18+ or not yet known not to be. 1 = name
 /// nothing, 0 = the generic channel banner; anything unreadable names nothing.
 ///
@@ -116,66 +130,97 @@ pub unsafe extern "C" fn hollow_push_server_age_restricted(data_dir: *const c_ch
     i32::from(judge_server(&dir, &sid, crate::node::age_gate::server_age_restricted_in).unwrap_or(true))
 }
 
-/// `judge` on this install's database; true when there is nothing to judge with.
-fn judge_server(
+/// `judge` on this install's database; `None` when there is nothing to judge with.
+fn judge_server<T>(
     data_dir: &str,
     server_id: &str,
-    judge: impl Fn(&crate::storage::MessageStore, &str) -> bool,
-) -> Result<bool, String> {
+    judge: impl Fn(&crate::storage::MessageStore, &str) -> T,
+) -> Option<T> {
     if data_dir.is_empty() || server_id.is_empty() {
-        return Ok(true);
+        return None;
     }
-    crate::identity::set_data_dir(data_dir.to_string())?;
+    crate::identity::set_data_dir(data_dir.to_string()).ok()?;
     if !crate::log::holds_identity(std::path::Path::new(data_dir)) {
-        return Ok(true);
+        return None;
     }
-    let Some(id) = crate::identity::load_existing_identity()? else { return Ok(true) };
-    let master_proto = id.keypair.to_protobuf_encoding().map_err(|e| format!("encode keypair: {e}"))?;
+    let id = crate::identity::load_existing_identity().ok()??;
+    let master_proto = id.keypair.to_protobuf_encoding().ok()?;
     let passphrase = hex::encode(&master_proto[..32.min(master_proto.len())]);
     let db_path = std::path::Path::new(data_dir).join("messages.db");
-    let store = crate::storage::MessageStore::open(db_path.to_str().ok_or("bad db path")?, &passphrase)?;
-    Ok(judge(&store, server_id))
+    let store = crate::storage::MessageStore::open(db_path.to_str()?, &passphrase).ok()?;
+    Some(judge(&store, server_id))
 }
 
 /// The longest userInfo the extension hands over: FCM and APNs carry at most 4 KB.
 const MAX_FIELDS_JSON: usize = 16 * 1024;
 
+/// `hollow_push_open_wake` status: the wake opened (the result is its JSON).
+pub const WAKE_OPENED: i32 = 0;
+/// `hollow_push_open_wake` status: the wake is known to hold nothing for this install
+/// (not sealed to it, altered or replayed).
+pub const WAKE_REFUSED: i32 = 1;
+/// `hollow_push_open_wake` status: this install could not judge the wake (its key file
+/// or replay record unreadable, as on an iPhone not yet unlocked since it started, or a
+/// wake of ours outside the time window).
+pub const WAKE_UNREADABLE: i32 = 2;
+
 /// iOS NSE: the wake a push carries, as a JSON object of strings (`type`, `sender`,
 /// `server`, `channel`, `mention`), or NULL when the push must name nobody. Once this
 /// install registered its wake key set, only a fresh block sealed to it counts, once
-/// (AR-26), and the extension shows the generic banner for anything else.
+/// (AR-26). `status` (may be NULL) receives [`WAKE_OPENED`], [`WAKE_REFUSED`] or
+/// [`WAKE_UNREADABLE`]: the extension shows nothing only for a refused wake.
 ///
 /// `fields_json` is a JSON object of the push's userInfo string fields. Free the
 /// result with [`hollow_push_string_free`].
 ///
 /// # Safety
-/// Both pointers must be valid NUL-terminated C strings for the call.
+/// Both strings must be valid NUL-terminated C strings for the call; `status` must be
+/// NULL or point to a writable `int32_t`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hollow_push_open_wake(data_dir: *const c_char, fields_json: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn hollow_push_open_wake(
+    data_dir: *const c_char,
+    fields_json: *const c_char,
+    status: *mut i32,
+) -> *mut c_char {
     crate::crash_dumps::keep_secrets_out();
     crate::open_files::raise_soft_limit();
-    let (Some(dir), Some(fields)) = (unsafe { cstr(data_dir) }, unsafe { cstr(fields_json) }) else {
-        return ptr::null_mut();
+    let verdict = match (unsafe { cstr(data_dir) }, unsafe { cstr(fields_json) }) {
+        (Some(dir), Some(fields)) => open_wake_json(&dir, &fields),
+        _ => Err(WAKE_UNREADABLE),
     };
-    open_wake_json(&dir, &fields)
-        .and_then(|json| CString::new(json).ok())
-        .map_or(ptr::null_mut(), CString::into_raw)
+    let (code, out) = match verdict.and_then(|json| CString::new(json).map_err(|_| WAKE_UNREADABLE)) {
+        Ok(json) => (WAKE_OPENED, json.into_raw()),
+        Err(code) => (code, ptr::null_mut()),
+    };
+    if !status.is_null() {
+        unsafe { *status = code };
+    }
+    out
 }
 
-fn open_wake_json(data_dir: &str, fields_json: &str) -> Option<String> {
-    if data_dir.is_empty() || fields_json.len() > MAX_FIELDS_JSON {
-        return None;
+/// The opened wake's JSON, else the status that says why there is none.
+fn open_wake_json(data_dir: &str, fields_json: &str) -> Result<String, i32> {
+    use crate::crypto::push_seal::WakeVerdict;
+    if data_dir.is_empty() {
+        return Err(WAKE_UNREADABLE);
     }
-    let serde_json::Value::Object(obj) = serde_json::from_str(fields_json).ok()? else {
-        return None;
+    // Longer than anything APNs carries: no push of ours.
+    if fields_json.len() > MAX_FIELDS_JSON {
+        return Err(WAKE_REFUSED);
+    }
+    let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(fields_json) else {
+        return Err(WAKE_UNREADABLE);
     };
     let fields = obj.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned()))).collect();
-    let wake = crate::crypto::push_seal::open_wake(
+    match crate::crypto::push_seal::judge_wake(
         std::path::Path::new(data_dir),
         &fields,
         crate::crypto::push_seal::Reader::Extension,
-    )?;
-    serde_json::to_string(&wake).ok()
+    ) {
+        WakeVerdict::Opened(wake) => serde_json::to_string(&wake).map_err(|_| WAKE_UNREADABLE),
+        WakeVerdict::Refused => Err(WAKE_REFUSED),
+        WakeVerdict::Unreadable => Err(WAKE_UNREADABLE),
+    }
 }
 
 /// Pure-Rust core of the NSE fetch path: like `api::network::start_fetch_node` but with
@@ -374,7 +419,7 @@ unsafe fn cstr(p: *const c_char) -> Option<String> {
 /// The extension's wake reader (fuzzing and its replay tests).
 #[cfg(any(fuzzing, test))]
 pub(crate) fn fuzz_open_wake(data_dir: &str, fields_json: &str) -> Option<String> {
-    open_wake_json(data_dir, fields_json)
+    open_wake_json(data_dir, fields_json).ok()
 }
 
 #[cfg(test)]
@@ -393,21 +438,25 @@ mod tests {
     }
 
     /// The extension's entry point opens the sidecar's sealed wake and refuses a plain
-    /// one once the install holds its key set.
+    /// one once the install holds its key set, and says which: it shows nothing only
+    /// for a refused wake, the generic alert for one it could not judge.
     #[test]
     fn nse_open_wake_opens_sealed_and_refuses_plain() {
-        let dir = crate::crypto::push_seal::fixture_root_for_test();
-        let root = CString::new(dir.path().to_str().unwrap()).unwrap();
-        let open = |fields: &str| {
+        use super::{WAKE_OPENED, WAKE_REFUSED, WAKE_UNREADABLE};
+        let open_in = |dir: &std::path::Path, fields: &str| {
+            let root = CString::new(dir.to_str().unwrap()).unwrap();
             let fields = CString::new(fields).unwrap();
-            let out = unsafe { super::hollow_push_open_wake(root.as_ptr(), fields.as_ptr()) };
+            let mut status = -7;
+            let out = unsafe { super::hollow_push_open_wake(root.as_ptr(), fields.as_ptr(), &mut status) };
             if out.is_null() {
-                return None;
+                return (status, None);
             }
             let json = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_owned();
             unsafe { super::hollow_push_string_free(out) };
-            Some(serde_json::from_str::<serde_json::Value>(&json).unwrap())
+            (status, Some(serde_json::from_str::<serde_json::Value>(&json).unwrap()))
         };
+        let dir = crate::crypto::push_seal::fixture_root_for_test();
+        let open = |fields: &str| open_in(dir.path(), fields);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let wake = serde_json::json!({"type": "channel_wake", "sender": "d1", "server": "s1", "channel": "c1", "mention": "1"});
         let mut inner = wake.clone();
@@ -416,11 +465,24 @@ mod tests {
         // What FCM adds beside the data block on iOS.
         user_info["gcm.message_id"] = "1700000000000000".into();
         user_info["aps"] = serde_json::json!({"alert": {"title": "Hollow"}, "mutable-content": 1});
-        assert_eq!(open(&user_info.to_string()), Some(wake));
-        assert_eq!(open(&user_info.to_string()), None, "the extension acts on a blob once");
-        assert_eq!(open(r#"{"type":"wake","sender":"12D3KooWAbc"}"#), None);
-        assert_eq!(open("not json"), None);
-        assert_eq!(open(&format!(r#"{{"sealed":"{}"}}"#, "A".repeat(super::MAX_FIELDS_JSON))), None);
+        assert_eq!(open(&user_info.to_string()), (WAKE_OPENED, Some(wake)));
+        assert_eq!(open(&user_info.to_string()), (WAKE_REFUSED, None), "the extension acts on a blob once");
+        assert_eq!(open(r#"{"type":"wake","sender":"12D3KooWAbc"}"#), (WAKE_REFUSED, None));
+        assert_eq!(open(&format!(r#"{{"sealed":"{}"}}"#, "A".repeat(super::MAX_FIELDS_JSON))), (WAKE_REFUSED, None));
+        assert_eq!(open("not json"), (WAKE_UNREADABLE, None), "the extension's own handover broke");
+
+        // A key file it cannot read (an iPhone not unlocked since it started): no proof.
+        let locked = crate::test_tmp::tempdir().unwrap();
+        std::fs::create_dir(locked.path().join(crate::crypto::push_seal::KEY_FILE)).unwrap();
+        let mut fresh = inner.clone();
+        fresh["sender"] = "d2".into();
+        let blob = serde_json::json!({"sealed": crate::crypto::push_seal::seal_to_fixture_for_test(&fresh.to_string())});
+        assert_eq!(open_in(locked.path(), &blob.to_string()), (WAKE_UNREADABLE, None));
+        let empty = CString::new("").unwrap();
+        let mut status = -7;
+        assert!(unsafe { super::hollow_push_open_wake(empty.as_ptr(), empty.as_ptr(), &mut status) }.is_null());
+        assert_eq!(status, WAKE_UNREADABLE, "no data folder to judge with");
+        assert!(unsafe { super::hollow_push_open_wake(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }.is_null());
     }
 
     /// The extension asks Rust before it names a server: a closed iPhone hides an 18+
@@ -452,7 +514,11 @@ mod tests {
         crate::node::age_gate::set_test_platform(Some(crate::node::age_gate::Platform::Ios));
         let (adult, clean) = (hidden("adult"), hidden("clean"));
         crate::node::age_gate::set_test_platform(None);
-        assert_eq!((adult, clean), (1, 0), "the NSE named an 18+ server or hid a clean one");
+        assert_eq!((adult, clean), (super::SERVER_HIDDEN, super::SERVER_SHOWN), "the NSE named an 18+ server or hid a clean one");
+        crate::node::age_gate::set_test_platform(Some(crate::node::age_gate::Platform::Ios));
+        let not_held = hidden("not-held");
+        crate::node::age_gate::set_test_platform(None);
+        assert_eq!(not_held, super::SERVER_HIDDEN, "a server this install does not hold");
         let restricted = |sid: &str| unsafe {
             super::hollow_push_server_age_restricted(root.as_ptr(), CString::new(sid).unwrap().as_ptr())
         };
@@ -461,6 +527,23 @@ mod tests {
             (1, 0, 1),
             "an unread 18+ wake named its server, or a clean one lost its banner",
         );
+
+        // What it cannot read is no proof the server is hidden: the extension keeps a
+        // neutral banner then, never nothing (and still names nothing).
+        let store = crate::storage::MessageStore::open(db.to_str().unwrap(), &pass).unwrap();
+        store.save_server_state("broken", "not a server").unwrap();
+        drop(store);
+        crate::node::age_gate::set_test_platform(Some(crate::node::age_gate::Platform::Ios));
+        let broken = hidden("broken");
+        let no_server = hidden("");
+        crate::node::age_gate::set_test_platform(None);
+        assert_eq!((broken, no_server), (super::SERVER_UNKNOWN, super::SERVER_UNKNOWN));
+        assert_eq!(restricted("broken"), 1, "an unreadable state still names nothing");
+        let bare = crate::test_tmp::tempdir().unwrap();
+        let bare_root = CString::new(bare.path().to_str().unwrap()).unwrap();
+        let sid = CString::new("adult").unwrap();
+        assert_eq!(unsafe { super::hollow_push_server_hidden(bare_root.as_ptr(), sid.as_ptr()) }, super::SERVER_UNKNOWN, "no identity");
+        assert_eq!(unsafe { super::hollow_push_server_hidden(std::ptr::null(), sid.as_ptr()) }, super::SERVER_UNKNOWN);
     }
 
     /// The extension's fetch as a process of its own, for a simulator, where a pushed

@@ -41,8 +41,9 @@ fetching the ciphertext from OUR relay (E2EE) and decrypting locally.
   `api::push::open_push_wake(fields, tap)` (`openFirebaseWake` in
   push_notification_service.dart: the background handler, and the tap router
   `_deliverFromRemote` with `tap: true`), iOS C-ABI `hollow_push_open_wake` (NSE
-  `openWake`; a refused wake keeps the generic "Hollow / New message", the NSE
-  cannot drop).
+  `openWake`, via `judge_wake`: status `WAKE_REFUSED` shows nothing in production,
+  `WAKE_UNREADABLE` (key file or replay record will not read, e.g. before the first
+  unlock, or ours but outside the time window) keeps the generic "Hollow / New message"; Hollow Dev keeps it for both).
 - **iOS grouping lives on the phone:** a sealed APNs wake has NO
   `apns-collapse-id` (Apple links nothing). The NSE sets `threadIdentifier` =
   the person (hints `master`, written by `PushHintsCache`, else the sender
@@ -467,8 +468,9 @@ Guards: `test/ios_launch_gate_test.dart`, `test/ios_push_wake_banner_test.dart`,
 3. **App-active heartbeat check, FIRST (before App Lock and the hints):** if
    `<AppGroup>/push_diag/app_active.txt` is younger than 10 s the app is resumed on
    screen and its live node has the message: no fetch (it would race the live node),
-   a QUIET neutral entry (`deliverQuiet`, below).
-   App Lock on (and off screen): the generic banner, loud, nothing fetched.
+   nothing at all (`showNothing`, below; a quiet entry without the entitlement), App
+   Lock on or not. App Lock on and off screen: the generic banner, loud, nothing
+   fetched (a stranger's sealed wake too: nothing is opened then).
    Hints: name, avatar and "Sent you a message" when the sender is hinted; a sender the
    hints do not name (our own devices, a friend device not hinted yet) keeps "Hollow /
    New message" and is STILL fetched (Rust joins only our own room or a friend's).
@@ -492,9 +494,42 @@ Guards: `test/ios_launch_gate_test.dart`, `test/ios_push_wake_banner_test.dart`,
    `FetchedDm.unread`; with nothing readable beside it the answer is NULL, and NULL
    keeps the loud Tier A / generic banner.
 
-**Quiet entries (Dec 11, a17-pushpres).** Without Apple's filtering entitlement
-(requested 09-27, `project_ios_nse_filtering_entitlement`) the extension must
-deliver every push, and empty content shows the original alert. What it can do:
+**Nothing shown (Dec 16, 0.15.2).** Apple granted the filtering entitlement to the
+PRODUCTION extension id only (`NotificationService.entitlements`; Hollow Dev signs
+with `NotificationServiceDev.entitlements`). `HOLLOW_NSE_FILTERING` (Variant-prod
+YES, Variant-dev NO) reaches Swift as Info.plist `HollowNseFiltering`
+(`NotificationService.mayFilter`); `showNothing` delivers `UNNotificationContent()`
+(drops the push) only then, else its fallback. RULE: nothing is shown only for a
+wake KNOWN to hold nothing; anything merely UNREAD keeps today's banner. It drops: a
+wake Rust REFUSES (`hollow_push_open_wake` status `WAKE_REFUSED`: unsealed once
+keyed, altered, replayed), the app on screen
+(heartbeat age 0 to 10 s; a future stamp is not fresh), a fetch answering `"[]"` (DM
+and channel; strangers and blocked senders read as `[]`), a server Rust KNOWS this
+phone hides (`hollow_push_server_hidden` = 1, a server not held counts). It NEVER
+drops: no App Group container or no identity in it (container resolved FIRST, then
+the identity; both loud: a group missing from the profile after the Dec 9 team
+transfer, or `ios_data_dir_migration` leaving the data in the app's own folder, would
+otherwise silence every push), an install wiped mid-fetch (the push as APNs sent it),
+App Lock wakes, a NULL fetch, `WAKE_UNREADABLE` (a key file or replay record that
+will not read, or a wake of ours outside the time window; an iPhone after a restart
+and before its first unlock cannot read its data-protected files, and every wake must
+still alert; generic banner), `SERVER_UNKNOWN` (-1, the gate will not read: neutral banner,
+no thread or tap data), the `!shown` age-restricted fallback. Rust keeps `[]` honest:
+the fetch errors (NULL) when the server state, the age gate or the friend list will
+not read (`stored_server_state`, `wake_age_hidden`, `dm_wake_room` return `Err`), and
+a notification level that will not read is "all" (`channel_notification_level`).
+Accepted residual (Vitalii, Dec 16): a friend's brand-new device this phone has not
+learned yet resolves to itself and reads as a stranger (`[]`), so its first wake
+shows nothing in production; the message arrives when the app opens, and opening the
+chat teaches the phone the device.
+Guard `test/nse_quiet_entry_guard_test.dart` pins every site (and a count as a
+tripwire).
+The CI release flow signs with stored profiles: its NotificationService profile
+must carry the capability.
+
+**Quiet entries (Dec 11, a17-pushpres; now the no-entitlement fallback).** Without
+Apple's filtering entitlement the extension must deliver every push, and empty
+content shows the original alert. What it can do:
 `deliverQuiet` = `quiet` (`interruptionLevel = .passive`, no sound: into the list, no
 screen light; no entitlement needed) + the neutral "Hollow / New message", through the
 PLAIN handler (never `replacingOlder`, so it never removes an unread banner), after

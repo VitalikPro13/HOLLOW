@@ -155,9 +155,14 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 - A wake with nothing new behind it never alerts, and anything new or unreadable still
   does: the push fetch drops a message the phone already holds (`FetchedDm.held`) and
   marks what it could not read (`FetchedDm.unread`); only an empty answer means nothing
-  new (`fetch::banner_answer`). Android then posts nothing; the iOS NSE, which must
-  deliver every push without the filtering entitlement, files one QUIET (passive,
-  silent) neutral entry per conversation, as it does while the app is resumed on screen
+  new (`fetch::banner_answer`). Android then posts nothing; so does the iOS NSE in
+  production (filtering entitlement, `showNothing`; also for a wake Rust REFUSES or
+  a server Rust KNOWS is hidden), never for what it could not READ (no App Group or
+  no identity in it, `WAKE_UNREADABLE` incl. a stale wake of ours, `SERVER_UNKNOWN`, a
+  NULL fetch: an iPhone before its first unlock
+  reads nothing and must still alert; a store read error is an `Err`, never `[]`),
+  while a build without it (Hollow Dev) files one QUIET
+  (passive, silent) neutral entry per conversation, as it does while the app is resumed on screen
   (heartbeat every 5 s only while resumed, trusted 10 s, `IosPushHeartbeat`). A quiet
   entry goes through the plain handler and replaces only an earlier quiet entry. The
   relay holds a wake asked for inside the debounce to its end (`wake_pace.h`). Wiki

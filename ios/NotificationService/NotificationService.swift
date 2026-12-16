@@ -13,12 +13,19 @@ import Foundation  // Mach task_info / task_vm_info for the footprint measuremen
 // this install (AR-26); Rust opens it here. The name, avatar and text are resolved
 // on-device, from app-private data and our own relay.
 //
-// Must never drop a push: any failure (no App Group, missing/corrupt cache, unknown
-// sender) falls through to delivering the original content unchanged.
+// It shows nothing only for a wake known to hold nothing new (`showNothing`), and only
+// where the build carries Apple's filtering entitlement; anything it could not read (no
+// App Group, no identity there, a locked key file, a missing/corrupt cache, a failed
+// fetch) still shows the generic banner.
 class NotificationService: UNNotificationServiceExtension {
   // From the build variant via Info.plist; empty (no group) rather than a
   // production id when the key is missing.
   private let appGroupId = Bundle.main.object(forInfoDictionaryKey: "HollowAppGroup") as? String ?? ""
+
+  /// This build's extension is signed with Apple's notification filtering
+  /// entitlement (production only), so it may deliver nothing at all.
+  static let mayFilter =
+    (Bundle.main.object(forInfoDictionaryKey: "HollowNseFiltering") as? String) == "YES"
 
   var contentHandler: ((UNNotificationContent) -> Void)?
   var bestAttempt: UNMutableNotificationContent?
@@ -34,21 +41,33 @@ class NotificationService: UNNotificationServiceExtension {
     self.bestAttempt = content
     self.original = request.content
 
-    // A wiped or never-used install delivers the push exactly as APNs sent it,
-    // "Hollow" / "New message", names nobody and writes nothing. Without the
-    // filtering entitlement the extension cannot drop it (audit phase G).
-    guard identityPresent() else {
+    guard
+      let groupRoot = FileManager.default
+        .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)
+    else {
       contentHandler(content)
       return
     }
 
-    // A wake not sealed to this install names nobody: the generic banner stays,
-    // since without the filtering entitlement the extension cannot drop it.
-    guard
-      let groupRoot = FileManager.default
-        .containerURL(forSecurityApplicationGroupIdentifier: appGroupId),
-      let wake = openWake(request.content.userInfo, groupRoot)
-    else {
+    // No identity in the group is no proof of an empty wake (a group missing from
+    // the profile, an app whose data stayed in its own folder): the push as APNs
+    // sent it, and nothing written.
+    guard identityPresent() else {
+      contentHandler(content)
+      return
+    }
+    let wake: [String: String]
+    switch openWake(request.content.userInfo, groupRoot) {
+    case .opened(let opened):
+      wake = opened
+    case .refused:
+      // Not sealed to this install, altered or replayed: shows nothing;
+      // without the filtering entitlement, the generic banner (K3).
+      showNothing(contentHandler) { contentHandler(content) }
+      return
+    case .unreadable:
+      // Nothing says it is empty (the key file will not read before the phone's
+      // first unlock, or ours but outside the time window): the generic banner.
       contentHandler(content)
       return
     }
@@ -90,8 +109,8 @@ class NotificationService: UNNotificationServiceExtension {
     // On screen, the live app already has whatever this wake is for: no fetch
     // (it would race the live node), and nothing named.
     if appIsActive(container) {
-      log(container, "app active: quiet neutral entry")
-      deliverQuiet(content, plainHandler)
+      log(container, "app active: nothing shown")
+      showNothing(plainHandler) { deliverQuiet(content, plainHandler) }
       return
     }
 
@@ -142,10 +161,10 @@ class NotificationService: UNNotificationServiceExtension {
       // PRIVACY: never log the decrypted JSON — it contains message plaintext.
       log(container, "fetch ok in \(elapsed)ms, footprint=\(footMB)MB, jsonLen=\(json.count)")
       if Self.nothingNew(json) {
-        // The relay held nothing this phone has not already got: no banner
-        // claims a message, and the extension cannot drop the push.
-        log(container, "fetch found nothing new: quiet neutral entry")
-        deliverQuiet(content, plainHandler)
+        // The relay held nothing this phone has not already got (or the sender
+        // is a stranger or blocked): no banner claims a message.
+        log(container, "fetch found nothing new: nothing shown")
+        showNothing(plainHandler) { deliverQuiet(content, plainHandler) }
         return
       }
       if let banner = bannerContent(fromJSON: json) {
@@ -163,10 +182,18 @@ class NotificationService: UNNotificationServiceExtension {
     contentHandler(identityPresent() ? content : request.content)
   }
 
-  /// The wake this push carries, opened by Rust: nil when it must name nobody,
-  /// because the install registered its wake key set and this push is not sealed
-  /// to it (AR-26). Only string fields are handed over.
-  func openWake(_ info: [AnyHashable: Any], _ groupRoot: URL) -> [String: String]? {
+  /// What Rust made of a push's wake.
+  enum WakeOpen {
+    case opened([String: String])
+    /// Known to hold nothing for this install (AR-26): not sealed to its wake key
+    /// set, altered or replayed.
+    case refused
+    /// Not judged: what that needs could not be read.
+    case unreadable
+  }
+
+  /// The wake this push carries, opened by Rust. Only string fields are handed over.
+  func openWake(_ info: [AnyHashable: Any], _ groupRoot: URL) -> WakeOpen {
     var fields: [String: String] = [:]
     for (key, value) in info {
       if let key = key as? String, let value = value as? String { fields[key] = value }
@@ -174,15 +201,18 @@ class NotificationService: UNNotificationServiceExtension {
     guard
       let data = try? JSONSerialization.data(withJSONObject: fields),
       let json = String(data: data, encoding: .utf8)
-    else { return nil }
+    else { return .unreadable }
     let dataDir = groupRoot.appendingPathComponent("hollow_data").path
-    guard let cstr = hollow_push_open_wake(dataDir, json) else { return nil }
+    var status = Int32(HOLLOW_WAKE_UNREADABLE)
+    guard let cstr = hollow_push_open_wake(dataDir, json, &status) else {
+      return status == Int32(HOLLOW_WAKE_REFUSED) ? .refused : .unreadable
+    }
     defer { hollow_push_string_free(cstr) }
     guard
       let out = String(cString: cstr).data(using: .utf8),
       let wake = (try? JSONSerialization.jsonObject(with: out)) as? [String: String]
-    else { return nil }
-    return wake
+    else { return .unreadable }
+    return .opened(wake)
   }
 
   // MARK: - Conversation threads
@@ -246,8 +276,8 @@ class NotificationService: UNNotificationServiceExtension {
 
   /// Rewrite a channel push: fetch the buffered channel ciphertext from the
   /// relay (server-room fetch mode), decrypt via MLS on-device, and render
-  /// "Server • #channel" + "Name: text". Any failure falls back to a generic
-  /// channel banner — never drop the push.
+  /// "Server • #channel" + "Name: text". A fetch that read nothing falls back to
+  /// a generic channel banner.
   private func handleChannelWake(
     _ request: UNNotificationRequest,
     wake: [String: String],
@@ -283,13 +313,14 @@ class NotificationService: UNNotificationServiceExtension {
     // App alive → its live node already shows in-app notifications; nothing
     // fetched, so the MLS state is never raced.
     if appIsActive(container) {
-      log(container, "channel wake: app active: quiet neutral entry")
-      // A server this phone hides: nothing a tap could open it with.
-      if identityPresent() && hollow_push_server_hidden(dataDirPath, server) != 0 {
+      log(container, "channel wake: app active: nothing shown")
+      // A server this phone hides, or may: nothing a tap could open it with.
+      if identityPresent()
+        && hollow_push_server_hidden(dataDirPath, server) != Int32(HOLLOW_SERVER_SHOWN) {
         content.threadIdentifier = "hollow"
         content.userInfo = [:]
       }
-      deliverQuiet(content, plainHandler)
+      showNothing(plainHandler) { deliverQuiet(content, plainHandler) }
       return
     }
 
@@ -298,10 +329,20 @@ class NotificationService: UNNotificationServiceExtension {
       return
     }
 
-    // A server this phone hides as age-restricted: a neutral banner, and nothing a
-    // tap could open it with.
-    if identityPresent() && hollow_push_server_hidden(dataDirPath, server) != 0 {
-      log(container, "channel wake: server hidden on this device, neutral banner")
+    // A server this phone hides as age-restricted shows nothing; without the
+    // filtering entitlement, or when the gate could not be read, a neutral banner
+    // with nothing a tap could open it with.
+    let hidden = identityPresent()
+      ? hollow_push_server_hidden(dataDirPath, server) : Int32(HOLLOW_SERVER_SHOWN)
+    if hidden == Int32(HOLLOW_SERVER_HIDDEN) {
+      log(container, "channel wake: server hidden on this device, nothing shown")
+      content.threadIdentifier = "hollow"
+      content.userInfo = [:]
+      showNothing(plainHandler) { deliverHidden(content, contentHandler) }
+      return
+    }
+    if hidden != Int32(HOLLOW_SERVER_SHOWN) {
+      log(container, "channel wake: age gate unreadable, neutral banner")
       content.threadIdentifier = "hollow"
       content.userInfo = [:]
       deliverHidden(content, contentHandler)
@@ -321,12 +362,12 @@ class NotificationService: UNNotificationServiceExtension {
       log(container, "channel fetch ok in \(elapsed)ms, footprint=\(currentFootprintMB())MB, jsonLen=\(json.count)")
       if Self.nothingNew(json) {
         // Nothing new, or nothing this channel's setting shows: no banner.
-        log(container, "channel fetch found nothing new: quiet neutral entry")
+        log(container, "channel fetch found nothing new: nothing shown")
         if identityPresent() && hollow_push_server_age_restricted(dataDir, server) != 0 {
           content.threadIdentifier = "hollow"
           content.userInfo = [:]
         }
-        deliverQuiet(content, plainHandler)
+        showNothing(plainHandler) { deliverQuiet(content, plainHandler) }
         return
       }
       if let banner = channelBannerContent(fromJSON: json, channel: channel) {
@@ -415,6 +456,18 @@ class NotificationService: UNNotificationServiceExtension {
     contentHandler(content)
   }
 
+  /// Nothing on the phone at all where the build holds Apple's filtering
+  /// entitlement (empty content drops the push); else [fallback].
+  private func showNothing(
+    _ handler: @escaping (UNNotificationContent) -> Void, orElse fallback: () -> Void
+  ) {
+    if Self.mayFilter {
+      handler(UNNotificationContent())
+    } else {
+      fallback()
+    }
+  }
+
   /// Into the notification list without lighting the screen or a sound: the
   /// most an extension without Apple's filtering entitlement may withhold.
   static func quiet(_ content: UNMutableNotificationContent) {
@@ -481,9 +534,14 @@ class NotificationService: UNNotificationServiceExtension {
     guard let s = try? String(contentsOf: url, encoding: .utf8),
           let ts = Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
     else { return false }
-    // Two of the app's 5 s beats (IosPushHeartbeat): a swipe-kill leaves it at most
-    // this stale.
-    return (Date().timeIntervalSince1970 - ts) < 10.0
+    return Self.heartbeatFresh(age: Date().timeIntervalSince1970 - ts)
+  }
+
+  /// Two of the app's 5 s beats (IosPushHeartbeat): a swipe-kill leaves it at most
+  /// this stale. A beat from the future (the clock moved back) proves nothing, or a
+  /// stale file would keep every wake silent.
+  static func heartbeatFresh(age: Double) -> Bool {
+    return age >= 0 && age < 10.0
   }
 
   /// Rendered banner content from the fetch JSON.
