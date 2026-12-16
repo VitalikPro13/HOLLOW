@@ -319,6 +319,40 @@ jobs:
         working-directory: rust/hollow_core
         run: cargo clippy --locked --lib --tests --features forwarder
 
+  # The capture voice chain is its own workspace (rust/hollow_voice, with
+  # hollow_dpdf by path) and its own lockfile: hollow_core's suite builds it as
+  # a dependency but never runs its tests (chain, NS engines, no-alloc).
+  hollow-voice:
+    name: Voice chain tests (rust/hollow_voice)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$HOLLOW_RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$HOLLOW_RUST_TOOLCHAIN"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/hollow_voice -> target
+          key: hollow-voice
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      # Release, as the crate documents: the DPDFNet timing tests judge real
+      # frame times, and a debug build is far slower than any device.
+      - name: Voice chain tests
+        working-directory: rust/hollow_voice
+        run: cargo test --locked --release
+
+      - name: Clippy on the voice chain
+        working-directory: rust/hollow_voice
+        run: cargo clippy --locked --all-targets -- -D warnings
+
   commit-headers:
     # Every new commit's subject is a Conventional Commits header in the form
     # the comrules skill asks for (scripts/check_commit_headers.sh). Commits

@@ -9,14 +9,15 @@
 #   bash scripts/ci_local.sh --quick     what a release itself can break: supply
 #                                        chain, the relay feed, tarball and
 #                                        installer suites (a few minutes)
-#   bash scripts/ci_local.sh supply relay dart clippy rust   any subset
+#   bash scripts/ci_local.sh supply relay dart clippy voice rust   any subset
 #
 # relay = Linux only: --quick runs the light bash suites on the VPS (relay); the
 # full C++ + sanitizer build runs on the Linux VM (hollowvm), never the production
 # box (an ASan compile OOM-killed there). The script starts the VM over the PC and
 # powers it off again if it started it. RELAY_TEST_HOST overrides. dart = analyze
 # here, flutter test on the Linux VM like CI's runner (Linux-only paths such as the
-# D-Bus notifier run only there). rust = the full nextest suite on the Windows PC
+# D-Bus notifier run only there). voice = the hollow_voice tests and clippy here
+# (its own workspace). rust = the full nextest suite on the Windows PC
 # via scripts/pc_sync.sh (one at a time there).
 set -uo pipefail
 
@@ -47,12 +48,12 @@ jobs=()
 for a in "$@"; do
     case "$a" in
     --quick) quick=1 ;;
-    supply | relay | dart | clippy | rust) jobs+=("$a") ;;
+    supply | relay | dart | clippy | voice | rust) jobs+=("$a") ;;
     *) echo "unknown argument: $a" >&2; exit 2 ;;
     esac
 done
 if [ ${#jobs[@]} -eq 0 ]; then
-    if [ "$quick" = 1 ]; then jobs=(supply relay); else jobs=(supply relay dart clippy rust); fi
+    if [ "$quick" = 1 ]; then jobs=(supply relay); else jobs=(supply relay dart clippy voice rust); fi
 fi
 
 results=()
@@ -140,6 +141,8 @@ dart_test_vm() {
 }
 
 clippy_lib() { (cd rust/hollow_core && cargo clippy --lib); }
+voice_test() { (cd rust/hollow_voice && cargo test --locked --release); }
+voice_clippy() { (cd rust/hollow_voice && cargo clippy --locked --all-targets -- -D warnings); }
 
 # The real-keystore tests need an interactive Windows logon, which ssh lacks.
 rust_pc() {
@@ -176,6 +179,10 @@ for job in "${jobs[@]}"; do
         fi
         ;;
     clippy) step clippy clippy_lib ;;
+    voice)
+        step voice-test voice_test
+        step voice-clippy voice_clippy
+        ;;
     rust) step rust-nextest-pc rust_pc ;;
     esac
 done

@@ -428,24 +428,22 @@ impl MessageStore {
         .map_err(|e| format!("Failed to absorb a hole: {e}"))
     }
 
-    /// Delete the rows older than the window, with what hangs off them, a batch per
-    /// transaction; each channel's mark rises past its newest pruned row. Writes no floor,
-    /// no cleared id, no count. Waits while our clock looks to have run ahead.
-    pub fn prune_below_window(&self, now: i64) -> Result<ClearedHistory, PartialPrune> {
-        self.prune_below_window_at(now, peer_now())
-    }
-
+    /// [`Self::prune_below_window_in`] in a pass of its own (a test seam).
+    #[cfg(test)]
     pub(crate) fn prune_below_window_at(&self, now: i64, peer_now: i64) -> Result<ClearedHistory, PartialPrune> {
         self.prune_below_window_paced(now, peer_now, &mut std::thread::sleep)
     }
 
-    /// [`Self::prune_below_window_at`], each writers' pause through `pause` (a test seam).
+    /// [`Self::prune_below_window_in`], each writers' pause through `pause` (a test seam).
+    #[cfg(test)]
     pub(crate) fn prune_below_window_paced(&self, now: i64, peer_now: i64, pause: &mut dyn FnMut(std::time::Duration)) -> Result<ClearedHistory, PartialPrune> {
         self.prune_below_window_in(now, peer_now, &mut PacedTurns::new(pause))
     }
 
-    /// [`Self::prune_below_window_at`] taking the write lock in `turns`, shared with the
-    /// pass's other prunes.
+    /// Delete the rows older than the window, with what hangs off them, a batch per
+    /// transaction; each channel's mark rises past its newest pruned row. Writes no floor,
+    /// no cleared id, no count. Waits while our clock looks to have run ahead. Takes the
+    /// write lock in `turns`, shared with the pass's other prunes.
     pub(crate) fn prune_below_window_in(&self, now: i64, peer_now: i64, turns: &mut PacedTurns) -> Result<ClearedHistory, PartialPrune> {
         let Some(days) = self.history_window_days() else { return Ok(ClearedHistory::default()) };
         if !clock_trusted(now, peer_now) {
@@ -467,20 +465,17 @@ impl MessageStore {
         self.finish_prune(out, turns)
     }
 
-    /// Delete a server's rows its retention covers: dated in `[since, arm)` AND arrived
-    /// after this device first saw the server on 0.15; each channel's mark rises past its
-    /// newest pruned row. Lifts every check of the server to the arm. Waits while our
-    /// clock looks to have run ahead, or the server was never seen.
-    pub fn prune_retention(&self, server_id: &str, now: i64) -> Result<ClearedHistory, PartialPrune> {
-        self.prune_retention_at(server_id, now, peer_now())
-    }
-
+    /// [`Self::prune_retention_in`] in a pass of its own (a test seam).
+    #[cfg(test)]
     pub(crate) fn prune_retention_at(&self, server_id: &str, now: i64, peer_now: i64) -> Result<ClearedHistory, PartialPrune> {
         self.prune_retention_in(server_id, now, peer_now, &mut PacedTurns::new(&mut std::thread::sleep))
     }
 
-    /// [`Self::prune_retention_at`] taking the write lock in `turns`, shared with the
-    /// pass's other prunes.
+    /// Delete a server's rows its retention covers: dated in `[since, arm)` AND arrived
+    /// after this device first saw the server on 0.15; each channel's mark rises past its
+    /// newest pruned row. Lifts every check of the server to the arm. Waits while our
+    /// clock looks to have run ahead, or the server was never seen. Takes the write lock
+    /// in `turns`, shared with the pass's other prunes.
     pub(crate) fn prune_retention_in(&self, server_id: &str, now: i64, peer_now: i64, turns: &mut PacedTurns) -> Result<ClearedHistory, PartialPrune> {
         let Some((since, arm)) = self.retention_band(server_id, now) else { return Ok(ClearedHistory::default()) };
         if !clock_trusted(now, peer_now) {
