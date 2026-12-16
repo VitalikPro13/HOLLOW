@@ -1,0 +1,14 @@
+{
+ "*.engine_ok": {"floor": 1, "better": "higher"},
+ "*.lr_corr": {"floor": 0.98, "better": "higher"},
+ "*.lr_lag_ms": {"floor": 0.5, "better": "lower"},
+ "*.lr_balance_db": {"floor": 0.5, "better": "lower"},
+ "music_*.lr_diff_db": {"floor": -40, "better": "lower", "tol_abs": 10},
+ "voice_*.lr_diff_db": {"floor": -90, "better": "lower"},
+ "music_*.identical_pct": {"floor": 99.9, "better": "lower"},
+ "*.level_dbfs": {"floor": -24, "better": "higher", "tol_abs": 2},
+ "*_dpdfnet.ref_corr": {"floor": 0.5, "better": "higher", "tol_abs": 0.1},
+ "*.ref_corr": {"floor": 0.85, "better": "higher", "tol_abs": 0.06},
+ "*_dpdfnet.active_s": {"floor": 10, "better": "higher", "tol_abs": 2.5},
+ "*.active_s": {"floor": 14, "better": "higher", "tol_abs": 2}
+}
