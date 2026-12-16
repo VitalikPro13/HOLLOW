@@ -248,6 +248,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `a=ice-ufrag` (`candidateFitsRemoteSdp`; no ufrag = kept), so an old session's late candidate
   never reaches the new leg. Wiping there left a relay-only leg with no remote relay candidate.
   `test/vc_pending_ice_test.dart`, `feedback_pending_ice_queue_call_keyed`.
+- Every local description of a voice leg (DM call, voice room, meeting) goes through `_mungeOpusParams`,
+  renegotiation offers and answers too: the FAR end's Opus encoder follows OUR description's `stereo=1`
+  and bitrate, and libwebrtc writes its default fmtp into every offer and answer it makes. The 1:1
+  re-offer and its answer skipped it until 0.15.2, so a Music or Hi-Fi call came out bit-identical in
+  both ears for good after a mid-call noise suppression switch, device switch or camera toggle. A new
+  `setLocalDescription` on a voice leg munges first (`test/voice_reneg_opus_stereo_test.dart`).
 - Renegotiation glare: never drop an inbound `sdp_offer`; queue while busy + retry
   (`_queueRenegOffer`); camera auto-enable STAGGERED (polite 300ms / other 1500ms); a new
   reneg trigger must handle both sides at once. `feedback_renegotiation_glare`.

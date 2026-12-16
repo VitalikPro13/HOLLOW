@@ -363,7 +363,11 @@ class VoiceService {
     final seq = (_offerSeq[pc] ?? 0) + 1;
     _offerSeq[pc] = seq;
     await stopRetiredSections(pc, _sectionBook(pc), () => _settled(pc));
-    final offer = await _offerStep(pc, seq, pc.createOffer());
+    final created = await _offerStep(pc, seq, pc.createOffer());
+    // Every offer and answer is munged, re-offers too: libwebrtc writes its
+    // default fmtp each time, and the peer's encoder follows what we ask.
+    final offer =
+        RTCSessionDescription(_mungeOpusParams(created.sdp!), created.type);
     await _offerStep(pc, seq, pc.setLocalDescription(offer));
 
     _log('[HOLLOW-VOICE] Renegotiation offer created, SDP length=${offer.sdp?.length}');
@@ -430,7 +434,9 @@ class VoiceService {
       try {
         await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
         _remoteDescriptionSet = true;
-        answer = await pc.createAnswer();
+        final created = await pc.createAnswer();
+        answer =
+            RTCSessionDescription(_mungeOpusParams(created.sdp!), created.type);
         await pc.setLocalDescription(answer);
       } finally {
         _applyingRemote[pc] = (_applyingRemote[pc] ?? 1) - 1;
