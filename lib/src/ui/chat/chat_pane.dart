@@ -970,7 +970,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         ref.watch(profileProvider.select((p) => p[widget.peerId]));
     final localNick =
         ref.watch(localNicknameProvider.select((m) => m[widget.peerId]));
-    final realName = displayNameForPeer(profile, widget.peerId);
+    final realName = publicNameForPeer(profile, widget.peerId);
     final hasNick = localNick != null && localNick.isNotEmpty;
     final status = profile?.status ?? '';
     return ChatHeaderBar(

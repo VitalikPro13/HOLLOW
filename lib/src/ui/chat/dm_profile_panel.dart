@@ -101,7 +101,8 @@ class _Panel extends ConsumerWidget {
     final isSaved = savedId != null && master == savedId;
     final verifiedTwitch = ref.watch(twitchLoginProvider(peerId));
 
-    final profileName = displayNameForPeer(profile, peerId);
+    // Their own name: under our private nickname it shows what everyone else sees.
+    final profileName = publicNameForPeer(profile, peerId);
     final hasNick = localNick != null && localNick.isNotEmpty;
     final status = profile?.status ?? '';
     final aboutMe = profile?.aboutMe ?? '';
