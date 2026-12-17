@@ -10,8 +10,10 @@ import 'package:hollow/src/core/providers/composer_insert_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
+import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
+import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/hollow_menu.dart';
 import 'package:hollow/src/ui/shell/user_context_menu.dart';
@@ -303,6 +305,28 @@ void main() {
     expect(insert.text, startsWith('@'));
   });
 
+  // The menu is headed by our private nickname; the composer gets the public name,
+  // because what it holds goes to the whole server.
+  testWidgets('Mention never writes a nickname only we see', (tester) async {
+    setLocalNicknamesRef(const {them: 'Boss'});
+    addTearDown(() => setLocalNicknamesRef(const {}));
+    ProviderContainer? held;
+    await pumpMenuHost(
+      tester,
+      serverId: 'srv',
+      selectedServer: 'srv',
+      selectedChannel: 'chan',
+      extra: [profileProvider.overrideWith(_ThemProfile.new)],
+      capture: (c) => held = c,
+    );
+    await rightClickTarget(tester);
+    await tester.tap(find.text('Mention'));
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 30));
+    }
+    expect(held!.read(composerInsertProvider)!.text, '@Alice Smith ');
+  });
+
   testWidgets('Menu key opens the same menu without a pointer', (tester) async {
     await pumpMenuHost(tester);
 
@@ -347,6 +371,26 @@ class _ThemFriend extends FriendsNotifier {
           direction: '',
           requestedAt: 1700000000,
           updatedAt: 1700000100,
+        ),
+      };
+}
+
+class _ThemProfile extends ProfileNotifier {
+  @override
+  Map<String, storage_api.UserProfile> build() => const {
+        'master_them': storage_api.UserProfile(
+          peerId: 'master_them',
+          displayName: 'Alice Smith',
+          status: '',
+          aboutMe: '',
+          updatedAt: 0,
+          twitchUsername: '',
+          showcaseBoard: '',
+          avatarFrame: '',
+          avatarAnim: '',
+          bannerAnim: '',
+          supportCreds: '',
+          nameColor: '',
         ),
       };
 }

@@ -159,12 +159,20 @@ List<HollowMenuEntry> userMenuEntries({
     // open channel means no row.
     final mentionScope = _openChannelScope(menuRef);
     if (mentionScope != null) {
+      // Posted to that channel, so the name its server knows, never our nickname.
+      final openServer = menuRef.watch(selectedServerProvider) ?? '';
+      final sentName = publicNameForPeer(profile, master,
+          nickname: openServer.startsWith('conf:')
+              ? ''
+              : menuRef.watch(serverNicknamesProvider(openServer)
+                      .select((m) => m[master])) ??
+                  '');
       entries.add(HollowMenuItem(
         icon: LucideIcons.atSign,
         label: 'Mention',
         onTap: () => ref
             .read(composerInsertProvider.notifier)
-            .request(mentionScope, '@$name '),
+            .request(mentionScope, '@$sentName '),
       ));
     }
 

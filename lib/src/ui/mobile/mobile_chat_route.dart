@@ -741,6 +741,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           candidates.add(_MobileMentionCandidate(
             peerId: m.peerId,
             displayName: displayName,
+            sentName: publicNameForPeer(profiles[m.peerId], m.peerId,
+                nickname: serverNick),
           ));
         }
       }
@@ -748,7 +750,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
     if (query.isEmpty || 'everyone'.startsWith(query)) {
       candidates.insert(0,
-          const _MobileMentionCandidate(peerId: '', displayName: 'everyone'));
+          const _MobileMentionCandidate(
+              peerId: '', displayName: 'everyone', sentName: 'everyone'));
     }
     return candidates;
   }
@@ -768,7 +771,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       _dismissMention();
       return;
     }
-    final replacement = '@${candidate.displayName} ';
+    final replacement = '@${candidate.sentName} ';
     final newText = text.replaceRange(_mentionAtPosition, cursor, replacement);
     _controller.value = TextEditingValue(
       text: newText,
@@ -3857,9 +3860,13 @@ class _TypingBar extends ConsumerWidget {
 class _MobileMentionCandidate {
   final String peerId; // empty for @everyone
   final String displayName;
+
+  /// What picking it writes: [displayName] may be our private nickname.
+  final String sentName;
   const _MobileMentionCandidate({
     required this.peerId,
     required this.displayName,
+    required this.sentName,
   });
 }
 

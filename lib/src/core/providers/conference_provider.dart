@@ -946,7 +946,7 @@ class ConferenceNotifier extends Notifier<ConferenceState> {
   (String, String) _ownProfileLight() {
     final myId = ref.read(identityProvider).peerId ?? '';
     final profile = ref.read(profileProvider)[myId];
-    return (displayNameForPeer(profile, myId), '');
+    return (publicNameForPeer(profile, myId), '');
   }
 
   void _toast(String message, HollowToastType type) {
