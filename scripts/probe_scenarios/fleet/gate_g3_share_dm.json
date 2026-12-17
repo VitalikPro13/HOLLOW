@@ -1,0 +1,260 @@
+{
+  "_": [
+    "Regression gate G3: a DM call between fresh friends a and b; a shares Screen 1 at the call dialog",
+    "default (1080p 60 fps), b watches for the hold (default 180 s). Numbers as G1.",
+    "A TEMPLATE: __GATE_DIR__ and gate_hold are filled in by scripts/gate/lib/gate_lib.ps1 New-GateScenario."
+  ],
+  "peers": [
+    "a",
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "from": "provider",
+      "key": "peerId",
+      "as": "PEER_A"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > text:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Paste an ID, or type a nickname",
+      "value": "${PEER_A}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Send request",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Needs Attention",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Accept",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:_FriendsManager",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "spawn",
+      "exe": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "__GATE_DIR__\\anim.ps1",
+        "-Seconds",
+        "1200",
+        "-Mark",
+        "__GATE_DIR__\\anim_frames.txt"
+      ],
+      "why": "A motion window on Screen 1 so every captured frame differs; it closes with its parent app."
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:probe-a"
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "field",
+      "value": "gate3 ${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "key",
+      "value": "enter"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:probe-b",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:probe-b"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:gate3 ${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Start voice call",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Accept",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Accept",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "active",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "active",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Share",
+      "index": 0,
+      "why": "The dialog default: 1080p, 60 fps."
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Watch",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Watch",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:ShareTile",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "gate_hold",
+      "name": "share",
+      "seconds": 180,
+      "why": "G3 share hold"
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "g3_watching"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 3000
+    }
+  ],
+  "cleanup": [
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0,
+      "soft": true,
+      "ifPresent": true
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Leave the call",
+      "index": 0,
+      "soft": true,
+      "ifPresent": true
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Leave the call",
+      "index": 0,
+      "soft": true,
+      "ifPresent": true
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+ "recv_fps_median": {"floor": 38, "better": "higher", "tol_pct": 25},
+ "recv_fps_p10": {"floor": 35, "better": "higher", "tol_pct": 30},
+ "capture_fps": {"floor": 38, "better": "higher", "tol_pct": 25},
+ "encode_fps": {"floor": 36, "better": "higher", "tol_pct": 25},
+ "freezes_per_min": {"floor": 1.5, "better": "lower", "tol_abs": 0.8},
+ "dropped_pct": {"floor": 10, "better": "lower", "tol_abs": 5},
+ "recv_kbps_median": {"floor": 600, "better": "higher"}
+}
