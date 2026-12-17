@@ -27806,7 +27806,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // absence proof, a newest-first page nobody asked for landing nothing (9.9 s).
     // 2026-12-11 (a-dmhist fix round): the review's partial-sibling test adds one spawn
     // stagger (1.2 s).
-    const BUDGET_MS: u64 = 1_423_342;
+    // 2026-12-17 (w2-files): a vault manifest that must never arrive, for a member away and
+    // for a channel restricted mid-upload, is two absence proofs plus one offline settle (3.5 s).
+    const BUDGET_MS: u64 = 1_426_842;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -89603,6 +89605,7 @@ async fn w2files_a_member_away_at_the_post_can_still_download_a_vaulted_file() {
     let general = general_channel_of(&sid);
 
     relay.set_online(&m.device_id, false);
+    // Going offline has no event to wait on (counted in BUDGET_MS).
     sleep_ms(500).await;
     drain_events(&mut m);
 
@@ -89649,6 +89652,7 @@ async fn w2files_a_member_away_at_the_post_can_still_download_a_vaulted_file() {
     })
     .await;
     assert!(uploaded, "the upload completes while a member is away");
+    // An absence proof: a manifest that never comes has no signal (counted in BUDGET_MS).
     sleep_ms(1500).await;
     assert!(vault_store_of(&m).load_manifest(&cid).unwrap().is_none(), "the member was away for it");
 
@@ -89729,6 +89733,7 @@ async fn w2files_a_channel_restricted_during_the_upload_sends_nothing_and_says_s
         "precondition: the channel is restricted"
     );
     assert_eq!(outcome, Some(Err(super::vault_ops::UPLOAD_LOST.to_string())), "the sender is told");
+    // An absence proof: nothing may arrive anywhere (counted in BUDGET_MS).
     sleep_ms(1500).await;
     for (who, node) in [("the sender", &o), ("a member", &m)] {
         let vault = vault_store_of(node);

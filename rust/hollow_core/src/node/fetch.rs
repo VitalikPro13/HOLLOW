@@ -1026,7 +1026,7 @@ fn unplaced_post(
     db_path: &str,
     db_passphrase: &str,
 ) -> Option<FetchedDm> {
-    let level = crate::storage::MessageStore::open(db_path, db_passphrase)
+    let level = crate::storage::MessageStore::lease(db_path, db_passphrase)
         .map_or_else(|_| "all".to_string(), |store| channel_notification_level(&store, server_id, channel_id));
     (banner_worthy(sender_master) && level_shows(&level, mentions_me))
         .then(|| FetchedDm::unread(sender_master, Some(server_id.to_string()), None))
