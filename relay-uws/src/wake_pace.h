@@ -28,6 +28,7 @@
 
 #include "fair_share.h"
 #include "turns.h"
+#include "unread.h"
 
 namespace wake_pace {
 
@@ -41,7 +42,7 @@ inline constexpr size_t PER_GAP = 3;
 inline constexpr size_t MAX_WAITING_PER_DEVICE = 32;
 inline constexpr size_t MAX_WAITING_BYTES = size_t{16} << 20;
 // What a wait holds beside its two ids, measured on the heap of 64-bit glibc.
-inline constexpr size_t ENTRY_OVERHEAD = 704;
+inline constexpr size_t ENTRY_OVERHEAD = 768;
 
 // What the relay makes of a waiting wake when its turn comes: Drop = the device has been
 // back online or lost its token (every wake it waits for goes), Skip = this sender is
@@ -59,20 +60,25 @@ using Wakes = std::vector<Wake>;
 class Pace {
 public:
     // `sender` deposited for `device`, charged to the depositor's `share`. One already
-    // waiting keeps its place. The caller checked the device holds a push token.
-    void ask(const std::string& device, const std::string& sender, uint64_t share) {
+    // waiting keeps its place. `stamp` is the message's buffered copy (unread.h), 0 for
+    // none. The caller checked the device holds a push token.
+    void ask(const std::string& device, const std::string& sender, uint64_t share, uint64_t stamp = 0) {
         const std::string k = key(device, sender);
-        if (ledger_.contains(k)) return;
         Device& d = devices_[device];
-        if (d.waiting.size() >= MAX_WAITING_PER_DEVICE) shed_one(device, d);
-        d.waiting.push_back({sender, share, ++d.tick});
-        ledger_.put(k, share, weight(device, sender));
-        waiting_.insert(device);
-        while (ledger_.total() > MAX_WAITING_BYTES) {
-            auto victim = ledger_.victim_except(k);
-            if (!victim) break;
-            drop_key(*victim);
+        if (ledger_.contains(k)) {
+            Waiting& w = *find(d, sender);
+            w.unread.add(stamp);
+            w.fetched_by = {};
+            ledger_.reweigh(k, weight(device, w));
+            shed_over_budget(k);
+            return;
         }
+        if (d.waiting.size() >= MAX_WAITING_PER_DEVICE) shed_one(device, d);
+        d.waiting.push_back({sender, share, ++d.tick, {}, {}});
+        d.waiting.back().unread.add(stamp);
+        ledger_.put(k, share, weight(device, d.waiting.back()));
+        waiting_.insert(device);
+        shed_over_budget(k);
     }
 
     // The wakes `device` is owed at `now`: none inside its gap, else up to PER_GAP
@@ -97,6 +103,42 @@ public:
             w = (it == devices_.end() || it->second.waiting.empty()) ? waiting_.erase(w) : std::next(w);
         }
         return out;
+    }
+
+    // `sender` wrote to a socket of `device` that may never read it (a push fetch on its
+    // way out): a wake waiting for that sender waits on, whatever a fetch proves.
+    void missed(const std::string& device, const std::string& sender) {
+        if (waits(device, sender)) ask(device, sender, 0, 0);
+    }
+
+    // A push fetch of `device` was sent the copies `read` (sorted): a wake for nothing else
+    // waits until `until` for the fetch to end.
+    void fetching(const std::string& device, const std::vector<uint64_t>& read, Clock::time_point until) {
+        auto it = devices_.find(device);
+        if (it == devices_.end()) return;
+        for (auto& w : it->second.waiting) {
+            if (w.unread.within(read)) w.fetched_by = until;
+        }
+    }
+
+    // That fetch is over. `proved` = the phone read it all: a wake for nothing else ends.
+    // The pace stays, since a fetch is not the app opening.
+    void fetched(const std::string& device, const std::vector<uint64_t>& read, bool proved) {
+        auto it = devices_.find(device);
+        if (it == devices_.end()) return;
+        auto& q = it->second.waiting;
+        for (auto w = q.begin(); w != q.end();) {
+            w->fetched_by = {};
+            const std::string k = key(device, w->sender);
+            if (proved && w->unread.take(read)) {
+                ledger_.remove(k);
+                w = q.erase(w);
+                continue;
+            }
+            ledger_.reweigh(k, weight(device, *w));
+            ++w;
+        }
+        if (q.empty()) waiting_.erase(device);
     }
 
     // Every waiting wake, gap and cap aside: a relay stopping hands them all out, since
@@ -174,6 +216,8 @@ private:
         std::string sender;
         uint64_t share = 0;
         uint64_t asked = 0;  // Device::tick when it came
+        Unread unread;
+        Clock::time_point fetched_by{};  // until then a fetch may be reading it
     };
     struct Device {
         bool woke = false;
@@ -195,8 +239,12 @@ private:
     }
 
     // The ids once per table that names them.
-    static size_t weight(const std::string& device, const std::string& sender) {
-        return 4 * device.size() + 2 * sender.size() + ENTRY_OVERHEAD;
+    static size_t weight(const std::string& device, const Waiting& w) {
+        return 4 * device.size() + 2 * w.sender.size() + ENTRY_OVERHEAD + w.unread.weight();
+    }
+
+    static std::vector<Waiting>::iterator find(Device& d, const std::string& sender) {
+        return std::find_if(d.waiting.begin(), d.waiting.end(), [&](const Waiting& w) { return w.sender == sender; });
     }
 
     static Clock::duration gap(const Device& d, Clock::time_point now) {
@@ -220,15 +268,17 @@ private:
         if (d.waiting.empty()) return;
         if (d.woke && now - d.last < gap(d, now)) return;
         for (size_t sent = 0; !d.waiting.empty() && sent < PER_GAP;) {
-            auto pick = d.waiting.begin();
-            uint64_t best = d.turns.since(pick->share, pick->asked);
-            for (auto c = std::next(pick); c != d.waiting.end(); ++c) {
+            auto pick = d.waiting.end();
+            uint64_t best = 0;
+            for (auto c = d.waiting.begin(); c != d.waiting.end(); ++c) {
+                if (c->fetched_by > now) continue;
                 const uint64_t turn = d.turns.since(c->share, c->asked);
-                if (turn < best) {
+                if (pick == d.waiting.end() || turn < best) {
                     pick = c;
                     best = turn;
                 }
             }
+            if (pick == d.waiting.end()) break;
             const Verdict v = judge(it->first, pick->sender);
             if (v == Verdict::Hold) return;
             if (v == Verdict::Drop) {
@@ -249,6 +299,14 @@ private:
             d.turns.clear();
         } else {
             d.turns.forget_until(d.waiting.front().asked);
+        }
+    }
+
+    void shed_over_budget(const std::string& just_written) {
+        while (ledger_.total() > MAX_WAITING_BYTES) {
+            auto victim = ledger_.victim_except(just_written);
+            if (!victim) break;
+            drop_key(*victim);
         }
     }
 

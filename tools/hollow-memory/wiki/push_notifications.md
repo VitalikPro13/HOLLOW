@@ -554,13 +554,29 @@ addresses wait on the phone: ceil((N + 1) / 3) gaps, so two minutes against one 
 addresses. A wait ends when the device lost its token or was online for
 `ONLINE_SETTLED` (60 s, time to join its rooms and read); a login that dies sooner leaves
 every wait whose DM is still unread (offline queue, or session ring not acked), and
-nothing is sent while a socket is up. A muted or denied sender is skipped. Waiting senders
+nothing is sent while a socket is up. It also ends when a fetch READ its messages (below).
+A muted or denied sender is skipped. Waiting senders
 are charged to the depositor's address share (16 MiB of real heap, 32 per device,
 heaviest share shed first). RAM only: a stopping relay hands every waiting wake to the push
 workers, DMs before channel pushes, and stays up to 5 s for them (`drain_pushes`); what is
 not posted by then gets no wake, its message is in the snapshot. Residual: a stranger's
 wake is still a wake (its fetch reads as nothing new), and 31 or more other addresses
 waiting at once can shed a friend's single wait.
+   **A fetch ends the wakes it answered** (`unread.h`, `begin_fetch_read`, `end_fetch_reads`,
+   Dec 17 2026). One fetch drains the whole room, so a second message sent inside the gap is
+   usually read by the first wake's fetch; its own wake then found nothing, and released
+   Android replaced the readable banner with "X sent a message". Each wait and held push now
+   remembers the stamps (`OfflineIndex` seqs) of the copies behind it, in `offline_buffer` or
+   the ring of a session in grace. Written is not read, so it ends only on proof: the relay
+   sends a WebSocket ping behind the copies, the pong comes back once the app's library read
+   past them (tungstenite answers by itself, so every released client does), AND the socket
+   then closes with a close frame (`run_fetch` ends with one; a killed process does not).
+   While the fetch runs (30 s at most, `FETCH_READ_WAIT`) the wake waits for it. Never ended:
+   a fetch that died, hung up early or joined another room; a message with no copy here
+   (a 0x09 without payload, a JSON `direct` into a ring, a copy evicted or moved out of the
+   ring at the end of grace); and one that reached the fetch's own socket live
+   (`Pace::missed`), since the fetch may have stopped reading. The pace stays: a fetch is not
+   the app opening.
 5. `bannerContent`: render the LAST 3 messages as a multi-line body + "N new
    messages" subtitle. Image/sentinel texts → "📷 Image".
 6. Sample `task_vm_info.phys_footprint`, log to `<AppGroup>/push_diag/nse_metrics.log`
@@ -693,8 +709,9 @@ replayed as 0x06 on room join exactly like DMs) and calls
    post goes 30 s + 5 s x (N + 1) after its own gap at the latest (40 s against
    one), a mention 5 s x (N + 1), for N up to 32. Held entries are charged to the lightest of
    their writers' address shares (64 MiB of real heap, 256 servers per device,
-   heaviest share shed first). A login that dies before it joined the server
-   leaves the hold; a stopping relay sends held pushes after the DM wakes, best
+   heaviest share shed first). A push fetch that proved it read every post
+   behind a hold ends it and leaves the pace (see "A fetch ends the wakes it
+   answered"). A login that dies before it joined the server leaves the hold; a stopping relay sends held pushes after the DM wakes, best
    effort within the same 5 s.
 
 Sidecar: `channel_wake` data type (FCM data values must be STRINGS — mention is

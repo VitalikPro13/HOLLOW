@@ -504,8 +504,8 @@ static void note_clean(RelayState& state, const session::Session& s) {
 // Forward declarations — offline buffer replay is used by handle_join (defined
 // earlier than the buffer helpers).
 static void replay_buffered_msgs(SSLWebSocket* ws, const std::string& peer_id,
-                                 const std::string& room, bool full_node,
-                                 RelayState& state);
+                                 const std::string& room, RelayState& state,
+                                 std::vector<uint64_t>* stamps = nullptr);
 // cleanup_peer is defined near the close handler but used by handle_auth's
 // supersede path (evict a stale duplicate connection's room state).
 // `suppress_peer_left` = the peer is NOT actually leaving (a newer socket of
@@ -1229,13 +1229,36 @@ static InboxVerdict inbox_owner_by_roster(PerSocketData* data, const std::string
 // holds for `room`, for that device's own fetch socket, once per socket and room. Uncounted
 // and left in the ring: the resume replays them too, and the receiver dedups by message id.
 static void replay_grace_directs(SSLWebSocket* ws, PerSocketData* data, const std::string& room,
-                                 RelayState& state) {
+                                 RelayState& state, std::vector<uint64_t>& stamps) {
     const session::Session* s = grace_session(state, data->peer_id);
     if (!s || !data->grace_reads.first(room)) return;
     for (const session::Frame& f : s->ring.entries()) {
         if (f.tombstone() || !f.bytes || f.room != room) continue;
         if (f.kind != session::Kind::Direct && f.kind != session::Kind::DirectImage) continue;
         write_raw(ws, *f.bytes, f.binary ? uWS::OpCode::BINARY : uWS::OpCode::TEXT);
+        stamps.push_back(f.budget_seq);
+    }
+}
+
+// A push fetch was written the copies `stamps`. Written is not read: the wakes waiting for
+// them end only once the phone answers a ping behind them and then closes in order
+// (end_fetch_reads). Every released client's WebSocket library answers pings.
+static void begin_fetch_read(SSLWebSocket* ws, PerSocketData* data, std::vector<uint64_t> stamps, RelayState& state) {
+    if (stamps.empty() || data->write_dropped || data->fetch_reads.size() >= PerSocketData::MAX_FETCH_READS) return;
+    std::sort(stamps.begin(), stamps.end());
+    const auto until = std::chrono::steady_clock::now() + FETCH_READ_WAIT;
+    state.dm_pace.fetching(data->peer_id, stamps, until);
+    state.channel_pace.fetching(data->peer_id, stamps, until);
+    data->fetch_reads.push_back({"read:" + std::to_string(data->fetch_reads.size()), std::move(stamps), false});
+    write_raw(ws, data->fetch_reads.back().ping, uWS::OpCode::PING);
+}
+
+// The fetch socket is gone. `in_order` = the client ended it with a close frame, as a fetch
+// that finished does and one that was killed does not.
+static void end_fetch_reads(RelayState& state, const PerSocketData* data, bool in_order) {
+    for (const auto& r : data->fetch_reads) {
+        state.dm_pace.fetched(data->peer_id, r.stamps, in_order && r.answered);
+        state.channel_pace.fetched(data->peer_id, r.stamps, in_order && r.answered);
     }
 }
 
@@ -1293,10 +1316,12 @@ static void handle_join(SSLWebSocket* ws, PerSocketData* data,
         if (!full_holds) {
             ws_room.peers[data->peer_id] = ws;
             data->fetch_rooms.insert(room);
-            replay_buffered_msgs(ws, data->peer_id, room, /*full_node=*/false, state);
+            std::vector<uint64_t> stamps;
+            replay_buffered_msgs(ws, data->peer_id, room, state, &stamps);
             // A DM for a device in grace waits in its ring, not in offline_buffer, so the
             // push isolate a wake started would find nothing; an inbox only once proved.
-            if (!is_inbox_room(room) || proved) replay_grace_directs(ws, data, room, state);
+            if (!is_inbox_room(room) || proved) replay_grace_directs(ws, data, room, state, stamps);
+            begin_fetch_read(ws, data, std::move(stamps), state);
         }
         if (proved) {
             replay_mailbox_no_delete(ws, room.substr(sizeof(INBOX_ROOM_PREFIX) - 1), room, state);
@@ -1406,7 +1431,7 @@ static void handle_join(SSLWebSocket* ws, PerSocketData* data,
     // Its own held data: every copy was paid for by whoever deposited it.
     breaker::Uncharged own_data;
     if (!data->is_guest) {
-        replay_buffered_msgs(ws, data->peer_id, room, !data->is_fetch, state);
+        replay_buffered_msgs(ws, data->peer_id, room, state);
     }
 
     // ...and, IN ADDITION, the master's mailbox when this join proved it owns
@@ -1664,8 +1689,9 @@ void enforce_buffer_budget(RelayState& state) {
 // Buffer an offline DM frame for later replay when the target joins its DM room.
 // RAM only, ciphertext only. Capped per target (the address share holding the
 // most slots pays first) and by the global byte budget. The target is a map key
-// the sender typed, which is why every frame weighs its overhead too.
-static void buffer_offline_msg(const std::string& target_peer_id,
+// the sender typed, which is why every frame weighs its overhead too. Returns the frame's
+// stamp, 0 when nothing is kept.
+static uint64_t buffer_offline_msg(const std::string& target_peer_id,
                                const std::string& room,
                                std::string frame, RelayState& state,
                                const std::string& sender, uint64_t share,
@@ -1674,7 +1700,7 @@ static void buffer_offline_msg(const std::string& target_peer_id,
     // never collect it: the second layer behind the direct handlers' own room checks. Nor
     // from one: a ring's hand-off would bring back what the purge took (decision 3).
     if (state.deny.server_denied(room) || state.deny.peer_denied(target_peer_id) || state.deny.peer_denied(sender)) {
-        return;
+        return 0;
     }
     breaker::bump(1);
     auto& q = state.offline_buffer[target_peer_id];
@@ -1724,21 +1750,19 @@ static void buffer_offline_msg(const std::string& target_peer_id,
     evict_over_budget(state);
     // No per-message logging — the relay must not record who buffers what for whom
     // (peer_id + room = social-graph metadata). Privacy-preserving by design.
+    return seq;
 }
 
 // Replay any buffered messages for `peer_id` that belong to `room`, sending
-// them to `ws`. Delivered entries are removed. If `full_node` is true, ALL
-// buffered messages for the peer in this room are dropped afterwards regardless
-// (the full node will own durability via DM-sync from here on).
+// them to `ws`. Delivered entries are removed, their stamps added to `stamps`.
 static void replay_buffered_msgs(SSLWebSocket* ws, const std::string& peer_id,
-                                 const std::string& room, bool full_node,
-                                 RelayState& state) {
+                                 const std::string& room, RelayState& state,
+                                 std::vector<uint64_t>* stamps) {
     auto it = state.offline_buffer.find(peer_id);
     if (it == state.offline_buffer.end()) return;
 
     auto& q = it->second;
     std::deque<RelayState::BufferedMsg> remaining;
-    size_t delivered = 0;
     for (auto& m : q) {
         if (m.room == room) {
             // Unacked when the session ends, it goes back where it came from.
@@ -1747,7 +1771,7 @@ static void replay_buffered_msgs(SSLWebSocket* ws, const std::string& peer_id,
                                                       : session::Kind::Direct;
             send_stream(ws, m.frame, true, Meta{m.share, kind, m.room});
             state.buffer_index.released(m.seq);
-            delivered++;
+            if (stamps) stamps->push_back(m.seq);
         } else {
             remaining.push_back(std::move(m));
         }
@@ -1756,8 +1780,6 @@ static void replay_buffered_msgs(SSLWebSocket* ws, const std::string& peer_id,
     if (q.empty()) {
         state.offline_buffer.erase(it);
     }
-    (void)delivered;
-    (void)full_node;
 }
 
 // Evict offline-buffer entries older than the TTL. Drops empty per-peer queues.
@@ -1946,14 +1968,24 @@ static void post_channel_pushes(const std::vector<chan_pace::Push>& pushes, cons
 
 // `sender` deposited for an offline `target`; `share` is the depositor's (socket_share).
 // The wake goes now or waits for the device's gap (wake_pace.h); only the wake is paced,
-// the deposit is already buffered.
+// the deposit is already buffered, as the copy stamped `stamp` (0 = none a fetch is sent).
 static void try_push_notify(const std::string& target_peer_id, const std::string& sender_peer_id,
-                            uint64_t share, RelayState& state) {
+                            uint64_t share, uint64_t stamp, RelayState& state) {
     if (state.push_tokens.count(target_peer_id) == 0) return;
     if (dm_push_muted(target_peer_id, sender_peer_id, state)) return;
-    state.dm_pace.ask(target_peer_id, sender_peer_id, share);
+    state.dm_pace.ask(target_peer_id, sender_peer_id, share, stamp);
     const auto judge = [&state](const std::string& d, const std::string& s) { return judge_dm_wake(d, s, state); };
     post_wakes(state.dm_pace.due(target_peer_id, std::chrono::steady_clock::now(), judge), state);
+}
+
+// The stamp of the DM `peer`'s session in grace was just handed, 0 when its ring did not
+// keep it or a fetch would not be sent it.
+static uint64_t newest_grace_stamp(const RelayState& state, const std::string& peer) {
+    auto it = state.sessions.find(peer);
+    if (it == state.sessions.end() || it->second.ring.entries().empty()) return 0;
+    const session::Frame& f = it->second.ring.entries().back();
+    const bool direct = f.kind == session::Kind::Direct || f.kind == session::Kind::DirectImage;
+    return !f.tombstone() && direct ? f.budget_seq : 0;
 }
 
 static void forget_pace(RelayState& state, const std::string& device) {
@@ -2593,16 +2625,16 @@ static bool channel_push_wanted(const std::string& target, const std::string& se
 // A channel push for an offline server member, filtered by the settings it registered
 // (push_pref::level_for) and paced per (device, server) by chan_pace.h: a post inside a
 // gap is held, never dropped, so a chatty server slows down and never goes silent. `share`
-// is the writer's (socket_share).
+// is the writer's (socket_share), `stamp` the buffered copy (0 = none).
 static void try_channel_push_notify(const std::string& target, const std::string& sender,
                                     const std::string& server, const std::string& channel,
-                                    bool mention, uint64_t share, RelayState& state) {
+                                    bool mention, uint64_t share, uint64_t stamp, RelayState& state) {
     if (state.push_tokens.count(target) == 0) return;
     // No push service carries a name this long, and a held one is kept for minutes.
     if (channel.size() > MAX_PUSH_CHANNEL_BYTES) return;
     if (!channel_push_wanted(target, server, channel, mention, state)) return;
     const auto now = std::chrono::steady_clock::now();
-    state.channel_pace.ask(target, server, chan_pace::Post{channel, sender, mention}, share, now);
+    state.channel_pace.ask(target, server, chan_pace::Post{channel, sender, mention}, share, now, stamp);
     const auto judge = [&state](const std::string& t, const std::string& srv, const chan_pace::Post& p) {
         return judge_channel_push(t, srv, p, state);
     };
@@ -2751,23 +2783,28 @@ static void handle_binary_channel_direct(PerSocketData* data,
     // A member hidden by a locked room missed the broadcast too.
     bool in_room = rit->second.peers.find(target_str) != rit->second.peers.end() && aud.sees(target_str);
     bool fully_offline = state.peer_sockets.find(target_str) == state.peer_sockets.end();
-    if (in_room) return;
+    if (in_room) {
+        // Its push fetch holds the slot and may be done reading: what is held stays held.
+        if (rit->second.peers.at(target_str)->getUserData()->is_fetch) state.channel_pace.missed(target_str, room_str);
+        return;
+    }
 
     // No per-minute gate here on purpose: one channel post legitimately fans
     // one 0x09 frame per OFFLINE member, so a flat cap would silently drop
     // delivery for large servers. Abuse is bounded per target instead — the
     // channel cap in buffer_offline_msg, which evicts from the heaviest hashed
     // address share (socket_share), plus the channel push debounce below.
+    uint64_t stamp = 0;
     if (!payload.empty()) {
-        buffer_offline_msg(target_str, room_str,
-                           build_direct_frame(room_code, data->peer_id, payload), state,
-                           data->peer_id, socket_share(state, data),
-                           /*is_image=*/false, /*is_channel=*/true);
+        stamp = buffer_offline_msg(target_str, room_str,
+                                   build_direct_frame(room_code, data->peer_id, payload), state,
+                                   data->peer_id, socket_share(state, data),
+                                   /*is_image=*/false, /*is_channel=*/true);
     }
     // Push only for FULLY offline targets (a live socket needs no wake).
     if (fully_offline) {
         try_channel_push_notify(target_str, data->peer_id, room_str,
-                                std::string(channel), mention, socket_share(state, data), state);
+                                std::string(channel), mention, socket_share(state, data), stamp, state);
     }
 }
 
@@ -2833,11 +2870,11 @@ static void handle_direct(PerSocketData* data, const std::string& room,
         bool in_sockets = state.peer_sockets.find(target) != state.peer_sockets.end();
         // Buffer as a 0x06 frame so the fetch node's binary parser handles it
         // uniformly with binary DMs.
-        buffer_offline_msg(target, room,
-                           build_direct_frame(room, data->peer_id, msg_data), state,
-                           data->peer_id, socket_share(state, data));
+        const uint64_t stamp = buffer_offline_msg(target, room,
+                                                  build_direct_frame(room, data->peer_id, msg_data), state,
+                                                  data->peer_id, socket_share(state, data));
         if (!in_sockets) {
-            try_push_notify(target, data->peer_id, socket_share(state, data), state);
+            try_push_notify(target, data->peer_id, socket_share(state, data), stamp, state);
         }
         return;
     }
@@ -2850,12 +2887,17 @@ static void handle_direct(PerSocketData* data, const std::string& room,
     };
     const Bytes out = shared_bytes(direct.dump());
     const Meta meta{socket_share(state, data)};
-    if (tit != rit->second.peers.end()) send_stream(tit->second, out, false, meta);
+    if (tit != rit->second.peers.end()) {
+        send_stream(tit->second, out, false, meta);
+        if (tit->second->getUserData()->is_fetch) state.dm_pace.missed(target, data->peer_id);
+    }
     // Delivery follows the session: a device in grace gets it in its ring, and its
     // phone the wake-up an offline device gets.
     if (held) {
         send_held(state, target, out, false, meta);
-        if (tit == rit->second.peers.end()) try_push_notify(target, data->peer_id, socket_share(state, data), state);
+        if (tit == rit->second.peers.end()) {
+            try_push_notify(target, data->peer_id, socket_share(state, data), newest_grace_stamp(state, target), state);
+        }
     }
 }
 
@@ -2976,10 +3018,10 @@ static void handle_binary_direct_msg(PerSocketData* data,
         // buffer_offline_msg). The frame itself is ciphertext the target's
         // client verifies and drops if unwanted.
         if (state.peer_sockets.find(target_str) == state.peer_sockets.end()) {
-            buffer_offline_msg(target_str, room_str,
-                               build_direct_frame(room_code, data->peer_id, payload), state,
-                               data->peer_id, socket_share(state, data), is_image);
-            try_push_notify(target_str, data->peer_id, socket_share(state, data), state);
+            const uint64_t stamp = buffer_offline_msg(target_str, room_str,
+                                                      build_direct_frame(room_code, data->peer_id, payload), state,
+                                                      data->peer_id, socket_share(state, data), is_image);
+            try_push_notify(target_str, data->peer_id, socket_share(state, data), stamp, state);
             if (!g_forwarder_peer_id.empty() && target_str == g_forwarder_peer_id) {
                 state.diag.fwd_buffered++;
             }
@@ -3003,11 +3045,11 @@ static void handle_binary_direct_msg(PerSocketData* data,
         //    full node owns durability via DM-sync, so a redundant buffered copy
         //    is harmless (the receiver dedups by message_id).
         bool fully_offline = state.peer_sockets.find(target_str) == state.peer_sockets.end();
-        buffer_offline_msg(target_str, room_str,
-                           build_direct_frame(room_code, data->peer_id, payload), state,
-                           data->peer_id, socket_share(state, data), is_image);
+        const uint64_t stamp = buffer_offline_msg(target_str, room_str,
+                                                  build_direct_frame(room_code, data->peer_id, payload), state,
+                                                  data->peer_id, socket_share(state, data), is_image);
         if (fully_offline) {
-            try_push_notify(target_str, data->peer_id, socket_share(state, data), state);
+            try_push_notify(target_str, data->peer_id, socket_share(state, data), stamp, state);
         }
         // A CONNECTED forwarder missing from its own fwd room = the silent
         // blackhole shape (frames buffer, the long-lived socket never
@@ -3040,12 +3082,18 @@ static void handle_binary_direct_msg(PerSocketData* data,
     // Unacked when the target's session ends, it moves to offline_buffer like a deposit.
     const Bytes out = shared_bytes(build_direct_frame(room_code, data->peer_id, payload));
     const Meta meta{socket_share(state, data), is_image ? session::Kind::DirectImage : session::Kind::Direct, room_str};
-    if (tit != rit->second.peers.end()) send_stream(tit->second, out, true, meta);
+    if (tit != rit->second.peers.end()) {
+        send_stream(tit->second, out, true, meta);
+        // A push fetch may be done reading: a wake waiting for this sender waits on.
+        if (tit->second->getUserData()->is_fetch) state.dm_pace.missed(target_str, data->peer_id);
+    }
     // Delivery follows the session: a device in grace gets it in its ring, and its
     // phone the wake-up an offline device gets.
     if (held) {
         send_held(state, target_str, out, true, meta);
-        if (tit == rit->second.peers.end()) try_push_notify(target_str, data->peer_id, socket_share(state, data), state);
+        if (tit == rit->second.peers.end()) {
+            try_push_notify(target_str, data->peer_id, socket_share(state, data), newest_grace_stamp(state, target_str), state);
+        }
     }
 }
 
@@ -5647,6 +5695,12 @@ void setup_ws_handler(uWS::SSLApp& app, RelayState& state, const Config& config)
             state.send_ledger.out(ws, ws->getBufferedAmount(), steady_ms(), d->budget_share);
         },
 
+        .pong = [](SSLWebSocket* ws, std::string_view payload) {
+            for (auto& r : ws->getUserData()->fetch_reads) {
+                if (r.ping == payload) r.answered = true;
+            }
+        },
+
         .close = [&state](SSLWebSocket* ws, int code, std::string_view /*reason*/) {
             auto* data = ws->getUserData();
 #ifdef HOLLOW_RELAY_MEASURE
@@ -5688,6 +5742,7 @@ void setup_ws_handler(uWS::SSLApp& app, RelayState& state, const Config& config)
                 data->auth_timer = nullptr;
             }
             if (data->authenticated && data->is_fetch) {
+                end_fetch_reads(state, data, code == 1000 || code == 1005);
                 // A fetch socket leaves only the slots it still holds.
                 for (const auto& room : data->fetch_rooms) {
                     leave_room(state, data->peer_id, room, ws);

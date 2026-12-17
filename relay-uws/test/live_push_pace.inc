@@ -185,10 +185,138 @@ static void pace_unregistered(int lfd) {
     push_bodies(lfd, token, 300);
 }
 
+// A second message inside the first one's gap, and then a push fetch of that room: whether
+// the waiting wake still goes when the gap ends. Every case runs side by side, each with a
+// phone of its own, since each sits out the same ten seconds.
+static void pace_fetch_reads(int lfd) {
+    printf("push: a wake ends when the phone proved it read what it waits for, and only then\n");
+    enum How { None, Reads, ReadsPlain, Dies, ClosesUnread, OtherRoom, MissesLive, LaterPost, StaysOpen, NoCopy };
+    struct Case {
+        const char* name;
+        const char* label;
+        bool channel, grace;
+        How how;
+        size_t wakes;  // at the gap's end
+        Ident phone = {};
+        std::string room = {}, token = {};
+        std::unique_ptr<Peer> fetch = {};
+        std::unique_ptr<Peer> app = {};
+    };
+    std::vector<Case> cases;
+    auto add = [&](const char* name, bool channel, bool grace, How how, size_t wakes, const char* label) {
+        Case c{name, label, channel, grace, how, wakes};
+        c.room = channel ? random_hex(16) : room_name(std::string("pf-") + name);
+        c.token = std::string("pf-") + name + "-" + g_tag;
+        cases.push_back(std::move(c));
+    };
+    // First, so its fetch comes well inside a test build's five seconds of grace.
+    add("dmgrace", false, true, Reads, 0, "a DM the first wake's fetch read from the ring of a session in grace wakes nothing more");
+    add("dm", false, false, Reads, 0, "nor one it read from the offline queue");
+    add("dmplain", false, false, ReadsPlain, 0, "nor with the app's own close frame, which names no reason");
+    add("ch", true, false, Reads, 0, "a post the first push's fetch read pushes nothing more");
+    add("dmnone", false, false, None, 1, "(without a fetch the DM's wake goes)");
+    add("dmdies", false, false, Dies, 1, "a fetch that was killed ends no DM's wake");
+    add("chdies", true, false, Dies, 1, "nor a held push");
+    add("dmunread", false, false, ClosesUnread, 1, "one that closed before it read what was written ends no DM's wake");
+    add("chunread", true, false, ClosesUnread, 1, "nor a held push");
+    add("chother", true, false, OtherRoom, 1, "a fetch of another room ends nothing");
+    add("dmlive", false, false, MissesLive, 1, "a DM written to the fetch on its way out keeps the wake");
+    add("chlive", true, false, MissesLive, 1, "so does a post that met it");
+    add("chlater", true, false, LaterPost, 1, "a post deposited after the fetch is pushed as usual");
+    add("chnocopy", true, false, NoCopy, 1, "a post with no copy here to read keeps its push");
+    add("dmopen", false, false, StaysOpen, 0, "a DM's gap ending while the fetch still reads wakes nothing");
+    add("chopen", true, false, StaysOpen, 0, "nor does a post's");
+    auto b = login(Ident());
+    auto post = [&](const Case& c, const std::string& text) {
+        b->send_bin(c.channel ? pace_mention(c.room, c.phone.peer, c.token + text) : frame(0x04, {c.room, c.phone.peer}, c.token + text));
+    };
+    auto deposit = [&](const Case& c, const std::string& text) { return bin(frame(0x06, {c.room, b->id.peer}, c.token + text)); };
+    for (auto& c : cases) join(*b, c.room);
+    for (auto& c : cases) {
+        c.app = login3(c.phone, "new", 0);
+        c.app->send({{"type", "register_push_token"}, {"token", c.token}, {"platform", "android"}});
+        sync(*c.app);
+        if (!c.grace) c.app->send({{"type", "end"}});
+    }
+    for (auto& c : cases) {
+        if (!c.grace) c.app->ws.close_clean();
+    }
+    for (auto& c : cases) {
+        if (c.grace) join(*c.app, c.room);
+        if (c.grace) c.app->ws.abort();
+    }
+    settle({b.get()});
+    auto wakes = [&](int ms) {
+        std::map<std::string, size_t> n;
+        for (const auto& body : push_bodies(lfd, "pf-", ms)) n[body.value("token", "")]++;
+        return n;
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    for (auto& c : cases) post(c, "-1");
+    settle({b.get()});
+    std::map<std::string, size_t> first;
+    for (int i = 0; i < 30 && first.size() < cases.size(); i++) {
+        for (const auto& [token, n] : wakes(100)) first[token] += n;
+    }
+    bool all = first.size() == cases.size();
+    for (auto& c : cases) all = all && first[c.token] == 1;
+    check("(the first message wakes every phone)", all);
+    for (auto& c : cases) {
+        if (c.how == NoCopy) b->send_bin(pace_mention(c.room, c.phone.peer, "")); else post(c, "-2");
+    }
+    settle({b.get()});
+    bool read_both = true, waits = true;
+    for (auto& c : cases) {
+        const json r = deny_report(c.phone.peer);
+        waits = waits && (c.channel ? r.value("push_servers", 0) : r.value("dm_waits", 0)) == 1;
+        if (c.how == None) continue;
+        c.fetch = login(c.phone, "fetch");
+        c.fetch->send({{"type", "join"}, {"room", c.how == OtherRoom ? room_name("pf-elsewhere") : c.room}});
+        if (c.how == ClosesUnread || c.how == OtherRoom) continue;
+        read_both = read_both && next(*c.fetch, deposit(c, "-1")).has_value() &&
+                    (c.how == NoCopy || next(*c.fetch, deposit(c, "-2")).has_value());
+    }
+    check("(a second message waits for each)", waits);
+    check("(the fetch of the first is sent both)", read_both);
+    for (auto& c : cases) {
+        if (c.how != None && c.how != ClosesUnread) sync(*c.fetch);
+        if (c.how == MissesLive) post(c, "-3");
+    }
+    settle({b.get()});
+    for (auto& c : cases) {
+        if (!c.fetch || c.how == StaysOpen) continue;
+        if (c.how == Dies) {
+            c.fetch->ws.abort();
+        } else if (c.how == ReadsPlain) {
+            c.fetch->ws.send_frame(0x8, "");
+            c.fetch->ws.pump(2000);
+        } else {
+            c.fetch->ws.close_clean();
+        }
+    }
+    for (auto& c : cases) {
+        if (c.how == LaterPost) post(c, "-3");
+    }
+    settle({b.get()});
+    const auto took = std::chrono::steady_clock::now() - t0;
+    check("(all inside the ten seconds)", took < std::chrono::seconds(9));
+    auto last = wakes(13000 - static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()));
+    for (auto& c : cases) check(c.label, last[c.token] == c.wakes);
+    for (auto& c : cases) {
+        if (c.how == StaysOpen) c.fetch->ws.close_clean();
+    }
+    check("and once that fetch closes nothing is left to wake for", wakes(2500).empty());
+    // The pace is the device's own still: only the app opening starts it over.
+    check("the server keeps its pace", deny_report(cases[3].phone.peer).value("push_servers", 0) == 1 &&
+                                           deny_report(cases[1].phone.peer).value("woken", false));
+    for (auto& c : cases) pace_unregister(c.phone);
+}
+
 static void test_push_pace_ends() {
     int lfd = hold_push_port();
     if (lfd < 0) return;
     pace_login_that_dies(lfd);
+    pace_fetch_reads(lfd);
     pace_gone_token(lfd);
     pace_unregistered(lfd);
     close(lfd);

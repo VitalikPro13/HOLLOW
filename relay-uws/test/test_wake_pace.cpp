@@ -312,6 +312,96 @@ static void test_no_share_holds_another_back() {
     }
 }
 
+static void test_fetch_reads_a_wait() {
+    printf("a fetch the phone proved it read ends the wakes waiting for nothing else\n");
+    const auto t0 = Clock::now();
+    // Two DMs of one friend, stamps 1 and 2: the first wakes, its fetch is sent both.
+    auto two_dms = [&](wake_pace::Pace& p) {
+        p.ask("phone", "alice", 1, 1);
+        p.due("phone", t0, send_all);
+        p.ask("phone", "alice", 1, 2);
+    };
+    {
+        wake_pace::Pace p;
+        two_dms(p);
+        p.fetching("phone", {1, 2}, t0 + seconds(32));
+        check("no wake while the fetch reads", p.due_all(t0 + seconds(10), send_all).empty());
+        p.fetched("phone", {1, 2}, true);
+        check("none after it read them", p.due_all(t0 + seconds(60), send_all).empty() && p.bytes() == 0);
+        check("the pace stays", p.woken("phone"));
+        p.ask("phone", "alice", 1, 3);
+        check("a DM after that wakes as usual", p.due("phone", t0 + seconds(60), send_all).size() == 1);
+    }
+    {
+        wake_pace::Pace p;
+        two_dms(p);
+        p.fetching("phone", {1, 2}, t0 + seconds(32));
+        p.fetched("phone", {1, 2}, false);
+        check("a fetch that died proves nothing: the wake goes", p.due_all(t0 + seconds(10), send_all).size() == 1);
+    }
+    {
+        wake_pace::Pace p;
+        two_dms(p);
+        p.fetching("phone", {1, 2}, t0 + seconds(32));
+        check("a fetch that hangs holds it no longer than its time",
+              p.due_all(t0 + seconds(31), send_all).empty() && p.due_all(t0 + seconds(32), send_all).size() == 1);
+    }
+    {
+        wake_pace::Pace p;
+        two_dms(p);
+        p.fetching("phone", {1}, t0 + seconds(32));
+        check("a fetch of something else holds nothing back", p.due_all(t0 + seconds(10), send_all).size() == 1);
+    }
+    {
+        wake_pace::Pace p;
+        two_dms(p);
+        p.fetching("phone", {1, 2}, t0 + seconds(32));
+        p.ask("phone", "alice", 1, 3);
+        check("a DM the fetch was not sent takes the wake back", p.due_all(t0 + seconds(10), send_all).size() == 1);
+        p.ask("phone", "alice", 1, 4);
+        p.ask("phone", "alice", 1, 5);
+        p.fetched("phone", {4}, true);
+        check("a fetch that read one of two leaves the wake", p.waits("phone", "alice"));
+        p.fetched("phone", {5}, true);
+        check("one that reads the other ends it", !p.waits("phone", "alice") && p.due_all(t0 + seconds(60), send_all).empty());
+    }
+    {
+        wake_pace::Pace p;
+        two_dms(p);
+        p.missed("phone", "alice");
+        p.missed("phone", "nobody");
+        p.fetched("phone", {1, 2}, true);
+        check("a DM written to a fetch on its way out keeps the wake", p.waits("phone", "alice") && p.waiting("phone") == 1);
+        wake_pace::Pace q;
+        q.ask("phone", "alice", 1, 1);
+        q.due("phone", t0, send_all);
+        q.ask("phone", "alice", 1);
+        q.fetched("phone", {0, 1}, true);
+        check("so does one with no copy here", q.waits("phone", "alice"));
+    }
+    {
+        // Another conversation is woken meanwhile.
+        wake_pace::Pace p;
+        two_dms(p);
+        p.ask("phone", "bob", 2, 7);
+        p.fetching("phone", {1, 2}, t0 + seconds(32));
+        check("the fetch holds back only what it reads",
+              senders(p.due_all(t0 + seconds(10), send_all)) == std::vector<std::string>{"bob"} && p.waits("phone", "alice"));
+    }
+    {
+        wake_pace::Pace p;
+        p.ask("phone", "alice", 1, 1);
+        std::vector<uint64_t> all;
+        for (uint64_t s = 1; s <= 200; s++) {
+            p.ask("phone", "alice", 1, s);
+            all.push_back(s);
+        }
+        check("what one wait remembers is bounded", p.bytes() < 4096);
+        p.fetched("phone", all, true);
+        check("and past the bound it waits on", p.waits("phone", "alice"));
+    }
+}
+
 static void test_turns_table() {
     printf("the table of served shares forgets the one served longest ago, and what no wait needs\n");
     Turns<uint64_t> t;
@@ -333,7 +423,7 @@ static void test_budget_is_honest() {
             uint64_t share = 1;
             for (int d = 0; p.bytes() + 16384 < wake_pace::MAX_WAITING_BYTES; d++) {
                 const std::string dev = std::to_string(100000 + d) + pad;
-                for (int s = 0; s < per; s++) p.ask(dev, std::to_string(100000 + s) + pad, many ? ++share : 1);
+                for (int s = 0; s < per; s++) p.ask(dev, std::to_string(100000 + s) + pad, many ? ++share : 1, 1 + s);
             }
             const double r = static_cast<double>(heap_count::live - before) / wake_pace::MAX_WAITING_BYTES;
             check("full with " + std::to_string(per) + " a device, " + (many ? "every share its own" : "one share") +
@@ -359,13 +449,18 @@ static void test_random_operations() {
         for (int i = 0; i < 5000; i++) {
             const std::string dev = "t" + std::to_string(r() % 6);
             t += milliseconds(r() % 3000);
-            switch (r() % 24) {
+            std::vector<uint64_t> read;
+            for (uint64_t s = r() % 40; s < 400; s += 1 + r() % 4) read.push_back(s);
+            switch (r() % 27) {
+                case 24: p.fetching(dev, read, t + seconds(30)); break;
+                case 25: p.fetched(dev, read, r() % 2); break;
+                case 26: p.missed(dev, "s" + std::to_string(r() % 60)); break;
                 case 0: if (r() % 10 == 0) p.forget(dev); break;
                 case 1: p.restart(dev, [&](const std::string&) { return r() % 2 == 0; }); break;
                 case 2: p.due_all(t, judge); break;
                 case 3: p.sweep(t); break;
                 default:
-                    p.ask(dev, "s" + std::to_string(r() % 60), r() % 9);
+                    p.ask(dev, "s" + std::to_string(r() % 60), r() % 9, r() % 400);
                     if (r() % 2) p.due(dev, t, judge);
             }
             capped = capped && p.waiting(dev) <= wake_pace::MAX_WAITING_PER_DEVICE;
@@ -405,6 +500,7 @@ int main() {
     test_bounds();
     test_share_turns();
     test_no_share_holds_another_back();
+    test_fetch_reads_a_wait();
     test_turns_table();
     test_budget_is_honest();
     test_random_operations();
