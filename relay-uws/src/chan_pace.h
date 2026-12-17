@@ -133,25 +133,15 @@ public:
         return out;
     }
 
-    // A post in `server` met a socket of `target` that may never read it (a push fetch on
-    // its way out): a push held there stays held, whatever a fetch proves.
-    void missed(const std::string& target, const std::string& server) {
+    // A push fetch of `target` was written posts of `server` just now, live (ask came first)
+    // or by its join: the push held there waits for the fetch to end, if that fetch was
+    // written all it is held for. One server, never all: its copies live in its own room.
+    void reading(const std::string& target, const std::string& server, const FetchReading& fetch) {
         auto it = targets_.find(target);
-        if (it == targets_.end()) return;
+        if (!fetch.written || it == targets_.end()) return;
         auto sit = it->second.servers.find(server);
         if (sit == it->second.servers.end() || !sit->second.holding) return;
-        sit->second.unread.add(0);
-        sit->second.fetched_by = {};
-    }
-
-    // A push fetch of `target` was sent the copies `read` (sorted): a push held for nothing
-    // else waits until `until` for the fetch to end.
-    void fetching(const std::string& target, const std::vector<uint64_t>& read, Clock::time_point until) {
-        auto it = targets_.find(target);
-        if (it == targets_.end()) return;
-        for (auto& [server, s] : it->second.servers) {
-            if (s.holding && s.unread.within(read)) s.fetched_by = until;
-        }
+        if (sit->second.unread.within(*fetch.written)) sit->second.fetched_by = fetch.until;
     }
 
     // That fetch is over. `proved` = the phone read it all: a push held for nothing else
@@ -163,11 +153,12 @@ public:
         for (auto& [server, s] : t.servers) {
             if (!s.holding) continue;
             s.fetched_by = {};
+            const size_t before = s.unread.size();
             if (proved && s.unread.take(read)) {
                 release(s);
                 t.holding--;
             }
-            ledger_.reweigh(key(target, server), weight(target, server, s));
+            if (s.unread.size() != before) ledger_.reweigh(key(target, server), weight(target, server, s));
         }
         if (t.holding == 0) {
             t.turns.clear();

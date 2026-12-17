@@ -24,6 +24,7 @@
 #include "ring_auth.h"
 #include "roster.h"
 #include "session.h"
+#include "unread.h"
 #include "validate.h"
 
 #include <arpa/inet.h>
@@ -7369,6 +7370,7 @@ static void test_denylist() {
 #include "live_sib_mute.inc"
 #include "live_push_default.inc"
 #include "live_push_pace.inc"
+#include "live_fetch_fuzz.inc"
 #include "live_old_clients.inc"
 #include "live_people.inc"
 #include "live_license.inc"
@@ -7436,7 +7438,17 @@ int main(int argc, char** argv) {
     if (only && std::string(only) == "push_fetch") {
         const int lfd = hold_push_port();
         if (lfd >= 0) pace_fetch_reads(lfd);
+        if (lfd >= 0) pace_live_to_a_fetch(lfd);
+        if (lfd >= 0) pace_fetch_loses_nothing(lfd);
+        pace_fetch_costs();
         if (lfd >= 0) close(lfd);
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =fetch_fuzz: random lives of push fetches beside the app, seeded (live_fetch_fuzz.inc).
+    if (only && std::string(only) == "fetch_fuzz") {
+        fetch_fuzz::run();
         SSL_CTX_free(g_ctx);
         if (failures) printf("%d FAILED\n", failures);
         return failures ? 1 : 0;

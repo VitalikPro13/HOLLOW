@@ -39,7 +39,9 @@ pub unsafe extern "C" fn hollow_push_string_free(ptr: *mut c_char) {
 ///
 /// Returns a heap C string holding a JSON array (possibly `[]`), or NULL on hard
 /// failure. Entries carry `{"text","message_id","timestamp","has_image"}` plus, for
-/// channel wakes, names resolved from the local DB. Caller frees it.
+/// channel wakes, the channel, whether it mentions us and names resolved from the
+/// local DB. A channel wake that could not read everything ends with one
+/// `{"server_id","unread":true}`. Caller frees it.
 ///
 /// # Safety
 /// All string pointers must be valid NUL-terminated C strings for the call.
@@ -347,8 +349,7 @@ fn fetch_and_decrypt(
 
     // Channel wakes render "Server • #channel" and "Name: text", so resolve those
     // names on-device rather than paying extra round-trips.
-    let mut server_names: std::collections::HashMap<String, (String, std::collections::HashMap<String, String>)> =
-        std::collections::HashMap::new();
+    let mut server_names: std::collections::HashMap<String, ServerNames> = std::collections::HashMap::new();
     let mut sender_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if server_room.is_some() && !results.is_empty() {
         if let Ok(store) = crate::storage::MessageStore::open(&db_path, &passphrase) {
@@ -378,35 +379,45 @@ fn fetch_and_decrypt(
         }
     }
 
-    // Built by hand so no Serialize derive crosses the C boundary; serde_json escapes.
-    let items: Vec<serde_json::Value> = results
-        .into_iter()
-        .map(|dm| {
-            let mut obj = serde_json::json!({
-                // Emote tokens are unreadable hashes in a plain-text banner.
-                "text": crate::node::emotes::emote_tokens_to_shortcodes(&dm.text),
-                "message_id": dm.message_id,
-                "timestamp": dm.timestamp,
-                "has_image": dm.image_path.is_some(),
-            });
-            if let (Some(sid), Some(cid)) = (&dm.server_id, &dm.channel_id) {
-                let map = obj.as_object_mut().unwrap();
-                map.insert("server_id".into(), serde_json::Value::String(sid.clone()));
-                map.insert("channel_id".into(), serde_json::Value::String(cid.clone()));
-                if let Some((sname, channels)) = server_names.get(sid) {
-                    map.insert("server_name".into(), serde_json::Value::String(sname.clone()));
-                    if let Some(cname) = channels.get(cid) {
-                        map.insert("channel_name".into(), serde_json::Value::String(cname.clone()));
-                    }
-                }
-                if let Some(name) = sender_names.get(&dm.from_peer) {
-                    map.insert("sender_name".into(), serde_json::Value::String(name.clone()));
-                }
-            }
-            obj
-        })
-        .collect();
+    let items = results.iter().map(|dm| banner_item(dm, &server_names, &sender_names)).collect();
     Ok(serde_json::Value::Array(items).to_string())
+}
+
+/// A server's name and its channels' names.
+type ServerNames = (String, std::collections::HashMap<String, String>);
+
+/// One fetched message as the extension reads it. Built by hand so no Serialize derive
+/// crosses the C boundary; serde_json escapes.
+fn banner_item(
+    dm: &crate::node::fetch::FetchedDm,
+    server_names: &std::collections::HashMap<String, ServerNames>,
+    sender_names: &std::collections::HashMap<String, String>,
+) -> serde_json::Value {
+    if dm.unread {
+        return serde_json::json!({ "server_id": dm.server_id, "unread": true });
+    }
+    let mut obj = serde_json::json!({
+        // Emote tokens are unreadable hashes in a plain-text banner.
+        "text": crate::node::emotes::emote_tokens_to_shortcodes(&dm.text),
+        "message_id": dm.message_id,
+        "timestamp": dm.timestamp,
+        "has_image": dm.image_path.is_some(),
+    });
+    if let (Some(sid), Some(cid)) = (&dm.server_id, &dm.channel_id) {
+        obj["server_id"] = sid.as_str().into();
+        obj["channel_id"] = cid.as_str().into();
+        obj["mentions_me"] = dm.mentions_me.into();
+        if let Some((sname, channels)) = server_names.get(sid) {
+            obj["server_name"] = sname.as_str().into();
+            if let Some(cname) = channels.get(cid) {
+                obj["channel_name"] = cname.as_str().into();
+            }
+        }
+        if let Some(name) = sender_names.get(&dm.from_peer) {
+            obj["sender_name"] = name.as_str().into();
+        }
+    }
+    obj
 }
 
 /// Convert a C string pointer to an owned Rust String. None if null or not UTF-8.
@@ -436,6 +447,42 @@ mod tests {
         let save = body.find("crypto_store.save_account(").expect("the account is saved");
         let answer = body.find("banner_answer(results)?").expect("the answer is judged");
         assert!(save < answer, "an unread answer returns before the account is saved");
+    }
+
+    /// The banner leads with a mention wherever it is and names the other channels
+    /// (`ChannelBanner`), from what each entry says of itself.
+    #[test]
+    fn w2push_a_channel_entry_says_where_it_is_and_whether_it_mentions_us() {
+        let post = |channel: Option<&str>, mentions_me: bool| crate::node::fetch::FetchedDm {
+            from_peer: "ann".into(),
+            text: "hi".into(),
+            timestamp: 7,
+            message_id: "m".into(),
+            image_path: None,
+            server_id: channel.map(|_| "s1".into()),
+            channel_id: channel.map(Into::into),
+            mentions_me,
+            held: false,
+            unread: false,
+        };
+        let servers = [("s1".to_string(), ("Crew".to_string(), [("c1".to_string(), "general".to_string())].into()))].into();
+        let senders = [("ann".to_string(), "Ann".to_string())].into();
+        let item = |p| super::banner_item(&p, &servers, &senders);
+        assert_eq!(
+            item(post(Some("c1"), true)),
+            serde_json::json!({
+                "text": "hi", "message_id": "m", "timestamp": 7, "has_image": false, "server_id": "s1",
+                "channel_id": "c1", "mentions_me": true, "server_name": "Crew", "channel_name": "general",
+                "sender_name": "Ann",
+            }),
+        );
+        assert_eq!(item(post(Some("c1"), false))["mentions_me"], false);
+        assert_eq!(item(post(Some("c9"), true)).get("channel_name"), None, "a channel with no name here names none");
+        assert_eq!(item(post(None, true)).get("mentions_me"), None, "a DM says nothing of channels");
+        // What the fetch could not read, or may not name: where it is stays unsaid.
+        let mut unread = post(Some("c1"), true);
+        unread.unread = true;
+        assert_eq!(item(unread), serde_json::json!({"server_id": "s1", "unread": true}));
     }
 
     /// The extension's entry point opens the sidecar's sealed wake and refuses a plain

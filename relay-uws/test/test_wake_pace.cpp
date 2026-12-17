@@ -223,6 +223,28 @@ static void test_login_that_dies() {
     p.restart("phone", [](const std::string&) { return false; });
     check("a login that read everything leaves nothing", p.devices() == 0 && p.bytes() == 0);
 
+    {
+        // A push fetch took the copy and died with it: nothing names that sender as unread.
+        wake_pace::Pace f;
+        f.ask("phone", "alice", 1, 1);
+        f.due("phone", t0, send_all);
+        f.ask("phone", "alice", 1, 2);
+        f.ask("phone", "bob", 1, 3);
+        f.taken("phone", "alice");
+        f.taken("phone", "nobody");
+        f.taken("tablet", "alice");
+        f.restart("phone", [](const std::string&) { return false; });
+        check("a sender whose copies a fetch took is still woken for, and only he",
+              senders(f.due_all(t0 + seconds(11), send_all)) == std::vector<std::string>{"alice"});
+        f.ask("phone", "alice", 1, 4);
+        f.restart("phone", [](const std::string&) { return false; });
+        check("the next wait starts unmarked", f.waiting("phone") == 0 && f.bytes() == 0);
+        f.ask("phone", "alice", 1, 5);
+        f.taken("phone", "alice");
+        f.fetched("phone", {5}, true);
+        check("and a fetch that read what it took ends the wait", f.waiting("phone") == 0 && f.bytes() == 0);
+    }
+
     wake_pace::Pace q;
     const auto last = spend_fast(q, t0);
     q.ask("phone", "alice", 1);
@@ -360,24 +382,43 @@ static void test_fetch_reads_a_wait() {
         check("a DM the fetch was not sent takes the wake back", p.due_all(t0 + seconds(10), send_all).size() == 1);
         p.ask("phone", "alice", 1, 4);
         p.ask("phone", "alice", 1, 5);
+        const size_t both = p.bytes();
         p.fetched("phone", {4}, true);
         check("a fetch that read one of two leaves the wake", p.waits("phone", "alice"));
+        check("with a copy less to pay for", p.bytes() < both);
         p.fetched("phone", {5}, true);
         check("one that reads the other ends it", !p.waits("phone", "alice") && p.due_all(t0 + seconds(60), send_all).empty());
     }
     {
         wake_pace::Pace p;
         two_dms(p);
-        p.missed("phone", "alice");
-        p.missed("phone", "nobody");
+        p.ask("phone", "alice", 1, 3);
         p.fetched("phone", {1, 2}, true);
-        check("a DM written to a fetch on its way out keeps the wake", p.waits("phone", "alice") && p.waiting("phone") == 1);
+        check("a DM the fetch had on its way out keeps the wake", p.waits("phone", "alice") && p.waiting("phone") == 1);
         wake_pace::Pace q;
         q.ask("phone", "alice", 1, 1);
         q.due("phone", t0, send_all);
         q.ask("phone", "alice", 1);
         q.fetched("phone", {0, 1}, true);
         check("so does one with no copy here", q.waits("phone", "alice"));
+    }
+    {
+        // Live to the fetch, with no earlier wake to wait behind: marked before the first due.
+        wake_pace::Pace p;
+        const std::vector<uint64_t> written = {5, 9};
+        p.ask("phone", "alice", 1, 9);
+        p.reading("phone", "alice", FetchReading{&written, t0 + seconds(30)});
+        p.reading("phone", "nobody", FetchReading{&written, t0 + seconds(30)});
+        p.reading("tablet", "alice", FetchReading{&written, t0 + seconds(30)});
+        check("a DM handed to a fetch wakes nothing at once", p.due("phone", t0, send_all).empty() && p.waiting("phone") == 1);
+        p.ask("phone", "bob", 2, 11);
+        p.reading("phone", "bob", FetchReading{&written, t0 + seconds(30)});
+        p.ask("phone", "carol", 3, 5);
+        p.reading("phone", "carol", FetchReading{});
+        auto w = senders(p.due("phone", t0, send_all));
+        check("one that fetch was not written, or no fetch, does", w.size() == 2 && p.waits("phone", "alice"));
+        p.fetched("phone", {9}, true);
+        check("the fetch read it: nothing is left", p.waiting("phone") == 0 && p.bytes() == 0);
     }
     {
         // Another conversation is woken meanwhile.
@@ -399,6 +440,54 @@ static void test_fetch_reads_a_wait() {
         check("what one wait remembers is bounded", p.bytes() < 4096);
         p.fetched("phone", all, true);
         check("and past the bound it waits on", p.waits("phone", "alice"));
+    }
+}
+
+static void test_fetch_proof() {
+    printf("what a fetch proved it read\n");
+    const auto t0 = FetchProof::Clock::now();
+    {
+        const size_t before = heap_count::allocations;
+        const FetchProof idle;
+        const bool free = heap_count::allocations == before;
+        check("a socket that is no fetch pays nothing for it", free && idle.read().empty());
+    }
+    {
+        FetchProof p;
+        check("an empty batch asks nothing", !p.wrote({}, t0) && p.written().empty());
+        const auto a = p.wrote({7, 8}, t0), b = p.wrote({3}, t0 + seconds(1)), c = p.wrote({9}, t0 + seconds(2));
+        check("each batch asks with a ping of its own", a && b && c && *a != *b && *b != *c && *a != *c);
+        check("what was written is kept in order", p.written() == std::vector<uint64_t>{3, 7, 8, 9});
+        check("written is not read", p.read().empty() && p.owes_since(t0 + seconds(9)) == t0);
+        p.answered("");
+        p.answered("read:99");
+        check("another pong proves nothing", p.read().empty());
+        p.answered(*b);
+        check("an answer proves its batch and those before it, no later one", p.read() == std::vector<uint64_t>{3, 7, 8});
+        check("the phone then owes the rest", p.owes_since(t0 + seconds(9)) == t0 + seconds(2));
+        p.answered(*a);
+        check("an answer that comes late changes nothing", p.read().size() == 3);
+        p.answered(*c);
+        check("and owes nothing once all are answered", p.read() == p.written() && p.owes_since(t0 + seconds(9)) == t0 + seconds(9));
+    }
+    {
+        FetchProof p;
+        size_t taken = 0;
+        std::string last;
+        for (uint64_t s = 1; s <= 100; s++) {
+            if (const auto ping = p.wrote({s}, t0)) {
+                taken++;
+                last = *ping;
+            }
+        }
+        check("a fetch that answers nothing is asked so often and no more", taken == FetchProof::MAX_OPEN && p.written().size() == taken);
+        p.answered(last);
+        check("an answer makes room again", p.wrote({200}, t0).has_value() && p.read().size() == taken);
+        FetchProof q;
+        std::vector<uint64_t> all(FetchProof::MAX_STAMPS);
+        for (size_t i = 0; i < all.size(); i++) all[i] = i + 1;
+        check("a whole ring and queue fit", q.wrote(all, t0).has_value());
+        check("and what is remembered is bounded", !q.wrote({99999}, t0) && q.written().size() == all.size());
     }
 }
 
@@ -451,10 +540,11 @@ static void test_random_operations() {
             t += milliseconds(r() % 3000);
             std::vector<uint64_t> read;
             for (uint64_t s = r() % 40; s < 400; s += 1 + r() % 4) read.push_back(s);
-            switch (r() % 27) {
+            switch (r() % 28) {
+                case 27: p.taken(dev, "s" + std::to_string(r() % 60)); break;
                 case 24: p.fetching(dev, read, t + seconds(30)); break;
                 case 25: p.fetched(dev, read, r() % 2); break;
-                case 26: p.missed(dev, "s" + std::to_string(r() % 60)); break;
+                case 26: p.reading(dev, "s" + std::to_string(r() % 60), FetchReading{&read, t + seconds(30)}); break;
                 case 0: if (r() % 10 == 0) p.forget(dev); break;
                 case 1: p.restart(dev, [&](const std::string&) { return r() % 2 == 0; }); break;
                 case 2: p.due_all(t, judge); break;
@@ -501,6 +591,7 @@ int main() {
     test_share_turns();
     test_no_share_holds_another_back();
     test_fetch_reads_a_wait();
+    test_fetch_proof();
     test_turns_table();
     test_budget_is_honest();
     test_random_operations();

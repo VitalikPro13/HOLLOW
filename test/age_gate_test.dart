@@ -33,6 +33,9 @@ import 'package:hollow/src/ui/settings/network_section.dart';
 import 'package:hollow/src/ui/settings/pages/network_page.dart';
 import 'package:hollow/src/ui/settings/settings_place.dart' show settingsSearchHits;
 import 'package:hollow/src/ui/settings/storage_section.dart';
+import 'package:hollow/src/core/providers/channel_provider.dart';
+import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
+import 'package:hollow/src/ui/mobile/server/mobile_server_route.dart';
 
 import 'helpers/test_app.dart';
 
@@ -64,7 +67,9 @@ class _Api implements RustLibApi {
   @override
   Future<List<ChannelFfi>> crateApiCrdtGetServerChannels(
           {required String serverId}) async =>
-      const [];
+      channels;
+
+  List<ChannelFfi> channels = const [];
 
   @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
@@ -458,6 +463,35 @@ void main() {
     PushNotificationService.debugDeliverOpenChannel('shown', 'ch');
     await tester.pump(const Duration(milliseconds: 300));
     expect(container.read(selectedServerProvider), 'shown', reason: 'control');
+  });
+
+  // Access can go while a banner waits on the lock screen, and a push can name any
+  // channel of the server for its tap: neither opens one we may not see.
+  testWidgets('a banner tap opens no channel we may not see', (tester) async {
+    debugPushTapsOnHost = true;
+    ChannelFfi channel(String id, {required bool seen}) => ChannelFfi(
+        channelId: id, name: id, category: '', channelType: 'text', visibility: 'everyone',
+        posting: 'everyone', slowMode: 0, mediaOnly: false, visibilityLabels: const [],
+        postingLabels: const [], meCanSee: seen, meCanPost: seen, chatOpen: true, voiceChat: '');
+    _api.channels = [channel('open', seen: true), channel('layoffs', seen: false)];
+    addTearDown(() {
+      debugPushTapsOnHost = false;
+      _api.channels = const [];
+    });
+    await pumpHollowMobile(tester, extraOverrides: [
+      ageGateModeProvider.overrideWithValue(AgeGateMode.desktop),
+      ageGateProvider.overrideWith(() => _Gate(_open)),
+    ]);
+    final container =
+        ProviderScope.containerOf(tester.element(find.byType(MaterialApp)));
+    PushNotificationService.debugDeliverOpenChannel('crew', 'layoffs');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(container.read(selectedChannelProvider), isNull);
+    expect(find.byType(MobileChatRoute, skipOffstage: false), findsNothing);
+    expect(find.byType(MobileServerRoute, skipOffstage: false), findsOneWidget);
+    PushNotificationService.debugDeliverOpenChannel('crew', 'open');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(container.read(selectedChannelProvider), 'open', reason: 'control');
   });
 
   test('no banner names a hidden server or one a closed phone does not list',

@@ -25,6 +25,7 @@ use crate::node::types::{
 use crate::node::ws_client;
 
 /// A message fetched during background push processing.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct FetchedDm {
     pub from_peer: String,
     pub text: String,
@@ -74,14 +75,18 @@ impl FetchedDm {
 
 /// What a push process shows for a fetch: the messages it read, or an error when it
 /// read none and saw something that may be new (the caller keeps its loud generic
-/// banner). An empty `Ok` is the one answer meaning nothing new.
+/// banner). An empty `Ok` is the one answer meaning nothing new. A channel wake that
+/// read some and not others ends in ONE `unread` entry with a server and no channel:
+/// the relay pushes no second time for them, so the banner has to say there is more.
 pub(crate) fn banner_answer(items: Vec<FetchedDm>) -> Result<Vec<FetchedDm>, String> {
-    let unread = items.iter().filter(|m| m.unread).count();
-    let readable: Vec<FetchedDm> = items.into_iter().filter(|m| !m.unread).collect();
-    if readable.is_empty() && unread > 0 {
-        return Err(format!("{unread} frame(s) may be new and could not be read"));
+    let (unread, mut shown): (Vec<_>, Vec<_>) = items.into_iter().partition(|m| m.unread);
+    if shown.is_empty() && !unread.is_empty() {
+        return Err(format!("{} frame(s) may be new and could not be read", unread.len()));
     }
-    Ok(readable)
+    if let Some(server_id) = unread.into_iter().find_map(|m| m.server_id) {
+        shown.push(FetchedDm::unread("", Some(server_id), None));
+    }
+    Ok(shown)
 }
 
 /// Run a one-shot fetch: connect invisibly, join one room, collect messages.
@@ -789,7 +794,29 @@ fn try_process_channel_msg(
                 &envelope, &server_id, channel_id.as_deref(), restricted,
             ) {
                 hollow_log!("[HOLLOW-SECURITY] REJECTED push envelope in {group_key}: it names another server, channel or a DM");
-                return None;
+                // Wrong only because our stored state gives the channel a group of its own:
+                // it may have been opened to everyone while this phone slept. Not stored and
+                // not shown, but no proof that nothing is new either.
+                let (MessageEnvelope::ChannelMessage { inner }, Some(state)) = (&envelope, state.as_ref()) else {
+                    return None;
+                };
+                let held = inner.mid.as_deref().is_some_and(|mid| {
+                    crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|s| s.channel_message_exists(mid))
+                });
+                let muted = state.is_muted(&sender.master, crate::node::frame_auth::now_ms().unsigned_abs());
+                if held
+                    || muted
+                    || crate::node::resolver::disowns(&sender.master, &sender.device)
+                    || !crate::node::crypto_handler::mls_envelope_fits_group(
+                        &envelope, &server_id, channel_id.as_deref(), |_| false,
+                    )
+                {
+                    return None;
+                }
+                let mentions_me = fetched_post_mentions(
+                    state, local_master, &inner.text, inner.reply_to.as_deref(), db_path, db_passphrase,
+                );
+                return unplaced_post(&server_id, &inner.cid, &sender.master, mentions_me, db_path, db_passphrase);
             }
             match envelope {
                 MessageEnvelope::ChannelMessage { inner } => {
@@ -866,6 +893,16 @@ fn try_process_channel_msg(
                     let mentions_me = fetched_post_mentions(
                         state, local_master, &text, reply_to.as_deref(), db_path, db_passphrase,
                     );
+                    let held = inserted == Some(ChannelInsert::Duplicate);
+                    // Our stored state hides the channel, its sender's does not, and a
+                    // sleeping phone's is the older one (a grant renewed meanwhile).
+                    if !state.can_see_channel(local_master, &cid) {
+                        return if held {
+                            None
+                        } else {
+                            unplaced_post(&sid, &cid, &sender_master, mentions_me, db_path, db_passphrase)
+                        };
+                    }
                     banner_worthy(&sender_master).then_some(FetchedDm {
                         from_peer: sender_master,
                         text,
@@ -875,7 +912,7 @@ fn try_process_channel_msg(
                         server_id: Some(sid),
                         channel_id: Some(cid),
                         mentions_me,
-                        held: inserted == Some(ChannelInsert::Duplicate),
+                        held,
                         unread: false,
                     })
                 }
@@ -978,6 +1015,23 @@ pub(crate) fn push_sender_known(
         || store.load_all_servers().is_ok_and(|all| all.iter().any(|(_, j)| both_members(j)))
 }
 
+/// A new post this phone opened in a channel its stored state does not let it show: the
+/// wake stays loud and hands nothing of the post over, not even which channel it is in.
+/// Its author and the channel's level are judged here, where they are still known.
+fn unplaced_post(
+    server_id: &str,
+    channel_id: &str,
+    sender_master: &str,
+    mentions_me: bool,
+    db_path: &str,
+    db_passphrase: &str,
+) -> Option<FetchedDm> {
+    let level = crate::storage::MessageStore::open(db_path, db_passphrase)
+        .map_or_else(|_| "all".to_string(), |store| channel_notification_level(&store, server_id, channel_id));
+    (banner_worthy(sender_master) && level_shows(&level, mentions_me))
+        .then(|| FetchedDm::unread(sender_master, Some(server_id.to_string()), None))
+}
+
 /// A blocked member's post is stored like the live node stores it, where the UI
 /// hides it, but it never becomes a banner.
 fn banner_worthy(sender_master: &str) -> bool {
@@ -1025,14 +1079,19 @@ fn filter_by_notification_level(
             let level = levels
                 .entry((sid.clone(), cid.clone()))
                 .or_insert_with(|| channel_notification_level(&store, sid, cid));
-            match level.as_str() {
-                "nothing" => false,
-                // What could not be read may mention us.
-                "mentions" => m.mentions_me || m.unread,
-                _ => true,
-            }
+            // What could not be read may mention us.
+            level_shows(level, m.mentions_me || m.unread)
         })
         .collect()
+}
+
+/// Whether a channel set to `level` shows a post that mentions us, or may.
+fn level_shows(level: &str, may_mention: bool) -> bool {
+    match level {
+        "nothing" => false,
+        "mentions" => may_mention,
+        _ => true,
+    }
 }
 
 /// Effective local level: the channel's own setting, else the server's, else the
@@ -4042,6 +4101,8 @@ mod lgpush2_replays {
         me: String,
         sender: MlsManager,
         mls: Option<MlsManager>,
+        /// The channel whose own group the posts ride, if it has one.
+        subgroup: Option<String>,
     }
 
     impl ChannelPush {
@@ -4068,41 +4129,99 @@ mod lgpush2_replays {
             sender.merge_pending_commit(&sid).unwrap();
             let mut mls = Some(receiver);
             mls.as_mut().unwrap().join_from_welcome(&sid, &welcome).unwrap();
-            ChannelPush { _tmp: tmp, path, pass, sid, cid, author, me, sender, mls }
+            ChannelPush { _tmp: tmp, path, pass, sid, cid, author, me, sender, mls, subgroup: None }
+        }
+
+        fn group(&self) -> String {
+            self.subgroup.as_ref().map_or_else(|| self.sid.clone(), |cid| crate::crypto::subgroup_id(&self.sid, cid))
+        }
+
+        /// The channel is restricted: its posts ride a group of its own, which both hold.
+        fn restrict(&mut self) {
+            self.subgroup = Some(self.cid.clone());
+            let group = self.group();
+            self.sender.create_group(&group).unwrap();
+            let receiver = self.mls.as_mut().unwrap();
+            let crypto_store = CryptoStore::open(self.path.clone(), self.pass.clone()).unwrap();
+            let package = crate::node::crypto_handler::mint_key_package(receiver, &crypto_store).unwrap();
+            let welcome = self.sender.add_members_batch(&group, &[(bound(3, 4).1, package)]).unwrap().1;
+            self.sender.merge_pending_commit(&group).unwrap();
+            receiver.join_from_welcome(&group, &welcome).unwrap();
         }
 
         /// A new post's MLS ciphertext.
         fn post(&mut self, mid: &str) -> Vec<u8> {
+            self.post_text(mid, "hello")
+        }
+
+        fn post_text(&mut self, mid: &str, text: &str) -> Vec<u8> {
+            let envelope = self.envelope(mid, text);
+            self.seal(&envelope)
+        }
+
+        /// Another ciphertext of the same post each time.
+        fn seal(&mut self, envelope: &str) -> Vec<u8> {
+            let group = self.group();
+            self.sender.encrypt(&group, envelope.as_bytes()).unwrap()
+        }
+
+        fn envelope(&self, mid: &str, text: &str) -> String {
             let ts = crate::node::frame_auth::now_ms() - 60_000;
             let extras = SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ..SignedExtras::default() };
             let pk = base64::engine::general_purpose::STANDARD.encode(keypair(1).public_key_protobuf());
             let context = format!("{}:{}", self.sid, self.cid);
-            let (sig, pk) = sign_message_versioned(&keypair(1), &pk, "ch", &context, &self.author, ts, &extras, "hello");
+            let (sig, pk) = sign_message_versioned(&keypair(1), &pk, "ch", &context, &self.author, ts, &extras, text);
             let envelope = MessageEnvelope::ChannelMessage {
                 inner: Box::new(ChannelMessagePayload {
-                    sid: self.sid.clone(), cid: self.cid.clone(), text: "hello".into(), ts, sig, pk, mid: Some(mid.into()),
+                    sid: self.sid.clone(), cid: self.cid.clone(), text: text.into(), ts, sig, pk, mid: Some(mid.into()),
                     reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev: None,
                     blob_pin: None, msg_ext: None,
                 }),
             };
-            self.sender.encrypt(&self.sid, serde_json::to_string(&envelope).unwrap().as_bytes()).unwrap()
+            serde_json::to_string(&envelope).unwrap()
         }
 
         fn read(&mut self, ciphertext: &[u8]) -> Option<FetchedDm> {
             let frame = serde_json::to_string(&HavenMessage::MlsChannelMessage {
                 server_id: self.sid.clone(),
                 body: base64::engine::general_purpose::STANDARD.encode(ciphertext),
-                channel_id: None,
+                channel_id: self.subgroup.clone(),
             })
             .unwrap();
             try_process_channel_msg(&frame, &mut self.mls, &mut Vec::new(), &self.path, &self.pass, &self.me)
         }
 
-        /// What the phone shows for a wake that reads `ciphertexts`.
-        fn wake(&mut self, ciphertexts: &[&[u8]]) -> Result<usize, String> {
+        /// What the phone gets to show for a wake that reads `ciphertexts`.
+        fn answer(&mut self, ciphertexts: &[&[u8]]) -> Result<Vec<FetchedDm>, String> {
             let read: Vec<FetchedDm> = ciphertexts.iter().filter_map(|c| self.read(c)).collect();
-            let merged = filter_by_notification_level(merge_fetched_messages(read), &self.path, &self.pass);
-            banner_answer(merged).map(|shown| shown.len())
+            banner_answer(filter_by_notification_level(merge_fetched_messages(read), &self.path, &self.pass))
+        }
+
+        fn wake(&mut self, ciphertexts: &[&[u8]]) -> Result<usize, String> {
+            self.answer(ciphertexts).map(|shown| shown.len())
+        }
+
+        /// What this phone has stored of the server, changed.
+        fn edit(&self, change: impl FnOnce(&mut crate::crdt::server_state::ServerState, &str)) {
+            let store = crate::storage::MessageStore::open(&self.path, &self.pass).unwrap();
+            let json = store.load_server_state(&self.sid).unwrap().unwrap();
+            let mut state: crate::crdt::server_state::ServerState = serde_json::from_str(&json).unwrap();
+            change(&mut state, &self.cid);
+            store.save_server_state(&self.sid, &serde_json::to_string(&state).unwrap()).unwrap();
+        }
+
+        /// The stored state says only admins see the channel, and we are none, but hold
+        /// a grant until `until_ms`.
+        fn admins_only_with_grant(&self, until_ms: i64) {
+            self.edit(|state, cid| {
+                state.channels.get_mut(cid).unwrap().visibility = crate::crdt::server_state::ChannelVisibility::AdminPlus;
+                let until = crate::crdt::admin_lww::AdminLwwReg::new(until_ms as u64, crate::crdt::hlc::HlcTimestamp::zero(""), 0);
+                state.channel_grants.entry(cid.to_string()).or_default().insert(self.me.clone(), until);
+            });
+        }
+
+        fn holds(&self, mid: &str) -> bool {
+            crate::storage::MessageStore::open(&self.path, &self.pass).unwrap().channel_message_exists(mid)
         }
     }
 
@@ -4214,6 +4333,125 @@ mod lgpush2_replays {
         push.cid = plain_member(&push, |_| {});
         let post = push.post("p2-known");
         assert_eq!(push.wake(&[&post]), Ok(1));
+        crate::node::resolver::clear_all();
+    }
+
+    /// A post our leaf opens in a channel the stored state hides from us: that state may be
+    /// the older of the two (a grant renewed while the phone slept), so the wake stays
+    /// loud, but nothing of the post or its channel is handed over to be shown.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn w2push_a_post_in_a_channel_we_may_not_see_alerts_and_names_nothing() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        push.restrict();
+        push.admins_only_with_grant(crate::node::frame_auth::now_ms() + 3_600_000);
+        let seen = push.post("w2push-seen");
+        assert_eq!(push.wake(&[&seen]), Ok(1), "a grant in force alerts");
+        push.admins_only_with_grant(crate::node::frame_auth::now_ms() - 1_000);
+        let hidden = push.post("w2push-hidden");
+        assert!(push.wake(&[&hidden]).is_err(), "a post its sender says we may see read as nothing new, or was shown");
+        assert!(push.holds("w2push-hidden"), "the row is stored as the live node stores it");
+        assert_eq!(push.wake(&[&hidden]), Ok(0), "a ciphertext this phone read alerted again");
+        let post = push.envelope("w2push-hidden-twice", "hello");
+        let (first, second) = (push.seal(&post), push.seal(&post));
+        assert!(push.wake(&[&first]).is_err());
+        assert_eq!(push.wake(&[&second]), Ok(0), "a post this phone holds alerted again");
+
+        // Beside a post of a channel we see: told, and nothing says where it is.
+        let frame = |push: &ChannelPush, mid: &str| FetchedDm { message_id: mid.into(), unread: false, ..FetchedDm::unread("b", Some(push.sid.clone()), Some("seen".into())) };
+        let again = push.post("w2push-hidden-2");
+        let read = push.read(&again).expect("still loud");
+        assert!(read.unread && read.channel_id.is_none() && read.text.is_empty() && read.message_id.is_empty(), "{read:?}");
+        let told = banner_answer(vec![frame(&push, "m1"), read]).unwrap();
+        assert!(told.iter().all(|m| m.channel_id.as_deref() != Some(push.cid.as_str())));
+
+        // Its level is judged on the post we read, as for any other.
+        let store = crate::storage::MessageStore::open(&push.path, &push.pass).unwrap();
+        store.save_setting(&format!("notif:{}", push.sid), "mentions").unwrap();
+        let chatter = push.post("w2push-hidden-chatter");
+        assert_eq!(push.wake(&[&chatter]), Ok(0), "a mentions-only channel alerted for no mention");
+        let call = push.post_text("w2push-hidden-call", "@everyone come here");
+        assert!(push.wake(&[&call]).is_err(), "a mention went silent");
+        store.save_setting(&format!("notif:{}", push.sid), "nothing").unwrap();
+        let muted = push.post_text("w2push-hidden-muted", "@everyone come here");
+        assert_eq!(push.wake(&[&muted]), Ok(0), "a muted channel alerted");
+        crate::node::resolver::clear_all();
+    }
+
+    /// A channel opened to everyone while the phone slept: its posts come in the server's
+    /// group, which the stored state says is the wrong one. Never stored, never shown, and
+    /// never read as nothing new.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn w2push_a_post_in_a_group_that_does_not_fit_its_channel_alerts_and_is_not_kept() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        push.admins_only_with_grant(crate::node::frame_auth::now_ms() + 3_600_000);
+        let opened = push.post("w2push-opened");
+        let read = push.read(&opened).expect("read as nothing new");
+        assert!(read.unread && read.channel_id.is_none() && read.text.is_empty() && read.message_id.is_empty(), "{read:?}");
+        assert!(!push.holds("w2push-opened"), "a post whose group does not fit its channel was stored");
+
+        // One the phone already holds is nothing new.
+        let store = crate::storage::MessageStore::open(&push.path, &push.pass).unwrap();
+        let mid = "w2push-opened-held";
+        let held = push.post(mid);
+        store.insert_channel_message(&push.sid, &push.cid, &push.author, "hello", false, 1, None, None, Some(mid), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
+        assert_eq!(push.wake(&[&held]), Ok(0), "a post this phone holds alerted");
+
+        // Its level and its author still count.
+        store.save_setting(&format!("notif:{}", push.sid), "mentions").unwrap();
+        let chatter = push.post("w2push-opened-chatter");
+        assert_eq!(push.wake(&[&chatter]), Ok(0), "a mentions-only channel alerted for no mention");
+        store.save_setting(&format!("notif:{}", push.sid), "all").unwrap();
+        push.edit(|state, _| {
+            let until = crate::crdt::admin_lww::AdminLwwReg::new(u64::MAX, crate::crdt::hlc::HlcTimestamp::zero(""), 0);
+            state.muted_members.insert(keypair(1).peer_id(), until);
+        });
+        let muted = push.post("w2push-opened-muted");
+        assert_eq!(push.wake(&[&muted]), Ok(0), "a muted member's post alerted");
+        push.edit(|state, _| state.muted_members.clear());
+        crate::node::blocklist::block(&push.author);
+        let blocked = push.post("w2push-opened-blocked");
+        let shown = push.wake(&[&blocked]);
+        crate::node::blocklist::clear_for_test();
+        assert_eq!(shown, Ok(0), "a blocked member's post alerted");
+        crate::node::resolver::update_many(&push.author, ["another-device"]);
+        let stolen = push.post("w2push-opened-stolen");
+        assert_eq!(push.wake(&[&stolen]), Ok(0), "a post from a device its author's roster does not name alerted");
+        crate::node::resolver::clear_all();
+
+        // Any other frame in the wrong place stays refused: a channel's own group carries
+        // no other channel's posts.
+        push.restrict();
+        let other = std::mem::replace(&mut push.cid, "cd".repeat(16));
+        let stray = push.post("w2push-stray");
+        push.cid = other;
+        assert_eq!(push.wake(&[&stray]), Ok(0), "a post in another channel's group alerted");
+        crate::node::resolver::clear_all();
+    }
+
+    /// One readable post beside one the phone could not read: the relay pushes no second
+    /// time for either, so the caller hears of both, the unread one without a channel.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn w2push_an_unread_post_beside_a_readable_one_is_told() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        let post = push.post("w2push-beside");
+        let shown = push.answer(&[&post, b"another channel", b"a stale epoch"]).expect("one was read");
+        assert_eq!(shown.len(), 2, "the post, and one word of the rest: {shown:?}");
+        assert_eq!(shown[0].message_id, "w2push-beside");
+        assert!(!shown[0].unread);
+        assert!(shown[1].unread && shown[1].channel_id.is_none(), "{:?}", shown[1]);
+        assert_eq!(shown[1].server_id.as_deref(), Some(push.sid.as_str()));
         crate::node::resolver::clear_all();
     }
 

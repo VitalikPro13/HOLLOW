@@ -74,7 +74,7 @@ public:
             return;
         }
         if (d.waiting.size() >= MAX_WAITING_PER_DEVICE) shed_one(device, d);
-        d.waiting.push_back({sender, share, ++d.tick, {}, {}});
+        d.waiting.push_back({sender, share, ++d.tick, {}, {}, false});
         d.waiting.back().unread.add(stamp);
         ledger_.put(k, share, weight(device, d.waiting.back()));
         waiting_.insert(device);
@@ -105,10 +105,12 @@ public:
         return out;
     }
 
-    // `sender` wrote to a socket of `device` that may never read it (a push fetch on its
-    // way out): a wake waiting for that sender waits on, whatever a fetch proves.
-    void missed(const std::string& device, const std::string& sender) {
-        if (waits(device, sender)) ask(device, sender, 0, 0);
+    // `sender` wrote to a push fetch of `device` just now (ask came first): its wake waits
+    // for the fetch to end, if that fetch was written all it waits for.
+    void reading(const std::string& device, const std::string& sender, const FetchReading& fetch) {
+        if (!fetch.written || !waits(device, sender)) return;
+        Waiting& w = *find(devices_.at(device), sender);
+        if (w.unread.within(*fetch.written)) w.fetched_by = fetch.until;
     }
 
     // A push fetch of `device` was sent the copies `read` (sorted): a wake for nothing else
@@ -121,6 +123,13 @@ public:
         }
     }
 
+    // A push fetch of `device` took a copy from `sender` off the queue, read or not, so a
+    // restart can no longer tell there that this wait has something unread. By sender: a
+    // session that ends stamps its DMs anew, so the stamps here need not name the copy.
+    void taken(const std::string& device, const std::string& sender) {
+        if (waits(device, sender)) find(devices_.at(device), sender)->taken = true;
+    }
+
     // That fetch is over. `proved` = the phone read it all: a wake for nothing else ends.
     // The pace stays, since a fetch is not the app opening.
     void fetched(const std::string& device, const std::vector<uint64_t>& read, bool proved) {
@@ -129,13 +138,13 @@ public:
         auto& q = it->second.waiting;
         for (auto w = q.begin(); w != q.end();) {
             w->fetched_by = {};
-            const std::string k = key(device, w->sender);
+            const size_t before = w->unread.size();
             if (proved && w->unread.take(read)) {
-                ledger_.remove(k);
+                ledger_.remove(key(device, w->sender));
                 w = q.erase(w);
                 continue;
             }
-            ledger_.reweigh(k, weight(device, *w));
+            if (w->unread.size() != before) ledger_.reweigh(key(device, w->sender), weight(device, *w));
             ++w;
         }
         if (q.empty()) waiting_.erase(device);
@@ -155,7 +164,8 @@ public:
     }
 
     // The device went offline anew: its pace starts over, as the hourly budget always has
-    // with each offline stretch, and only the waits whose sender `unread` names stay.
+    // with each offline stretch, and only the waits whose sender `unread` names, or whose
+    // copies a fetch took, stay.
     template <typename Unread>
     void restart(const std::string& device, Unread&& unread) {
         auto it = devices_.find(device);
@@ -163,7 +173,7 @@ public:
         Device& d = it->second;
         std::vector<Waiting> kept;
         for (auto& w : d.waiting) {
-            if (unread(w.sender)) {
+            if (w.taken || unread(w.sender)) {
                 kept.push_back(std::move(w));
             } else {
                 ledger_.remove(key(device, w.sender));
@@ -218,6 +228,7 @@ private:
         uint64_t asked = 0;  // Device::tick when it came
         Unread unread;
         Clock::time_point fetched_by{};  // until then a fetch may be reading it
+        bool taken = false;              // a fetch took copies of it off the queue
     };
     struct Device {
         bool woke = false;
