@@ -1,6 +1,6 @@
 # Hollow: Privacy Policy
 
-**Last updated: December 13, 2026**
+**Last updated: December 17, 2026**
 
 Hollow is built on one principle: your conversations are yours. We cannot read your messages, listen to your calls, or identify you. This policy explains what data exists, where it exists, and what we can and cannot access.
 
@@ -78,7 +78,7 @@ On Android and iOS, Hollow uses Firebase Cloud Messaging (Google) and the Apple 
 
 - Push payloads **never contain message content**. A wake tells your device who wrote and, for a server message, which server and channel and whether you were mentioned. All of that is encrypted to a key only your device holds. The actual message is fetched in encrypted form and decrypted on your device.
 - Google and Apple can see that your device received a push notification and when. They cannot see who it is from, which server or channel it is about, or whether you were mentioned. They also cannot tell which notifications belong to the same conversation, because your phone groups them and replaces older banners itself. With UnifiedPush on Android, the push service likewise sees only that a wake arrived.
-- If a push is not encrypted to your device, is a copy of one your device already received, or is more than a day old, Hollow ignores it. On iPhone such a push shows only a plain "New message" banner. On a device still running Hollow 0.12.1, wakes carry these IDs unencrypted until the app updates.
+- If a push is not encrypted to your device, is a copy of one your device already received, or is more than a day old, Hollow ignores it. On iPhone the first two kinds show nothing at all, and a push more than a day old shows only a plain "New message" banner. On a device still running Hollow 0.12.1, wakes carry these IDs unencrypted until the app updates.
 - The relay holds your device's push token in memory only; it is never written to disk.
 
 Desktop platforms do not use any push service. Notifications on desktop are generated entirely locally.

@@ -1,5 +1,11 @@
 [
   {
+    "id": "2026-12-17-v0152",
+    "date": "December 17, 2026",
+    "title": "v0.15.2 - Notification, Screen Share & Voice Fixes",
+    "body": "I'll try to release more often, with small patches, so I can fix issues faster than before. Also, Apple approved notification filtering for Hollow, so iPhone notifications are now properly filtered (the relay can't tell which wakes carry a new message, so the phone checks and stays quiet when there's nothing new). I also realized I need to upgrade how I test, because regressions can be hard to catch (lots of small things can break). Once again, massive thanks to everybody who keeps opening issues on GitHub!"
+  },
+  {
     "id": "2026-12-13-v0151",
     "date": "December 13, 2026",
     "title": "v0.15.1 - New Voice Chain, Screen Share Fixes & Sticker Settings",

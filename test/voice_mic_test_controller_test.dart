@@ -171,7 +171,12 @@ void main() {
     Future<void> startRerender(MicTestController c) async {
       current = VoiceChainSettings.natural;
       c.settingsChanged();
-      await Future<void>.delayed(const Duration(milliseconds: 450));
+      // The re-render starts 400 ms after the change; a loaded runner fires that
+      // timer late, so wait for it rather than a fixed 450 ms.
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (!c.rendering && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
       expect(c.rendering, isTrue);
     }
 
