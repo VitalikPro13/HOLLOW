@@ -59,16 +59,39 @@
 
 - (FlutterError* _Nullable)onListenWithArguments:(id _Nullable)arguments
                                        eventSink:(nonnull FlutterEventSink)sink {
-  self.eventSink = sink;
-  NSEnumerator* enumerator = [self.eventQueue objectEnumerator];
-  id event;
-  while ((event = enumerator.nextObject) != nil) {
-    postEvent(sink, event);
-  };
+  // Delivered here and not posted: an event already waiting on the main queue
+  // would overtake them.
+  NSArray<id>* queued = self.eventQueue;
   self.eventQueue = nil;
+  self.eventSink = sink;
+  for (id event in queued) {
+    sink(event);
+  }
   return nil;
 }
 @end
+
+// Hollow fork: WebRTC frees a channel's callback adapter with the channel's last
+// reference, and writes to that adapter as every callback returns. A callback
+// holds a reference of its own, delegate or not, so ours must outlive the last
+// one, or the channel dies inside it and the write lands in freed memory. A
+// closed channel has posted its last callback, and those posted are over once
+// the signaling thread has answered us.
+// Bound: a channel still closing holds its stream id, so one connection keeps
+// 1024 at most, whatever its peer does. Main thread only.
+static void retireDataChannel(RTCDataChannel* channel, RTCPeerConnection* connection) {
+  channel.delegate = nil;
+  NSMutableArray<RTCDataChannel*>* closing = [NSMutableArray array];
+  for (RTCDataChannel* kept in
+       [(connection.closingDataChannels ?: @[]) arrayByAddingObject:channel]) {
+    if (kept.readyState != RTCDataChannelStateClosed) {
+      [closing addObject:kept];
+    }
+  }
+  // Read for its wait alone: the getter runs on the signaling thread.
+  (void)connection.signalingState;
+  connection.closingDataChannels = closing;
+}
 
 @implementation FlutterWebRTCPlugin (RTCDataChannel)
 
@@ -101,6 +124,11 @@
       @"id" : [NSNumber numberWithInt:dataChannel.channelId],
       @"flutterId" : flutterId
     });
+  } else {
+    // No reply would leave Dart awaiting this call forever.
+    result([FlutterError errorWithCode:@"createDataChannelFailed"
+                               message:@"Error: the peer connection is closed or unknown!"
+                               details:nil]);
   }
 }
 
@@ -112,6 +140,7 @@
   if (dataChannel) {
     FlutterEventChannel* eventChannel = dataChannel.eventChannel;
     [dataChannel close];
+    retireDataChannel(dataChannel, peerConnection);
     [dataChannels removeObjectForKey:dataChannelId];
     [eventChannel setStreamHandler:nil];
     dataChannel.eventChannel = nil;
@@ -162,15 +191,18 @@
   return nil;
 }
 
+// Hollow fork: the sink and the queue belong to the main thread, where Dart's
+// listen and cancel change them. Read on WebRTC's signaling thread they may be
+// freed in between, which corrupts the heap. Pinned by event-race-darwin.
 - (void)sendEvent:(id)event withChannel:(RTCDataChannel*)channel {
-  if (channel.eventSink) {
-    postEvent(channel.eventSink, event);
-  } else {
-    if (!channel.eventQueue) {
-      channel.eventQueue = [NSMutableArray array];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    FlutterEventSink sink = channel.eventSink;
+    if (sink) {
+      sink(event);
+    } else {
+      channel.eventQueue = [(channel.eventQueue ?: @[]) arrayByAddingObject:event];
     }
-    channel.eventQueue = [channel.eventQueue arrayByAddingObject:event];
-  }
+  });
 }
 
 #pragma mark - RTCDataChannelDelegate methods

@@ -12,14 +12,16 @@ static NSString * const kDomain = @"MacScreenShareAudioCapturer";
 
 API_AVAILABLE(macos(13.0))
 @interface MacScreenShareAudioCapturer () <SCStreamOutput, SCStreamDelegate>
-@property(nonatomic, strong, nullable) SCStream *stream;
+// stream and onPcm are atomic: ScreenCaptureKit's threads use them while the
+// main thread's stop clears them.
+@property(atomic, strong, nullable) SCStream *stream;
 @property(nonatomic, strong, nullable) dispatch_queue_t audioQueue;
 // SCK requires a SCREEN output to be added even for audio-only capture — without
 // it the stream's frame pipeline tears down ("stream output NOT found") and the
 // AUDIO callback never fires (silent capture on macOS 14/15). We add a minimal,
 // low-frame-rate screen output and drop its frames. This queue serves it.
 @property(nonatomic, strong, nullable) dispatch_queue_t videoQueue;
-@property(nonatomic, copy, nullable) void (^onPcm)(NSData *pcm);
+@property(atomic, copy, nullable) void (^onPcm)(NSData *pcm);
 @property(nonatomic) BOOL active;
 @end
 

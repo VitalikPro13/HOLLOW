@@ -104,6 +104,17 @@
 #                "none" never silences it (the real initLoggerCallback,
 #                initializeLogSeverity and str2LogSeverity bodies from
 #                FlutterWebRTCPlugin.m in a stub; WebRTC pod, macOS).
+#   event-race-darwin  the state WebRTC's signaling thread and the main thread
+#                share (event sinks, the event queue, the track and channel
+#                dictionaries) in the REAL darwin plugin over a fake messenger:
+#                events keep their order, a channel closed before or after it
+#                opened is never freed inside its own callback, a connection
+#                keeps a bounded number of channels, each sink survives a reader
+#                on another thread, and 20 s of glare teardowns never empty a
+#                pending engine task (the Dec 13 abort). Several processes, since
+#                a corrupted heap shows in some runs only (WebRTC pod, macOS;
+#                SOAK_SECONDS, CLASSES_DIR = another copy of macos/Classes,
+#                WEBRTC_FW = the pod's macOS slice, log-sink-severity-darwin too).
 # No argument runs MODES, or every mode. Extra compiler flags (e.g.
 # -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR, LINUX_DIR
 # and LIBWEBRTC_INCLUDE point at another copy of the sources under test. ASan
@@ -120,7 +131,7 @@ libwebrtc="${LIBWEBRTC_INCLUDE:-$plugin/third_party/libwebrtc/include}"
 out="${OUT_DIR:-$(mktemp -d)}"
 cxx="${CXX:-clang++}"
 
-all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin"
+all_modes="race lifetime events order renderer firstframe winrenderer runner vector string ice-servers share-pick share-target-linux voice-swap voice-glue voice-glue-darwin voice-swap-darwin voice-abi voice-abi-real voice-real-darwin input-gate input-gate-darwin rec-audio-darwin rec-call-tap-darwin adm-rate-darwin adm-device-darwin gum-source-darwin share-windows-darwin broadcast-parser-darwin broadcast-math-darwin broadcast-socket-darwin broadcast-log-darwin log-sink-severity-darwin event-race-darwin"
 if [ "$#" -gt 0 ]; then
   modes="$*"
 else
@@ -459,7 +470,7 @@ gum_source_darwin() {
 log_sink_severity_darwin() {
   if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
   local fw dir
-  fw="$(ls -d "$repo"/ios/Pods/WebRTC-SDK/WebRTC.xcframework/macos* "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)"
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/ios/Pods/WebRTC-SDK/WebRTC.xcframework/macos* "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
   if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod"; return 77; fi
   dir="$(mktemp -d)"
   awk '/^-\(void\) initLoggerCallback:/{on=1} on{print} on&&/^}/{exit}' \
@@ -476,6 +487,35 @@ log_sink_severity_darwin() {
   clang -fobjc-arc -g -F"$fw" -I"$dir" -framework WebRTC -framework Foundation -Wl,-rpath,"$fw" \
     "$plugin/macos/test/log_sink_severity_test.m" -o "$dir/log_sink_severity" &&
     "$dir/log_sink_severity"
+}
+
+event_race_darwin() {
+  if [ "$(uname -s)" != Darwin ]; then echo "SKIP: not macOS"; return 77; fi
+  local fw flutter_fw classes dir file i rc=0 pids=()
+  fw="${WEBRTC_FW:-$(ls -d "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework/macos* 2>/dev/null | head -1)}"
+  if [ -z "$fw" ]; then echo "SKIP: no WebRTC pod (pod install in macos/)"; return 77; fi
+  flutter_fw="$(ls -d "$(dirname "$(readlink -f "$(command -v flutter)")")"/cache/artifacts/engine/darwin-x64/FlutterMacOS.xcframework/macos* 2>/dev/null | head -1)"
+  if [ -z "$flutter_fw" ]; then echo "SKIP: no macOS Flutter artifacts"; return 77; fi
+  classes="${CLASSES_DIR:-$plugin/macos/Classes}"
+  dir="$(mktemp -d)"
+  for file in "$classes"/*.m "$plugin/macos/test/event_race_test.m"; do
+    clang -c -g -O1 -w -fobjc-arc -fmodules -fmodules-cache-path="$dir/modules" \
+      -F"$fw" -F"$flutter_fw" -I"$classes" "$file" -o "$dir/$(basename "$file" .m).o" ||
+      { rm -rf "$dir"; return 1; }
+  done
+  clang -fobjc-arc -fmodules -F"$fw" -F"$flutter_fw" -framework WebRTC -framework FlutterMacOS \
+    -Wl,-rpath,"$fw" -Wl,-rpath,"$flutter_fw" "$dir"/*.o -o "$dir/event_race" ||
+    { rm -rf "$dir"; return 1; }
+  "$dir/event_race" 2>/dev/null || { echo "  FAIL the checks exited $?"; rc=1; }
+  for i in soak soak soak soak loop; do
+    "$dir/event_race" "$i" "${SOAK_SECONDS:-20}" 2>/dev/null &
+    pids+=($!)
+  done
+  for i in "${pids[@]}"; do
+    wait "$i" || { echo "  FAIL a soak or the loop exited $?"; rc=1; }
+  done
+  rm -rf "$dir"
+  return $rc
 }
 
 broadcast_parser_darwin() {
@@ -639,6 +679,10 @@ for mode in $modes; do
       ;;
     log-sink-severity-darwin)
       judge log_sink_severity_darwin
+      continue
+      ;;
+    event-race-darwin)
+      judge event_race_darwin
       continue
       ;;
     broadcast-parser-darwin)

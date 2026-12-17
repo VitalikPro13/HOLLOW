@@ -1,11 +1,22 @@
 #import "FlutterWebRTCPlugin.h"
 
+/// Hollow fork: an NSMutableDictionary WebRTC's signaling thread and the main
+/// thread may both use. Enumerating works on a snapshot; a bulk NSDictionary
+/// method not overridden in the implementation is NOT safe.
+@interface HollowLockedDictionary<KeyType, ObjectType> : NSMutableDictionary <KeyType, ObjectType>
+@end
+
+/// The three dictionaries are written on WebRTC's signaling thread and read on
+/// the main thread, so each is a HollowLockedDictionary.
 @interface RTCPeerConnection (Flutter) <FlutterStreamHandler>
 @property(nonatomic, strong, nonnull) NSMutableDictionary<NSString*, RTCDataChannel*>* dataChannels;
 @property(nonatomic, strong, nonnull)
     NSMutableDictionary<NSString*, RTCMediaStream*>* remoteStreams;
 @property(nonatomic, strong, nonnull)
     NSMutableDictionary<NSString*, RTCMediaStreamTrack*>* remoteTracks;
+/// Hollow fork: channels Dart closed that WebRTC has not closed yet (see
+/// retireDataChannel). Main thread only; cleared only after [close].
+@property(nonatomic, strong, nullable) NSArray<RTCDataChannel*>* closingDataChannels;
 @property(nonatomic, strong, nonnull) NSString* flutterId;
 @property(nonatomic, strong, nullable) FlutterEventSink eventSink;
 @property(nonatomic, strong, nullable) FlutterEventChannel* eventChannel;
