@@ -32,6 +32,9 @@ class _Api implements RustLibApi {
     asked.add(tap);
     final sealed = fields['sealed'];
     if (sealed == null) return null;
+    if (sealed == 'blob-post') {
+      return {'type': 'channel_wake', 'server': 'srv-1', 'channel': 'general'};
+    }
     return {'type': 'wake', 'sender': sealed.replaceFirst('blob-', '')};
   }
 
@@ -170,6 +173,43 @@ void main() {
       expect(api.asked, isEmpty, reason: 'its payload is the route');
     },
   );
+
+  // The extension's banner leads with a mention in another channel than the one
+  // the wake names, and says so beside the sealed wake.
+  test('a tap opens the channel its banner led with', () async {
+    final channels = <String>[];
+    PushNotificationService.registerOpenChannelHandler(
+      (s, c) => channels.add('$s/$c'),
+    );
+    held = [
+      {'gcm.message_id': 'lead-1', 'sealed': 'blob-post'},
+      {
+        'gcm.message_id': 'lead-2',
+        'sealed': 'blob-post',
+        'banner_channel': 'random',
+      },
+      {
+        'gcm.message_id': 'lead-3',
+        'sealed': 'blob-post',
+        'banner_channel': '',
+      },
+      // Beside no wake of ours it opens nothing.
+      {'gcm.message_id': 'lead-4', 'banner_channel': 'random'},
+    ];
+    await PushNotificationService.deliverHeldIosTaps();
+    expect(channels, ['srv-1/general', 'srv-1/random', 'srv-1/general']);
+
+    // No extension on Android, so nothing there may say it.
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    channels.clear();
+    await PushNotificationService.debugDeliverRemoteTap(
+      const RemoteMessage(
+        messageId: 'lead-5',
+        data: {'sealed': 'blob-post', 'banner_channel': 'random'},
+      ),
+    );
+    expect(channels, ['srv-1/general']);
+  });
 
   // A remote push's custom keys land in userInfo verbatim, so its held copy
   // may carry the app's own marker; only an exact local tap routes by payload.

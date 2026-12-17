@@ -177,11 +177,18 @@ class _MobileShellState extends ConsumerState<MobileShell> {
     if (!mounted || _holdWhileLocked(replay)) return;
     // The route header needs a name, which only the local DB has.
     var channelName = '';
+    var hidden = false;
     try {
       final channels = await ChannelListNotifier.fetchChannels(serverId);
       channelName = channels[channelId]?.name ?? '';
+      hidden = channels[channelId]?.meCanSee == false;
     } catch (_) {}
     if (!mounted || _holdWhileLocked(replay)) return;
+    // A banner may outlive our access to its channel: the server's page instead.
+    if (hidden) {
+      await openMobileServer(context, ref, serverId);
+      return;
+    }
     _subscribeActiveChannel(serverId, channelId);
     // Lands under that server's page, so a swipe back shows its channels.
     await openMobileChannelOn(Navigator.of(context, rootNavigator: true),

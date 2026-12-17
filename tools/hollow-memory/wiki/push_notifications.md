@@ -375,7 +375,8 @@ db_passphrase) -> Vec<FetchedDm>`.
   `getNotificationAvatar`.
 - `get_push_channel_meta(server_id, channel_id) -> PushChannelMeta` — server +
   channel names and the effective LOCAL notification level, straight from
-  SQLCipher (no node). Used by the Android channel-wake handler.
+  SQLCipher (no node). Used by the Android channel-wake handler. The channel name is
+  empty for a channel we may not see now, so the fallback names the server alone.
 - `start_fetch_node(sender, timeout_secs, server_room) -> Vec<FetchedMessage>` —
   the Dart-facing Tier 2 fetch. `server_room = null` → DM wake (Olm);
   `server_room = server_id` → channel wake (MLS, joins the server room).
@@ -593,10 +594,25 @@ waiting at once can shed a friend's single wait.
    then closes with a close frame (`run_fetch` ends with one; a killed process does not).
    While the fetch runs (30 s at most, `FETCH_READ_WAIT`) the wake waits for it. Never ended:
    a fetch that died, hung up early or joined another room; a message with no copy here
-   (a 0x09 without payload, a JSON `direct` into a ring, a copy evicted or moved out of the
-   ring at the end of grace); and one that reached the fetch's own socket live
-   (`Pace::missed`), since the fetch may have stopped reading. The pace stays: a fetch is not
-   the app opening.
+   (a 0x09 without payload, a copy evicted or moved out of the ring at the end of grace). The pace stays: a fetch is not the app opening.
+   **A message that meets only the fetch's socket** (w2-push, Dec 17 2026; until then it went
+   to that socket alone, with no copy and no wake, so a fetch that had stopped reading lost
+   it to silence until the app opened). `fetch_slot` finds that the room slot is held by a
+   fetch: the message is written to it (a JSON `direct` in its 0x06 form, the only one
+   `run_fetch` reads), a copy is kept (`offline_buffer`, or the ring of a session in grace),
+   a ping goes behind it, and the deposit ASKS for a wake like any other, marked as being
+   read (`Pace::reading`) BEFORE `due()` runs, so a message during a fetch never posts a
+   second wake at once. Read (that ping or a later one answered, then a close in order): the
+   wait ends and the copy leaves the queue (`drop_read_copies`). Not read: the wake goes when
+   the socket is gone, or 30 s after the oldest message the fetch owes an answer for, and the
+   next fetch is replayed the copy. That join takes the copy off the queue unproved, so the
+   wait is marked (`Pace::taken`): an app that opens and dies beside a dead fetch used to drop
+   it. What a grace ring cannot keep is buffered, and a direct to a device whose fetch sits in
+   an `inbox:` room is buffered and wakes it, never handed to the fetch. `FetchProof` (`unread.h`) holds what one fetch was
+   written: 64 unanswered batches, 8192 stamps; past either a message proves nothing and
+   wakes the phone. A server room the fetch cannot SEE (a locked server, whose door a fetch
+   never proves) hands it nothing live, as before: the post is buffered and pushed as for a
+   phone with no fetch. No app change: every released fetch answers pings and closes in order.
 5. `bannerContent`: render the LAST 3 messages as a multi-line body + "N new
    messages" subtitle. Image/sentinel texts → "📷 Image".
 6. Sample `task_vm_info.phys_footprint`, log to `<AppGroup>/push_diag/nse_metrics.log`
@@ -803,9 +819,9 @@ channel sync + MLS recovery on next open. `FetchedDm`/`FetchedMessage` carry
 Local re-check via `get_push_channel_meta(server_id, channel_id)` (new FFI: opens
 its own SQLCipher like get_push_profile, returns server/channel names + the
 effective LOCAL level resolved from `notif:` keys — catches stale relay prefs).
-Fetch → group the replay burst by channel (it spans the whole server room; the
-push's mention flag only applies to its channel, other channels need level
-"all") → per-channel banner "ServerName • #channel" / "Name: text", InboxStyle,
+Fetch → group the replay burst by channel (it spans the whole server room; Rust
+filtered each post by its own channel's level and judged mentions itself) →
+per-channel banner "ServerName • #channel" / "Name: text", InboxStyle,
 own group `hollow_channel_group` + silent summary (id 0x40000002), notif id =
 `_iosCollapseId('$server:$channel')` (shared FNV impl). The generic fallback banner
 (`channelWakeShowsFallback`) is for a fetch that did not answer only: `_fetchChannelWakeMessages`
@@ -816,15 +832,80 @@ Since Dec 17 2026 the relay's held pushes meet that case: two quick posts, the f
 fetch takes both, and the held second push fires two minutes later to an empty room. Tap payload
 `channel:<sid>:<cid>` → `registerOpenChannelHandler` (MobileShell, cold-start
 buffered). `dismissChannelNotification(server, channel)` wired in
-MobileChatRoute's channel branch.
+MobileChatRoute's channel branch. A wake whose OWN channel is muted here still fetches
+(w2-push): one push stands in for every post the relay held in the server, and returning
+early left the other channels' posts stored by nobody and announced never.
 
 ### iOS NSE (`handleChannelWake`)
 `hollow_push_fetch_and_decrypt` gained a **6th param `server_room`** ("" = DM
 mode) — bridging header + BOTH call sites updated. Channel entries additionally
 carry `server_name/channel_name/sender_name` resolved in Rust
 (`push_enrich.rs`: parses `load_server_state` JSON + `load_profile_light`) — NOT
-via PushHintsCache. `threadIdentifier = server`; renders "Server • #channel" +
+via PushHintsCache. `threadIdentifier = "server:channel"`; renders "Server • #channel" +
 last-3 "Name: text" lines; app-active heartbeat skips the fetch as with DMs.
+
+**One banner for several channels (`ChannelBanner`, w2-push, Dec 17 2026).** The fetch takes
+every post waiting in the server and the relay pushes no second time for what it read, but
+the extension may show one banner per push. It used to show only the wake's channel, so a
+post or a mention elsewhere was stored and never announced. Now a mention leads whichever
+channel it is in (the wake's own first, then the newest), else the wake's channel, else the
+newest post's. Its three lines: the newest mention first, then the mentions before it, then
+the last posts since. The subtitle names the rest ("3 new messages, more in #random and
+#dev", "Also mentioned in #dev"), two by name, a nameless one counted and never shown by its
+id. `mentions_me` in the JSON is Rust's own reading of the decrypted post, and only posts of
+the wake's server count (the one the age gate judged). A banner led by another channel sits
+in THAT channel's thread and carries `banner_channel` in userInfo for the tap
+(`_bannerChannel`, iOS only).
+
+**What the next banner may take away (`BannerThread`).** A banner replaces the older ones of
+its thread, and that was the only word of a mention elsewhere: "Also mentioned in #random",
+led by #a, was gone with the next post in #a. So each banner carries `banner_told` in
+userInfo, one "weight:channel" per thing it tells besides new posts in its own channel (bit 1
+= by name, bit 2 = a mention; a mention in its own channel counts; "0:" = posts it could not
+read). An older banner goes once everything it tells is told at least as plainly by newer
+ones in the thread. Each one kept says something no newer one does, which bounds a thread by
+the server's channels however long the night. Under App Lock the neutral banner takes them
+all away (one from before the lock still quotes a post). Opening the channel clears its thread
+(`dismissChannelNotification` -> `removeIosThreadBanners`; before, nothing in the app did).
+
+**Our own userInfo keys** (`banner_channel`, `banner_told`) are stripped in `didReceive`
+before anything can deliver (`ChannelBanner.withoutOwnKeys`), and the push "as APNs sent it"
+for a wiped install is that stripped copy: whoever writes the push outside the sealed block
+(relay, Google, Apple) could write them too. A push without `mutable-content` never meets the
+extension, so `_openChannelFromPush` also opens only a channel `meCanSee`, else the server's
+page. A new key joins the list in `withoutOwnKeys`.
+
+**Posts the phone cannot place or read.** Nothing is shown only for a wake KNOWN to hold
+nothing new, so an uncertain post is told and never named:
+- opened by our leaf in a channel the STORED state hides from us (a grant renewed or a role
+  regained while the phone slept, or access really lost): the row is stored as the live node
+  stores it, and `unplaced_post` hands back an unread entry with no channel;
+- opened in the server's group while the stored state gives the channel a group of its own (it
+  was opened to everyone meanwhile): the same entry, and the row is NOT stored, since the post's
+  group does not fit its channel. Sync brings it once the state does;
+- both are judged first for what we do know: already held, blocked author, the channel's level
+  on the text we read (and a muted author in the second case) = nothing new;
+- unread posts beside readable ones: `banner_answer` ends the list with ONE entry that has a
+  server and no channel (JSON `{"server_id","unread":true}`; on Android a `FetchedMessage`
+  with no `channelId`). iOS adds "more waiting in Hollow" to the subtitle; Android posts a
+  banner "Crew / New channel messages", silent when others sounded, which any channel of that
+  server opened in the app clears. Nothing readable at all is still an error and the generic
+  banner.
+- The extension loads only the server's OWN group (`push_enrich::fetch_and_decrypt`; Android
+  loads the channel groups too), so on an iPhone every restricted-channel post is unread: told,
+  never shown.
+- Android, a mentions-only channel and a fetch that read nothing: still no banner
+  (`channelWakeShowsFallback`), since the push's mention flag is the sender's word. iOS shows
+  its generic one.
+
+**Peer text in a banner (`BannerText.line`).** Every line break (U+2028/2029 too) and run of
+spaces becomes one space, so a post cannot fake a second sender's line, and the direction
+overrides and isolates go. U+200E/200F/061C stay (ordinary in Hebrew and Arabic), as do ZWJ
+and ZWNJ. Used for DM and channel text, the hint's name, sender, server and channel names;
+names in the subtitle are cut at 30 characters.
+
+Tests: `scripts/nse_channel_banner_test.sh` (the marked part of the file, compiled alone),
+`test/nse_channel_banner_test.dart`, `test/ios_held_tap_test.dart`, Rust `w2push_*`.
 
 Scope: TEXT channel messages only in v1 — channel files/images and
 edits/deletes/reactions don't push (reconciled by channel sync).

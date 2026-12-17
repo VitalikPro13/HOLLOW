@@ -37,8 +37,10 @@ extern "C" {
 // server_room:    "" for a DM wake. For a CHANNEL wake (type=channel_wake),
 //                 the server id from the push data — joins the server room and
 //                 decrypts buffered channel messages via MLS instead of Olm.
-//                 Channel entries additionally carry server_id/channel_id/
-//                 server_name/channel_name/sender_name resolved on-device.
+//                 Channel entries additionally carry server_id/channel_id,
+//                 mentions_me (read from the decrypted post) and server_name/
+//                 channel_name/sender_name resolved on-device; posts it could not
+//                 read beside them end the array as one {"server_id","unread":true}.
 char *hollow_push_fetch_and_decrypt(const char *data_dir,
                                     const char *relay_domain,
                                     const char *sender_peer_id,

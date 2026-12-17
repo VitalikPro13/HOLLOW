@@ -1240,26 +1240,57 @@ static void replay_grace_directs(SSLWebSocket* ws, PerSocketData* data, const st
     }
 }
 
-// A push fetch was written the copies `stamps`. Written is not read: the wakes waiting for
-// them end only once the phone answers a ping behind them and then closes in order
-// (end_fetch_reads). Every released client's WebSocket library answers pings.
-static void begin_fetch_read(SSLWebSocket* ws, PerSocketData* data, std::vector<uint64_t> stamps, RelayState& state) {
-    if (stamps.empty() || data->write_dropped || data->fetch_reads.size() >= PerSocketData::MAX_FETCH_READS) return;
-    std::sort(stamps.begin(), stamps.end());
-    const auto until = std::chrono::steady_clock::now() + FETCH_READ_WAIT;
-    state.dm_pace.fetching(data->peer_id, stamps, until);
-    state.channel_pace.fetching(data->peer_id, stamps, until);
-    data->fetch_reads.push_back({"read:" + std::to_string(data->fetch_reads.size()), std::move(stamps), false});
-    write_raw(ws, data->fetch_reads.back().ping, uWS::OpCode::PING);
+// A push fetch was just written the messages `stamps`. Written is not read: the wakes
+// waiting for them end only once the phone answers a ping behind them and then closes in
+// order (end_fetch_reads). Every released client's WebSocket library answers pings.
+static FetchReading begin_fetch_read(SSLWebSocket* ws, const std::vector<uint64_t>& stamps) {
+    PerSocketData* data = ws->getUserData();
+    if (data->write_dropped) return {};
+    const auto now = std::chrono::steady_clock::now();
+    const auto ping = data->fetch_proof.wrote(stamps, now);
+    if (!ping) return {};
+    // The relay's own question, never charged to whoever wrote the message.
+    breaker::Uncharged uncharged;
+    write_raw(ws, *ping, uWS::OpCode::PING);
+    if (data->write_dropped) return {};
+    return {&data->fetch_proof.written(), data->fetch_proof.owes_since(now) + FETCH_READ_WAIT};
+}
+
+// The push fetch that alone holds `peer`'s slot in `room`, or null. It may be done reading,
+// so what it is sent is kept, and wakes the phone unless the fetch proves it read it.
+static SSLWebSocket* fetch_slot(const WsRoom& room, const std::string& peer) {
+    auto it = room.peers.find(peer);
+    return it != room.peers.end() && it->second->getUserData()->is_fetch ? it->second : nullptr;
+}
+
+// Whether a direct for `target` in a room finds nobody there to hand it to. An inbox is its
+// owners' alone and a push fetch owns nothing, so a device whose fetch sits in one is as far
+// away as with no fetch: the direct is kept for it and wakes its phone.
+static bool slot_empty(const WsRoom& room, const Audience& aud, const std::string& target) {
+    return !room.peers.count(target) || (!aud.reachable(target) && fetch_slot(room, target));
+}
+
+// Copies a push fetch proved it read leave the device's queue, like the ones its join took.
+static void drop_read_copies(RelayState& state, const std::string& device, const std::vector<uint64_t>& read) {
+    auto it = state.offline_buffer.find(device);
+    if (it == state.offline_buffer.end() || read.empty()) return;
+    auto& q = it->second;
+    q.erase(std::remove_if(q.begin(), q.end(), [&](const RelayState::BufferedMsg& m) {
+        if (!std::binary_search(read.begin(), read.end(), m.seq)) return false;
+        state.buffer_index.released(m.seq);
+        return true;
+    }), q.end());
+    if (q.empty()) state.offline_buffer.erase(it);
 }
 
 // The fetch socket is gone. `in_order` = the client ended it with a close frame, as a fetch
 // that finished does and one that was killed does not.
 static void end_fetch_reads(RelayState& state, const PerSocketData* data, bool in_order) {
-    for (const auto& r : data->fetch_reads) {
-        state.dm_pace.fetched(data->peer_id, r.stamps, in_order && r.answered);
-        state.channel_pace.fetched(data->peer_id, r.stamps, in_order && r.answered);
-    }
+    if (data->fetch_proof.written().empty()) return;
+    const auto read = data->fetch_proof.read();
+    state.dm_pace.fetched(data->peer_id, read, in_order);
+    state.channel_pace.fetched(data->peer_id, read, in_order);
+    if (in_order) drop_read_copies(state, data->peer_id, read);
 }
 
 // `inbox_roster` may be null: a plain JoinRoom carries none. It is only consulted
@@ -1321,7 +1352,11 @@ static void handle_join(SSLWebSocket* ws, PerSocketData* data,
             // A DM for a device in grace waits in its ring, not in offline_buffer, so the
             // push isolate a wake started would find nothing; an inbox only once proved.
             if (!is_inbox_room(room) || proved) replay_grace_directs(ws, data, room, state, stamps);
-            begin_fetch_read(ws, data, std::move(stamps), state);
+            const FetchReading fetch = begin_fetch_read(ws, stamps);
+            if (fetch.written) {
+                state.dm_pace.fetching(data->peer_id, *fetch.written, fetch.until);
+                state.channel_pace.reading(data->peer_id, room, fetch);
+            }
         }
         if (proved) {
             replay_mailbox_no_delete(ws, room.substr(sizeof(INBOX_ROOM_PREFIX) - 1), room, state);
@@ -1754,7 +1789,8 @@ static uint64_t buffer_offline_msg(const std::string& target_peer_id,
 }
 
 // Replay any buffered messages for `peer_id` that belong to `room`, sending
-// them to `ws`. Delivered entries are removed, their stamps added to `stamps`.
+// them to `ws`. Delivered entries are removed. `stamps` is a push fetch's: theirs are added
+// to it, and the wakes waiting for them marked (wake_pace.h, taken).
 static void replay_buffered_msgs(SSLWebSocket* ws, const std::string& peer_id,
                                  const std::string& room, RelayState& state,
                                  std::vector<uint64_t>* stamps) {
@@ -1771,7 +1807,10 @@ static void replay_buffered_msgs(SSLWebSocket* ws, const std::string& peer_id,
                                                       : session::Kind::Direct;
             send_stream(ws, m.frame, true, Meta{m.share, kind, m.room});
             state.buffer_index.released(m.seq);
-            if (stamps) stamps->push_back(m.seq);
+            if (stamps) {
+                stamps->push_back(m.seq);
+                if (!m.is_channel) state.dm_pace.taken(peer_id, m.sender);
+            }
         } else {
             remaining.push_back(std::move(m));
         }
@@ -1969,11 +2008,13 @@ static void post_channel_pushes(const std::vector<chan_pace::Push>& pushes, cons
 // `sender` deposited for an offline `target`; `share` is the depositor's (socket_share).
 // The wake goes now or waits for the device's gap (wake_pace.h); only the wake is paced,
 // the deposit is already buffered, as the copy stamped `stamp` (0 = none a fetch is sent).
+// `fetch` = a push fetch was handed it too, and the wake waits to see whether it reads it.
 static void try_push_notify(const std::string& target_peer_id, const std::string& sender_peer_id,
-                            uint64_t share, uint64_t stamp, RelayState& state) {
+                            uint64_t share, uint64_t stamp, RelayState& state, const FetchReading& fetch = {}) {
     if (state.push_tokens.count(target_peer_id) == 0) return;
     if (dm_push_muted(target_peer_id, sender_peer_id, state)) return;
     state.dm_pace.ask(target_peer_id, sender_peer_id, share, stamp);
+    state.dm_pace.reading(target_peer_id, sender_peer_id, fetch);
     const auto judge = [&state](const std::string& d, const std::string& s) { return judge_dm_wake(d, s, state); };
     post_wakes(state.dm_pace.due(target_peer_id, std::chrono::steady_clock::now(), judge), state);
 }
@@ -2625,16 +2666,19 @@ static bool channel_push_wanted(const std::string& target, const std::string& se
 // A channel push for an offline server member, filtered by the settings it registered
 // (push_pref::level_for) and paced per (device, server) by chan_pace.h: a post inside a
 // gap is held, never dropped, so a chatty server slows down and never goes silent. `share`
-// is the writer's (socket_share), `stamp` the buffered copy (0 = none).
+// is the writer's (socket_share), `stamp` the buffered copy (0 = none), `fetch` the push
+// fetch that was handed it too, if any.
 static void try_channel_push_notify(const std::string& target, const std::string& sender,
                                     const std::string& server, const std::string& channel,
-                                    bool mention, uint64_t share, uint64_t stamp, RelayState& state) {
+                                    bool mention, uint64_t share, uint64_t stamp, RelayState& state,
+                                    const FetchReading& fetch) {
     if (state.push_tokens.count(target) == 0) return;
     // No push service carries a name this long, and a held one is kept for minutes.
     if (channel.size() > MAX_PUSH_CHANNEL_BYTES) return;
     if (!channel_push_wanted(target, server, channel, mention, state)) return;
     const auto now = std::chrono::steady_clock::now();
     state.channel_pace.ask(target, server, chan_pace::Post{channel, sender, mention}, share, now, stamp);
+    state.channel_pace.reading(target, server, fetch);
     const auto judge = [&state](const std::string& t, const std::string& srv, const chan_pace::Post& p) {
         return judge_channel_push(t, srv, p, state);
     };
@@ -2780,14 +2824,14 @@ static void handle_binary_channel_direct(PerSocketData* data,
     // the auth→join race (and the ghost-socket window after a hard quit):
     // "connected" per peer_sockets does NOT mean the member received the room
     // broadcast, and the old full-return here silently dropped the copy.
-    // A member hidden by a locked room missed the broadcast too.
-    bool in_room = rit->second.peers.find(target_str) != rit->second.peers.end() && aud.sees(target_str);
-    bool fully_offline = state.peer_sockets.find(target_str) == state.peer_sockets.end();
-    if (in_room) {
-        // Its push fetch holds the slot and may be done reading: what is held stays held.
-        if (rit->second.peers.at(target_str)->getUserData()->is_fetch) state.channel_pace.missed(target_str, room_str);
-        return;
+    // A member hidden by a locked room missed the broadcast too. A push fetch that got it in
+    // the member's place may be done reading: it is handed the copy, to prove it read it.
+    SSLWebSocket* fetch = nullptr;
+    if (rit->second.peers.count(target_str) && aud.sees(target_str)) {
+        fetch = fetch_slot(rit->second, target_str);
+        if (!fetch) return;
     }
+    const bool fully_offline = state.peer_sockets.find(target_str) == state.peer_sockets.end();
 
     // No per-minute gate here on purpose: one channel post legitimately fans
     // one 0x09 frame per OFFLINE member, so a flat cap would silently drop
@@ -2795,16 +2839,19 @@ static void handle_binary_channel_direct(PerSocketData* data,
     // channel cap in buffer_offline_msg, which evicts from the heaviest hashed
     // address share (socket_share), plus the channel push debounce below.
     uint64_t stamp = 0;
+    FetchReading reading;
     if (!payload.empty()) {
-        stamp = buffer_offline_msg(target_str, room_str,
-                                   build_direct_frame(room_code, data->peer_id, payload), state,
-                                   data->peer_id, socket_share(state, data),
-                                   /*is_image=*/false, /*is_channel=*/true);
+        std::string frame = build_direct_frame(room_code, data->peer_id, payload);
+        if (fetch) send_stream(fetch, std::string_view(frame), true, Meta{socket_share(state, data)});
+        stamp = buffer_offline_msg(target_str, room_str, std::move(frame), state, data->peer_id,
+                                   socket_share(state, data), /*is_image=*/false, /*is_channel=*/true);
+        if (fetch && stamp) reading = begin_fetch_read(fetch, {stamp});
     }
-    // Push only for FULLY offline targets (a live socket needs no wake).
-    if (fully_offline) {
-        try_channel_push_notify(target_str, data->peer_id, room_str,
-                                std::string(channel), mention, socket_share(state, data), stamp, state);
+    // Push only for FULLY offline targets (a live socket needs no wake). An app that just
+    // logged in beside its fetch has not joined here: its push is held (judge_held).
+    if (fully_offline || fetch) {
+        try_channel_push_notify(target_str, data->peer_id, room_str, std::string(channel), mention,
+                                socket_share(state, data), stamp, state, reading);
     }
 }
 
@@ -2837,6 +2884,30 @@ static void handle_msg(PerSocketData* data, const std::string& room,
     }
 }
 
+// A direct was just written for a device that has no app in the room: into its session's
+// ring (`held`), to the push `fetch` in its place, or both. Its phone gets the wake-up an
+// offline device gets, unless that fetch proves it read `frame` (the 0x06 form), which is
+// kept for the next one where no ring keeps it for a fetch (too big, past the pool, JSON).
+static void wake_unless_read(RelayState& state, const PerSocketData* data, const std::string& room,
+                             const std::string& target, SSLWebSocket* fetch, bool held, const Bytes& frame,
+                             bool is_image = false) {
+    if (!fetch && (!held || state.ws_rooms.at(room).peers.count(target))) return;
+    const uint64_t share = socket_share(state, data);
+    uint64_t stamp = held ? newest_grace_stamp(state, target) : 0;
+    if (stamp == 0) {
+        // In the ring's place, whose copy the sender paid for already.
+        std::optional<breaker::Uncharged> paid;
+        if (held) paid.emplace();
+        stamp = buffer_offline_msg(target, room, *frame, state, data->peer_id, share, is_image);
+    }
+    FetchReading reading;
+    if (fetch) {
+        if (stamp == 0) stamp = state.buffer_index.unkept();
+        reading = begin_fetch_read(fetch, {stamp});
+    }
+    try_push_notify(target, data->peer_id, share, stamp, state, reading);
+}
+
 static void handle_direct(PerSocketData* data, const std::string& room,
                            const std::string& target, const std::string& msg_data,
                            RelayState& state) {
@@ -2859,8 +2930,10 @@ static void handle_direct(PerSocketData* data, const std::string& room,
 
     auto tit = rit->second.peers.find(target);
     const bool held = rit->second.held.count(target) != 0;
-    if ((tit != rit->second.peers.end() || held) && !audience(state, rit->second, room).reachable(target)) return;
-    if (tit == rit->second.peers.end() && !held) {
+    const Audience aud = audience(state, rit->second, room);
+    const bool deposits = !held && slot_empty(rit->second, aud, target);
+    if (!deposits && !aud.reachable(target)) return;
+    if (deposits) {
         // Target not in THIS room. Buffer either way (replays on join); only
         // push when fully offline. A connected-but-not-yet-joined target hits a
         // race (first plaintext DM — friend request / key exchange / sync —
@@ -2887,18 +2960,13 @@ static void handle_direct(PerSocketData* data, const std::string& room,
     };
     const Bytes out = shared_bytes(direct.dump());
     const Meta meta{socket_share(state, data)};
-    if (tit != rit->second.peers.end()) {
-        send_stream(tit->second, out, false, meta);
-        if (tit->second->getUserData()->is_fetch) state.dm_pace.missed(target, data->peer_id);
-    }
-    // Delivery follows the session: a device in grace gets it in its ring, and its
-    // phone the wake-up an offline device gets.
-    if (held) {
-        send_held(state, target, out, false, meta);
-        if (tit == rit->second.peers.end()) {
-            try_push_notify(target, data->peer_id, socket_share(state, data), newest_grace_stamp(state, target), state);
-        }
-    }
+    // A push fetch, now or later, reads only the binary form (node/fetch.rs).
+    SSLWebSocket* fetch = fetch_slot(rit->second, target);
+    const bool away = fetch || tit == rit->second.peers.end();
+    const Bytes form = away ? shared_bytes(build_direct_frame(room, data->peer_id, msg_data)) : out;
+    if (tit != rit->second.peers.end()) send_stream(tit->second, form, fetch != nullptr, meta);
+    if (held) send_held(state, target, out, false, meta);
+    wake_unless_read(state, data, room, target, fetch, held, form);
 }
 
 // NOTE: opcode 0x01 (legacy raw 32-byte-room binary broadcast) was REMOVED.
@@ -3033,7 +3101,8 @@ static void handle_binary_direct_msg(PerSocketData* data,
 
     auto tit = rit->second.peers.find(target_str);
     const bool held = rit->second.held.count(target_str) != 0;
-    if (tit == rit->second.peers.end() && !held) {
+    const Audience aud = audience(state, rit->second, room_str);
+    if (!held && slot_empty(rit->second, aud, target_str)) {
         // Target not in THIS room. Two cases:
         //  - fully offline (not in peer_sockets): buffer + push.
         //  - connected but not yet in the room (race: a DM sent in the gap
@@ -3074,7 +3143,7 @@ static void handle_binary_direct_msg(PerSocketData* data,
         }
         return;
     }
-    if (!audience(state, rit->second, room_str).reachable(target_str)) return;
+    if (!aud.reachable(target_str)) return;
 
     if (!g_forwarder_peer_id.empty() && target_str == g_forwarder_peer_id) {
         state.diag.fwd_delivered++;
@@ -3082,19 +3151,10 @@ static void handle_binary_direct_msg(PerSocketData* data,
     // Unacked when the target's session ends, it moves to offline_buffer like a deposit.
     const Bytes out = shared_bytes(build_direct_frame(room_code, data->peer_id, payload));
     const Meta meta{socket_share(state, data), is_image ? session::Kind::DirectImage : session::Kind::Direct, room_str};
-    if (tit != rit->second.peers.end()) {
-        send_stream(tit->second, out, true, meta);
-        // A push fetch may be done reading: a wake waiting for this sender waits on.
-        if (tit->second->getUserData()->is_fetch) state.dm_pace.missed(target_str, data->peer_id);
-    }
-    // Delivery follows the session: a device in grace gets it in its ring, and its
-    // phone the wake-up an offline device gets.
-    if (held) {
-        send_held(state, target_str, out, true, meta);
-        if (tit == rit->second.peers.end()) {
-            try_push_notify(target_str, data->peer_id, socket_share(state, data), newest_grace_stamp(state, target_str), state);
-        }
-    }
+    if (tit != rit->second.peers.end()) send_stream(tit->second, out, true, meta);
+    // Delivery follows the session: a device in grace gets it in its ring.
+    if (held) send_held(state, target_str, out, true, meta);
+    wake_unless_read(state, data, room_str, target_str, fetch_slot(rit->second, target_str), held, out, is_image);
 }
 
 // Whether a topic frame passes a room's filter: no filter = every topic.
@@ -4944,6 +5004,7 @@ static bool is_stranger(RelayState& state, const std::string& sender, const std:
 }
 
 // A direct the relay deposits rather than delivers, counted when its target is a stranger.
+// A push fetch in the target's place changes nothing for the sender, who cannot see it.
 static void plan_deposit(RelayState& state, const PerSocketData* data, const std::string& room,
                          const std::string& target, bool empty_room_deposits, breaker::Plan& plan) {
     if (!is_peer_id_shape(target)) return;
@@ -4952,7 +5013,8 @@ static void plan_deposit(RelayState& state, const PerSocketData* data, const std
     if (rit == state.ws_rooms.end()) {
         deposits = empty_room_deposits && !state.peer_sockets.count(target);
     } else {
-        deposits = rit->second.peers.count(data->peer_id) && !rit->second.peers.count(target) &&
+        deposits = rit->second.peers.count(data->peer_id) &&
+                   (!rit->second.peers.count(target) || fetch_slot(rit->second, target)) &&
                    !rit->second.held.count(target);
     }
     if (deposits && is_stranger(state, data->peer_id, target)) plan.stranger = breaker_hash(state, 't', target);
@@ -5269,9 +5331,15 @@ static void breaker_charge(RelayState& state, PerSocketData* data, const breaker
 // The W the breaker judged each peer's last frame at, for the live tests' plan-level checks.
 static std::unordered_map<std::string, int64_t> g_test_plan_w;
 
+// How many frames of each peer's were judged as deposits to a stranger.
+static std::unordered_map<std::string, int64_t> g_test_strangers;
 static void note_test_plan(const PerSocketData* data, const breaker::Plan& plan) {
-    if (g_test_plan_w.size() > 4096) g_test_plan_w.clear();
+    if (g_test_plan_w.size() > 4096) {
+        g_test_plan_w.clear();
+        g_test_strangers.clear();
+    }
     g_test_plan_w[data->peer_id] = plan.w;
+    if (plan.stranger) g_test_strangers[data->peer_id]++;
 }
 
 // The live tests read one payer's buckets (test builds only).
@@ -5295,6 +5363,7 @@ std::string breaker_test_report(const std::string& peer) {
     }
     auto planned = g_test_plan_w.find(peer);
     out["plan_w"] = planned == g_test_plan_w.end() ? int64_t(-1) : planned->second;
+    out["strangers"] = g_test_strangers.count(peer) ? g_test_strangers.at(peer) : int64_t(0);
     auto built = g_test_picks_built.find(peer);
     out["picks_built"] = built == g_test_picks_built.end() ? int64_t(0) : built->second;
     out["cooldown_ms"] = state.cooldowns.remaining_ms(breaker_hash(state, 'd', peer), steady_ms(), limits());
@@ -5696,9 +5765,7 @@ void setup_ws_handler(uWS::SSLApp& app, RelayState& state, const Config& config)
         },
 
         .pong = [](SSLWebSocket* ws, std::string_view payload) {
-            for (auto& r : ws->getUserData()->fetch_reads) {
-                if (r.ping == payload) r.answered = true;
-            }
+            ws->getUserData()->fetch_proof.answered(payload);
         },
 
         .close = [&state](SSLWebSocket* ws, int code, std::string_view /*reason*/) {

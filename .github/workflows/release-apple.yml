@@ -410,6 +410,9 @@ jobs:
       - name: Background task holds tests
         run: bash scripts/ios_task_holds_test.sh
 
+      - name: Test the channel wake banner
+        run: bash scripts/nse_channel_banner_test.sh
+
       - name: Install Flutter
         run: |
           set -euo pipefail

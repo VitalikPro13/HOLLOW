@@ -24,6 +24,13 @@ class _Api implements RustLibApi {
   /// What a fetch that worked hands back.
   List<FetchedMessage> fetched = const [];
 
+  /// The channels this phone muted.
+  Set<String> muted = const {};
+
+  /// The channels Rust names no more: we may not see them now.
+  Set<String> unseen = const {};
+  bool adult = false;
+
   /// Every Rust call that reads the shared database or the wake itself.
   final reads = <String>[];
 
@@ -72,11 +79,13 @@ class _Api implements RustLibApi {
   Future<PushChannelMeta?> crateApiNetworkGetPushChannelMeta({
     required String serverId,
     required String channelId,
-  }) async => const PushChannelMeta(
+  }) async => PushChannelMeta(
     serverName: 'Crew',
-    channelName: 'general',
-    notifLevel: 'all',
-    ageRestricted: false,
+    channelName: unseen.contains(channelId)
+        ? ''
+        : (channelId == 'c1' ? 'general' : 'random'),
+    notifLevel: muted.contains(channelId) ? 'nothing' : 'all',
+    ageRestricted: adult,
   );
 
   @override
@@ -258,6 +267,107 @@ void main() {
       expect(shows.first['body'], 'Ann: hello crew');
     });
 
+    FetchedMessage post(String channel, String text) => FetchedMessage(
+      fromPeer: 'dev1',
+      text: text,
+      timestamp: 1,
+      messageId: text,
+      serverId: 's1',
+      channelId: channel,
+    );
+
+    // One push stands in for every post the relay held in the server, and the
+    // fetch takes them all.
+    test('gives every channel its fetch read a post in a banner', () async {
+      onPlatform(TargetPlatform.android);
+      api.fetchFails = false;
+      api.fetched = [post('c1', 'hello crew'), post('c2', '@me look')];
+      addTearDown(() => api.fetched = const []);
+      await handlePushWake(wake);
+      final titles = shows.map((s) => s['title']);
+      expect(titles, contains('Crew • #general'));
+      expect(titles, contains('Crew • #random'));
+      expect(shows.map((s) => s['body']), contains('Ann: @me look'));
+    });
+
+    test('for a channel muted here still shows the others', () async {
+      onPlatform(TargetPlatform.android);
+      api.fetchFails = false;
+      api.muted = {'c1'};
+      api.fetched = [post('c2', '@me look')];
+      addTearDown(() {
+        api.fetched = const [];
+        api.muted = const {};
+      });
+      await handlePushWake(wake);
+      expect(api.reads, contains('startFetchNode'));
+      final titles = shows.map((s) => s['title']);
+      expect(titles, contains('Crew • #random'));
+      expect(titles, isNot(contains('Crew • #general')));
+    });
+
+    test('for a channel muted here whose fetch fails posts nothing', () async {
+      onPlatform(TargetPlatform.android);
+      api.muted = {'c1'};
+      addTearDown(() => api.muted = const {});
+      await handlePushWake(wake);
+      expect(shows, isEmpty);
+    });
+
+    // Rust's last entry when it read some posts and not others.
+    const unread = FetchedMessage(
+      fromPeer: '',
+      text: '',
+      timestamp: 0,
+      messageId: '',
+      serverId: 's1',
+    );
+
+    test('whose fetch could not read every post says there are more', () async {
+      onPlatform(TargetPlatform.android);
+      api.fetchFails = false;
+      api.fetched = [post('c1', 'hello crew'), unread];
+      addTearDown(() => api.fetched = const []);
+      await handlePushWake(wake);
+      final more = shows.singleWhere((s) => s['title'] == 'Crew');
+      expect(more['body'], 'New channel messages');
+      expect((more['platformSpecifics'] as Map)['silent'], isTrue);
+      expect(more['payload'], isNot(contains('c1')));
+      expect(shows.map((s) => s['title']), contains('Crew • #general'));
+      expect(more['id'], isNot(shows.first['id']));
+    });
+
+    test('whose unread posts are all that is left to show still sounds', () async {
+      onPlatform(TargetPlatform.android);
+      api.fetchFails = false;
+      api.muted = {'c1'};
+      api.fetched = [post('c1', 'hello crew'), unread];
+      addTearDown(() {
+        api.fetched = const [];
+        api.muted = const {};
+        api.adult = false;
+      });
+      await handlePushWake(wake);
+      final more = shows.singleWhere((s) => s['title'] == 'Crew');
+      expect((more['platformSpecifics'] as Map)['silent'], isFalse);
+
+      // An 18+ server with nothing shown of it names nothing at all.
+      shows.clear();
+      api.adult = true;
+      await handlePushWake(wake);
+      expect(shows, isEmpty);
+    });
+
+    test('for a channel we may not see names the server alone', () async {
+      onPlatform(TargetPlatform.android);
+      api.unseen = {'c1'};
+      addTearDown(() => api.unseen = const {});
+      await handlePushWake(wake);
+      expect(shows, hasLength(1));
+      expect(shows.single['title'], 'Crew');
+      expect(shows.single['body'], 'Ann sent a message');
+    });
+
     test('whose fetch fails posts its one banner', () async {
       onPlatform(TargetPlatform.android);
       await handlePushWake(wake);
@@ -265,6 +375,39 @@ void main() {
       expect(shows, hasLength(1));
       expect(shows.single['title'], contains('#general'));
     });
+  });
+
+  // A banner that told of another channel stays through later wakes, so opening the
+  // channel has to end it; Android's own word of unread posts goes the same way.
+  test('opening a channel clears its banners', () async {
+    final threads = <Object?>[], cancelled = <Object?>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const group = MethodChannel('hollow/app_group');
+    messenger.setMockMethodCallHandler(group, (call) async {
+      if (call.method == 'removeDeliveredInThreads') threads.add(call.arguments);
+      return null;
+    });
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      if (call.method == 'cancel') {
+        final args = call.arguments;
+        cancelled.add(args is Map ? args['id'] : args);
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(group, null));
+    onPlatform(TargetPlatform.iOS);
+    await dismissChannelNotification('s1', 'c1');
+    expect(threads, [
+      ['s1:c1'],
+    ]);
+    onPlatform(TargetPlatform.android);
+    threads.clear();
+    cancelled.clear();
+    await dismissChannelNotification('s1', 'c1');
+    expect(threads, isEmpty);
+    expect(cancelled, hasLength(2), reason: 'its own, and the one with no channel');
+    expect(cancelled.toSet(), hasLength(2));
   });
 
   test(

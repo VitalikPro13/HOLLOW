@@ -312,11 +312,333 @@ static void pace_fetch_reads(int lfd) {
     for (auto& c : cases) pace_unregister(c.phone);
 }
 
+// A message that meets only a push fetch, with no earlier wake to wait behind: the fetch is
+// handed it, the phone is woken for it only if that fetch does not prove it read it, and
+// what it did not read is kept. Side by side, a phone a case.
+static void pace_live_to_a_fetch(int lfd) {
+    printf("push: a message that meets only a push fetch is read by it, or wakes the phone\n");
+    enum How { Reads, Dies, ReadsDies, ClosesUnread, AppComes, AppDies };
+    enum Kind { Dm, Json, Post, LockedPost, GracePost, GraceDm, GraceJson };
+    struct Case {
+        const char* name;
+        const char* label;
+        Kind kind;
+        How how;
+        Ident phone = {};
+        std::string room = {}, token = {};
+        Door door = {};
+        std::unique_ptr<Peer> app = {}, fetch = {};
+        bool locked() const { return kind == LockedPost || kind == GracePost; }
+        bool post() const { return kind == Post || locked(); }
+        bool ring() const { return kind == GraceDm || kind == GraceJson; }  // its message waits in its ring
+        bool grace() const { return ring() || kind == GracePost; }
+    };
+    std::vector<Case> cases;
+    auto b = login(Ident());
+    auto add = [&](const char* name, Kind kind, How how, const char* label) {
+        Case c{name, label, kind, how};
+        c.token = std::string("pl-") + name + "-" + g_tag;
+        if (c.locked()) {
+            Ident owner, change;
+            const std::string nonce = random_hex(16);
+            c.room = genesis_server_id(owner.peer, nonce);
+            b->send({{"type", "lock_put"}, {"server", c.room}, {"owner", ""},
+                     {"links", base_link(c.room, c.door, change, owner, nonce, true)}});
+            auto m = next_json(*b, typed("lock_chain")) ? join(*b, c.room, {{"door_proof", door_proof(*b, c.room, c.door)}}) : std::nullopt;
+            check("(the poster proves the locked server's door)", m && m->value("proved", false));
+        } else {
+            c.room = kind == Post ? random_hex(16) : room_name(c.token);
+            join(*b, c.room);
+        }
+        cases.push_back(std::move(c));
+    };
+    // First, so it all comes well inside a test build's five seconds of grace.
+    add("gdm", GraceDm, Reads, "a DM for a session in grace that its fetch read wakes nothing");
+    add("gdmdies", GraceDm, Dies, "a fetch killed before it read such a DM wakes the phone");
+    add("gjson", GraceJson, Reads, "nor does the JSON form, which the ring does not keep for a fetch");
+    add("gjsondies", GraceJson, Dies, "unread, that form wakes the phone too");
+    add("gch", GracePost, Reads, "a post in a locked server whose door that session proved, read, pushes nothing");
+    add("gchdies", GracePost, Dies, "unread, it is pushed");
+    add("dm", Dm, Reads, "a DM the fetch read wakes nothing");
+    add("dmdies", Dm, Dies, "a fetch killed before it read a DM wakes the phone");
+    add("dmreaddies", Dm, ReadsDies, "and one killed after it read it, which may have shown nothing");
+    add("dmunread", Dm, ClosesUnread, "so does one that closed before it read it");
+    add("dmapp", Dm, AppComes, "an app that comes up beside the fetch is woken for nothing");
+    add("dmappdies", Dm, AppDies, "one that died before it joined is woken");
+    add("json", Json, Reads, "a JSON direct the fetch read wakes nothing");
+    add("jsondies", Json, Dies, "unread, it wakes the phone");
+    add("ch", Post, Reads, "a post the fetch read pushes nothing");
+    add("chdies", Post, Dies, "a fetch killed before it read a post leaves its push");
+    add("chreaddies", Post, ReadsDies, "and one killed after it read it");
+    add("chunread", Post, ClosesUnread, "so does one that closed before it read it");
+    add("chappdies", Post, AppDies, "and an app that died before it joined");
+    add("lock", LockedPost, Dies, "a post in a locked server the fetch cannot see is pushed at once, as to a phone with none");
+    for (auto& c : cases) {
+        c.app = login3(c.phone, "new", 0);
+        c.app->send({{"type", "register_push_token"}, {"token", c.token}, {"platform", "android"}});
+        sync(*c.app);
+        if (!c.grace()) c.app->send({{"type", "end"}});
+    }
+    for (auto& c : cases) {
+        if (c.kind == GracePost) join(*c.app, c.room, {{"door_proof", door_proof(*c.app, c.room, c.door)}});
+        if (c.ring()) join(*c.app, c.room);
+        if (c.grace()) c.app->ws.abort(); else c.app->ws.close_clean();
+    }
+    for (auto& c : cases) {
+        c.fetch = login(c.phone, "fetch");
+        c.fetch->send({{"type", "join"}, {"room", c.room}});
+        sync(*c.fetch);
+        if (c.how == AppComes || c.how == AppDies) c.app = login(c.phone);
+    }
+    auto wakes = [&](int ms) {
+        std::map<std::string, size_t> n;
+        for (const auto& body : push_bodies(lfd, "pl-", ms)) n[body.value("token", "")]++;
+        return n;
+    };
+    auto send_to = [&](const Case& c) {
+        const std::string text = c.token + "-live";
+        if (c.kind == Json || c.kind == GraceJson) {
+            b->send({{"type", "direct"}, {"room", c.room}, {"target", c.phone.peer}, {"data", text}});
+        } else {
+            b->send_bin(c.post() ? channel_frame(c.room, c.phone.peer, "c", text) : frame(0x04, {c.room, c.phone.peer}, text));
+        }
+    };
+    auto deposit = [&](const Case& c) { return bin(frame(0x06, {c.room, b->id.peer}, c.token + "-live")); };
+    auto queued = [&](const Case& c) { return deny_report(c.phone.peer).value("queued_for", size_t{99}); };
+    for (auto& c : cases) send_to(c);
+    settle({b.get()});
+    bool handed = true, kept = true;
+    for (auto& c : cases) {
+        if (c.how == Reads || c.how == ReadsDies) {
+            handed = handed && next(*c.fetch, deposit(c)).has_value();
+            sync(*c.fetch);
+        }
+        if (!c.ring()) kept = kept && queued(c) == 1;
+    }
+    check("the fetch is handed every message at once", handed);
+    check("and a copy of each is kept", kept);
+    auto early = wakes(1500);
+    size_t woken = 0;
+    for (auto& c : cases) woken += c.kind == LockedPost ? 0 : early[c.token];
+    check("while the fetch is open nothing it was handed wakes the phone", woken == 0);
+    auto& lock = *std::find_if(cases.begin(), cases.end(), [](const Case& c) { return c.kind == LockedPost; });
+    sync(*lock.fetch);
+    check("(that fetch is handed nothing of the locked server)", !got(*lock.fetch, deposit(lock)));
+    for (auto& c : cases) {
+        if (c.how == AppDies) c.app->ws.abort();
+        if (c.how == Dies || c.how == ReadsDies || c.how == AppDies) c.fetch->ws.abort();
+        if (c.how == Reads || c.how == ClosesUnread) c.fetch->ws.close_clean();
+    }
+    auto last = wakes(3000);
+    for (auto& c : cases) {
+        const size_t want = c.how == Reads || c.how == AppComes ? 0 : 1;
+        check(c.label, last[c.token] + early[c.token] == want);
+        if (!c.ring()) check("  and its copy " + std::string(c.how == Reads ? "is gone" : "is still kept"), queued(c) == (c.how == Reads ? 0 : 1));
+    }
+    for (auto& c : cases) {
+        if (c.how == AppComes) {
+            join(*c.app, c.room);
+            check("and gets what its fetch may not have read", next(*c.app, deposit(c)).has_value());
+            c.fetch->ws.close_clean();
+            continue;
+        }
+        if (c.ring()) continue;
+        auto again = login(c.phone, c.how == Reads ? "full" : "fetch");
+        again->send({{"type", "join"}, {"room", c.room}});
+        sync(*again);
+        check(c.how == Reads ? "  an app joining after it gets no second copy" : "  the woken phone's fetch reads that copy",
+              got(*again, deposit(c)) == (c.how != Reads));
+        sync(*again);
+        again->ws.close_clean();
+    }
+    check("nothing is woken after that", wakes(2500).empty());
+    for (auto& c : cases) pace_unregister(c.phone);
+}
+
+// The sender cannot see a push fetch, so one changes nothing in what his message costs him:
+// a direct within the 3 W a client counts for it, judged as a deposit to someone away.
+static void pace_fetch_costs() {
+    printf("push: a fetch in the room changes nothing in what a direct costs its sender\n");
+    Ident away, fetching, grace;
+    auto b = login3(Ident(), "new", 0);
+    auto f = login(fetching, "fetch");
+    auto app = login3(grace, "new", 0);
+    const std::string room = room_name("pf-cost");
+    join(*b, room);
+    join(*app, room);
+    app->ws.abort();
+    auto g = login(grace, "fetch");
+    for (auto* p : {f.get(), g.get()}) p->send({{"type", "join"}, {"room", room}});
+    settle({f.get(), g.get()});
+    auto cost = [&](const std::string& to, bool in_json = false) {
+        const int64_t before = spent_of(b->id.peer), strangers = breaker_of(b->id.peer).value("strangers", int64_t(-1));
+        if (in_json) {
+            b->send({{"type", "direct"}, {"room", room}, {"target", to}, {"data", "pf-cost"}});
+        } else {
+            b->send_bin(frame(0x04, {room, to}, "pf-cost"));
+        }
+        sync(*b);
+        return std::make_pair(spent_of(b->id.peer) - before, breaker_of(b->id.peer).value("strangers", int64_t(-1)) - strangers);
+    };
+    const int64_t s0 = spent_of(b->id.peer);
+    sync(*b);
+    const int64_t barrier = spent_of(b->id.peer) - s0;  // what cost() spends beside the direct
+    const auto offline = cost(away.peer), fetched = cost(fetching.peer), held = cost(grace.peer);
+    check("(a direct to someone away is judged as a stranger's deposit)", offline.second == 1);
+    check("so is one a push fetch reads", fetched.second == 1);
+    check("neither costs more than a client counts", offline.first - barrier <= 3 && fetched.first - barrier <= 3);
+    check("nor does one for a session in grace with a fetch", held.second == 0 && held.first - barrier <= 3);
+    const auto kept = cost(grace.peer, true);
+    check("nor one kept because no ring keeps it for a fetch", kept.second == 0 && kept.first - barrier <= 3);
+}
+
+// The messages a push fetch once made the relay lose: every one is kept for the next fetch
+// and wakes the phone. A phone a case, side by side.
+static void pace_fetch_loses_nothing(int lfd) {
+    printf("push: no message is lost to a fetch that died, owns no inbox, or a full ring\n");
+    Ident taken, moved, posted, away, json_away, live, big_fetch, big_none, json_none, burst, master;
+    auto b = login(Ident());
+    auto token = [](const char* name) { return std::string("po-") + name + "-" + g_tag; };
+    auto room = [](const char* name) { return room_name(std::string("po-") + name); };
+    auto fetch_in = [](const Ident& id, const std::string& r) {
+        auto f = login(id, "fetch");
+        f->send({{"type", "join"}, {"room", r}});
+        sync(*f);
+        return f;
+    };
+    auto dm = [&](const std::string& r, const Ident& to, const std::string& text) { b->send_bin(frame(0x04, {r, to.peer}, text)); };
+    auto json_dm = [&](const std::string& r, const Ident& to, const std::string& text) {
+        b->send({{"type", "direct"}, {"room", r}, {"target", to.peer}, {"data", text}});
+    };
+    auto copy = [&](const std::string& r, const std::string& text) { return bin(frame(0x06, {r, b->id.peer}, text)); };
+    auto queued = [](const Ident& id) { return deny_report(id.peer).value("queued_for", size_t{99}); };
+    auto grace_in = [&](const Ident& id, const char* name) {
+        auto app = login3(id, "new", 0);
+        app->send({{"type", "register_push_token"}, {"token", token(name)}, {"platform", "android"}});
+        sync(*app);
+        join(*app, room(name));
+        app->ws.abort();
+    };
+    std::map<std::string, size_t> woken;
+    auto collect = [&](int ms) {
+        for (const auto& body : push_bodies(lfd, "po-", ms)) woken[body.value("token", "")]++;
+    };
+    const std::string inbox = "inbox:" + master.peer;
+    for (const char* name : {"taken", "moved", "posted", "bigfetch", "bignone", "jsonnone", "burst"}) join(*b, room(name));
+    join(*b, inbox);
+    const std::string server = random_hex(16);
+    join(*b, server);
+    pace_phone_away(taken, token("taken"));
+    pace_phone_away(posted, token("posted"));
+    pace_phone_away(away, token("inbox"));
+    pace_phone_away(json_away, token("inboxjson"));
+    pace_phone_away(burst, token("burst"));
+
+    // Too big for a ring, or in a form no fetch reads: the session in grace cannot keep it.
+    const std::string big(session::RING_MAX_BYTES + 1000, 'x');
+    grace_in(big_fetch, "bigfetch");
+    auto f = fetch_in(big_fetch, room("bigfetch"));
+    dm(room("bigfetch"), big_fetch, big);
+    sync(*b);
+    f->ws.abort();
+    grace_in(big_none, "bignone");
+    dm(room("bignone"), big_none, big);
+    sync(*b);
+    grace_in(json_none, "jsonnone");
+    json_dm(room("jsonnone"), json_none, "po-json");
+    sync(*b);
+    check("a DM too big for its session's ring is kept beside a fetch", queued(big_fetch) == 1);
+    check("and with none", queued(big_none) == 1);
+    check("so is a JSON direct", queued(json_none) == 1);
+
+    // Its DMs change stamps as the session ends under a fresh login; a fetch takes them.
+    grace_in(moved, "moved");
+    dm(room("moved"), moved, "po-m1");
+    dm(room("moved"), moved, "po-m2");
+    sync(*b);
+    check("(what its ring keeps has no second copy)", queued(moved) == 0);
+    auto app = login3(moved, "new", 0);
+    f = fetch_in(moved, room("moved"));
+    check("(a fetch beside a fresh login is handed what its old session held)", got(*f, copy(room("moved"), "po-m2")));
+    f->ws.abort();
+    app->ws.abort();
+
+    dm(room("taken"), taken, "po-t1");
+    sync(*b);
+    app = login(taken);
+    f = fetch_in(taken, room("taken"));
+    dm(room("taken"), taken, "po-t2");
+    sync(*b);
+    auto g = fetch_in(taken, room("taken"));
+    check("(a second fetch takes the copy the first was handed)", got(*g, copy(room("taken"), "po-t2")) && queued(taken) == 0);
+    f->ws.abort();
+    g->ws.abort();
+    sleep_ms(200);
+    app->ws.abort();
+
+    // A post its fetch took says nothing about the DMs of whoever wrote it.
+    dm(room("posted"), posted, "po-p1");
+    dm(room("posted"), posted, "po-p2");
+    b->send_bin(channel_frame(server, posted.peer, "c", "po-p3"));
+    sync(*b);
+    app = login(posted);
+    f = fetch_in(posted, server);
+    f->ws.abort();
+    join(*app, room("posted"));
+    check("(the app reads the DMs beside it)", next(*app, copy(room("posted"), "po-p2")).has_value());
+    app->ws.abort();
+
+    // An inbox is its owners' alone: a fetch there is handed nothing, and hides nothing.
+    auto in = fetch_in(away, inbox), in_json = fetch_in(json_away, inbox);
+    dm(inbox, away, "po-i1");
+    json_dm(inbox, json_away, "po-i2");
+    auto app_in = login(live);
+    join(*app_in, inbox);
+    dm(inbox, live, "po-i3");
+    json_dm(inbox, live, "po-i4");
+    settle({b.get(), in.get(), in_json.get(), app_in.get()});
+    check("a fetch in an inbox it owns none of is handed no direct",
+          !got(*in, copy(inbox, "po-i1")) && !got(*in_json, copy(inbox, "po-i2")));
+    check("the direct is kept, binary or JSON", queued(away) == 1 && queued(json_away) == 1);
+    check("an app there that proved nothing changes as little as before: nothing is kept or handed over",
+          queued(live) == 0 && !got(*app_in, copy(inbox, "po-i3")) && !got(*app_in, typed("direct", inbox)));
+
+    f = fetch_in(burst, room("burst"));
+    for (int i = 0; i < 90; i++) dm(room("burst"), burst, "po-b" + std::to_string(i));
+    sync(*b);
+    collect(3500);
+    check("a DM two dead fetches were handed wakes the phone after the app died beside them", woken[token("taken")] == 2);
+    check("so do DMs whose stamps changed when the app logged in", woken[token("moved")] == 2);
+    check("but nothing for DMs the app did read", woken[token("posted")] == 2);
+    check("each of the others wakes its phone once",
+          woken[token("inbox")] == 1 && woken[token("inboxjson")] == 1 && woken[token("bigfetch")] == 1 &&
+              woken[token("bignone")] == 1 && woken[token("jsonnone")] == 1);
+    check("past 64 unanswered batches a wake goes at once", woken[token("burst")] == 1);
+    sync(*f);
+    f->ws.close_clean();
+    check("a fetch that read them all late leaves only those it was never asked about", queued(burst) == 90 - FetchProof::MAX_OPEN);
+    for (auto* p : {&in, &in_json}) (*p)->ws.abort();
+    struct Next {
+        const Ident* id;
+        std::string room, text;
+    };
+    for (const Next& n : {Next{&away, inbox, "po-i1"}, Next{&json_away, inbox, "po-i2"}, Next{&big_fetch, room("bigfetch"), big},
+                          Next{&big_none, room("bignone"), big}, Next{&json_none, room("jsonnone"), "po-json"}}) {
+        auto again = fetch_in(*n.id, n.room);
+        check("the next fetch is handed the one it was woken for", got(*again, copy(n.room, n.text)));
+        again->ws.close_clean();
+    }
+    for (const Ident* id : {&taken, &moved, &posted, &away, &json_away, &big_fetch, &big_none, &json_none, &burst}) pace_unregister(*id);
+}
+
 static void test_push_pace_ends() {
     int lfd = hold_push_port();
     if (lfd < 0) return;
     pace_login_that_dies(lfd);
     pace_fetch_reads(lfd);
+    pace_live_to_a_fetch(lfd);
+    pace_fetch_loses_nothing(lfd);
+    pace_fetch_costs();
     pace_gone_token(lfd);
     pace_unregistered(lfd);
     close(lfd);

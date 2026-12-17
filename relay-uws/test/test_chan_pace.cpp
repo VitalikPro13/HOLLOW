@@ -187,7 +187,8 @@ static void test_login_that_dies() {
 static void test_fetch_reads_a_hold() {
     printf("a fetch the phone proved it read ends the pushes held for nothing else\n");
     const auto t0 = Clock::now();
-    // Two quick posts, stamps 1 and 2: the first pushes, its fetch is sent both.
+    // Two quick posts, stamps 1 and 2: the first pushes, its fetch is sent both by its join.
+    const std::vector<uint64_t> both = {1, 2};
     auto two_posts = [&](chan_pace::Pace& p) {
         p.ask("phone", "srv", post("c", "alice"), 1, t0, 1);
         p.due("phone", t0, send_all);
@@ -196,7 +197,7 @@ static void test_fetch_reads_a_hold() {
     {
         chan_pace::Pace p;
         two_posts(p);
-        p.fetching("phone", {1, 2}, t0 + seconds(30));
+        p.reading("phone", "srv", FetchReading{&both, t0 + seconds(30)});
         p.fetched("phone", {1, 2}, true);
         check("nothing is pushed for what it read", !p.holding("phone", "srv") && p.due_all(t0 + seconds(700), send_all).empty());
         p.ask("phone", "srv", post("c", "carol"), 1, t0 + seconds(60), 3);
@@ -211,7 +212,7 @@ static void test_fetch_reads_a_hold() {
     {
         chan_pace::Pace p;
         two_posts(p);
-        p.fetching("phone", {1, 2}, t0 + seconds(130));
+        p.reading("phone", "srv", FetchReading{&both, t0 + seconds(130)});
         check("no push while the fetch reads", p.due_all(t0 + seconds(120), send_all).empty());
         p.fetched("phone", {1, 2}, false);
         check("a fetch that died proves nothing: the push goes", p.due_all(t0 + seconds(121), send_all).size() == 1);
@@ -219,7 +220,7 @@ static void test_fetch_reads_a_hold() {
     {
         chan_pace::Pace p;
         two_posts(p);
-        p.fetching("phone", {1, 2}, t0 + seconds(130));
+        p.reading("phone", "srv", FetchReading{&both, t0 + seconds(130)});
         check("a fetch that hangs holds it no longer than its time",
               p.due_all(t0 + seconds(129), send_all).empty() && p.due_all(t0 + seconds(130), send_all).size() == 1);
     }
@@ -240,8 +241,7 @@ static void test_fetch_reads_a_hold() {
         p.fetched("phone", {1, 9}, true);
         p.fetched("tablet", {1, 2}, true);
         check("a fetch of another room or device ends nothing", p.holding("phone", "srv"));
-        p.missed("phone", "srv");
-        p.missed("phone", "other");
+        p.ask("phone", "srv", post("c", "carol"), 1, t0 + seconds(2), 3);
         p.fetched("phone", {1, 2}, true);
         check("a post that met a fetch on its way out keeps the push", p.holding("phone", "srv"));
         chan_pace::Pace q;
@@ -254,12 +254,50 @@ static void test_fetch_reads_a_hold() {
         chan_pace::Pace p;
         two_posts(p);
         p.ask("phone", "other", post("c", "eve"), 2, t0 + seconds(1), 7);
-        p.fetching("phone", {1, 2}, t0 + seconds(300));
+        p.reading("phone", "srv", FetchReading{&both, t0 + seconds(300)});
         auto w = p.due_all(t0 + seconds(120), send_all);
         check("the fetch holds back only what it reads", w.size() == 1 && w[0].server == "other" && p.holding("phone", "srv"));
         p.fetched("phone", {1, 2}, true);
         p.forget("phone");
         check("(the ledger is empty with the table)", p.bytes() == 0);
+    }
+    {
+        // Live to the fetch, with no earlier push to wait behind: marked before the first due.
+        chan_pace::Pace p;
+        const std::vector<uint64_t> written = {5, 9};
+        const FetchReading reading{&written, t0 + seconds(30)};
+        p.ask("phone", "srv", post("c", "alice"), 1, t0, 9);
+        p.reading("phone", "srv", reading);
+        p.reading("phone", "nowhere", reading);
+        p.reading("tablet", "srv", reading);
+        check("a post handed to a fetch pushes nothing at once", p.due("phone", t0, send_all).empty() && p.holding("phone", "srv"));
+        p.ask("phone", "other", post("c", "bob"), 2, t0, 11);
+        p.reading("phone", "other", reading);
+        check("one that fetch was not written does", p.due("phone", t0, send_all).size() == 1 && !p.holding("phone", "other"));
+        p.ask("phone", "none", post("c", "bob"), 2, t0 + seconds(5), 5);
+        p.reading("phone", "none", FetchReading{});
+        check("nor does no fetch hold one back", p.due("phone", t0 + seconds(5), send_all).size() == 1);
+        check("a fetch that hangs holds it no longer than its time",
+              p.due_all(t0 + seconds(29), send_all).empty() && p.holding("phone", "srv"));
+        p.fetched("phone", {9}, true);
+        check("the fetch read it: nothing is pushed", !p.holding("phone", "srv") && p.due_all(t0 + seconds(60), send_all).empty());
+    }
+    {
+        // A full set of servers held, as many copies behind each, and the phone read it all.
+        chan_pace::Pace p;
+        std::vector<uint64_t> all;
+        for (uint64_t s = 1; s <= chan_pace::MAX_SERVERS_PER_TARGET * Unread::MAX; s++) {
+            p.ask("phone", "s" + std::to_string(s % chan_pace::MAX_SERVERS_PER_TARGET), post("c", "x"), 1, t0, s);
+            all.push_back(s);
+        }
+        const size_t full = p.bytes();
+        p.fetched("phone", {}, false);
+        check("a fetch that read nothing changes no charge", p.bytes() == full);
+        p.fetched("phone", {1}, true);
+        check("a copy read is a copy less to pay for", p.bytes() < full && p.holding("phone", "s1"));
+        p.fetched("phone", all, true);
+        check("and all read, only the paces are paid for",
+              p.due_all(t0 + hours(1), send_all).empty() && p.servers("phone") == chan_pace::MAX_SERVERS_PER_TARGET);
     }
 }
 
@@ -529,10 +567,9 @@ static void test_random_operations() {
             t += milliseconds(r() % 60000);
             std::vector<uint64_t> read;
             for (uint64_t s = r() % 40; s < 400; s += 1 + r() % 4) read.push_back(s);
-            switch (r() % 27) {
-                case 24: p.fetching(dev, read, t + seconds(30)); break;
+            switch (r() % 26) {
                 case 25: p.fetched(dev, read, r() % 2); break;
-                case 26: p.missed(dev, srv); break;
+                case 24: p.reading(dev, srv, FetchReading{&read, t + seconds(30)}); break;
                 case 0: p.reset(dev, srv); break;
                 case 1: p.drop_held(dev); break;
                 case 2: p.due_all(t, judge); break;

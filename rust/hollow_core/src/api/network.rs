@@ -3111,8 +3111,9 @@ pub fn start_fetch_node(
 
     hollow_log!("[HOLLOW-FETCH] Fetch complete, {} messages", results.len());
 
-    // An empty answer means nothing new; anything unread is an error, so the caller's
-    // fallback banner stays.
+    // An empty answer means nothing new; a fetch that read nothing but met something
+    // unread is an error, so the caller's fallback banner stays. Unread posts beside
+    // readable ones come last as one entry with a server and no channel.
     Ok(node::fetch::banner_answer(results)?
         .into_iter()
         .map(|dm| FetchedMessage {
@@ -3282,9 +3283,11 @@ pub(crate) fn push_channel_meta_in(
         return Ok(None);
     }
     let server_name = state.name.read().clone();
+    // Empty for one we may not see now: the caller's banner then names the server alone.
     let channel_name = state
         .channels
         .get(channel_id)
+        .filter(|_| state.can_see_channel(local_master, channel_id))
         .map(|c| c.name.clone())
         .unwrap_or_default();
     let notif_level = node::fetch::channel_notification_level(store, server_id, channel_id);
@@ -4860,6 +4863,29 @@ mod link_preview_ffi_tests {
 mod tests_w4_iospush {
     use super::*;
     use node::age_gate::Platform;
+
+    /// The wake handler's fallback takes its title from here, so a channel we may not see
+    /// now gives its name to no banner.
+    #[test]
+    fn w2push_a_push_names_no_channel_we_may_not_see() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("meta.db").to_string_lossy().into_owned();
+        let store = MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        let mut state = crate::crdt::server_state::ServerState::new("ef".repeat(16), "Crew".into(), "owner".into());
+        state.members.insert("me".into(), crate::crdt::server_state::MemberInfo { peer_id: "me".into(), display_name: "Me".into() });
+        let cid = state.channels.keys().next().unwrap().clone();
+        state.channels.get_mut(&cid).unwrap().name = "layoffs".into();
+        let sid = state.server_id.clone();
+        let mut named = |visibility| {
+            state.channels.get_mut(&cid).unwrap().visibility = visibility;
+            store.save_server_state(&sid, &serde_json::to_string(&state).unwrap()).unwrap();
+            push_channel_meta_in(&store, "me", &sid, &cid, Platform::Desktop).unwrap().unwrap()
+        };
+        use crate::crdt::server_state::ChannelVisibility;
+        assert_eq!(named(ChannelVisibility::Everyone).channel_name, "layoffs");
+        let hidden = named(ChannelVisibility::AdminPlus);
+        assert_eq!((hidden.server_name.as_str(), hidden.channel_name.as_str()), ("Crew", ""), "a hidden channel is named");
+    }
 
     /// A push names a server only where this device shows it: a phone that hides it as
     /// age-restricted holds no such server for a wake, and an allowed 18+ server is

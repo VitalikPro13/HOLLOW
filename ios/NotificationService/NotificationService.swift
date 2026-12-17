@@ -29,7 +29,8 @@ class NotificationService: UNNotificationServiceExtension {
 
   var contentHandler: ((UNNotificationContent) -> Void)?
   var bestAttempt: UNMutableNotificationContent?
-  /// The push as APNs sent it, for an install wiped while the extension ran.
+  /// The push as APNs sent it, our own keys gone, for an install wiped while the
+  /// extension ran.
   var original: UNNotificationContent?
 
   override func didReceive(
@@ -37,9 +38,12 @@ class NotificationService: UNNotificationServiceExtension {
     withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
   ) {
     self.contentHandler = contentHandler
-    let content = (request.content.mutableCopy() as! UNMutableNotificationContent)
+    // Before any path that delivers: whoever wrote the push may have written our own
+    // keys into it, and a tap and the next banner trust them.
+    let pushed = ChannelBanner.withoutOwnKeys(request.content)
+    let content = (pushed.mutableCopy() as! UNMutableNotificationContent)
     self.bestAttempt = content
-    self.original = request.content
+    self.original = pushed
 
     guard
       let groupRoot = FileManager.default
@@ -76,13 +80,15 @@ class NotificationService: UNNotificationServiceExtension {
     // The expiry path keeps the plain handler: it must deliver at once, and so
     // does a quiet entry, which must never take an unread banner's place.
     let plainHandler = contentHandler
-    let contentHandler = replacingOlder(request.identifier, contentHandler)
+    // Under App Lock all of them go: a banner from before the lock still quotes.
+    let contentHandler = replacingOlder(
+      request.identifier, all: appLockOn(groupRoot), contentHandler)
 
     // Channel pushes (type=channel_wake) take a separate path: server-room
     // fetch + MLS decrypt, "Server • #channel" banner.
     if wake["type"] == "channel_wake" {
       handleChannelWake(
-        request, wake: wake, content: content, contentHandler: contentHandler,
+        pushed, wake: wake, content: content, contentHandler: contentHandler,
         plainHandler: plainHandler)
       return
     }
@@ -129,9 +135,8 @@ class NotificationService: UNNotificationServiceExtension {
     if let data = try? Data(contentsOf: hintsURL),
        let map = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
        let entry = map[sender] as? [String: Any] {
-      if let name = entry["name"] as? String, !name.isEmpty {
-        content.title = name
-      }
+      let name = BannerText.line((entry["name"] as? String) ?? "")
+      if !name.isEmpty { content.title = name }
       // Tier A baseline body — replaced by real text below if the fetch succeeds.
       content.body = "Sent you a message"
 
@@ -179,7 +184,7 @@ class NotificationService: UNNotificationServiceExtension {
     }
 
     // The relay's parked destruction order can wipe this install mid-fetch.
-    contentHandler(identityPresent() ? content : request.content)
+    contentHandler(identityPresent() ? content : pushed)
   }
 
   /// What Rust made of a push's wake.
@@ -230,15 +235,6 @@ class NotificationService: UNNotificationServiceExtension {
     return sender
   }
 
-  /// The delivered banners a new one in `thread` replaces: every other banner of
-  /// that conversation, ours or the app's.
-  static func olderBanners(
-    _ delivered: [(id: String, thread: String)], thread: String, own: String
-  ) -> [String] {
-    guard !thread.isEmpty else { return [] }
-    return delivered.filter { $0.thread == thread && $0.id != own }.map { $0.id }
-  }
-
   /// The master the hints name for a sending device, if any.
   private func hintMaster(_ sender: String?, _ groupRoot: URL) -> String? {
     guard
@@ -251,9 +247,9 @@ class NotificationService: UNNotificationServiceExtension {
   }
 
   /// Wraps the handler so the banner it delivers first removes the older ones of
-  /// its conversation; a banner with no thread replaces nothing.
+  /// its conversation (`BannerThread`); a banner with no thread replaces nothing.
   private func replacingOlder(
-    _ own: String, _ handler: @escaping (UNNotificationContent) -> Void
+    _ own: String, all: Bool, _ handler: @escaping (UNNotificationContent) -> Void
   ) -> (UNNotificationContent) -> Void {
     return { content in
       let thread = content.threadIdentifier
@@ -263,9 +259,13 @@ class NotificationService: UNNotificationServiceExtension {
       }
       let center = UNUserNotificationCenter.current()
       center.getDeliveredNotifications { notes in
-        let ids = Self.olderBanners(
-          notes.map { (id: $0.request.identifier, thread: $0.request.content.threadIdentifier) },
-          thread: thread, own: own)
+        let ids = BannerThread.replaced(
+          notes.map {
+            BannerThread.Delivered(
+              id: $0.request.identifier, thread: $0.request.content.threadIdentifier, date: $0.date,
+              told: ChannelBanner.told(in: $0.request.content))
+          },
+          thread: thread, own: own, told: ChannelBanner.told(in: content), all: all)
         if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
         handler(content)
       }
@@ -279,7 +279,7 @@ class NotificationService: UNNotificationServiceExtension {
   /// "Server • #channel" + "Name: text". A fetch that read nothing falls back to
   /// a generic channel banner.
   private func handleChannelWake(
-    _ request: UNNotificationRequest,
+    _ pushed: UNNotificationContent,
     wake: [String: String],
     content: UNMutableNotificationContent,
     contentHandler: @escaping (UNNotificationContent) -> Void,
@@ -370,12 +370,18 @@ class NotificationService: UNNotificationServiceExtension {
         showNothing(plainHandler) { deliverQuiet(content, plainHandler) }
         return
       }
-      if let banner = channelBannerContent(fromJSON: json, channel: channel) {
+      if let banner = ChannelBanner(fromJSON: json, server: server, channel: channel) {
         content.title = banner.title
         content.body = banner.body
         if let subtitle = banner.subtitle {
           content.subtitle = subtitle
         }
+        if banner.channel != channel {
+          // It is that channel's banner: its thread, and what a tap opens.
+          content.threadIdentifier = "\(server):\(banner.channel)"
+          content.userInfo[ChannelBanner.leadKey] = banner.channel
+        }
+        content.userInfo[ChannelBanner.toldKey] = banner.told
         shown = true
       }
     } else {
@@ -392,43 +398,7 @@ class NotificationService: UNNotificationServiceExtension {
       return
     }
 
-    contentHandler(identityPresent() ? content : request.content)
-  }
-
-  /// Render channel-wake fetch JSON. Entries carry server/channel/sender names
-  /// resolved on-device by the Rust side. Prefer the channel that triggered
-  /// the push; if it decrypted nothing, fall back to the most recent channel
-  /// in the burst (the replay covers the whole server room).
-  private func channelBannerContent(
-    fromJSON json: String, channel: String
-  ) -> (title: String, body: String, subtitle: String?)? {
-    guard let data = json.data(using: .utf8),
-          let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]],
-          !arr.isEmpty else { return nil }
-
-    var entries = arr.filter { ($0["channel_id"] as? String) == channel }
-    if entries.isEmpty, let lastCid = arr.last?["channel_id"] as? String {
-      entries = arr.filter { ($0["channel_id"] as? String) == lastCid }
-    }
-    guard !entries.isEmpty else { return nil }
-
-    func line(_ m: [String: Any]) -> String {
-      let text = (m["text"] as? String) ?? ""
-      let name = (m["sender_name"] as? String) ?? ""
-      let rendered = (text.isEmpty || text.hasPrefix("[file:"))
-        ? "📷 Image"
-        : (text.count > 140 ? String(text.prefix(140)) + "…" : text)
-      return name.isEmpty ? rendered : "\(name): \(rendered)"
-    }
-
-    let serverName = (entries.last?["server_name"] as? String) ?? ""
-    let channelName = (entries.last?["channel_name"] as? String) ?? ""
-    var title = serverName.isEmpty ? "Hollow" : serverName
-    if !channelName.isEmpty { title += " • #\(channelName)" }
-
-    let body = entries.suffix(3).map(line).joined(separator: "\n")
-    let subtitle = entries.count > 1 ? "\(entries.count) new messages" : nil
-    return (title, body, subtitle)
+    contentHandler(identityPresent() ? content : pushed)
   }
 
   // MARK: - App Lock
@@ -570,7 +540,7 @@ class NotificationService: UNNotificationServiceExtension {
       let text = (m["text"] as? String) ?? ""
       let hasImage = (m["has_image"] as? Bool) ?? false
       if text.isEmpty || text.hasPrefix("[file:") { return "📷 Image" }
-      let clipped = text.count > 140 ? String(text.prefix(140)) + "…" : text
+      let clipped = BannerText.line(text, max: 140)
       return hasImage ? "📷 \(clipped)" : clipped
     }
 
@@ -683,3 +653,201 @@ class NotificationService: UNNotificationServiceExtension {
     }
   }
 }
+
+// CHANNEL-BANNER-BEGIN
+// What a channel wake's banner says and which banners it replaces. Standing alone, for
+// `scripts/nse_channel_banner_test.sh`.
+
+/// Peer text and names as a banner may show them.
+enum BannerText {
+  /// One line of `text`, cut at `max` characters: every line break and run of spaces is
+  /// one space, so nobody's text makes a line that looks like another person's, and the
+  /// direction overrides and isolates go. The right-to-left marks stay (ordinary in
+  /// Hebrew and Arabic names), as do the joiners emoji are built from.
+  static func line(_ text: String, max: Int = .max) -> String {
+    var out = String.UnicodeScalarView()
+    var gap = false
+    for u in text.unicodeScalars {
+      switch u.value {
+      case 0x202A...0x202E, 0x2066...0x2069: continue
+      default: break
+      }
+      if u.properties.isWhitespace || u.properties.generalCategory == .control {
+        gap = true
+        continue
+      }
+      if gap && !out.isEmpty { out.append(" ") }
+      gap = false
+      out.append(u)
+    }
+    let line = String(out)
+    return line.count > max ? String(line.prefix(max)) + "…" : line
+  }
+}
+
+/// The banners of one conversation, on this phone.
+enum BannerThread {
+  struct Delivered {
+    let id: String
+    let thread: String
+    let date: Date
+    /// What it tells besides its own text (`ChannelBanner.told`).
+    let told: [String]
+  }
+
+  /// The delivered banners a new one in `thread` replaces: every other banner of that
+  /// conversation, ours or the app's, unless it tells something no newer one does (a
+  /// mention, posts in another channel), since nothing announces that again. Each one
+  /// left tells something of its own, so they are never more than the things to tell.
+  /// `all` keeps none.
+  static func replaced(
+    _ delivered: [Delivered], thread: String, own: String, told: [String], all: Bool = false
+  ) -> [String] {
+    guard !thread.isEmpty else { return [] }
+    var said = told
+    var ids: [String] = []
+    for note in delivered.filter({ $0.thread == thread && $0.id != own }).sorted(by: { $0.date > $1.date }) {
+      if all || note.told.allSatisfy({ old in said.contains { ChannelBanner.tells($0, asMuchAs: old) } }) {
+        ids.append(note.id)
+      } else {
+        said += note.told
+      }
+    }
+    return ids
+  }
+}
+
+/// The one banner a channel wake shows. Its fetch reads every post waiting in the
+/// server, not just the one the push named, and the relay pushes no second time for
+/// what it read: so a mention leads whichever channel it is in, and the other
+/// channels with new posts are named.
+///
+/// Rust hands over only posts this person may see and whose channel's setting shows
+/// them, names resolved on this phone (`push_enrich.rs`), and one word that there are
+/// posts it could not read.
+struct ChannelBanner {
+  /// The channel it leads with: its thread, and what a tap opens.
+  let channel: String
+  let title: String
+  let body: String
+  let subtitle: String?
+  /// What it tells besides new posts in its own channel, one "weight:channel" each
+  /// (`Weight`), for `BannerThread`.
+  let told: [String]
+
+  /// userInfo: the channel a banner leads with when it is not the one the wake names,
+  /// for the tap (`_deliverTap` in push_notification_service.dart).
+  static let leadKey = "banner_channel"
+  /// userInfo: `told`.
+  static let toldKey = "banner_told"
+
+  /// `content` without the keys only this extension may write.
+  static func withoutOwnKeys(_ content: UNNotificationContent) -> UNNotificationContent {
+    let copy = content.mutableCopy() as! UNMutableNotificationContent
+    for key in [leadKey, toldKey] { copy.userInfo[key] = nil }
+    return copy.copy() as! UNNotificationContent
+  }
+
+  static func told(in content: UNNotificationContent) -> [String] {
+    return (content.userInfo[toldKey] as? [String]) ?? []
+  }
+
+  /// How a banner tells of a channel: counted among others, by name, as a mention.
+  private struct Weight: OptionSet {
+    let rawValue: Int
+    static let named = Weight(rawValue: 1)
+    static let mention = Weight(rawValue: 2)
+  }
+
+  /// Whether an entry of `told` says at least what `old` does of the same channel.
+  static func tells(_ new: String, asMuchAs old: String) -> Bool {
+    func split(_ told: String) -> (Weight, Substring)? {
+      let parts = told.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+      guard parts.count == 2, let weight = Int(parts[0]) else { return nil }
+      return (Weight(rawValue: weight), parts[1])
+    }
+    guard let new = split(new), let old = split(old) else { return false }
+    return new.1 == old.1 && new.0.isSuperset(of: old.0)
+  }
+
+  /// Nil when nothing in `json` is a post in `server`, the one the age gate judged.
+  init?(fromJSON json: String, server: String, channel wake: String) {
+    guard let data = json.data(using: .utf8),
+          let all = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+    else { return nil }
+    func text(_ m: [String: Any], _ key: String) -> String { (m[key] as? String) ?? "" }
+    func channel(_ m: [String: Any]) -> String { text(m, "channel_id") }
+    func mentions(_ m: [String: Any]) -> Bool { (m["mentions_me"] as? Bool) ?? false }
+
+    let here = all.filter { text($0, "server_id") == server }
+    let posts = here.filter { !channel($0).isEmpty }
+    let unread = here.contains { ($0["unread"] as? Bool) ?? false }
+    guard let newest = posts.last else { return nil }
+    // The wake's own channel first, among the mentions and again among the rest.
+    let mentioned = posts.filter(mentions)
+    let lead: String
+    if mentioned.contains(where: { channel($0) == wake }) {
+      lead = wake
+    } else if let mention = mentioned.last {
+      lead = channel(mention)
+    } else {
+      lead = posts.contains { channel($0) == wake } ? wake : channel(newest)
+    }
+    let entries = posts.filter { channel($0) == lead }
+
+    func line(_ m: [String: Any]) -> String {
+      let post = text(m, "text"), name = BannerText.line(text(m, "sender_name"))
+      let shown = (post.isEmpty || post.hasPrefix("[file:")) ? "📷 Image" : BannerText.line(post, max: 140)
+      return name.isEmpty ? shown : "\(name): \(shown)"
+    }
+    // Three lines. The newest mention first, so nothing hides it, the mentions before it,
+    // then the last posts since; with no mention the last posts, oldest first.
+    var lines = Array(entries.suffix(3))
+    if let last = entries.lastIndex(where: mentions) {
+      let calls = entries.filter(mentions).suffix(3).reversed()
+      lines = calls + entries[(last + 1)...].suffix(3 - calls.count)
+    }
+
+    let names = Dictionary(posts.map { (channel($0), BannerText.line(text($0, "channel_name"))) }) { old, _ in old }
+    var others: [String] = []
+    for cid in posts.map(channel) where cid != lead && !others.contains(cid) { others.append(cid) }
+    let calling = others.filter { cid in mentioned.contains { channel($0) == cid } }
+    let rest = others.filter { !calling.contains($0) }
+    var said: [String] = []
+    var told: [String] = entries.contains(where: mentions) ? [Self.telling([.named, .mention], lead)] : []
+    if entries.count > 1 { said.append("\(entries.count) new messages") }
+    for (cids, words, weight) in [(calling, "also mentioned in ", Weight.mention), (rest, "more in ", [])]
+    where !cids.isEmpty {
+      let (list, named) = Self.list(cids, names)
+      said.append(words + list)
+      told += cids.map { Self.telling(named.contains($0) ? weight.union(.named) : weight, $0) }
+    }
+    if unread {
+      said.append("more waiting in Hollow")
+      told.append(Self.telling([], ""))
+    }
+
+    let serverName = BannerText.line(text(entries[0], "server_name")), channelName = names[lead] ?? ""
+    self.channel = lead
+    self.told = told
+    title = (serverName.isEmpty ? "Hollow" : serverName) + (channelName.isEmpty ? "" : " • #\(channelName)")
+    body = lines.map(line).joined(separator: "\n")
+    let summary = said.joined(separator: ", ")
+    subtitle = summary.isEmpty ? nil : summary.prefix(1).uppercased() + summary.dropFirst()
+  }
+
+  private static func telling(_ weight: Weight, _ cid: String) -> String { "\(weight.rawValue):\(cid)" }
+
+  /// "#a", "#a and #b", "#a, #b and 2 others", and the channels it names, each cut so one
+  /// long name leaves room for the rest. A channel whose name this phone does not hold is
+  /// counted, never shown by its id.
+  private static func list(_ cids: [String], _ names: [String: String]) -> (String, [String]) {
+    let named = Array(cids.filter { !(names[$0] ?? "").isEmpty }.prefix(2))
+    let shown = named.map { "#" + BannerText.line(names[$0] ?? "", max: 30) }
+    let left = cids.count - named.count
+    if named.isEmpty { return (left == 1 ? "another channel" : "\(left) other channels", named) }
+    if left == 0 { return (shown.joined(separator: " and "), named) }
+    return (shown.joined(separator: ", ") + " and " + (left == 1 ? "1 other" : "\(left) others"), named)
+  }
+}
+// CHANNEL-BANNER-END

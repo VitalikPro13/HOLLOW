@@ -142,7 +142,7 @@ void main() {
         expect(_block(code, m.start), isNot(contains('showNothing')), reason: line);
       }
     }
-    expect(RegExp(r'contentHandler\(identityPresent\(\) \? content : request\.content\)').allMatches(code),
+    expect(RegExp(r'contentHandler\(identityPresent\(\) \? content : pushed\)').allMatches(code),
         hasLength(2), reason: 'an install wiped mid-fetch: the push as APNs sent it');
 
     final verdicts = _block(code, code.indexOf('switch openWake(request.content.userInfo, groupRoot)'));
@@ -213,7 +213,7 @@ void main() {
       expect(nullArm, isNot(contains('showNothing')));
       expect(nullArm, isNot(contains('deliverQuiet')));
       // What follows the NULL arm: the generic banner, or the push as APNs sent it.
-      final tail = rest.indexOf('contentHandler(identityPresent() ? content : request.content)');
+      final tail = rest.indexOf('contentHandler(identityPresent() ? content : pushed)');
       expect(tail, isNot(-1));
       expect(rest.substring(nullArm.length, tail), isNot(contains('showNothing')));
     }

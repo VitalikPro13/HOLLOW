@@ -138,7 +138,11 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 - iOS banners of a sealed wake group and replace ON THE PHONE (no
   `apns-collapse-id`): NSE thread = person (hints `master`) or `server:channel`,
   matching Dart's `iosDmThreads`/`iosChannelThread`; a new thread key must change
-  both sides and the AppDelegate `removeDeliveredInThreads` call.
+  both sides and the AppDelegate `removeDeliveredInThreads` call. A new banner leaves an older
+  one of its thread that tells something no newer one does (`BannerThread`, `banner_told`).
+- A userInfo key the extension writes and the app or the next banner trusts goes into
+  `ChannelBanner.withoutOwnKeys`, which runs before ANY delivery: a push's userInfo is
+  whatever its writer chose. Peer text and names enter a banner only through `BannerText.line`.
 - Push tap -> chat: all 3 entry points (onMessageOpenedApp / getInitialMessage /
   local-notif payload + launch); `plugin.show()` MUST set `payload: sender`; cold-start
   taps are buffered. `feedback_push_tap_navigation`.

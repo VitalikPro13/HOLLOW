@@ -927,16 +927,14 @@ Future<bool> _waitForLiveChannelArrival(String serverId, String channelId) async
 }
 
 // Channel push payload: {type: channel_wake, sender, server, channel,
-// mention}. The relay already filtered against the registered push prefs; the
-// LOCAL effective level is re-checked because relay prefs can be stale, then
-// the buffered channel ciphertext is fetched and decrypted via the server
-// room.
+// mention}. The buffered channel ciphertext is fetched and decrypted via the
+// server room, which holds the posts of every channel: each channel with new ones
+// this phone's settings show gets a banner of its own.
 Future<void> _handleChannelWake(
     Map<String, dynamic> data, bool rustReady) async {
   final sender = data['sender'] as String? ?? '';
   final server = data['server'] as String? ?? '';
   final channel = data['channel'] as String? ?? '';
-  final mention = data['mention'] == '1';
   if (server.isEmpty) {
     await _pushLog('channel_wake: no server in payload — ignored');
     return;
@@ -954,16 +952,10 @@ Future<void> _handleChannelWake(
     }
     (serverName, channelName, notifLevel, ageRestricted) = meta;
   }
-  // The sender's mention flag may skip work (a mentions-only channel with no
-  // mention claimed), never add a banner: Rust judges mentions on the posts.
-  if (notifLevel == 'nothing' || (notifLevel == 'mentions' && !mention)) {
-    // Muted locally, so the relay-side prefs were stale. An Android data push
-    // is invisible unless we post, and the iOS NSE applies the same check on
-    // its side.
-    await _pushLog(
-        'channel_wake: muted locally (level=$notifLevel mention=$mention) — dropped');
-    return;
-  }
+  // A channel muted here (the relay's filters were stale) ends nothing: one push
+  // stands in for every post the relay held in this server, so the fetch still
+  // looks at the other channels. Rust drops the posts each channel's setting
+  // hides and judges mentions on the posts, never on the sender's flag.
 
   bool liveNodeHandled = false;
   if (rustReady && Platform.isAndroid) {
@@ -975,9 +967,9 @@ Future<void> _handleChannelWake(
   }
 
   // Null until a fetch answered.
-  Map<String, List<network_api.FetchedMessage>>? byChannel;
+  ({Map<String, List<network_api.FetchedMessage>> byChannel, bool unread})? fetched;
   if (rustReady && !liveNodeHandled) {
-    byChannel = await _fetchChannelWakeMessages(sender, server);
+    fetched = await _fetchChannelWakeMessages(sender, server);
   }
 
   // One getPushProfile per sender for the whole wake, shared by the posting
@@ -985,7 +977,7 @@ Future<void> _handleChannelWake(
   final profileNames = <String, String>{};
 
   final posted = await _postChannelWakeBanners(
-    byChannel: byChannel ?? const {},
+    byChannel: fetched?.byChannel ?? const {},
     server: server,
     channel: channel,
     serverName: serverName,
@@ -998,11 +990,23 @@ Future<void> _handleChannelWake(
   if (!posted && ageRestricted) {
     await _pushLog('channel_wake: nothing read of an age-restricted or unread server, no banner');
   }
-  if (byChannel != null && byChannel.isEmpty) {
+  if (fetched != null && fetched.unread) {
+    // Beside the banners that just sounded, so it makes no sound of its own.
+    if ((posted || !ageRestricted) && !_wakeOnIos) {
+      await _showChannelNotification(
+        server: server,
+        channel: _kNoChannel,
+        title: _channelWakeBannerTitle(serverName, ''),
+        body: 'New channel messages',
+        silent: posted,
+      );
+      await _pushLog('channel_wake: more posts this phone could not read');
+    }
+  } else if (fetched != null && fetched.byChannel.isEmpty) {
     await _pushLog('channel_wake: nothing new behind the wake, no banner');
   }
   if (channelWakeShowsFallback(
-      fetched: byChannel != null,
+      fetched: fetched != null,
       posted: posted,
       ageRestricted: ageRestricted,
       notifLevel: notifLevel)) {
@@ -1084,10 +1088,12 @@ Future<(bool, bool)> _tryLiveChannelNudge(String server, String channel) async {
 /// Tier 2: fetches and decrypts the buffered channel ciphertext. The relay
 /// replays the whole server-room buffer, so one wake often yields messages for
 /// SEVERAL channels, grouped here per channel id. Null when the fetch failed, which
-/// may hide a new post; empty when it found nothing new.
-Future<Map<String, List<network_api.FetchedMessage>>?>
+/// may hide a new post; empty when it found nothing new. `unread`: posts Rust could
+/// not read came beside the ones it did, its last entry, which names no channel.
+Future<({Map<String, List<network_api.FetchedMessage>> byChannel, bool unread})?>
     _fetchChannelWakeMessages(String sender, String server) async {
   final byChannel = <String, List<network_api.FetchedMessage>>{};
+  var unread = false;
   try {
     final messages = await network_api.startFetchNode(
       senderPeerId: sender.isEmpty ? server : sender,
@@ -1097,14 +1103,18 @@ Future<Map<String, List<network_api.FetchedMessage>>?>
     await _pushLog('channel fetch returned ${messages.length} message(s)');
     for (final m in messages) {
       final cid = m.channelId;
-      if (cid == null || m.serverId != server) continue;
+      if (m.serverId != server) continue;
+      if (cid == null) {
+        unread = true;
+        continue;
+      }
       byChannel.putIfAbsent(cid, () => []).add(m);
     }
   } catch (e) {
     await _pushLog('channel fetch FAILED: $e');
     return null;
   }
-  return byChannel;
+  return (byChannel: byChannel, unread: unread);
 }
 
 /// Display name for [peerId] with a per-wake [cache], falling back to the
@@ -1258,6 +1268,10 @@ Future<void> _showChannelWakeFallback({
   );
   await _pushLog('channel_wake: fallback notification shown');
 }
+
+/// The channel of a banner that says only that a server has new posts: its tap just
+/// opens the app.
+const _kNoChannel = '';
 
 /// Line-cache key for a channel's accumulated notification lines.
 String _channelLineKey(String server, String channel) => 'ch:$server:$channel';
@@ -1721,11 +1735,20 @@ Future<void> _showChannelNotification({
 }
 
 /// Dismisses the OS notification for a channel and clears its accumulated
-/// lines. Drops the channel group summary when no channel banners remain.
+/// lines, with the server's banner that names no channel. Drops the channel group
+/// summary when no channel banners remain.
 Future<void> dismissChannelNotification(String server, String channel) async {
   await clearNotificationLines(_channelLineKey(server, channel));
   final plugin = FlutterLocalNotificationsPlugin();
   await plugin.cancel(_channelNotifId(server, channel));
+  await plugin.cancel(_channelNotifId(server, _kNoChannel));
+  if (_wakeOnIos) {
+    // The extension's own: one that also told of another channel stays through later
+    // wakes, so reading the channel is what ends it.
+    try {
+      await removeIosThreadBanners({iosChannelThread(server, channel)});
+    } catch (_) {}
+  }
   if (!Platform.isAndroid) return;
   try {
     final android = plugin.resolvePlatformSpecificImplementation<
@@ -1932,10 +1955,21 @@ class PushNotificationService {
     if (data == null) return;
     if (data['type'] == 'channel_wake') {
       _deliverOpenChannel(data['server'] as String? ?? '',
-          data['channel'] as String? ?? '');
+          _bannerChannel(fields) ?? data['channel'] as String? ?? '');
       return;
     }
     _deliverOpenChat(data['sender'] as String?);
+  }
+
+  /// iOS: the channel the extension's banner led with, when it was not the one
+  /// the wake names (a mention in another channel of that server). The extension
+  /// strips the key from every push it does not set it on; one pushed so that the
+  /// extension never ran can still carry it, and picks among the channels of that
+  /// server this person may see, no more (`_openChannelFromPush`).
+  static String? _bannerChannel(Map<String, dynamic> fields) {
+    if (defaultTargetPlatform != TargetPlatform.iOS) return null;
+    final channel = fields['banner_channel'];
+    return channel is String && channel.isNotEmpty ? channel : null;
   }
 
   Future<void> initialize() async {

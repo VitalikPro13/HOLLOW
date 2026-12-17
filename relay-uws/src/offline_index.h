@@ -62,6 +62,9 @@ struct OfflineIndex {
         return seq;
     }
 
+    // A stamp for a frame nothing here keeps, so a push fetch can still prove it read it.
+    uint64_t unkept() { return ++next_seq; }
+
     // A frame in `peer`'s session ring, which belongs to the address share `holder`, sent
     // from the share `sender`. The rings of one fan-out share its buffer, which is RAM
     // once, so its bytes are charged once while any of them holds it.
