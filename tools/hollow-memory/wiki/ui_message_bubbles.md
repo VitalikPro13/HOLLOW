@@ -415,7 +415,7 @@ Parameters:
 - `text` — raw message text
 - `baseStyle` — optional override for base text style (defaults to `HollowTypography.body` with `textPrimary`)
 - `suffixSpans` — optional list of `InlineSpan` appended after parsed content (used for "(edited)" suffix)
-- `memberNames` — optional `Set<String>` for @mention highlighting
+- `memberNames` — optional `MemberNames` (`lib/src/core/mention_names.dart`), the names an `@` may tag
 
 ### Top-Level Builder
 
@@ -440,7 +440,7 @@ Processing order (each character is checked against these patterns):
 
 2. **Custom emote token:** If character is `[`, tries `emoteTokenRegex.matchAsPrefix()` (`\[e:([a-z0-9_]{2,24}):([0-9a-f]{64})\]` from `emote_image.dart`). Produces `_TokenKind.customEmote` (text = name, `extra` = hash), rendered as a middle-aligned `WidgetSpan` `EmoteImage` sized `fontSize * 1.45` (scaled) with a `:name:` text fallback while bytes load. 1.45 keeps the emote as tall as the 1.4 text line; a bigger inline emote would open uneven gaps between the lines of a paragraph, so #82 grew only the reaction chips (`emote_size_test` pins both). Unknown hashes trigger a network pull via the surrounding `EmoteScope` (serverId/peerHint).
 
-3. **@mention detection:** If character is `@`, checks for `@everyone` first, then longest-match against `memberNames`. Renders as `WidgetSpan` containing a `Container` with accent at 15% alpha background, 3px radius, 4px horizontal / 1px vertical padding. Text in accent color at w600 weight. **Also uses WidgetSpan + GestureDetector pattern.**
+3. **@mention detection:** If character is `@`, checks for `@everyone` first (as Rust does, wherever it stands), then `MemberNames.mentionEnd`: the rule of `node/mentions.rs` in Dart, whole names, any case, the longest member name wins (a held prefix search, no store or FFI call; the token cache keeps the answer per text and name list). `test/mention_vectors.json` is read by BOTH `mention_names_test.dart` and the Rust `the_shared_vectors_name_the_same_people`: a changed rule changes both sides and that file. The tag shows the name as the sender wrote it. Names come from `serverMemberNamesProvider`: profile name, server nickname, the server state's name and the short id, as Rust's `names_of`, and NEVER our local nickname for someone (nobody is notified by it). Bold, strikethrough, `*italic*` and the text beside a code block carry the names too; `_italic_` does not, since `_` is part of a word to the rule. Renders as `WidgetSpan` containing a `Container` with accent at 15% alpha background, 3px radius, 4px horizontal / 1px vertical padding. Text in accent color at w600 weight. **Also uses WidgetSpan + GestureDetector pattern.**
 
 3. **Bold:** `**text**` -- recursively parses inner content with `fontWeight: w700`.
 
@@ -634,6 +634,7 @@ Creates an `OverlayEntry` (360x440, anchor-clamped) with a dismiss barrier hosti
 - The preview is ONE `OverlayEntry` on the overlay the picker sits in (above it: the desktop picker is itself a raw entry above every route), a peek ignores the pointer so the held gesture stays with the cell. Peek and kept preview both register with `OverlayHosts`, so the app lock clears them in the same frame (no exit animation over the cover). It closes when its picker goes away, and a PEEK also when its held cell, or the cell it slid onto, is disposed (GIF results landing, a wheel scroll in the lazy grid): no end arrives then, and the peek stayed for good before (review of #159).
 - **A kept preview owns the keyboard on desktop.** It takes focus (a `FocusScope` with an autofocus `Focus` in the entry) and handles Escape there, then hands focus back at once to whatever had it (not after the exit animation). On a phone it leaves focus alone: there is no Escape to catch, and focus handed back to the composer would raise the keyboard over the sheet. Never a `HardwareKeyboard` handler: Flutter runs every such handler beside focus, so the Escape also cancelled an edit box and closed the media viewer under it. It registers with `holdsKeys: true`, and every screen-level `HardwareKeyboard` handler (media viewer, call stage full screen) returns false while `OverlayHosts.keysHeld`. Its barrier carries a screen-reader dismiss ("Close preview").
 - Media reuse the cells' own paths, larger: `ChatAssetImage` for vault stickers (asset rail, image_gate), `EmoteImage` for emotes, the cell's `GifThumbCache` bytes for catalog GIFs and stickers (the animated variant, loading it if only the still had loaded; a cell that rebuilds with new bytes refreshes the preview a frame later, never during its own build). Nothing new is fetched or decoded outside those paths. A unicode emoji is the glyph scaled up in a `FittedBox`.
+- **`ExpressionPreviewTarget.onTap`** (#204) is the same kept preview on a TAP, with no "Send" and no actions, for a page where nothing is sent and a hold already drags or opens a sheet: the sticker tiles of Settings > Stickers, GIFs & emotes (wiki `emotes`).
 - The cell menus are `showGifMenu` (its rows are `GifMenuRow`, shared with the kept preview); the emoji tab's old one-item `_showEmoteContextMenu` is gone.
 - Tests `test/widget/expression_preview_test.dart` (incl. `a held cell that leaves the grid takes its peek with it`, `Escape on a kept preview does not also reach the focused widget`), `media_viewer_test` / `own_share_fullscreen_test` `escape stays with a host that holds the keyboard`; fleet `ui158_desktop.json`, `ui158_mobile.json` (the probe's `hold` op shoots while the press is still down).
 
@@ -731,6 +732,6 @@ Both bubbles take two more flags from the pane, decided the same way `showHeader
 
 - **fileTransferProvider** — reactive download progress for all file types (audio, video, image, generic). Drives progress bars, phase text, and download-complete state transitions.
 - **currentlyPlayingAudioProvider / currentlyPlayingVideoProvider** — global playback coordination. Starting one type stops the other. Only one audio and one video can play at a time.
-- **profileProvider + serverNicknamesProvider** — name resolution for sender display names, @mention matching.
-- **serverMembersProvider** — member list for @mention name set construction in channel messages.
+- **profileProvider + serverNicknamesProvider** — name resolution for sender display names.
+- **serverMemberNamesProvider** — the names an `@` in a channel message may tag (equal lists compare equal, so a refresh that changes no name rebuilds no row).
 - **MessageActionBarScope** — inherited controller ensuring only one message's action bar is visible at a time. No dismissal on scroll: the bar follows its row through a LayerLink.

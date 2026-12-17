@@ -271,6 +271,38 @@ mod tests {
         assert!(read.include("a") && !read.include("twin"), "a nickname outranks like any name");
     }
 
+    /// The cases the Dart side reads too (`test/mention_vectors.json`): the tag drawn
+    /// inside a message names whoever this rule says is mentioned.
+    #[test]
+    fn the_shared_vectors_name_the_same_people() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/mention_vectors.json"),
+        )
+        .expect("read mention_vectors.json");
+        let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse mention_vectors.json");
+        let cases = doc["cases"].as_array().expect("cases");
+        assert!(cases.len() > 20);
+        for case in cases {
+            let text = case["text"].as_str().unwrap();
+            let held: Vec<(&str, Vec<&str>)> = case["people"].as_object().unwrap().iter()
+                .map(|(id, names)| (id.as_str(), names.as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect()))
+                .collect();
+            let profiles: Vec<(&str, &str)> = held.iter().map(|(id, names)| (*id, names[0])).collect();
+            let (mut state, names) = server(&profiles);
+            for (id, all) in &held {
+                if let Some(nickname) = all.get(1) {
+                    let clock = crate::crdt::hlc::Hlc::new(id.to_string()).latest().clone();
+                    state.nicknames.insert(id.to_string(), crate::crdt::admin_lww::AdminLwwReg::new(nickname.to_string(), clock, 1));
+                }
+            }
+            let read = PostMentions::read(&state, text, None, || names);
+            let named: Vec<&str> = held.iter().map(|(id, _)| *id).filter(|id| read.include(id)).collect();
+            let expected: Vec<&str> = case["named"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+            assert_eq!(named, expected, "{text}");
+            assert_eq!(read.everyone, case["everyone"].as_bool().unwrap_or(false), "{text}");
+        }
+    }
+
     /// The prefix search agrees with a plain walk over every name.
     #[test]
     fn the_prefix_search_finds_what_a_walk_would() {

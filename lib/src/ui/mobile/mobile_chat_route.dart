@@ -49,6 +49,7 @@ import 'package:hollow/src/ui/chat/relay_denied_notice.dart';
 import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/ui/chat/blocked_conversation_notice.dart';
+import 'package:hollow/src/core/providers/post_mentions_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/saved_messages_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
@@ -2640,12 +2641,19 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       _pager?.revealPastHidden().catchError((_) {});
     });
 
+    ref
+        .read(postMentionsProvider(widget.serverId!).notifier)
+        .judge(messages);
+    final mentions = ref.watch(postMentionsProvider(widget.serverId!));
+
     return _buildMessageListShell<ChannelChatMessage>(
       messages: messages,
       messageIdOf: (m) => m.messageId,
       markerKey: channelMarkerKey(widget.serverId!, widget.channelId!),
       isMine: (m) => m.isMe,
-      rowBuilder: _buildChannelRow,
+      rowBuilder: (messages, revIndex, indexById, unreadIndex) =>
+          _buildChannelRow(
+              messages, revIndex, indexById, unreadIndex, mentions),
       conversationStart: () => channelConversationStart(
           widget.channelName ?? 'channel',
           serverId: widget.serverId!,
@@ -2692,7 +2700,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   }
 
   Widget _buildChannelRow(List<ChannelChatMessage> messages, int revIndex,
-      Map<String, int> indexById, int? unreadIndex) {
+      Map<String, int> indexById, int? unreadIndex,
+      Map<PostWords, bool> mentions) {
     // Map the reversed builder index back to chronological order.
     final index = messages.length - 1 - revIndex;
     final msg = messages[index];
@@ -2785,6 +2794,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
             : channelAlbumItems(_channelAlbums.itemsFor(msg.messageId)!,
                 identityOf: links.identityOf),
         isHighlighted: _highlightIndex == index,
+        isMentioned: !msg.isMe && (mentions[postWords(msg)] ?? false),
         replyToSenderId: replySenderId,
         replyToSenderName: replySender,
         replyToText: replyText,

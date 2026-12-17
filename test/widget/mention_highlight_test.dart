@@ -5,12 +5,14 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
+import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -18,6 +20,7 @@ import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/channel_chat_pane.dart';
 import 'package:hollow/src/ui/chat/channel_message_bubble.dart';
+import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 
 import '../helpers/test_app.dart';
 import '../helpers/test_data.dart';
@@ -78,6 +81,31 @@ class _Api implements RustLibApi {
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
 }
 
+class _QuietTray extends FlutterLocalNotificationsPlatform {}
+
+class _Profiles extends ProfileNotifier {
+  @override
+  Map<String, storage_api.UserProfile> build() => const {};
+
+  void rename(String peerId, String name) => state = {
+        ...state,
+        peerId: storage_api.UserProfile(
+          peerId: peerId,
+          displayName: name,
+          status: '',
+          aboutMe: '',
+          updatedAt: 0,
+          twitchUsername: '',
+          showcaseBoard: '',
+          avatarFrame: '',
+          avatarAnim: '',
+          bannerAnim: '',
+          supportCreds: '',
+          nameColor: '',
+        ),
+      };
+}
+
 class _Levels extends NotificationSettingsNotifier {
   @override
   NotificationSettingsState build() =>
@@ -111,11 +139,20 @@ ChannelChatMessage _post(String mid, String text,
 void main() {
   final api = _Api();
   final nicknames = StateProvider<Map<String, String>>((_) => const {});
-  setUpAll(() => RustLib.initMock(api: api));
+  setUpAll(() {
+    RustLib.initMock(api: api);
+    FlutterLocalNotificationsPlatform.instance = _QuietTray();
+  });
   setUp(api.reset);
 
-  Future<ProviderContainer> pump(WidgetTester tester) async {
-    tester.view.physicalSize = const Size(1280, 1600);
+  const desktop = ChannelChatPane(
+      serverId: kServerId1, channelId: kChannelId1, channelName: 'general');
+  const phone = MobileChatRoute(
+      serverId: kServerId1, channelId: kChannelId1, channelName: 'general');
+
+  Future<ProviderContainer> pump(WidgetTester tester,
+      {Widget chat = desktop, Size size = const Size(1280, 1600)}) async {
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(ProviderScope(
@@ -123,23 +160,18 @@ void main() {
         selectedServerProvider.overrideWith((_) => kServerId1),
         selectedChannelProvider.overrideWith((_) => kChannelId1),
         channelChatProvider.overrideWith(_Chats.new),
+        profileProvider.overrideWith(_Profiles.new),
         serverNicknamesProvider.overrideWith((ref, _) => ref.watch(nicknames)),
       ]),
       child: MaterialApp(
         theme: HollowThemeData.dark(),
-        home: const Scaffold(
-          body: ChannelChatPane(
-              serverId: kServerId1,
-              channelId: kChannelId1,
-              channelName: 'general'),
-        ),
+        home: Scaffold(body: chat),
       ),
     ));
     for (var i = 0; i < 4; i++) {
       await tester.pump(const Duration(milliseconds: 50));
     }
-    return ProviderScope.containerOf(
-        tester.element(find.byType(ChannelChatPane)));
+    return ProviderScope.containerOf(tester.element(find.byWidget(chat)));
   }
 
   Set<String> highlighted(WidgetTester tester) => {
@@ -148,7 +180,11 @@ void main() {
           if (b.isMentioned) b.message.messageId!,
       };
 
-  testWidgets('the highlight is the verdict, asked for once per post',
+  for (final (name, chat, size) in [
+    ('desktop', desktop as Widget, const Size(1280, 1600)),
+    ('phone', phone as Widget, const Size(400, 1600)),
+  ]) {
+  testWidgets('$name: the highlight is the verdict, asked for once per post',
       (tester) async {
     _posts = [
       _post('plain', 'hello'),
@@ -165,12 +201,16 @@ void main() {
       storage_api.ShownPost(text: 'yes', replyToMid: 'mine'),
       storage_api.ShownPost(text: '@Alex hi, edited'),
     ]);
-    final c = await pump(tester);
+    final c = await pump(tester, chat: chat, size: size);
     expect(
         tester
             .widgetList(find.byType(ChannelMessageBubble, skipOffstage: false))
             .length,
         _posts.length);
+    final washed = tester.widgetList<AnimatedContainer>(find.descendant(
+        of: find.byType(ChannelMessageBubble),
+        matching: find.byType(AnimatedContainer)));
+    expect(washed.where((w) => w.decoration != null), hasLength(3));
     expect(highlighted(tester), {'me', 'all', 'answer'});
     expect(api.judged, hasLength(1), reason: 'one call for the whole chat');
     expect(
@@ -179,7 +219,7 @@ void main() {
         reason: 'a post with no @ that answers nothing is not asked about');
 
     for (var i = 0; i < 5; i++) {
-      tester.element(find.byType(ChannelChatPane)).markNeedsBuild();
+      tester.element(find.byWidget(chat)).markNeedsBuild();
       await tester.pump(const Duration(milliseconds: 20));
     }
     expect(api.judged, hasLength(1), reason: 'a rebuild asks nothing');
@@ -191,7 +231,9 @@ void main() {
     expect(api.judged, hasLength(2));
     expect(api.judged.last.single.text, '@Alex hi, edited');
     expect(highlighted(tester), {'me', 'all', 'answer', 'smith'});
+    await tester.pump(const Duration(seconds: 2));
   });
+  }
 
   testWidgets('a nickname change judges the posts again, marks kept meanwhile',
       (tester) async {
@@ -215,6 +257,28 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(api.judged, hasLength(2));
+  });
+
+  testWidgets('our new profile name judges the posts again, nobody else\'s does',
+      (tester) async {
+    _posts = [_post('lex', '@Lex hi')];
+    final c = await pump(tester);
+    final profiles = c.read(profileProvider.notifier) as _Profiles;
+    expect(api.judged, hasLength(1));
+
+    profiles.rename(kFriendPeerId1, 'Lex');
+    await tester.pump();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(api.judged, hasLength(1));
+
+    api.mentions.add(const storage_api.ShownPost(text: '@Lex hi'));
+    profiles.rename(kLocalPeerId, 'Lex');
+    await tester.pump();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(api.judged, hasLength(2));
+    expect(highlighted(tester), {'lex'});
   });
 
   testWidgets('a verdict that did not come is asked for again', (tester) async {
@@ -249,11 +313,14 @@ void main() {
       storage_api.ChannelSeen(channelId: 'b', lastSeenMessageId: 'b7'),
     ], reason: 'a muted channel is not counted');
     expect(c.read(unreadProvider).channelUnreadCounts, {'srv:a': 10, 'srv:b': 2});
+    expect(c.read(unreadProvider).channelMentionCounts, {'srv:a': 1, 'srv:b': 2},
+        reason: 'the "@" badge is back after a restart');
 
     await unread.recomputeServerUnread('srv', ['b', 'c', 'a']);
     expect(api.counted, hasLength(2));
     expect(api.counted.last.$3.map((ch) => (ch.channelId, ch.lastSeenMessageId)),
         [('b', 'b7'), ('a', null)]);
-    expect(c.read(unreadProvider).channelMentionCounts, {'srv:b': 1, 'srv:a': 2});
+    expect(c.read(unreadProvider).channelMentionCounts, {'srv:b': 2, 'srv:a': 2},
+        reason: 'a recount keeps the higher of the two');
   });
 }
