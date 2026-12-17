@@ -1165,7 +1165,12 @@ class _StickerCellState extends ConsumerState<_StickerCell> {
       child: ExpressionPreviewTarget(
         data: ExpressionPreviewData(
           label: label.isEmpty ? 'Sticker' : label,
-          media: (_) => _image(hollow, preview: true),
+          // A catalog sticker previews from a small thumbnail: it keeps the
+          // GIF box rather than blowing that up.
+          pixels: widget.cell.remote == null
+              ? Size(widget.cell.w.toDouble(), widget.cell.h.toDouble())
+              : null,
+          media: (ctx) => _image(hollow, preview: true, previewContext: ctx),
         ),
         onSend: widget.enabled ? widget.onTap : null,
         actions: widget.actions,
@@ -1218,7 +1223,8 @@ class _StickerCellState extends ConsumerState<_StickerCell> {
 
   /// The sticker in its cell, or at [preview] size (animated, whatever the
   /// autoplay setting: the person is holding it to look at it).
-  Widget _image(HollowTheme hollow, {bool preview = false}) {
+  Widget _image(HollowTheme hollow,
+      {bool preview = false, BuildContext? previewContext}) {
     final aspect = widget.cell.w / widget.cell.h;
     final previewWidth = aspect >= 1
         ? kExpressionPreviewMedia
@@ -1226,12 +1232,16 @@ class _StickerCellState extends ConsumerState<_StickerCell> {
     // LOCAL: a content-addressed blob, so a missing hash pulls itself over the
     // asset rail and flips in when it lands.
     if (widget.cell.remote == null) {
+      final box = preview
+          ? expressionPreviewBox(previewContext ?? context,
+              Size(widget.cell.w.toDouble(), widget.cell.h.toDouble()))
+          : const Size.square(68);
       return ChatAssetImage(
         kind: 's',
         hash: widget.cell.hash,
         aspect: aspect,
-        width: preview ? previewWidth : 68,
-        height: preview ? previewWidth / aspect : 68,
+        width: box.width,
+        height: box.height,
       );
     }
     if (preview) {

@@ -1799,6 +1799,12 @@ operator's denylist (`relay-uws/src/deny_list.h`) on real peers. They need a THR
 
 ## Keeping fleets off the production relay (the production relay guard, 2026-11-14)
 
+**Dec 14 2026, Vitalik: fleets now run on the OFFICIAL relay by default** (`-AllowProduction`,
+throwaway identities only, no floods or stress loops), because that is what users feel; a local
+test relay behaves more perfectly than production. Use a test relay (hollowsrv) ONLY when the
+change needs a relay build that is not deployed yet. The guard below stays: it makes reaching
+production a stated choice, never an accident.
+
 Fleet and probe peers live on a TEST relay (hollowsrv, `hollowtest.duckdns.org`, memory
 `reference_test_relay_vm_hollowsrv`). Twice on 11-12 throwaway identities reached production
 (rostercheck try 3 onboarded r, s, u without `-Relay`; another try's proxy defaulted its upstream

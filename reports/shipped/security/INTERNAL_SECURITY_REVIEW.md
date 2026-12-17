@@ -1,14 +1,14 @@
 # Hollow Internal Security Review
 
 **Internal security review**\
-**Hollow version: 0.15.1**\
-**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4), December 10 (0.15.0), December 12 (advisories only) and December 13, 2026 (0.15.1)**\
-**Scope: the 0.15.1 release, tag `v0.15.1-beta`**\
-**Review period: 2026-09-26 to 2026-12-13**\
+**Hollow version: 0.15.2**\
+**Date: October 30, 2026; revised November 15 (0.14), November 25 (0.14.3), December 5 (0.14.4), December 10 (0.15.0), December 12 (advisories only), December 13 (0.15.1) and December 17, 2026 (0.15.2)**\
+**Scope: the 0.15.2 release, tag `v0.15.2-beta`**\
+**Review period: 2026-09-26 to 2026-12-17**\
 **Author: Vitalii Rovinskyi**\
 *This report was generated with the assistance of Claude (AI), and the review it describes was carried out with Claude agents directed by the author. Every decision on what Hollow must allow, every severity and every conclusion is the author's. This is not an audit by an independent firm.*
 
-*Revision note: this edition was revised for 0.15.1 on December 13, 2026. It describes Hollow at the 0.15.1 release. The three advisories fixed in 0.15.1, the 37 published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 310. A number whose fix has not shipped is marked reserved until the release that carries it, and none is reserved at this edition. The 0.15.0 edition of December 10, 2026, revised on December 12 to list advisories only, stays in the repository's history (commit a525eab2), and so do the 0.14.4 edition of December 5, 2026 (commit 87111789) and the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
+*Revision note: this edition was revised for 0.15.2 on December 17, 2026. It describes Hollow at the 0.15.2 release. The five advisories fixed in 0.15.2, the three fixed in 0.15.1, the 37 published with 0.15.0, the 16 fixed in 0.14.4 and the 39 fixed in 0.14.1 to 0.14.3 sit in their sections, and every total counts them. Since December 12, 2026 this report lists advisories only, the flaws that reached a version someone could install. What the reviews caught before a release is kept in per-release review records (`reports/shipped/security/reviews/`), and the 26 such flaws that were given HOL-SEC numbers keep them there (section 3.10). The findings table lists every number from 001 to 310. A number whose fix has not shipped is marked reserved until the release that carries it, and none is reserved at this edition. The 0.15.1 edition of December 13, 2026 stays in the repository's history (commit 2055c320), and so do the 0.15.0 edition of December 10, 2026, revised on December 12 to list advisories only (commit a525eab2), the 0.14.4 edition of December 5, 2026 (commit 87111789) and the 0.14.3 edition of November 25, 2026 (commit 76455bc9). The 0.14 edition of November 15, 2026 stays with the 0.14.0 release, and the 0.13 edition of October 30, 2026 with 0.13.0.*
 
 ---
 
@@ -21,19 +21,19 @@ Hollow is a distributed, end-to-end encrypted chat and voice application: Rust c
 (`relay-uws`) that members or Hollow run. This review covered the Rust core, the relay and
 its host, the parts of the Flutter app that make security decisions or handle untrusted
 input, the push path, the release and update signing, the macOS app bundle and the
-self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-13, across the
+self-hosted relay's setup wizard. It ran from 2026-09-26 to 2026-12-17, across the
 releases 0.12.0 (2026-10-05), 0.12.1 (2026-10-16), 0.12.2 (2026-10-20), the 0.13 wave
 (2026-10-22 to 2026-10-24, released as 0.13.0 on 2026-10-30), the 0.14 work
 (2026-10-31 to 2026-11-15) and the patch releases 0.14.1 (2026-11-19), 0.14.2
 (2026-11-21), 0.14.3 (2026-11-24) and 0.14.4 (2026-12-05), and the 0.15 work (2026-11-20 to
-2026-12-10), released as 0.15.0 on 2026-12-10, and 0.15.1 (2026-12-11 to 2026-12-13),
-released on 2026-12-13.
+2026-12-10), released as 0.15.0 on 2026-12-10, 0.15.1 (2026-12-11 to 2026-12-13),
+released on 2026-12-13, and 0.15.2 (2026-12-14 to 2026-12-17).
 
 ### Headline numbers
 
-This edition reports 273 advisories, numbered between HOL-SEC-001 and HOL-SEC-310. Each
+This edition reports 278 advisories, numbered between HOL-SEC-001 and HOL-SEC-310. Each
 one was in a version of Hollow that people could install, or in the official relay while
-it ran the flawed code. The numbers 166 to 169 were never used, 293 to 299 are not used
+it ran the flawed code. The numbers 166 to 169 were never used, 298 and 299 are not used
 yet, and 26 numbers went to flaws the reviews caught before a release (see section 3.10).
 Every advisory reported here is fixed. What a fix did not remove is recorded as a residual
 in the finding and, where it is a decision, in the accepted-risk register (section 6).
@@ -47,10 +47,10 @@ so the tables below leave them out, and the review records in
 |---|---|
 | Critical | 8 |
 | High | 33 |
-| Medium | 105 |
-| Low | 123 |
+| Medium | 108 |
+| Low | 125 |
 | Info | 4 |
-| Total | 273 |
+| Total | 278 |
 
 Every advisory also has a class, so that the totals do not read as if every bug were a
 break of confidentiality:
@@ -66,10 +66,10 @@ break of confidentiality:
 |---|---|---|---|---|---|
 | Critical | 7 | 1 | 0 | 0 | 8 |
 | High | 27 | 6 | 0 | 0 | 33 |
-| Medium | 55 | 35 | 14 | 1 | 105 |
-| Low | 68 | 37 | 17 | 1 | 123 |
+| Medium | 56 | 37 | 14 | 1 | 108 |
+| Low | 70 | 37 | 17 | 1 | 125 |
 | Info | 2 | 0 | 2 | 0 | 4 |
-| Total | 159 | 79 | 33 | 2 | 273 |
+| Total | 162 | 81 | 33 | 2 | 278 |
 
 Where the fixes shipped:
 
@@ -85,7 +85,8 @@ Where the fixes shipped:
 | 0.14.4 | 16 | 0 | 0 | 6 | 10 | 0 |
 | 0.15.0 (with relay 0.15.0; HOL-SEC-256 and 257 went with features 0.14.4 removed) | 37 | 0 | 0 | 13 | 23 | 1 |
 | 0.15.1 | 3 | 0 | 0 | 0 | 3 | 0 |
-| Total | 273 | 8 | 33 | 105 | 123 | 4 |
+| 0.15.2 | 5 | 0 | 0 | 3 | 2 | 0 |
+| Total | 278 | 8 | 33 | 108 | 125 | 4 |
 
 ### Verdict
 
@@ -167,7 +168,17 @@ password among them (HOL-SEC-292). During an owner's recovery, a member that had
 nothing in a server stopped counting itself until an unrelated rebuild, which fails
 closed (HOL-SEC-291).
 
-We believe Hollow 0.15.1 keeps the promises in `audit/claims.md` as far as
+0.15.2 adds five advisories, three Medium and two Low; three are class C and two class A.
+Our WebRTC plugin let a connected peer corrupt the app's memory, on Mac and iPhone when a
+data channel closed at the wrong moment (HOL-SEC-294), and on Windows and Linux by opening
+channels or streams while the app used them (HOL-SEC-296). A push notification could show
+a post from a restricted channel the person may no longer see (HOL-SEC-295). On a
+computer, saving a file from a server's vault could open its dialog over the app lock
+(HOL-SEC-297). Picking someone in the @ list posted the private nickname we had given
+them, and the stream overlay showed such nicknames to the stream's audience
+(HOL-SEC-293).
+
+We believe Hollow 0.15.2 keeps the promises in `audit/claims.md` as far as
 tests can show, with the residuals listed per finding and in section 6. This belief rests
 on an internal review, and the limits below are real.
 
@@ -191,13 +202,26 @@ on an internal review, and the limits below are real.
   (1,737 citations, none wrong) and the open rows and a sample of fixed rows were re-read
   by hand; the other rows are agent-verified, and the matrix says so.
 
+### What changed since the 0.15.1 edition
+
+- **Five new advisories**, HOL-SEC-293 to 297, three Medium and two Low, all fixed in
+  0.15.2. A hostile review of the push mention fix found HOL-SEC-293. A Mac crash report
+  of December 13 and a hostile review found HOL-SEC-294, and the review of its fix and a
+  sweep of the Windows and Linux plugin found HOL-SEC-296. The work on the iPhone channel
+  banner found HOL-SEC-295, and a hostile review of the phone video save fix found
+  HOL-SEC-297. They sit in sections 4 and 5, and the totals above count them. HOL-SEC-298
+  and 299 are not used yet. What the reviews of 0.15.2 caught before it shipped is in its
+  review record.
+- **Requirements.** R-ME-17, R-ME-18, R-PU-14 and R-AR-17 hold the rules these fixes
+  added, and each names its finding. The code-maturity ratings were not judged again
+  (section 7).
+
 ### What changed since the 0.15.0 edition
 
 - **Three new advisories**, HOL-SEC-290 to 292, all Low and all fixed in 0.15.1. A
   hostile review of the screen-share work found HOL-SEC-290, a multi-node harness test
   HOL-SEC-291, and the iPhone screen-share work HOL-SEC-292. They sit in sections 4 and
-  5, and the totals above count them. HOL-SEC-293 to 299 are not used yet, and the
-  0.15.1 review record lists no catch.
+  5, and the totals above count them. The 0.15.1 review record lists no catch.
 - **Accepted risks.** AR-22 is narrowed: since 0.15.1 Android releases are signed with
   APK signature scheme v3 only, by a password-protected release key that rotates from
   the old certificate. The rest of the register, the claims and the code-maturity
@@ -299,10 +323,15 @@ on an internal review, and the limits below are real.
 
 ### Published advisories
 
-These 273 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
+These 278 findings were in a version of Hollow that people could install, or in the official relay while it ran the flawed code. Each one is an advisory, because anyone on an affected version was exposed until they updated. A flaw in the official relay counts as an advisory even when no released client used the feature it sits in, because the relay ran the flawed code. They are listed newest first, by the release that fixed them. The "Affected releases" column gives the released versions that had the flaw, as in the finding's file and its section 5 entry.
 
 | ID | Title | Severity | Affected releases | Fixed in |
 |-------------|--------------------------------|--------|----------------------|--------|
+| HOL-SEC-297 | On a computer, a file saved from a server's vault could open its save dialog over the app lock | Low | desktop, 0.12.0 to 0.15.1 | 0.15.2 |
+| HOL-SEC-296 | On Windows and Linux a connected peer could corrupt memory by opening data channels or streams | Medium | Windows and Linux, 0.4.0 to 0.15.1 | 0.15.2 |
+| HOL-SEC-295 | A push notification could show a post from a restricted channel the person may not see | Medium | Android 0.6.0 to 0.15.1; iPhone 0.6.0 | 0.15.2 |
+| HOL-SEC-294 | On Mac and iPhone, closing a data connection at the wrong moment could corrupt memory | Medium | macOS and iOS, 0.4.0 to 0.15.1 | 0.15.2 |
+| HOL-SEC-293 | The @ list, the user menu's Mention and the stream overlay sent the private nickname we gave someone | Low | 0.3.1 to 0.15.1 | 0.15.2 |
 | HOL-SEC-292 | The macOS native log sink forwarded libwebrtc INFO lines, ICE passwords among them, into the debug log | Low | macOS, 0.11.1 to 0.15.0 | 0.15.1 |
 | HOL-SEC-291 | Our own floor mark read as Missing when we authored nothing in the server, so the member stepped out of its own fold | Low | 0.14.0 to 0.15.0 | 0.15.1 |
 | HOL-SEC-290 | In a DM call, every screen-share leg after the first ran without SFrame | Low | every release through 0.15.0 | 0.15.1 |
@@ -703,6 +732,9 @@ group authentication is mistaken for authority over the object a message names.
   and the metadata strip.
 - **0.15.1** (2026-12-11 to 2026-12-13): a hostile review and one fix round for every
   track, the full suites, and a Windows fleet run of the DM screen-share fix.
+- **0.15.2** (2026-12-14 to 2026-12-17): a hostile review and one fix round for every
+  track, the full suites, and a regression gate that measures screen shares and call voice
+  on real Windows builds.
 
 ### 3.4 Severity
 
@@ -818,9 +850,9 @@ blocks, so the numbers after 206 were not filed in order. From 2026-11-25 one sh
 counter hands out the lowest free number, so new findings fill the free numbers first.
 The findings of 0.14.4 took HOL-SEC-233 to 239 and 270 to 278. Those of 0.15.0 took 279 to
 289, and 0.15.0 also ships 310 and every number reserved at 0.14.4 (209, 210, 240 to 243,
-245 to 247, 250 to 266 and 300). Those of 0.15.1 took 290 to 292, all three flaws in
-released code, so no number is reserved at this edition. HOL-SEC-293 to 299 are listed as
-not used yet. A number taken by a finding
+245 to 247, 250 to 266 and 300). Those of 0.15.1 took 290 to 292 and those of
+0.15.2 took 293 to 297, all eight flaws in released code, so no number is reserved at this
+edition. HOL-SEC-298 and 299 are listed as not used yet. A number taken by a finding
 whose fix has not shipped is listed as reserved, with no detail. Its finding is added to
 this report, and its file published, with the release that fixes it.
 
@@ -844,7 +876,7 @@ GHSA-rp8v-8rcw-gj6x, GHSA-3jhj-9w4q-rqjw) and two await CVE numbers. The eight C
 findings of this review are covered by seven draft advisories (HOL-SEC-001 and 006 share
 one). 0.13.0 shipped the fixes on 2026-10-30; the advisories publish once their CVE numbers
 are assigned. 0.14 ships the fixes for HOL-SEC-187 to 206, and their advisories publish
-with it. For the findings fixed in 0.14.1 to 0.15.1, this report and their finding files
+with it. For the findings fixed in 0.14.1 to 0.15.2, this report and their finding files
 serve as the advisories, and the same holds for later patch releases. The `image-webp` panic behind HOL-SEC-173 was
 reported upstream independently (image-rs/image-webp#182) and a fix waits in an open pull
 request; Hollow keeps decoding inside its panic guard until a fixed release ships. An external audit is planned, and
@@ -1154,7 +1186,12 @@ the client release.
 | HOL-SEC-290 | In a DM call, every screen-share leg after the first ran without SFrame | Low | C | Fixed | 0.15.1 (4e89f078, 1dc2bc97, 75eb49d1) |
 | HOL-SEC-291 | Our own floor mark read as Missing when we authored nothing in the server, so the member stepped out of its own fold | Low | A | Fixed | 0.15.1 (5f9efa36) |
 | HOL-SEC-292 | The macOS native log sink forwarded libwebrtc INFO lines, ICE passwords among them, into the debug log | Low | C | Fixed | 0.15.1 (8e5dcdf7, 85b32394) |
-| HOL-SEC-293 to 299 | Not used yet | | | | |
+| HOL-SEC-293 | The @ list, the user menu's Mention and the stream overlay sent the private nickname we gave someone | Low | C | Fixed | 0.15.2 (0990c4d3) |
+| HOL-SEC-294 | On Mac and iPhone, closing a data connection at the wrong moment could corrupt memory | Medium | A | Fixed | 0.15.2 (1308e944) |
+| HOL-SEC-295 | A push notification could show a post from a restricted channel the person may not see | Medium | C | Fixed | 0.15.2 (5e84f9bd) |
+| HOL-SEC-296 | On Windows and Linux a connected peer could corrupt memory by opening data channels or streams | Medium | A | Fixed | 0.15.2 (8d2d7f0f) |
+| HOL-SEC-297 | On a computer, a file saved from a server's vault could open its save dialog over the app lock | Low | C | Fixed | 0.15.2 (f904ec3c) |
+| HOL-SEC-298 to 299 | Not used yet | | | | |
 | HOL-SEC-300 | A message id named no author, so a member could take a post's place | Medium | C | Fixed | 0.15.0 (8891c359, 2c8dffd6) |
 | HOL-SEC-301 | A WebP of many EXIF chunks made the metadata strip run for hours | Low | A | Fixed | 0.14.3 (d2cd7ae4) |
 | HOL-SEC-302 | The metadata strip held about 24 bytes for every sample of a GPS track | Low | A | Fixed | 0.14.3 (d2cd7ae4, 73f9d9e0) |
@@ -4583,6 +4620,76 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 
 **Test.** `run_native_tests.sh log-sink-severity-darwin` (the real method bodies against the WebRTC pod), `test/webrtc_native_log_test.dart`.
 
+### HOL-SEC-293: The @ list, the user menu's Mention and the stream overlay sent the private nickname we gave someone
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.2 (0990c4d3). **Affected:** 0.3.1 to 0.15.1.
+
+**Impact.** A nickname you gave someone for yourself, which the app says only you see, went to every member who can read a channel, or to anyone watching your stream. The relay saw none of it. No attacker was needed or could cause it.
+
+**Description.** The functions that choose which name to show for a person put your private nickname before their profile name, and the @ list, "Mention" in the user menu and the stream overlay used them for names that leave the device. Picking someone with a private nickname and no server nickname wrote "@" and the private nickname into the post. The desktop @ list did so from 0.3.1, the phone's from 0.7.0, Mention from 0.10.1, and the overlay showed friends under those names from 0.12.1. The name stood in the message box before sending, but nothing said it was the private one.
+
+**Fix.** Names that leave the device come from `publicNameForPeer`: the server nickname, else the profile name, else the short id. The @ list still shows the private nickname.
+
+**Residual.** Posts sent before the update keep the private nickname until they are edited or deleted. A nickname typed by hand is sent as typed.
+
+**Test.** `test/widget/private_nickname_mention_test.dart`, `test/user_context_menu_test.dart`, `test/overlay_publisher_test.dart`.
+
+### HOL-SEC-294: On Mac and iPhone, closing a data connection at the wrong moment could corrupt memory
+
+**Severity:** Medium (Impact H, Exploitability L). **Class:** A. **Fixed in:** 0.15.2 (1308e944). **Affected:** macOS and iOS, 0.4.0 to 0.15.1.
+
+**Impact.** A peer with a WebRTC connection to the user could corrupt the app's heap through our flutter_webrtc fork on Mac and iPhone, which at least crashes the app. It needs a narrow moment, and no exploit was tried.
+
+**Description.** When two people connect at the same moment, one side drops the connection it had just started, and on December 13 the Mac app aborted there. Two flaws in the plugin could cause it. Data channel events went to Dart from WebRTC's signaling thread, which read the channel's event sink and queue while the main thread freed them. And a closed channel was released while one of its WebRTC callbacks could still run, so the write WebRTC makes after such a callback landed in freed memory. A peer can provoke both by opening, filling and closing data channels, or by dialling at the same time as the user. Outside the app the old plugin gave the exact signature of the December 13 crash in 4 of 22 runs. The crash report holds no heap, so it cannot prove that this was the cause that day.
+
+**Fix.** A channel's event sink and queue are used on the main thread only. A closed channel stays on its connection until WebRTC reports it closed and its last callback has ended, and the other channels go only once the connection has closed. The channel, track and stream dictionaries are locked, and every other event sink another thread reads is atomic. A connection that already holds 16 channels refuses the peer's next one.
+
+**Residual.** The limit of 16 channels exists on macOS and iOS only (see HOL-SEC-296). The event handler of a closed connection is never removed, so that connection object stays in memory until the app quits.
+
+**Test.** `run_native_tests.sh event-race-darwin` (the real plugin classes against the real WebRTC library). The released plugin let go of a channel during one of its callbacks in 25 of 25 closes, the fixed one in none of 83,793.
+
+### HOL-SEC-295: A push notification could show a post from a restricted channel the person may not see
+
+**Severity:** Medium (Impact M, Exploitability L). **Class:** C. **Fixed in:** 0.15.2 (5e84f9bd). **Affected:** Android 0.6.0 to 0.15.1; iPhone 0.6.0.
+
+**Impact.** A notification on the phone of someone without access to a restricted channel could show the text of one of its posts, and on Android the channel's name. From 0.7.0 it takes a sender who has not yet heard that the person lost access, or a post sent just before the change.
+
+**Description.** A channel push wakes the phone, which fetches the waiting posts and shows a notification. The fetch showed whatever its keys could open and never asked whether the person may see the channel now. In 0.6.0 restricted channels had no encryption group of their own and a post in one woke every offline member, so a notification could show text from a channel the person was never allowed to see. From 0.7.0 each restricted channel has its own group and the sender leaves out members without access, which left the time between losing access and the group removing the person's device. From 0.9.4 that includes access that came from a label or a temporary grant. The iPhone was affected in 0.6.0 only, since from 0.7.0 its notification extension opens only the server's own group. On Android, a fetch that could not open a post also named its channel in the fallback notification.
+
+**Fix.** The fetch asks whether the person may see the channel now. A post in a channel the stored state hides gives a notification that names nothing, and nothing of the post leaves the fetch. The post is still stored, so it appears if the person regains access. Android's fallback names only the server for such a channel.
+
+**Residual.** None known.
+
+**Test.** `w2push_a_post_in_a_channel_we_may_not_see_alerts_and_names_nothing` and the other `w2push` tests in `node/fetch.rs` and `api/network.rs`.
+
+### HOL-SEC-296: On Windows and Linux a connected peer could corrupt memory by opening data channels or streams
+
+**Severity:** Medium (Impact H, Exploitability L). **Class:** A. **Fixed in:** 0.15.2 (8d2d7f0f). **Affected:** Windows and Linux, 0.4.0 to 0.15.1.
+
+**Impact.** A peer with a WebRTC connection to the user could corrupt the plugin's maps or the heap on Windows and Linux, which at least crashes the app. It needs a narrow moment. The races were shown in a test, not seen in a running app.
+
+**Description.** WebRTC runs its callbacks on its own signaling thread, and Dart's calls run on the platform thread. When a peer opened a data channel, the signaling thread wrote it into a map under a lock, while the platform thread searched and erased in the same map without that lock on every send, buffer check and close. The map of a peer's media streams had the same flaw, and opening a channel also registered a message handler from the signaling thread in a Flutter engine table that has no lock. A sweep of the same code found three more flaws. A track the peer replaced could be freed while a sender, a transceiver or a frame capture still used it. Channels Dart never closed were never freed, so a peer could leave some behind on every connection. A channel WebRTC refused was used as a null pointer and crashed the app, though only when our own call failed. 0.3.1 was built from a copy outside the repository and cannot be checked.
+
+**Fix.** The channel map and the engine's handler table are touched on the platform thread only. A channel the peer opens is observed at once, so no early message is lost, and is added by a task posted to the platform thread. The stream and track maps share a lock that is never held over a call into WebRTC, and tracks and channels that were looked up are held by reference while in use. Channels Dart never closed go with their connection, and a refused channel is returned as an error.
+
+**Residual.** A peer can still open any number of channels inside one connection, which costs memory until that connection is disposed. The observer of a closed connection is never freed, as before.
+
+**Test.** `run_native_tests.sh data-channels` under ThreadSanitizer and AddressSanitizer (the whole plugin over a stand-in for WebRTC). Six of its seven cases fail on the old code.
+
+### HOL-SEC-297: On a computer, a file saved from a server's vault could open its save dialog over the app lock
+
+**Severity:** Low (Impact L, Exploitability L). **Class:** C. **Fixed in:** 0.15.2 (f904ec3c). **Affected:** desktop, 0.12.0 to 0.15.1.
+
+**Impact.** Someone at an unattended computer could see a file's name while the app lock covered the window, and save that one file, decrypted, to any folder. It needs the owner to start a save and leave while it waits.
+
+**Description.** In a server of six or more members, a file that is not a picture lives only in the server's vault, so saving it first asks other members for its pieces, which can take up to a minute. When the desktop app lock came up during that wait, the save dialog still opened above the lock cover once the pieces arrived. Phones could not save a vaulted file before 0.15.2, so no released phone version was affected.
+
+**Fix.** No save dialog or sheet opens, and nothing is decrypted, while the app is locked. A phone asks only once the app is back on screen, since a phone locks as it returns, and on iPhone a sheet the lock catches open is closed. A desktop dialog that is already open cannot be closed by the app, so its answer is written only after the unlock.
+
+**Residual.** Saving a backup, a sticker pack or a server template still opens its dialog without this check, and a phone backup takes long enough to prepare that its sheet can still open over the cover.
+
+**Test.** `test/attachment_download_test.dart` ("no sheet and no plain copy over the lock cover" and the per-platform cases with no plain copy left), with a mutation of each check.
+
 ### HOL-SEC-300: A message id named no author, so a member could take a post's place
 
 **Severity:** Medium (Impact M, Exploitability M). **Class:** C. **Fixed in:** 0.15.0 (8891c359, 2c8dffd6). **Affected:** every release through 0.14.4.
@@ -4742,7 +4849,7 @@ One section per finding, condensed from its file in `reports/shipped/security/au
 ### 6.1 Accepted risks
 
 What Hollow knowingly does not defend against, with the reason and a review date, is kept
-in `audit/accepted_risks.md`. Its rows at the 0.15.1 release follow, then the entries closed since they were first
+in `audit/accepted_risks.md`. Its rows at the 0.15.2 release follow, then the entries closed since they were first
 accepted. Since 0.14.4, AR-41 is resolved, and the relay no longer leaves AR-38's window open to a removed device
 (HOL-SEC-210). 0.15.1 narrowed AR-22 with a new Android release key. The other rows are as at 0.14.
 
@@ -5107,7 +5214,7 @@ These risks were accepted at first and fixed since. They stay in the register fo
 
 ### 6.2 Open items
 
-These are known and not fixed at the 0.15.1 release. None is a finding. Each is a hardening
+These are known and not fixed at the 0.15.2 release. None is a finding. Each is a hardening
 step, or a residual already stated in a finding or an accepted risk.
 
 - **Media.** Forwarding voice along a large channel's gossip tree ships off, so a voice
@@ -5171,6 +5278,13 @@ step, or a residual already stated in a finding or an accepted risk.
 - **From 0.15.1.** Beside a 0.15.0 peer, a DM share leg built before the first leg's
   answer arrives can freeze until it is watched again; it is never sent in the clear
   (HOL-SEC-290).
+- **From 0.15.2.** On Android, Windows and Linux a connected peer can open any number of
+  data channels in one connection, which costs memory until the connection closes, and on
+  Mac, iPhone, Windows and Linux the plugin keeps a closed connection's observer in memory
+  until the app quits (HOL-SEC-294, 296). Saving a backup, a sticker pack or a server
+  template still opens its dialog without the lock check, and a phone backup's sheet can
+  still open over the cover (HOL-SEC-297). Posts sent before the update keep a private
+  nickname until they are edited or deleted (HOL-SEC-293).
 - **Assurance.** An external audit, a formal model of at least one protocol, and property
   tests for the Dart link parsers.
 
@@ -5190,7 +5304,9 @@ and access keys), and they count against raising those ratings when they are nex
 Nor were they judged again for 0.14.4. Its findings sit mostly in privacy (addresses and
 key requests), authentication and access controls (the recovery hold and access labels),
 the native media code (a freed texture and an ICE server array) and data handling (file
-size caps and the metadata strip), and they count the same way.
+size caps and the metadata strip), and they count the same way. They were not judged again
+for 0.15.2 either. Its two Medium flaws in our WebRTC plugin (HOL-SEC-294, 296) count
+against raising the rating for memory safety and low-level code.
 
 | Category | Rating |
 |----------------|--------|
@@ -5950,6 +6066,19 @@ the full suites, and a fleet run where it changed behaviour.
 | Owner recovery holds | A member's own floor mark when it wrote nothing in the server | HOL-SEC-291 | R-CR-14 |
 | iPhone screen shares | What the darwin log sink forwards | HOL-SEC-292 | R-ME-16 |
 
+#### 0.15.2 (2026-12-14 to 2026-12-17)
+
+Each track went through a hostile code review and one fix round, its targeted tests and
+the full suites.
+
+| Work | Examined | Found | Source |
+|---|---|---|---|
+| Mentions and push | Which name of a person a post carries, and who it mentions | HOL-SEC-293 | R-CH-28 |
+| WebRTC plugin, Mac and iPhone | Data channel closes and the event sinks other threads read, after a Mac crash report | HOL-SEC-294 | R-ME-17 |
+| Push channel banners | Which posts and channel names a push fetch may show | HOL-SEC-295 | R-PU-14 |
+| WebRTC plugin, Windows and Linux | The channel, stream and track maps across threads | HOL-SEC-296 | R-ME-18 |
+| Saving vaulted files | What opens and what is decrypted while the app is locked | HOL-SEC-297 | R-AR-17 |
+
 #### Exit criteria against the record
 
 | Criterion (PLAN section 6) | State in the record |
@@ -6024,7 +6153,9 @@ the full suites, and a fleet run where it changed behaviour.
 | 2026-11-20 to 2026-12-10 | 0.15.0 | HOL-SEC-209, 210, 240 to 243, 245 to 247, 250 to 266, 279 to 289, 300, 310; released 2026-12-10 |
 | 2026-12-10 | The 0.15.0 edition | the 0.15.0 findings added; no number reserved; advisories only from 2026-12-12 |
 | 2026-12-11 to 2026-12-13 | 0.15.1 | HOL-SEC-290 to 292; released 2026-12-13 |
-| 2026-12-13 | This edition | the 0.15.1 findings added |
+| 2026-12-13 | The 0.15.1 edition | the 0.15.1 findings added |
+| 2026-12-14 to 2026-12-17 | 0.15.2 | HOL-SEC-293 to 297; released 2026-12-17 |
+| 2026-12-17 | This edition | the 0.15.2 findings added |
 
 ### Appendix B: Whitepaper claims check
 

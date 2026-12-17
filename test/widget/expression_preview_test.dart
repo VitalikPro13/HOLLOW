@@ -387,4 +387,44 @@ void main() {
     await g.up();
     await tester.pumpAndSettle();
   });
+
+  group('sticker box follows the sticker', () {
+    Future<Size> boxOn(WidgetTester tester, Size screen, Size pixels) async {
+      late Size box;
+      await tester.pumpWidget(MediaQuery(
+        data: MediaQueryData(size: screen),
+        child: Builder(builder: (ctx) {
+          box = expressionPreviewBox(ctx, pixels);
+          return const SizedBox.shrink();
+        }),
+      ));
+      return box;
+    }
+
+    testWidgets('a tall big sticker grows past the GIF box', (tester) async {
+      final box =
+          await boxOn(tester, const Size(1280, 800), const Size(1406, 2500));
+      expect(box.height, kExpressionPreviewMediaMax);
+      expect(box.width / box.height, closeTo(1406 / 2500, 0.001));
+    });
+
+    testWidgets('a phone keeps it inside the screen', (tester) async {
+      final box =
+          await boxOn(tester, const Size(320, 568), const Size(2500, 1406));
+      expect(box.width, lessThanOrEqualTo(320 - 48));
+      expect(box.width / box.height, closeTo(2500 / 1406, 0.001));
+    });
+
+    testWidgets('a small sticker keeps the old least size', (tester) async {
+      final box =
+          await boxOn(tester, const Size(1280, 800), const Size(64, 128));
+      expect(box.height, kExpressionPreviewMedia);
+      expect(box.width, kExpressionPreviewMedia / 2);
+    });
+
+    testWidgets('a sticker without a size falls back', (tester) async {
+      final box = await boxOn(tester, const Size(1280, 800), Size.zero);
+      expect(box, const Size.square(kExpressionPreviewMedia));
+    });
+  });
 }

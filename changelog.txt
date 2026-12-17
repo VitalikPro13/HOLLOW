@@ -1,10 +1,67 @@
+v0.15.2 - Notification, Screen Share & Voice Fixes
+
+No breaking changes, so 0.15.1 and 0.15.2 work together. Mention notifications need both the sender and the phone on 0.15.2. The official relay already runs this release's relay changes. A self-hosted relay gets them by updating, so notifications in busy chats slow down instead of stopping and a message still notifies when a phone's fetch is cut short.
+
+SECURITY
+
+- Mentioning someone no longer sends the private nickname you gave them, and the stream overlay no longer shows it either
+- A notification no longer shows a post from a restricted channel you've lost access to
+- Saving a file from a server's vault no longer opens the save dialog over App Lock
+- Fixed memory corruption on Mac and iPhone that could crash the app when a connection closed
+- Fixed memory corruption on Windows and Linux that someone connected to you could cause by opening data channels or streams
+
+NOTIFICATIONS
+
+- A channel set to mentions only now notifies you when someone writes your @name
+- A friend you blocked and later unblocked can notify your iPhone again
+- Busy chats and servers now send notifications less often instead of going silent
+- A message that arrives while your phone is fetching an earlier one still notifies you
+- Your iPhone stays quiet when a notification would have nothing new to read
+- A notification you can already read on Android no longer turns into "X sent a message"
+- An iPhone channel notification now leads with a mention and names the other channels with new posts
+
+MESSAGES
+
+- The phone app now highlights messages that mention you, as the desktop does
+- The red "@" badge stays after you restart the app
+- "@Alex Smith" no longer highlights or counts as a mention for someone named Alex, and neither does a reply to another person
+- The colored @name in a message now marks the same person the notification goes to
+- The DM profile panel and chat header show a friend's own name under the nickname you gave them
+
+VOICE & CALLS
+
+- With Music or Hi-Fi call quality, noise suppression no longer makes your voice sound doubled to others (#205)
+- A direct call in stereo stays in stereo when you change noise suppression, your mic or your camera partway through
+- Automatic noise suppression now uses the lighter RNNoise on computers and phones with four or fewer processor threads
+- "Play processed" in the microphone test works on the Mac
+- Dragging a slider on the Audio page after a microphone test no longer makes the page jump (#203)
+
+SCREEN SHARING
+
+- Screen shares from Windows and Linux now run much closer to the frame rate you choose (#201)
+- A long share no longer turns black when you start watching it late or come back to it (#202)
+
+FILES & STORAGE
+
+- A downloaded file now has a Save button on its card (#206)
+- Download now works for documents and other files in servers with six or more members (#206)
+- Saving a video on a phone saves the video itself, not its preview picture
+- More members who were away when a file was posted in a big server can now download it
+- The Save and Download buttons on a file card are easier to tap on phones
+- Clearing a big server's history no longer holds up new messages on slow devices
+
+STICKERS, GIFS & EMOTES
+
+- Clicking or tapping a sticker in Settings shows it larger (#204)
+- Sticker previews now scale to each sticker's own size, so a big or tall one shows large instead of squeezed into a small box
+
 v0.15.1 - New Voice Chain, Screen Share Fixes & Sticker Settings
 
 No breaking changes, so 0.15.0 and 0.15.1 work together. Self-hosters, update your relay too, so a direct message sent seconds after another still wakes the phone, and notifications waiting to go out are sent before the relay restarts.
 
 SECURITY
 
-- EEvery screen share in a direct call now gets the extra SFrame end-to-end encryption, not only the first one
+- Every screen share in a direct call now gets the extra SFrame end-to-end encryption, not only the first one
 - Fixed a member who never posted in a server getting stuck while the owner restores the server
 - macOS no longer writes call connection details to the debug log
 

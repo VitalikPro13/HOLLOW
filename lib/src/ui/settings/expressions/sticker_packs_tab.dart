@@ -1026,18 +1026,20 @@ class _StickerTile extends StatelessWidget {
         child: tile,
       );
     } else {
-      final previewWidth = aspect >= 1
-          ? kExpressionPreviewMedia
-          : kExpressionPreviewMedia * aspect;
+      final pixels = Size(sticker.w.toDouble(), sticker.h.toDouble());
       tile = ExpressionPreviewTarget.onTap(
         data: ExpressionPreviewData(
           label: label,
-          media: (_) => ChatAssetImage(
-              kind: 's',
-              hash: sticker.hash,
-              aspect: aspect,
-              width: previewWidth,
-              height: previewWidth / aspect),
+          pixels: pixels,
+          media: (ctx) {
+            final box = expressionPreviewBox(ctx, pixels);
+            return ChatAssetImage(
+                kind: 's',
+                hash: sticker.hash,
+                aspect: aspect,
+                width: box.width,
+                height: box.height);
+          },
         ),
         child: tile,
       );

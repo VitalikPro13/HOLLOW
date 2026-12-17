@@ -20,6 +20,11 @@
   <launchable type="desktop-id">com.anonlisten.Hollow.desktop</launchable>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.15.2" date="2026-12-17">
+      <description>
+        <p>Notification, screen share and voice fixes</p>
+      </description>
+    </release>
     <release version="0.15.1" date="2026-12-13">
       <description>
         <p>New voice chain, screen share fixes and sticker settings</p>

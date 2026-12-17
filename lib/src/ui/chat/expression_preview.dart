@@ -12,8 +12,11 @@ import 'package:hollow/src/ui/components/overlay_hosts.dart';
 import 'package:hollow/src/ui/components/popup_animator.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
-/// Longest side of a sticker or GIF in the preview.
+/// Longest side of a GIF in the preview, and the least a sticker gets.
 const double kExpressionPreviewMedia = 200;
+
+/// Longest side a sticker grows to in the preview when the screen has room.
+const double kExpressionPreviewMediaMax = 360;
 
 /// An emoji or emote in the preview.
 const double kExpressionPreviewGlyph = 112;
@@ -27,17 +30,45 @@ bool get _touch => debugExpressionPreviewTouch ?? isTouchForm;
 /// Width of the preview card.
 const double _kCardWidth = kExpressionPreviewMedia + 2 * HollowSpacing.lg;
 
+/// The box a sticker of [pixels] takes in the preview: its own size, never
+/// under [kExpressionPreviewMedia] nor over [kExpressionPreviewMediaMax] on its
+/// longest side, and never more than the screen leaves around the card.
+Size expressionPreviewBox(BuildContext context, Size pixels) {
+  if (pixels.isEmpty) return const Size.square(kExpressionPreviewMedia);
+  final screen = MediaQuery.sizeOf(context);
+  final aspect = pixels.width / pixels.height;
+  final longest = pixels.longestSide
+      .clamp(kExpressionPreviewMedia, kExpressionPreviewMediaMax)
+      .toDouble();
+  // The card's margins and padding beside it; the label and actions below it.
+  final maxW = screen.width - 2 * (HollowSpacing.sm + HollowSpacing.lg);
+  final maxH = screen.height * 0.55;
+  var w = aspect >= 1 ? longest : longest * aspect;
+  var h = aspect >= 1 ? longest / aspect : longest;
+  final shrink = [1.0, maxW / w, maxH / h].reduce((a, b) => a < b ? a : b);
+  if (shrink > 0) {
+    w *= shrink;
+    h *= shrink;
+  }
+  return Size(w, h);
+}
+
 /// What one picker cell shows when it is previewed (#159).
 class ExpressionPreviewData {
-  /// The magnified sticker, GIF, emote or emoji, at most
-  /// [kExpressionPreviewMedia] on its longest side. Built in the preview's own
-  /// context, so it reads the cell's bytes as they are now.
+  /// The magnified sticker, GIF, emote or emoji: at most
+  /// [kExpressionPreviewMedia] on its longest side, or [expressionPreviewBox]
+  /// when [pixels] is set. Built in the preview's own context, so it reads the
+  /// cell's bytes as they are now.
   final WidgetBuilder media;
 
   /// The name under it ("Sticker" when it has none).
   final String label;
 
-  const ExpressionPreviewData({required this.media, required this.label});
+  /// A sticker's own pixel size: the card grows to fit it.
+  final Size? pixels;
+
+  const ExpressionPreviewData(
+      {required this.media, required this.label, this.pixels});
 }
 
 /// The picker panel a preview centres over. A held preview slides from cell to
@@ -529,6 +560,11 @@ class _PreviewCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
+    final pixels = data.pixels;
+    final box = pixels == null
+        ? const Size.square(kExpressionPreviewMedia)
+        : expressionPreviewBox(context, pixels);
+    final cardWidth = box.width + 2 * HollowSpacing.lg;
     // The entry sits outside every Material, so the text style is set here.
     return DefaultTextStyle(
       style: HollowTypography.body.copyWith(color: hollow.textPrimary),
@@ -536,7 +572,7 @@ class _PreviewCard extends StatelessWidget {
       container: true,
       label: 'Preview of ${data.label}',
       child: Container(
-        width: _kCardWidth,
+        width: cardWidth < _kCardWidth ? _kCardWidth : cardWidth,
         decoration: BoxDecoration(
           color: hollow.overlay,
           borderRadius: BorderRadius.circular(hollow.radiusLg),
@@ -558,8 +594,7 @@ class _PreviewCard extends StatelessWidget {
                       HollowSpacing.lg, HollowSpacing.lg, HollowSpacing.sm),
                   child: Center(
                     child: ConstrainedBox(
-                      constraints: BoxConstraints.loose(const Size.square(
-                          kExpressionPreviewMedia)),
+                      constraints: BoxConstraints.loose(box),
                       child: Builder(builder: data.media),
                     ),
                   ),
