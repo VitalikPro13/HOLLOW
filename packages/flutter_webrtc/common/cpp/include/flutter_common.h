@@ -174,10 +174,21 @@ class MethodResultProxy {
 
 class EventChannelProxy {
  public:
+  // Platform thread only, like Register and the destruction: the engine's
+  // table of message handlers has no lock on Windows or Linux.
   static std::unique_ptr<EventChannelProxy> Create(
       BinaryMessenger* messenger,
       TaskRunner* task_runner,
       const std::string& channelName);
+
+  // HOLLOW: for a channel made on a WebRTC thread. It queues events from the
+  // start; Dart can listen only once Register has run.
+  static std::unique_ptr<EventChannelProxy> CreateUnregistered(
+      BinaryMessenger* messenger,
+      TaskRunner* task_runner,
+      const std::string& channelName);
+
+  virtual void Register() = 0;
 
   virtual ~EventChannelProxy() = default;
 

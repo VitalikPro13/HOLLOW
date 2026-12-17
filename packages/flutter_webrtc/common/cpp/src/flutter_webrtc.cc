@@ -468,7 +468,8 @@ void FlutterWebRTC::HandleMethodCall(
     const std::string dataChannelId = findString(params, "dataChannelId");
     const std::string type = findString(params, "type");
     const EncodableValue data = findEncodableValue(params, "data");
-    RTCDataChannel* data_channel = DataChannelForId(dataChannelId);
+    scoped_refptr<RTCDataChannel> data_channel =
+        DataChannelForId(dataChannelId);
     if (data_channel == nullptr) {
       result->Error("dataChannelSendFailed",
                     "dataChannelSend() data_channel is null");
@@ -492,7 +493,8 @@ void FlutterWebRTC::HandleMethodCall(
     }
 
     const std::string dataChannelId = findString(params, "dataChannelId");
-    RTCDataChannel* data_channel = DataChannelForId(dataChannelId);
+    scoped_refptr<RTCDataChannel> data_channel =
+        DataChannelForId(dataChannelId);
     if (data_channel == nullptr) {
       result->Error("dataChannelGetBufferedAmountFailed",
                     "dataChannelGetBufferedAmount() data_channel is null");
@@ -515,7 +517,8 @@ void FlutterWebRTC::HandleMethodCall(
     }
 
     const std::string dataChannelId = findString(params, "dataChannelId");
-    RTCDataChannel* data_channel = DataChannelForId(dataChannelId);
+    scoped_refptr<RTCDataChannel> data_channel =
+        DataChannelForId(dataChannelId);
     if (data_channel == nullptr) {
       result->Error("dataChannelCloseFailed",
                     "dataChannelClose() data_channel is null");
@@ -628,6 +631,8 @@ void FlutterWebRTC::HandleMethodCall(
     const std::string peerConnectionId = findString(params, "peerConnectionId");
     RTCPeerConnection* pc = PeerConnectionForId(peerConnectionId);
     if (pc == nullptr) {
+      // Dart closes before it disposes, so this is the usual way through.
+      RemoveDataChannelsOf(peerConnectionId);
       result->Success();
       return;
     }
@@ -1138,7 +1143,7 @@ void FlutterWebRTC::HandleMethodCall(
     }
 
     const std::string trackId = findString(params, "trackId");
-    RTCMediaTrack* track = MediaTrackForId(trackId);
+    scoped_refptr<RTCMediaTrack> track = MediaTrackForId(trackId);
 
     const std::string rtpSenderId = findString(params, "rtpSenderId");
     if (rtpSenderId.empty()) {
@@ -1198,7 +1203,7 @@ void FlutterWebRTC::HandleMethodCall(
     }
 
     const std::string trackId = findString(params, "trackId");
-    RTCMediaTrack* track = MediaTrackForId(trackId);
+    scoped_refptr<RTCMediaTrack> track = MediaTrackForId(trackId);
 
     const std::string rtpSenderId = findString(params, "rtpSenderId");
     if (rtpSenderId.empty()) {
@@ -1360,7 +1365,7 @@ void FlutterWebRTC::HandleMethodCall(
     }
 
     const std::string trackId = findString(params, "trackId");
-    RTCMediaTrack* track = MediaTrackForId(trackId);
+    scoped_refptr<RTCMediaTrack> track = MediaTrackForId(trackId);
     if (nullptr == track) {
       result->Error("captureFrame", "captureFrame() track is null");
       return;
@@ -1370,7 +1375,7 @@ void FlutterWebRTC::HandleMethodCall(
       result->Error("captureFrame", "captureFrame() track not is video track");
       return;
     }
-    CaptureFrame(reinterpret_cast<RTCVideoTrack*>(track), path,
+    CaptureFrame(reinterpret_cast<RTCVideoTrack*>(track.get()), path,
                  std::move(result));
 
   } else if (method_call.method_name().compare("createLocalMediaStream") == 0) {

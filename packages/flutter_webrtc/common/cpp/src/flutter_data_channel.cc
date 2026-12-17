@@ -6,11 +6,11 @@ namespace flutter_webrtc_plugin {
 
 FlutterRTCDataChannelObserver::FlutterRTCDataChannelObserver(
     scoped_refptr<RTCDataChannel> data_channel,
-    BinaryMessenger* messenger,
-    TaskRunner* task_runner,
-    const std::string& channelName)
-    : event_channel_(EventChannelProxy::Create(messenger, task_runner, channelName)),
-      data_channel_(data_channel) {
+    std::unique_ptr<EventChannelProxy> event_channel,
+    const std::string& peer_connection_id)
+    : event_channel_(std::move(event_channel)),
+      data_channel_(data_channel),
+      peer_connection_id_(peer_connection_id) {
   data_channel_->RegisterObserver(this);
 }
 
@@ -48,18 +48,23 @@ void FlutterDataChannel::CreateDataChannel(
 
   scoped_refptr<RTCDataChannel> data_channel =
       pc->CreateDataChannel(label.c_str(), &init);
+  // HOLLOW: libwebrtc refuses one on a closed connection, for instance.
+  if (!data_channel) {
+    result->Error("createDataChannelFailed",
+                  "createDataChannel() WebRTC refused the channel");
+    return;
+  }
 
   std::string uuid = base_->GenerateUUID();
   std::string event_channel =
       "FlutterWebRTC/dataChannelEvent" + peerConnectionId + uuid;
 
-  std::unique_ptr<FlutterRTCDataChannelObserver> observer(
-      new FlutterRTCDataChannelObserver(data_channel, base_->messenger_, base_->task_runner_,
-                                        event_channel));
-
-  base_->lock();
-  base_->data_channel_observers_[uuid] = std::move(observer);
-  base_->unlock();
+  base_->data_channel_observers_[uuid] =
+      std::make_shared<FlutterRTCDataChannelObserver>(
+          data_channel,
+          EventChannelProxy::Create(base_->messenger_, base_->task_runner_,
+                                    event_channel),
+          peerConnectionId);
 
   EncodableMap params;
   params[EncodableValue("id")] = EncodableValue(init.id);
@@ -105,13 +110,12 @@ void FlutterDataChannel::DataChannelClose(
   result->Success();
 }
 
-RTCDataChannel* FlutterDataChannel::DataChannelForId(const std::string& uuid) {
+scoped_refptr<RTCDataChannel> FlutterDataChannel::DataChannelForId(
+    const std::string& uuid) {
   auto it = base_->data_channel_observers_.find(uuid);
 
   if (it != base_->data_channel_observers_.end()) {
-    FlutterRTCDataChannelObserver* observer = it->second.get();
-    scoped_refptr<RTCDataChannel> data_channel = observer->data_channel();
-    return data_channel.get();
+    return it->second->data_channel();
   }
   return nullptr;
 }

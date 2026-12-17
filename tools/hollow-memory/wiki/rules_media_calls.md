@@ -273,6 +273,24 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - Forked `flutter_webrtc` (`packages/flutter_webrtc/`, pubspec `path:`): when iterating
   native C++, delete `build/windows/x64/plugins/flutter_webrtc/` first; test from Release
   with `--release`.
+- Windows and Linux fork threads (`common/cpp`): every Dart call runs on the PLATFORM thread,
+  every `RTCPeerConnectionObserver`/`RTCDataChannelObserver` callback on WebRTC's SIGNALING
+  thread. `FlutterWebRTCBase`'s maps (connections, channels, tracks, key providers, frame
+  cryptors) belong to the platform thread and have NO lock: a callback that must change one
+  posts to `task_runner_`. Do not lock them instead: freeing a channel waits for the signaling
+  thread, so a callback waiting for that lock deadlocks both. Only a connection's
+  `remote_streams_`/`remote_tracks_` are shared, under `remote_mutex_`, and the platform side
+  never calls into libwebrtc or frees an entry holding it. `EventChannelProxy::Create`, `Register`
+  and the destructor are platform thread only: neither engine locks its handler table
+  (`IncomingMessageDispatcher::callbacks_`, `fl_binary_messenger`'s hash table); sending and
+  replying are safe from any thread. A channel the PEER opens is observed at once on the
+  signaling thread (`CreateUnregistered` queues its events, nothing is lost), then registered and
+  mapped by a task posted BEFORE `didOpenDataChannel`, so Dart never listens to a missing handler.
+  `peerConnectionDispose` frees the channels Dart never closed (a peer opens as many as it likes,
+  Dart keeps the last). Hold looked-up tracks and channels in a `scoped_refptr`, never a raw
+  pointer. Until 0.15.2 the channel map was changed on both threads. Test:
+  `run_native_tests.sh data-channels` (the whole real plugin over a fake libwebrtc and engine,
+  TSan and ASan, any host with clang and GLib; `COMMON_DIR` = another copy).
 - Desktop libwebrtc (dll+so) is OUR patched build, vendored at `third_party/libwebrtc/`
   (BUILDING.md). Shares ride `ScreenContentProfile`, NEVER hint 'motion'; encoding caps
   ride `addTransceiver` init `sendEncodings` (a pre-negotiation setParameters is DROPPED).

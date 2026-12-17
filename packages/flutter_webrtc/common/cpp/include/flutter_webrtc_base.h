@@ -140,6 +140,17 @@ class FlutterWebRTCBase {
 
   void RemovePeerConnectionObserversForId(const std::string& id);
 
+  // Opens a channel the peer created to Dart, or drops it when its connection
+  // is gone. One Dart closed before disposing still counts as here, since its
+  // observer stays.
+  void AddRemoteDataChannel(
+      const std::string& uuid,
+      std::shared_ptr<FlutterRTCDataChannelObserver> observer);
+
+  // Frees the channels of a connection Dart never closed itself: a peer opens
+  // as many as it likes.
+  void RemoveDataChannelsOf(const std::string& peerConnectionId);
+
   scoped_refptr<RTCMediaStream> MediaStreamForId(
       const std::string& id,
       std::string ownerTag = std::string());
@@ -204,6 +215,9 @@ class FlutterWebRTCBase {
 #endif
   RTCConfiguration configuration_;
 
+  // HOLLOW: these maps belong to the platform thread and have no lock. A
+  // WebRTC callback that must change one posts to task_runner_; a lock could
+  // deadlock, since freeing an entry waits for WebRTC's signaling thread.
   std::map<std::string, scoped_refptr<libwebrtc::KeyProvider>> key_providers_;
   std::map<std::string, scoped_refptr<RTCPeerConnection>> peerconnections_;
   std::map<std::string, scoped_refptr<RTCMediaStream>> local_streams_;
@@ -214,10 +228,6 @@ class FlutterWebRTCBase {
       data_channel_observers_;
   std::map<std::string, std::shared_ptr<FlutterPeerConnectionObserver>>
       peerconnection_observers_;
-  mutable std::mutex mutex_;
-
-  void lock() { mutex_.lock(); }
-  void unlock() { mutex_.unlock(); }
 
  protected:
   BinaryMessenger* messenger_;

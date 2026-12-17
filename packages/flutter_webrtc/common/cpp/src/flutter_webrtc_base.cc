@@ -336,6 +336,31 @@ void FlutterWebRTCBase::RemovePeerConnectionObserversForId(
     peerconnection_observers_.erase(it);
 }
 
+void FlutterWebRTCBase::AddRemoteDataChannel(
+    const std::string& uuid,
+    std::shared_ptr<FlutterRTCDataChannelObserver> observer) {
+  if (peerconnection_observers_.count(observer->peer_connection_id()) == 0) {
+    observer->data_channel()->Close();
+    return;
+  }
+  observer->event_channel()->Register();
+  data_channel_observers_[uuid] = std::move(observer);
+}
+
+void FlutterWebRTCBase::RemoveDataChannelsOf(
+    const std::string& peerConnectionId) {
+  for (auto it = data_channel_observers_.begin();
+       it != data_channel_observers_.end();) {
+    if (it->second->peer_connection_id() != peerConnectionId) {
+      ++it;
+      continue;
+    }
+    // Close waits out a running callback, so the observer can go.
+    it->second->data_channel()->Close();
+    it = data_channel_observers_.erase(it);
+  }
+}
+
 scoped_refptr<RTCMediaStream> FlutterWebRTCBase::MediaStreamForId(
     const std::string& id, std::string ownerTag) {
   if (!ownerTag.empty()) {
