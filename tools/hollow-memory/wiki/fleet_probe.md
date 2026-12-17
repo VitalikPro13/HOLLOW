@@ -1933,3 +1933,46 @@ relay without TURN leaves strangers with no leg at all.
   route a bare `a` to the PC even under `FLEET_BACKEND=macos`. Give each concurrent fleet its own
   letters, or run them one after another.
 
+
+## Regression gate (`scripts/gate/`, LG wave, Dec 16)
+
+The fleet journeys above prove the app does the thing; the gate judges HOW WELL basic media
+works and fails a build whose numbers got worse (plan `reports/planned/REGRESSION_GATE_AND_BETA.md`
+Part 1, how to run and read it: `scripts/gate/README.md`). From the mini:
+`bash scripts/lease.sh run pc-build --who gate --slots all -- bash scripts/lease.sh run pc-fleet --who gate -- pwsh -NoProfile -File scripts/gate/run_gate.ps1`
+(`-Only G1,G3`, `-SkipBuild`, `-WriteBaseline <version>`). Journeys `journeys/gN_*.ps1` write
+`<ID>.json` (numbers only); `gate_verdict.py` judges them against `checks/<ID>.json` floors and the
+newest `reports/reference/gate_baselines/<version>.json`, a failing metric reruns its journey once.
+
+- **Share journeys (G1-G3) read only lines the app already logs**: the viewer's 5 s
+  `[HOLLOW-SCREEN] Recv stats:` windows, the sharer's 10 s `Send stats:` and the Rust
+  `Send signal screen_watch` (the anchor for G2's time to first frame); `parse_share.py`.
+- **The PC's desktop must be UNLOCKED.** A share of a locked console films the lock screen: the
+  plumbing run at 19:05 read 30 fps at 30 kbps on the FIXED build, i.e. a 0.15.1-looking number
+  from a still picture. `Invoke-GateScenario` checks for `LogonUI` before and after the run and
+  refuses (journey exit 3, the verdict says COULD NOT MEASURE); `recv_kbps_median` has a floor for
+  the same reason (a still screen sends almost nothing).
+- **A motion window** (`scripts/gate/anim.ps1`, 1280x720 top left, topmost, 64 Hz) is spawned on
+  the sharer so every captured frame differs; it closes with the app that spawned it. It is copied
+  to `D:\dev\gate\share` each run: the first 0.15.1 catch-proof runs looked for it inside the old
+  release's tree, filmed a STILL desktop and read 28.7 fps, which looked like #201 but is what a
+  still screen gives on any build. The window now counts its frames; under 600 the run is void
+  (rc 91, COULD NOT MEASURE).
+- **Measurement runs need the PC alone**: hold `pc-fleet` AND both `pc-build` slots for each run.
+  Take `pc-build` first, `pc-fleet` second (the opposite order deadlocked two tracks).
+  A build or nextest on the PC during a share run cut the sharer's capture rate and made the first
+  watch through the infra forwarder time out (the viewer's 20 s `watchNoShow`; see residuals in the
+  LG report).
+- **Non-friends in a voice room ride the relay forwarder**: fresh fixtures joined by invite send
+  `route=relay`, the sharer logs `assigned to infra forwarder` and sends simulcast VP8 f+q; G3's DM
+  call (friends) is direct VP9.
+- **G4 (stereo voice per audio mode, lg-audio)**: a DM call, `gate_audio.exe` plays a seeded
+  synthetic speech clip into CABLE Input (a's mic) and records b's far end from the loopback of
+  MOTIV Mix Virtual Input; one call per Call quality (Music, then Voice) x noise suppression (off,
+  rnnoise, dpdfnet), switched BETWEEN calls (a mid-call switch re-captures the mic and came out
+  identical in both ears even on 0.15.1). `analyze_voice.py` (numpy) gives L/R correlation, lag,
+  difference and balance (#205 = one ear unprocessed), `identical_pct` (100 in Music = the stereo
+  path never ran), level, correlation with the reference and `engine_ok`.
+- Peer letters: G1/G3 use a,b, G2 a,b,c and G4 d,e. From a Mac driver the PC run dirs
+  (`%TEMP%\hollow_fleet\run\<letter>`) are shared by every PC tree in lane 0: concurrent fleets keep
+  to their own letters.
