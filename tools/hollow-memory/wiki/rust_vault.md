@@ -306,7 +306,8 @@ Orchestrates file upload to the vault. Called when the Dart side sends `NodeComm
 5. **Remote shard distribution:** For each placement targeting a remote peer:
    - Sends `MessageEnvelope::ShardStore` metadata via MLS (targeted to peer) or Olm fallback. The `data` field is empty (data comes via binary stream).
    - Calls `file_handler:stream_to_peer_bytes()` to stream shard bytes directly from memory (WS path avoids disk; WebRTC writes temp file for Dart).
-7. **Manifest broadcast:** Sends `MessageEnvelope::VaultManifestBroadcast` via MLS broadcast (or Olm to each member).
+   - First `handle_vault_upload_prepared` asks `channel_uses_subgroup` again: the encode ran off the loop. A channel restricted meanwhile (or a server we left) sends nothing, drops the local shards, placements and manifest, and emits `VaultUploadFailed`, with `UPLOAD_LOST` when the sender keeps no whole copy for members to pull; Dart toasts that one (`w2files_a_channel_restricted_during_the_upload_sends_nothing_and_says_so`).
+7. **Manifest broadcast:** Sends `MessageEnvelope::VaultManifestBroadcast` over MLS on the channel's relay ring, plus the Olm copy to online leafless devices.
 8. Links vault content_id to the file record in MessageStore via `set_file_content_id(message_id, content_id)`.
 9. Emits `NetworkEvent::VaultUploadComplete`.
 
@@ -478,7 +479,7 @@ All vault-related MessageEnvelope variants (defined in `node/types.rs`):
 | `ShardRequest { sid, cid, si, sk, target }` | downloader -> holder | Request a specific shard |
 | `ShardResponse { sid, cid, si, data, chunks, found, target }` | holder -> downloader | Shard response metadata. data="" means stream |
 | `ShardMigrate { sid, cid, si, sk, data, target }` | old holder -> new holder | Rebalance shard transfer (base64 data) |
-| `VaultManifestBroadcast { sid, cid, chid, manifest }` | uploader -> all | Broadcast manifest JSON to server |
+| `VaultManifestBroadcast { sid, cid, chid, manifest }` | uploader -> all | The manifest JSON, sealed to the server's group on the channel's relay ring (`send_mls_broadcast_topic`), where the file's card rides too, so a member away at the post can get both in the catch-up (`w2files_a_member_away_at_the_post_can_still_download_a_vaulted_file`). That needs ALL of: catch-up on for the server, the ring still holding the frame (not expired, not evicted), a leaf in the group at the post, the MLS epoch unmoved until the replay (a commit catch-up lands after it and replays nothing), and no post more than 30 minutes younger already stored by a push fetch (the replay window starts 30 minutes before the newest stored row). Channel sync returns the card without the manifest, so outside those the card's Download can only ask people who hold no copy. Through 0.15.1 it was a live-only room broadcast, which nobody away ever got |
 
 All variants with `target: Option<String>` support MLS targeted delivery. Since HOL-SEC-024 (2026-09-27) only `ShardDelete` and `VaultManifestBroadcast` are taken over MLS; the rest are one peer to another over Olm and their MLS copies are ignored. `ShardChunk`, `ShardResponseChunk`, `ShardProbe` and `ShardProbeResponse` had no sender and were deleted. Every write passes `vault_ops::shard_write_refused`, serving `shard_serve_refused`, deletes `handle_shard_delete`, manifests `ingest_vault_manifest` (wiki `security_write_gates` §14).
 
@@ -499,7 +500,7 @@ All variants with `target: Option<String>` support MLS targeted delivery. Since 
 4. `place()` assigns each shard to a different member via XOR distance.
 5. Local shards stored via ContentStore. Placements and manifest saved to DB.
 6. For each remote shard: ShardStore metadata sent via MLS, shard bytes streamed via WS binary.
-7. VaultManifestBroadcast sent to all members via MLS.
+7. VaultManifestBroadcast sent to all members via MLS on the channel's relay ring.
 8. Each receiver's `handle_envelope_vault_manifest_broadcast()` saves manifest locally.
 9. Each shard receiver's `handle_envelope_shard_store()` registers pending_shard_stream, receives binary data, stores via ContentStore, sends ShardStoreAck.
 

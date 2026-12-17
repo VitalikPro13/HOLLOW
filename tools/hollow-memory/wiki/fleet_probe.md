@@ -1385,7 +1385,8 @@ Traps, each of which cost a rerun:
 - Mini with Xcode 27 (Dec 11): `axe` taps and hardware buttons report success but land
   nowhere (not even Settings rows), so a system sheet ("Open in “Hollow”?" that every
   `simctl openurl hollow://...` raises, the notification permission ask) cannot be
-  answered, and `simctl privacy grant notifications` fails (TCC). XCUITest still drives
+  answered with them (`axe touch -x .. -y .. --down --up --delay 0.15` does land: Dec 17, it
+  closed the notification ask and pressed Save on the Files sheet; `axe swipe` too), and `simctl privacy grant notifications` fails (TCC). XCUITest still drives
   SpringBoard: a scratch project made with `xcodegen` (a dummy host app plus a UI-test
   target, ad-hoc `CODE_SIGN_IDENTITY=-`, `xcodebuild test-without-building`) answers
   "Allow", presses home and taps banners via `XCUIApplication(bundleIdentifier:
@@ -1933,6 +1934,22 @@ relay without TURN leaves strangers with no leg at all.
   route a bare `a` to the PC even under `FLEET_BACKEND=macos`. Give each concurrent fleet its own
   letters, or run them one after another.
 
+
+## Vaulted files in a real server of six (`vault_download_mixed.json`, w2-files, Dec 17)
+
+Six peers (five desktops, one Android phone) are the fewest that put a file in the vault alone.
+`python3 scripts/make_vault_fixtures.py` writes the PDF and the 25 MB video. The scenario covers
+the desktop; `scripts/fleet_vault_phone.sh <out dir>` goes on from a `-Keep` run and taps the
+phone's system save sheet through adb, then compares what it wrote.
+
+- A composer that lost the probe's focus ignores `key enter` and the next `wait_for text:` still
+  passes, because the typed text sits in the field: the scenario sends with the Send button.
+- `adb shell find /sdcard -name ...` finds nothing: `/sdcard` is a link, write `/sdcard/`.
+- A release-version APK left on an emulator refuses a debug one (`INSTALL_FAILED_VERSION_DOWNGRADE`):
+  uninstall it first. A Mac at load 300 kills the emulator's system server mid-run; look at `uptime`
+  before blaming the app.
+- A vault download asks exactly as many holders as it needs, so one that went silent costs the
+  whole 60 s wait; the next press asks another.
 
 ## Regression gate (`scripts/gate/`, LG wave, Dec 16)
 

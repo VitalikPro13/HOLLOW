@@ -29,7 +29,6 @@ import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
 import 'package:hollow/src/core/providers/composer_focus_provider.dart';
 import 'package:hollow/src/core/providers/composer_insert_provider.dart';
-import 'package:hollow/src/core/providers/download_manager_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
@@ -91,7 +90,6 @@ import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 import 'package:hollow/src/ui/components/status_dot.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
-import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/ui/chat/server_recovery_notices.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
@@ -1196,66 +1194,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   Future<void> _saveFile(FileAttachment attachment) =>
       saveAttachment(context, ref, attachment);
 
-  /// Downloads the vault video behind a thumbnail message and saves it under
-  /// the original video's name, both of which ride [attachment.videoThumb].
-  Future<void> _vaultDownloadAndSaveVideo(FileAttachment attachment) async {
-    final vthumb = attachment.videoThumb;
-    if (vthumb == null) return;
-    if (_isPicking) return;
-    try {
-      if (mounted) {
-        HollowToast.show(context, 'Reconstructing video from shards...',
-            type: HollowToastType.info);
-      }
-      final cachePath = await fetchVaultFile(context, ref,
-          serverId: widget.serverId, contentId: vthumb.cid);
-      if (cachePath == null || !mounted) return;
-      await _saveCacheFileWithName(
-        cachePath: cachePath,
-        saveFileName: vthumb.name,
-        fileExt: vthumb.ext,
-      );
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),
-            type: HollowToastType.error);
-      }
-    }
-  }
-
-  /// Saves [cachePath] under a supplied default name, for the vault video flow
-  /// where the thumbnail's name and extension are not the video's.
-  Future<void> _saveCacheFileWithName({
-    required String cachePath,
-    required String saveFileName,
-    required String fileExt,
-  }) async {
-    if (_isPicking) return;
-    _isPicking = true;
-    try {
-      final savePath = await pickSavePathFor(saveFileName,
-          dialogTitle: 'Save video', allowedExtensions: [fileExt]);
-      if (savePath == null) return;
-      await exportAttachmentTo(cachePath, savePath);
-
-      ref.read(downloadManagerStateProvider.notifier).recordSavedFile(
-            savedPath: savePath,
-            isVideo: true,
-          );
-
-      if (mounted) {
-        HollowToast.show(context, exportedCopyMessage(savePath),
-            type: HollowToastType.success);
-      }
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
-      }
-    } finally {
-      _isPicking = false;
-    }
-  }
-
   /// Opens the GIF picker anchored to the composer button. The pick arrives as
   /// an `[a:g:hash:w:h]` token and stages like an emote.
   /// Opens the sticker picker anchored to the composer button. A pick SENDS
@@ -2292,25 +2230,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     if (attachment == null || !attachmentDownloadable(attachment)) {
       return null;
     }
-    return () {
-      final transfer = ref.read(fileTransferProvider)[attachment.fileId];
-      if (transfer != null && transfer.isDownloading) {
-        HollowToast.show(context, 'File is already downloading...',
-            type: HollowToastType.info);
-        return;
-      }
-
-      // A vault video thumbnail saves the underlying VIDEO, not the .webp; the
-      // link rides `videoThumb.cid`.
-      if (attachment.videoThumb != null) {
-        _vaultDownloadAndSaveVideo(attachment);
-      } else if (attachment.diskPath != null) {
-        _saveFile(attachment);
-      } else {
-        startManualAttachmentDownload(this.context, ref, attachment,
-            fromVault: true);
-      }
-    };
+    return () => saveOrDownloadAttachment(this.context, ref, attachment,
+        fromVault: true);
   }
 
   VoidCallback? _copyFor(BuildContext context, ChannelChatMessage msg) {

@@ -246,6 +246,30 @@ pub(crate) async fn handle_vault_repull(
 
 // ── 2. VaultUploadFile ───────────────────────────────────────────────
 
+/// An upload refused when no one else can give members the file. Dart matches this
+/// text to tell the sender (`kVaultUploadLost`).
+pub(crate) const UPLOAD_LOST: &str = "Members can't open this file";
+
+/// The error of an upload a restricted channel stops: [`UPLOAD_LOST`] unless the sender
+/// holds the file whole, where members pull it as they do any restricted file.
+///
+/// With no card row yet, a send still under way sees the restriction and keeps its copy;
+/// a video's card comes only after its upload and is just the preview picture.
+fn restricted_upload_error(message_id: &str, mime_type: &str, db_path: &str, db_passphrase: &str) -> &'static str {
+    let cards: Vec<_> = crate::storage::MessageStore::lease(db_path, db_passphrase)
+        .and_then(|ms| ms.get_files_for_message(message_id))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.video_thumb.is_none())
+        .collect();
+    let kept = if cards.is_empty() {
+        !mime_type.starts_with("video/")
+    } else {
+        cards.iter().any(|f| f.disk_path.is_some())
+    };
+    if kept { "Files in a restricted channel are not stored in the vault" } else { UPLOAD_LOST }
+}
+
 pub(crate) async fn handle_vault_upload_file(
     server_states: &HashMap<String, crate::crdt::server_state::ServerState>,
     event_tx: &mpsc::Sender<NetworkEvent>,
@@ -282,7 +306,7 @@ pub(crate) async fn handle_vault_upload_file(
     if state.channel_uses_subgroup(&channel_id) {
         let _ = event_tx.send(NetworkEvent::VaultUploadFailed {
             server_id: server_id.clone(), content_id,
-            error: "Files in a restricted channel are not stored in the vault".into(),
+            error: restricted_upload_error(&message_id, &mime_type, db_path, db_passphrase).into(),
         }).await;
         return;
     }
@@ -429,6 +453,20 @@ pub(crate) async fn handle_vault_upload_prepared(
     db_path: &str,
     db_passphrase: &str,
 ) {
+    // Asked again: the encode ran off the loop, and a channel restricted (or a server
+    // left) meanwhile must not have its key and shards sent to every member.
+    if !server_states.get(&server_id).is_some_and(|s| !s.channel_uses_subgroup(&channel_id)) {
+        hollow_log!("[HOLLOW-VAULT] Upload of {content_id} stopped: the channel became restricted, or the server is gone");
+        let vault_dir = crate::identity::data_dir().unwrap_or_default().join("vault");
+        if let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) {
+            let _ = cs.delete_content(&server_id, &content_id);
+            let _ = cs.delete_placements(&server_id, &content_id);
+            let _ = cs.delete_manifest(&content_id);
+        }
+        let error = restricted_upload_error(&message_id, &plan.manifest.mime_type, db_path, db_passphrase).into();
+        let _ = event_tx.send(NetworkEvent::VaultUploadFailed { server_id, content_id, error }).await;
+        return;
+    }
     {
         {
             // Emit replication fallback event if upload guard triggered.
@@ -496,7 +534,15 @@ pub(crate) async fn handle_vault_upload_prepared(
                 // a plaintext fallback here: the manifest is encrypted content.
                 let mls_ok = mls.as_ref().is_some_and(|m| m.has_group(&server_id));
                 if mls_ok
-                    && let Err(e) = send_mls_broadcast(mls.as_mut().unwrap(), ws_cmd_tx, &server_id, &manifest_envelope, crypto_store, Some(state))
+                    // On the channel's ring, as its card, so a member away right now can get both
+                    // from the catch-up. Not always: no ring with catch-up off or once it aged out,
+                    // no key once the group's epoch moved, and no replay from before a later post
+                    // a push fetch stored. Nothing hands the manifest over after that.
+                    && let Err(e) = super::crypto_handler::send_mls_broadcast_topic(
+                        mls.as_mut().unwrap(), ws_cmd_tx, &server_id, &channel_id,
+                        &super::ring_auth::topic(state, &channel_id), false,
+                        &manifest_envelope, crypto_store, Some(state),
+                    )
                 {
                     hollow_log!("[HOLLOW-MLS] VaultManifest broadcast failed: {e}");
                 }
@@ -1856,6 +1902,33 @@ mod tests {
         );
         tokio::task::yield_now().await;
         assert!(cmd_rx.try_recv().is_err(), "the upload went ahead anyway");
+    }
+
+    /// The sender is told a file is out of reach only when it is: a copy kept whole here
+    /// (a photo, or a send that saw the restriction) still reaches the members who can read.
+    #[test]
+    fn a_stopped_upload_says_lost_only_when_nobody_holds_the_file() {
+        let _g = super::super::resolver::test_lock();
+        let (_tmp, db, pass) = temp_db();
+        let thumb = crate::node::VideoThumbRef {
+            cid: "c1".repeat(32), ext: "mp4".into(), name: "clip.mp4".into(), size: 9, dur_ms: 9,
+        };
+        {
+            let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+            for (fid, mid, vthumb) in [("photo", "m-photo", None), ("doc", "m-doc", None), ("poster", "m-clip", Some(&thumb))] {
+                store.insert_file_metadata(
+                    fid, "x", "bin", "", 9, 0, false, None, None, Some(mid), "channel", "srv:general", "me", true, 1, vthumb, None, None,
+                ).unwrap();
+            }
+            store.mark_file_complete("photo", "/kept/photo.bin").unwrap();
+            store.mark_file_complete("poster", "/kept/poster.webp").unwrap();
+        }
+        let lost = |mid: &str, mime: &str| restricted_upload_error(mid, mime, &db, &pass) == UPLOAD_LOST;
+        assert!(!lost("m-photo", "image/png"), "a photo the sender holds whole was called lost");
+        assert!(lost("m-doc", "application/pdf"), "a file nobody holds was lost in silence");
+        assert!(lost("m-clip", "video/mp4"), "a video's preview picture passed for the video");
+        assert!(lost("m-unsent", "video/mp4"), "a video whose card is not out yet was lost in silence");
+        assert!(!lost("m-unsent", "application/pdf"), "a send still under way keeps its own copy");
     }
 
     /// Every vault arm runs its gate; the unit tests above drive only the gates.

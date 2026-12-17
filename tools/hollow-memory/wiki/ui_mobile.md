@@ -207,8 +207,7 @@ Wraps each message bubble. Provides:
 - Triggers `showMobileMessageActions()` on long-press complete
 
 ### File Actions
-- `_saveFile(FileAttachment)` — reads bytes, passes to `FilePicker.platform.saveFile(bytes:)`. Android requires `bytes:` param (crashes without it). Converts WebP→PNG if needed via `network_api.convertImageFormat()`.
-- A file not on disk goes through `startManualAttachmentDownload` (the vault or the sender, wiki `ui_message_bubbles`); `_saveFile` is the shared `saveAttachment`.
+- `_saveFile(FileAttachment)` (the media viewer's Save as) is the shared `saveAttachment`; the message sheet's file row is `saveOrDownloadAttachment` (wiki `ui_chat_channel`, File Download Logic). On a phone both end in `saveFromPhone`, our own `hollow/save_sheet` channel: a stored WebP is read whole (PNG for a still), everything else goes a piece at a time (wiki `rules_files_assets`).
 - `_handleSend()` — slow-mode + media-only gates (`_blockedBySlowMode`/`_passesMediaOnlyGate`), clears composer state (`_clearComposerState`), then `_sendFiles(staged, caption: text, ...)` if files are staged (shared `sendStagedAttachments`: every optimistic insert first, then sequential `fileTransferProvider.sendFile(album:)`, caption on item 0) else the text `sendMessage`. An album row's action sheet drops the single-file actions and its delete asks `confirmDeleteAlbum` then deletes every item (`_deleteActionFor`).
 - `_pickFile({bool imagesOnly = false})` — `FilePicker.platform.pickFiles(allowMultiple: true)` (media-only channels restrict extensions), STAGES the files above the input bar through `admitStagedAttachments` + `appendStaged` (media-only filter, 10-item cap, one large-file Share question for the batch; caption-friendly, desktop parity). One [+] attach button opens `_showAttachSheet` (Photo / File rows).
 
@@ -488,7 +487,7 @@ Renders `ArchiveDmMessageList` / `ArchiveChannelMessageList` from `lib/src/ui/ar
 `showDatePicker()` → `archiveJumpToDateProvider` → the shared core's `ref.listen` (in build) does the binary-search scroll.
 
 ### File Save
-Same pattern as `attachment_actions.dart:saveAttachment()` — WebP→PNG conversion, `FilePicker.platform.saveFile(bytes:)`.
+The shared `saveAttachment()` (an imported archive passes its `serverId`).
 
 ### Provider Cleanup
 Resets `archiveFilterSenderProvider`, search/jump providers in `dispose()` via `addPostFrameCallback`.

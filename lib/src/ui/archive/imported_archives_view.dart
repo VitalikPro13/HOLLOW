@@ -25,6 +25,7 @@ import 'package:hollow/src/ui/archive/shared/archive_message_list.dart';
 import 'package:hollow/src/ui/archive/shared/archive_toolbar.dart';
 import 'package:hollow/src/ui/archive/shared/archive_verification_banner.dart';
 import 'package:hollow/src/ui/archive/shared/imported_archive_prep.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
@@ -434,7 +435,8 @@ class _ArchivePovViewerState extends ConsumerState<_ArchivePovViewer> {
           child: MediaViewerScope(
             // Read-only: an archived file can be saved and nothing else.
             actions: MediaViewerActions(
-                onSaveAs: (a) => saveArchivedAttachment(context, ref, a)),
+                onSaveAs: (a) => saveAttachment(context, ref, a,
+                    serverId: widget.data.serverId)),
             child: isDm
                 ? _dmList(prep, localPeerId)
                 : _channelList(prep),
@@ -510,6 +512,7 @@ class _ArchivePovViewerState extends ConsumerState<_ArchivePovViewer> {
         messageId: msg.messageId,
         text: msg.text,
         attachment: msg.fileAttachment,
+        serverId: widget.data.serverId,
         onInfo: () => showMessageProofDialog(
           context,
           MessageProofData(

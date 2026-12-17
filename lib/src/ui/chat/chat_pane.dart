@@ -689,6 +689,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     try {
       final isImage = attachment.isImage;
       final savePath = await pickSavePathFor(
+        ProviderScope.containerOf(context, listen: false),
         saveAsDefaultName(attachment),
         allowedExtensions:
             isImage ? ['png', 'jpg', 'jpeg', 'webp', 'gif'] : [attachment.fileExt],

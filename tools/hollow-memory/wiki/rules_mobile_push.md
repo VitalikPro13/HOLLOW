@@ -180,6 +180,12 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   refused while locked, earlier toasts withdrawn when the lock rises; the iOS hints hold
   only the `~locked` marker. Protection state unknown counts as on. HOL-SEC-155.
 - A `hollow://` link arriving while locked is buffered and replayed after unlock.
+- System sheets sit above the cover too. A phone locks as it comes BACK on screen, after
+  anything that ended in the background, so code that waited asks for the lock only once the app
+  is `resumed` (`_coveredByLock`, attachment_export.dart). Android's picker answers before that
+  `resumed`: the writing then waits for the unlock (`untilUnlocked`), because choosing a folder
+  easily outlasts the 15 s relock span. iOS closes an open Save sheet when the lock rises. A
+  desktop's native dialog cannot be closed: it stays up, and its answer waits for the unlock.
 - A banner's avatar (large icon, push or live) is ONLY `getPushProfile`'s (the iOS push
   hints: `getNotificationAvatar`): a PNG Rust drew from the checked still. A name-only read
   or a hidden banner passes `withAvatar: false` (no decode). "Not drawn yet"

@@ -1,70 +1,12 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
-import 'package:hollow/src/core/providers/download_manager_provider.dart';
-import 'package:hollow/src/core/services/attachment_export.dart';
-import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/theme/hollow_theme.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/chat_input_shortcuts.dart';
 import 'package:hollow/src/ui/chat/message_action_bar.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
-
-bool _picking = false;
-
-/// Saves an archived file through the OS save dialog, converting a WebP image
-/// when the chosen name asks for another format. One pick at a time: a second
-/// click while the native dialog is up would open another.
-Future<void> saveArchivedAttachment(
-    BuildContext context, WidgetRef ref, FileAttachment attachment) async {
-  if (_picking) return;
-  _picking = true;
-  try {
-    final isImage = attachment.isImage;
-    final savePath = await pickSavePathFor(
-      saveAsDefaultName(attachment),
-      allowedExtensions:
-          isImage ? ['png', 'jpg', 'jpeg', 'webp', 'gif'] : [attachment.fileExt],
-    );
-    if (savePath == null || attachment.diskPath == null) return;
-
-    final targetExt = savePath.contains('.')
-        ? savePath.split('.').last.toLowerCase()
-        : attachment.fileExt;
-    if (isImage && targetExt != 'webp' && attachment.fileExt == 'webp') {
-      final converted = await network_api.convertImageFormat(
-        sourcePath: attachment.diskPath!,
-        targetFormat: targetExt,
-      );
-      await File(savePath).writeAsBytes(converted);
-    } else {
-      await exportAttachmentTo(attachment.diskPath!, savePath);
-    }
-
-    ref.read(downloadManagerStateProvider.notifier).recordSavedFile(
-          savedPath: savePath,
-          isImage: isImage,
-          isVideo: attachment.videoThumb != null,
-        );
-    if (context.mounted) {
-      HollowToast.show(context, exportedCopyMessage(savePath),
-          type: HollowToastType.success);
-    }
-  } catch (e) {
-    if (context.mounted) {
-      HollowToast.show(
-          context,
-          friendlyError(e,
-              fallback: "Couldn't save the file. Try another folder."),
-          type: HollowToastType.error);
-    }
-  } finally {
-    _picking = false;
-  }
-}
 
 /// The date picker behind "Jump to date", in the app's current theme.
 Future<DateTime?> pickArchiveDate(
@@ -97,6 +39,9 @@ Future<DateTime?> pickArchiveDate(
 
 /// The read-only hover bar every desktop archive message gets: save the file,
 /// copy the text or the image, and the signature details.
+///
+/// [serverId] names the server of an imported archive, whose files this
+/// device has no row for.
 Widget archiveHoverActions({
   required BuildContext context,
   required WidgetRef ref,
@@ -104,6 +49,7 @@ Widget archiveHoverActions({
   required String? messageId,
   required String text,
   required FileAttachment? attachment,
+  String? serverId,
   required VoidCallback onInfo,
   required Widget child,
 }) {
@@ -113,7 +59,7 @@ Widget archiveHoverActions({
     messageId: messageId,
     currentText: text,
     onDownload: onDisk
-        ? () => saveArchivedAttachment(context, ref, attachment!)
+        ? () => saveAttachment(context, ref, attachment!, serverId: serverId)
         : null,
     onCopy: text.isNotEmpty && !text.startsWith('[file:')
         ? () {

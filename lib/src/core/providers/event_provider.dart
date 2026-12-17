@@ -1526,6 +1526,13 @@ class EventStreamNotifier extends Notifier<bool> {
             :final contentId, :final error):
         ref.read(vaultStatusProvider.notifier).onUploadFailed(
               serverId, contentId, error);
+        if (error == kVaultUploadLost) {
+          showEventToast(
+              vaultUploadLostText(
+                  ref.read(fileTransferProvider).values, contentId),
+              kind: 'vault_upload_lost',
+              type: HollowToastType.error);
+        }
       case NetworkEvent_VaultDownloadProgress(:final serverId,
             :final contentId, :final phase, :final progress):
         ref.read(vaultStatusProvider.notifier).onDownloadProgress(

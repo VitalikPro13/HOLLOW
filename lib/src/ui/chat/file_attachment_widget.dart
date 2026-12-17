@@ -24,6 +24,8 @@ import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/chat/sticker_pack_card.dart';
 import 'package:hollow/src/ui/chat/video_message_bubble.dart';
 import 'package:hollow/src/ui/components/attachment_image.dart';
+import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart'
+    show isMobileMediaPlatform;
 import 'package:hollow/src/ui/media/media_item.dart';
 import 'package:hollow/src/ui/media/media_viewer_route.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -503,6 +505,20 @@ class FileAttachmentWidget extends ConsumerWidget {
     final showBusy = idle && status.control == FileCardControl.busy;
     // The caption replaces the size line rather than crowding in beside it.
     final showCaption = idle && status.caption != null;
+    final hasAction = showDownload || showBusy || onSave != null;
+    // On a phone the button takes 44 px out of the card's own padding, so the
+    // card and its glyph stay where they were.
+    const glyph = 18.0;
+    const painted = glyph + 2 * HollowSpacing.xs;
+    final reach = isMobileMediaPlatform ? (44.0 - painted) / 2 : 0.0;
+    Widget action(IconData icon, String label, VoidCallback onTap) =>
+        HollowPressable(
+          onTap: onTap,
+          semanticLabel: label,
+          borderRadius: BorderRadius.circular(hollow.radiusMd),
+          padding: EdgeInsets.all(HollowSpacing.xs + reach),
+          child: Icon(icon, size: glyph, color: hollow.textPrimary),
+        );
     return Container(
       constraints: const BoxConstraints(maxWidth: 280),
       clipBehavior: Clip.antiAlias,
@@ -514,7 +530,9 @@ class FileAttachmentWidget extends ConsumerWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Padding(
-            padding: const EdgeInsets.all(HollowSpacing.md),
+            padding: EdgeInsets.only(
+                left: HollowSpacing.md,
+                right: HollowSpacing.md - (hasAction ? reach : 0)),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -525,71 +543,60 @@ class FileAttachmentWidget extends ConsumerWidget {
                 ),
                 const SizedBox(width: HollowSpacing.md),
                 Flexible(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        attachment.fileName,
-                        style: HollowTypography.label.copyWith(
-                          color: hollow.textPrimary,
+                  child: Padding(
+                    padding:
+                        const EdgeInsets.symmetric(vertical: HollowSpacing.md),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          attachment.fileName,
+                          style: HollowTypography.label.copyWith(
+                            color: hollow.textPrimary,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: HollowSpacing.xxs),
-                      Text(
-                        showCaption
-                            ? status.caption!
-                            : vaultPhase != null
-                            ? '$vaultPhase  ${attachment.formattedSize}'
-                            : isDownloading && progress > 0
-                                ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
-                                : isDownloading
-                                    ? 'Downloading... ${attachment.formattedSize}'
-                                    // The name column ellipsizes, so a long
-                                    // filename hides its extension.
-                                    : attachment.fileExt.isEmpty
-                                        ? attachment.formattedSize
-                                        : '${attachment.formattedSize} · .${attachment.fileExt.toLowerCase()}',
-                        style: HollowTypography.caption.copyWith(color: hollow.textSecondary),
-                      ),
-                    ],
+                        const SizedBox(height: HollowSpacing.xxs),
+                        Text(
+                          showCaption
+                              ? status.caption!
+                              : vaultPhase != null
+                              ? '$vaultPhase  ${attachment.formattedSize}'
+                              : isDownloading && progress > 0
+                                  ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
+                                  : isDownloading
+                                      ? 'Downloading... ${attachment.formattedSize}'
+                                      // The name column ellipsizes, so a long
+                                      // filename hides its extension.
+                                      : attachment.fileExt.isEmpty
+                                          ? attachment.formattedSize
+                                          : '${attachment.formattedSize} · .${attachment.fileExt.toLowerCase()}',
+                          style: HollowTypography.caption.copyWith(color: hollow.textSecondary),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-                if (showDownload) ...[
-                  const SizedBox(width: HollowSpacing.md),
-                  HollowPressable(
-                    onTap: onDownload,
-                    semanticLabel: 'Download ${attachment.fileName}',
-                    borderRadius: BorderRadius.circular(hollow.radiusMd),
-                    padding: const EdgeInsets.all(HollowSpacing.xs),
-                    child: Icon(LucideIcons.download,
-                        size: 18, color: hollow.textPrimary),
-                  ),
-                ] else if (showBusy) ...[
-                  const SizedBox(width: HollowSpacing.md),
-                  const Padding(
-                    padding: EdgeInsets.all(HollowSpacing.xs),
-                    child: HollowSpinner(),
-                  ),
-                ] else if (onSave != null) ...[
+                if (hasAction) SizedBox(width: HollowSpacing.md - reach),
+                if (showDownload)
+                  action(LucideIcons.download,
+                      'Download ${attachment.fileName}', onDownload)
+                else if (showBusy)
+                  Padding(
+                    padding: EdgeInsets.all(HollowSpacing.xs + reach),
+                    child: const HollowSpinner(),
+                  )
+                else if (onSave != null)
                   // A file that has landed sits encrypted in Hollow's own
                   // folder under another name, so without this the card that
                   // took the tap says nothing and the file looks lost (#206).
-                  const SizedBox(width: HollowSpacing.md),
                   HollowTooltip(
                     message: 'Save file',
-                    child: HollowPressable(
-                      onTap: onSave,
-                      semanticLabel: 'Save ${attachment.fileName}',
-                      borderRadius: BorderRadius.circular(hollow.radiusMd),
-                      padding: const EdgeInsets.all(HollowSpacing.xs),
-                      child: Icon(LucideIcons.fileDown,
-                          size: 18, color: hollow.textPrimary),
-                    ),
+                    child: action(LucideIcons.fileDown,
+                        'Save ${attachment.fileName}', onSave),
                   ),
-                ],
               ],
             ),
           ),
@@ -618,6 +625,24 @@ class FileAttachmentWidget extends ConsumerWidget {
       _ => LucideIcons.file,
     };
   }
+}
+
+/// The file action of a message's own menu: saves what can be saved, else
+/// fetches the bytes for the card to offer.
+///
+/// A vaulted video saves whether or not its preview picture is here; a row that
+/// only claims one (a DM has no vault) is asked for like any other file.
+Future<void> saveOrDownloadAttachment(
+    BuildContext context, WidgetRef ref, FileAttachment attachment,
+    {bool fromVault = false}) async {
+  final transfer = ref.read(fileTransferProvider)[attachment.fileId];
+  final here = attachment.diskPath != null || attachment.videoThumb != null;
+  if (here && transfer?.isDownloading != true) {
+    if (await saveAttachment(context, ref, attachment)) return;
+    if (!context.mounted) return;
+  }
+  return startManualAttachmentDownload(context, ref, attachment,
+      fromVault: fromVault);
 }
 
 /// Starts a manual download, from the card or from a message's own actions.
