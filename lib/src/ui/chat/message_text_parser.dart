@@ -1,5 +1,6 @@
 import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
+import 'package:hollow/src/core/mention_names.dart';
 import 'package:hollow/src/core/services/untrusted_link.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -53,25 +54,12 @@ class _Token {
 
 const _cacheMaxSize = 200;
 
-/// Keyed on the text plus the memberNames hash, so the same message in two
-/// servers with different member lists gets separate entries.
-final _tokenCache = <int, List<_Token>>{};
+/// Keyed on the text plus the member names, so the same message in two servers
+/// with different member lists gets separate entries.
+final _tokenCache = <(String, MemberNames?), List<_Token>>{};
 
-int _cacheKey(String text, Set<String>? memberNames) {
-  var h = text.hashCode;
-  if (memberNames != null && memberNames.isNotEmpty) {
-    // Sort-independent, so member order cannot change the key.
-    var mh = memberNames.length;
-    for (final n in memberNames) {
-      mh ^= n.hashCode;
-    }
-    h = h ^ (mh * 0x9e3779b9);
-  }
-  return h;
-}
-
-List<_Token> _cachedTokenize(String text, {Set<String>? memberNames}) {
-  final key = _cacheKey(text, memberNames);
+List<_Token> _cachedTokenize(String text, {MemberNames? memberNames}) {
+  final key = (text, memberNames);
   final existing = _tokenCache[key];
   if (existing != null) {
     _tokenCache.remove(key);
@@ -97,7 +85,7 @@ class _TokenMatch {
 List<_Token> _tokenize(
   String text, {
   int depth = 0,
-  Set<String>? memberNames,
+  MemberNames? memberNames,
 }) {
   if (depth > 10) {
     return [_Token(_TokenKind.plain, text)];
@@ -135,17 +123,17 @@ _TokenMatch? _matchTokenAt(
   String text,
   int i,
   int depth,
-  Set<String>? memberNames,
+  MemberNames? memberNames,
 ) {
   return _matchUrl(text, i) ??
       _matchCustomEmote(text, i) ??
       _matchAssetToken(text, i) ??
       _matchMention(text, i, memberNames) ??
-      _matchDoubleMarker(text, i, '**', _TokenKind.bold, depth) ??
-      _matchDoubleMarker(text, i, '~~', _TokenKind.strikethrough, depth) ??
+      _matchDoubleMarker(text, i, '**', _TokenKind.bold, depth, memberNames) ??
+      _matchDoubleMarker(text, i, '~~', _TokenKind.strikethrough, depth, memberNames) ??
       _matchSpoiler(text, i) ??
       _matchInlineCode(text, i) ??
-      _matchStarItalic(text, i, depth) ??
+      _matchStarItalic(text, i, depth, memberNames) ??
       _matchUnderscoreItalic(text, i, depth);
 }
 
@@ -275,33 +263,15 @@ bool _isHSpace(String c) => c == ' ' || c == '\t';
 
 final _leadingHSpaces = RegExp(r'^[ \t]+');
 
-_TokenMatch? _matchMention(String text, int i, Set<String>? memberNames) {
-  if (text[i] == '@') {
-    final rest = text.substring(i + 1);
-    final matched = _longestMentionName(rest, memberNames);
-    if (matched != null) {
-      return _TokenMatch(
-        _Token(_TokenKind.mention, matched),
-        i + 1 + matched.length,
-      );
-    }
-  }
-  return null;
-}
-
-String? _longestMentionName(String rest, Set<String>? memberNames) {
-  String? matched;
-  if (rest.startsWith('everyone')) {
-    matched = 'everyone';
-  } else if (memberNames != null) {
-    for (final name in memberNames) {
-      if (rest.startsWith(name) &&
-          (matched == null || name.length > matched.length)) {
-        matched = name;
-      }
-    }
-  }
-  return matched;
+_TokenMatch? _matchMention(String text, int i, MemberNames? memberNames) {
+  if (text[i] != '@') return null;
+  final end = text.startsWith('@everyone', i)
+      ? i + '@everyone'.length
+      : memberNames?.mentionEnd(text, i);
+  if (end == null) return null;
+  // The name as the sender wrote it, whatever its case.
+  return _TokenMatch(
+      _Token(_TokenKind.mention, text.substring(i + 1, end)), end);
 }
 
 /// Shared **bold** / ~~strikethrough~~ handling: a two-char [marker] pair whose
@@ -312,6 +282,7 @@ _TokenMatch? _matchDoubleMarker(
   String marker,
   _TokenKind kind,
   int depth,
+  MemberNames? memberNames,
 ) {
   if (i + 1 < text.length &&
       text[i] == marker[0] &&
@@ -323,7 +294,7 @@ _TokenMatch? _matchDoubleMarker(
         _Token(
           kind,
           inner,
-          _tokenize(inner, depth: depth + 1),
+          _tokenize(inner, depth: depth + 1, memberNames: memberNames),
         ),
         end + 2,
       );
@@ -358,7 +329,8 @@ _TokenMatch? _matchInlineCode(String text, int i) {
   return null;
 }
 
-_TokenMatch? _matchStarItalic(String text, int i, int depth) {
+_TokenMatch? _matchStarItalic(
+    String text, int i, int depth, MemberNames? memberNames) {
   if (text[i] == '*' && (i + 1 >= text.length || text[i + 1] != '*')) {
     final end = _findClosing(text, '*', i + 1);
     if (end != -1) {
@@ -367,7 +339,7 @@ _TokenMatch? _matchStarItalic(String text, int i, int depth) {
         _Token(
           _TokenKind.italic,
           inner,
-          _tokenize(inner, depth: depth + 1),
+          _tokenize(inner, depth: depth + 1, memberNames: memberNames),
         ),
         end + 1,
       );
@@ -376,7 +348,8 @@ _TokenMatch? _matchStarItalic(String text, int i, int depth) {
   return null;
 }
 
-// Word-boundary only, so snake_case words stay plain.
+// Word-boundary only, so snake_case words stay plain. No names inside: to the
+// mention rule the underscores are part of the word, so "_@Ann_" names nobody.
 _TokenMatch? _matchUnderscoreItalic(String text, int i, int depth) {
   if (text[i] == '_' &&
       (i + 1 >= text.length || text[i + 1] != '_') &&
@@ -568,7 +541,7 @@ class MessageText extends StatelessWidget {
   final String text;
   final TextStyle? baseStyle;
   final List<InlineSpan>? suffixSpans;
-  final Set<String>? memberNames;
+  final MemberNames? memberNames;
 
   /// Seams continued by the previous or next MESSAGE, so the block asset drops
   /// its padding and squares its corners on that side and a run of stickers
@@ -701,7 +674,7 @@ class MessageText extends StatelessWidget {
   ) {
     final before = raw.trimRight();
     if (before.isNotEmpty) {
-      final tokens = _cachedTokenize(before);
+      final tokens = _cachedTokenize(before, memberNames: memberNames);
       children.add(Text.rich(
         TextSpan(children: _tokensToSpans(tokens, style, hollow, scaler, _noTiling)),
       ));
@@ -737,7 +710,7 @@ class MessageText extends StatelessWidget {
   ) {
     final after = raw.trimLeft();
     if (after.isNotEmpty) {
-      final tokens = _cachedTokenize(after);
+      final tokens = _cachedTokenize(after, memberNames: memberNames);
       final spans = _tokensToSpans(tokens, style, hollow, scaler, _noTiling);
       if (suffixSpans != null) spans.addAll(suffixSpans);
       children.add(Text.rich(TextSpan(children: spans)));
@@ -752,7 +725,7 @@ Widget buildMessageText(
   BuildContext context, {
   TextStyle? baseStyle,
   List<InlineSpan>? suffixSpans,
-  Set<String>? memberNames,
+  MemberNames? memberNames,
   AssetTiling tiling = _noTiling,
 }) {
   return MessageText(text,

@@ -83,6 +83,9 @@ class _ExpressionPreviewAreaState extends State<ExpressionPreviewArea> {
 /// and on release it stays with "Send" and the cell's actions under it. A
 /// released hold never sends: the long press wins the gesture arena, so the
 /// cell's own tap is cancelled.
+///
+/// [ExpressionPreviewTarget.onTap] is for a page nothing is sent from, where a
+/// hold already moves the item: a tap opens the preview to stay.
 class ExpressionPreviewTarget extends StatefulWidget {
   final ExpressionPreviewData data;
 
@@ -96,6 +99,8 @@ class ExpressionPreviewTarget extends StatefulWidget {
   /// The cell's own actions; [globalPosition] anchors any submenu.
   final List<GifMenuItem> Function(Offset globalPosition)? actions;
 
+  final bool _opensOnTap;
+
   final Widget child;
 
   const ExpressionPreviewTarget({
@@ -105,7 +110,16 @@ class ExpressionPreviewTarget extends StatefulWidget {
     required this.child,
     this.sendLabel = 'Send',
     this.actions,
-  });
+  }) : _opensOnTap = false;
+
+  const ExpressionPreviewTarget.onTap({
+    super.key,
+    required this.data,
+    required this.child,
+  })  : onSend = null,
+        sendLabel = '',
+        actions = null,
+        _opensOnTap = true;
 
   @override
   State<ExpressionPreviewTarget> createState() =>
@@ -225,6 +239,16 @@ class _ExpressionPreviewTargetState extends State<ExpressionPreviewTarget> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget._opensOnTap) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _keep(Offset.zero),
+          child: widget.child,
+        ),
+      );
+    }
     return GestureDetector(
       onSecondaryTapUp: (d) => _menu(d.globalPosition),
       onLongPressStart: (_) => _peek(),
@@ -519,55 +543,61 @@ class _PreviewCard extends StatelessWidget {
           border: Border.all(color: hollow.border),
           boxShadow: HollowShadows.float,
         ),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(HollowSpacing.lg,
-                    HollowSpacing.lg, HollowSpacing.lg, HollowSpacing.sm),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints.loose(const Size.square(
-                        kExpressionPreviewMedia)),
-                    child: Builder(builder: data.media),
-                  ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(
-                    left: HollowSpacing.lg,
-                    right: HollowSpacing.lg,
-                    bottom: HollowSpacing.md),
-                child: Text(
-                  data.label,
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: HollowTypography.bodySmall
-                      .copyWith(color: hollow.textSecondary),
-                ),
-              ),
-              if (items.isNotEmpty) ...[
-                const HollowDivider(),
+        // It scrolls only on a very short window, and a reserved scrollbar
+        // gutter would push the picture off the card's centre.
+        child: ScrollConfiguration(
+          behavior:
+              ScrollConfiguration.of(context).copyWith(scrollbars: false),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
                 Padding(
-                  padding: const EdgeInsets.all(HollowSpacing.xs),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      for (final item in items)
-                        GifMenuRow(
-                          item: item,
-                          touch: _touch,
-                          onTap: () => onAction(item),
-                        ),
-                    ],
+                  padding: const EdgeInsets.fromLTRB(HollowSpacing.lg,
+                      HollowSpacing.lg, HollowSpacing.lg, HollowSpacing.sm),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints.loose(const Size.square(
+                          kExpressionPreviewMedia)),
+                      child: Builder(builder: data.media),
+                    ),
                   ),
                 ),
+                Padding(
+                  padding: const EdgeInsets.only(
+                      left: HollowSpacing.lg,
+                      right: HollowSpacing.lg,
+                      bottom: HollowSpacing.md),
+                  child: Text(
+                    data.label,
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: HollowTypography.bodySmall
+                        .copyWith(color: hollow.textSecondary),
+                  ),
+                ),
+                if (items.isNotEmpty) ...[
+                  const HollowDivider(),
+                  Padding(
+                    padding: const EdgeInsets.all(HollowSpacing.xs),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final item in items)
+                          GifMenuRow(
+                            item: item,
+                            touch: _touch,
+                            onTap: () => onAction(item),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),

@@ -121,6 +121,7 @@ class UnreadNotifier extends Notifier<UnreadState> {
     final channelSeen = <String, String>{};
     final dmSeen = <String, String>{};
     final channelCounts = <String, int>{};
+    final channelMentions = <String, int>{};
     final dmCounts = <String, int>{};
     final notifSettings = ref.read(notificationSettingsProvider.notifier);
 
@@ -153,6 +154,9 @@ class UnreadNotifier extends Notifier<UnreadState> {
               ? result.mentions
               : result.total;
           if (count > 0) channelCounts['$serverId:$cid'] = count;
+          if (result.mentions > 0) {
+            channelMentions['$serverId:$cid'] = result.mentions;
+          }
         });
       } catch (_) {}
     }
@@ -180,6 +184,7 @@ class UnreadNotifier extends Notifier<UnreadState> {
       dmLastSeen: dmSeen,
       channelUnreadCounts: channelCounts,
       dmUnreadCounts: dmCounts,
+      channelMentionCounts: channelMentions,
     );
   }
 

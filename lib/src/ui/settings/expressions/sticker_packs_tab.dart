@@ -10,6 +10,7 @@ import '../../../theme/hollow_spacing.dart';
 import '../../../theme/hollow_theme.dart';
 import '../../../theme/hollow_typography.dart';
 import '../../chat/emote_image.dart';
+import '../../chat/expression_preview.dart';
 import '../../chat/sticker_pack_actions.dart';
 import '../../chat/sticker_picker.dart' show uploadStickerTo;
 import '../../components/hollow_button.dart';
@@ -877,9 +878,10 @@ class _StickerPackDetailState extends ConsumerState<StickerPackDetail> {
     final note = touch
         ? (widget.arranging
             ? 'Drag to change the order. Tap Done when it looks right.'
-            : 'Hold a sticker to move or remove it.$picture')
-        : 'Drag to change the order, or right-click a sticker to move or '
-            'remove it.$picture';
+            : 'Tap a sticker to see it larger, or hold it to move or remove '
+                'it.$picture')
+        : 'Click a sticker to see it larger, or drag it to change the order. '
+            'Right-click to move or remove it.$picture';
 
     return SettingsPage(
       children: [
@@ -947,7 +949,8 @@ class _StickerPackDetailState extends ConsumerState<StickerPackDetail> {
 }
 
 /// One sticker in a pack's grid: the pack's picture marked with a star, a
-/// check while selected, a grip while arranging.
+/// check while selected, a grip while arranging. A tap shows it larger, or
+/// does [onTap] while there is one.
 class _StickerTile extends StatelessWidget {
   final stickers_api.PersonalSticker sticker;
   final double side;
@@ -1022,6 +1025,22 @@ class _StickerTile extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         child: tile,
       );
+    } else {
+      final previewWidth = aspect >= 1
+          ? kExpressionPreviewMedia
+          : kExpressionPreviewMedia * aspect;
+      tile = ExpressionPreviewTarget.onTap(
+        data: ExpressionPreviewData(
+          label: label,
+          media: (_) => ChatAssetImage(
+              kind: 's',
+              hash: sticker.hash,
+              aspect: aspect,
+              width: previewWidth,
+              height: previewWidth / aspect),
+        ),
+        child: tile,
+      );
     }
     final menu = onMenu;
     if (menu != null) {
@@ -1036,7 +1055,8 @@ class _StickerTile extends StatelessWidget {
       container: true,
       label: cover ? '$label, the pack picture' : label,
       selected: selected,
-      button: tap != null,
+      button: true,
+      onTapHint: tap == null ? 'show it larger' : null,
       child: tile,
     );
   }

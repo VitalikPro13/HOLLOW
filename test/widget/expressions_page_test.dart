@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart' show PointerDeviceKind, kSecondaryMouseButton;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/emote_provider.dart';
@@ -18,9 +19,14 @@ import 'package:hollow/src/rust/api/own_gifs.dart';
 import 'package:hollow/src/rust/api/stickers.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
+import 'package:hollow/src/ui/chat/emote_image.dart' show ChatAssetImage;
+import 'package:hollow/src/ui/chat/expression_preview.dart'
+    show kExpressionPreviewMedia;
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
+import 'package:hollow/src/ui/components/hollow_scroll_behavior.dart';
 import 'package:hollow/src/ui/mobile/mobile_nav_bar.dart';
 import 'package:hollow/src/ui/settings/pages/expressions_page.dart';
+import 'package:hollow/src/ui/settings/expressions/sticker_packs_tab.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 
 import '../helpers/fake_vault_api.dart';
@@ -71,6 +77,7 @@ Future<ProviderContainer> _pumpDesktop(WidgetTester tester,
     container: container,
     child: MaterialApp(
       theme: HollowThemeData.dark(),
+      scrollBehavior: const HollowScrollBehavior(),
       home: const Scaffold(
         body: SingleChildScrollView(
           padding: EdgeInsets.all(32),
@@ -169,6 +176,65 @@ void main() {
       await tester.tap(find.text('Sticker packs'));
       await tester.pumpAndSettle();
       expect(find.text('Add pack from file'), findsOneWidget);
+    });
+
+    testWidgets('a click shows a sticker larger, a drag still reorders (#204)',
+        (tester) async {
+      await _pumpDesktop(tester);
+      await tester.tap(find.text('autumn'));
+      await tester.pumpAndSettle();
+      await tester.tap(_tile('sticker 3'));
+      await tester.pumpAndSettle();
+      final card = find.bySemanticsLabel(RegExp('^Preview of sticker 3'));
+      expect(card, findsOneWidget);
+      expect(
+          tester
+              .widgetList<ChatAssetImage>(find.descendant(
+                  of: card, matching: find.byType(ChatAssetImage)))
+              .single
+              .width,
+          kExpressionPreviewMedia);
+      expect(
+          tester
+              .getCenter(find.descendant(
+                  of: card, matching: find.byType(ChatAssetImage)))
+              .dx,
+          tester.getCenter(card).dx,
+          reason: 'no scrollbar gutter pushes the picture off centre');
+      expect(find.text('Send'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(card, findsNothing);
+
+      await tester.timedDragFrom(
+          tester.getCenter(_tile('sticker 4')),
+          tester.getCenter(_tile('sticker 2')) -
+              tester.getCenter(_tile('sticker 4')),
+          const Duration(milliseconds: 400),
+          pointer: 7);
+      await tester.pumpAndSettle();
+      expect(api.stickers.where((s) => s.pack == 'autumn').first.hash, _h(4));
+      expect(find.bySemanticsLabel(RegExp('^Preview of')), findsNothing);
+
+      // While selecting, a click picks.
+      await tester.tap(find.text('Select'));
+      await tester.pumpAndSettle();
+      await tester.tap(_tile('sticker 3'));
+      await tester.pumpAndSettle();
+      expect(find.text('1 selected'), findsOneWidget);
+      expect(find.bySemanticsLabel(RegExp('^Preview of')), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('leaving the pack takes the larger sticker with it',
+        (tester) async {
+      await _pumpDesktop(tester);
+      await tester.tap(find.text('autumn'));
+      await tester.pumpAndSettle();
+      await tester.tap(_tile('sticker 3'));
+      await tester.pumpAndSettle();
+      tester.widget<StickerPackDetail>(find.byType(StickerPackDetail)).onBack();
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel(RegExp('^Preview of')), findsNothing);
     });
 
     testWidgets('Make it the pack picture moves a sticker first',
@@ -419,6 +485,14 @@ void main() {
       expect(find.text('Arrange'), findsOneWidget);
       expect(_iconButton('More pack actions'), findsOneWidget);
 
+      await tester.tap(_tile('sticker 3'));
+      await tester.pumpAndSettle();
+      final larger = find.bySemanticsLabel(RegExp('^Preview of sticker 3'));
+      expect(larger, findsOneWidget);
+      await tester.tapAt(const Offset(200, 600));
+      await tester.pumpAndSettle();
+      expect(larger, findsNothing);
+
       await tester.longPress(_tile('sticker 3'));
       await tester.pumpAndSettle();
       for (final row in [
@@ -437,6 +511,11 @@ void main() {
       expect(find.text('Done'), findsOneWidget);
       expect(find.text('Upload'), findsNothing, reason: 'Arrange shows only the grid');
       expect(find.textContaining('Tap Done when it looks right'), findsOneWidget);
+      await tester.tap(_tile('sticker 3'));
+      await tester.pumpAndSettle();
+      expect(larger, findsOneWidget, reason: 'close ups while arranging too');
+      await tester.tapAt(const Offset(200, 600));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Done'));
       await tester.pumpAndSettle();
       expect(find.text('Upload'), findsOneWidget);

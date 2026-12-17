@@ -636,7 +636,7 @@ All default to empty `const {}`. The `copyWith` method supports all seven fields
 
 ### Notification-Aware Unread Counting
 
-`loadAll()` and `recomputeServerUnread()` respect notification levels via ONE `countUnreadChannelsWithMentions()` Rust FFI call per server. For "Mentions Only" channels, only posts that mention us count as unread, by the one rule of `node/mentions.rs` (wiki `push_notifications`): "@Alex Smith" is not Alex, and a reply counts only when it answers OUR post. For "Nothing" channels, unread is always 0. The function takes `max(dbCount, existingInMemoryCount)` to preserve hint-based increments.
+`loadAll()` and `recomputeServerUnread()` respect notification levels via ONE `countUnreadChannelsWithMentions()` Rust FFI call per server. For "Mentions Only" channels, only posts that mention us count as unread, by the one rule of `node/mentions.rs` (wiki `push_notifications`): "@Alex Smith" is not Alex, and a reply counts only when it answers OUR post. For "Nothing" channels, unread is always 0. `recomputeServerUnread()` takes `max(dbCount, existingInMemoryCount)` to preserve hint-based increments. `loadAll()` fills both the unread and the mention counts, so the "@" badge and Home's Mentions survive a restart (until 0.15.2 it dropped the mention counts); the row in Home then says "Mentioned you", since the words themselves (`mentionPreviewProvider`) live in memory only.
 
 `onChannelMessage()` accepts `{bool isMention = false}` to track mentions separately. `markChannelSeen()` clears both unread and mention counts.
 

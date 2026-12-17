@@ -37,10 +37,11 @@ class PostMentionsNotifier
         if (!mapEquals(prev, next)) _judgeAgain();
       });
     }
-    ref.listen(
-        profileProvider.select(
-            (p) => p[ref.read(identityProvider).peerId ?? '']?.displayName),
-        (_, _) => _judgeAgain());
+    // Not a `select`: Riverpod allows no ref.read inside a selector.
+    ref.listen(profileProvider, (prev, next) {
+      final me = ref.read(identityProvider).peerId ?? '';
+      if (prev?[me]?.displayName != next[me]?.displayName) _judgeAgain();
+    });
     return const {};
   }
 

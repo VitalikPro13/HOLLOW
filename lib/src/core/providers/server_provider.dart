@@ -1,7 +1,9 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/core/mention_names.dart';
 import 'package:hollow/src/core/models/server_info.dart';
+import 'package:hollow/src/core/peer_id_label.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
@@ -449,34 +451,22 @@ extension ServerNameRef on WidgetRef {
   }
 }
 
-/// Memoized set of display names for all members in a server, used by
-/// MessageText for @mention highlighting. Computed once per server.
+/// Every name a server's members go by for everyone, as `names_of` in
+/// `node/mentions.rs` lists them, for the "@name" tags in messages. Our local
+/// nicknames stay out: nobody else writes them, and nobody is notified by one.
 final serverMemberNamesProvider =
-    Provider.family<Set<String>?, String>((ref, serverId) {
+    Provider.family<MemberNames?, String>((ref, serverId) {
   final membersAsync = ref.watch(serverMembersProvider(serverId));
   final profiles = ref.watch(profileProvider);
-  final nicknames = ref.watch(serverNicknamesProvider(serverId));
   return membersAsync.whenOrNull(
-    data: (members) {
-      final names = <String>{};
-      for (final m in members) {
-        final displayName = serverDisplayNameFor(
-          profiles,
-          m.peerId,
-          nickname: nicknames[m.peerId] ?? '',
-        );
-        names.add(displayName);
-        // What our composer writes for them, the short id of someone nameless too.
-        names.add(publicNameForPeer(profiles[m.peerId], m.peerId,
-            nickname: nicknames[m.peerId] ?? ''));
-        if (m.nickname.isNotEmpty) names.add(m.nickname);
-        final profile = profiles[m.peerId];
-        if (profile != null && profile.displayName.isNotEmpty) {
-          names.add(profile.displayName);
-        }
-      }
-      return names;
-    },
+    data: (members) => MemberNames([
+      for (final m in members) ...[
+        ?profiles[m.peerId]?.displayName,
+        m.nickname,
+        m.displayName,
+        shortPeerLabel(m.peerId),
+      ],
+    ]),
   );
 });
 
