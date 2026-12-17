@@ -7432,6 +7432,15 @@ int main(int argc, char** argv) {
         if (failures) printf("%d FAILED\n", failures);
         return failures ? 1 : 0;
     }
+    // =push_fetch: what a push fetch ends, alone (the mutation pass).
+    if (only && std::string(only) == "push_fetch") {
+        const int lfd = hold_push_port();
+        if (lfd >= 0) pace_fetch_reads(lfd);
+        if (lfd >= 0) close(lfd);
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
     // =push: the push pacing cases, which sit out real gaps, against a relay of their own.
     if (only && std::string(only) == "push") {
         test_push_debounce_holds();

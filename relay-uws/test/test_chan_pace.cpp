@@ -184,6 +184,85 @@ static void test_login_that_dies() {
     check("and its servers keep their pace", posted(p, "b", post("c", "y3"), t0 + seconds(20)).empty());
 }
 
+static void test_fetch_reads_a_hold() {
+    printf("a fetch the phone proved it read ends the pushes held for nothing else\n");
+    const auto t0 = Clock::now();
+    // Two quick posts, stamps 1 and 2: the first pushes, its fetch is sent both.
+    auto two_posts = [&](chan_pace::Pace& p) {
+        p.ask("phone", "srv", post("c", "alice"), 1, t0, 1);
+        p.due("phone", t0, send_all);
+        p.ask("phone", "srv", post("c", "bob"), 1, t0 + seconds(1), 2);
+    };
+    {
+        chan_pace::Pace p;
+        two_posts(p);
+        p.fetching("phone", {1, 2}, t0 + seconds(30));
+        p.fetched("phone", {1, 2}, true);
+        check("nothing is pushed for what it read", !p.holding("phone", "srv") && p.due_all(t0 + seconds(700), send_all).empty());
+        p.ask("phone", "srv", post("c", "carol"), 1, t0 + seconds(60), 3);
+        check("a later post is held to the same gap: a fetch is not the app opening",
+              p.due_all(t0 + seconds(119), send_all).empty() && p.due_all(t0 + seconds(120), send_all).size() == 1);
+        p.ask("phone", "srv", post("c", "dan"), 1, t0 + seconds(240), 4);
+        check("(the third)", p.due_all(t0 + seconds(240), send_all).size() == 1);
+        p.ask("phone", "srv", post("c", "dan"), 1, t0 + seconds(241), 5);
+        check("and the count of early pushes stays: the fourth waits ten minutes",
+              p.due_all(t0 + seconds(839), send_all).empty() && p.due_all(t0 + seconds(840), send_all).size() == 1);
+    }
+    {
+        chan_pace::Pace p;
+        two_posts(p);
+        p.fetching("phone", {1, 2}, t0 + seconds(130));
+        check("no push while the fetch reads", p.due_all(t0 + seconds(120), send_all).empty());
+        p.fetched("phone", {1, 2}, false);
+        check("a fetch that died proves nothing: the push goes", p.due_all(t0 + seconds(121), send_all).size() == 1);
+    }
+    {
+        chan_pace::Pace p;
+        two_posts(p);
+        p.fetching("phone", {1, 2}, t0 + seconds(130));
+        check("a fetch that hangs holds it no longer than its time",
+              p.due_all(t0 + seconds(129), send_all).empty() && p.due_all(t0 + seconds(130), send_all).size() == 1);
+    }
+    {
+        chan_pace::Pace p;
+        two_posts(p);
+        p.ask("phone", "srv", post("c", "carol"), 1, t0 + seconds(5), 3);
+        p.fetched("phone", {1, 2}, true);
+        auto w = p.due_all(t0 + seconds(120), send_all);
+        check("a post deposited after the drain is pushed", w.size() == 1 && w[0].post.sender == "carol");
+        p.ask("phone", "srv", post("c", "dan"), 1, t0 + seconds(121), 4);
+        p.fetched("phone", {4}, true);
+        check("and the next hold remembers only its own posts", !p.holding("phone", "srv"));
+    }
+    {
+        chan_pace::Pace p;
+        two_posts(p);
+        p.fetched("phone", {1, 9}, true);
+        p.fetched("tablet", {1, 2}, true);
+        check("a fetch of another room or device ends nothing", p.holding("phone", "srv"));
+        p.missed("phone", "srv");
+        p.missed("phone", "other");
+        p.fetched("phone", {1, 2}, true);
+        check("a post that met a fetch on its way out keeps the push", p.holding("phone", "srv"));
+        chan_pace::Pace q;
+        two_posts(q);
+        q.ask("phone", "srv", post("c", "carol"), 1, t0 + seconds(2));
+        q.fetched("phone", {0, 1, 2}, true);
+        check("so does a post with no copy here", q.holding("phone", "srv"));
+    }
+    {
+        chan_pace::Pace p;
+        two_posts(p);
+        p.ask("phone", "other", post("c", "eve"), 2, t0 + seconds(1), 7);
+        p.fetching("phone", {1, 2}, t0 + seconds(300));
+        auto w = p.due_all(t0 + seconds(120), send_all);
+        check("the fetch holds back only what it reads", w.size() == 1 && w[0].server == "other" && p.holding("phone", "srv"));
+        p.fetched("phone", {1, 2}, true);
+        p.forget("phone");
+        check("(the ledger is empty with the table)", p.bytes() == 0);
+    }
+}
+
 static void test_stop() {
     printf("a stopping relay sends every held push, gaps aside\n");
     chan_pace::Pace p;
@@ -220,6 +299,8 @@ static void test_bounds() {
     posted(q, "real", post("c", "f"), t0, 100);
     posted(q, "real", post("c", "f2"), t0 + seconds(1), 100);
     const std::string pad(80, 'x');
+    q.ask("dev-first", "fake", post("c", "s"), 7, t0);
+    q.ask("phone", "real", post("c", "s"), 7, t0 + seconds(2));  // the flooder posts there too
     for (int d = 0; d < 1000; d++) {
         const std::string dev = "dev-" + std::to_string(d) + pad;
         for (int s = 0; s < 120; s++) q.ask(dev, "fake-" + std::to_string(s) + pad, post("c", pad), 7, t0);
@@ -235,6 +316,22 @@ static void test_bounds() {
     r.ask("phone", "real", post("c", "s"), 7, t0);
     for (int i = 200; i < 1000; i++) r.ask("phone", "fake-" + std::to_string(i), post("c", "s"), 7, t0);
     check("posting in a real server never drags it into the flood's share", r.holding("phone", "real"));
+
+    // A member whose address holds nothing yet takes the real server's charge by posting
+    // there first, and only then makes his rooms.
+    chan_pace::Pace m;
+    m.ask("phone", "busy", post("c", "f"), 100, t0);
+    m.ask("phone", "real", post("c", "f"), 100, t0);
+    m.ask("phone", "real", post("c", "s"), 7, t0);
+    for (int i = 0; i < 600; i++) m.ask("phone", "fake-" + std::to_string(i), post("c", "s"), 7, t0 + seconds(1));
+    check("nor does posting there before the flood", m.holding("phone", "real") && m.servers("phone") == chan_pace::MAX_SERVERS_PER_TARGET);
+    chan_pace::Pace b;
+    for (int i = 0; i < 600; i++) {
+        b.ask("phone", "both-" + std::to_string(i), post("c", "s"), 7, t0);
+        b.ask("phone", "both-" + std::to_string(i), post("c", "s"), 8, t0);
+    }
+    check("a set full of rooms two addresses wrote in still sheds its oldest",
+          b.servers("phone") == chan_pace::MAX_SERVERS_PER_TARGET && b.known("phone", "both-599") && !b.known("phone", "both-0"));
 }
 
 // What the table takes from the heap, filled to its budget with `per` servers a device.
@@ -247,7 +344,7 @@ static double heap_per_budget(int per, bool many_shares) {
     for (int d = 0; p.bytes() + 4096 < chan_pace::MAX_BYTES; d++) {
         const std::string dev = std::to_string(100000 + d) + pad;
         for (int s = 0; s < per; s++) {
-            p.ask(dev, std::to_string(100 + s) + room, post(std::string(36, 'c'), std::string(52, 's')), many_shares ? ++share : 1, t0);
+            p.ask(dev, std::to_string(100 + s) + room, post(std::string(36, 'c'), std::string(52, 's')), many_shares ? ++share : 1, t0, 1 + s);
         }
     }
     return static_cast<double>(heap_count::live - before) / chan_pace::MAX_BYTES;
@@ -430,7 +527,12 @@ static void test_random_operations() {
         for (int i = 0; i < 5000; i++) {
             const std::string dev = "t" + std::to_string(r() % 6), srv = "s" + std::to_string(r() % 600);
             t += milliseconds(r() % 60000);
-            switch (r() % 24) {
+            std::vector<uint64_t> read;
+            for (uint64_t s = r() % 40; s < 400; s += 1 + r() % 4) read.push_back(s);
+            switch (r() % 27) {
+                case 24: p.fetching(dev, read, t + seconds(30)); break;
+                case 25: p.fetched(dev, read, r() % 2); break;
+                case 26: p.missed(dev, srv); break;
                 case 0: p.reset(dev, srv); break;
                 case 1: p.drop_held(dev); break;
                 case 2: p.due_all(t, judge); break;
@@ -438,7 +540,7 @@ static void test_random_operations() {
                 case 4: if (r() % 50 == 0) p.forget(dev); break;
                 case 5: p.forget_servers([&](const std::string& s) { return s == srv; }); break;
                 default:
-                    p.ask(dev, srv, post("c" + std::to_string(r() % 1000), "x", r() % 4 == 0), r() % 9, t);
+                    p.ask(dev, srv, post("c" + std::to_string(r() % 1000), "x", r() % 4 == 0), r() % 9, t, r() % 400);
                     if (r() % 2) p.due(dev, t, judge);
             }
             capped = capped && p.servers(dev) <= chan_pace::MAX_SERVERS_PER_TARGET;
@@ -473,6 +575,7 @@ int main() {
     test_reset_on_rejoin();
     test_verdicts();
     test_login_that_dies();
+    test_fetch_reads_a_hold();
     test_stop();
     test_bounds();
     test_budget_is_honest();

@@ -123,6 +123,9 @@ static constexpr size_t MAX_PUSH_TOKEN_BYTES = 4096;
 static constexpr size_t MAX_PUSH_CHANNEL_BYTES = 1024;
 // How long after its login a device counts as having joined its rooms and read what waited.
 static constexpr std::chrono::seconds ONLINE_SETTLED{60};
+// How long a wake waits for the push fetch that may be reading its messages already. A
+// fetch ends in seconds; one that hangs costs the wake no more than this.
+static constexpr std::chrono::seconds FETCH_READ_WAIT{30};
 // Topic subscriptions per socket, in rooms and in topics. A set past either is
 // dropped, which leaves that room unfiltered: more frames, never fewer.
 static constexpr size_t MAX_SUBSCRIPTION_ROOMS = 1024;
@@ -199,6 +202,16 @@ struct PerSocketData {
     // belongs to the device's full socket, whose auth resets it, and a fetch slot
     // it forgot would outlive the fetch socket.
     std::unordered_set<std::string> fetch_rooms;
+    // What a fetch socket was sent of its device's buffered copies, a ping behind each
+    // batch: the copies' stamps, and whether the pong came back, which it does only once the
+    // phone has read everything before it.
+    struct FetchRead {
+        std::string ping;
+        std::vector<uint64_t> stamps;
+        bool answered = false;
+    };
+    static constexpr size_t MAX_FETCH_READS = 64;
+    std::vector<FetchRead> fetch_reads;
     // The rooms a fetch socket read its device's grace ring DMs for, kept past a leave.
     session::FetchReads grace_reads;
     // Set when a NEWER socket for the same peer_id authenticates and takes over

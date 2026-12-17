@@ -31,6 +31,7 @@
 
 #include "fair_share.h"
 #include "turns.h"
+#include "unread.h"
 
 namespace chan_pace {
 
@@ -49,7 +50,7 @@ inline constexpr std::chrono::hours IDLE{24};
 inline constexpr size_t MAX_SERVERS_PER_TARGET = 256;
 inline constexpr size_t MAX_BYTES = size_t{64} << 20;
 // What a (device, server) holds beside its strings, measured on the heap of 64-bit glibc.
-inline constexpr size_t ENTRY_OVERHEAD = 1024;
+inline constexpr size_t ENTRY_OVERHEAD = 1152;
 
 struct Post {
     std::string channel;
@@ -73,9 +74,10 @@ enum class Verdict { Send, Skip, Drop, Hold };
 class Pace {
 public:
     // A post in `server` asks to push `target`, charged to the writer's `share`. The
-    // caller checked the token and the device's settings.
+    // caller checked the token and the device's settings. `stamp` is the post's buffered
+    // copy (unread.h), 0 for none.
     void ask(const std::string& target, const std::string& server, Post post, uint64_t share,
-             Clock::time_point now) {
+             Clock::time_point now, uint64_t stamp = 0) {
         const std::string k = key(target, server);
         Target& t = targets_[target];
         auto sit = t.servers.find(server);
@@ -97,6 +99,8 @@ public:
             s.held = std::move(post);
         }
         s.writers.add(share, t.turns);
+        s.unread.add(stamp);
+        s.fetched_by = {};
         ledger_.put(k, s.share, weight(target, server, s));
         waiting_.insert(target);
         while (ledger_.total() > MAX_BYTES) {
@@ -127,6 +131,48 @@ public:
             w = (it == targets_.end() || it->second.holding == 0) ? waiting_.erase(w) : std::next(w);
         }
         return out;
+    }
+
+    // A post in `server` met a socket of `target` that may never read it (a push fetch on
+    // its way out): a push held there stays held, whatever a fetch proves.
+    void missed(const std::string& target, const std::string& server) {
+        auto it = targets_.find(target);
+        if (it == targets_.end()) return;
+        auto sit = it->second.servers.find(server);
+        if (sit == it->second.servers.end() || !sit->second.holding) return;
+        sit->second.unread.add(0);
+        sit->second.fetched_by = {};
+    }
+
+    // A push fetch of `target` was sent the copies `read` (sorted): a push held for nothing
+    // else waits until `until` for the fetch to end.
+    void fetching(const std::string& target, const std::vector<uint64_t>& read, Clock::time_point until) {
+        auto it = targets_.find(target);
+        if (it == targets_.end()) return;
+        for (auto& [server, s] : it->second.servers) {
+            if (s.holding && s.unread.within(read)) s.fetched_by = until;
+        }
+    }
+
+    // That fetch is over. `proved` = the phone read it all: a push held for nothing else
+    // ends. The server keeps its pace, since a fetch is not the app opening.
+    void fetched(const std::string& target, const std::vector<uint64_t>& read, bool proved) {
+        auto it = targets_.find(target);
+        if (it == targets_.end()) return;
+        Target& t = it->second;
+        for (auto& [server, s] : t.servers) {
+            if (!s.holding) continue;
+            s.fetched_by = {};
+            if (proved && s.unread.take(read)) {
+                release(s);
+                t.holding--;
+            }
+            ledger_.reweigh(key(target, server), weight(target, server, s));
+        }
+        if (t.holding == 0) {
+            t.turns.clear();
+            waiting_.erase(target);
+        }
     }
 
     // Every held push, gaps aside: a relay stopping hands them all out, since no snapshot
@@ -233,6 +279,9 @@ private:
     class Writers {
     public:
         size_t size() const { return shares_.size(); }
+        bool beside(uint64_t share) const {
+            return std::any_of(shares_.begin(), shares_.end(), [&](uint64_t s) { return s != share; });
+        }
         void clear() { std::vector<uint64_t>().swap(shares_); }
         void add(uint64_t share, const TargetTurns& turns) {
             if (std::find(shares_.begin(), shares_.end(), share) != shares_.end()) return;
@@ -269,6 +318,8 @@ private:
         Post held;
         Clock::time_point held_at{};
         Writers writers;     // of the push it holds
+        Unread unread;       // the copies behind it
+        Clock::time_point fetched_by{};  // until then a fetch may be reading them
         uint64_t share = 0;  // what it is charged to
         uint64_t used = 0;   // when it was last written, in ask order
     };
@@ -292,7 +343,7 @@ private:
     // The ids once per table that names them.
     static size_t weight(const std::string& target, const std::string& server, const Server& s) {
         size_t w = 3 * target.size() + 2 * server.size() + ENTRY_OVERHEAD;
-        if (s.holding) w += s.held.channel.size() + s.held.sender.size() + s.writers.size() * sizeof(uint64_t);
+        if (s.holding) w += s.held.channel.size() + s.held.sender.size() + s.writers.size() * sizeof(uint64_t) + s.unread.weight();
         return w;
     }
 
@@ -313,7 +364,7 @@ private:
             Clock::time_point best_turn{};
             for (auto sit = t.servers.begin(); sit != t.servers.end(); ++sit) {
                 const Server& s = sit->second;
-                if (!s.holding) continue;
+                if (!s.holding || s.fetched_by > now) continue;
                 const auto ready = ready_at(s);
                 if (ready > now) continue;
                 auto turn = s.writers.turn(t.turns, ready);
@@ -353,6 +404,8 @@ private:
         s.holding = false;
         s.held = Post{};
         s.writers.clear();
+        s.unread.clear();
+        s.fetched_by = {};
     }
 
     static void settle_turns(Target& t) {
@@ -375,7 +428,9 @@ private:
     }
 
     // A full set gives up the least recently written server of the share holding the
-    // most of it (a tie goes to the higher share id, which the hourly key makes arbitrary).
+    // most of it (a tie goes to the higher share id, which the hourly key makes arbitrary),
+    // one whose held push others wrote behind too only when the share has no other: a
+    // member charged with a real server's push would shed it with a crowd of his own rooms.
     void shed_one(const std::string& target, Target& t) {
         // Every post to a full set from a server it does not hold comes here: no key is
         // built and no ledger asked inside these loops.
@@ -390,9 +445,15 @@ private:
             }
         }
         auto victim = t.servers.end();
+        bool victim_shared = false;
         for (auto sit = t.servers.begin(); sit != t.servers.end(); ++sit) {
-            if (sit->second.share != heaviest) continue;
-            if (victim == t.servers.end() || sit->second.used < victim->second.used) victim = sit;
+            const Server& s = sit->second;
+            if (s.share != heaviest) continue;
+            const bool shared = s.holding && s.writers.beside(heaviest);
+            if (victim == t.servers.end() || (shared != victim_shared ? victim_shared : s.used < victim->second.used)) {
+                victim = sit;
+                victim_shared = shared;
+            }
         }
         if (victim == t.servers.end()) return;
         ledger_.remove(key(target, victim->first));
