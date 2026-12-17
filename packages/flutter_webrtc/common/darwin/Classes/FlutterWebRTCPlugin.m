@@ -1845,6 +1845,35 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
            thresholdDb:thresholdDb != nil ? [thresholdDb floatValue] : -50.0f];
     }
     result(nil);
+  } else if ([@"hollowRenderVoiceWav" isEqualToString:call.method]) {
+    // Hollow fork (issue #40): the mic test's offline render through the
+    // chain calls run. Same arguments, errors and result as the C++ plugin.
+    NSDictionary* argsMap = call.arguments;
+    NSString* inPath = HollowStringArg(argsMap[@"inPath"]);
+    NSString* outPath = HollowStringArg(argsMap[@"outPath"]);
+    if (inPath.length == 0 || outPath.length == 0) {
+      result([FlutterError errorWithCode:@"Bad Arguments"
+                                 message:@"hollowRenderVoiceWav() paths missing"
+                                 details:nil]);
+      return;
+    }
+    NSString* json = HollowStringArg(argsMap[@"json"]);
+    NSNumber* inputGate = argsMap[@"inputGate"];
+    NSNumber* inputGateDb = argsMap[@"inputGateDb"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSString* why = [CaptureGainProcessor
+          renderVoiceWav:inPath
+                      to:outPath
+                settings:json
+               inputGate:[inputGate boolValue]
+             thresholdDb:inputGateDb != nil ? [inputGateDb floatValue] : -50.0f];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(why == nil ? @YES
+                          : [FlutterError errorWithCode:@"RENDER_FAILED"
+                                                message:why
+                                                details:nil]);
+      });
+    });
   } else if ([@"setCaptureMuted" isEqualToString:call.method]) {
     // Hollow fork: mic mute state for the capture processor: the chain's
     // leveler must not adapt to non-call audio while muted.

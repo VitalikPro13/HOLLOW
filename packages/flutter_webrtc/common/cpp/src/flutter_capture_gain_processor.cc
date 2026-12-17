@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+
+#include "hollow_voice_wav.h"
 
 #ifdef _WIN32
 // For MultiByteToWideChar in the record-tap's UTF-8 path handling.
@@ -395,25 +398,6 @@ FILE* OpenWriteBinary(const std::string& path) {
 #endif
 }
 
-// 44-byte canonical PCM header, mono 16-bit; sizes patched at stop.
-void WriteWavHeader(FILE* f, int rate, uint32_t data_bytes) {
-  auto w32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
-  auto w16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f); };
-  std::fwrite("RIFF", 1, 4, f);
-  w32(36 + data_bytes);
-  std::fwrite("WAVE", 1, 4, f);
-  std::fwrite("fmt ", 1, 4, f);
-  w32(16);
-  w16(1);  // PCM
-  w16(1);  // mono
-  w32(static_cast<uint32_t>(rate));
-  w32(static_cast<uint32_t>(rate) * 2u);  // byte rate
-  w16(2);   // block align
-  w16(16);  // bits per sample
-  std::fwrite("data", 1, 4, f);
-  w32(data_bytes);
-}
-
 void PatchWavSizes(FILE* f, uint32_t data_bytes) {
   const uint32_t riff = 36 + data_bytes;
   std::fseek(f, 4, SEEK_SET);
@@ -510,7 +494,7 @@ void FlutterCaptureGainProcessor::RecordDrainLoop() {
     if (!header_written) {
       int rate = rec_rate_.load(std::memory_order_relaxed);
       if (rate <= 0) rate = 48000;
-      WriteWavHeader(rec_file_, rate, 0);
+      HollowWavWriteHeader(rec_file_, rate, 0);
       header_written = true;
     }
     tmp.clear();
@@ -536,7 +520,7 @@ void FlutterCaptureGainProcessor::RecordDrainLoop() {
   if (rec_file_ != nullptr) {
     if (!header_written) {
       // No frames ever arrived — leave a valid empty WAV.
-      WriteWavHeader(rec_file_, 48000, 0);
+      HollowWavWriteHeader(rec_file_, 48000, 0);
     }
     PatchWavSizes(rec_file_, rec_data_bytes_);
     std::fclose(rec_file_);
@@ -580,64 +564,12 @@ bool RenderVoiceWavOffline(const std::string& in_path,
     return false;
   };
 
-  // Read the whole input — a 10 s 48 kHz mono take is <1 MB.
-  std::vector<uint8_t> bytes;
-  {
-    FILE* in = OpenReadBinary(in_path);
-    if (!in) return fail("cannot open input wav");
-    std::fseek(in, 0, SEEK_END);
-    const long sz = std::ftell(in);
-    std::fseek(in, 0, SEEK_SET);
-    if (sz < 44) {
-      std::fclose(in);
-      return fail("input wav too small");
-    }
-    bytes.resize(static_cast<size_t>(sz));
-    const size_t got = std::fread(bytes.data(), 1, bytes.size(), in);
-    std::fclose(in);
-    if (got != bytes.size()) return fail("input wav read failed");
-  }
-
-  auto rd16 = [&](size_t off) -> uint32_t {
-    return static_cast<uint32_t>(bytes[off]) |
-           (static_cast<uint32_t>(bytes[off + 1]) << 8);
-  };
-  auto rd32 = [&](size_t off) -> uint32_t {
-    return rd16(off) | (rd16(off + 2) << 16);
-  };
-  if (std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
-      std::memcmp(bytes.data() + 8, "WAVE", 4) != 0) {
-    return fail("not a RIFF/WAVE file");
-  }
-  // Chunk scan: tolerate extra chunks even though our own writer is
-  // canonical 44-byte.
-  int rate = 0;
-  bool fmt_ok = false;
-  size_t data_off = 0, data_len = 0;
-  for (size_t off = 12; off + 8 <= bytes.size();) {
-    const uint32_t chunk_len = rd32(off + 4);
-    const size_t body = off + 8;
-    if (std::memcmp(bytes.data() + off, "fmt ", 4) == 0 &&
-        body + 16 <= bytes.size()) {
-      const uint32_t audio_format = rd16(body);
-      const uint32_t channels = rd16(body + 2);
-      rate = static_cast<int>(rd32(body + 4));
-      const uint32_t bits = rd16(body + 14);
-      fmt_ok = audio_format == 1 && channels == 1 && bits == 16;
-    } else if (std::memcmp(bytes.data() + off, "data", 4) == 0) {
-      data_off = body;
-      data_len = std::min<size_t>(chunk_len, bytes.size() - body);
-    }
-    off = body + chunk_len + (chunk_len & 1);
-  }
-  if (!fmt_ok) return fail("input must be mono 16-bit PCM");
-  if (rate < 8000 || rate > 192000) return fail("unsupported sample rate");
-  if (data_off == 0 || data_len < 2) return fail("no audio data");
-
-  const int frame = rate / 100;  // the chain's 10 ms frame contract
-  if (frame <= 0) return fail("rate too low for 10 ms frames");
-  const int16_t* pcm = reinterpret_cast<const int16_t*>(bytes.data() + data_off);
-  const size_t n = data_len / 2;
+  HollowWavTake take;
+  const char* why = HollowWavRead(OpenReadBinary(in_path), &take);
+  if (why != nullptr) return fail(why);
+  std::unique_ptr<HollowWavTake, void (*)(HollowWavTake*)> take_guard(
+      &take, HollowWavFree);
+  const int rate = take.rate;
 
   // ONE cached offline handle per process (a create loads the weights and
   // calibrates); only these serialized renders touch it, and a rate change
@@ -649,7 +581,7 @@ bool RenderVoiceWavOffline(const std::string& in_path,
   // Seam 1: every field has a default, so an empty object is the default chain.
   const std::string settings = json.empty() ? std::string("{}") : json;
   if (!hollow_voice::Bind()) return fail("voice chain unavailable");
-  if (FrameRate(frame) == 0) return fail("unsupported sample rate");
+  if (FrameRate(rate / 100) == 0) return fail("unsupported sample rate");
   if (offline_voice == nullptr || offline_rate != rate) {
     hollow_voice::Free(offline_voice);
     offline_voice = hollow_voice::Create(rate, settings.c_str());
@@ -667,28 +599,17 @@ bool RenderVoiceWavOffline(const std::string& in_path,
   (void)proc->PublishVoiceHandle(offline_voice, rate);
   proc->Initialize(rate, 1);
 
-  std::vector<float> buf(static_cast<size_t>(frame));
-  std::vector<int16_t> out_pcm;
-  out_pcm.reserve(n);
-  bool ran = true;
-  for (size_t pos = 0; pos + static_cast<size_t>(frame) <= n;
-       pos += static_cast<size_t>(frame)) {
-    for (int i = 0; i < frame; ++i) {
-      buf[static_cast<size_t>(i)] = static_cast<float>(pcm[pos + i]);
-    }
-    proc->Process(1, frame, frame, buf.data());
-    const int rc = proc->LastProcessRc();
-    if (rc != hollow_voice::kOk && rc != hollow_voice::kEngineError) {
-      ran = false;
-      break;
-    }
-    for (int i = 0; i < frame; ++i) {
-      float v = buf[static_cast<size_t>(i)];
-      if (v > 32767.0f) v = 32767.0f;
-      if (v < -32768.0f) v = -32768.0f;
-      out_pcm.push_back(static_cast<int16_t>(v));
-    }
-  }
+  const bool ran = HollowWavProcess(
+                       &take,
+                       [](void* ctx, float* buf, int frames) {
+                         auto* p = static_cast<FlutterCaptureGainProcessor*>(ctx);
+                         p->Process(1, frames, frames, buf);
+                         const int rc = p->LastProcessRc();
+                         const bool ok = rc == hollow_voice::kOk ||
+                                         rc == hollow_voice::kEngineError;
+                         return ok ? 1 : 0;
+                       },
+                       proc) != 0;
   (void)proc->PublishVoiceHandle(nullptr, 0);
   delete proc;
   if (!ran) {
@@ -700,15 +621,10 @@ bool RenderVoiceWavOffline(const std::string& in_path,
     return fail("voice chain could not process this take");
   }
 
-  FILE* out = OpenWriteBinary(out_path);
-  if (!out) return fail("cannot open output wav");
-  const uint32_t out_bytes =
-      static_cast<uint32_t>(out_pcm.size() * sizeof(int16_t));
-  WriteWavHeader(out, rate, out_bytes);
-  std::fwrite(out_pcm.data(), sizeof(int16_t), out_pcm.size(), out);
-  std::fclose(out);
-  std::fprintf(stderr, "[hollow_rec] offline render: %u bytes at %d Hz\n",
-               out_bytes, rate);
+  why = HollowWavWrite(OpenWriteBinary(out_path), &take);
+  if (why != nullptr) return fail(why);
+  std::fprintf(stderr, "[hollow_rec] offline render: %zu samples at %d Hz\n",
+               take.count, rate);
   return true;
 }
 

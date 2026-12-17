@@ -270,7 +270,7 @@ class MicTestController extends ChangeNotifier {
         'mic_test_${stamp}_raw.wav';
     File(rawPath).writeAsBytesSync(wavFromPcm16(pcm, _recRate));
     _rawPath = rawPath;
-    await _render(reportFailure: true);
+    await _render();
   }
 
   /// Renders the held take again after a settings change, once the changes
@@ -282,7 +282,7 @@ class MicTestController extends ChangeNotifier {
     _rerenderTimer = Timer(const Duration(milliseconds: 400), () async {
       if (_rendering || _rawPath == null || _disposed) return;
       await stopPlayback();
-      await _render(reportFailure: false);
+      await _render();
     });
   }
 
@@ -296,7 +296,7 @@ class MicTestController extends ChangeNotifier {
         HollowToastType.info);
   }
 
-  Future<void> _render({required bool reportFailure}) async {
+  Future<void> _render() async {
     final raw = _rawPath;
     if (raw == null) return;
     final take = _take;
@@ -337,10 +337,6 @@ class MicTestController extends ChangeNotifier {
     _playWhenRendered = false;
     _changed();
     if (playNew) unawaited(play(out));
-    if (!_processedOk && reportFailure) {
-      notify('Voice processing failed. Only the raw recording is available.',
-          HollowToastType.error);
-    }
     if (_rawPath == raw && settings() != s) settingsChanged();
   }
 
@@ -542,7 +538,11 @@ class MicTestPanel extends StatelessWidget {
         );
       }
 
-      line = 'Processed is what others hear in a call.';
+      // Said on the page itself, not in a toast: a render fails after a
+      // settings change too, and "Play processed" stays off until one works.
+      line = c.processedOk
+          ? 'Processed is what others hear in a call.'
+          : 'Voice processing failed. Only the raw recording is available.';
       actions = [
         playButton('Play processed', c.processedPath),
         playButton('Play raw', c.rawPath),

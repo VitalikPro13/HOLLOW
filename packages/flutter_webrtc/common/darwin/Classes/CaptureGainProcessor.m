@@ -8,6 +8,7 @@
 #import <string.h>
 #import <time.h>
 #import <unistd.h>
+#import "hollow_voice_wav.h"
 
 // The darwin twin of common/cpp/src/flutter_capture_gain_processor.cc. The
 // capture arrives as float PCM in int16 scale (~ +/-32768), the scale the
@@ -150,6 +151,47 @@ static int HollowVoiceFrameRate(int samples) {
 static NSString *const kVoiceEngines[] = {@"off", @"dpdfnet", @"rnnoise"};
 static NSString *const kVoiceFallbacks[] = {@"none", @"narrowband", @"slow",
                                             @"error", @"few_cores"};
+
+@interface CaptureGainProcessor ()
+- (int)lastProcessRc;
+@end
+
+// One frame of a take in the shape the processor reads a live one:
+// RTCAudioBuffer cannot be made outside WebRTC.
+@interface HollowTakeBuffer : NSObject {
+ @public
+  float *samples;
+  size_t frameCount;
+}
+- (size_t)frames;
+- (size_t)channels;
+- (float *)rawBufferForChannel:(size_t)channel;
+@end
+@implementation HollowTakeBuffer
+- (size_t)frames {
+  return frameCount;
+}
+- (size_t)channels {
+  return 1;
+}
+- (float *)rawBufferForChannel:(size_t)channel {
+  return samples;
+}
+@end
+
+typedef struct {
+  __unsafe_unretained CaptureGainProcessor *processor;
+  __unsafe_unretained HollowTakeBuffer *buffer;
+} HollowTakeRun;
+
+static int HollowTakeFrame(void *ctx, float *buf, int frames) {
+  HollowTakeRun *run = ctx;
+  run->buffer->samples = buf;
+  run->buffer->frameCount = (size_t)frames;
+  [run->processor audioProcessingProcess:(id)run->buffer];
+  const int rc = [run->processor lastProcessRc];
+  return rc == kVoiceOk || rc == kVoiceEngineError;
+}
 
 @implementation CaptureGainProcessor {
   _Atomic(BOOL) _muted;
@@ -441,6 +483,77 @@ static NSString *const kVoiceFallbacks[] = {@"none", @"narrowband", @"slow",
 
 - (int)retiredVoiceHandles {
   return atomic_load_explicit(&_retired, memory_order_relaxed);
+}
+
+- (int)lastProcessRc {
+  return atomic_load_explicit(&_lastRc, memory_order_relaxed);
+}
+
++ (NSString *)renderVoiceWav:(NSString *)inPath
+                          to:(NSString *)outPath
+                    settings:(NSString *)json
+                   inputGate:(BOOL)inputGate
+                 thresholdDb:(float)thresholdDb {
+  HollowWavTake take;
+  const char *why =
+      HollowWavRead(fopen(inPath.fileSystemRepresentation, "rb"), &take);
+  if (why == NULL) {
+    why = [self renderTake:&take
+                  settings:json.length > 0 ? json : @"{}"
+                 inputGate:inputGate
+               thresholdDb:thresholdDb];
+  }
+  if (why == NULL) {
+    why = HollowWavWrite(fopen(outPath.fileSystemRepresentation, "wb"), &take);
+  }
+  if (why == NULL) {
+    NSLog(@"[hollow_voice] offline render: %zu samples at %d Hz", take.count,
+          take.rate);
+  }
+  HollowWavFree(&take);
+  return why != NULL ? @(why) : nil;
+}
+
++ (const char *)renderTake:(HollowWavTake *)take
+                  settings:(NSString *)json
+                 inputGate:(BOOL)inputGate
+               thresholdDb:(float)thresholdDb {
+  if (!HollowVoiceBind()) return "voice chain unavailable";
+  const int rate = take->rate;
+  if (HollowVoiceFrameRate(rate / 100) == 0) return "unsupported sample rate";
+  // ONE cached offline handle per process, as in the C++ port: a create loads
+  // the weights and calibrates. Only these serialized renders touch it.
+  static void *offlineVoice;
+  static int offlineRate;
+  @synchronized(self) {
+    if (offlineVoice == NULL || offlineRate != rate) {
+      gVoiceFree(offlineVoice);
+      offlineVoice = gVoiceCreate(rate, json.UTF8String);
+      offlineRate = offlineVoice != NULL ? rate : 0;
+    }
+    if (offlineVoice == NULL) return "voice chain could not start";
+    if (gVoiceSetSettings(offlineVoice, json.UTF8String) != kVoiceOk) {
+      return "voice settings did not parse";
+    }
+    CaptureGainProcessor *processor = [[CaptureGainProcessor alloc] init];
+    [processor setInputGate:inputGate thresholdDb:thresholdDb];
+    (void)[processor publishVoiceHandle:offlineVoice rate:rate];
+    [processor audioProcessingInitializeWithSampleRate:(size_t)rate channels:1];
+    HollowTakeBuffer *buffer = [[HollowTakeBuffer alloc] init];
+    HollowTakeRun run = {processor, buffer};
+    const int ran = HollowWavProcess(take, HollowTakeFrame, &run);
+    // The cache owns the handle: taken back before the processor goes.
+    (void)[processor publishVoiceHandle:NULL rate:0];
+    if (!ran) {
+      // A handle that panicked answers 3 for good: the next render makes a
+      // fresh one.
+      gVoiceFree(offlineVoice);
+      offlineVoice = NULL;
+      offlineRate = 0;
+      return "voice chain could not process this take";
+    }
+  }
+  return NULL;
 }
 
 - (NSString *)voiceState {

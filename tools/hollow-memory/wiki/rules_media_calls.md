@@ -481,9 +481,16 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   start, never by the level poll (a rate-move create included). Mute and share-audio hold reach Rust
   (`set_muted`/`set_hold`: the leveler never learns from non-call audio). A Rust panic (rc 3) leaves
   that handle alone for good (state `bypassed`, WebRTC NS); the latch is keyed to THAT handle (a swap
-  racing the panicking frame must not mark its successor). The offline mic-test render fails with a
-  reason when the chain is unavailable, cannot start or stops mid-take: never the raw take played
-  back as "processed".
+  racing the panicking frame must not mark its successor). The offline mic-test render
+  (`hollowRenderVoiceWav`: `RenderVoiceWavOffline` in the C++ port, `+[CaptureGainProcessor
+  renderVoiceWav:...]` in the darwin one since 0.15.2, none on Android) fails with a reason when the
+  chain is unavailable, cannot start or stops mid-take: never the raw take played back as
+  "processed"; the test's panel says so in place of "Processed is what others hear". Reading,
+  framing, clipping and writing the take is ONE plain C header for both ports, `hollow_voice_wav.h`
+  (symlinked into `macos/Classes` and `ios/Classes`). **Trap:** a method added to the C++ plugin alone
+  is a silent MissingPluginException on the Mac: "Play processed" never worked there in 0.15.1. The
+  page shows the test on computers only, so on an iPhone the render exists but nothing calls it.
+  Probe: `mic_take {path}` feeds the test a prepared WAV (a macOS peer's microphone is denied).
 - A voice handle the port replaces (the live capture rate moved, so one is made at the new rate) is
   FREED only through the port's retire path (#176): the audio thread brackets every handle use with its
   seq counter, the swapper frees after an even read past the swap, after a barrier on the lock that
