@@ -826,10 +826,6 @@ pub(crate) async fn handle_send_channel_message(
         sid: &server_id, cid: &channel_id, sender: &local_peer, ts: timestamp, edited_at: None, text: &text, x: &extras,
     });
 
-    // Mention metadata — shared by the notification hint and the offline push
-    // fan-out below.
-    let (has_everyone, mentioned_names) = channel_mention_meta(&text);
-
     // Wire bytes as broadcast to the room, re-delivered to OFFLINE members via
     // targeted 0x09 frames. The MLS ciphertext is decryptable by any member, so one
     // encryption serves both paths. None on the legacy Olm
@@ -869,6 +865,9 @@ pub(crate) async fn handle_send_channel_message(
             .ok()
             .and_then(|s| s.get_channel_message_sender(mid))
     });
+    let mentions = super::mentions::PostMentions::read(server, &text, reply_author.clone(), || {
+        super::mentions::stored_profile_names(db_path, db_passphrase)
+    });
 
     // The notification hint reaches every member, subscribed to the channel or not:
     // over MLS to the whole room, plus an Olm copy to the devices that hold no leaf.
@@ -880,8 +879,8 @@ pub(crate) async fn handle_send_channel_message(
                 sid: server_id.clone(),
                 cid: channel_id.clone(),
                 mid: message_id.clone(),
-                has_everyone,
-                mentioned_names: mentioned_names.clone(),
+                has_everyone: mentions.everyone,
+                mentioned_names: mentions.names.clone(),
                 reply_to_sender: reply_author.clone(),
             };
             if let Err(e) = super::crypto_handler::send_mls_broadcast_in(
@@ -903,8 +902,8 @@ pub(crate) async fn handle_send_channel_message(
             server_id: server_id.clone(),
             channel_id: channel_id.clone(),
             message_id: message_id.clone(),
-            has_everyone,
-            mentioned_names: mentioned_names.clone(),
+            has_everyone: mentions.everyone,
+            mentioned_names: mentions.names.clone(),
             is_reply: reply_to_mid.is_some(),
             reply_to_sender: reply_author.clone(),
         };
@@ -918,8 +917,7 @@ pub(crate) async fn handle_send_channel_message(
     // ── Offline-member push fan-out (channel push notifications) ─────────
     queue_offline_channel_push(
         olm, ws_cmd_tx, ws_room_peers, server, local_peer_str,
-        &server_id, &channel_id, reply_author.as_deref(),
-        has_everyone, &mentioned_names, &offline_wire_bytes,
+        &server_id, &channel_id, &mentions, &offline_wire_bytes,
     );
 
     // Persist locally with same timestamp as sent.
@@ -1042,24 +1040,6 @@ pub(crate) async fn latest_own_channel_ts_blocking(
     .flatten()
 }
 
-/// Mention metadata for one outgoing channel message: (`has_everyone`,
-/// mentioned @names minus "everyone").
-fn channel_mention_meta(text: &str) -> (bool, Vec<String>) {
-    let has_at = text.contains('@');
-    let has_everyone = has_at && text.contains("@everyone");
-    let mut mentioned_names: Vec<String> = Vec::new();
-    if has_at {
-        for word in text.split_whitespace() {
-            if let Some(name) = word.strip_prefix('@') {
-                if !name.is_empty() && name != "everyone" {
-                    mentioned_names.push(name.to_string());
-                }
-            }
-        }
-    }
-    (has_everyone, mentioned_names)
-}
-
 /// A channel post's wire bytes for the offline 0x09 copies, with the MLS save they
 /// wait on.
 type OfflineCopy = (Vec<u8>, Option<crate::crypto::MlsSaved>);
@@ -1175,9 +1155,7 @@ fn queue_offline_channel_push(
     local_peer_str: &str,
     server_id: &str,
     channel_id: &str,
-    reply_author: Option<&str>,
-    has_everyone: bool,
-    mentioned_names: &[String],
+    mentions: &super::mentions::PostMentions,
     offline_wire_bytes: &Option<OfflineCopy>,
 ) {
     // `server.members` is MASTER-keyed (Step 6). Pick masters who are NOT
@@ -1199,9 +1177,7 @@ fn queue_offline_channel_push(
         offline_members.len(), server_id, channel_id
     );
     for member in offline_members {
-        let mentioned = member_is_mentioned(
-            server, member, has_everyone, reply_author, mentioned_names,
-        );
+        let mentioned = mentions.include(member);
         // Expand the offline MASTER member into its real DEVICE ids: the relay
         // keys the push token and offline buffer by DEVICE, so targeting the bare
         // master buffers under an id no device authenticates as. The predicate
@@ -1225,42 +1201,6 @@ fn queue_offline_channel_push(
             });
         }
     }
-}
-
-/// The receiver's own reading of whether a channel post mentions `member`, with
-/// the rule the sender uses for its push flag. A woken device judges by this,
-/// never by the flag.
-pub(crate) fn post_mentions_member(
-    server: &ServerState,
-    member: &str,
-    text: &str,
-    reply_author: Option<&str>,
-) -> bool {
-    let (has_everyone, mentioned_names) = channel_mention_meta(text);
-    member_is_mentioned(server, member, has_everyone, reply_author, &mentioned_names)
-}
-
-/// Mention flag per MEMBER (master) for the channel push: @everyone, a reply to
-/// their message, or their display name / nickname mentioned.
-fn member_is_mentioned(
-    server: &ServerState,
-    member: &str,
-    has_everyone: bool,
-    reply_author: Option<&str>,
-    mentioned_names: &[String],
-) -> bool {
-    has_everyone
-        || reply_author == Some(member)
-        || (!mentioned_names.is_empty() && {
-            let display = server.members.get(member)
-                .map(|m| m.display_name.as_str())
-                .unwrap_or("");
-            let nick = server.nicknames.get(member).map(|n| n.read().as_str());
-            mentioned_names.iter().any(|n| {
-                (!display.is_empty() && n.eq_ignore_ascii_case(display))
-                    || nick.is_some_and(|nk| n.eq_ignore_ascii_case(nk))
-            })
-        })
 }
 
 /// Persist our own outgoing channel message locally with the same signed
@@ -2804,8 +2744,9 @@ pub(crate) async fn handle_envelope_channel_message(
     // Otherwise ALWAYS emit: a ChannelSyncBatch racing this live message inserts the
     // row first without emitting, and suppressing the live event too left an open
     // pane stale until re-entry. Dart dedups by mid and skips unread on `duplicate`.
-    let reply_to_own = reply_author
-        .is_some_and(|a| super::resolver::same_identity(&a, local_peer));
+    let mentions_me = !is_mine && super::mentions::PostMentions::read(state, &text, reply_author, || {
+        super::mentions::stored_profile_names(db_path, db_passphrase)
+    }).include(local_peer);
     let _ = event_tx.send(NetworkEvent::ChannelMessageReceived {
         server_id: sid,
         channel_id: cid,
@@ -2818,7 +2759,7 @@ pub(crate) async fn handle_envelope_channel_message(
         signature: sig,
         public_key: pk,
         album_id: album.map(Box::new),
-        reply_to_own,
+        mentions_me,
         duplicate: stored == ChannelInsert::Duplicate,
         is_own: is_mine,
     }).await;
@@ -3070,7 +3011,7 @@ fn persist_incoming_channel_message(
     if store.channel_floor_refuses(sid, cid, ts, mid) {
         return Some((ChannelInsert::Cleared, None));
     }
-    // Replied-to message's author (MASTER id), so the event's `reply_to_own` lets
+    // Replied-to message's author (MASTER id), so the event's `mentions_me` lets
     // mentions-only gate on "reply to ME" (#42). Same store open; absent = None.
     let reply_author = reply_to.and_then(|m| store.get_channel_message_sender(m));
     let already = mid
@@ -3744,13 +3685,13 @@ mod tests {
         let peers = HashMap::new();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mls_copy = Some((b"mls".to_vec(), Some(crate::crypto::MlsSaved::failed(1))));
-        queue_offline_channel_push(&olm, &tx, &peers, &state, "me", "srv", &cid, None, false, &[], &mls_copy);
+        queue_offline_channel_push(&olm, &tx, &peers, &state, "me", "srv", &cid, &Default::default(), &mls_copy);
         let cmd = rx.try_recv().expect("a copy for the offline member");
         assert!(
             matches!(&cmd, super::super::ws_client::WsCommand::AfterMlsSave { frame, .. } if matches!(**frame, super::super::ws_client::WsCommand::SendChannelDirect { .. })),
             "an MLS copy skipped the save wait: {cmd:?}"
         );
-        queue_offline_channel_push(&olm, &tx, &peers, &state, "me", "srv", &cid, None, false, &[], &Some((b"plain".to_vec(), None)));
+        queue_offline_channel_push(&olm, &tx, &peers, &state, "me", "srv", &cid, &Default::default(), &Some((b"plain".to_vec(), None)));
         assert!(matches!(rx.try_recv(), Ok(super::super::ws_client::WsCommand::SendChannelDirect { .. })));
         crate::node::resolver::clear_for_test();
     }
@@ -4997,29 +4938,37 @@ pub(crate) async fn deliver_channel_hint(
     has_everyone: bool,
     mentioned_names: Vec<String>,
     reply_to_sender: Option<String>,
+    db_path: &str,
+    db_passphrase: &str,
 ) {
     // Our own siblings get the hint too, and a hint for our own post counted it
     // unread on every other device (#80).
     if super::resolver::same_identity(sender_device, local_peer_str) {
         return;
     }
-    let signal_ok = server_states.get(&server_id).is_some_and(|state| {
+    let Some(state) = server_states.get(&server_id).filter(|state| {
         channel_signal_accepted(
             state, &super::resolver::resolve(sender_device), local_peer_str, &channel_id,
             crate::crdt::hlc::wall_clock_ms(),
         )
-    });
-    if !signal_ok {
+    }) else {
         return;
-    }
+    };
     // Reply-to-ME only: a bare "is a reply" fired the mentions-only level on every
     // reply to anyone (#42).
-    let is_reply_to_own = reply_to_sender
+    let reply_to_own = reply_to_sender
         .as_deref()
         .is_some_and(|s| super::resolver::same_identity(s, local_peer_str));
+    let mentions_me = has_everyone || reply_to_own || (!mentioned_names.is_empty() && {
+        let own_name = crate::storage::MessageStore::lease(db_path, db_passphrase)
+            .ok()
+            .and_then(|s| s.load_profile_light(local_peer_str).ok().flatten())
+            .map(|p| p.display_name);
+        super::mentions::hint_names_member(state, local_peer_str, &mentioned_names, own_name.as_deref())
+    });
     let _ = event_tx.send(NetworkEvent::ChannelNotificationHint {
         server_id, channel_id, from_peer: sender_device.to_string(),
-        message_id, has_everyone, mentioned_names, is_reply_to_own,
+        message_id, mentions_me,
     }).await;
 }
 

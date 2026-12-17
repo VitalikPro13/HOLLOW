@@ -293,6 +293,7 @@ fn fetch_and_decrypt(
     // + conversation key resolve correctly (single-device → self-map no-op).
     if let Ok(store) = crate::storage::MessageStore::open(&db_path, &passphrase) {
         crate::node::resolver::warm_from_store(&store);
+        crate::node::resolver::take_revoked_from(&store);
     }
     crate::node::resolver::seed_self(&local_master, std::slice::from_ref(&peer_id));
     crate::node::dm_room::register(&id.keypair);

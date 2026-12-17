@@ -621,7 +621,7 @@ class EventStreamNotifier extends Notifier<bool> {
         }
 
       case NetworkEvent_ChannelMessageReceived(
-            :final serverId, :final channelId, :final fromPeer, :final text, :final timestamp, :final messageId, :final replyToMid, :final linkPreview, :final signature, :final publicKey, :final replyToOwn, :final duplicate, :final isOwn, :final albumId):
+            :final serverId, :final channelId, :final fromPeer, :final text, :final timestamp, :final messageId, :final replyToMid, :final linkPreview, :final signature, :final publicKey, :final mentionsMe, :final duplicate, :final isOwn, :final albumId):
         ref.read(channelChatProvider.notifier).receiveMessage(
               serverId, channelId, fromPeer, text, timestamp, messageId, replyToMid,
               linkPreview: linkPreview,
@@ -684,31 +684,22 @@ class EventStreamNotifier extends Notifier<bool> {
             notifSettings.effectiveUnreadLevel(serverId, channelId);
         final isChannelMuted =
             channelNotifLevel == NotificationLevel.nothing;
-        final localPeerId = ref.read(identityProvider).peerId ?? '';
-        final localName = displayNameFor(
-            ref.read(profileProvider), localPeerId);
-        final localNick =
-            ref.read(serverNicknamesProvider(serverId))[localPeerId];
-        // `replyToOwn` (Rust-computed), never `replyToMid`, which is non-nullable
-        // ('' when not a reply): the old `!= null` was a tautology that made EVERY
-        // message a mention, so "Mentions only" behaved like "All" (#42).
-        final isMentioned = text.contains('@everyone') ||
-            text.contains('@$localName') ||
-            (localNick != null && text.contains('@$localNick')) ||
-            replyToOwn;
-        final isMentionFiltered = channelNotifLevel == NotificationLevel.mentions && !isMentioned;
+        // Rust judges it, by the rule push uses (names, @everyone, a reply to us).
+        // Never re-read the text or `replyToMid` here: a second rule disagrees with
+        // push, and "is a reply" alone made every reply a mention (#42).
+        final isMentionFiltered = channelNotifLevel == NotificationLevel.mentions && !mentionsMe;
         // A server never set notifies on mentions only but counts every post.
         final unreadFiltered = unreadLevel == NotificationLevel.nothing ||
-            (unreadLevel == NotificationLevel.mentions && !isMentioned);
+            (unreadLevel == NotificationLevel.mentions && !mentionsMe);
         if (!unreadFiltered && !senderMasterBlocked) {
           if (!hintCounted) {
             ref.read(unreadProvider.notifier).onChannelMessage(
                 serverId, channelId, messageId, isViewingChannel,
-                isMention: isMentioned);
+                isMention: mentionsMe);
           }
           // The hint carries no text, so a live post records the preview even
           // when its hint already counted it.
-          if (isMentioned && !isViewingChannel) {
+          if (mentionsMe && !isViewingChannel) {
             ref.read(mentionPreviewProvider.notifier).record(MentionPreview(
                   serverId: serverId,
                   channelId: channelId,
@@ -739,7 +730,7 @@ class EventStreamNotifier extends Notifier<bool> {
                 if (m.albumId == albumId) m.fileAttachment,
             ]),
             fire: (body) => _notifyChannelWithName(
-                serverId, channelId, fromPeer, body, isMentioned, messageId),
+                serverId, channelId, fromPeer, body, mentionsMe, messageId),
           );
         } else if (isViewingChannel &&
             !Platform.isAndroid &&
@@ -1375,7 +1366,7 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_ChannelNotificationHint(
             :final serverId, :final channelId, :final fromPeer,
             :final messageId,
-            :final hasEveryone, :final mentionedNames, :final isReplyToOwn):
+            :final mentionsMe):
         if (_ageHidden(serverId)) break;
         final localPeerId = ref.read(identityProvider).peerId ?? '';
         // The hint carries the sender DEVICE id; one from any of our own devices
@@ -1401,15 +1392,7 @@ class EventStreamNotifier extends Notifier<bool> {
             .read(notificationSettingsProvider.notifier)
             .effectiveUnreadLevel(serverId, channelId);
         if (unreadLevel == NotificationLevel.nothing) break;
-        final localName = displayNameFor(
-            ref.read(profileProvider), localPeerId);
-        final localNick =
-            ref.read(serverNicknamesProvider(serverId))[localPeerId];
-        final isMentioned = hasEveryone ||
-            mentionedNames.contains(localName) ||
-            (localNick != null && mentionedNames.contains(localNick)) ||
-            isReplyToOwn;
-        if (unreadLevel == NotificationLevel.mentions && !isMentioned) break;
+        if (unreadLevel == NotificationLevel.mentions && !mentionsMe) break;
         // Use the real message ID (not a synthetic hint- ID).
         final hintMid = messageId.isNotEmpty
             ? messageId
@@ -1423,7 +1406,7 @@ class EventStreamNotifier extends Notifier<bool> {
         }
         ref.read(unreadProvider.notifier).onChannelMessage(
             serverId, channelId, hintMid,
-            false, isMention: isMentioned);
+            false, isMention: mentionsMe);
 
       case NetworkEvent_TypingStarted(
             :final peerId, :final serverId, :final channelId):

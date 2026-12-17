@@ -15,7 +15,7 @@ Primary chat view for server text channels. Located at `lib/src/ui/chat/channel_
 - `_SpinningRefreshIcon` -- `StatefulWidget`, continuously rotating `LucideIcons.refreshCw` for sync-in-progress.
 - `_VaultHealthIndicator` -- `ConsumerWidget`, vault upload/download activity icon (only for 6+ member servers).
 - `_UnreadPill` -- `StatelessWidget`, floating "N new messages" pill at bottom when scrolled up.
-- `_MentionCandidate` -- data class holding `peerId`, `displayName`, `subtitle`, `avatarBytes` for autocomplete entries.
+- `_MentionCandidate` -- data class holding `peerId`, `displayName` (shown), `sentName` (written, `publicNameForPeer`), `subtitle` for autocomplete entries.
 
 ## How ChannelChatPane Differs from ChatPane (DM)
 
@@ -177,7 +177,7 @@ Triggered by typing `@` preceded by a space, newline, or at position 0 in the in
 - Escape: dismisses overlay via `_dismissMentionOverlay()`.
 - Other keys: fall through to `handleChatInputKey()`.
 
-**`_acceptMention(candidate)`**: Replaces text from `_mentionAtPosition` to current cursor with `@displayName ` (with trailing space). Updates `TextEditingValue` with correct selection offset. Dismisses overlay.
+**`_acceptMention(candidate)`**: Replaces text from `_mentionAtPosition` to current cursor with `@sentName ` (with trailing space), never the local nickname the row may show. Updates `TextEditingValue` with correct selection offset. Dismisses overlay.
 
 **`_dismissMentionOverlay()`**: Removes overlay entry, clears candidates list, resets selected index and at-position.
 

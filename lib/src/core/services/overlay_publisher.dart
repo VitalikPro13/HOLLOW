@@ -490,7 +490,8 @@ class OverlayPublisher {
     final own = _c.read(overlayOwnProvider).valueOrNull;
     return buildOverlaySnapshot(
       me: me,
-      selfName: displayNameFor(profiles, me),
+      // The stream's audience reads these, so never a nickname only we see.
+      selfName: publicNameForPeer(profiles[me], me),
       selfColour: overlayHexColour(
           chosenNamePaint(theme, _c.read(shownNameColorProvider(me)))
                   ?.color ??
@@ -499,7 +500,7 @@ class OverlayPublisher {
       room: _c.read(overlayRoomProvider),
       added: _c.read(overlayPeopleProvider).valueOrNull ?? const [],
       fieldOf: (m) => _c.read(overlayFieldProvider(m)),
-      nameOf: (m) => displayNameFor(profiles, m),
+      nameOf: (m) => publicNameForPeer(profiles[m], m),
       colourOf: (m) => overlayHexColour(
           namePaintFor(m, theme, field: _c.read(shownNameColorProvider(m)))
               .color),

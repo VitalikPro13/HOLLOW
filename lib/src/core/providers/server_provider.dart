@@ -466,6 +466,9 @@ final serverMemberNamesProvider =
           nickname: nicknames[m.peerId] ?? '',
         );
         names.add(displayName);
+        // What our composer writes for them, the short id of someone nameless too.
+        names.add(publicNameForPeer(profiles[m.peerId], m.peerId,
+            nickname: nicknames[m.peerId] ?? ''));
         if (m.nickname.isNotEmpty) names.add(m.nickname);
         final profile = profiles[m.peerId];
         if (profile != null && profile.displayName.isNotEmpty) {

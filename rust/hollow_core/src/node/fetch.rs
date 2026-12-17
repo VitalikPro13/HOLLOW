@@ -139,7 +139,10 @@ pub(crate) async fn run_fetch(
         None => {
             let store = crate::storage::MessageStore::open(db_path, db_passphrase)?;
             let Some(room) = dm_wake_room(&store, local_master, sender_peer_id)? else {
-                hollow_log!("[HOLLOW-FETCH] DM wake from someone who is not a friend, nothing fetched");
+                hollow_log!(
+                    "[HOLLOW-FETCH] DM wake from someone who is {}, nothing fetched",
+                    if crate::node::blocklist::is_blocked(sender_peer_id) { "blocked" } else { "not a friend" }
+                );
                 return Ok(Vec::new());
             };
             (room, Wake::for_dm_sender(sender_peer_id))
@@ -950,7 +953,8 @@ fn banner_worthy(sender_master: &str) -> bool {
     !crate::node::blocklist::is_blocked(sender_master)
 }
 
-/// Our own reading of a fetched post: does it mention us.
+/// Our own reading of a fetched post: does it mention us. Judged against the co-member
+/// names this phone holds, so a longer name it never learned leaves the mention standing.
 fn fetched_post_mentions(
     state: &crate::crdt::server_state::ServerState,
     local_master: &str,
@@ -959,12 +963,15 @@ fn fetched_post_mentions(
     db_path: &str,
     db_passphrase: &str,
 ) -> bool {
-    let reply_author = reply_to.and_then(|m| {
-        crate::storage::MessageStore::open(db_path, db_passphrase)
-            .ok()?
-            .get_channel_message_sender(m)
-    });
-    crate::node::message_ops::post_mentions_member(state, local_master, text, reply_author.as_deref())
+    if reply_to.is_none() && !text.contains('@') {
+        return false;
+    }
+    let store = crate::storage::MessageStore::open(db_path, db_passphrase).ok();
+    let reply_author = reply_to.and_then(|m| store.as_ref()?.get_channel_message_sender(m));
+    crate::node::mentions::PostMentions::read(state, text, reply_author, || {
+        store.as_ref().and_then(|s| s.profile_display_names().ok()).unwrap_or_default()
+    })
+    .include(local_master)
 }
 
 /// The channel wake's banners follow OUR per-channel level, judged on the
@@ -2920,6 +2927,66 @@ mod tests {
         );
     }
 
+    /// lg-push35: a mentions-only channel banners a post naming us as the composer writes
+    /// it: our profile name, spaces included, any case, punctuation after it. The server
+    /// state holds a short id for every member (the owner too), never that name.
+    #[test]
+    fn a_mention_by_our_profile_name_banners_in_a_mentions_only_channel() {
+        let (_tmp, path, pass) = temp_store();
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let me = kp(181).peer_id();
+        let other = kp(182).peer_id();
+        let mut state = crate::crdt::server_state::ServerState::new("srv-p35".into(), "s".into(), me.clone());
+        state.members.insert(other.clone(), crate::crdt::server_state::MemberInfo {
+            peer_id: other.clone(),
+            display_name: crate::node::join_verdict::admission_name(&other),
+        });
+        assert!(state.members[&me].display_name.ends_with("..."), "the owner is named by a short id");
+        store.save_server_state("srv-p35", &serde_json::to_string(&state).unwrap()).unwrap();
+        store.save_setting("notif:srv-p35:quiet", "mentions").unwrap();
+        store.save_profile(&me, "Vitalik Pro", "", "", 1, None, None, "", None, None, None, None, None, None, None).unwrap();
+        let post = |mid: &str, text: &str| FetchedDm {
+            from_peer: other.clone(),
+            text: text.into(),
+            timestamp: 1,
+            message_id: mid.into(),
+            image_path: None,
+            server_id: Some("srv-p35".into()),
+            channel_id: Some("quiet".into()),
+            mentions_me: fetched_post_mentions(&state, &me, text, None, &path, &pass),
+            held: false,
+            unread: false,
+        };
+        let kept: Vec<String> = filter_by_notification_level(
+            vec![
+                post("p1", "hey @Vitalik Pro, look"),
+                post("p2", "@vitalik pro"),
+                post("p3", "@Vitalik Professional is someone else"),
+                post("p4", "Vitalik Pro without the at"),
+                post("p5", "mail me at x@Vitalik Pro"),
+            ],
+            &path,
+            &pass,
+        )
+        .into_iter()
+        .map(|m| m.message_id)
+        .collect();
+        assert_eq!(kept, vec!["p1", "p2"], "a mention by our profile name did not banner (or a non-mention did)");
+
+        // "Vitalik Pro Max" is another member once this phone holds their profile; before
+        // that the post may be about us, and a banner too many beats a missed one.
+        let reads = |text: &str, reply: Option<&str>| fetched_post_mentions(&state, &me, text, reply, &path, &pass);
+        assert!(reads("@Vitalik Pro Max hi", None), "a longer name this phone never learned took our mention");
+        store.save_profile(&other, "Vitalik Pro Max", "", "", 1, None, None, "", None, None, None, None, None, None, None).unwrap();
+        assert!(!reads("@Vitalik Pro Max hi", None), "a mention of a member whose name begins with ours bannered");
+        assert!(reads("@Vitalik Pro hi", None));
+
+        let opens = || crate::storage::messages::OPENS_ON_THIS_THREAD.with(|n| n.get());
+        let before = opens();
+        assert!(!reads("Vitalik Pro, a plain post", None));
+        assert_eq!(opens(), before, "a post that can mention nobody opened the store");
+    }
+
     /// t18: a server whose level was never set shows banners for mentions only, as its
     /// settings say; one set to "all" shows every post.
     #[test]
@@ -3094,6 +3161,76 @@ mod tests {
         assert!(body.contains("fetch::dm_wake_room("), "the live node's DM nudge joins a room for any wake");
         crate::node::blocklist::clear_for_test();
         crate::node::resolver::clear_all();
+    }
+
+    /// lg-push35: the iOS extension is one process across many wakes and never hears the
+    /// app's unblock; each wake warms from the store, which must lift a block it warmed
+    /// before, or that friend's DMs read as "nothing new" (no banner) until iOS ends it.
+    #[test]
+    fn a_push_process_that_warmed_a_block_takes_its_lifting_from_the_store() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let (_tmp, path, pass) = temp_store();
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let (me, friend) = (kp(197).peer_id(), kp(198).peer_id());
+        store.save_friend(&friend, "accepted", "outgoing", 1).unwrap();
+        let room = Some(crate::node::types::dm_room_code(&me, &friend));
+
+        store.block_peer(&friend).unwrap();
+        crate::node::resolver::warm_from_store(&store);
+        assert_eq!(dm_wake_room(&store, &me, &friend), Ok(None), "a wake while blocked");
+        // The app lifts the block in its own process; this one reads only the store.
+        store.unblock_peer(&friend).unwrap();
+        crate::node::resolver::warm_from_store(&store);
+        assert_eq!(dm_wake_room(&store, &me, &friend), Ok(room.clone()), "a lifted block kept refusing the friend's wakes");
+        assert!(push_sender_known(&store, &me, &friend, None), "a lifted block kept the friend unnamed");
+        store.block_peer(&friend).unwrap();
+        crate::node::resolver::warm_from_store(&store);
+        assert_eq!(dm_wake_room(&store, &me, &friend), Ok(None), "a block made again was not warmed");
+        crate::node::blocklist::clear_for_test();
+        crate::node::resolver::clear_all();
+    }
+
+    /// lg-push35: a device its owner's recovery brought back is heard again by the iOS
+    /// extension that warmed its removal, as a lifted block is; a removal still stored,
+    /// and every mark of an unreadable store, stands.
+    #[test]
+    fn a_push_process_that_warmed_a_removal_takes_its_recovery_from_the_store() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let (_tmp, path, pass) = temp_store();
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let wake = || {
+            crate::node::resolver::warm_from_store(&store);
+            crate::node::resolver::take_revoked_from(&store);
+        };
+        let (friend, device, gone) = (kp(194).peer_id(), kp(195).peer_id(), kp(196).peer_id());
+        store.record_revoked_devices(&friend, &[device.clone(), gone.clone()]).unwrap();
+        wake();
+        assert!(crate::node::resolver::is_revoked(&device), "a wake while removed");
+        // The app follows the friend's recovery in its own process.
+        store.clear_revoked_devices(&friend, std::slice::from_ref(&device)).unwrap();
+        wake();
+        assert!(!crate::node::resolver::is_revoked(&device), "a device brought back stayed refused in the push process");
+        assert!(crate::node::resolver::is_revoked_by(&friend, &gone), "a removal that stands was lifted");
+
+        rusqlite::Connection::open(&path).unwrap()
+            .execute_batch(&format!("PRAGMA key = \"x'{pass}'\"; DROP TABLE revoked_marks;"))
+            .unwrap();
+        crate::node::resolver::take_revoked_from(&store);
+        assert!(crate::node::resolver::is_revoked(&gone), "marks that would not read were dropped");
+        crate::node::resolver::clear_all();
+
+        let nse = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/push_enrich.rs"))
+            .unwrap()
+            .replace("\r\n", "\n");
+        let body = nse[nse.find("fn fetch_and_decrypt(").unwrap()..].split("\n}\n").next().unwrap();
+        assert!(
+            body.find("warm_from_store(").unwrap() < body.find("take_revoked_from(").expect("the extension keeps old marks"),
+            "the marks are replaced before the warm adds to them",
+        );
     }
 
     /// C11 on the push path: a DM is stored exactly as signed or not at all. The

@@ -58,6 +58,7 @@ pub(crate) mod link_pake;
 pub(crate) mod link_preview;
 pub(crate) mod media_strip;
 pub(crate) mod member_cap;
+pub(crate) mod mentions;
 pub(crate) mod message_ops;
 pub(crate) mod nick_claim;
 pub(crate) mod node_placeholder;

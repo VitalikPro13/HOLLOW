@@ -1119,6 +1119,22 @@ pub(crate) fn take_sibling_blocks(
     changed
 }
 
+/// Put the in-memory block of `master` where the store has it ([`super::blocklist::settle`])
+/// and return it. `change` is what our other device sent: a store that will not read keeps
+/// a block of theirs and lifts nothing.
+pub(crate) fn settle_block(master: &str, change: bool, db_path: &str, db_passphrase: &str) -> bool {
+    let store = crate::storage::MessageStore::lease(db_path, db_passphrase).ok();
+    let stored = super::blocklist::settle(master, || {
+        Some(store.as_ref()?.load_blocked_peers().ok()?.iter().any(|m| m == master))
+    });
+    stored.unwrap_or_else(|| {
+        if change {
+            super::blocklist::block(master);
+        }
+        change
+    })
+}
+
 /// True when `master` is an accepted friend on disk. A queued accept for anyone else
 /// outlived a removal (a sibling removed them, or the queue was seeded before it).
 pub(crate) fn holds_accepted_friend(db_path: &str, db_passphrase: &str, master: &str) -> bool {

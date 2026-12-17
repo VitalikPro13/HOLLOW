@@ -1352,7 +1352,7 @@ When the woken client later joins the DM room, the relay replays all buffered fr
 
 ### 13.3 Channel Message Push Flow
 
-The same privacy invariants extend to server channels. After the normal room broadcast, the **sender**, the only party holding the plaintext and the membership list, selects the offline members from its own CRDT state and sends each one a `0x09` channel-direct frame whose payload is **the same MLS ciphertext the room broadcast carried**. The relay never learns server membership; it only buffers and forwards. The sender also computes a per-target mention bit (an `@everyone`, a name/nickname mention, or a reply to that member) so mentions can be prioritized.
+The same privacy invariants extend to server channels. After the normal room broadcast, the **sender**, the only party holding the plaintext and the membership list, selects the offline members from its own CRDT state and sends each one a `0x09` channel-direct frame whose payload is **the same MLS ciphertext the room broadcast carried**. The relay never learns server membership; it only buffers and forwards. The sender also sets a mention bit for a member when the post has an `@everyone`, that member's profile name or server nickname after an `@`, or a reply to one of their posts, so mentions can be prioritized. The woken device applies the same rule to the decrypted post itself and ignores the bit.
 
 The relay buffers offline channel messages under a separate per-peer cap and applies two filters before contacting the push sidecar:
 

@@ -453,6 +453,9 @@ struct RelayInner {
     /// member who missed the room's broadcast. Recorded only: the fetch node that reads
     /// them is out of harness scope.
     channel_copies: Vec<(String, String, String)>,
+    /// (target, mention flag) of each channel copy, in `channel_copies` order: the flag a
+    /// mentions-only channel's wake waits on.
+    channel_copy_mentions: Vec<(String, bool)>,
     /// target device id -> the destruction orders parked for it, mirroring the relay's
     /// kill list: one slot per issuer, replaced only by that issuer's NEWER deposit,
     /// all handed over on the device's next auth, each deleted only by the device's
@@ -1379,6 +1382,12 @@ impl MockRelay {
         inner.channel_copies.iter().filter(|(_, _, t)| t == target).map(|(from, _, _)| from.clone()).collect()
     }
 
+    /// The mention flag of every channel copy the relay kept for `target`, oldest first.
+    pub(crate) fn channel_copy_mentions_for(&self, target: &str) -> Vec<bool> {
+        let inner = self.inner.lock().unwrap();
+        inner.channel_copy_mentions.iter().filter(|(t, _)| t == target).map(|(_, m)| *m).collect()
+    }
+
     /// Frames on `topic` only enter its ring, as on the relay for a topic nobody
     /// subscribes to (the join ring).
     pub(crate) fn set_unsubscribed_topic(&self, topic: &str) {
@@ -2227,7 +2236,7 @@ impl RelayInner {
                     }
                 }
             }
-            WsCommand::SendChannelDirect { room_code, target_peer, .. } => {
+            WsCommand::SendChannelDirect { room_code, target_peer, mention, .. } => {
                 // Only from a socket that sees the room; a member who got the room's
                 // broadcast needs no copy.
                 if !inner.peer_in_room(&room_code, from)
@@ -2237,6 +2246,7 @@ impl RelayInner {
                 {
                     return;
                 }
+                inner.channel_copy_mentions.push((target_peer.clone(), mention));
                 inner.channel_copies.push((from.to_string(), room_code, target_peer));
             }
             // The relay acks every report it takes, naming it back (ws_handler.cpp handle_report).
@@ -89360,4 +89370,104 @@ async fn rev_dmh_a_partial_sibling_without_a_hole_never_ends_a_new_devices_fill(
         n2.store().dm_hole(&ids.f_master)
     );
     drop((f, n1, n2));
+}
+
+// lg-push35-mentions
+/// A member's @name, as the composer writes it (their profile name, spaces and a comma
+/// after it included), flags that member's offline channel copy as a mention, so a
+/// mentions-only channel wakes them; the server state holds only a short id for every
+/// member, so before this no @name ever woke anyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn lg_push35_an_at_name_flags_the_offline_members_channel_copy_as_a_mention() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, x, server_id) = three_member_server(&relay, 211, 212, 213).await;
+    expect_mls_group(&[&o, &m, &x], &server_id, 20).await;
+    let general = general_channel_of(&server_id);
+    // X's profile as O holds it; the server state names X by a short id only.
+    o.store()
+        .save_profile(&x.master_id, "Vitalik Pro", "", "", 1, None, None, "", None, None, None, None, None, None, None)
+        .unwrap();
+
+    relay.set_online(&x.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&x.device_id)).await);
+    assert!(wait_until(10, async || !o.sees_peer(&x.device_id).await).await, "O still sees X");
+    for (i, text) in ["plain chatter", "hey @Vitalik Pro, look", "@vitalik pro what now", "@Vitalik Professional"].iter().enumerate() {
+        post_channel(&o, &server_id, &general, text).await;
+        assert!(
+            wait_until(10, async || relay.channel_copy_mentions_for(&x.device_id).len() > i).await,
+            "no offline copy for post {i}"
+        );
+    }
+    assert_eq!(
+        relay.channel_copy_mentions_for(&x.device_id),
+        vec![false, true, true, false],
+        "an @name mention of the offline member was not flagged (or another name was)"
+    );
+    drop((o, m, x));
+}
+
+/// A live post and its hint say who they mention by one rule: a whole name with a space
+/// in it, any case, and the member whose name merely begins it is not mentioned. The hint
+/// still lists the name as the member wrote it, for an app that looks itself up in the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn lg_push35_a_live_post_and_its_hint_mention_the_longest_name_alone() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, mut x, server_id) = three_member_server(&relay, 214, 215, 216).await;
+    expect_mls_group(&[&o, &m, &x], &server_id, 20).await;
+    let general = general_channel_of(&server_id);
+    for node in [&o, &m, &x] {
+        for (who, name) in [(&m.master_id, "Alex"), (&x.master_id, "Alex Smith")] {
+            node.store()
+                .save_profile(who, name, "", "", 1, None, None, "", None, None, None, None, None, None, None)
+                .unwrap();
+        }
+    }
+    // (post, Alex is mentioned, Alex Smith is mentioned)
+    for (i, (text, alex, smith)) in [
+        ("plain chatter", false, false),
+        ("hey @alex smith, look", false, true),
+        ("@Alex, look", true, false),
+        ("@Alexander", false, false),
+        ("@everyone look", true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        drain_events(&mut m);
+        drain_events(&mut x);
+        let mid = format!("p35-{i}");
+        o.cmd_tx
+            .send(NodeCommand::SendChannelMessage {
+                server_id: server_id.clone(),
+                channel_id: general.clone(),
+                text: text.to_string(),
+                message_id: mid.clone(),
+                reply_to_mid: None,
+                link_preview: None,
+            })
+            .await
+            .unwrap();
+        for (node, who, expected) in [(&mut m, "Alex", alex), (&mut x, "Alex Smith", smith)] {
+            let (mut live, mut hint) = (None, None);
+            wait_event(node, std::time::Duration::from_secs(10), |ev| {
+                match ev {
+                    NetworkEvent::ChannelMessageReceived { text: t, mentions_me, .. } if t == text => live = Some(*mentions_me),
+                    NetworkEvent::ChannelNotificationHint { message_id, mentions_me, .. } if *message_id == mid => hint = Some(*mentions_me),
+                    _ => {}
+                }
+                live.is_some() && hint.is_some()
+            })
+            .await;
+            assert_eq!((live, hint), (Some(expected), Some(expected)), "{who} reading {text:?} (live, hint)");
+        }
+    }
+    drop((o, m, x));
 }

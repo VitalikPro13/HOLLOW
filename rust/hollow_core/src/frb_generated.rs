@@ -19973,7 +19973,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                 let mut var_signature = <Option<String>>::sse_decode(deserializer);
                 let mut var_publicKey = <Option<String>>::sse_decode(deserializer);
                 let mut var_albumId = <Option<String>>::sse_decode(deserializer);
-                let mut var_replyToOwn = <bool>::sse_decode(deserializer);
+                let mut var_mentionsMe = <bool>::sse_decode(deserializer);
                 let mut var_duplicate = <bool>::sse_decode(deserializer);
                 let mut var_isOwn = <bool>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ChannelMessageReceived {
@@ -19988,7 +19988,7 @@ impl SseDecode for crate::api::network::NetworkEvent {
                     signature: var_signature,
                     public_key: var_publicKey,
                     album_id: var_albumId,
-                    reply_to_own: var_replyToOwn,
+                    mentions_me: var_mentionsMe,
                     duplicate: var_duplicate,
                     is_own: var_isOwn,
                 };
@@ -20541,17 +20541,13 @@ impl SseDecode for crate::api::network::NetworkEvent {
                 let mut var_channelId = <String>::sse_decode(deserializer);
                 let mut var_fromPeer = <String>::sse_decode(deserializer);
                 let mut var_messageId = <String>::sse_decode(deserializer);
-                let mut var_hasEveryone = <bool>::sse_decode(deserializer);
-                let mut var_mentionedNames = <Vec<String>>::sse_decode(deserializer);
-                let mut var_isReplyToOwn = <bool>::sse_decode(deserializer);
+                let mut var_mentionsMe = <bool>::sse_decode(deserializer);
                 return crate::api::network::NetworkEvent::ChannelNotificationHint {
                     server_id: var_serverId,
                     channel_id: var_channelId,
                     from_peer: var_fromPeer,
                     message_id: var_messageId,
-                    has_everyone: var_hasEveryone,
-                    mentioned_names: var_mentionedNames,
-                    is_reply_to_own: var_isReplyToOwn,
+                    mentions_me: var_mentionsMe,
                 };
             }
             74 => {
@@ -26084,7 +26080,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 signature,
                 public_key,
                 album_id,
-                reply_to_own,
+                mentions_me,
                 duplicate,
                 is_own,
             } => [
@@ -26100,7 +26096,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 signature.into_into_dart().into_dart(),
                 public_key.into_into_dart().into_dart(),
                 album_id.into_into_dart().into_dart(),
-                reply_to_own.into_into_dart().into_dart(),
+                mentions_me.into_into_dart().into_dart(),
                 duplicate.into_into_dart().into_dart(),
                 is_own.into_into_dart().into_dart(),
             ]
@@ -26583,18 +26579,14 @@ impl flutter_rust_bridge::IntoDart for crate::api::network::NetworkEvent {
                 channel_id,
                 from_peer,
                 message_id,
-                has_everyone,
-                mentioned_names,
-                is_reply_to_own,
+                mentions_me,
             } => [
                 73.into_dart(),
                 server_id.into_into_dart().into_dart(),
                 channel_id.into_into_dart().into_dart(),
                 from_peer.into_into_dart().into_dart(),
                 message_id.into_into_dart().into_dart(),
-                has_everyone.into_into_dart().into_dart(),
-                mentioned_names.into_into_dart().into_dart(),
-                is_reply_to_own.into_into_dart().into_dart(),
+                mentions_me.into_into_dart().into_dart(),
             ]
             .into_dart(),
             crate::api::network::NetworkEvent::TypingStarted {
@@ -30858,7 +30850,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 signature,
                 public_key,
                 album_id,
-                reply_to_own,
+                mentions_me,
                 duplicate,
                 is_own,
             } => {
@@ -30874,7 +30866,7 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 <Option<String>>::sse_encode(signature, serializer);
                 <Option<String>>::sse_encode(public_key, serializer);
                 <Option<String>>::sse_encode(album_id, serializer);
-                <bool>::sse_encode(reply_to_own, serializer);
+                <bool>::sse_encode(mentions_me, serializer);
                 <bool>::sse_encode(duplicate, serializer);
                 <bool>::sse_encode(is_own, serializer);
             }
@@ -31356,18 +31348,14 @@ impl SseEncode for crate::api::network::NetworkEvent {
                 channel_id,
                 from_peer,
                 message_id,
-                has_everyone,
-                mentioned_names,
-                is_reply_to_own,
+                mentions_me,
             } => {
                 <i32>::sse_encode(73, serializer);
                 <String>::sse_encode(server_id, serializer);
                 <String>::sse_encode(channel_id, serializer);
                 <String>::sse_encode(from_peer, serializer);
                 <String>::sse_encode(message_id, serializer);
-                <bool>::sse_encode(has_everyone, serializer);
-                <Vec<String>>::sse_encode(mentioned_names, serializer);
-                <bool>::sse_encode(is_reply_to_own, serializer);
+                <bool>::sse_encode(mentions_me, serializer);
             }
             crate::api::network::NetworkEvent::TypingStarted {
                 peer_id,

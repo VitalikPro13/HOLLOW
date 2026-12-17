@@ -258,7 +258,7 @@ Avatar-frame ART, keyed by FRAME ID (not peer). The profile carries only the ID;
 
 ### Display Name Resolution
 
-Four helper functions (NOT in the notifier, exported as free functions):
+Five helper functions (NOT in the notifier, exported as free functions):
 
 **`displayNameFor(profiles, peerId)`** — Takes the full profiles map. Resolution order: local nickname → profile displayName → truncated peer ID. Delegates to `displayNameForPeer`.
 
@@ -267,6 +267,8 @@ Four helper functions (NOT in the notifier, exported as free functions):
 **`serverDisplayNameFor(profiles, peerId, {nickname})`** — Server context variant: server nickname → falls through to `displayNameFor`.
 
 **`serverDisplayNameForPeer(profile, peerId, {nickname})`** — Single-profile variant for server context.
+
+**`publicNameForPeer(profile, peerId, {nickname})`** — The name everyone knows: server nickname → profile displayName → short peer ID, never the local nickname. **Any text or frame that leaves the device uses this** (what a mention picker and the user menu's Mention write into the composer, the stream overlay's names, our name in a meeting's handshakes). The four above are for our own screen only: the pickers used to write the local nickname, which posted it to the whole server (fixed in lg-push35; `private_nickname_mention_test.dart`).
 
 ### Performance: .select() Pattern
 

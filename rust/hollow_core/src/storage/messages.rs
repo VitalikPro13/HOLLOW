@@ -7994,6 +7994,18 @@ impl MessageStore {
         collect_rows(rows, "profile")
     }
 
+    /// Every stored profile's display name that is not empty, by peer id.
+    pub fn profile_display_names(&self) -> Result<HashMap<String, String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer_id, display_name FROM user_profiles WHERE display_name != ''")
+            .map_err(|e| format!("Failed to prepare profile names query: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| format!("Failed to query profile names: {e}"))?;
+        Ok(collect_rows(rows, "profile name")?.into_iter().collect())
+    }
+
     /// Load a single profile WITHOUT avatar/banner blobs (light load).
     pub fn load_profile_light(&self, peer_id: &str) -> Result<Option<StoredProfile>, String> {
         let mut stmt = self

@@ -626,6 +626,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       candidates.insert(0, const _MentionCandidate(
         peerId: '',
         displayName: 'everyone',
+        sentName: 'everyone',
         subtitle: 'Notify all members',
       ));
     }
@@ -659,6 +660,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     return _MentionCandidate(
       peerId: m.peerId,
       displayName: displayName,
+      sentName: publicNameForPeer(profiles[m.peerId], m.peerId,
+          nickname: serverNick),
       subtitle: subtitle,
     );
   }
@@ -682,7 +685,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   void _acceptMention(_MentionCandidate candidate) {
     final text = _controller.text;
     final cursor = _controller.selection.baseOffset;
-    final replacement = '@${candidate.displayName} ';
+    final replacement = '@${candidate.sentName} ';
     final newText = text.replaceRange(_mentionAtPosition, cursor, replacement);
     _controller.value = TextEditingValue(
       text: newText,
@@ -2981,11 +2984,15 @@ class _VaultHealthIndicator extends ConsumerWidget {
 class _MentionCandidate {
   final String peerId;
   final String displayName;
+
+  /// What picking it writes: [displayName] may be our private nickname.
+  final String sentName;
   final String? subtitle;
 
   const _MentionCandidate({
     required this.peerId,
     required this.displayName,
+    required this.sentName,
     this.subtitle,
   });
 }
