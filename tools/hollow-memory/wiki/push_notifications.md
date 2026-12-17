@@ -206,7 +206,18 @@ db_passphrase) -> Vec<FetchedDm>`.
   of the stored state (read ONCE per wake, `Wake::server_state`). Never: a device any
   roster removed (`is_revoked`, checked before any decrypt; its `RosterNotice` is still
   heard, never kept), a blocked identity, a refused PreKey, live-only envelopes (stale
-  by replay time), oversized frames. A read frame that cannot be kept is LOGGED (its
+  by replay time), oversized frames. **Trap (fixed Dec 16, lg-push35):** the block list
+  is a process-global mirror, and a push process (the iOS extension above all) serves
+  many wakes in ONE process and never hears the app's unblock; `warm_from_store` used to
+  only ADD, so a wake that came while a friend was blocked kept that friend blocked in
+  the extension until iOS ended it, and every later DM wake of theirs read as `[]`
+  (production shows nothing). Each warm now also removes what the store's liftings
+  (`block_lifted:` settings) name, and reads the store UNDER the list's lock
+  (`blocklist::warm(read)`): a reading taken outside it could be older than a block just
+  made and lift it. The log says "DM wake from someone who is blocked" vs "not a friend".
+  Removed devices had the same trap (a friend's recovery brings one back):
+  `push_enrich` alone calls `resolver::take_revoked_from`, which makes the marks exactly
+  the store's. Never move that into `warm_from_store`: harness nodes share the map. A read frame that cannot be kept is LOGGED (its
   key is spent; sync is what brings it back).
 - **Bounds** (`storage/messages/fetch_kept.rs`): DM rooms 384 rows / 6 MiB, server rooms
   128 rows / 2 MiB, separate budgets so no server member ever evicts what a friend sent;
@@ -649,10 +660,35 @@ The legacy Olm fan-out
 path sends an EMPTY payload (push trigger only — pairwise Olm can't pre-encrypt
 for offline peers without burning ratchet slots).
 
-Per-target mention flag computed by the sender (only it has plaintext):
-`@everyone` | `@display_name` | `@server_nickname` (case-insensitive vs
-`server.members[].display_name` + `server.nicknames[].read()`) | reply-to-author
-(`get_channel_message_sender(reply_to_mid)`).
+Who a post mentions is ONE rule, `node/mentions.rs` (`PostMentions::read` once per post,
+`include(member)` per member), read by the sender (the 0x09 flag and the hint), a live post
+(`ChannelMessageReceived.mentions_me`), a received hint (`hint_names_member`) and the woken
+device (`fetch::fetched_post_mentions`); Dart only follows the verdict. A mention is
+`@everyone`, a reply to that member's post (`get_channel_message_sender(reply_to_mid)`), or
+`@name` for any of the member's names: PROFILE name (`profile_display_names()`, one query,
+only for a post with an `@` and no `@everyone`), server nickname, the server state's name,
+and the short id Dart writes for someone with no known name (`short_label` =
+`shortPeerLabel`). `@name` matches the name as written (spaces included), any case, not
+inside a longer word on either side: "@Vitalik Pro," counts, "@Vitalik Professional" does
+not count for "Vitalik Pro". **The longest member name at an `@` wins**, so "@Alex Smith"
+does not mention Alex. A phone knows only the co-member names it stores; a longer name it
+never learned outranks nothing, so it shows a banner too many, never one too few.
+**Trap (fixed Dec 16, lg-push35):** the server state's `members[].display_name` is not
+reliably a person's name: persisted it is `short_name(owner)` ("12D3KooWabcd...") or
+`admission_name` ("abcd...wxyz"), and only a live profile arrival writes the profile name
+there, in memory. The old rule compared whitespace-split tokens to it and the nickname, so
+an `@name` rarely flagged a push or kept a banner in a mentions-only channel (`@everyone`
+and replies worked; unit fixtures had named members "Alice"). Both ends need the fix: an
+older SENDER still sends `mention=0`, and the relay never wakes a mentions-only channel.
+**Limit, a rename:** each end judges with the names it holds. Until the phone holds the new
+name (rename on the desktop, phone app not opened since), "@NewName" wakes it and shows
+nothing; a sender still holding the old name writes "@OldName", with the same end.
+
+**The hint** (`ch_hint` / `notif_hint`) keeps its wire fields. `mentioned_names` lists a
+member's WHOLE name as the sender holds it where one stands after the `@`, else the bare
+word as before 0.15.2, so an older app (which looks its own name up in the list as it is)
+now counts names with spaces or a comma behind them too. From an older sender a name with a
+space still arrives as its first word and does not count; the live post does.
 
 ### Relay (`handle_binary_channel_direct`, ws_handler.cpp)
 Only acts when the target is FULLY offline (online members got the broadcast):

@@ -20338,7 +20338,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           signature: dco_decode_opt_String(raw[9]),
           publicKey: dco_decode_opt_String(raw[10]),
           albumId: dco_decode_opt_String(raw[11]),
-          replyToOwn: dco_decode_bool(raw[12]),
+          mentionsMe: dco_decode_bool(raw[12]),
           duplicate: dco_decode_bool(raw[13]),
           isOwn: dco_decode_bool(raw[14]),
         );
@@ -20665,9 +20665,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           channelId: dco_decode_String(raw[2]),
           fromPeer: dco_decode_String(raw[3]),
           messageId: dco_decode_String(raw[4]),
-          hasEveryone: dco_decode_bool(raw[5]),
-          mentionedNames: dco_decode_list_String(raw[6]),
-          isReplyToOwn: dco_decode_bool(raw[7]),
+          mentionsMe: dco_decode_bool(raw[5]),
         );
       case 74:
         return NetworkEvent_TypingStarted(
@@ -24780,7 +24778,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         var var_signature = sse_decode_opt_String(deserializer);
         var var_publicKey = sse_decode_opt_String(deserializer);
         var var_albumId = sse_decode_opt_String(deserializer);
-        var var_replyToOwn = sse_decode_bool(deserializer);
+        var var_mentionsMe = sse_decode_bool(deserializer);
         var var_duplicate = sse_decode_bool(deserializer);
         var var_isOwn = sse_decode_bool(deserializer);
         return NetworkEvent_ChannelMessageReceived(
@@ -24795,7 +24793,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           signature: var_signature,
           publicKey: var_publicKey,
           albumId: var_albumId,
-          replyToOwn: var_replyToOwn,
+          mentionsMe: var_mentionsMe,
           duplicate: var_duplicate,
           isOwn: var_isOwn,
         );
@@ -25239,17 +25237,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         var var_channelId = sse_decode_String(deserializer);
         var var_fromPeer = sse_decode_String(deserializer);
         var var_messageId = sse_decode_String(deserializer);
-        var var_hasEveryone = sse_decode_bool(deserializer);
-        var var_mentionedNames = sse_decode_list_String(deserializer);
-        var var_isReplyToOwn = sse_decode_bool(deserializer);
+        var var_mentionsMe = sse_decode_bool(deserializer);
         return NetworkEvent_ChannelNotificationHint(
           serverId: var_serverId,
           channelId: var_channelId,
           fromPeer: var_fromPeer,
           messageId: var_messageId,
-          hasEveryone: var_hasEveryone,
-          mentionedNames: var_mentionedNames,
-          isReplyToOwn: var_isReplyToOwn,
+          mentionsMe: var_mentionsMe,
         );
       case 74:
         var var_peerId = sse_decode_String(deserializer);
@@ -29652,7 +29646,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         signature: final signature,
         publicKey: final publicKey,
         albumId: final albumId,
-        replyToOwn: final replyToOwn,
+        mentionsMe: final mentionsMe,
         duplicate: final duplicate,
         isOwn: final isOwn,
       ):
@@ -29668,7 +29662,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_opt_String(signature, serializer);
         sse_encode_opt_String(publicKey, serializer);
         sse_encode_opt_String(albumId, serializer);
-        sse_encode_bool(replyToOwn, serializer);
+        sse_encode_bool(mentionsMe, serializer);
         sse_encode_bool(duplicate, serializer);
         sse_encode_bool(isOwn, serializer);
       case NetworkEvent_MessageSent(
@@ -30107,18 +30101,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         channelId: final channelId,
         fromPeer: final fromPeer,
         messageId: final messageId,
-        hasEveryone: final hasEveryone,
-        mentionedNames: final mentionedNames,
-        isReplyToOwn: final isReplyToOwn,
+        mentionsMe: final mentionsMe,
       ):
         sse_encode_i_32(73, serializer);
         sse_encode_String(serverId, serializer);
         sse_encode_String(channelId, serializer);
         sse_encode_String(fromPeer, serializer);
         sse_encode_String(messageId, serializer);
-        sse_encode_bool(hasEveryone, serializer);
-        sse_encode_list_String(mentionedNames, serializer);
-        sse_encode_bool(isReplyToOwn, serializer);
+        sse_encode_bool(mentionsMe, serializer);
       case NetworkEvent_TypingStarted(
         peerId: final peerId,
         serverId: final serverId,

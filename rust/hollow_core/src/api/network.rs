@@ -183,7 +183,7 @@ pub enum NetworkEvent {
     RoomCleared,
     Listening { address: String },
     MessageReceived { from_peer: String, text: String, timestamp: i64, message_id: String, reply_to_mid: String, link_preview: Option<LinkPreviewRef>, signature: Option<String>, public_key: Option<String>, album_id: Option<String>, is_own: bool, duplicate: bool },
-    ChannelMessageReceived { server_id: String, channel_id: String, from_peer: String, text: String, timestamp: i64, message_id: String, reply_to_mid: String, link_preview: Option<LinkPreviewRef>, signature: Option<String>, public_key: Option<String>, album_id: Option<String>, reply_to_own: bool, duplicate: bool, is_own: bool },
+    ChannelMessageReceived { server_id: String, channel_id: String, from_peer: String, text: String, timestamp: i64, message_id: String, reply_to_mid: String, link_preview: Option<LinkPreviewRef>, signature: Option<String>, public_key: Option<String>, album_id: Option<String>, mentions_me: bool, duplicate: bool, is_own: bool },
     MessageSent { to_peer: String, message_id: String, timestamp: i64, signature: Option<String>, public_key: Option<String> },
     ChannelMessageSent { server_id: String, channel_id: String, message_id: String, timestamp: i64, signature: Option<String>, public_key: Option<String> },
     MessageSendFailed { to_peer: String, error: String },
@@ -319,10 +319,8 @@ pub enum NetworkEvent {
     ChannelNotificationHint {
         server_id: String, channel_id: String, from_peer: String,
         message_id: String,
-        has_everyone: bool, mentioned_names: Vec<String>,
-        /// True only when the message replies to one of OUR messages. Hints
-        /// from pre-0.9.1 senders carry no reply author, so this stays false.
-        is_reply_to_own: bool,
+        /// The post mentions us, as the sender's list of names reads here.
+        mentions_me: bool,
     },
     // -- Typing indicator events (Phase 3.5) --
     TypingStarted { peer_id: String, server_id: String, channel_id: String },
@@ -987,8 +985,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::MessageReceived { from_peer, text, timestamp, message_id, reply_to_mid, link_preview, signature, public_key, album_id, is_own, duplicate } => {
             NetworkEvent::MessageReceived { from_peer, text, timestamp, message_id, reply_to_mid, link_preview: link_preview.map(Into::into), signature, public_key, album_id: album_id.map(|a| *a), is_own, duplicate }
         }
-        node::NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, text, timestamp, message_id, reply_to_mid, link_preview, signature, public_key, album_id, reply_to_own, duplicate, is_own } => {
-            NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, text, timestamp, message_id, reply_to_mid, link_preview: link_preview.map(Into::into), signature, public_key, album_id: album_id.map(|a| *a), reply_to_own, duplicate, is_own }
+        node::NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, text, timestamp, message_id, reply_to_mid, link_preview, signature, public_key, album_id, mentions_me, duplicate, is_own } => {
+            NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, text, timestamp, message_id, reply_to_mid, link_preview: link_preview.map(Into::into), signature, public_key, album_id: album_id.map(|a| *a), mentions_me, duplicate, is_own }
         }
         node::NetworkEvent::MessageSent { to_peer, message_id, timestamp, signature, public_key } => {
             NetworkEvent::MessageSent { to_peer, message_id, timestamp, signature, public_key }
@@ -1178,10 +1176,10 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::RelaySuspended => NetworkEvent::RelaySuspended,
         node::NetworkEvent::RelayClockOffset { offset_secs } => NetworkEvent::RelayClockOffset { offset_secs },
         node::NetworkEvent::ChannelNotificationHint {
-            server_id, channel_id, from_peer, message_id, has_everyone, mentioned_names, is_reply_to_own,
+            server_id, channel_id, from_peer, message_id, mentions_me,
         } => {
             NetworkEvent::ChannelNotificationHint {
-                server_id, channel_id, from_peer, message_id, has_everyone, mentioned_names, is_reply_to_own,
+                server_id, channel_id, from_peer, message_id, mentions_me,
             }
         }
         node::NetworkEvent::TypingStarted { peer_id, server_id, channel_id } => {

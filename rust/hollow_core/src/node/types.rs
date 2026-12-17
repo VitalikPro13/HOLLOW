@@ -336,9 +336,9 @@ pub(crate) enum NetworkEvent {
         duplicate: bool },
     ChannelMessageReceived { server_id: String, channel_id: String, from_peer: String, text: String, timestamp: i64, message_id: String, reply_to_mid: String, link_preview: Option<LinkPreviewRef>, signature: Option<String>, public_key: Option<String>,
         album_id: Option<BoxedAlbumId>,
-        /// True when `reply_to_mid` points at a message WE authored; Dart's
-        /// mentions-only notification gate reads this.
-        reply_to_own: bool,
+        /// The post mentions us (`node/mentions.rs`: @everyone, one of our names, a
+        /// reply to our post); Dart's mentions-only gates read this, never the text.
+        mentions_me: bool,
         /// Same contract as [`NetworkEvent::MessageReceived::duplicate`].
         duplicate: bool,
         /// Authored by ANY of our own devices (a sibling echo or catch-up of our
@@ -490,10 +490,9 @@ pub(crate) enum NetworkEvent {
     ChannelNotificationHint {
         server_id: String, channel_id: String, from_peer: String,
         message_id: String,
-        has_everyone: bool, mentioned_names: Vec<String>,
-        /// True only when the message replies to one of OUR messages. Pre-0.9.1
-        /// senders cannot tell us the reply author, so this stays false for them.
-        is_reply_to_own: bool,
+        /// Same contract as [`NetworkEvent::ChannelMessageReceived::mentions_me`], judged
+        /// on the names the sender listed.
+        mentions_me: bool,
     },
     // -- Typing indicator events --
     TypingStarted { peer_id: String, server_id: String, channel_id: String },

@@ -1683,7 +1683,7 @@ sealed class NetworkEvent with _$NetworkEvent {
     String? signature,
     String? publicKey,
     String? albumId,
-    required bool replyToOwn,
+    required bool mentionsMe,
     required bool duplicate,
     required bool isOwn,
   }) = NetworkEvent_ChannelMessageReceived;
@@ -2029,12 +2029,9 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String channelId,
     required String fromPeer,
     required String messageId,
-    required bool hasEveryone,
-    required List<String> mentionedNames,
 
-    /// True only when the message replies to one of OUR messages. Hints
-    /// from pre-0.9.1 senders carry no reply author, so this stays false.
-    required bool isReplyToOwn,
+    /// The post mentions us, as the sender's list of names reads here.
+    required bool mentionsMe,
   }) = NetworkEvent_ChannelNotificationHint;
   const factory NetworkEvent.typingStarted({
     required String peerId,

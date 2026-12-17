@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 /// device_peer_id → master_peer_id. Only contains entries learned from verified
 /// device lists (plus our own devices, self-seeded at startup).
@@ -182,9 +182,12 @@ pub(crate) fn warm_from_store(store: &crate::storage::MessageStore) {
             mark_revoked_by(&master, std::slice::from_ref(&device));
         }
     }
-    if let Ok(blocked) = store.load_blocked_peers() {
-        super::blocklist::warm(&blocked);
-    }
+    super::blocklist::warm(|| {
+        // The liftings first: a block the app's process makes between the two reads is then
+        // in the second one, and wins.
+        let lifted = store.lifted_blocks().into_iter().map(|(master, _)| master).collect();
+        Some(super::blocklist::StoredBlocks { blocked: store.load_blocked_peers().ok()?, lifted })
+    });
 }
 
 /// Snapshot all known (device, master) links for the FFI attribution layer. A
@@ -229,7 +232,8 @@ pub(crate) fn forget(device_peer_id: &str) {
 /// exchange refuse them. Persist through `record_revoked_devices` as well. A revoked
 /// device is no one's device, so its link goes too and [`same_identity`] never counts it.
 pub(crate) fn mark_revoked_by(master: &str, device_peer_ids: &[String]) {
-    if let Ok(mut map) = revoked().write() {
+    {
+        let mut map = revoked().write().unwrap_or_else(PoisonError::into_inner);
         for d in device_peer_ids {
             map.entry(d.clone()).or_default().insert(master.to_string());
         }
@@ -239,6 +243,23 @@ pub(crate) fn mark_revoked_by(master: &str, device_peer_ids: &[String]) {
             map.remove(d);
         }
     }
+    changed();
+}
+
+/// Make the marks exactly what the store holds. For the iOS extension, which lives across
+/// many wakes and never hears a recovery the app followed, so a device brought back would
+/// stay refused there. Never from [`warm_from_store`]: harness nodes share this map, and
+/// one node's restart would lift the others' marks. Marks that will not read are kept.
+pub(crate) fn take_revoked_from(store: &crate::storage::MessageStore) {
+    // Read under the lock, or a wake running beside this one could have its newer marks
+    // replaced by an older reading.
+    let mut map = revoked().write().unwrap_or_else(PoisonError::into_inner);
+    let Ok(marks) = store.revoked_marks() else { return };
+    map.clear();
+    for (device, master) in marks {
+        map.entry(device).or_default().insert(master);
+    }
+    drop(map);
     changed();
 }
 
@@ -262,10 +283,7 @@ pub(crate) fn unmark_revoked_by(master: &str, device_peer_ids: &[String]) {
 /// every identity it joins, so a removed key standing in another roster is refused
 /// there too. Unknown ids are false.
 pub(crate) fn is_revoked(device_peer_id: &str) -> bool {
-    revoked()
-        .read()
-        .map(|m| m.contains_key(device_peer_id))
-        .unwrap_or(false)
+    revoked().read().unwrap_or_else(PoisonError::into_inner).contains_key(device_peer_id)
 }
 
 /// The identities whose rosters removed this device id, sorted.
@@ -288,10 +306,8 @@ pub(crate) fn revoked_by(master: &str) -> Vec<String> {
 
 /// True iff `master`'s roster is one that removed this device id.
 pub(crate) fn is_revoked_by(master: &str, device_peer_id: &str) -> bool {
-    revoked()
-        .read()
-        .map(|m| m.get(device_peer_id).is_some_and(|masters| masters.contains(master)))
-        .unwrap_or(false)
+    let map = revoked().read().unwrap_or_else(PoisonError::into_inner);
+    map.get(device_peer_id).is_some_and(|masters| masters.contains(master))
 }
 
 /// [`mark_revoked_by`] for tests that need a refused device and no roster behind it.

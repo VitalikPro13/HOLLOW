@@ -13841,7 +13841,7 @@ async fn handle_incoming_request_inner(
                             MessageEnvelope::ChannelHint { sid, cid, mid, has_everyone, mentioned_names, reply_to_sender } => {
                                 message_ops::deliver_channel_hint(
                                     event_tx, server_states, local_peer_str, &sender_peer_id,
-                                    sid, cid, mid, has_everyone, mentioned_names, reply_to_sender,
+                                    sid, cid, mid, has_everyone, mentioned_names, reply_to_sender, db_path, db_passphrase,
                                 ).await;
                             }
 
@@ -15321,12 +15321,9 @@ async fn handle_incoming_request_inner(
                     .unwrap_or_default()
             };
             for (master, blocked) in &blocks_changed {
-                if *blocked {
-                    super::blocklist::block(master);
-                } else {
-                    super::blocklist::unblock(master);
-                }
-                social::handle_block_changed(ws_cmd_tx, pending_messages, local_peer_str, master, *blocked, db_path, db_passphrase).await;
+                // Stored before the await above, so a newer local block or unblock may stand.
+                let blocked = social::settle_block(master, *blocked, db_path, db_passphrase);
+                social::handle_block_changed(ws_cmd_tx, pending_messages, local_peer_str, master, blocked, db_path, db_passphrase).await;
             }
             if !blocks_changed.is_empty() {
                 let _ = event_tx.send(NetworkEvent::BlockListChanged).await;
@@ -15648,7 +15645,7 @@ async fn handle_incoming_request_inner(
         HavenMessage::ChannelNotificationHint { server_id, channel_id, message_id, has_everyone, mentioned_names, is_reply: _, reply_to_sender } => {
             message_ops::deliver_channel_hint(
                 event_tx, server_states, local_peer_str, peer_str,
-                server_id, channel_id, message_id, has_everyone, mentioned_names, reply_to_sender,
+                server_id, channel_id, message_id, has_everyone, mentioned_names, reply_to_sender, db_path, db_passphrase,
             ).await;
         }
 

@@ -381,7 +381,7 @@ void main() {
             timestamp: 1,
             messageId: 'm1',
             replyToMid: '',
-            replyToOwn: false,
+            mentionsMe: true,
             duplicate: false,
             isOwn: false));
     await tester.pump();
