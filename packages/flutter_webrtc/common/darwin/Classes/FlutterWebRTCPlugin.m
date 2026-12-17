@@ -160,7 +160,8 @@ void postEvent(FlutterEventSink _Nullable sink, id _Nullable event) {
 // on macOS, or from the ReplayKit broadcast extension's app-audio messages
 // on iOS (relayed via hollowForwardScreenShareAudioPcm:).
 @interface HollowScreenAudioStreamHandler : NSObject <FlutterStreamHandler>
-@property(nonatomic, copy, nullable) FlutterEventSink sink;
+// Atomic: the capture thread reads it while the main thread clears it.
+@property(atomic, copy, nullable) FlutterEventSink sink;
 @end
 
 @implementation HollowScreenAudioStreamHandler
@@ -386,7 +387,8 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 
   self.peerConnections = [NSMutableDictionary new];
   self.localStreams = [NSMutableDictionary new];
-  self.localTracks = [NSMutableDictionary new];
+  // Locked: ensureAudioSession reads it on WebRTC's signaling thread.
+  self.localTracks = [HollowLockedDictionary new];
   self.renders = [NSMutableDictionary new];
   self.frameCryptors = [NSMutableDictionary new];
   self.dataCryptors = [NSMutableDictionary new];
@@ -411,26 +413,26 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 
 - (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar {
   for (RTCPeerConnection* peerConnection in _peerConnections.allValues) {
-    for (RTCDataChannel* dataChannel in peerConnection.dataChannels) {
+    for (RTCDataChannel* dataChannel in peerConnection.dataChannels.allValues) {
       dataChannel.eventSink = nil;
     }
     peerConnection.eventSink = nil;
   }
-  _eventSink = nil;
+  self.eventSink = nil;
 }
 
 #pragma mark - FlutterStreamHandler methods
 
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
 - (FlutterError* _Nullable)onCancelWithArguments:(id _Nullable)arguments {
-  _eventSink = nil;
+  self.eventSink = nil;
   return nil;
 }
 
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
 - (FlutterError* _Nullable)onListenWithArguments:(id _Nullable)arguments
                                        eventSink:(nonnull FlutterEventSink)sink {
-  _eventSink = sink;
+  self.eventSink = sink;
   return nil;
 }
 
@@ -758,9 +760,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
                             constraints:[self parseMediaConstraints:constraints]
                                delegate:self];
 
-    peerConnection.remoteStreams = [NSMutableDictionary new];
-    peerConnection.remoteTracks = [NSMutableDictionary new];
-    peerConnection.dataChannels = [NSMutableDictionary new];
+    peerConnection.remoteStreams = [HollowLockedDictionary new];
+    peerConnection.remoteTracks = [HollowLockedDictionary new];
+    peerConnection.dataChannels = [HollowLockedDictionary new];
 
     NSString* peerConnectionId = [[NSUUID UUID] UUIDString];
     peerConnection.flutterId = peerConnectionId;
@@ -1551,13 +1553,10 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
       [peerConnection.remoteTracks removeAllObjects];
 
       // Clean up peerConnection's dataChannels.
-      NSMutableDictionary<NSString*, RTCDataChannel*>* dataChannels = peerConnection.dataChannels;
-      for (NSString* dataChannelId in dataChannels) {
-        dataChannels[dataChannelId].delegate = nil;
-        // There is no need to close the RTCDataChannel because it is owned by the
-        // RTCPeerConnection and the latter will close the former.
-      }
-      [dataChannels removeAllObjects];
+      // There is no need to close them: the RTCPeerConnection owns and closes them.
+      // Only after [close], as in peerConnectionClose:.
+      [peerConnection.dataChannels removeAllObjects];
+      peerConnection.closingDataChannels = nil;
     }
     [self deactiveRtcAudioSession];
     result(nil);

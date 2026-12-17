@@ -9,8 +9,8 @@
 }
 
 - (void)setEventSink:(FlutterEventSink)eventSink {
-  objc_setAssociatedObject(self, @selector(eventSink), eventSink,
-                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  // Atomic: WebRTC's threads read it while the main thread clears it.
+  objc_setAssociatedObject(self, @selector(eventSink), eventSink, OBJC_ASSOCIATION_RETAIN);
 }
 
 - (FlutterEventChannel*)eventChannel {

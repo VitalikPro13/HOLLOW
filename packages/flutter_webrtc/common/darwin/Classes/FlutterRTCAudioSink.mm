@@ -56,8 +56,9 @@ void RTCAudioSinkCallback (void *object, const void *audio_data, int bits_per_sa
     @autoreleasepool {
         FlutterRTCAudioSink* sink = (__bridge FlutterRTCAudioSink*)(object);
         sink.format = formatDesc;
-        if (sink.bufferCallback != nil) {
-            sink.bufferCallback(buffer);
+        void (^callback)(CMSampleBufferRef) = sink.bufferCallback;
+        if (callback != nil) {
+            callback(buffer);
         } else {
             NSLog(@"Buffer callback is nil");
         }

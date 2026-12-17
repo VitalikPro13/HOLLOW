@@ -10,7 +10,8 @@
 #endif
 
 @property(nonatomic, strong) NSObject<FlutterBinaryMessenger>* _Nonnull messenger;
-@property(nonatomic, strong) FlutterEventSink _Nullable eventSink;
+// Atomic: WebRTC's render thread reads it while the main thread clears it.
+@property(atomic, strong) FlutterEventSink _Nullable eventSink;
 @property(nonatomic) int64_t viewId;
 @property(nonatomic, strong) RTCVideoTrack* _Nullable videoTrack;
 

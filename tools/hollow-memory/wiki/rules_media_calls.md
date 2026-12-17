@@ -722,9 +722,39 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
-  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (24 modes: 10 registrar modes under
-  TSan + ASan, any host with GLib, plus `ice-servers`, `share-pick`, `share-target-linux`, `voice-swap`, `voice-swap-darwin`, `voice-abi`, `voice-abi-real`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin`, `share-windows-darwin`, `broadcast-parser-darwin`, `broadcast-math-darwin`, `broadcast-socket-darwin`, `broadcast-log-darwin` and `log-sink-severity-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (26 modes: 10 registrar modes under
+  TSan + ASan, any host with GLib, plus `ice-servers`, `data-channels`, `share-pick`, `share-target-linux`, `voice-swap`, `voice-swap-darwin`, `voice-abi`, `voice-abi-real`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin`, `share-windows-darwin`, `broadcast-parser-darwin`, `broadcast-math-darwin`, `broadcast-socket-darwin`, `broadcast-log-darwin`, `log-sink-severity-darwin` and `event-race-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
+- The DARWIN plugin (Mac + iPhone) shares each connection's state between WebRTC's SIGNALING
+  thread (every delegate callback) and the MAIN thread (every Dart call). Until 0.15.2 nothing
+  guarded it and the heap corrupted: the Dec 13 Mac abort in Flutter's `EmbedderTaskRunner::PostTask`
+  (a pending task found with an empty closure) matches a glare teardown. Crash reports of this kind
+  name innocent code (Flutter, libdispatch, WebRTC). Rules:
+  - A data channel must NEVER be freed inside one of its own callbacks. WebRTC (m144
+    `pc/sctp_data_channel.cc`, `ObserverAdapter::CachedGetters`) writes a null to the channel's
+    adapter as every callback returns, and the adapter dies with the channel's last reference; the
+    field sits where Flutter's pending task keeps its closure. The stock SDK's callback holds the
+    channel strongly even with a nil delegate, so clearing the delegate is not enough: a channel
+    Dart closes stays in `closingDataChannels` until WebRTC says "closed", then one wait for the
+    signaling thread, then it goes (`retireDataChannel`). Connection close lets go of the rest only
+    AFTER `[close]`: it runs on the signaling thread and ends every channel callback, so it needs no
+    further wait. Main thread only.
+  - Bounds: closing channels hold their stream ids (1024 at most); a connection already holding 16
+    (`kHollowMaxDataChannels`, ours included) refuses its peer's next one, since each is kept until
+    the connection closes and a peer can open and close them without end. Hollow uses one. Android,
+    Windows and Linux have no such bound yet.
+  - A data channel's event sink and queue are touched on the main thread ONLY (`sendEvent` hops,
+    `listen` hands the queue over in place, never posted, or a newer event overtakes it). Every sink
+    or callback block another thread reads is ATOMIC and set through its property, never its ivar
+    (peer connection, frame cryptor, plugin, share audio, platform view, ScreenCaptureKit capturers,
+    audio sink); the video renderer reads its own on the main thread.
+  - `dataChannels`, `remoteTracks`, `remoteStreams`, `localTracks` are `HollowLockedDictionary` (a
+    bulk NSDictionary method it does not override is unsafe; objects are released outside its lock,
+    since a WebRTC dealloc waits for the signaling thread).
+  - Every method call answers Dart, errors too.
+  - Proof: `run_native_tests.sh event-race-darwin` (`CLASSES_DIR` = another copy, `WEBRTC_FW` = the
+    pod without a `pod install`). It counts channels freed inside a callback, which is exact where a
+    crash is luck; `DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib <test> open` shows the write.
 
 ## Screen share
 

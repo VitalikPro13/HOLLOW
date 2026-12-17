@@ -59,7 +59,8 @@ typedef void (^CapturerStopHandler)(CompletionHandler _Nonnull handler);
     UIViewController* _Nullable viewController; /*for broadcast or ReplayKit */
 #endif
 
-@property(nonatomic, strong) FlutterEventSink _Nullable eventSink;
+// Atomic: the log sink reads it on whichever WebRTC thread logs.
+@property(atomic, strong) FlutterEventSink _Nullable eventSink;
 @property(nonatomic, strong) NSObject<FlutterBinaryMessenger>* _Nonnull messenger;
 @property(nonatomic, strong) RTCCameraVideoCapturer* _Nullable videoCapturer;
 @property(nonatomic, strong) FlutterRTCFrameCapturer* _Nullable frameCapturer;
