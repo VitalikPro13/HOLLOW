@@ -5,6 +5,7 @@
 #include "flutter_frame_capturer.h"
 #include "rtc_dtmf_sender.h"
 #include "rtc_rtp_parameters.h"
+#include "task_runner.h"
 
 namespace flutter_webrtc_plugin {
 
@@ -458,6 +459,7 @@ void FlutterPeerConnection::RTCPeerConnectionDispose(
   auto it = base_->peerconnection_observers_.find(uuid);
   if (it != base_->peerconnection_observers_.end())
     base_->peerconnection_observers_.erase(it);
+  base_->RemoveDataChannelsOf(uuid);
 
   result->Success();
 }
@@ -687,7 +689,7 @@ void FlutterPeerConnection::AddTransceiver(
     std::unique_ptr<MethodResultProxy> result) {
   std::shared_ptr<MethodResultProxy> result_ptr(result.release());
 
-  RTCMediaTrack* track = base_->MediaTrackForId(trackId);
+  scoped_refptr<RTCMediaTrack> track = base_->MediaTrackForId(trackId);
   RTCMediaType type = stringToMediaType(mediaType);
 
   if (0 < transceiverInit.size()) {
@@ -1346,7 +1348,10 @@ void FlutterPeerConnectionObserver::OnAddStream(
 
     videoTracks.push_back(EncodableValue(videoTrack));
   }
-  remote_streams_[streamId] = scoped_refptr<RTCMediaStream>(stream);
+  {
+    std::lock_guard<std::mutex> lock(remote_mutex_);
+    remote_streams_[streamId] = stream;
+  }
   params[EncodableValue("videoTracks")] = EncodableValue(videoTracks);
 
   event_channel_->Success(EncodableValue(params));
@@ -1398,7 +1403,7 @@ void FlutterPeerConnectionObserver::OnTrack(
   if (track) {
     // Unified Plan permits tracks without a stream. Volume and renderer
     // lookups must still resolve the track sent in this event.
-    std::lock_guard<std::mutex> lock(remote_tracks_mutex_);
+    std::lock_guard<std::mutex> lock(remote_mutex_);
     remote_tracks_[track->id().std_string()] = track;
   }
   EncodableMap params;
@@ -1424,7 +1429,7 @@ void FlutterPeerConnectionObserver::OnRemoveTrack(
   auto track = receiver->track();
   if (!track) return;
   {
-    std::lock_guard<std::mutex> lock(remote_tracks_mutex_);
+    std::lock_guard<std::mutex> lock(remote_mutex_);
     remote_tracks_.erase(track->id().std_string());
   }
 
@@ -1467,14 +1472,19 @@ void FlutterPeerConnectionObserver::OnDataChannel(
   std::string event_channel =
       "FlutterWebRTC/dataChannelEvent" + id_ + channel_uuid;
 
-  std::unique_ptr<FlutterRTCDataChannelObserver> observer(
-      new FlutterRTCDataChannelObserver(data_channel, base_->messenger_,
-                                        base_->task_runner_,
-                                        event_channel));
-
-  base_->lock();
-  base_->data_channel_observers_[channel_uuid] = std::move(observer);
-  base_->unlock();
+  // HOLLOW: this is WebRTC's signaling thread. Observing starts here, or the
+  // peer's first messages are lost; the event channel queues them. The rest
+  // runs on the platform thread, posted before the event below, so Dart finds
+  // the handler when it hears of the channel.
+  auto observer = std::make_shared<FlutterRTCDataChannelObserver>(
+      data_channel,
+      EventChannelProxy::CreateUnregistered(
+          base_->messenger_, base_->task_runner_, event_channel),
+      id_);
+  base_->task_runner_->EnqueueTask(
+      [base = base_, channel_uuid, observer = std::move(observer)]() mutable {
+        base->AddRemoteDataChannel(channel_uuid, std::move(observer));
+      });
 
   EncodableMap params;
   params[EncodableValue("event")] = "didOpenDataChannel";
@@ -1493,6 +1503,7 @@ void FlutterPeerConnectionObserver::OnRenegotiationNeeded() {
 
 scoped_refptr<RTCMediaStream> FlutterPeerConnectionObserver::MediaStreamForId(
     const std::string& id) {
+  std::lock_guard<std::mutex> lock(remote_mutex_);
   auto it = remote_streams_.find(id);
   if (it != remote_streams_.end())
     return (*it).second;
@@ -1501,13 +1512,14 @@ scoped_refptr<RTCMediaStream> FlutterPeerConnectionObserver::MediaStreamForId(
 
 scoped_refptr<RTCMediaTrack> FlutterPeerConnectionObserver::MediaTrackForId(
     const std::string& id) {
+  std::vector<scoped_refptr<RTCMediaStream>> streams;
   {
-    std::lock_guard<std::mutex> lock(remote_tracks_mutex_);
+    std::lock_guard<std::mutex> lock(remote_mutex_);
     auto track = remote_tracks_.find(id);
     if (track != remote_tracks_.end()) return track->second;
+    for (const auto& stream : remote_streams_) streams.push_back(stream.second);
   }
-  for (auto it = remote_streams_.begin(); it != remote_streams_.end(); it++) {
-    auto remoteStream = (*it).second;
+  for (const auto& remoteStream : streams) {
     auto audio_tracks = remoteStream->audio_tracks();
     for (auto track : audio_tracks.std_vector()) {
       if (track->id().std_string() == id) {
@@ -1525,9 +1537,13 @@ scoped_refptr<RTCMediaTrack> FlutterPeerConnectionObserver::MediaTrackForId(
 }
 
 void FlutterPeerConnectionObserver::RemoveStreamForId(const std::string& id) {
+  scoped_refptr<RTCMediaStream> removed;
+  std::lock_guard<std::mutex> lock(remote_mutex_);
   auto it = remote_streams_.find(id);
-  if (it != remote_streams_.end())
+  if (it != remote_streams_.end()) {
+    removed.swap(it->second);
     remote_streams_.erase(it);
+  }
 }
 
 }  // namespace flutter_webrtc_plugin
