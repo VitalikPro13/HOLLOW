@@ -38,9 +38,9 @@ size_t hint_sessions(const RelayState& st, SocketOf&& socket_of, Send&& send, Dr
     return told;
 }
 
-// The SIGTERM tick: the hints, the held wakes (no snapshot keeps them), then the
-// snapshot, then the close, in one call on the loop thread, so the snapshot holds every
-// frame counted so far and nothing counted is written after it.
+// The SIGTERM tick: the hints, the held wakes and channel pushes (no snapshot keeps
+// them), then the snapshot, then the close, in one call on the loop thread, so the
+// snapshot holds every frame counted so far and nothing counted is written after it.
 template <typename SocketOf, typename Send, typename Draw, typename Wakes, typename Snapshot, typename Close>
 void shutdown(const RelayState& st, SocketOf&& socket_of, Send&& send, Draw&& draw, Wakes&& wakes,
               Snapshot&& snapshot, Close&& close) {

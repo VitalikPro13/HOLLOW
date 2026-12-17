@@ -42,6 +42,7 @@ LIBS="$SODIUM_LIB -lcrypto"
 run test_auth_frame
 run test_binary_frame
 run test_breaker
+run test_chan_pace
 run test_client_json
 run test_conn_book
 run test_conn_limits

@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
             }, 5000, 5000);
             g_shutdown.timers.push_back(door_timer);
 
-            // DM wakes held inside a debounce go when it ends (1s).
+            // Held DM wakes and channel pushes go when their gaps end (1s).
             auto* wake_timer = us_create_timer(loop, 0, sizeof(RelayState*));
             *reinterpret_cast<RelayState**>(us_timer_ext(wake_timer)) = &state;
             us_timer_set(wake_timer, [](struct us_timer_t* t) {
@@ -309,7 +309,7 @@ int main(int argc, char** argv) {
     app.run();
 
     // The wakes the stop sent go out before the worker dies with the process.
-    if (!drain_pushes(std::chrono::seconds(3))) fprintf(stderr, "[main] Some push wakes were not sent before the stop\n");
+    if (!drain_pushes()) fprintf(stderr, "[main] Some push wakes were not sent before the stop\n");
     state.reports.save_if_dirty();
     fprintf(stderr, "[main] Hollow relay shut down\n");
     return 0;

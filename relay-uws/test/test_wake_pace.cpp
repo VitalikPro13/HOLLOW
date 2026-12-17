@@ -1,13 +1,19 @@
-// Unit tests for the DM wake pace (src/wake_pace.h): a wake asked for inside the
-// debounce is held to its end, never dropped, one per device, naming the first sender;
-// a wake sent meanwhile covers it or moves it on; a stopping relay sends them all.
+// Unit tests for the DM wake pace (src/wake_pace.h): a wake asked for inside a device's
+// gap waits for its end, never dropped; every waiting sender gets its own wake, at most
+// PER_GAP a gap; past the first thirty wakes of an hour the gap is two minutes, never
+// silence; address shares take turns, so no stranger's crowd keeps a friend waiting past
+// the stated bound; the table stays bounded by what it really takes, and a flood sheds only
+// its own share; a stopping relay hands out every waiting wake.
 //
 // Build + run from relay-uws/test (header-only):
 //   g++ -std=c++17 -I../src test_wake_pace.cpp -o test_wake_pace && ./test_wake_pace
 
+#include "heap_count.h"
 #include "wake_pace.h"
 
 #include <cstdio>
+#include <random>
+#include <set>
 #include <string>
 
 static int failures = 0;
@@ -21,49 +27,388 @@ static void check(const std::string& label, bool ok) {
     }
 }
 
-int main() {
-    using namespace std::chrono;
-    using wake_pace::Clock;
+using namespace std::chrono;
+using wake_pace::Clock;
+using wake_pace::Verdict;
+
+static Verdict send_all(const std::string&, const std::string&) { return Verdict::Send; }
+
+// The senders woken for `device` in `w`, in order.
+static std::vector<std::string> senders(const wake_pace::Wakes& w, const std::string& device = "phone") {
+    std::vector<std::string> out;
+    for (const auto& wake : w) {
+        if (wake.device == device) out.push_back(wake.sender);
+    }
+    return out;
+}
+
+// Thirty wakes ten seconds apart from t0; returns the time of the last.
+static Clock::time_point spend_fast(wake_pace::Pace& p, Clock::time_point t0, bool* all_went = nullptr) {
+    bool ok = true;
+    auto t = t0;
+    for (uint32_t i = 0; i < wake_pace::FAST_WAKES; i++) {
+        t = t0 + seconds(10 * i);
+        p.ask("phone", "alice", 1);
+        ok = ok && p.due("phone", t, send_all).size() == 1;
+    }
+    if (all_went) *all_went = ok;
+    return t;
+}
+
+static void test_debounce_holds() {
+    printf("a wake inside the debounce waits for its end, once\n");
+    wake_pace::Pace p;
     const auto t0 = Clock::now();
-    const seconds debounce(10);
+    p.ask("phone", "alice", 1);
+    check("the first ask wakes at once", senders(p.due("phone", t0, send_all)) == std::vector<std::string>{"alice"});
+    p.ask("phone", "alice", 1);
+    check("a second inside the debounce sends nothing at once", p.due("phone", t0 + seconds(1), send_all).empty());
+    check("and waits", p.waiting("phone") == 1);
+    p.ask("phone", "alice", 1);
+    check("the same sender waits once", p.waiting("phone") == 1);
+    check("nothing is due early", p.due_all(t0 + seconds(9), send_all).empty());
+    check("the wait goes at the debounce's end",
+          senders(p.due_all(t0 + seconds(10), send_all)) == std::vector<std::string>{"alice"});
+    check("once", p.due_all(t0 + seconds(30), send_all).empty() && p.waiting("phone") == 0);
+}
 
-    check("inside the debounce", wake_pace::inside(t0, t0 + seconds(9), debounce));
-    check("past it", !wake_pace::inside(t0, t0 + seconds(10), debounce));
+static void test_each_sender_woken() {
+    printf("every sender waiting at a gap's end gets its own wake\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    p.ask("phone", "alice", 1);
+    p.due("phone", t0, send_all);
+    p.ask("phone", "bob", 2);
+    p.ask("phone", "carol", 3);
+    check("both wait", p.due("phone", t0 + seconds(2), send_all).empty() && p.waiting("phone") == 2);
+    check("each is woken at the gap's end, in order",
+          senders(p.due_all(t0 + seconds(10), send_all)) == std::vector<std::string>{"bob", "carol"});
+}
 
-    wake_pace::Table table;
-    wake_pace::hold(table, "phone", "alice", t0 + debounce);
-    wake_pace::hold(table, "phone", "bob", t0 + seconds(12));
-    check("one held wake per device", table.size() == 1);
-    check("a later ask keeps the first due time", table.at("phone").due == t0 + debounce);
-    check("and keeps the first sender: a later depositor never renames it", table.at("phone").sender == "alice");
+static void test_per_gap_cap() {
+    printf("at most PER_GAP wakes a gap; the rest wait in order for the next\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    p.ask("phone", "s0", 1);
+    p.due("phone", t0, send_all);
+    for (int i = 1; i <= 5; i++) p.ask("phone", "s" + std::to_string(i), 1);
+    check("three at the first gap's end",
+          senders(p.due_all(t0 + seconds(10), send_all)) == std::vector<std::string>{"s1", "s2", "s3"});
+    check("none before the next gap ends", p.due_all(t0 + seconds(19), send_all).empty());
+    check("the other two at the next",
+          senders(p.due_all(t0 + seconds(20), send_all)) == std::vector<std::string>{"s4", "s5"});
+    // The ask that starts a fresh gap is capped the same way.
+    wake_pace::Pace q;
+    for (int i = 0; i < 5; i++) q.ask("phone", "f" + std::to_string(i), 1);
+    check("asks that arrive together outside a gap wake three, not five",
+          q.due("phone", t0, send_all).size() == 3 && q.waiting("phone") == 2);
+}
 
-    wake_pace::hold(table, "tablet", "carol", t0 + seconds(15));
-    check("nothing is due early", wake_pace::take_due(table, t0 + seconds(9)).empty());
-    auto due = wake_pace::take_due(table, t0 + debounce);
-    check("the held wake goes at the debounce's end",
-          due.size() == 1 && due[0].first == "phone" && due[0].second == "alice");
-    check("and leaves the table", table.count("phone") == 0 && table.size() == 1);
-    due = wake_pace::take_due(table, t0 + seconds(20));
-    check("the other device's goes at its own time", due.size() == 1 && due[0].first == "tablet");
-    check("the table empties", table.empty());
+static void test_slow_not_silent() {
+    printf("past thirty wakes an hour, one wake a conversation every two minutes, never silence\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    bool fast = false;
+    const auto last = spend_fast(p, t0, &fast);
+    check("the first thirty go at the debounce", fast);
+    p.ask("phone", "alice", 1);
+    p.ask("phone", "bob", 2);
+    check("the 31st is held, not dropped",
+          p.due("phone", last + seconds(10), send_all).empty() && p.waiting("phone") == 2);
+    check("the debounce alone no longer frees it", p.due_all(last + seconds(119), send_all).empty());
+    check("both conversations are woken two minutes after the last wake",
+          senders(p.due_all(last + seconds(120), send_all)) == std::vector<std::string>{"alice", "bob"});
+    // A friend writing every five seconds for the next forty minutes keeps waking the phone.
+    size_t woke = 0;
+    auto at = last + seconds(120);
+    auto prev = at;
+    bool spaced = true;
+    for (int i = 1; i <= 480; i++) {
+        at += seconds(5);
+        p.ask("phone", "alice", 1);
+        auto w = p.due_all(at, send_all);
+        if (!w.empty()) {
+            spaced = spaced && at - prev >= seconds(120);
+            prev = at;
+            woke += w.size();
+        }
+    }
+    check("every two minutes, never more often", spaced);
+    check("and never silent (20 wakes in 40 minutes)", woke == 20);
+}
 
-    // A wake sent while one is held (its due time passed before the timer took it).
-    wake_pace::hold(table, "phone", "alice", t0 + debounce);
-    wake_pace::woke(table, "phone", "alice", t0 + seconds(20));
-    check("a wake naming the held sender covers it", table.empty());
-    wake_pace::hold(table, "phone", "alice", t0 + debounce);
-    wake_pace::woke(table, "phone", "bob", t0 + seconds(20));
-    check("one naming another moves it to the new debounce's end",
-          table.size() == 1 && table.at("phone").sender == "alice" && table.at("phone").due == t0 + seconds(20));
-    check("so the two never go a moment apart", wake_pace::take_due(table, t0 + seconds(11)).empty());
-    wake_pace::woke(table, "tablet", "bob", t0 + seconds(20));
-    check("a wake for a device holding none changes nothing", table.size() == 1 && table.count("tablet") == 0);
+static void test_window_resets() {
+    printf("the hour's budget starts over with the window, and with each offline stretch\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    spend_fast(p, t0);
+    p.ask("phone", "alice", 1);
+    check("(a slow wake shortly before the hour ends)", p.due("phone", t0 + seconds(3550), send_all).size() == 1);
+    p.ask("phone", "alice", 1);
+    check("(the next waits on the two-minute gap)", p.due_all(t0 + seconds(3599), send_all).empty());
+    check("the window ending frees it at the debounce", p.due_all(t0 + seconds(3600), send_all).size() == 1);
+    p.ask("phone", "alice", 1);
+    check("and the debounce is ten seconds again", p.due_all(t0 + seconds(3610), send_all).size() == 1);
+    // The new window has its own thirty, then slows down again.
+    bool fast_again = true;
+    for (int i = 2; i < 30; i++) {
+        p.ask("phone", "alice", 1);
+        fast_again = fast_again && p.due_all(t0 + seconds(3600 + 10 * i), send_all).size() == 1;
+    }
+    check("the new window wakes thirty times at the debounce", fast_again);
+    p.ask("phone", "alice", 1);
+    check("then two minutes again", p.due_all(t0 + seconds(3600 + 300), send_all).empty() &&
+                                        p.due_all(t0 + seconds(3600 + 290 + 120), send_all).size() == 1);
 
-    // A stopping relay.
-    wake_pace::hold(table, "tablet", "carol", t0 + seconds(25));
-    auto all = wake_pace::take_all(table);
-    check("a stop takes every held wake, due or not", all.size() == 2 && table.empty());
+    wake_pace::Pace q;
+    const auto q_last = spend_fast(q, t0);
+    q.forget("phone");
+    check("going offline forgets the pace", !q.woken("phone") && q.devices() == 0);
+    q.ask("phone", "alice", 1);
+    check("so the next stretch wakes at once", q.due("phone", q_last + seconds(1), send_all).size() == 1);
+    q.ask("phone", "alice", 1);
+    check("at the ten-second debounce", q.due_all(q_last + seconds(11), send_all).size() == 1);
+}
 
+static void test_verdicts() {
+    printf("a device back online or without a token drops its waits; a muted sender is skipped\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    p.ask("phone", "s0", 1);
+    p.due("phone", t0, send_all);
+    for (const char* s : {"muted", "a", "b", "c"}) p.ask("phone", s, 1);
+    auto skip_muted = [](const std::string&, const std::string& s) { return s == "muted" ? Verdict::Skip : Verdict::Send; };
+    check("a muted sender spends none of the gap's three",
+          senders(p.due_all(t0 + seconds(10), skip_muted)) == std::vector<std::string>{"a", "b", "c"});
+    p.ask("phone", "x", 1);
+    p.ask("phone", "y", 1);
+    auto online = [](const std::string&, const std::string&) { return Verdict::Drop; };
+    check("a device back online wakes for nothing", p.due_all(t0 + seconds(20), online).empty());
+    check("and every wait it had goes", p.waiting("phone") == 0 && p.bytes() == 0);
+}
+
+static void test_stop() {
+    printf("a stopping relay sends every waiting wake, gap and cap aside\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    p.ask("phone", "s0", 1);
+    p.due("phone", t0, send_all);
+    for (int i = 1; i <= 5; i++) p.ask("phone", "s" + std::to_string(i), 1);
+    p.ask("tablet", "t1", 1);
+    p.due("tablet", t0, send_all);
+    p.ask("tablet", "t2", 1);
+    std::multiset<std::string> all;
+    for (const auto& w : p.stop(send_all)) all.insert(w.device + "/" + w.sender);
+    check("all six waits go, inside their gaps",
+          all == std::multiset<std::string>{"phone/s1", "phone/s2", "phone/s3", "phone/s4", "phone/s5", "tablet/t2"});
+    auto skip = [](const std::string&, const std::string& s) { return s == "s1" ? Verdict::Skip : Verdict::Send; };
+    check("but none its settings refuse", p.stop(skip).size() == 5);
+}
+
+static void test_login_that_dies() {
+    printf("a login that died before it read anything ends no wait\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    p.ask("phone", "s0", 1);
+    p.due("phone", t0, send_all);
+    for (const char* s : {"read", "unread", "image"}) p.ask("phone", s, 1);
+    auto fresh = [](const std::string&, const std::string&) { return Verdict::Hold; };
+    check("nothing is woken while it is online", p.due_all(t0 + seconds(10), fresh).empty());
+    check("and all three wait on", p.waiting("phone") == 3);
+    p.restart("phone", [](const std::string& s) { return s != "read"; });
+    check("offline again, the senders it did not read are woken at once",
+          senders(p.due_all(t0 + seconds(11), send_all)) == std::vector<std::string>{"unread", "image"});
+    p.ask("phone", "read", 1);
+    check("(a new debounce)", p.due_all(t0 + seconds(20), send_all).empty());
+    p.restart("phone", [](const std::string&) { return false; });
+    check("a login that read everything leaves nothing", p.devices() == 0 && p.bytes() == 0);
+
+    wake_pace::Pace q;
+    const auto last = spend_fast(q, t0);
+    q.ask("phone", "alice", 1);
+    q.restart("phone", [](const std::string&) { return true; });
+    q.due_all(last + seconds(1), send_all);
+    q.ask("phone", "alice", 1);
+    check("the offline stretch starts at the ten-second debounce again", q.due_all(last + seconds(11), send_all).size() == 1);
+}
+
+static void test_bounds() {
+    printf("a stranger's flood sheds only its own share\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    p.ask("phone", "s0", 9);
+    p.due("phone", t0, send_all);
+    p.ask("phone", "friend-a", 100);
+    p.ask("phone", "friend-b", 200);
+    for (int i = 0; i < 500; i++) p.ask("phone", "fresh-" + std::to_string(i), 7);
+    check("a device's waits stay capped", p.waiting("phone") == wake_pace::MAX_WAITING_PER_DEVICE);
+    check("its friends still wait", p.waits("phone", "friend-a") && p.waits("phone", "friend-b"));
+    check("the flood kept its newest, not its first", p.waits("phone", "fresh-499") && !p.waits("phone", "fresh-0"));
+
+    // The whole table: a flood across many devices stays under the byte budget, and a
+    // friend of another share keeps waiting.
+    wake_pace::Pace q;
+    q.ask("victim", "s0", 9);
+    q.due("victim", t0, send_all);
+    q.ask("victim", "friend", 100);
+    const std::string pad(60, 'x');
+    for (int d = 0; d < 4000; d++) {
+        const std::string dev = "dev-" + std::to_string(d) + pad;
+        for (int s = 0; s < 20; s++) q.ask(dev, "fresh-" + std::to_string(s) + pad, 7);
+    }
+    check("the table stays under its byte budget", q.bytes() <= wake_pace::MAX_WAITING_BYTES);
+    check("(the flood reached the budget)", q.bytes() + 1024 > wake_pace::MAX_WAITING_BYTES);
+    check("a friend of another share still waits", q.waits("victim", "friend"));
+}
+
+static void test_share_turns() {
+    printf("a crowd from one address block never keeps a friend waiting\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    p.ask("phone", "s0", 9);
+    p.due("phone", t0, send_all);
+    for (int i = 0; i < 20; i++) p.ask("phone", "fresh-" + std::to_string(i), 7);
+    p.ask("phone", "friend", 100);
+    p.ask("phone", "other", 200);
+    auto w = senders(p.due_all(t0 + seconds(10), send_all));
+    check("the friend and the other block are woken at the next gap's end, with the crowd's oldest",
+          w == std::vector<std::string>{"fresh-0", "friend", "other"});
+    w = senders(p.due_all(t0 + seconds(20), send_all));
+    check("then the crowd in order", w == std::vector<std::string>{"fresh-1", "fresh-2", "fresh-3"});
+}
+
+// How long a friend's one wait takes in the slow gaps while a stranger keeps the device's
+// list as full as his `addresses` let him, in gaps; -1 when he was shed or never woken.
+static int gaps_for_friend(int addresses, int preloaded, bool keeps_asking) {
+    wake_pace::Pace p;
+    const auto last = spend_fast(p, Clock::now());
+    int n = 0;
+    auto ask = [&] {
+        p.ask("phone", "x" + std::to_string(n), 1000 + n % addresses);
+        n++;
+    };
+    for (int i = 0; i < preloaded; i++) ask();
+    p.ask("phone", "friend", 100);
+    for (int gap = 1; gap <= 40; gap++) {
+        for (int i = 0; keeps_asking && i < 12; i++) ask();
+        if (!p.waits("phone", "friend")) return -1;
+        for (const auto& w : p.due_all(last + seconds(120 * gap), send_all)) {
+            if (w.sender == "friend") return gap;
+        }
+    }
+    return -1;
+}
+
+static void test_no_share_holds_another_back() {
+    printf("whatever a stranger asks for, a friend waits ceil((N + 1) / 3) gaps at most\n");
+    for (int addresses : {1, 2, 3, 10, 30}) {
+        const int bound = (addresses + 1 + 2) / 3;
+        for (bool keeps : {false, true}) {
+            const int at = gaps_for_friend(addresses, 31, keeps);
+            check(std::to_string(addresses) + " addresses, 31 waits before his" + (keeps ? " and more coming" : "") + ": gap " +
+                      std::to_string(at) + " of at most " + std::to_string(bound),
+                  at >= 1 && at <= bound);
+        }
+    }
+}
+
+static void test_turns_table() {
+    printf("the table of served shares forgets the one served longest ago, and what no wait needs\n");
+    Turns<uint64_t> t;
+    for (uint64_t share = 1; share <= 33; share++) t.serve(share, 100 + share);
+    check("it stays at its bound", t.size() == Turns<uint64_t>::MAX_SHARES);
+    check("the newest stay", t.since(33, 5) == 133 && t.since(2, 5) == 102);
+    check("the oldest went", t.since(1, 5) == 5);
+    t.forget_until(130);
+    check("turns older than the oldest wait go", t.size() == 3 && t.since(130, 5) == 5 && t.since(31, 5) == 131);
+}
+
+static void test_budget_is_honest() {
+    printf("the byte budget bounds what the table really takes\n");
+    const std::string pad(46, 'a');
+    for (int per : {1, 8}) {
+        for (bool many : {false, true}) {
+            const size_t before = heap_count::live;
+            wake_pace::Pace p;
+            uint64_t share = 1;
+            for (int d = 0; p.bytes() + 16384 < wake_pace::MAX_WAITING_BYTES; d++) {
+                const std::string dev = std::to_string(100000 + d) + pad;
+                for (int s = 0; s < per; s++) p.ask(dev, std::to_string(100000 + s) + pad, many ? ++share : 1);
+            }
+            const double r = static_cast<double>(heap_count::live - before) / wake_pace::MAX_WAITING_BYTES;
+            check("full with " + std::to_string(per) + " a device, " + (many ? "every share its own" : "one share") +
+                      ": the heap holds " + std::to_string(r) + " of the budget",
+                  r <= 1.0 && r > 0.3);
+        }
+    }
+}
+
+// Every operation in random order over few devices: whatever happens, each wait is charged
+// once and let go once, which the ledger shows by ending empty with the table.
+static void test_random_operations() {
+    printf("the ledger follows the table through any order of operations\n");
+    std::mt19937 r(7);
+    bool empty = true, capped = true;
+    for (int round = 0; round < 20; round++) {
+        wake_pace::Pace p;
+        auto t = Clock::now();
+        auto judge = [&](const std::string&, const std::string&) {
+            const auto v = r() % 10;
+            return v == 0 ? Verdict::Drop : v == 1 ? Verdict::Hold : v < 4 ? Verdict::Skip : Verdict::Send;
+        };
+        for (int i = 0; i < 5000; i++) {
+            const std::string dev = "t" + std::to_string(r() % 6);
+            t += milliseconds(r() % 3000);
+            switch (r() % 24) {
+                case 0: if (r() % 10 == 0) p.forget(dev); break;
+                case 1: p.restart(dev, [&](const std::string&) { return r() % 2 == 0; }); break;
+                case 2: p.due_all(t, judge); break;
+                case 3: p.sweep(t); break;
+                default:
+                    p.ask(dev, "s" + std::to_string(r() % 60), r() % 9);
+                    if (r() % 2) p.due(dev, t, judge);
+            }
+            capped = capped && p.waiting(dev) <= wake_pace::MAX_WAITING_PER_DEVICE;
+        }
+        for (int d = 0; d < 6; d++) p.forget("t" + std::to_string(d));
+        empty = empty && p.bytes() == 0 && p.devices() == 0 && p.due_all(t + hours(1), send_all).empty();
+    }
+    check("every wait charged was let go", empty);
+    check("no device past its cap", capped);
+}
+
+static void test_sweep() {
+    printf("an idle pace is swept once its window ran out\n");
+    wake_pace::Pace p;
+    const auto t0 = Clock::now();
+    p.ask("phone", "alice", 1);
+    p.due("phone", t0, send_all);
+    p.ask("tablet", "bob", 1);
+    p.due("tablet", t0, send_all);
+    p.ask("tablet", "carol", 1);
+    p.sweep(t0 + seconds(3599));
+    check("a pace inside its window stays", p.woken("phone"));
+    p.sweep(t0 + seconds(3600));
+    check("a pace past it goes", !p.woken("phone"));
+    check("one with a wait stays", p.woken("tablet") && p.waiting("tablet") == 1);
+}
+
+int main() {
+    test_debounce_holds();
+    test_each_sender_woken();
+    test_per_gap_cap();
+    test_slow_not_silent();
+    test_window_resets();
+    test_verdicts();
+    test_stop();
+    test_login_that_dies();
+    test_bounds();
+    test_share_turns();
+    test_no_share_holds_another_back();
+    test_turns_table();
+    test_budget_is_honest();
+    test_random_operations();
+    test_sweep();
     printf(failures ? "FAILED: %d\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

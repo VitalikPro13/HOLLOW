@@ -8,7 +8,7 @@
 #   RELAY_LIVE_BUILD=<dir>    keep the relay's objects there between runs
 #   RELAY_LIVE_PORTS=lo-hi    pick the relay's port in this range (a machine others share)
 #   RELAY_LIVE_JOBS=n         compile at most n objects at once
-#   RELAY_LIVE_VARIANTS="a b" run only these variants (main, deny, exempt, backpressure,
+#   RELAY_LIVE_VARIANTS="a b" run only these variants (main, push, deny, exempt, backpressure,
 #                             breaker_shadow, breaker_enforce, oom, batch, shadow_env, window,
 #                             window_total, connected, cgnat, refuse, people, license, license_unread, license_grace); "none" builds only
 cd "$(dirname "$0")" || exit 1
@@ -245,6 +245,8 @@ run_variant() {
     printf '{"version":1,"servers":[],"identities":[],"networks":[]}\n' > "$denylist"
     if [ "$name" = deny ]; then
         only=deny
+    elif [ "$name" = push ]; then
+        only=push
     elif [ "$name" = refuse ]; then
         only=refuse
         old_apps=()
@@ -425,6 +427,8 @@ run_variant() {
 }
 
 wanted main && run_variant main
+# The push pacing cases sit out real gaps, two minutes in all: a relay and a run of their own.
+wanted push && run_variant main push
 # The operator denylist against a relay of its own: the client rewrites its file.
 wanted deny && run_variant main deny
 # Apps before 0.14 against a relay that refuses them, as every relay does by default.

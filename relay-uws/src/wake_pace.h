@@ -1,72 +1,298 @@
 #pragma once
-// A device's DM wakes are paced by a debounce. A wake asked for inside it is held
-// until the debounce ends, never dropped: the wake that spent the debounce may have
-// had nothing new behind it (a phone files that one quietly), and the one it would
-// swallow may be a real message. One held wake per device, naming the FIRST sender
-// held (a later depositor, a stranger too, never renames it), so a burst still wakes
-// the phone twice at most per debounce. A wake names one sender and a phone's fetch
-// reads only that conversation: what the others deposited waits for the app.
+// A device's DM wakes slow down and never stop (Vitalik, Dec 16 2026). A wake asked for
+// inside the device's gap waits for the gap's end, never dropped: the wake that spent the
+// gap may have had nothing new behind it (a phone files that one quietly), and the one it
+// would swallow may be a real message. The gap is DEBOUNCE for the first FAST_WAKES wakes
+// of a WINDOW, then SLOW_GAP, so a phone past its first thirty wakes an hour still hears
+// from each conversation every two minutes.
+//
+// A wake names one sender and a phone's fetch reads only that conversation, so every
+// sender waiting at a gap's end gets a wake of its own, at most PER_GAP of them a gap
+// (identities are free: a flood of fresh senders cannot multiply wakes). Address shares
+// take turns (turns.h), so a friend waits ceil((N + 1) / PER_GAP) gaps at most while
+// senders from N other addresses wait on the same device. A stranger can fill this table,
+// so each waiting sender is charged to the depositor's address share (fair_share.h) under
+// a byte budget, and a device's own full list sheds its heaviest share first: only 31
+// other addresses or more waiting at once can shed a friend's single wait.
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include "fair_share.h"
+#include "turns.h"
 
 namespace wake_pace {
 
 using Clock = std::chrono::steady_clock;
 
-struct Held {
+inline constexpr std::chrono::seconds DEBOUNCE{10};
+inline constexpr std::chrono::seconds SLOW_GAP{120};
+inline constexpr std::chrono::seconds WINDOW{3600};
+inline constexpr uint32_t FAST_WAKES = 30;
+inline constexpr size_t PER_GAP = 3;
+inline constexpr size_t MAX_WAITING_PER_DEVICE = 32;
+inline constexpr size_t MAX_WAITING_BYTES = size_t{16} << 20;
+// What a wait holds beside its two ids, measured on the heap of 64-bit glibc.
+inline constexpr size_t ENTRY_OVERHEAD = 704;
+
+// What the relay makes of a waiting wake when its turn comes: Drop = the device has been
+// back online or lost its token (every wake it waits for goes), Skip = this sender is
+// muted or denied, Hold = the device just logged in and may not have read anything yet
+// (everything waits on).
+enum class Verdict { Send, Skip, Drop, Hold };
+
+struct Wake {
+    std::string device;
     std::string sender;
-    Clock::time_point due;
+    uint64_t share = 0;  // the depositor's
 };
+using Wakes = std::vector<Wake>;
 
-// Keyed by device. Entries exist only for a device with a push token (callers check
-// first) and leave at their due time, so the table never outgrows the registrations.
-using Table = std::unordered_map<std::string, Held>;
-
-// Whether a wake asked for at `now` falls inside the debounce of one sent at `last`.
-inline bool inside(Clock::time_point last, Clock::time_point now, std::chrono::seconds debounce) {
-    return now - last < debounce;
-}
-
-// Hold the wake until `due`; a later ask inside the same debounce changes nothing.
-inline void hold(Table& table, const std::string& device, const std::string& sender, Clock::time_point due) {
-    table.emplace(device, Held{sender, due});
-}
-
-// A wake naming `sender` just went to `device`, starting a debounce that ends at `next`:
-// it covers a held one naming the same sender; one naming another waits for that end, or
-// the two would reach the phone a moment apart.
-inline void woke(Table& table, const std::string& device, const std::string& sender, Clock::time_point next) {
-    auto it = table.find(device);
-    if (it == table.end()) return;
-    if (it->second.sender == sender) {
-        table.erase(it);
-    } else {
-        it->second.due = next;
-    }
-}
-
-// The (device, sender) wakes due at `now`, taken out of the table.
-inline std::vector<std::pair<std::string, std::string>> take_due(Table& table, Clock::time_point now) {
-    std::vector<std::pair<std::string, std::string>> due;
-    for (auto it = table.begin(); it != table.end();) {
-        if (it->second.due <= now) {
-            due.emplace_back(it->first, std::move(it->second.sender));
-            it = table.erase(it);
-        } else {
-            ++it;
+class Pace {
+public:
+    // `sender` deposited for `device`, charged to the depositor's `share`. One already
+    // waiting keeps its place. The caller checked the device holds a push token.
+    void ask(const std::string& device, const std::string& sender, uint64_t share) {
+        const std::string k = key(device, sender);
+        if (ledger_.contains(k)) return;
+        Device& d = devices_[device];
+        if (d.waiting.size() >= MAX_WAITING_PER_DEVICE) shed_one(device, d);
+        d.waiting.push_back({sender, share, ++d.tick});
+        ledger_.put(k, share, weight(device, sender));
+        waiting_.insert(device);
+        while (ledger_.total() > MAX_WAITING_BYTES) {
+            auto victim = ledger_.victim_except(k);
+            if (!victim) break;
+            drop_key(*victim);
         }
     }
-    return due;
-}
 
-// Every held wake, taken out of the table: a relay stopping sends them at once, since
-// the next process never learns of them.
-inline std::vector<std::pair<std::string, std::string>> take_all(Table& table) {
-    return take_due(table, Clock::time_point::max());
-}
+    // The wakes `device` is owed at `now`: none inside its gap, else up to PER_GAP
+    // waiting senders in order.
+    template <typename Judge>
+    Wakes due(const std::string& device, Clock::time_point now, Judge&& judge) {
+        Wakes out;
+        auto it = devices_.find(device);
+        if (it == devices_.end()) return out;
+        flush(it, now, judge, out);
+        if (it->second.waiting.empty()) waiting_.erase(device);
+        return out;
+    }
+
+    // Every device's owed wakes at `now` (the 1 s timer).
+    template <typename Judge>
+    Wakes due_all(Clock::time_point now, Judge&& judge) {
+        Wakes out;
+        for (auto w = waiting_.begin(); w != waiting_.end();) {
+            auto it = devices_.find(*w);
+            if (it != devices_.end()) flush(it, now, judge, out);
+            w = (it == devices_.end() || it->second.waiting.empty()) ? waiting_.erase(w) : std::next(w);
+        }
+        return out;
+    }
+
+    // Every waiting wake, gap and cap aside: a relay stopping hands them all out, since
+    // no snapshot keeps them. The table is not used after it.
+    template <typename Judge>
+    Wakes stop(Judge&& judge) {
+        Wakes out;
+        for (const auto& device : waiting_) {
+            for (const auto& w : devices_.at(device).waiting) {
+                if (judge(device, w.sender) == Verdict::Send) out.push_back({device, w.sender, w.share});
+            }
+        }
+        return out;
+    }
+
+    // The device went offline anew: its pace starts over, as the hourly budget always has
+    // with each offline stretch, and only the waits whose sender `unread` names stay.
+    template <typename Unread>
+    void restart(const std::string& device, Unread&& unread) {
+        auto it = devices_.find(device);
+        if (it == devices_.end()) return;
+        Device& d = it->second;
+        std::vector<Waiting> kept;
+        for (auto& w : d.waiting) {
+            if (unread(w.sender)) {
+                kept.push_back(std::move(w));
+            } else {
+                ledger_.remove(key(device, w.sender));
+            }
+        }
+        d.waiting = std::move(kept);
+        if (d.waiting.empty()) {
+            devices_.erase(it);
+            waiting_.erase(device);
+            return;
+        }
+        d.woke = false;
+        d.count = 0;
+    }
+
+    // The device's registrations went: its pace and every wait go.
+    void forget(const std::string& device) {
+        auto it = devices_.find(device);
+        if (it == devices_.end()) return;
+        for (const auto& w : it->second.waiting) ledger_.remove(key(device, w.sender));
+        devices_.erase(it);
+        waiting_.erase(device);
+    }
+
+    // A pace nothing waits on and whose window has run out carries nothing (5-min sweep).
+    void sweep(Clock::time_point now) {
+        for (auto it = devices_.begin(); it != devices_.end();) {
+            const Device& d = it->second;
+            const bool idle = d.waiting.empty() && (!d.woke || now - d.last >= WINDOW);
+            it = idle ? devices_.erase(it) : std::next(it);
+        }
+    }
+
+    bool woken(const std::string& device) const {
+        auto it = devices_.find(device);
+        return it != devices_.end() && it->second.woke;
+    }
+    size_t waiting(const std::string& device) const {
+        auto it = devices_.find(device);
+        return it == devices_.end() ? 0 : it->second.waiting.size();
+    }
+    bool waits(const std::string& device, const std::string& sender) const {
+        return ledger_.contains(key(device, sender));
+    }
+    size_t devices() const { return devices_.size(); }
+    size_t bytes() const { return ledger_.total(); }
+
+private:
+    struct Waiting {
+        std::string sender;
+        uint64_t share = 0;
+        uint64_t asked = 0;  // Device::tick when it came
+    };
+    struct Device {
+        bool woke = false;
+        Clock::time_point last{};
+        Clock::time_point window_start{};
+        uint32_t count = 0;
+        std::vector<Waiting> waiting;
+        uint64_t tick = 0;  // orders asks and served turns
+        Turns<uint64_t> turns;
+    };
+    using Map = std::unordered_map<std::string, Device>;
+
+    static std::string key(const std::string& device, const std::string& sender) {
+        std::string k;
+        k.reserve(device.size() + 1 + sender.size());
+        k.append(device).push_back('\0');
+        k.append(sender);
+        return k;
+    }
+
+    // The ids once per table that names them.
+    static size_t weight(const std::string& device, const std::string& sender) {
+        return 4 * device.size() + 2 * sender.size() + ENTRY_OVERHEAD;
+    }
+
+    static Clock::duration gap(const Device& d, Clock::time_point now) {
+        const bool slow = d.count >= FAST_WAKES && now - d.window_start < WINDOW;
+        return slow ? Clock::duration(SLOW_GAP) : Clock::duration(DEBOUNCE);
+    }
+
+    static void record(Device& d, Clock::time_point now) {
+        if (d.count == 0 || now - d.window_start >= WINDOW) {
+            d.window_start = now;
+            d.count = 0;
+        }
+        d.count++;
+        d.last = now;
+        d.woke = true;
+    }
+
+    template <typename Judge>
+    void flush(typename Map::iterator it, Clock::time_point now, Judge& judge, Wakes& out) {
+        Device& d = it->second;
+        if (d.waiting.empty()) return;
+        if (d.woke && now - d.last < gap(d, now)) return;
+        for (size_t sent = 0; !d.waiting.empty() && sent < PER_GAP;) {
+            auto pick = d.waiting.begin();
+            uint64_t best = d.turns.since(pick->share, pick->asked);
+            for (auto c = std::next(pick); c != d.waiting.end(); ++c) {
+                const uint64_t turn = d.turns.since(c->share, c->asked);
+                if (turn < best) {
+                    pick = c;
+                    best = turn;
+                }
+            }
+            const Verdict v = judge(it->first, pick->sender);
+            if (v == Verdict::Hold) return;
+            if (v == Verdict::Drop) {
+                for (const auto& w : d.waiting) ledger_.remove(key(it->first, w.sender));
+                d.waiting.clear();
+                break;
+            }
+            Waiting w = std::move(*pick);
+            d.waiting.erase(pick);
+            ledger_.remove(key(it->first, w.sender));
+            if (v == Verdict::Skip) continue;
+            record(d, now);
+            d.turns.serve(w.share, ++d.tick);
+            out.push_back({it->first, std::move(w.sender), w.share});
+            sent++;
+        }
+        if (d.waiting.empty()) {
+            d.turns.clear();
+        } else {
+            d.turns.forget_until(d.waiting.front().asked);
+        }
+    }
+
+    // A full list gives up the oldest wait of the share holding the most of it (a tie
+    // goes to the higher share id, which the hourly key makes arbitrary).
+    void shed_one(const std::string& device, Device& d) {
+        std::map<uint64_t, size_t> held;
+        for (const auto& w : d.waiting) held[w.share]++;
+        uint64_t heaviest = 0;
+        size_t most = 0;
+        for (const auto& [share, n] : held) {
+            if (n >= most) {
+                most = n;
+                heaviest = share;
+            }
+        }
+        for (auto w = d.waiting.begin(); w != d.waiting.end(); ++w) {
+            if (w->share != heaviest) continue;
+            ledger_.remove(key(device, w->sender));
+            d.waiting.erase(w);
+            return;
+        }
+    }
+
+    void drop_key(const std::string& k) {
+        const size_t at = k.find('\0');
+        const std::string device = k.substr(0, at), sender = k.substr(at + 1);
+        ledger_.remove(k);
+        auto it = devices_.find(device);
+        if (it == devices_.end()) return;
+        auto& q = it->second.waiting;
+        for (auto w = q.begin(); w != q.end(); ++w) {
+            if (w->sender == sender) {
+                q.erase(w);
+                break;
+            }
+        }
+        if (q.empty()) waiting_.erase(device);
+    }
+
+    Map devices_;
+    // Devices with a wake waiting, the only ones the timer walks.
+    std::unordered_set<std::string> waiting_;
+    FairShare<std::string> ledger_;
+};
 
 }  // namespace wake_pace
