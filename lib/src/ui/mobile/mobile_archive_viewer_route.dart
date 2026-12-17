@@ -22,6 +22,7 @@ import 'package:hollow/src/ui/archive/shared/archive_message_list.dart';
 import 'package:hollow/src/ui/archive/shared/archive_history_banner.dart';
 import 'package:hollow/src/ui/archive/shared/archive_sender_filter.dart';
 import 'package:hollow/src/ui/archive/shared/archive_toolbar.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -145,7 +146,7 @@ class _MobileArchiveViewerRouteState
     return MediaViewerScope(
       // Read-only: an archived file can be saved and nothing else.
       actions: MediaViewerActions(
-          onSaveAs: (a) => saveArchivedAttachmentMobile(context, a)),
+          onSaveAs: (a) => saveAttachment(context, ref, a)),
       child: ArchiveDmMessageList(
         messages: messages,
         peerId: peerId,
@@ -294,7 +295,7 @@ class _MobileArchiveViewerRouteState
     return MediaViewerScope(
       // Read-only: an archived file can be saved and nothing else.
       actions: MediaViewerActions(
-          onSaveAs: (a) => saveArchivedAttachmentMobile(context, a)),
+          onSaveAs: (a) => saveAttachment(context, ref, a)),
       child: ArchiveChannelMessageList(
         messages: messages,
         allMessages: allMessages,
@@ -363,7 +364,7 @@ class _MobileArchiveViewerRouteState
             }
           : null,
       onDownload: attachment?.diskPath != null
-          ? () => saveArchivedAttachmentMobile(context, attachment!)
+          ? () => saveAttachment(context, ref, attachment!)
           : null,
       onInfo: proof == null
           ? null

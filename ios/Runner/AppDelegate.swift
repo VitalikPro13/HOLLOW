@@ -607,6 +607,14 @@ struct TaskHolds {
       }
     }
 
+    // hollow/save_sheet -> Save as for a file on disk (SaveSheet.swift).
+    let saveSheet = SaveSheet()
+    FlutterMethodChannel(name: SaveSheet.channelName, binaryMessenger: messenger)
+      .setMethodCallHandler { [weak self] call, result in
+        guard let root = self?.flutterController else { return result(nil) }
+        saveSheet.handle(call, over: root, result)
+      }
+
     // hollow/os_call -> the call the app is in, mirrored to CallKit (#154).
     osCalls = OsCallController(messenger: messenger)
 

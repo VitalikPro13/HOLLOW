@@ -6,45 +6,72 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/download_manager_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
+import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart'
+    show isMobileMediaPlatform;
+
+const kGettingVideo = 'Getting the video from other members...';
+const kVaultFetchFailed =
+    "Couldn't get the file from other members. Try again later.";
 
 bool _saving = false;
 
-/// Saves a copy of a file Hollow holds to a place the person picks.
+/// Saves a copy of a file Hollow holds to a place the person picks. False when
+/// none of it is here to save.
+///
+/// Nothing opens over the app lock's cover: a Save the lock overtakes ends
+/// without a word, and what it fetched stays cached for the next press.
 ///
 /// [sourcePath] stands in for the attachment's own path when the bytes were
 /// rebuilt from the vault. One dialog at a time, whichever card asked.
-Future<void> saveAttachment(
+///
+/// A vaulted video's row holds only its preview picture, so the video itself is
+/// fetched first, from [serverId] or the server the stored row names.
+Future<bool> saveAttachment(
   BuildContext context,
   WidgetRef ref,
   FileAttachment attachment, {
   String? sourcePath,
+  String? serverId,
 }) async {
-  final path = sourcePath ?? attachment.diskPath;
-  if (path == null || _saving) return;
-  _saving = true;
   // The row can scroll away while the dialog is up, so nothing below may go
   // through its context or ref.
   final overlay = Overlay.of(context);
+  final container = ProviderScope.containerOf(context, listen: false);
   final downloads = ref.read(downloadManagerStateProvider.notifier);
-  final file = attachment.copyWith(diskPath: path);
+  var file = attachment.copyWith(diskPath: sourcePath);
+  if (sourcePath == null && attachment.videoThumb != null) {
+    FileAttachment? video;
+    await oneSavePerFile(attachment.fileId, () async {
+      video = await _videoBehind(context, ref, attachment, serverId);
+    });
+    if (video == null) return true;
+    file = video!;
+  }
+  final path = file.diskPath;
+  if (path == null) return false;
+  if (_saving) return true;
+  _saving = true;
   try {
-    if (Platform.isAndroid || Platform.isIOS) {
-      final copy = await phoneSaveCopy(file);
-      final saved = await saveBytesFromPhone(copy.name, copy.bytes);
+    if (isMobileMediaPlatform) {
+      final saved = await saveFromPhone(container, file);
       if (saved != null) _toast(overlay, 'File saved', HollowToastType.success);
-      return;
+      return true;
     }
     final savePath = await pickSavePathFor(
+      container,
       saveAsDefaultName(file),
+      dialogTitle: file.videoThumb != null ? 'Save video' : 'Save file',
       allowedExtensions: file.isImage
           ? ['png', 'jpg', 'jpeg', 'webp', 'gif']
           : [file.fileExt],
     );
-    if (savePath == null) return;
+    if (savePath == null) return true;
 
     final targetExt = savePath.contains('.')
         ? savePath.split('.').last.toLowerCase()
@@ -73,6 +100,7 @@ Future<void> saveAttachment(
   } finally {
     _saving = false;
   }
+  return true;
 }
 
 void _toast(OverlayState overlay, String message, HollowToastType type) {
@@ -80,11 +108,52 @@ void _toast(OverlayState overlay, String message, HollowToastType type) {
   HollowToast.show(overlay.context, message, type: type, overlayState: overlay);
 }
 
+/// The video a [poster] row stands for, rebuilt on disk under its own name; null
+/// when it cannot be had, which is toasted. The poster itself where no server
+/// vault can hold a video.
+Future<FileAttachment?> _videoBehind(
+  BuildContext context,
+  WidgetRef ref,
+  FileAttachment poster,
+  String? serverId,
+) async {
+  final overlay = Overlay.of(context);
+  try {
+    if (serverId == null) {
+      final info = await storage_api.getFileMetadata(fileId: poster.fileId);
+      if (info?.contextType != 'channel') return poster;
+      serverId = info!.contextId.split(':').first;
+    }
+    if (!context.mounted) return null;
+    final video = poster.videoThumb!;
+    final path = await fetchVaultFile(context, ref,
+        serverId: serverId, contentId: video.cid);
+    if (path == null) return null;
+    return FileAttachment(
+      fileId: poster.fileId,
+      fileName: video.name,
+      fileExt: video.ext,
+      mimeType: '',
+      sizeBytes: video.size.toInt(),
+      isImage: false,
+      totalChunks: 0,
+      isComplete: true,
+      diskPath: path,
+      videoThumb: video,
+    );
+  } catch (e) {
+    _toast(overlay, friendlyError(e, fallback: kVaultFetchFailed),
+        HollowToastType.error);
+    return null;
+  }
+}
+
 /// Rebuilds the vaulted file [contentId] into the local cache and returns its
-/// path. Null when too few holders answered in a minute, which is toasted here.
+/// path. Null when its holders cannot be had or say nothing for a minute, which
+/// is toasted here.
 ///
 /// With [fileId] its card shows the request, and "Stop waiting" ends this
-/// without a word.
+/// without a word. Without one a toast says what is going on.
 Future<String?> fetchVaultFile(
   BuildContext context,
   WidgetRef ref, {
@@ -104,12 +173,17 @@ Future<String?> fetchVaultFile(
     transfers.onFileAvailability(fileId, FileAvailabilityState.requesting, '');
   }
   final shown = asking();
+  VaultFileStatus? status() =>
+      container.read(vaultStatusProvider)[serverId]?.activeDownloads[contentId];
+  // An earlier try's failure stays in the map, so only a new one counts.
+  final before = status();
   try {
     final cached = await crdt_api.vaultDownloadFile(
       serverId: serverId,
       contentId: contentId,
     );
     if (cached.isNotEmpty) return cached;
+    if (fileId == null) _toast(overlay, kGettingVideo, HollowToastType.info);
 
     for (var i = 0; i < 120; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -121,12 +195,10 @@ Future<String?> fetchVaultFile(
         }
       }
       if (shown && !asking()) return null;
+      final now = status();
+      if (now?.phase == 'failed' && !identical(now, before)) break;
     }
-    _toast(
-      overlay,
-      'Download timed out: not enough peers online',
-      HollowToastType.error,
-    );
+    _toast(overlay, kVaultFetchFailed, HollowToastType.error);
     return null;
   } finally {
     if (overlay.mounted && asking()) transfers.clearAvailability(fileId!);

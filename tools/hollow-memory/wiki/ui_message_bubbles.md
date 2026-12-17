@@ -316,7 +316,7 @@ Watches `fileTransferProvider.select((s) => s[attachment.fileId])` for live down
 
 ### Manual Download (issue #41)
 
-`startManualAttachmentDownload(context, ref, attachment, {fromVault})` is the ONE manual download: the card, the album chip, the channel pane's hover bar and menu, and the phone's message sheet all call it (`test/attachment_download_test.dart` guards the last two). It resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
+`startManualAttachmentDownload(context, ref, attachment, {fromVault})` is the ONE manual download: the card and the album chip call it, the channel pane's hover bar and menu and the phone's message sheet through `saveOrDownloadAttachment`, which saves instead when the file is here or is a vaulted video (`test/attachment_download_test.dart` guards the last two). It resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
 - a channel file with a vault content id (`getContentIdForFile`) that is not a picture → `fetchVaultFile` + `saveAttachment` (`ui/chat/attachment_actions.dart`). Nobody holds such a file whole, its SENDER included (`use_vault_only`, six members and up), so a FileRequest for it is always answered "gone". Until 0.15.2 the card and the phone sheet asked anyway: the button vanished behind "no longer has this file", and a phone had no way to the file at all. A vaulted picture is held whole too, so it is asked of a holder, which fills the bubble; `fromVault: true` (the desktop hover bar and menu) takes its shards and saves;
 - otherwise → `requestFileFromPeer` (DM: contextId master; channel: senderId — Rust reroutes to another holder when offline).
 
@@ -340,7 +340,7 @@ While shards are fetched the card reads `Requesting...` (`onFileAvailability`), 
 
 `_buildFileCard(...)`:
 - `maxWidth: 280`, surface background, border, `radiusMd` corners.
-- Row: file-type icon (28px, accent) + Column: fileName (body 13px w500, ellipsized) + status text (caption 11px, secondary) + one trailing icon button (18px `HollowPressable`): `download` when not complete/downloading (issue #41), `fileDown` labelled `Save <name>` once the bytes are here (#206, `saveAttachment`).
+- Row: file-type icon (28px, accent) + Column: fileName (body 13px w500, ellipsized) + status text (caption 11px, secondary) + one trailing icon button (18px `HollowPressable`): `download` when not complete/downloading (issue #41), `fileDown` labelled `Save <name>` once the bytes are here (#206, `saveAttachment`). On a phone the button is a 44 px target that takes the extra from the card's own padding, so card and glyph stay where they are on a desktop.
 - **Why the card itself carries Save (#206):** a landed file is ciphertext under `files/{file_id}.{ext}`, so it cannot be found on disk by name, and the Downloads list names only files SAVED out of Hollow. With Save only in the hover bar and the long-press sheet, a pressed Download ended in a bare card and read as a lost file.
 - Status text priority: vault phase > downloading with bytes > downloading > `"{formattedSize} · .{ext}"` (extension repeated because the name column ellipsizes).
 - 3px `LinearProgressIndicator` at bottom when downloading or partial progress.

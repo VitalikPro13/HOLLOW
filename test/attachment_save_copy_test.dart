@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -117,13 +118,30 @@ void main() {
       expect(copy.bytes, stored);
     });
 
-    test('a file that is no stored WebP leaves as it came', () async {
-      final stored = Uint8List.fromList([1, 2, 3]);
-      AtRest.debugRead = (_) async => stored;
-      final copy = await phoneSaveCopy(_file('song.ogg', 'ogg', image: false));
-      expect(copy.name, 'song.ogg');
-      expect(copy.bytes, stored);
-    });
+  });
+
+  // A channel only Dart knows ends every phone Save in an error.
+  test('both phones register the save sheet', () {
+    for (final (file, text) in [
+      (
+        'android/app/src/main/kotlin/com/anonlisten/hollow/SaveSheet.kt',
+        '"hollow/save_sheet"'
+      ),
+      (
+        'android/app/src/main/kotlin/com/anonlisten/hollow/MainActivity.kt',
+        'saveSheet.register('
+      ),
+      ('ios/Runner/SaveSheet.swift', '"hollow/save_sheet"'),
+      for (final method in ['"pick"', '"write"', '"finish"', '"drop"'])
+        ('android/app/src/main/kotlin/com/anonlisten/hollow/SaveSheet.kt', method),
+      // The lock closes an open sheet; one that goes unanswered still answers.
+      ('ios/Runner/SaveSheet.swift', 'call.method == "close"'),
+      ('ios/Runner/SaveSheet.swift', 'deinit {'),
+      ('ios/Runner/AppDelegate.swift', 'SaveSheet.channelName'),
+      ('ios/Runner.xcodeproj/project.pbxproj', 'SaveSheet.swift in Sources'),
+    ]) {
+      expect(File(file).readAsStringSync(), contains(text), reason: file);
+    }
   });
 
   group('one Save per file', () {

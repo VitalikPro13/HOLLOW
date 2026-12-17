@@ -235,11 +235,11 @@ class _MessageProofDialogContentState
     final jsonBytes = Uint8List.fromList(utf8.encode(json));
     final defaultName = 'hollow-proof-${proof.messageId ?? proof.timestampMs}.json';
     try {
-      const title = 'Export message proof';
+      final container = ProviderScope.containerOf(context, listen: false);
       final savePath = Platform.isAndroid || Platform.isIOS
-          ? await saveBytesFromPhone(defaultName, jsonBytes, dialogTitle: title)
-          : await pickSavePathFor(defaultName,
-              dialogTitle: title, allowedExtensions: ['json']);
+          ? await saveBytesFromPhone(container, defaultName, jsonBytes)
+          : await pickSavePathFor(container, defaultName,
+              dialogTitle: 'Export message proof', allowedExtensions: ['json']);
       if (savePath == null) return;
       if (!Platform.isAndroid && !Platform.isIOS) {
         final path = savePath.endsWith('.json') ? savePath : '$savePath.json';

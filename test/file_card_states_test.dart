@@ -235,7 +235,7 @@ void main() {
         final src = File(path).readAsStringSync().replaceAll('\r\n', '\n');
         final start = src.indexOf(fn);
         expect(start, isNonNegative, reason: '$path lost $fn');
-        final body = src.substring(start, src.indexOf('return () {', start));
+        final body = src.substring(start, src.indexOf('return () ', start));
         expect(body, contains('!attachmentDownloadable(attachment)'),
             reason: '$path offers Download for an expired file');
       }

@@ -3002,19 +3002,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     if (attachment == null || !attachmentDownloadable(attachment)) {
       return null;
     }
-    return () {
-      final transfer = ref.read(fileTransferProvider)[attachment.fileId];
-      if (transfer != null && transfer.isDownloading) {
-        HollowToast.show(context, 'File is already downloading...',
-            type: HollowToastType.info);
-        return;
-      }
-      if (attachment.diskPath != null) {
-        _saveFile(attachment);
-      } else {
-        startManualAttachmentDownload(context, ref, attachment);
-      }
-    };
+    return () => saveOrDownloadAttachment(context, ref, attachment);
   }
 
   VoidCallback? _pinActionFor(String? messageId) {

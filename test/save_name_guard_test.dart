@@ -40,6 +40,17 @@ void main() {
             'pickSavePathFor or saveBytesFromPhone');
   });
 
+  // It copies whatever name it is handed, so the name is scrubbed before it.
+  test('only attachment_export.dart opens our own phone save sheet', () {
+    final callers = [
+      for (final f in Directory('lib').listSync(recursive: true).whereType<File>())
+        if (f.path.endsWith('.dart') &&
+            f.readAsStringSync().contains("'hollow/save_sheet'"))
+          f.path.replaceAll(r'\', '/'),
+    ];
+    expect(callers, ['lib/src/core/services/attachment_export.dart']);
+  });
+
   test('every listed file still calls the picker', () {
     final stale =
         ownNames.where((p) => !File(p).existsSync() || !callsPicker(File(p)));

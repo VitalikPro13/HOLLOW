@@ -89587,3 +89587,156 @@ async fn lgpush2_a_post_the_app_read_live_is_nothing_new_to_a_later_wake() {
     assert!(answer.iter().all(|&(unread, held)| held && !unread), "a post the app read came back as (unread, held) {answer:?}");
     drop((o, j));
 }
+
+// w2-files
+
+/// A vaulted file posted while a member is away: its card comes back with the channel's
+/// catch-up, and so must the manifest, or Download can only ask people who hold no copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2files_a_member_away_at_the_post_can_still_download_a_vaulted_file() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, a, mut m, sid) = vault_trio(&relay, 31, 32, 33).await;
+    let general = general_channel_of(&sid);
+
+    relay.set_online(&m.device_id, false);
+    sleep_ms(500).await;
+    drain_events(&mut m);
+
+    let bytes = vec![9u8; 40_000];
+    let doc = global_tmp.path().join("away.pdf");
+    std::fs::write(&doc, &bytes).unwrap();
+    o.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(sid.clone()),
+            channel_id: Some(general.clone()),
+            file_path: doc.to_str().unwrap().to_string(),
+            message_id: "w2f-away".into(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        })))
+        .await
+        .unwrap();
+    let sealed = crate::vault::pipeline::aes_encrypt(&bytes).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    o.cmd_tx
+        .send(NodeCommand::VaultUploadFile(Box::new(super::types::VaultUploadFilePayload {
+            server_id: sid.clone(),
+            channel_id: general.clone(),
+            file_name: "away.pdf".into(),
+            mime_type: "application/pdf".into(),
+            message_id: "w2f-away".into(),
+            ciphertext: sealed.ciphertext,
+            aes_key: sealed.key.to_vec(),
+            aes_nonce: sealed.nonce.to_vec(),
+            original_size: bytes.len() as u64,
+            content_id: cid.clone(),
+        })))
+        .await
+        .unwrap();
+    let uploaded = wait_event(&mut o, std::time::Duration::from_secs(20), |ev| {
+        matches!(ev, NetworkEvent::VaultUploadComplete { content_id, .. } if *content_id == cid)
+    })
+    .await;
+    assert!(uploaded, "the upload completes while a member is away");
+    sleep_ms(1500).await;
+    assert!(vault_store_of(&m).load_manifest(&cid).unwrap().is_none(), "the member was away for it");
+
+    relay.set_online(&m.device_id, true);
+    let mut fid = None;
+    wait_event(&mut m, std::time::Duration::from_secs(20), |ev| {
+        if let NetworkEvent::FileHeaderReceived { file_id, file_name, .. } = ev
+            && file_name == "away.pdf"
+        {
+            fid = Some(file_id.clone());
+        }
+        fid.is_some()
+    })
+    .await;
+    let fid = fid.expect("the card comes back with the catch-up");
+    // The card's Download goes to the vault only once the file row names its content.
+    assert!(
+        wait_until(10, async || {
+            m.store().get_content_id_for_file(&fid).ok().flatten().as_deref() == Some(cid.as_str())
+        })
+        .await,
+        "the card of a file posted while away names no vault content"
+    );
+    let path = vault_download(&mut m, &sid, &cid).await.expect("the member rebuilds the file");
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    drop((o, a, m, relay, global_tmp));
+}
+
+/// A channel restricted while its video is still being encoded: no member gets the
+/// manifest (the file's key) or a shard, nothing stays in the vault, and the sender hears
+/// that the file is out of reach rather than that it was uploaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn w2files_a_channel_restricted_during_the_upload_sends_nothing_and_says_so() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, a, m, sid) = vault_trio(&relay, 34, 35, 36).await;
+    let general = general_channel_of(&sid);
+
+    let bytes = vec![7u8; 6_000_000];
+    let sealed = crate::vault::pipeline::aes_encrypt(&bytes).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    let upload = NodeCommand::VaultUploadFile(Box::new(super::types::VaultUploadFilePayload {
+        server_id: sid.clone(),
+        channel_id: general.clone(),
+        file_name: "clip.mp4".into(),
+        mime_type: "video/mp4".into(),
+        message_id: "w2f-race".into(),
+        ciphertext: sealed.ciphertext,
+        aes_key: sealed.key.to_vec(),
+        aes_nonce: sealed.nonce.to_vec(),
+        original_size: bytes.len() as u64,
+        content_id: cid.clone(),
+    }));
+    let restrict = NodeCommand::SetChannelVisibility {
+        server_id: sid.clone(),
+        channel_id: general.clone(),
+        visibility: "admin".to_string(),
+    };
+    // Queued together: the encoded upload comes back behind the restriction.
+    o.cmd_tx.send(upload).await.unwrap();
+    o.cmd_tx.send(restrict).await.unwrap();
+
+    let mut outcome = None;
+    wait_event(&mut o, std::time::Duration::from_secs(30), |ev| {
+        match ev {
+            NetworkEvent::VaultUploadFailed { content_id, error, .. } if *content_id == cid => outcome = Some(Err(error.clone())),
+            NetworkEvent::VaultUploadComplete { content_id, .. } if *content_id == cid => outcome = Some(Ok(())),
+            _ => {}
+        }
+        outcome.is_some()
+    })
+    .await;
+    assert!(
+        o.live_server_state(&sid).await.is_some_and(|s| s.channel_uses_subgroup(&general)),
+        "precondition: the channel is restricted"
+    );
+    assert_eq!(outcome, Some(Err(super::vault_ops::UPLOAD_LOST.to_string())), "the sender is told");
+    sleep_ms(1500).await;
+    for (who, node) in [("the sender", &o), ("a member", &m)] {
+        let vault = vault_store_of(node);
+        assert!(vault.load_manifest(&cid).unwrap().is_none(), "{who} holds a manifest of a restricted channel's file");
+        for si in 0..8u16 {
+            let key = crate::vault::content_store::shard_key(&cid, si);
+            assert!(!vault.has_shard(&key).unwrap(), "{who} holds shard {si} of a restricted channel's file");
+        }
+    }
+    drop((o, a, m, relay, global_tmp));
+}

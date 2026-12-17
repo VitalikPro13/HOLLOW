@@ -291,17 +291,17 @@ The `Focus` widget wrapping the text field has an `onKeyEvent` handler with two 
 
 ## File Download Logic
 
-The `onDownload` callback in `MessageHoverWrapper` handles three scenarios:
+The `onDownload` callback in `MessageHoverWrapper` (and the phone's message sheet) is `saveOrDownloadAttachment`:
 
-1. **Video thumbnail (vault)**: If `fileAttachment.videoThumb != null`, calls `_vaultDownloadAndSaveVideo()`: `fetchVaultFile`, then a Save dialog under the video's own name.
-2. **File already on disk**: If `fileAttachment.diskPath != null`, calls `_saveFile()` which opens Save As dialog with appropriate extensions and optional WebP conversion for images.
-3. **File not on disk**: `startManualAttachmentDownload(..., fromVault: true)`: the vault when the file has a content id, else its sender (wiki `ui_message_bubbles`, Manual Download). The content id decides, never the member count: a restricted channel's file on a big server is in no vault.
+1. **On disk, or a vaulted video** (`videoThumb != null`, its preview picture here or not): `saveAttachment`.
+2. **File not on disk**: `startManualAttachmentDownload(..., fromVault: true)`: the vault when the file has a content id, else its sender (wiki `ui_message_bubbles`, Manual Download). The content id decides, never the member count: a restricted channel's file on a big server is in no vault.
+   A DM row that only claims a vaulted video, its picture not here, ends up here too (`saveAttachment` returns false: nothing to save).
 
 `ui/chat/attachment_actions.dart` holds the two shared halves:
 
-**`saveAttachment(context, ref, attachment, {sourcePath})`**: the Save dialog (the phone's save sheet on Android and iOS), a WebP picture converted when the chosen name asks for another format, the Downloads list entry, and the toast. One dialog at a time. It outlives the row it was pressed on.
+**`saveAttachment(context, ref, attachment, {sourcePath, serverId})`**: for a vaulted video's poster row it first fetches the video (`videoThumb.cid`, under `videoThumb.name`) from `serverId` or the server the stored row names; a DM has no vault, so there the row's own file is saved. Then the Save dialog (the phone's save sheet on Android and iOS, `saveFromPhone`), a WebP picture converted when the chosen name asks for another format, the Downloads list entry, and the toast. One dialog at a time. It outlives the row it was pressed on. Overtaken by the app lock it ends without a word; what it fetched stays cached, so the next press is instant.
 
-**`fetchVaultFile(context, ref, serverId:, contentId:, fileId:)`** (the vault video flow too): the cached path at once, else polls `fileTransferProvider` every 500ms for up to 60 seconds for `VaultDownloadComplete`; a timeout is toasted.
+**`fetchVaultFile(context, ref, serverId:, contentId:, fileId:)`** (the vault video flow too): the cached path at once, else polls `fileTransferProvider` every 500ms for up to 60 seconds for `VaultDownloadComplete`. A new `VaultDownloadFailed` (`vaultStatusProvider`, an earlier try's failure does not count) ends the wait at once; it and the timeout show one toast. Without a `fileId` there is no card to show the request, so a toast says the video is on its way.
 
 ## File Dropping and Clipboard Paste
 

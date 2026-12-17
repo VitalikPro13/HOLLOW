@@ -713,7 +713,9 @@ Files are encrypted **before** erasure coding:
 - **Algorithm:** AES-256-GCM
 - **Key/nonce:** Random per file, stored in the manifest (encrypted via MLS for the server)
 
-Because the manifest reaches every member of the server, a file posted in a restricted channel (one with its own MLS subgroup) never enters the Vault; it is delivered only to the members who can read that channel. A manifest is accepted only from the member it names as its creator, and never replaces another creator's manifest.
+Because the manifest reaches every member of the server, a file posted in a restricted channel (one with its own MLS subgroup) never enters the Vault; it is delivered only to the members who can read that channel. A manifest is accepted only from the member it names as its creator, and never replaces another creator's manifest. The restriction is checked again when the upload is ready to leave: if the channel became restricted in the meantime, neither the key nor a shard is sent, and the sender is told to send the file again.
+
+The manifest is sealed to the server's group and waits beside the file's card in the channel's relay cache (§12.13), so a member who was away when the file was posted usually gets both. Peer synchronization carries the card but not the manifest. A member who misses the manifest in the cache therefore sees the file and cannot download it. That happens when the owner turned the cache off, when the cached copy expired or was evicted, when the group moved to a new epoch while the member was away, or when a push had already fetched a post sent more than half an hour after the file.
 
 ### 9.2 Adaptive Storage Modes
 

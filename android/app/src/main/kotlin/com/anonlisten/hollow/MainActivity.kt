@@ -31,6 +31,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val CHANNEL = "com.anonlisten.hollow/platform"
     private val SECRET_CLIP_LABEL = "hollow-secret"
     private var relayNetworkWatch: RelayNetworkWatch? = null
+    private val saveSheet = SaveSheet(this)
 
     companion object {
         private val engines = EngineExit()
@@ -112,6 +113,7 @@ class MainActivity : FlutterFragmentActivity() {
         HollowHwKey.register()
         registerPrivacyChannel(flutterEngine)
         VideoPoster.register(flutterEngine.dartExecutor.binaryMessenger)
+        saveSheet.register(flutterEngine.dartExecutor.binaryMessenger)
         HollowSfx.register(this, flutterEngine.dartExecutor.binaryMessenger)
         OsCallBridge.attach(this, flutterEngine.dartExecutor.binaryMessenger)
 

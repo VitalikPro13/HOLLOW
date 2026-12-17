@@ -1,9 +1,18 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show min;
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/widgets.dart'
+    show AppLifecycleListener, AppLifecycleState, WidgetsBinding;
+import 'package:flutter_riverpod/flutter_riverpod.dart' show ProviderContainer;
 import 'package:hollow/src/core/models/file_attachment.dart';
+import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/ui/components/animated_gif_image.dart'
@@ -79,9 +88,30 @@ String saveAsDefaultName(FileAttachment attachment) {
   return _named(base, 'png');
 }
 
-/// What a phone hands its save sheet for [attachment] (the sheet takes bytes).
+/// Saves [attachment] through the phone's Save sheet; null when cancelled, or
+/// when the app is locked.
 ///
-/// A stored WebP that moves leaves as itself under a `.webp` name: turning a
+/// Only a stored WebP goes through memory, because it may have to change format.
+/// Anything else, a video above all, is copied a piece at a time.
+Future<String?> saveFromPhone(
+    ProviderContainer container, FileAttachment attachment) async {
+  if (await _coveredByLock(container)) return null;
+  if (attachment.isImage && attachment.fileExt.toLowerCase() == 'webp') {
+    final copy = await phoneSaveCopy(attachment);
+    return saveBytesFromPhone(container, copy.name, copy.bytes);
+  }
+  final path = attachment.diskPath!;
+  return _savePhoneFile(
+    container,
+    attachment.fileName,
+    piece: (offset) => AtRest.readRange(path, offset, _pieceBytes),
+    export: (dest) => AtRest.exportTo(path, dest),
+  );
+}
+
+/// What a phone hands its save sheet for the stored WebP [attachment].
+///
+/// One that moves leaves as itself under a `.webp` name: turning a
 /// long clip into a PNG took tens of seconds and could pass the size cap, and
 /// the Files apps on both phones keep a WebP as it is. A still one becomes a
 /// PNG; when that fails the stored bytes go instead, so a phone can always
@@ -92,9 +122,6 @@ Future<({Uint8List bytes, String name})> phoneSaveCopy(
 }) async {
   final path = attachment.diskPath!;
   final stored = await AtRest.read(path);
-  if (!attachment.isImage || attachment.fileExt.toLowerCase() != 'webp') {
-    return (bytes: stored, name: attachment.fileName);
-  }
   final base = _baseName(attachment.fileName);
   if (isAnimatedImageBytes(stored)) {
     return (bytes: stored, name: _named(base, 'webp'));
@@ -124,46 +151,137 @@ Future<bool> oneSavePerFile(String fileId, Future<void> Function() save) async {
   }
 }
 
-/// The desktop Save dialog for a file someone else named; null when cancelled.
+/// The desktop Save dialog for a file someone else named; null when cancelled,
+/// or when the app is locked.
 ///
 /// The name only seeds a dialog the person confirms; it is made inert anyway,
 /// so an accepted suggestion is always one file in the folder the dialog shows.
+/// The idle lock can rise behind the open dialog: its answer then waits for the
+/// unlock, so nothing is written while locked.
 Future<String?> pickSavePathFor(
+  ProviderContainer container,
   String fileName, {
   required List<String> allowedExtensions,
   String dialogTitle = 'Save file',
-}) =>
-    FilePicker.platform.saveFile(
-      dialogTitle: dialogTitle,
-      fileName: storage_api.safeSaveName(raw: fileName),
-      type: FileType.custom,
-      allowedExtensions: allowedExtensions,
-    );
+}) async {
+  if (container.read(appLockedProvider)) return null;
+  final path = await FilePicker.platform.saveFile(
+    dialogTitle: dialogTitle,
+    fileName: storage_api.safeSaveName(raw: fileName),
+    type: FileType.custom,
+    allowedExtensions: allowedExtensions,
+  );
+  if (path != null) await untilUnlocked(container);
+  return path;
+}
 
 /// The phone Save sheet for [bytes] under a name someone else chose; null when
-/// cancelled.
-///
-/// iOS's picker first writes `Documents/<name>`, deleting whatever is already
-/// there (our `hollow` folder included), so the copy is staged in a folder of
-/// its own, which goes once the sheet closes and takes the plaintext with it.
+/// cancelled, or when the app is locked.
 Future<String?> saveBytesFromPhone(
+  ProviderContainer container,
   String fileName,
-  Uint8List bytes, {
-  String dialogTitle = 'Save file',
+  Uint8List bytes,
+) =>
+    _savePhoneFile(
+      container,
+      fileName,
+      piece: (offset) async => Uint8List.sublistView(
+          bytes, offset, min(offset + _pieceBytes, bytes.length)),
+      export: (dest) => File(dest).writeAsBytes(bytes),
+    );
+
+const _saveSheet = MethodChannel('hollow/save_sheet');
+
+/// What Android copies at a time, so a whole video never sits in memory.
+const _pieceBytes = 1 << 20;
+
+/// Whether the lock covers the app, asked once it is on screen: a phone locks as
+/// it comes back, so a Save that finished waiting behind the home screen would
+/// find it open and put its sheet over the cover.
+Future<bool> _coveredByLock(ProviderContainer container) async {
+  await _untilOnScreen();
+  return container.read(appLockedProvider);
+}
+
+Future<void> _untilOnScreen() async {
+  final state = WidgetsBinding.instance.lifecycleState;
+  if (state == null || state == AppLifecycleState.resumed) return;
+  final back = Completer<void>();
+  final listener = AppLifecycleListener(onResume: () {
+    if (!back.isCompleted) back.complete();
+  });
+  await back.future;
+  listener.dispose();
+}
+
+Future<String?> _savePhoneFile(
+  ProviderContainer container,
+  String fileName, {
+  required Future<Uint8List> Function(int offset) piece,
+  required Future<void> Function(String dest) export,
 }) async {
   final name = storage_api.safeSaveName(raw: fileName);
-  if (!Platform.isIOS) {
-    return FilePicker.platform
-        .saveFile(dialogTitle: dialogTitle, fileName: name, bytes: bytes);
-  }
-  await sweepStaleSaveStages();
-  final stageName = '.save_${DateTime.now().microsecondsSinceEpoch}';
-  final stage = Directory(
-      p.join((await getApplicationDocumentsDirectory()).path, stageName));
-  await stage.create();
+  if (await _coveredByLock(container)) return null;
+  return defaultTargetPlatform == TargetPlatform.iOS
+      ? _saveStaged(container, name, export)
+      : _saveIntoDocument(container, name, piece);
+}
+
+/// Android: the sheet makes the document first and the bytes go straight into
+/// it, so no decrypted copy ever sits in the app's own folders.
+///
+/// Choosing a folder easily outlasts the relock span, so a lock that went up
+/// meanwhile holds the writing until it lifts instead of losing the Save.
+Future<String?> _saveIntoDocument(
+  ProviderContainer container,
+  String name,
+  Future<Uint8List> Function(int offset) piece,
+) async {
+  final document =
+      await _saveSheet.invokeMethod<String>('pick', {'name': name});
+  if (document == null) return null;
   try {
-    return await FilePicker.platform.saveFile(
-        dialogTitle: dialogTitle, fileName: '$stageName/$name', bytes: bytes);
+    for (var offset = 0;;) {
+      if (await _coveredByLock(container)) await untilUnlocked(container);
+      final bytes = await piece(offset);
+      if (bytes.isEmpty) break;
+      await _saveSheet.invokeMethod<void>('write', bytes);
+      offset += bytes.length;
+    }
+    await _saveSheet.invokeMethod<void>('finish');
+    return document;
+  } catch (_) {
+    await _saveSheet.invokeMethod<void>('drop').catchError((_) {});
+    rethrow;
+  }
+}
+
+/// iOS: the sheet copies a real file, so [export] puts a decrypted one in the
+/// app's private temp folder, which a wipe empties too. It goes with the sheet,
+/// and the sheet closes when the lock rises.
+Future<String?> _saveStaged(
+  ProviderContainer container,
+  String name,
+  Future<void> Function(String dest) export,
+) async {
+  await sweepStaleSaveStages();
+  final stage = Directory(p.join((await getTemporaryDirectory()).path,
+      '.save_${DateTime.now().microsecondsSinceEpoch}'));
+  await stage.create(recursive: true);
+  try {
+    final copy = p.join(stage.path, name);
+    await export(copy);
+    if (await _coveredByLock(container)) return null;
+    final lock = container.listen<bool>(appLockedProvider, (_, locked) {
+      if (locked) {
+        _saveSheet.invokeMethod<void>('close').catchError((_) {});
+      }
+    });
+    try {
+      return await _saveSheet.invokeMethod<String>('save', {'path': copy});
+    } finally {
+      lock.close();
+    }
   } finally {
     try {
       await stage.delete(recursive: true);
@@ -175,16 +293,21 @@ final _saveStageName = RegExp(r'^\.save_\d+$');
 
 /// Removes iOS Save staging folders a killed app left behind, each holding a
 /// plaintext copy of a received file. Runs at launch and before every stage.
+/// Through 0.15.1 they sat in the documents folder.
 Future<void> sweepStaleSaveStages() async {
-  if (!Platform.isIOS) return;
-  try {
-    final docs = await getApplicationDocumentsDirectory();
-    await for (final entry in docs.list(followLinks: false)) {
-      if (entry is Directory && _saveStageName.hasMatch(p.basename(entry.path))) {
-        try {
-          await entry.delete(recursive: true);
-        } catch (_) {}
+  for (final parent in [
+    getTemporaryDirectory,
+    getApplicationDocumentsDirectory,
+  ]) {
+    try {
+      await for (final entry in (await parent()).list(followLinks: false)) {
+        if (entry is Directory &&
+            _saveStageName.hasMatch(p.basename(entry.path))) {
+          try {
+            await entry.delete(recursive: true);
+          } catch (_) {}
+        }
       }
-    }
-  } catch (_) {}
+    } catch (_) {}
+  }
 }

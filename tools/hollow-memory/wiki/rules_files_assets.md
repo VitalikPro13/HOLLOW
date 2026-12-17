@@ -106,7 +106,33 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   downloads go through `startManualAttachmentDownload`, which picks vault or holder; the
   viewport sweep skips such files (`sweepTakes(vaulted:)`). A landed plain file offers Save on
   its own card: it is ciphertext under its file id, so nobody can find it on disk (#206).
-  Wiki `ui_message_bubbles`.
+  Wiki `ui_message_bubbles`. The content id reaches a member only with the vault manifest,
+  which rides the channel's relay ring beside the card (0.15.2). A member who was away gets it
+  only if the server's catch-up is on, the ring still holds it, the MLS epoch has not moved and
+  no later post was stored by a push fetch; channel sync never hands it over, so past those the
+  card's Download is dead. Wiki `rust_vault`.
+- A vault upload asks `channel_uses_subgroup` twice: when it starts and in
+  `handle_vault_upload_prepared`, because the encode runs off the loop. Refused there, nothing
+  leaves and the local shards go; the sender reads "Members can't open ..." when no whole copy
+  is left here for members to pull (`UPLOAD_LOST`, matched by Dart's `kVaultUploadLost`).
+- Every Save goes through `saveAttachment` (channels, phones, archives, the media viewer; only
+  the desktop DM pane keeps its own). A vaulted video's row holds just its preview picture, and
+  each surface with a Save of its own saved that picture as if it were the video (0.15.2):
+  `saveAttachment` fetches the video behind `videoThumb` first, and never falls back to the
+  picture. A new surface calls it, with `serverId:` where this device has no row for the file
+  (an imported archive). Guard `test/attachment_download_test.dart`.
+- A phone Save goes through our own sheet (`hollow/save_sheet`), never the file picker plugin,
+  which takes a whole video as bytes. Android (`SaveSheet.kt`): the system makes the document
+  first and Dart writes into it 1 MB at a time, so no decrypted copy ever sits in the app's
+  folders, where a kill would leave it and a wipe run by the push fetch would not find it. A
+  document whose Save never finished is deleted (on a failure, when its answer finds a new
+  process, at the next start through the persisted grant). iOS (`SaveSheet.swift`): the sheet
+  needs a real file, so a decrypted stage sits in the app's temp folder while it is open and a
+  launch sweeps what a kill left. Size limit: none of its own, so the 34 MB send limit is what
+  bounds a saved file.
+- No Save sheet or dialog opens, and nothing is decrypted, while the app is locked:
+  `saveFromPhone`, `saveBytesFromPhone` and `pickSavePathFor` ask, on a phone only once it is on
+  screen again (`rules_mobile_push`, App Lock). A new Save calls one of them.
 - File card wording = ONE helper `file_card_status.dart`, mirrored by the hover bar,
   menu and sheet via `fileBarAction` (stop = `cancel_file_request`).
   `project_file_card_honest_states`.
