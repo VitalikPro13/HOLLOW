@@ -617,7 +617,8 @@ recommendations). Gates: `security_write_gates` §98, requirement R-AR-15.
   writes in this order, import keeps the manifest order.
 - **Pack page:** desktop drag (`settings/expressions/reorder_grid.dart`, Draggable +
   DragTarget) and right-click; phone = its own page with **Arrange / Done** in the bar (a hold
-  opens the sheet, so dragging needs a mode). Select moves or removes many; Delete
+  opens the sheet, so dragging needs a mode). A click or tap on a sticker shows it larger
+  (#204, `ExpressionPreviewTarget.onTap`, in Arrange too); in Select it picks. Select moves or removes many; Delete
   everywhere stays per sticker with a confirm. **Remove never deletes artwork unasked**
   (`remove_from_personal_sticker_pack`, one transaction): out of a named pack a sticker no
   other pack holds moves to Ungrouped (toast "Moved to Ungrouped, since no other pack has
