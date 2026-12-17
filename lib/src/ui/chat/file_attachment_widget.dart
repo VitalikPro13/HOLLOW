@@ -18,6 +18,7 @@ import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/audio_message_bubble.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart';
 import 'package:hollow/src/ui/chat/sticker_pack_card.dart';
@@ -27,6 +28,7 @@ import 'package:hollow/src/ui/media/media_item.dart';
 import 'package:hollow/src/ui/media/media_viewer_route.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
+import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 
 /// File extensions that route to the video bubble.
 const _videoExtensions = kMediaVideoExtensions;
@@ -152,7 +154,11 @@ class FileAttachmentWidget extends ConsumerWidget {
     if (attachment.isImage) {
       return _buildImagePreview(context, hollow, isComplete, diskPath, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, transfer?.error);
     }
-    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload);
+    final onSave = isComplete && diskPath != null
+        ? () => unawaited(saveAttachment(context, ref, attachment,
+            sourcePath: diskPath))
+        : null;
+    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, onSave);
   }
 
   /// True for a vault video, or for a direct P2P video by extension.
@@ -489,7 +495,7 @@ class FileAttachmentWidget extends ConsumerWidget {
     return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
   }
 
-  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, VoidCallback onDownload) {
+  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, VoidCallback onDownload, VoidCallback? onSave) {
     final idle = !isComplete && !isDownloading && vaultPhase == null;
     final showDownload = idle && status.control == FileCardControl.download;
     // Same footprint, a spinner and no tap target, so a second press cannot
@@ -567,6 +573,22 @@ class FileAttachmentWidget extends ConsumerWidget {
                     padding: EdgeInsets.all(HollowSpacing.xs),
                     child: HollowSpinner(),
                   ),
+                ] else if (onSave != null) ...[
+                  // A file that has landed sits encrypted in Hollow's own
+                  // folder under another name, so without this the card that
+                  // took the tap says nothing and the file looks lost (#206).
+                  const SizedBox(width: HollowSpacing.md),
+                  HollowTooltip(
+                    message: 'Save file',
+                    child: HollowPressable(
+                      onTap: onSave,
+                      semanticLabel: 'Save ${attachment.fileName}',
+                      borderRadius: BorderRadius.circular(hollow.radiusMd),
+                      padding: const EdgeInsets.all(HollowSpacing.xs),
+                      child: Icon(LucideIcons.fileDown,
+                          size: 18, color: hollow.textPrimary),
+                    ),
+                  ),
                 ],
               ],
             ),
@@ -598,12 +620,16 @@ class FileAttachmentWidget extends ConsumerWidget {
   }
 }
 
-/// Starts a manual download, the placeholder twin of the hover-bar Download
-/// button (issue #41).
+/// Starts a manual download, from the card or from a message's own actions.
 ///
-/// A FileRequest to the file's holder: the DM peer, or a channel file's sender.
+/// A FileRequest to the file's holder (the DM peer, or a channel file's
+/// sender), except for a file the server's vault holds. Nobody keeps a whole
+/// copy of that one, its sender included, so asking a person only ever answers
+/// "no longer has this file": it is rebuilt from its shards and saved at once.
+/// A vaulted picture has both: a holder fills the bubble, [fromVault] saves it.
 Future<void> startManualAttachmentDownload(
-  BuildContext context, WidgetRef ref, FileAttachment attachment) async {
+    BuildContext context, WidgetRef ref, FileAttachment attachment,
+    {bool fromVault = false}) async {
   final transfer = ref.read(fileTransferProvider)[attachment.fileId];
   if (transfer?.isDownloading == true) {
     HollowToast.show(context, 'File is already downloading...',
@@ -619,6 +645,20 @@ Future<void> startManualAttachmentDownload(
     final target = contextType == 'dm' ? contextId : info?.senderId;
     if (target == null || target.isEmpty) {
       throw Exception('no known holder for this file');
+    }
+    if (contextType == 'channel' && (fromVault || !attachment.isImage)) {
+      final contentId =
+          await storage_api.getContentIdForFile(fileId: attachment.fileId);
+      if (contentId != null && contentId.isNotEmpty) {
+        if (!context.mounted) return;
+        final path = await fetchVaultFile(context, ref,
+            serverId: contextId.split(':').first,
+            contentId: contentId,
+            fileId: attachment.fileId);
+        if (path == null || !context.mounted) return;
+        await saveAttachment(context, ref, attachment, sourcePath: path);
+        return;
+      }
     }
     await network_api.requestFileFromPeer(
         fileId: attachment.fileId, peerId: target, chunks: []);

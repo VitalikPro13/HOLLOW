@@ -246,6 +246,14 @@ void main() {
     });
 
     test('a file over the limit waits for a tap', () {
+      // From six members on nobody holds such a file whole: the ask could only
+      // put "no longer has this file" where its Download button was (#206).
+      expect(
+          sweepTakes(limitMb: 34, sizeBytes: mb, voiceNote: false, vaulted: true),
+          isFalse);
+      expect(
+          sweepTakes(limitMb: 34, sizeBytes: mb, voiceNote: true, vaulted: true),
+          isTrue);
       expect(sweepTakes(limitMb: 34, sizeBytes: 34 * mb, voiceNote: false), isTrue);
       expect(sweepTakes(limitMb: 34, sizeBytes: 34 * mb + 1, voiceNote: false),
           isFalse);

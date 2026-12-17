@@ -101,6 +101,12 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   `project_storage_manager`.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without
   `completed_at`.
+- A file only the vault holds (a content id, not a picture) is never ASKED of a person: from
+  six members on its sender keeps no whole copy either, so every ask ends as "gone". Manual
+  downloads go through `startManualAttachmentDownload`, which picks vault or holder; the
+  viewport sweep skips such files (`sweepTakes(vaulted:)`). A landed plain file offers Save on
+  its own card: it is ciphertext under its file id, so nobody can find it on disk (#206).
+  Wiki `ui_message_bubbles`.
 - File card wording = ONE helper `file_card_status.dart`, mirrored by the hover bar,
   menu and sheet via `fileBarAction` (stop = `cancel_file_request`).
   `project_file_card_honest_states`.

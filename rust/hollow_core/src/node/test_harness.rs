@@ -87837,6 +87837,54 @@ async fn v181_a_voice_note_on_a_server_of_six_is_kept_by_its_sender_and_pulled_b
     })
     .await;
     assert!(held, "a member could not get the voice note from its sender");
+
+    // Any other file went to the vault alone: its sender has no whole copy either, so a
+    // person asked for it can only say it is gone. The app rebuilds it from its shards
+    // instead of asking (#206, Dart `startManualAttachmentDownload`).
+    let doc = global_tmp.path().join("report-206.pdf");
+    std::fs::write(&doc, vec![7u8; 50_000]).unwrap();
+    o.cmd_tx
+        .send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+            peer_id: None,
+            server_id: Some(sid.clone()),
+            channel_id: Some(general.clone()),
+            file_path: doc.to_str().unwrap().to_string(),
+            message_id: "lg206-vaulted".into(),
+            message_text: String::new(),
+            vthumb: None,
+            override_width: None,
+            override_height: None,
+            voice: false,
+            poster: None,
+            album: None,
+            read: None,
+        })))
+        .await
+        .unwrap();
+    let mut card = None;
+    wait_event(&mut m, std::time::Duration::from_secs(15), |ev| {
+        if let NetworkEvent::FileHeaderReceived { file_id, file_name, .. } = ev {
+            if file_name == "report-206.pdf" {
+                card = Some(file_id.clone());
+            }
+        }
+        card.is_some()
+    })
+    .await;
+    let fid = card.expect("the member got the file's card");
+    m.cmd_tx
+        .send(NodeCommand::RequestFile { file_id: fid.clone(), peer_id: o_master.clone(), chunks: Vec::new() })
+        .await
+        .unwrap();
+    let mut gone = false;
+    wait_event(&mut m, std::time::Duration::from_secs(20), |ev| {
+        gone |= matches!(ev, NetworkEvent::FileAvailability { file_id, state, peer_id }
+            if *file_id == fid && state == "gone" && *peer_id == o_master);
+        gone
+    })
+    .await;
+    assert!(gone, "the sender of a vaulted file answered an ask with something else");
+    assert!(m.file_meta(&fid).is_some_and(|f| f.disk_path.is_none()), "nobody served the vaulted file whole");
     drop((o, m, members, relay, global_tmp));
 }
 

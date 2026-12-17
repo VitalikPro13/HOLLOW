@@ -1,4 +1,6 @@
-﻿import 'package:hollow/src/ui/chat/save_asset_action.dart';
+﻿import 'package:hollow/src/ui/chat/attachment_actions.dart';
+import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
+import 'package:hollow/src/ui/chat/save_asset_action.dart';
 import 'package:hollow/src/ui/chat/expression_manage.dart';
 import 'dart:async';
 import 'dart:io';
@@ -120,7 +122,6 @@ import 'package:hollow/src/core/services/voice_message_recorder.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
-import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/ui/components/hollow_sheet.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/chat/older_history_line.dart';
@@ -1424,49 +1425,8 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     _focusNode.requestFocus();
   }
 
-  Future<void> _saveFile(FileAttachment attachment) async {
-    if (attachment.diskPath == null) return;
-
-    await oneSavePerFile(attachment.fileId, () async {
-      try {
-        final copy = await phoneSaveCopy(attachment);
-        final savePath = await saveBytesFromPhone(copy.name, copy.bytes);
-        if (savePath == null) return;
-
-        if (mounted) {
-          HollowToast.show(context, 'File saved', type: HollowToastType.success);
-        }
-      } catch (e) {
-        if (mounted) {
-          HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
-        }
-      }
-    });
-  }
-
-  Future<void> _requestFileFromPeer(FileAttachment attachment, String senderId) async {
-    if (senderId.isEmpty) {
-      if (mounted) {
-        HollowToast.show(context, 'Cannot download: unknown sender', type: HollowToastType.error);
-      }
-      return;
-    }
-    // Manual pull: lift the auto-download-gate pin so real progress renders.
-    ref.read(fileTransferProvider.notifier).clearDeclined(attachment.fileId);
-    try {
-      // No toast: the card itself answers the tap, saying "Requesting..." and
-      // then what came back. Failures still toast.
-      await network_api.requestFileFromPeer(
-        fileId: attachment.fileId,
-        peerId: senderId,
-        chunks: [],
-      );
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't request the file. Try again."), type: HollowToastType.error);
-      }
-    }
-  }
+  Future<void> _saveFile(FileAttachment attachment) =>
+      saveAttachment(context, ref, attachment);
 
   void _detectUrl() {
     if (!mounted) return;
@@ -2878,7 +2838,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       onDelete: _deleteActionFor(msg.messageId, msg.isMe,
           album == null ? null : [for (final m in album) m.messageId]),
       onCopy: _copyActionFor(msg.text),
-      onDownload: _downloadActionFor(file, widget.peerId!),
+      onDownload: _downloadActionFor(file),
       fileAction: _fileActionFor(file),
       onStopWaiting: _stopWaitingActionFor(file),
       onReaction: msg.messageId != null
@@ -2930,7 +2890,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       onDelete: _deleteActionFor(msg.messageId, msg.isMe,
           album == null ? null : [for (final m in album) m.messageId]),
       onCopy: _copyActionFor(msg.text),
-      onDownload: _downloadActionFor(file, msg.senderId),
+      onDownload: _downloadActionFor(file),
       fileAction: _fileActionFor(file),
       onStopWaiting: _stopWaitingActionFor(file),
       onReaction: msg.messageId != null
@@ -3028,8 +2988,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     };
   }
 
-  VoidCallback? _downloadActionFor(FileAttachment? attachment,
-      String senderId) {
+  VoidCallback? _downloadActionFor(FileAttachment? attachment) {
     if (attachment == null || !attachmentDownloadable(attachment)) {
       return null;
     }
@@ -3043,7 +3002,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       if (attachment.diskPath != null) {
         _saveFile(attachment);
       } else {
-        _requestFileFromPeer(attachment, senderId);
+        startManualAttachmentDownload(context, ref, attachment);
       }
     };
   }

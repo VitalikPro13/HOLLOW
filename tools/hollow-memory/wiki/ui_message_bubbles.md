@@ -281,7 +281,7 @@ Small rounded container with black at 65% alpha background, white text at 11px w
 2. If `_isVideoAttachment()` -- delegates to `VideoMessageBubble`.
 3. If `_isAudioAttachment()` -- delegates to `AudioMessageBubble`.
 
-A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file: a FileRequest to the file's holder (the DM peer, or a channel file's sender).
+A manual download (placeholder tap, album chip) goes through the top-level `startManualAttachmentDownload(context, ref, attachment)` in the same file (see Manual Download below).
 4. If `attachment.isImage` -- renders inline image preview.
 5. Otherwise -- renders generic file card.
 
@@ -316,10 +316,11 @@ Watches `fileTransferProvider.select((s) => s[attachment.fileId])` for live down
 
 ### Manual Download (issue #41)
 
-`_startManualDownload(context, ref)` — the pressable-placeholder twin of the hover-bar Download button. Self-contained: resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
-- channel where we're NOT a member (guest public channel) → `crdt_api.requestPublicFile(peerHint: senderId)`;
+`startManualAttachmentDownload(context, ref, attachment, {fromVault})` is the ONE manual download: the card, the album chip, the channel pane's hover bar and menu, and the phone's message sheet all call it (`test/attachment_download_test.dart` guards the last two). It resolves the conversation from the file's own metadata row (`getFileMetadata`), calls `clearDeclined` first, then routes:
+- a channel file with a vault content id (`getContentIdForFile`) that is not a picture → `fetchVaultFile` + `saveAttachment` (`ui/chat/attachment_actions.dart`). Nobody holds such a file whole, its SENDER included (`use_vault_only`, six members and up), so a FileRequest for it is always answered "gone". Until 0.15.2 the card and the phone sheet asked anyway: the button vanished behind "no longer has this file", and a phone had no way to the file at all. A vaulted picture is held whole too, so it is asked of a holder, which fills the bubble; `fromVault: true` (the desktop hover bar and menu) takes its shards and saves;
 - otherwise → `requestFileFromPeer` (DM: contextId master; channel: senderId — Rust reroutes to another holder when offline).
-Toasts: info on request, error on failure.
+
+While shards are fetched the card reads `Requesting...` (`onFileAvailability`), and "Stop waiting for this file" ends the fetch. A rebuilt file lives in the vault cache, never in the message row, so its card keeps Download: the next press is instant.
 
 ### Image Preview
 
@@ -329,7 +330,7 @@ Toasts: info on request, error on failure.
 - **Complete with file on disk (2026-09-14):** tap opens the media viewer. `open()` calls `openMediaViewer(context, _mediaItem().withDiskPath(diskPath))` (`lib/src/ui/media/media_viewer_route.dart`), where `_mediaItem()` builds a `MediaItem` from `attachment` plus the widget's `messageId`/`senderId`/`timestampMs`/`isMine`. `.withDiskPath(diskPath)` matters because the stored row may not carry a disk path yet, so the bubble opens on the path it just resolved. Wrapped in `HollowFocusRing` + `GestureDetector` + `MouseRegion(cursor: click)` around a `ConstrainedBox` > `ClipRRect(radiusMd)` > `AttachmentImage`.
 - **Downloading:** Placeholder with `HollowSpinner.large(value:)` (determinate if progress > 0), status text below.
 - **Partial progress (not downloading):** Placeholder with 80px `LinearProgressIndicator` and percentage text.
-- **Idle / not downloaded (issue #41):** PRESSABLE placeholder — sized box with a circular download button (44px, `download` icon), plus a media-type icon (`image`/`video`, 12px) next to formattedSize. Tap = `_startManualDownload`. Falls back to the static icon-only box when no download hook (error-builder path).
+- **Idle / not downloaded (issue #41):** PRESSABLE placeholder — sized box with a circular download button (44px, `download` icon), plus a media-type icon (`image`/`video`, 12px) next to formattedSize. Tap = `startManualAttachmentDownload`. Falls back to the static icon-only box when no download hook (error-builder path).
 
 ### Fullscreen image dialog: gone
 
@@ -339,7 +340,8 @@ Toasts: info on request, error on failure.
 
 `_buildFileCard(...)`:
 - `maxWidth: 280`, surface background, border, `radiusMd` corners.
-- Row: file-type icon (28px, accent) + Column: fileName (body 13px w500, ellipsized) + status text (caption 11px, secondary) + trailing download icon button (18px `HollowPressable`) when not complete/downloading (issue #41).
+- Row: file-type icon (28px, accent) + Column: fileName (body 13px w500, ellipsized) + status text (caption 11px, secondary) + one trailing icon button (18px `HollowPressable`): `download` when not complete/downloading (issue #41), `fileDown` labelled `Save <name>` once the bytes are here (#206, `saveAttachment`).
+- **Why the card itself carries Save (#206):** a landed file is ciphertext under `files/{file_id}.{ext}`, so it cannot be found on disk by name, and the Downloads list names only files SAVED out of Hollow. With Save only in the hover bar and the long-press sheet, a pressed Download ended in a bare card and read as a lost file.
 - Status text priority: vault phase > downloading with bytes > downloading > `"{formattedSize} · .{ext}"` (extension repeated because the name column ellipsizes).
 - 3px `LinearProgressIndicator` at bottom when downloading or partial progress.
 
