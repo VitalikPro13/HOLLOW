@@ -1176,6 +1176,17 @@ fn queue_offline_channel_push(
         "[HOLLOW-PUSH] Channel push fan-out: {} offline member(s) for {}/{}",
         offline_members.len(), server_id, channel_id
     );
+    let data = match offline_wire_bytes {
+        Some((data, _)) => data.clone(),
+        // No group to encrypt with: a post nobody can read still leaves a frame, because
+        // a woken phone that finds the room empty shows nothing.
+        None => serde_json::to_vec(&HavenMessage::MlsChannelMessage {
+            server_id: server_id.to_string(),
+            body: String::new(),
+            channel_id: server.channel_uses_subgroup(channel_id).then(|| channel_id.to_string()),
+        })
+        .unwrap_or_default(),
+    };
     for member in offline_members {
         let mentioned = mentions.include(member);
         // Expand the offline MASTER member into its real DEVICE ids: the relay
@@ -1193,7 +1204,7 @@ fn queue_offline_channel_push(
                 target_peer: target,
                 channel_id: channel_id.to_string(),
                 mention: mentioned,
-                data: offline_wire_bytes.as_ref().map(|(data, _)| data.clone()).unwrap_or_default(),
+                data: data.clone(),
             };
             let _ = ws_cmd_tx.send(match offline_wire_bytes {
                 Some((_, Some(saved))) => super::ws_client::WsCommand::AfterMlsSave { saved: saved.clone(), frame: Box::new(frame) },
@@ -3693,6 +3704,29 @@ mod tests {
         );
         queue_offline_channel_push(&olm, &tx, &peers, &state, "me", "srv", &cid, &Default::default(), &Some((b"plain".to_vec(), None)));
         assert!(matches!(rx.try_recv(), Ok(super::super::ws_client::WsCommand::SendChannelDirect { .. })));
+        crate::node::resolver::clear_for_test();
+    }
+
+    /// A post its sender had no group to encrypt with still leaves the offline member a
+    /// frame: an empty room reads as nothing new on the woken phone, and stays silent.
+    #[test]
+    fn lgpush2_a_post_without_a_group_leaves_its_offline_member_a_frame() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_for_test();
+        let olm = OlmManager::new();
+        let mut state = ServerState::new("srv".into(), "s".into(), "me".into());
+        let cid = state.channels.keys().next().unwrap().clone();
+        state.members.insert("away".into(), crate::crdt::server_state::MemberInfo { peer_id: "away".into(), display_name: "away".into() });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        queue_offline_channel_push(&olm, &tx, &HashMap::new(), &state, "me", "srv", &cid, &Default::default(), &None);
+        let Ok(super::super::ws_client::WsCommand::SendChannelDirect { data, .. }) = rx.try_recv() else { panic!("a push for the offline member") };
+        assert!(
+            matches!(
+                serde_json::from_slice(&data),
+                Ok(HavenMessage::MlsChannelMessage { server_id, body, channel_id: None }) if server_id == "srv" && body.is_empty()
+            ),
+            "the offline member's phone finds nothing in the room",
+        );
         crate::node::resolver::clear_for_test();
     }
 

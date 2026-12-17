@@ -974,7 +974,8 @@ Future<void> _handleChannelWake(
     // the fetch node cannot run while the full node is registered.
   }
 
-  var byChannel = <String, List<network_api.FetchedMessage>>{};
+  // Null until a fetch answered.
+  Map<String, List<network_api.FetchedMessage>>? byChannel;
   if (rustReady && !liveNodeHandled) {
     byChannel = await _fetchChannelWakeMessages(sender, server);
   }
@@ -984,7 +985,7 @@ Future<void> _handleChannelWake(
   final profileNames = <String, String>{};
 
   final posted = await _postChannelWakeBanners(
-    byChannel: byChannel,
+    byChannel: byChannel ?? const {},
     server: server,
     channel: channel,
     serverName: serverName,
@@ -997,8 +998,14 @@ Future<void> _handleChannelWake(
   if (!posted && ageRestricted) {
     await _pushLog('channel_wake: nothing read of an age-restricted or unread server, no banner');
   }
+  if (byChannel != null && byChannel.isEmpty) {
+    await _pushLog('channel_wake: nothing new behind the wake, no banner');
+  }
   if (channelWakeShowsFallback(
-      posted: posted, ageRestricted: ageRestricted, notifLevel: notifLevel)) {
+      fetched: byChannel != null,
+      posted: posted,
+      ageRestricted: ageRestricted,
+      notifLevel: notifLevel)) {
     await _showChannelWakeFallback(
       sender: sender,
       server: server,
@@ -1011,16 +1018,18 @@ Future<void> _handleChannelWake(
   await _pushLog('Handler complete');
 }
 
-/// Whether a channel wake ends in the generic banner: a mentions-only channel shows
-/// only mentions we read ourselves, an empty wake has nothing to read, and nothing
-/// read of an 18+ server shows nothing at all.
+/// Whether a channel wake ends in the generic banner: only when no fetch answered
+/// ([fetched]), since Rust fails a fetch that met anything it could not read and an
+/// empty answer is nothing new. A mentions-only channel shows only mentions we read
+/// ourselves, and nothing read of an 18+ server shows nothing at all.
 @visibleForTesting
 bool channelWakeShowsFallback({
+  required bool fetched,
   required bool posted,
   required bool ageRestricted,
   required String notifLevel,
 }) =>
-    !posted && !ageRestricted && notifLevel == 'all';
+    !fetched && !posted && !ageRestricted && notifLevel == 'all';
 
 /// A channel wake's meta when Rust is not up or cannot read it: counted as
 /// age-restricted, so no banner names a server this phone may hide (the NSE
@@ -1074,8 +1083,9 @@ Future<(bool, bool)> _tryLiveChannelNudge(String server, String channel) async {
 
 /// Tier 2: fetches and decrypts the buffered channel ciphertext. The relay
 /// replays the whole server-room buffer, so one wake often yields messages for
-/// SEVERAL channels, grouped here per channel id.
-Future<Map<String, List<network_api.FetchedMessage>>>
+/// SEVERAL channels, grouped here per channel id. Null when the fetch failed, which
+/// may hide a new post; empty when it found nothing new.
+Future<Map<String, List<network_api.FetchedMessage>>?>
     _fetchChannelWakeMessages(String sender, String server) async {
   final byChannel = <String, List<network_api.FetchedMessage>>{};
   try {
@@ -1092,6 +1102,7 @@ Future<Map<String, List<network_api.FetchedMessage>>>
     }
   } catch (e) {
     await _pushLog('channel fetch FAILED: $e');
+    return null;
   }
   return byChannel;
 }
@@ -1213,8 +1224,8 @@ Future<bool> _postChannelWakeBanners({
   return posted;
 }
 
-/// Fallback with no decrypted content (fetch failed, stale MLS epoch, an
-/// Olm-legacy server). iOS leaves the NSE banner standing; Android is the only
+/// Fallback with no decrypted content (fetch failed, stale MLS epoch, a post its
+/// sender had no group to encrypt with). iOS leaves the NSE banner standing; Android is the only
 /// banner source, so it posts a name-only line, and only for a sender who is a
 /// member of the server (K3). With nothing read it never claims a mention.
 Future<void> _showChannelWakeFallback({

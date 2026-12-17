@@ -89471,3 +89471,71 @@ async fn lg_push35_a_live_post_and_its_hint_mention_the_longest_name_alone() {
     }
     drop((o, m, x));
 }
+
+// lg-push2
+/// The app read a channel post live; a late wake then hands the fetch that post's copy.
+/// The phone has it, so the answer is nothing new, never a frame it could not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn lgpush2_a_post_the_app_read_live_is_nothing_new_to_a_later_wake() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    const O_TAG: u8 = 235;
+    const J_TAG: u8 = 236;
+    let (o_master, j_master) = (tag_kp(O_TAG).peer_id(), tag_kp(J_TAG).peer_id());
+    let mut o = spawn_node_with_friends(&relay, O_TAG, O_TAG, &[&j_master]).await;
+    let mut j = spawn_node_with_friends(&relay, J_TAG, J_TAG, &[&o_master]).await;
+    expect_dm_pair_ready(&relay, &o, &j, 20).await;
+    let server_id = create_server_and_wait(&mut o, "Read Server").await;
+    let general = general_channel_of(&server_id);
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: server_id.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&server_id) })
+        .await
+        .unwrap();
+    assert!(wait_until(30, async || j.mls_members(&server_id).await.len() == 2).await, "J joins the server's MLS group");
+
+    relay.set_recording(&o.device_id, true);
+    g13w3_post(&o, &server_id, &general, "lgpush2-live", "read in the app").await;
+    assert!(g13w3_got_post(&mut j, "read in the app").await);
+    let ciphertext = |f: &[u8]| match recorded_message(f) {
+        Ok(super::types::HavenMessage::MlsChannelMessage { body, .. }) => OlmManager::decode_base64(&body).ok(),
+        _ => None,
+    };
+    let frames: Vec<Vec<u8>> = relay.recorded_frames(&o.device_id).into_iter().filter(|f| ciphertext(f).is_some()).collect();
+    let post = frames.first().expect("O's post").clone();
+    let post_ct = ciphertext(&post).unwrap();
+    let sid = server_id.clone();
+    let spent = || {
+        let store = j.store();
+        let mut disk = crate::crypto::MlsManager::load_from(&store, std::slice::from_ref(&sid)).unwrap().expect("J's group");
+        disk.decrypt(&sid, &post_ct).is_err()
+    };
+    assert!(wait_until(15, async || spent()).await, "precondition: the app's read of the post reached the disk");
+
+    let (o_dev, j_dev, j_mst) = (o.device_id.clone(), j.device_id.clone(), j.master_id.clone());
+    let mut answer = None;
+    let j = restart_node_with(&relay, j, J_TAG, J_TAG, |db_path, passphrase| {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let store = crate::storage::MessageStore::open(db_path, passphrase).unwrap();
+                let mut olm = OlmManager::load(&store).unwrap().expect("J's Olm account");
+                let mut mls = crate::crypto::MlsManager::load_from(&store, std::slice::from_ref(&sid)).unwrap();
+                let crypto_store = CryptoStore::open(db_path.to_string(), passphrase.to_string()).unwrap();
+                let mut data = [&[0x08u8][..], format!("{sid}\0topic\0{o_dev}\0").as_bytes()].concat();
+                data.extend_from_slice(&post);
+                let mut read = Vec::new();
+                super::fetch::handle_binary_frame(
+                    &data, &mut super::fetch::Wake::channel(&sid), &mut olm, &mut mls, &mut Vec::new(), &crypto_store, db_path,
+                    passphrase, &j_dev, &j_mst, &mut read,
+                );
+                answer = Some(read.iter().map(|m| (m.unread, m.held)).collect::<Vec<_>>());
+            })
+        });
+    })
+    .await;
+    let answer = answer.expect("the stage ran");
+    assert!(answer.iter().all(|&(unread, held)| held && !unread), "a post the app read came back as (unread, held) {answer:?}");
+    drop((o, j));
+}

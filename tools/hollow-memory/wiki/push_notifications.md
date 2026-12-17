@@ -266,6 +266,15 @@ db_passphrase) -> Vec<FetchedDm>`.
   The row work is unchanged (a caption still completes its sentinel). Edits still
   banner as before. An Olm frame that fails at or before the sender's read mark
   (`OlmManager::read_past`, or a ciphertext already decrypted) is a replay, nothing new.
+  **A channel post already read never opens again** (its MLS key is spent), so no row
+  check can tell: the phone remembers the SHA-256 of each channel post's ciphertext it
+  stored (`channel_posts_read`, newest 1024, written by `fetch::note_post_read` from the live
+  MLS arm on phones and from the fetch), and the fetch drops an exact repeat before it
+  decrypts (0.15.2; in 0.15.1 that copy read as unread, the loud banner). **Trap:**
+  `Decrypted::Replay` (OpenMLS `SecretReuseError`) is NOT that proof: OpenMLS takes the key
+  out before it checks the content or the signature, so a damaged copy, or a member forging
+  frames for keys the author has not used yet, makes a post nobody read look like a replay.
+  It stays unread. Tests `lgpush2_*`.
   Everything the fetch could not read is `FetchedDm.unread` (see the NSE step 4), and
   `fetch::banner_answer` turns "unread and nothing readable" into an error for BOTH
   push processes: `start_fetch_node` errs (so does a missing identity or Olm account),
@@ -667,9 +676,14 @@ mention is computed once per master and applied to all its device frames).
 Payload = the SAME wire bytes the room broadcast carried — MLS group ciphertext
 is decryptable by every member, so one encryption serves both paths
 (`send_mls_broadcast_topic` now returns the serialized `MlsChannelMessage` bytes).
-The legacy Olm fan-out
-path sends an EMPTY payload (push trigger only — pairwise Olm can't pre-encrypt
-for offline peers without burning ratchet slots).
+A sender with no group to
+encrypt with (its Welcome still on the way, an MLS failure) fans the post out over Olm to
+who is online; pairwise Olm can't pre-encrypt for offline peers without burning ratchet
+slots, so their 0x09 carries an `MlsChannelMessage` with an EMPTY `body`, which every
+fetch (0.15.1's too) reads as a post it cannot open: the generic banner. Until 0.15.2 the
+payload itself was empty, so the relay buffered nothing and the phone found an empty
+room, which reads as nothing new (silent on iOS since the filtering entitlement). Residual: such a
+post from an older sender shows nothing on a 0.15.2 phone (it arrives when the app opens).
 
 Who a post mentions is ONE rule, `node/mentions.rs` (`PostMentions::read` once per post,
 `include(member)` per member), read by the sender (the 0x09 flag and the hint), a live post
@@ -776,7 +790,13 @@ Fetch → group the replay burst by channel (it spans the whole server room; the
 push's mention flag only applies to its channel, other channels need level
 "all") → per-channel banner "ServerName • #channel" / "Name: text", InboxStyle,
 own group `hollow_channel_group` + silent summary (id 0x40000002), notif id =
-`_iosCollapseId('$server:$channel')` (shared FNV impl). Tap payload
+`_iosCollapseId('$server:$channel')` (shared FNV impl). The generic fallback banner
+(`channelWakeShowsFallback`) is for a fetch that did not answer only: `_fetchChannelWakeMessages`
+is null when it failed (Rust errs for anything unread, `banner_answer`), and an empty map is
+nothing new, no banner. Until 0.15.2 both came back as an empty map, so in a server set to
+every message a wake with nothing behind it said "X sent a message" for a post already shown.
+Since Dec 17 2026 the relay's held pushes meet that case: two quick posts, the first push's
+fetch takes both, and the held second push fires two minutes later to an empty room. Tap payload
 `channel:<sid>:<cid>` → `registerOpenChannelHandler` (MobileShell, cold-start
 buffered). `dismissChannelNotification(server, channel)` wired in
 MobileChatRoute's channel branch.

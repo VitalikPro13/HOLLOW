@@ -342,6 +342,7 @@ pub(crate) struct PersonalStickerRow {
 /// What a push fetch took from the relay but left for the app (HOL-SEC-244).
 mod fetch_kept;
 pub(crate) use fetch_kept::{KeptFrame, KeptPool};
+mod posts_read;
 mod change_keys;
 mod dm_change_keys;
 pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
@@ -2950,6 +2951,7 @@ impl MessageStore {
                 pk           TEXT NOT NULL
             )")?;
         fetch_kept::create(conn)?;
+        posts_read::create(conn)?;
         change_keys::create(conn)?;
         if let Err(e) = change_keys::upgrade_if_empty(conn) {
             crate::hollow_log!("[HOLLOW] channel change keys wait for the startup window: {e}");
@@ -6862,6 +6864,7 @@ impl MessageStore {
                  DELETE FROM live_frame_nonces;
                  DELETE FROM mls_identity;
                  DELETE FROM mls_storage;
+                 DELETE FROM channel_posts_read;
                  DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
@@ -6907,6 +6910,7 @@ impl MessageStore {
                  DELETE FROM live_frame_nonces;
                  DELETE FROM mls_identity;
                  DELETE FROM mls_storage;
+                 DELETE FROM channel_posts_read;
                  DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';

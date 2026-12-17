@@ -540,13 +540,14 @@ void main() {
         reason: 'a server the gate hides is never named');
   });
   test('a channel wake of an 18+ server with nothing read shows no banner', () {
-    bool shows({bool posted = false, bool adult = false, String level = 'all'}) =>
+    bool shows({bool fetched = false, bool posted = false, bool adult = false, String level = 'all'}) =>
         channelWakeShowsFallback(
-            posted: posted, ageRestricted: adult, notifLevel: level);
+            fetched: fetched, posted: posted, ageRestricted: adult, notifLevel: level);
     expect(shows(), isTrue, reason: 'an unread wake of a normal server');
     expect(shows(adult: true), isFalse,
         reason: 'an unread 18+ wake named its server');
     expect(shows(posted: true), isFalse);
+    expect(shows(fetched: true), isFalse, reason: 'a fetch that found nothing new');
     expect(shows(level: 'mentions'), isFalse);
   });
 }

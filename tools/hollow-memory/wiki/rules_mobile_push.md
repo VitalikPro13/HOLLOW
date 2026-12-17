@@ -155,7 +155,10 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 - A wake with nothing new behind it never alerts, and anything new or unreadable still
   does: the push fetch drops a message the phone already holds (`FetchedDm.held`) and
   marks what it could not read (`FetchedDm.unread`); only an empty answer means nothing
-  new (`fetch::banner_answer`). Android then posts nothing; so does the iOS NSE in
+  new (`fetch::banner_answer`). A channel post it read before is known by its exact
+  ciphertext (`channel_posts_read`), never by MLS saying the key is used up
+  (`Decrypted::Replay`: a damaged or forged frame uses keys up too). Android then posts
+  nothing, DM and channel alike (a null fetch result is a failure, an empty one is not); so does the iOS NSE in
   production (filtering entitlement, `showNothing`; also for a wake Rust REFUSES or
   a server Rust KNOWS is hidden), never for what it could not READ (no App Group or
   no identity in it, `WAKE_UNREADABLE` incl. a stale wake of ours, `SERVER_UNKNOWN`, a
