@@ -758,6 +758,11 @@ fn try_process_channel_msg(
             }
             // A post this device cannot open may be new: the banner stays loud.
             let unread = || Some(FetchedDm::unread(&server_id, Some(server_id.clone()), channel_id.clone()));
+            let Ok(ciphertext) = OlmManager::decode_base64(&body) else { return unread() };
+            if post_was_read(db_path, db_passphrase, &ciphertext) {
+                hollow_log!("[HOLLOW-FETCH] A copy of a channel post this phone already read, nothing new");
+                return None;
+            }
             let Some(mls_mgr) = mls.as_mut() else { return unread() };
             // Restricted channel (Option B): decrypt under the per-channel subgroup.
             let group_key = match &channel_id {
@@ -768,7 +773,6 @@ fn try_process_channel_msg(
                 hollow_log!("[HOLLOW-FETCH] No MLS group for {group_key} — skip (app syncs later)");
                 return unread();
             }
-            let Ok(ciphertext) = OlmManager::decode_base64(&body) else { return unread() };
             let (plaintext, sender) = match mls_mgr.decrypt(&group_key, &ciphertext) {
                 Ok(r) => r,
                 Err(e) => {
@@ -824,8 +828,18 @@ fn try_process_channel_msg(
                     if fetch_channel_sig_rejected(
                         &sender_master, &sid, &cid, ts, &text, sig.as_deref(), pk.as_deref(),
                         &extras,
-                    ) || fetch_post_refused(
-                        state.as_ref()?, &sender_master, &sid, &cid, file_id.is_some(), ts,
+                    ) {
+                        return None;
+                    }
+                    // Held when the wake was judged, so it only failed to read now.
+                    let Some(state) = state.as_ref() else { return unread() };
+                    // A channel made since this phone last synced: whether we may see it
+                    // is not known here, so the post is unread, never refused.
+                    if !state.channels.contains_key(&cid) {
+                        return unread();
+                    }
+                    if fetch_post_refused(
+                        state, &sender_master, &sid, &cid, file_id.is_some(), ts,
                         db_path, db_passphrase,
                     ) {
                         return None;
@@ -846,13 +860,11 @@ fn try_process_channel_msg(
                     if matches!(inserted, Some(ChannelInsert::Cleared | ChannelInsert::Refused)) {
                         return None;
                     }
-                    if mid.as_deref().is_some_and(|mid| {
-                        crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|s| s.channel_message_exists(mid))
-                    }) {
+                    if note_post_read(db_path, db_passphrase, mid.as_deref(), &ciphertext) {
                         posts_stored.push(PostRead { group: group_key, ciphertext });
                     }
                     let mentions_me = fetched_post_mentions(
-                        state.as_ref()?, local_master, &text, reply_to.as_deref(), db_path, db_passphrase,
+                        state, local_master, &text, reply_to.as_deref(), db_path, db_passphrase,
                     );
                     banner_worthy(&sender_master).then_some(FetchedDm {
                         from_peer: sender_master,
@@ -874,6 +886,25 @@ fn try_process_channel_msg(
         }
         _ => None,
     }
+}
+
+/// Remember `ciphertext` as read once its post `mid` is stored here, so a wake that finds
+/// only the relay's copy of it has nothing new. Tells whether the post is stored.
+pub(crate) fn note_post_read(db_path: &str, db_passphrase: &str, mid: Option<&str>, ciphertext: &[u8]) -> bool {
+    let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else { return false };
+    if !mid.is_some_and(|mid| store.channel_message_exists(mid)) {
+        return false;
+    }
+    if let Err(e) = store.note_channel_post_read(ciphertext) {
+        hollow_log!("[HOLLOW-FETCH] Could not note a channel post as read: {e}");
+    }
+    true
+}
+
+/// Whether this phone stored a post from this exact ciphertext, live or in an earlier
+/// fetch. A used-up message key is no such proof: a damaged copy uses it up unread.
+fn post_was_read(db_path: &str, db_passphrase: &str, ciphertext: &[u8]) -> bool {
+    crate::storage::MessageStore::lease(db_path, db_passphrase).is_ok_and(|store| store.channel_post_was_read(ciphertext))
 }
 
 /// An MLS post the fetch stored: the one kind of frame whose read it saves.
@@ -1177,7 +1208,9 @@ fn insert_channel_row(
                 reply_to, file_id, order_us, album, v4,
             );
             match judged {
-                Ok(ChannelInsert::Refused) | Err(_) => return Some(ChannelInsert::Refused),
+                Ok(ChannelInsert::Refused) => return Some(ChannelInsert::Refused),
+                // A full disk refuses nothing: shown as it was read, and kept by nobody.
+                Err(_) => return None,
                 Ok(ChannelInsert::Cleared) => return Some(ChannelInsert::Cleared),
                 _ => {}
             }
@@ -3987,6 +4020,232 @@ mod tests {
         assert_eq!(merge_fetched_messages(vec![first]).len(), 1, "a new post banners");
         let again = post();
         assert!(merge_fetched_messages(again.into_iter().collect()).is_empty(), "a post this device already held bannered again");
+        crate::node::resolver::clear_all();
+    }
+}
+
+// lg-push2
+#[cfg(test)]
+mod lgpush2_replays {
+    use super::*;
+    use crate::crypto::mls_manager_test_keys::{bound, keypair};
+    use crate::node::crypto_handler::{sign_message_versioned, SignedExtras};
+
+    /// A phone in a server whose channel wakes it answers, and the member who posts there.
+    struct ChannelPush {
+        _tmp: crate::test_tmp::TestDir,
+        path: String,
+        pass: String,
+        sid: String,
+        cid: String,
+        author: String,
+        me: String,
+        sender: MlsManager,
+        mls: Option<MlsManager>,
+    }
+
+    impl ChannelPush {
+        fn new() -> Self {
+            let tmp = crate::test_tmp::tempdir().unwrap();
+            let path = tmp.path().join("push.db").to_string_lossy().into_owned();
+            let pass = "ab".repeat(32);
+            let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+            let (author, me) = (keypair(1).peer_id(), keypair(3).peer_id());
+            let sid = "ef".repeat(16);
+            let mut state = crate::crdt::server_state::ServerState::new(sid.clone(), "Srv".into(), author.clone());
+            for (id, name) in [(&author, "Ann"), (&me, "Me")] {
+                state.members.insert(id.clone(), crate::crdt::server_state::MemberInfo { peer_id: id.clone(), display_name: name.into() });
+            }
+            let cid = state.channels.keys().next().expect("the founder's channel").clone();
+            store.save_server_state(&sid, &serde_json::to_string(&state).unwrap()).unwrap();
+            store.save_setting(&format!("notif:{sid}"), "all").unwrap();
+            let (mut sender, _) = bound(1, 2);
+            sender.create_group(&sid).unwrap();
+            let (receiver, receiver_dev) = bound(3, 4);
+            let crypto_store = CryptoStore::open(path.clone(), pass.clone()).unwrap();
+            let package = crate::node::crypto_handler::mint_key_package(&receiver, &crypto_store).unwrap();
+            let welcome = sender.add_members_batch(&sid, &[(receiver_dev, package)]).unwrap().1;
+            sender.merge_pending_commit(&sid).unwrap();
+            let mut mls = Some(receiver);
+            mls.as_mut().unwrap().join_from_welcome(&sid, &welcome).unwrap();
+            ChannelPush { _tmp: tmp, path, pass, sid, cid, author, me, sender, mls }
+        }
+
+        /// A new post's MLS ciphertext.
+        fn post(&mut self, mid: &str) -> Vec<u8> {
+            let ts = crate::node::frame_auth::now_ms() - 60_000;
+            let extras = SignedExtras { mid: Some(mid), order_us: Some(ts * 1000), ..SignedExtras::default() };
+            let pk = base64::engine::general_purpose::STANDARD.encode(keypair(1).public_key_protobuf());
+            let context = format!("{}:{}", self.sid, self.cid);
+            let (sig, pk) = sign_message_versioned(&keypair(1), &pk, "ch", &context, &self.author, ts, &extras, "hello");
+            let envelope = MessageEnvelope::ChannelMessage {
+                inner: Box::new(ChannelMessagePayload {
+                    sid: self.sid.clone(), cid: self.cid.clone(), text: "hello".into(), ts, sig, pk, mid: Some(mid.into()),
+                    reply_to: None, file_id: None, link_preview: None, order_us: Some(ts * 1000), album: None, dev: None,
+                    blob_pin: None, msg_ext: None,
+                }),
+            };
+            self.sender.encrypt(&self.sid, serde_json::to_string(&envelope).unwrap().as_bytes()).unwrap()
+        }
+
+        fn read(&mut self, ciphertext: &[u8]) -> Option<FetchedDm> {
+            let frame = serde_json::to_string(&HavenMessage::MlsChannelMessage {
+                server_id: self.sid.clone(),
+                body: base64::engine::general_purpose::STANDARD.encode(ciphertext),
+                channel_id: None,
+            })
+            .unwrap();
+            try_process_channel_msg(&frame, &mut self.mls, &mut Vec::new(), &self.path, &self.pass, &self.me)
+        }
+
+        /// What the phone shows for a wake that reads `ciphertexts`.
+        fn wake(&mut self, ciphertexts: &[&[u8]]) -> Result<usize, String> {
+            let read: Vec<FetchedDm> = ciphertexts.iter().filter_map(|c| self.read(c)).collect();
+            let merged = filter_by_notification_level(merge_fetched_messages(read), &self.path, &self.pass);
+            banner_answer(merged).map(|shown| shown.len())
+        }
+    }
+
+    /// The relay can hand a phone the copy of a post it already read: the wake holds
+    /// nothing new, so no banner, not the loud generic one.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn lgpush2_a_wake_with_only_a_post_this_phone_read_is_nothing_new() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        let post = push.post("lgpush2-read");
+        assert_eq!(push.wake(&[&post]), Ok(1), "a new post banners");
+        assert_eq!(push.wake(&[&post]), Ok(0), "the same post again alerted");
+        assert!(push.wake(&[&post, b"not for this epoch"]).is_err(), "an unread frame hid behind a read one");
+        // Nor once the group is gone from this phone: the post was read all the same.
+        push.mls = None;
+        assert_eq!(push.wake(&[&post]), Ok(0), "the same post alerted once its group was gone");
+        crate::node::resolver::clear_all();
+    }
+
+    /// A used-up message key is no proof the post was read: a damaged copy uses it up
+    /// before its content is checked, and a member can do that to a post not sent yet.
+    /// The real post then still alerts, in the same wake and in a later one.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn lgpush2_a_post_whose_key_a_damaged_copy_used_up_still_alerts() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        let post = push.post("lgpush2-burned");
+        let mut damaged = post.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(push.wake(&[&damaged, &post]).is_err(), "a damaged copy hid the real post behind it");
+        let sid = push.sid.clone();
+        assert!(
+            matches!(push.mls.as_mut().unwrap().decrypt_fresh(&sid, &post), Ok(crate::crypto::Decrypted::Replay)),
+            "precondition: the damaged copy used the key up",
+        );
+        assert!(push.wake(&[&post]).is_err(), "a post nobody read went silent in a later wake");
+        crate::node::resolver::clear_all();
+    }
+
+    /// A post this phone did not store (a mute, a catch-up that brings it instead) was
+    /// not read: its copy still alerts.
+    #[test]
+    fn lgpush2_only_a_stored_post_counts_as_read() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let (path, pass) = (tmp.path().join("push.db").to_string_lossy().into_owned(), "ab".repeat(32));
+        crate::storage::MessageStore::open(&path, &pass).unwrap();
+        assert!(!note_post_read(&path, &pass, Some("lgpush2-absent"), b"post"));
+        assert!(!note_post_read(&path, &pass, None, b"post"));
+        assert!(!post_was_read(&path, &pass, b"post"), "a post with no row here counts as read");
+    }
+
+    /// A post this phone opens but cannot judge, since the server's state will not read,
+    /// may be new.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn lgpush2_a_post_with_no_readable_server_state_still_alerts() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        let post = push.post("lgpush2-state");
+        crate::storage::MessageStore::open(&push.path, &push.pass).unwrap().save_server_state(&push.sid, "{").unwrap();
+        assert!(push.wake(&[&post]).is_err(), "a post behind an unreadable server state read as nothing new");
+        crate::node::resolver::clear_all();
+    }
+
+    /// The offline copy of a post its sender had no group to encrypt with cannot be
+    /// read by anybody: the woken phone keeps its loud banner.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn lgpush2_the_copy_of_a_post_sent_without_a_group_still_alerts() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        assert!(push.wake(&[b""]).is_err(), "a post without a readable copy read as nothing new");
+        push.mls = None;
+        assert!(push.wake(&[b""]).is_err(), "a post without a readable copy read as nothing new on a phone with no group");
+        crate::node::resolver::clear_all();
+    }
+
+    /// The server's stored state with `owner` as its owner and the author a plain member.
+    fn plain_member(push: &ChannelPush, change: impl FnOnce(&mut crate::crdt::server_state::ServerState)) -> String {
+        let owner = keypair(5).peer_id();
+        let mut state = crate::crdt::server_state::ServerState::new(push.sid.clone(), "Srv".into(), owner.clone());
+        for (id, name) in [(&owner, "Own"), (&push.author, "Ann"), (&push.me, "Me")] {
+            state.members.insert(id.clone(), crate::crdt::server_state::MemberInfo { peer_id: id.clone(), display_name: name.into() });
+        }
+        let cid = state.channels.keys().next().unwrap().clone();
+        change(&mut state);
+        crate::storage::MessageStore::open(&push.path, &push.pass).unwrap()
+            .save_server_state(&push.sid, &serde_json::to_string(&state).unwrap()).unwrap();
+        cid
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn lgpush2_a_members_post_in_a_known_channel_banners() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        push.cid = plain_member(&push, |_| {});
+        let post = push.post("p2-known");
+        assert_eq!(push.wake(&[&post]), Ok(1));
+        crate::node::resolver::clear_all();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn lgpush2_a_post_in_a_channel_made_while_the_phone_was_away_still_alerts() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        plain_member(&push, |_| {});
+        push.cid = "cd".repeat(16);
+        let post = push.post("p2-new-channel");
+        let shown = push.wake(&[&post]);
+        assert_ne!(shown, Ok(0), "a new post in a channel this phone has not learned reads as nothing new");
+        crate::node::resolver::clear_all();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn lgpush2_a_post_the_store_would_not_take_still_alerts() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        let post = push.post("p2-disk-full");
+        let raw = rusqlite::Connection::open(&push.path).unwrap();
+        raw.execute_batch(&format!(
+            "PRAGMA key = \"x'{}'\"; CREATE TRIGGER full_disk BEFORE INSERT ON channel_messages BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;",
+            push.pass
+        )).unwrap();
+        let shown = push.wake(&[&post]);
+        assert_ne!(shown, Ok(0), "a new post the store failed to take reads as nothing new");
         crate::node::resolver::clear_all();
     }
 }

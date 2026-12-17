@@ -21,6 +21,9 @@ import 'package:hollow/src/rust/frb_generated.dart';
 class _Api implements RustLibApi {
   bool fetchFails = true;
 
+  /// What a fetch that worked hands back.
+  List<FetchedMessage> fetched = const [];
+
   /// Every Rust call that reads the shared database or the wake itself.
   final reads = <String>[];
 
@@ -66,6 +69,17 @@ class _Api implements RustLibApi {
       null;
 
   @override
+  Future<PushChannelMeta?> crateApiNetworkGetPushChannelMeta({
+    required String serverId,
+    required String channelId,
+  }) async => const PushChannelMeta(
+    serverName: 'Crew',
+    channelName: 'general',
+    notifLevel: 'all',
+    ageRestricted: false,
+  );
+
+  @override
   Future<bool?> crateApiNetworkPushSenderKnown({
     required String peerId,
     String? serverId,
@@ -82,7 +96,7 @@ class _Api implements RustLibApi {
     if (fetchFails) {
       throw 'Full node is running, so the fetch node cannot start';
     }
-    return const [];
+    return fetched;
   }
 
   @override
@@ -204,6 +218,53 @@ void main() {
     await handlePushWake(const {'type': 'wake', 'sender': 'dev1'});
     expect(api.reads, contains('startFetchNode'));
     expect(shows, isEmpty);
+  });
+
+  // The relay may push a busy server once more for posts the first push's fetch
+  // already took: the second fetch finds an empty room.
+  group('a channel wake', () {
+    const wake = {
+      'type': 'channel_wake',
+      'sender': 'dev1',
+      'server': 's1',
+      'channel': 'c1',
+      'mention': '0',
+    };
+
+    test('whose fetch answers nothing new posts nothing', () async {
+      onPlatform(TargetPlatform.android);
+      api.fetchFails = false;
+      await handlePushWake(wake);
+      expect(api.reads, contains('startFetchNode'));
+      expect(shows, isEmpty);
+    });
+
+    test('whose fetch read a post shows it', () async {
+      onPlatform(TargetPlatform.android);
+      api.fetchFails = false;
+      api.fetched = const [
+        FetchedMessage(
+          fromPeer: 'dev1',
+          text: 'hello crew',
+          timestamp: 1,
+          messageId: 'm1',
+          serverId: 's1',
+          channelId: 'c1',
+        ),
+      ];
+      addTearDown(() => api.fetched = const []);
+      await handlePushWake(wake);
+      expect(shows, isNotEmpty);
+      expect(shows.first['body'], 'Ann: hello crew');
+    });
+
+    test('whose fetch fails posts its one banner', () async {
+      onPlatform(TargetPlatform.android);
+      await handlePushWake(wake);
+      expect(api.reads, contains('startFetchNode'));
+      expect(shows, hasLength(1));
+      expect(shows.single['title'], contains('#general'));
+    });
   });
 
   test(

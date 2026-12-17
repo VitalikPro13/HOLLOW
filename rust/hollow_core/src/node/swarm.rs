@@ -13680,12 +13680,17 @@ async fn handle_incoming_request_inner(
                                     hollow_log!("[HOLLOW-SECURITY] REJECTED MLS ChannelMessage for unknown server {sid}");
                                     return;
                                 };
+                                let read = mid.clone();
                                 message_ops::handle_envelope_channel_message(
                                     event_tx, bundle_keypair, Some(state), slow_mode_clock, &local_peer,
                                     sender_master.clone(), sid, cid, text, ts,
                                     sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, (blob_pin, msg_ext),
                                     db_path, db_passphrase,
                                 ).await;
+                                // Only a phone is woken for the relay's copy of it later.
+                                if cfg!(test) || super::call_book::own_device_kind() == "phone" {
+                                    super::fetch::note_post_read(db_path, db_passphrase, read.as_deref(), &ciphertext);
+                                }
                             }
                             MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {
                                 let Some(state) = message_ops::mls_change_state(server_states, sid.as_deref(), "edit") else { return };
