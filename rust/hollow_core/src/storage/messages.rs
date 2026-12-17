@@ -6397,74 +6397,61 @@ impl MessageStore {
             .unwrap_or(0) as u32
     }
 
-    /// Count unread and mention-containing messages for a channel. A message counts as
-    /// a mention if it contains any pattern in `mention_patterns` or has a reply_to.
-    pub fn count_unread_channel_with_mentions(
+    /// Count a channel's unread posts and those `mentions_me` says mention us. It is
+    /// handed the text (empty unless it holds an `@`) and the replied-to post's author, and
+    /// asked only about a post that has either.
+    pub(crate) fn count_unread_channel_with_mentions(
         &self,
         server_id: &str,
         channel_id: &str,
         last_seen_message_id: Option<&str>,
-        mention_patterns: &[String],
-    ) -> (u32, u32) {
-        let mut mention_clauses = Vec::new();
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        param_values.push(Box::new(server_id.to_string()));
-        param_values.push(Box::new(channel_id.to_string()));
-
-        param_values.push(Box::new(format!("seen_ts:ch:{server_id}:{channel_id}")));
-        let mut param_idx = 4;
+        mut mentions_me: impl FnMut(&str, Option<String>) -> bool,
+    ) -> Result<(u32, u32), String> {
         // The same three-mark floor as `count_unread_channel`; with no pointer the
         // sibling mark and our own newest post still floor, else everything counts.
-        let seen_filter = if let Some(mid) = last_seen_message_id {
-            param_values.push(Box::new(mid.to_string()));
-            let f = format!(
-                "AND timestamp > (SELECT MAX(v) FROM (
-                     SELECT s.timestamp AS v FROM channel_messages s
-                       WHERE s.server_id = ?1 AND s.channel_id = ?2 AND s.message_id = ?{param_idx}
-                     UNION ALL SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = ?3
-                     UNION ALL SELECT MAX(o.timestamp) FROM channel_messages o
-                       WHERE o.server_id = ?1 AND o.channel_id = ?2 AND o.is_mine = 1
-                     UNION ALL SELECT COALESCE(c.exact_from, c.floor_ts) FROM channel_floors c
-                       WHERE c.server_id = ?1 AND c.channel_id = ?2))"
-            );
-            param_idx += 1;
-            f
+        let seen_filter = if last_seen_message_id.is_some() {
+            "AND m.timestamp > (SELECT MAX(v) FROM (
+                 SELECT s.timestamp AS v FROM channel_messages s
+                   WHERE s.server_id = ?1 AND s.channel_id = ?2 AND s.message_id = ?4
+                 UNION ALL SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = ?3
+                 UNION ALL SELECT MAX(o.timestamp) FROM channel_messages o
+                   WHERE o.server_id = ?1 AND o.channel_id = ?2 AND o.is_mine = 1
+                 UNION ALL SELECT COALESCE(c.exact_from, c.floor_ts) FROM channel_floors c
+                   WHERE c.server_id = ?1 AND c.channel_id = ?2))"
         } else {
-            "AND timestamp > COALESCE((SELECT MAX(v) FROM (
+            "AND m.timestamp > COALESCE((SELECT MAX(v) FROM (
                  SELECT CAST(value AS INTEGER) AS v FROM app_settings WHERE key = ?3
                  UNION ALL SELECT MAX(o.timestamp) FROM channel_messages o
                    WHERE o.server_id = ?1 AND o.channel_id = ?2 AND o.is_mine = 1
                  UNION ALL SELECT COALESCE(c.exact_from, c.floor_ts) FROM channel_floors c
                    WHERE c.server_id = ?1 AND c.channel_id = ?2)), -1)"
-                .to_string()
         };
-
-        for pattern in mention_patterns {
-            mention_clauses.push(format!("text LIKE ?{param_idx}"));
-            param_values.push(Box::new(format!("%{pattern}%")));
-            param_idx += 1;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT CASE WHEN instr(m.text, '@') > 0 THEN m.text ELSE '' END,
+                        (SELECT r.sender_id FROM channel_messages r WHERE r.message_id = m.reply_to_mid)
+                 FROM channel_messages m
+                 WHERE m.server_id = ?1 AND m.channel_id = ?2 {seen_filter}
+                   AND m.hidden_at IS NULL AND m.is_mine = 0"
+            ))
+            .map_err(|e| format!("Failed to prepare unread count: {e}"))?;
+        let seen_key = format!("seen_ts:ch:{server_id}:{channel_id}");
+        let mut args: Vec<&dyn rusqlite::types::ToSql> = vec![&server_id, &channel_id, &seen_key];
+        if let Some(mid) = &last_seen_message_id {
+            args.push(mid);
         }
-        // Any reply counts as a mention, matching the live path.
-        mention_clauses.push("reply_to_mid IS NOT NULL".to_string());
-
-        let mention_expr = mention_clauses.join(" OR ");
-        let sql = format!(
-            "SELECT COUNT(*), COUNT(CASE WHEN ({mention_expr}) THEN 1 END)
-             FROM channel_messages
-             WHERE server_id = ?1 AND channel_id = ?2 {seen_filter}
-               AND hidden_at IS NULL AND is_mine = 0"
-        );
-
-        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
-        self.conn
-            .query_row(&sql, params_refs.as_slice(), |row| {
-                Ok((
-                    row.get::<_, i64>(0).unwrap_or(0) as u32,
-                    row.get::<_, i64>(1).unwrap_or(0) as u32,
-                ))
-            })
-            .unwrap_or((0, 0))
+        let mut rows = stmt.query(args.as_slice()).map_err(|e| format!("Failed to count unread posts: {e}"))?;
+        let (mut total, mut mentions) = (0, 0);
+        while let Some(row) = rows.next().map_err(|e| format!("Failed to read an unread post: {e}"))? {
+            total += 1;
+            let text = row.get_ref(0).ok().and_then(|t| t.as_str().ok()).unwrap_or_default();
+            let reply_author: Option<String> = row.get(1).unwrap_or(None);
+            if (!text.is_empty() || reply_author.is_some()) && mentions_me(text, reply_author) {
+                mentions += 1;
+            }
+        }
+        Ok((total, mentions))
     }
 
     /// Get all distinct peer IDs that have DM messages.
@@ -12904,7 +12891,7 @@ mod tests {
             None, None, Some("ch4"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_channel(sid, cid, "ch-seen"), 1);
         assert_eq!(store.count_unread_channel(sid, cid, "gone"), 0);
-        let (total, _) = store.count_unread_channel_with_mentions(sid, cid, Some("ch-seen"), &[]);
+        let (total, _) = store.count_unread_channel_with_mentions(sid, cid, Some("ch-seen"), |_, _| false).unwrap();
         assert_eq!(total, 1);
     }
 
@@ -12933,9 +12920,9 @@ mod tests {
         assert_eq!(store.count_unread_channel(sid, cid, "c1"), 1);
         assert_eq!(store.count_all_unread_channel(sid, cid), 1);
         let (total, mentions) = store.count_unread_channel_with_mentions(
-            sid, cid, Some("c1"), &["@everyone".to_string()]);
+            sid, cid, Some("c1"), |text, _| text.contains("@everyone")).unwrap();
         assert_eq!((total, mentions), (1, 1));
-        let (total, _) = store.count_unread_channel_with_mentions(sid, cid, None, &[]);
+        let (total, _) = store.count_unread_channel_with_mentions(sid, cid, None, |_, _| false).unwrap();
         assert_eq!(total, 1);
     }
 
@@ -14622,7 +14609,9 @@ mod w2c_review_cases {
         post(&store, "alice", 20_000, "new after the clear", "m2");
         post(&store, "bob", 21_000, "@me look", "m3");
         assert_eq!(store.count_unread_channel("srv", "ch", "m1"), 2, "posts after a clear stopped counting as unread");
-        let (total, mentions) = store.count_unread_channel_with_mentions("srv", "ch", Some("m1"), &["@me".to_string()]);
+        let (total, mentions) = store
+            .count_unread_channel_with_mentions("srv", "ch", Some("m1"), |text, _| text.contains("@me"))
+            .unwrap();
         assert_eq!((total, mentions), (2, 1), "posts and mentions after a clear stopped counting");
     }
 

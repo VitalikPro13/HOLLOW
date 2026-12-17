@@ -45,6 +45,7 @@ import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
 import 'package:hollow/src/core/providers/pinned_provider.dart';
+import 'package:hollow/src/core/providers/post_mentions_provider.dart';
 import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_shadows.dart';
@@ -1890,10 +1891,12 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   /// The reversed message list plus the per-build row precomputes.
   Widget _buildMessageList(
       HollowTheme hollow, List<ChannelChatMessage> messages) {
+    ref
+        .read(postMentionsProvider(widget.serverId).notifier)
+        .judge(messages);
+    final mentions = ref.watch(postMentionsProvider(widget.serverId));
     // Once per build rather than per ROW per rebuild: an O(n) scan for the
-    // reply target, and a provider read for the mention needles.
-    final profiles = ref.watch(profileProvider);
-    final nicknames = ref.watch(serverNicknamesProvider(widget.serverId));
+    // reply target.
     final replyIndexById = <String, int>{
       for (var i = 0; i < messages.length; i++)
         if (messages[i].messageId != null) messages[i].messageId!: i,
@@ -1903,14 +1906,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       final anchorIndex = replyIndexById[e.value];
       if (anchorIndex != null) replyIndexById.putIfAbsent(e.key, () => anchorIndex);
     }
-    final localPeerIdForMentions = ref.read(identityProvider).peerId ?? '';
-    final localMentionName =
-        '@${displayNameFor(profiles, localPeerIdForMentions)}';
-    final localNickRaw = nicknames[localPeerIdForMentions];
-    final String? localMentionNick =
-        (localNickRaw != null && localNickRaw.isNotEmpty)
-            ? '@$localNickRaw'
-            : null;
     // One computation per build feeds both the rail's mark and the row that
     // carries the line (issue #54).
     final visit = ref.watch(unreadMarkerProvider)[
@@ -1951,8 +1946,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         revIndex,
         messages,
         replyIndexById,
-        localMentionName,
-        localMentionNick,
+        mentions,
         unreadIndex,
       ),
       ),
@@ -2013,8 +2007,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     int revIndex,
     List<ChannelChatMessage> messages,
     Map<String, int> replyIndexById,
-    String localMentionName,
-    String? localMentionNick,
+    Map<PostWords, bool> mentions,
     int? unreadIndex,
   ) {
     // Map the reversed builder index back to chronological order; all row logic
@@ -2038,8 +2031,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
           previousSenderId: links.identityOf(messages[index - 1].senderId),
         );
     final bubble = _buildBubble(msg, index, showHeader, messages, replyIndexById,
-        localMentionName, localMentionNick,
-        _tilingAt(messages, index, showHeader, links), peeked: peeked);
+        mentions, _tilingAt(messages, index, showHeader, links), peeked: peeked);
     // A peeked row is read-only: copy its text, nothing else.
     final wrapper = peeked
         ? MessageHoverWrapper(
@@ -2144,8 +2136,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     bool showHeader,
     List<ChannelChatMessage> messages,
     Map<String, int> replyIndexById,
-    String localMentionName,
-    String? localMentionNick,
+    Map<PostWords, bool> mentions,
     ({bool prev, bool next}) tiling, {
     bool peeked = false,
   }) {
@@ -2177,9 +2168,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         }
       }
     }
-    final msgMentioned = msg.text.contains('@everyone') ||
-        msg.text.contains(localMentionName) ||
-        (localMentionNick != null && msg.text.contains(localMentionNick));
     final albumMessages = _albums.itemsFor(msg.messageId);
     return ChannelMessageBubble(
       message: msg,
@@ -2194,7 +2182,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       replyToText: replyText,
       replyToImagePath: replyImagePath,
       isHighlighted: _highlightIndex == index,
-      isMentioned: msgMentioned,
+      isMentioned: !msg.isMe && (mentions[postWords(msg)] ?? false),
       onReplyTap:
           replyIndex != null ? () => _scrollToMessage(replyIndex!) : null,
       onToggleReaction: !peeked && msg.messageId != null

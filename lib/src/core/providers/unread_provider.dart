@@ -9,8 +9,6 @@ import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/notification_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
-import 'package:hollow/src/core/providers/profile_provider.dart';
-import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
 
 /// Tracks unread message state per channel and per DM.
@@ -125,8 +123,6 @@ class UnreadNotifier extends Notifier<UnreadState> {
     final channelCounts = <String, int>{};
     final dmCounts = <String, int>{};
     final notifSettings = ref.read(notificationSettingsProvider.notifier);
-    final localPeerId = ref.read(identityProvider).peerId ?? '';
-    final localName = displayNameFor(ref.read(profileProvider), localPeerId);
 
     final storedSeen = <String, String>{};
     try {
@@ -141,35 +137,24 @@ class UnreadNotifier extends Notifier<UnreadState> {
     for (final entry in serverChannels.entries) {
       final serverId = entry.key;
       if (ref.read(ageGateProvider).hidden.contains(serverId)) continue;
-      final nicknames = ref.read(serverNicknamesProvider(serverId));
-      final localNick = nicknames[localPeerId];
-      final mentionPatterns = <String>['@everyone', '@$localName'];
-      if (localNick != null && localNick.isNotEmpty) {
-        mentionPatterns.add('@$localNick');
-      }
-
+      final counted = <String, NotificationLevel>{};
       for (final cid in entry.value) {
-        final stateKey = '$serverId:$cid';
         final level = notifSettings.effectiveUnreadLevel(serverId, cid);
         if (level == NotificationLevel.nothing) continue;
-
-        final val = storedSeen['seen:ch:$stateKey'];
-        try {
-          if (val != null) {
-            channelSeen[stateKey] = val;
-          }
-          final result = await storage_api.countUnreadChannelWithMentions(
-            serverId: serverId,
-            channelId: cid,
-            lastSeenMessageId: val,
-            mentionPatterns: mentionPatterns,
-          );
-          final count = level == NotificationLevel.mentions
+        counted[cid] = level;
+        final val = storedSeen['seen:ch:$serverId:$cid'];
+        if (val != null) channelSeen['$serverId:$cid'] = val;
+      }
+      try {
+        final results = await _countFromDb(
+            serverId, counted.keys, (cid) => channelSeen['$serverId:$cid']);
+        results.forEach((cid, result) {
+          final count = counted[cid] == NotificationLevel.mentions
               ? result.mentions
               : result.total;
-          if (count > 0) channelCounts[stateKey] = count;
-        } catch (_) {}
-      }
+          if (count > 0) channelCounts['$serverId:$cid'] = count;
+        });
+      } catch (_) {}
     }
 
     for (final peerId in dmPeerIds) {
@@ -198,6 +183,26 @@ class UnreadNotifier extends Notifier<UnreadState> {
     );
   }
 
+  /// Unread and mention counts of [channelIds] from the DB. Rust judges the
+  /// mentions, by the rule the notifications follow.
+  Future<Map<String, storage_api.UnreadMentionCount>> _countFromDb(
+      String serverId,
+      Iterable<String> channelIds,
+      String? Function(String channelId) lastSeen) async {
+    final ids = channelIds.toList();
+    if (ids.isEmpty) return const {};
+    final counts = await storage_api.countUnreadChannelsWithMentions(
+      serverId: serverId,
+      localMaster: ref.read(identityProvider).peerId ?? '',
+      channels: [
+        for (final cid in ids)
+          storage_api.ChannelSeen(
+              channelId: cid, lastSeenMessageId: lastSeen(cid)),
+      ],
+    );
+    return Map.fromIterables(ids, counts);
+  }
+
   /// Recompute unread counts from DB for all channels of a server.
   /// Respects notification settings (All/Mentions/Nothing).
   Future<void> recomputeServerUnread(
@@ -206,33 +211,23 @@ class UnreadNotifier extends Notifier<UnreadState> {
     final updatedCounts = Map<String, int>.from(state.channelUnreadCounts);
     final updatedMentions = Map<String, int>.from(state.channelMentionCounts);
     final notifSettings = ref.read(notificationSettingsProvider.notifier);
-    final localPeerId = ref.read(identityProvider).peerId ?? '';
-    final localName = displayNameFor(ref.read(profileProvider), localPeerId);
-    final nicknames = ref.read(serverNicknamesProvider(serverId));
-    final localNick = nicknames[localPeerId];
-    final mentionPatterns = <String>['@everyone', '@$localName'];
-    if (localNick != null && localNick.isNotEmpty) {
-      mentionPatterns.add('@$localNick');
+    final counted = <String, NotificationLevel>{};
+    for (final cid in channelIds) {
+      final level = notifSettings.effectiveUnreadLevel(serverId, cid);
+      if (level == NotificationLevel.nothing) {
+        updatedCounts.remove('$serverId:$cid');
+        updatedMentions.remove('$serverId:$cid');
+      } else {
+        counted[cid] = level;
+      }
     }
 
-    for (final cid in channelIds) {
-      final key = '$serverId:$cid';
-      try {
-        final level = notifSettings.effectiveUnreadLevel(serverId, cid);
-        if (level == NotificationLevel.nothing) {
-          updatedCounts.remove(key);
-          updatedMentions.remove(key);
-          continue;
-        }
-
-        final lastSeen = state.channelLastSeen[key];
-        final result = await storage_api.countUnreadChannelWithMentions(
-          serverId: serverId,
-          channelId: cid,
-          lastSeenMessageId: lastSeen,
-          mentionPatterns: mentionPatterns,
-        );
-
+    try {
+      final results = await _countFromDb(serverId, counted.keys,
+          (cid) => state.channelLastSeen['$serverId:$cid']);
+      results.forEach((cid, result) {
+        final key = '$serverId:$cid';
+        final level = counted[cid];
         final dbCount = level == NotificationLevel.mentions
             ? result.mentions
             : result.total;
@@ -243,7 +238,7 @@ class UnreadNotifier extends Notifier<UnreadState> {
         final existingMentions = updatedMentions[key] ?? 0;
         final finalCount = dbCount > existingCount ? dbCount : existingCount;
         final finalMentions = result.mentions > existingMentions ? result.mentions : existingMentions;
-        debugPrint('[HOLLOW-UNREAD] recompute $key: level=$level db=$dbCount existing=$existingCount → $finalCount lastSeen=$lastSeen');
+        debugPrint('[HOLLOW-UNREAD] recompute $key: level=$level db=$dbCount existing=$existingCount → $finalCount');
         if (finalCount > 0) {
           updatedCounts[key] = finalCount;
         } else {
@@ -254,9 +249,9 @@ class UnreadNotifier extends Notifier<UnreadState> {
         } else {
           updatedMentions.remove(key);
         }
-      } catch (e) {
-        debugPrint('[HOLLOW-UNREAD] recompute error for $key: $e');
-      }
+      });
+    } catch (e) {
+      debugPrint('[HOLLOW-UNREAD] recompute error for $serverId: $e');
     }
     debugPrint('[HOLLOW-UNREAD] recompute done for $serverId: counts=$updatedCounts');
     state = state.copyWith(
