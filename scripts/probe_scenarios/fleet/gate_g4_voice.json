@@ -1,0 +1,918 @@
+{
+ "_": [
+  "G4 (regression gate): stereo voice per audio mode, Win to Win, DM call.",
+  "a's mic = VB-Audio 'CABLE Output'; gate_audio.exe plays the reference clip into 'CABLE Input' while it records the",
+  "loopback of 'MOTIV Mix Virtual Input', where b (muted) plays the call: far_<quality>_<mode>.wav in a's out folder.",
+  "One call per Call quality (Music = stereo Opus first, then Voice = mono) and noise suppression (off, RNNoise, DPDFNet), set between calls.",
+  "${GATE_AUDIO} and ${GATE_CLIP} are filled by scripts/gate/journeys/g4_voice_stereo.ps1; run it, not this file."
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "capture",
+   "from": "provider",
+   "key": "peerId",
+   "as": "PEER_A"
+  },
+  {
+   "peer": "a",
+   "op": "audio_device",
+   "kind": "input",
+   "name": "CABLE Output"
+  },
+  {
+   "peer": "b",
+   "op": "audio_device",
+   "kind": "input",
+   "name": "CABLE Output"
+  },
+  {
+   "peer": "b",
+   "op": "audio_device",
+   "kind": "output",
+   "name": "MOTIV Mix Virtual Input"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > text:Add friend",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "hint:Paste an ID, or type a nickname",
+   "value": "${PEER_A}"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Send request",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Needs Attention",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:probe-a",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:_FriendsManager > semantics:Close",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "type:_FriendsManager",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:probe-a"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "enter_text",
+   "target": "field",
+   "value": "voice check ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:probe-b",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:probe-b"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:voice check ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Audio & video",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Call quality",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:HollowChip > text:Music",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "quality_music"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Audio & video",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "reveal",
+   "target": "text:Call quality",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:HollowChip > text:Music",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "quality_music"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_ai",
+   "value": false
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "G4 call music off"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 8000,
+   "why": "Media flows; the voice chain and the capture shape settle."
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "${GATE_AUDIO}",
+   "args": [
+    "take",
+    "CABLE Input",
+    "${GATE_CLIP}",
+    "MOTIV Mix",
+    "29",
+    "far_music_off.wav"
+   ],
+   "wait": true,
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "idle",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_ai",
+   "value": true
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_engine",
+   "value": "rnnoise"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "G4 call music rnnoise"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 8000,
+   "why": "Media flows; the voice chain and the capture shape settle."
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "${GATE_AUDIO}",
+   "args": [
+    "take",
+    "CABLE Input",
+    "${GATE_CLIP}",
+    "MOTIV Mix",
+    "29",
+    "far_music_rnnoise.wav"
+   ],
+   "wait": true,
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "idle",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_ai",
+   "value": true
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_engine",
+   "value": "dpdfnet"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "G4 call music dpdfnet"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 8000,
+   "why": "Media flows; the voice chain and the capture shape settle."
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "${GATE_AUDIO}",
+   "args": [
+    "take",
+    "CABLE Input",
+    "${GATE_CLIP}",
+    "MOTIV Mix",
+    "29",
+    "far_music_dpdfnet.wav"
+   ],
+   "wait": true,
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "idle",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Audio & video",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "reveal",
+   "target": "text:Call quality",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:HollowChip > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "quality_voice"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "type:SettingsPlace",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:SettingsPlace > text:Audio & video",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "reveal",
+   "target": "text:Call quality",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:HollowChip > text:Voice",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "quality_voice"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_ai",
+   "value": false
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "G4 call voice off"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 8000,
+   "why": "Media flows; the voice chain and the capture shape settle."
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "${GATE_AUDIO}",
+   "args": [
+    "take",
+    "CABLE Input",
+    "${GATE_CLIP}",
+    "MOTIV Mix",
+    "29",
+    "far_voice_off.wav"
+   ],
+   "wait": true,
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "idle",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_ai",
+   "value": true
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_engine",
+   "value": "rnnoise"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "G4 call voice rnnoise"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 8000,
+   "why": "Media flows; the voice chain and the capture shape settle."
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "${GATE_AUDIO}",
+   "args": [
+    "take",
+    "CABLE Input",
+    "${GATE_CLIP}",
+    "MOTIV Mix",
+    "29",
+    "far_voice_rnnoise.wav"
+   ],
+   "wait": true,
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "idle",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_ai",
+   "value": true
+  },
+  {
+   "peer": "a",
+   "op": "voice_pref",
+   "key": "noise_engine",
+   "value": "dpdfnet"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "G4 call voice dpdfnet"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Start voice call",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Accept",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "active",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Mute",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "semantics:Unmute",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 8000,
+   "why": "Media flows; the voice chain and the capture shape settle."
+  },
+  {
+   "peer": "a",
+   "op": "spawn",
+   "exe": "${GATE_AUDIO}",
+   "args": [
+    "take",
+    "CABLE Input",
+    "${GATE_CLIP}",
+    "MOTIV Mix",
+    "29",
+    "far_voice_dpdfnet.wav"
+   ],
+   "wait": true,
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "a",
+   "op": "capture_status"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0
+  },
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "callStatus",
+   "equals": "idle",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 3000
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "all",
+   "op": "tap",
+   "target": "semantics:Leave the call",
+   "index": 0,
+   "soft": true
+  }
+ ]
+}
