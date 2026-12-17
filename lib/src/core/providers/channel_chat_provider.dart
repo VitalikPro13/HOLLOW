@@ -4,6 +4,7 @@ import 'package:hollow/src/core/models/channel_chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/channel_peek_provider.dart';
+import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
@@ -1463,6 +1464,12 @@ class ChannelChatNotifier
     if (onlineMembers.isEmpty) return;
     final links = ref.read(deviceLinkProvider);
     final myMaster = ref.read(identityProvider).peerId;
+    // Rust's `use_vault_only`: from six members on, only pictures and voice
+    // notes are kept whole by anyone outside a restricted channel.
+    final members =
+        ref.read(serverMembersProvider(serverId)).valueOrNull?.length ?? 0;
+    final vaults = members >= 6 &&
+        ref.read(channelListProvider)[channelId]?.usesSubgroup != true;
 
     for (int i = start; i <= end; i++) {
       final msg = messages[i];
@@ -1474,6 +1481,7 @@ class ChannelChatNotifier
       if (!sweepTakes(
         limitMb: limitMb,
         sizeBytes: att.sizeBytes,
+        vaulted: vaults && !att.isImage,
         voiceNote: isGenuineVoiceNote(
           voice: true,
           name: att.fileName,
@@ -1530,12 +1538,17 @@ List<ChannelChatMessage> _stableSortByTimestamp(List<ChannelChatMessage> list) {
 
 /// Whether the channel viewport sweep pulls a file of [sizeBytes] under a
 /// server auto-download limit of [limitMb] (0 = off). Voice notes are exempt.
+///
+/// Never a [vaulted] file: no member holds it whole, so the ask could only turn
+/// its Download button into "no longer has this file" before anyone pressed it.
 bool sweepTakes({
   required int limitMb,
   required int sizeBytes,
   required bool voiceNote,
+  bool vaulted = false,
 }) =>
-    voiceNote || (limitMb > 0 && sizeBytes <= limitMb * 1024 * 1024);
+    voiceNote ||
+    (!vaulted && limitMb > 0 && sizeBytes <= limitMb * 1024 * 1024);
 
 final channelChatProvider = NotifierProvider<ChannelChatNotifier,
     Map<String, List<ChannelChatMessage>>>(ChannelChatNotifier.new);

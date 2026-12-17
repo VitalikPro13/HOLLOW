@@ -54,6 +54,8 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/channel_message_bubble.dart';
 import 'package:hollow/src/core/album_grouping.dart';
 import 'package:hollow/src/ui/chat/album_bubble.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
+import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
 import 'package:hollow/src/ui/chat/chat_drop_zone.dart';
 import 'package:hollow/src/ui/chat/staged_attachments.dart';
 import 'package:hollow/src/ui/chat/chat_input_shortcuts.dart';
@@ -1190,35 +1192,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     }
   }
 
-  Future<void> _saveFile(FileAttachment attachment) async {
-    if (attachment.diskPath == null) return;
-    await _saveAttachmentAs(attachment.diskPath!, attachment);
-  }
-
-  /// Requests a file from its original sender over a P2P stream.
-  Future<void> _requestFileFromPeer(FileAttachment attachment, String senderId) async {
-    if (senderId.isEmpty) {
-      if (mounted) {
-        HollowToast.show(context, 'Cannot download: unknown sender', type: HollowToastType.error);
-      }
-      return;
-    }
-    // Manual pull: lift the auto-download-gate pin so real progress renders.
-    ref.read(fileTransferProvider.notifier).clearDeclined(attachment.fileId);
-    try {
-      // No toast: the card itself answers the tap, saying "Requesting..." and
-      // then what came back. Failures still toast.
-      await network_api.requestFileFromPeer(
-        fileId: attachment.fileId,
-        peerId: senderId,
-        chunks: [],
-      );
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't request the file. Try again."), type: HollowToastType.error);
-      }
-    }
-  }
+  Future<void> _saveFile(FileAttachment attachment) =>
+      saveAttachment(context, ref, attachment);
 
   /// Downloads the vault video behind a thumbnail message and saves it under
   /// the original video's name, both of which ride [attachment.videoThumb].
@@ -1231,7 +1206,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         HollowToast.show(context, 'Reconstructing video from shards...',
             type: HollowToastType.info);
       }
-      final cachePath = await _vaultFetchToCache(vthumb.cid);
+      final cachePath = await fetchVaultFile(context, ref,
+          serverId: widget.serverId, contentId: vthumb.cid);
       if (cachePath == null || !mounted) return;
       await _saveCacheFileWithName(
         cachePath: cachePath,
@@ -1244,35 +1220,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
             type: HollowToastType.error);
       }
     }
-  }
-
-  /// Reconstructs vault content into the local cache and returns its path,
-  /// polling the async shard reconstruction for up to 60 seconds. Null means it
-  /// timed out, which is toasted here, or the widget is gone.
-  Future<String?> _vaultFetchToCache(String contentId) async {
-    final cachedPath = await crdt_api.vaultDownloadFile(
-      serverId: widget.serverId,
-      contentId: contentId,
-    );
-    if (cachedPath.isNotEmpty) return cachedPath;
-
-    for (int i = 0; i < 120; i++) {
-      await Future.delayed(const Duration(milliseconds: 500));
-      if (!mounted) return null;
-      final transfers = ref.read(fileTransferProvider);
-      final match = transfers.values.where(
-        (t) =>
-            t.contentId == contentId &&
-            t.diskPath != null &&
-            t.diskPath!.isNotEmpty,
-      );
-      if (match.isNotEmpty) return match.first.diskPath!;
-    }
-    if (mounted) {
-      HollowToast.show(context, 'Download timed out: not enough peers online',
-          type: HollowToastType.error);
-    }
-    return null;
   }
 
   /// Saves [cachePath] under a supplied default name, for the vault video flow
@@ -1308,85 +1255,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     }
   }
 
-  /// Reconstructs a vault file from its shards, then offers Save As.
-  Future<void> _vaultDownloadAndSave(FileAttachment attachment) async {
-    if (_isPicking) return;
-    try {
-      final contentId =
-          await storage_api.getContentIdForFile(fileId: attachment.fileId);
-      if (contentId == null || contentId.isEmpty) {
-        if (mounted) {
-          HollowToast.show(context, 'File not available for vault download',
-              type: HollowToastType.error);
-        }
-        return;
-      }
-
-      if (mounted) {
-        HollowToast.show(context, 'Reconstructing file from shards...',
-            type: HollowToastType.info);
-      }
-
-      final cachePath = await _vaultFetchToCache(contentId);
-      if (cachePath == null || !mounted) return;
-      await _saveAttachmentAs(cachePath, attachment);
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),
-            type: HollowToastType.error);
-      }
-    }
-  }
-
-  /// Offers Save As for [attachment], copying or format-converting from
-  /// [sourcePath], which is its own disk path or a vault cache path.
-  Future<void> _saveAttachmentAs(
-      String sourcePath, FileAttachment attachment) async {
-    if (_isPicking) return;
-    _isPicking = true;
-    try {
-      final isImage = attachment.isImage;
-      final allowedExtensions = isImage
-          ? ['png', 'jpg', 'jpeg', 'webp', 'gif']
-          : [attachment.fileExt];
-
-      final savePath = await pickSavePathFor(
-        saveAsDefaultName(attachment),
-        allowedExtensions: allowedExtensions,
-      );
-      if (savePath == null) return;
-
-      final targetExt = savePath.contains('.')
-          ? savePath.split('.').last.toLowerCase()
-          : attachment.fileExt;
-
-      if (isImage && targetExt != 'webp' && attachment.fileExt == 'webp') {
-        final converted = await network_api.convertImageFormat(
-          sourcePath: sourcePath,
-          targetFormat: targetExt,
-        );
-        await File(savePath).writeAsBytes(converted);
-      } else {
-        await exportAttachmentTo(sourcePath, savePath);
-      }
-
-      ref.read(downloadManagerStateProvider.notifier).recordSavedFile(
-            savedPath: savePath,
-            isImage: isImage,
-            isVideo: attachment.videoThumb != null,
-          );
-
-      if (mounted) {
-        HollowToast.show(context, 'File saved', type: HollowToastType.success);
-      }
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
-      }
-    } finally {
-      _isPicking = false;
-    }
-  }
   /// Opens the GIF picker anchored to the composer button. The pick arrives as
   /// an `[a:g:hash:w:h]` token and stages like an emote.
   /// Opens the sticker picker anchored to the composer button. A pick SENDS
@@ -2451,18 +2319,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       } else if (attachment.diskPath != null) {
         _saveFile(attachment);
       } else {
-        // Under 6 members the server replicates fully, so the sender still has
-        // the bytes; above that they come from the vault.
-        final memberCount = ref
-                .read(serverMembersProvider(widget.serverId))
-                .valueOrNull
-                ?.length ??
-            0;
-        if (memberCount >= 6) {
-          _vaultDownloadAndSave(attachment);
-        } else {
-          _requestFileFromPeer(attachment, msg.senderId);
-        }
+        startManualAttachmentDownload(this.context, ref, attachment,
+            fromVault: true);
       }
     };
   }
