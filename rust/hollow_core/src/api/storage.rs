@@ -835,26 +835,71 @@ pub struct UnreadMentionCount {
     pub mentions: u32,
 }
 
-/// Count unread and mention-containing messages for a channel.
-/// `mention_patterns` should include `@everyone`, `@DisplayName`, `@Nickname`.
+/// A channel to count and where this device read it to (`None` = never opened).
+pub struct ChannelSeen {
+    pub channel_id: String,
+    pub last_seen_message_id: Option<String>,
+}
+
+/// Count unread posts and those that mention `local_master` for channels of one server,
+/// in the order given. The caller names itself: the first count runs before the node
+/// starts.
 #[frb]
-pub fn count_unread_channel_with_mentions(
+pub fn count_unread_channels_with_mentions(
     server_id: String,
-    channel_id: String,
-    last_seen_message_id: Option<String>,
-    mention_patterns: Vec<String>,
-) -> Result<UnreadMentionCount, String> {
+    local_master: String,
+    channels: Vec<ChannelSeen>,
+) -> Result<Vec<UnreadMentionCount>, String> {
     let store = get_store();
     let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
     let ms = guard.as_ref().ok_or("Message store is not open")?;
-    let (total, mentions) = ms.count_unread_channel_with_mentions(
-        &server_id,
-        &channel_id,
-        last_seen_message_id.as_deref(),
-        &mention_patterns,
+    let judge = crate::node::mentions::StoredPostJudge::new(ms, &server_id, &local_master);
+    let counts = channels
+        .iter()
+        .map(|c| {
+            let (total, mentions) = ms.count_unread_channel_with_mentions(
+                &server_id,
+                &c.channel_id,
+                c.last_seen_message_id.as_deref(),
+                |text, reply_author| judge.mentions_me(text, reply_author),
+            )?;
+            Ok(UnreadMentionCount { total, mentions })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    hollow_log!(
+        "[HOLLOW-UNREAD] {server_id}: {} channels, total={} mentions={}",
+        counts.len(),
+        counts.iter().map(|c| c.total).sum::<u32>(),
+        counts.iter().map(|c| c.mentions).sum::<u32>(),
     );
-    hollow_log!("[HOLLOW-UNREAD] countWithMentions {channel_id} in {server_id}: total={total} mentions={mentions} lastSeen={last_seen_message_id:?} patterns={mention_patterns:?}");
-    Ok(UnreadMentionCount { total, mentions })
+    Ok(counts)
+}
+
+/// A post on screen to judge, by its words and what it answers.
+pub struct ShownPost {
+    pub text: String,
+    pub reply_to_mid: Option<String>,
+}
+
+/// Whether each of these posts of one server mentions `local_master`, in the order given:
+/// the highlight follows the rule the notifications do.
+#[frb]
+pub fn posts_mention_me(
+    server_id: String,
+    local_master: String,
+    posts: Vec<ShownPost>,
+) -> Result<Vec<bool>, String> {
+    let store = get_store();
+    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+    let ms = guard.as_ref().ok_or("Message store is not open")?;
+    let judge = crate::node::mentions::StoredPostJudge::new(ms, &server_id, &local_master);
+    Ok(posts
+        .iter()
+        .map(|p| {
+            let reply_author = p.reply_to_mid.as_deref().and_then(|mid| ms.get_channel_message_sender(mid));
+            judge.mentions_me(&p.text, reply_author)
+        })
+        .collect())
 }
 
 /// Get all distinct peer IDs that have DM messages in the local database.
@@ -3455,6 +3500,129 @@ mod tests {
     fn with_store<T>(body: impl FnOnce(&crate::storage::MessageStore) -> T) -> T {
         let guard = get_store().lock().unwrap_or_else(|e| e.into_inner());
         body(guard.as_ref().expect("store installed"))
+    }
+
+    /// A server "srv" of me ("Alex"), Alex Smith and Bo, as the store holds it: the state
+    /// names everyone by a short id, the names live in the profiles.
+    fn three_named(ms: &crate::storage::MessageStore) -> [String; 3] {
+        let ids = [1u8, 2, 3].map(|n| crate::identity::native_identity::NativeKeypair::from_secret_bytes(&[n; 32]).peer_id());
+        let mut state = crate::crdt::server_state::ServerState::new("srv".into(), "s".into(), ids[0].clone());
+        for (id, name) in ids.iter().zip(["Alex", "Alex Smith", "Bo"]) {
+            state.members.insert(id.clone(), crate::crdt::server_state::MemberInfo {
+                peer_id: id.clone(),
+                display_name: crate::node::join_verdict::admission_name(id),
+            });
+            ms.save_profile(id, name, "", "", 1, None, None, "", None, None, None, None, None, None, None).unwrap();
+        }
+        ms.save_server_state("srv", &serde_json::to_string(&state).unwrap()).unwrap();
+        ids
+    }
+
+    /// Posts by Bo in "srv": the text, what it answers, and whether it mentions Alex.
+    const TO_ALEX: [(&str, Option<&str>, bool); 10] = [
+        ("hey @Alex, look", None, true),
+        ("@ALEX", None, true),
+        ("@Alex Smith hi", None, false),
+        ("@Alexander hi", None, false),
+        ("mail@Alex", None, false),
+        ("@everyone", None, true),
+        ("plain", None, false),
+        ("yes", Some("mine"), true),
+        ("yes", Some("smiths"), false),
+        ("@Alex Smith yes", Some("mine"), true),
+    ];
+
+    fn post(ms: &crate::storage::MessageStore, channel: &str, from: &str, mine: bool, ts: i64, text: &str, mid: &str, reply: Option<&str>) {
+        ms.insert_channel_message("srv", channel, from, text, mine, ts, None, None, Some(mid), reply, None, None, None, crate::storage::messages::RowV4::NONE)
+            .unwrap();
+    }
+
+    /// The unread recount and the highlight follow the rule the notifications do
+    /// (`node/mentions.rs`): "@Alex Smith" is not Alex, and a reply counts only for the
+    /// person it answers.
+    #[test]
+    fn the_recount_and_the_highlight_judge_mentions_by_the_one_rule() {
+        let _lock = fresh_store();
+        let me = with_store(|ms| {
+            let [me, smith, bo] = three_named(ms);
+            post(ms, "old", &me, true, 1, "my post", "mine", None);
+            post(ms, "old", &smith, false, 2, "his post", "smiths", None);
+            for (i, (text, reply, _)) in TO_ALEX.iter().enumerate() {
+                post(ms, "busy", &bo, false, 100 + i as i64, text, &format!("b{i}"), *reply);
+                // One channel per post, so a wrong verdict cannot hide behind another.
+                post(ms, &format!("c{i}"), &bo, false, 100, text, &format!("c{i}"), *reply);
+            }
+            me
+        });
+        let seen = |channel: &str, mid: Option<&str>| ChannelSeen {
+            channel_id: channel.into(),
+            last_seen_message_id: mid.map(str::to_string),
+        };
+        let count = |channels: Vec<ChannelSeen>| -> Vec<(u32, u32)> {
+            count_unread_channels_with_mentions("srv".into(), me.clone(), channels)
+                .unwrap()
+                .iter()
+                .map(|c| (c.total, c.mentions))
+                .collect()
+        };
+        for (i, (text, reply, hit)) in TO_ALEX.iter().enumerate() {
+            assert_eq!(count(vec![seen(&format!("c{i}"), None)]), [(1, u32::from(*hit))], "{text:?} answering {reply:?}");
+        }
+        assert_eq!(
+            count(vec![seen("busy", None), seen("empty", None), seen("busy", Some("b5"))]),
+            [(10, 5), (0, 0), (4, 2)],
+            "each channel counts from where it was read to, in the order asked",
+        );
+
+        let shown = TO_ALEX
+            .iter()
+            .map(|(text, reply, _)| ShownPost { text: text.to_string(), reply_to_mid: reply.map(str::to_string) })
+            .collect();
+        let want: Vec<bool> = TO_ALEX.iter().map(|(.., hit)| *hit).collect();
+        assert_eq!(posts_mention_me("srv".into(), me.clone(), shown).unwrap(), want);
+    }
+
+    /// A meeting has no stored server: our own name still lights up there.
+    #[test]
+    fn a_post_in_a_meeting_mentions_us_by_our_profile_name() {
+        let _lock = fresh_store();
+        let [me, ..] = with_store(three_named);
+        let shown = |text: &str| ShownPost { text: text.into(), reply_to_mid: None };
+        assert_eq!(
+            posts_mention_me("conf:x".into(), me, vec![shown("@alex hi"), shown("@Bo hi"), shown("@everyone")]).unwrap(),
+            [true, false, true],
+        );
+    }
+
+    /// Coming back to a busy channel recounts thousands of posts: the names are read once,
+    /// not once per post or per channel.
+    #[test]
+    fn a_recount_of_thousands_of_posts_is_quick() {
+        let _lock = fresh_store();
+        let me = with_store(|ms| {
+            let [me, _, bo] = three_named(ms);
+            let mut state: crate::crdt::server_state::ServerState =
+                serde_json::from_str(&ms.load_server_state("srv").unwrap().unwrap()).unwrap();
+            for i in 0..1_000 {
+                let id = format!("12D3KooWmember{i:06}");
+                state.members.insert(id.clone(), crate::crdt::server_state::MemberInfo { peer_id: id, display_name: format!("Member {i}") });
+            }
+            ms.save_server_state("srv", &serde_json::to_string(&state).unwrap()).unwrap();
+            ms.conn_execute_for_test("BEGIN");
+            for i in 0..5_000 {
+                let text = if i % 2 == 0 { "@Alex Smith and @Member 7" } else { "so @Alex, then" };
+                post(ms, &format!("c{}", i % 20), &bo, false, i, text, &format!("m{i}"), None);
+            }
+            ms.conn_execute_for_test("COMMIT");
+            me
+        });
+        let channels = (0..20).map(|c| ChannelSeen { channel_id: format!("c{c}"), last_seen_message_id: None }).collect();
+        let started = std::time::Instant::now();
+        let counts = count_unread_channels_with_mentions("srv".into(), me, channels).unwrap();
+        let took = started.elapsed();
+        println!("5000 posts, 20 channels, 1003 members: {took:?}");
+        assert_eq!(counts.iter().map(|c| (c.total, c.mentions)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)), (5_000, 2_500));
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     }
 
     /// An own GIF has no other holder until someone it was sent to pulls it, so the

@@ -1076,6 +1076,9 @@ class ProbeRunner {
       case 'capture_record':
         return _audioOps.captureRecord(step);
 
+      case 'mic_take':
+        return _audioOps.micTake(step);
+
       case 'audio_device':
         final c = container;
         if (c == null) throw _ProbeFailure('audio_device needs the provider container');

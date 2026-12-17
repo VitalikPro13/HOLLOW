@@ -212,6 +212,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ChannelHistoryCoverage dco_decode_channel_history_coverage(dynamic raw);
 
   @protected
+  ChannelSeen dco_decode_channel_seen(dynamic raw);
+
+  @protected
   ClearedMessages dco_decode_cleared_messages(dynamic raw);
 
   @protected
@@ -343,6 +346,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<ChannelGrantFfi> dco_decode_list_channel_grant_ffi(dynamic raw);
+
+  @protected
+  List<ChannelSeen> dco_decode_list_channel_seen(dynamic raw);
 
   @protected
   List<ConferenceInfo> dco_decode_list_conference_info(dynamic raw);
@@ -495,6 +501,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<ShowcaseAsset> dco_decode_list_showcase_asset(dynamic raw);
 
   @protected
+  List<ShownPost> dco_decode_list_shown_post(dynamic raw);
+
+  @protected
   List<StorageContextUsage> dco_decode_list_storage_context_usage(dynamic raw);
 
   @protected
@@ -513,6 +522,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<StoredReaction> dco_decode_list_stored_reaction(dynamic raw);
+
+  @protected
+  List<UnreadMentionCount> dco_decode_list_unread_mention_count(dynamic raw);
 
   @protected
   List<UserProfile> dco_decode_list_user_profile(dynamic raw);
@@ -823,6 +835,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ShowcaseAsset dco_decode_showcase_asset(dynamic raw);
 
   @protected
+  ShownPost dco_decode_shown_post(dynamic raw);
+
+  @protected
   StickerPackImportResult dco_decode_sticker_pack_import_result(dynamic raw);
 
   @protected
@@ -1119,6 +1134,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  ChannelSeen sse_decode_channel_seen(SseDeserializer deserializer);
+
+  @protected
   ClearedMessages sse_decode_cleared_messages(SseDeserializer deserializer);
 
   @protected
@@ -1270,6 +1288,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<ChannelGrantFfi> sse_decode_list_channel_grant_ffi(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<ChannelSeen> sse_decode_list_channel_seen(SseDeserializer deserializer);
 
   @protected
   List<ConferenceInfo> sse_decode_list_conference_info(
@@ -1478,6 +1499,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<ShownPost> sse_decode_list_shown_post(SseDeserializer deserializer);
+
+  @protected
   List<StorageContextUsage> sse_decode_list_storage_context_usage(
     SseDeserializer deserializer,
   );
@@ -1504,6 +1528,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<StoredReaction> sse_decode_list_stored_reaction(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<UnreadMentionCount> sse_decode_list_unread_mention_count(
     SseDeserializer deserializer,
   );
 
@@ -1872,6 +1901,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ShowcaseAsset sse_decode_showcase_asset(SseDeserializer deserializer);
+
+  @protected
+  ShownPost sse_decode_shown_post(SseDeserializer deserializer);
 
   @protected
   StickerPackImportResult sse_decode_sticker_pack_import_result(
@@ -2252,6 +2284,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_channel_seen(ChannelSeen self, SseSerializer serializer);
+
+  @protected
   void sse_encode_cleared_messages(
     ClearedMessages self,
     SseSerializer serializer,
@@ -2455,6 +2490,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_channel_grant_ffi(
     List<ChannelGrantFfi> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_channel_seen(
+    List<ChannelSeen> self,
     SseSerializer serializer,
   );
 
@@ -2735,6 +2776,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_shown_post(
+    List<ShownPost> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_storage_context_usage(
     List<StorageContextUsage> self,
     SseSerializer serializer,
@@ -2767,6 +2814,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_stored_reaction(
     List<StoredReaction> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_unread_mention_count(
+    List<UnreadMentionCount> self,
     SseSerializer serializer,
   );
 
@@ -3252,6 +3305,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_showcase_asset(ShowcaseAsset self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_shown_post(ShownPost self, SseSerializer serializer);
 
   @protected
   void sse_encode_sticker_pack_import_result(

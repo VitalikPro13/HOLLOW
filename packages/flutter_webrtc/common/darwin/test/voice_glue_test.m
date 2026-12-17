@@ -11,6 +11,7 @@
 #import <string.h>
 #import <unistd.h>
 #import "CaptureGainProcessor.h"
+#import "take_wav.h"
 
 typedef struct {
   int rate;
@@ -199,6 +200,48 @@ int main(int argc, char **argv) {
       Expect(atomic_load(&fresh->frames) == 4, "a bypassed handle is not called again");
       gProc = nil;
       printf("  bypass: done\n");
+    }
+    if (only == NULL || strcmp(only, "render") == 0) {
+      // The mic test's offline render: a chain that could not run is a reason,
+      // never the raw take written out as "processed".
+      int16_t pcm[4800 + 100];
+      for (int i = 0; i < 4900; i++) pcm[i] = (int16_t)(i % 2 ? 1000 : -1000);
+      NSString *in = TakePath(@"glue_in"), *out = TakePath(@"glue_out");
+      [TakeBytes(pcm, 4900, 48000) writeToFile:in atomically:NO];
+      NSString * (^render)(NSString *, BOOL, float) = ^(NSString *json, BOOL gate, float db) {
+        return [CaptureGainProcessor renderVoiceWav:in to:out settings:json inputGate:gate thresholdDb:db];
+      };
+      NSFileManager *fm = NSFileManager.defaultManager;
+      atomic_store(&gCreates, 0);
+      atomic_store(&gCreateFails, true);
+      Expect(render(@"{}", NO, -50).length > 0, "a create that fails fails the render with a reason");
+      Expect(![fm fileExistsAtPath:out], "and writes nothing");
+      atomic_store(&gCreateFails, false);
+      Expect(render(@"{}", NO, -50) == nil, "a working chain renders");
+      Expect(TakeSamples(out, 48000).length == 4800 * 2, "whole frames only, at the take's rate");
+      Expect([TakeSamples(out, 48000) isEqual:[NSData dataWithBytes:pcm length:4800 * 2]],
+             "every sample comes back through a chain that changes nothing");
+      Expect(render(@"{}", NO, -50) == nil && atomic_load(&gCreates) == 2, "the second render reuses the handle");
+      Expect(render(@"{\"bad\"", NO, -50).length > 0, "settings Rust refuses fail the render");
+      [fm removeItemAtPath:out error:nil];
+      atomic_store(&gPanic, true);
+      Expect(render(@"{}", NO, -50).length > 0, "a panic mid-render fails it");
+      Expect(![fm fileExistsAtPath:out], "and writes nothing");
+      atomic_store(&gPanic, false);
+      Expect(render(@"{}", NO, -50) == nil && atomic_load(&gCreates) == 3, "the next render gets a fresh handle");
+      Expect(render(@"{}", YES, -10) == nil, "the input gate renders too");
+      NSData *gated = TakeSamples(out, 48000);
+      Expect([gated isEqual:[NSMutableData dataWithLength:4800 * 2]], "a take under the threshold is silent");
+      Expect(render(@"{}", YES, -60) == nil, "a lower threshold renders");
+      Expect(![TakeSamples(out, 48000) isEqual:gated], "a take over it is not");
+      [TakeBytes(pcm, 4900, 22050) writeToFile:in atomically:NO];
+      Expect(render(@"{}", NO, -50).length > 0, "a rate the chain does not run is a reason");
+      [[NSData dataWithBytes:pcm length:200] writeToFile:in atomically:NO];
+      Expect(render(@"{}", NO, -50).length > 0, "so is a file that is no WAV");
+      [fm removeItemAtPath:in error:nil];
+      Expect(render(@"{}", NO, -50).length > 0, "and a missing one");
+      [fm removeItemAtPath:out error:nil];
+      printf("  render: done\n");
     }
   }
   if (gFailures != 0) return 1;

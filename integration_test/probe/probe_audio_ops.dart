@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc_helper;
 import 'package:hollow/src/core/providers/call_provider.dart'
     show callProvider;
+import 'package:hollow/src/core/services/mic_level_capture.dart';
 import 'package:hollow/src/core/services/webrtc_native_log.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart'
     show audioInputDeviceProvider, audioOutputDeviceProvider;
@@ -54,6 +56,23 @@ class ProbeAudioOps {
     final file = File(path);
     final size = file.existsSync() ? file.lengthSync() : -1;
     return 'capture_record stopped $path bytes=$size';
+  }
+
+  /// `{"op":"mic_take","path":"/abs/take.wav"}`: the Settings microphone test
+  /// records this mono 48 kHz 16-bit take instead of the device, for a peer
+  /// whose microphone is denied (macOS). No path = the device again.
+  String micTake(Map<String, dynamic> step) {
+    final path = step['path'] as String?;
+    if (path == null) {
+      micPcmBackendFactory = MicPcmBackend.forPlatform;
+      return 'mic_take off';
+    }
+    final wav = File(path).readAsBytesSync();
+    if (wav.length < 44 || ByteData.sublistView(wav).getUint32(24, Endian.little) != 48000) {
+      throw StateError('mic_take: not a 48 kHz take: $path');
+    }
+    micPcmBackendFactory = () => _TakePcmBackend(Uint8List.sublistView(wav, 44));
+    return 'mic_take $path';
   }
 
   /// `{"op":"audio_device","kind":"input|output","name":"CABLE Output"}`
@@ -140,4 +159,26 @@ class ProbeAudioOps {
     }
     return 'spawn_stop ${targets.join(',')}';
   }
+}
+
+/// A take played as a microphone, 20 ms at a time; it ends when the take does.
+class _TakePcmBackend implements MicPcmBackend {
+  _TakePcmBackend(this._pcm);
+
+  static const _chunk = 1920;
+  final Uint8List _pcm;
+
+  @override
+  Future<Stream<Uint8List>> open({
+    String? deviceId,
+    required int sampleRate,
+    void Function(String message)? log,
+  }) async =>
+      Stream.periodic(
+        const Duration(milliseconds: 20),
+        (i) => Uint8List.sublistView(_pcm, i * _chunk, (i + 1) * _chunk),
+      ).take(_pcm.length ~/ _chunk);
+
+  @override
+  Future<void> close() async {}
 }

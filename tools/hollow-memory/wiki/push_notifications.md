@@ -673,8 +673,13 @@ for offline peers without burning ratchet slots).
 
 Who a post mentions is ONE rule, `node/mentions.rs` (`PostMentions::read` once per post,
 `include(member)` per member), read by the sender (the 0x09 flag and the hint), a live post
-(`ChannelMessageReceived.mentions_me`), a received hint (`hint_names_member`) and the woken
-device (`fetch::fetched_post_mentions`); Dart only follows the verdict. A mention is
+(`ChannelMessageReceived.mentions_me`), a received hint (`hint_names_member`), the woken
+device (`fetch::fetched_post_mentions`), and since 0.15.2 the unread recount
+(`count_unread_channels_with_mentions`) and the highlight (`posts_mention_me`), both through
+`StoredPostJudge`, which reads the server's names from the store once per call and only for a
+post with an `@`. Dart only follows the verdict: never search a post's text for a name there.
+Both calls take our master from Dart (the first recount runs before the node starts). A meeting
+has no stored server, so there only our own names are known. A mention is
 `@everyone`, a reply to that member's post (`get_channel_message_sender(reply_to_mid)`), or
 `@name` for any of the member's names: PROFILE name (`profile_display_names()`, one query,
 only for a post with an `@` and no `@everyone`), server nickname, the server state's name,

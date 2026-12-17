@@ -25,7 +25,7 @@ ChatPane (`lib/src/ui/chat/chat_pane.dart`) handles 1:1 DMs with Olm encryption.
 - **Provider**: ChannelChatPane uses `channelChatProvider` (keyed by `serverId:channelId`); ChatPane uses `chatProvider` (keyed by peer ID).
 - **Nicknames**: ChannelChatPane resolves display names via `serverNicknamesProvider(serverId)` + `serverDisplayNameFor()` which prefers server nicknames over profile display names. ChatPane uses `displayNameFor()` directly.
 - **@mention autocomplete**: Only in ChannelChatPane. Scans server members, supports `@everyone`, shows overlay with avatars and names.
-- **@mention highlighting**: ChannelChatPane checks if message text contains `@everyone`, `@localName`, or `@localNick` and passes `isMentioned` to `ChannelMessageBubble` for highlight styling. ChatPane has no mention highlighting.
+- **@mention highlighting**: ChannelChatPane passes Rust's verdict (`postMentionsProvider`) as `isMentioned` to `ChannelMessageBubble` for highlight styling. ChatPane and the phone's chat route have no mention highlighting.
 - **Permission gating**: ChannelChatPane checks `canPostInChannelProvider` and `myPermissionsProvider` to hide input or show "no permission" message. ChatPane has no permission checks.
 - **Pinned messages**: ChannelChatPane has a pin icon in the header showing count, opening a pinned messages dialog. ChatPane has no pins.
 - **In-channel search**: ChannelChatPane has a search bar (Ctrl+K toggle) that queries `storage_api.searchChannelMessages()`, or for a meeting (never stored) `searchLoadedChannelMessages` over the messages in memory. ChatPane has its own DM search (`searchDmMessages`).
@@ -228,7 +228,7 @@ Each message item: checks `shouldGroup()` for grouping consecutive messages from
 
 ## Mention Highlighting in Messages
 
-For each message in the list, the code checks: `msg.text.contains('@everyone')` OR `msg.text.contains('@localName')` OR (localNick exists AND `msg.text.contains('@localNick')`). If any match, `isMentioned: true` is passed to `ChannelMessageBubble`, which applies a highlight background to the bubble.
+`postMentionsProvider(serverId)` (`post_mentions_provider.dart`) holds Rust's verdict per post, judged by the rule the notifications follow (`posts_mention_me`, wiki `push_notifications`), and `isMentioned` hands it to `ChannelMessageBubble`, which applies a highlight background. The pane calls `judge(messages)` on every list build; it asks Rust in one batch and only about posts not asked about yet, so a rebuild makes no store call. The key is the post's text and what it answers, so an edit is judged again. A changed nickname or profile name judges everything again, the old marks staying up until the answer. Our own posts are never highlighted, a reply to one of ours is. A post shows for a frame or two before its highlight.
 
 ## Typing Indicator
 

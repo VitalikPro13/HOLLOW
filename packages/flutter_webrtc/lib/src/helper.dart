@@ -215,7 +215,7 @@ class Helper {
 
   /// Offline-render a raw mono 16-bit WAV through a fresh instance of the
   /// native capture processor with the chain set to [json] (Hollow fork
-  /// addition, issue #40 mic test; desktop only). Returns true when the
+  /// addition, issue #40 mic test; not on Android). Returns true when the
   /// processed WAV was written.
   static Future<bool> renderVoiceWav({
     required String inPath,

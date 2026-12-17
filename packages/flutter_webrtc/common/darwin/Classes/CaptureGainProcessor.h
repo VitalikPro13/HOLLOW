@@ -58,6 +58,18 @@ NS_ASSUME_NONNULL_BEGIN
 /** Decaying peak-hold of the level the gate judges, dBFS (-100 while off). */
 - (float)inputGateLevelDb;
 
+/** The mic test's offline render (issue #40), the twin of the C++ port's
+ *  RenderVoiceWavOffline: a processor of its own (never the one a call may
+ *  own) over the mono 16-bit PCM WAV at [inPath], set to [json], written to
+ *  [outPath]. Nil when done, else the reason; a chain that could not start or
+ *  run is one, so the raw take never plays as processed. Blocking file and
+ *  DSP work: never on the main thread. */
++ (nullable NSString *)renderVoiceWav:(NSString *)inPath
+                                    to:(NSString *)outPath
+                              settings:(NSString *)json
+                             inputGate:(BOOL)inputGate
+                           thresholdDb:(float)thresholdDb;
+
 /** Handle swap (#176): publish returns the handle it replaced; retire frees
  *  it once no frame or settings/stats call can still be inside it. */
 - (void *_Nullable)publishVoiceHandle:(void *_Nullable)handle rate:(int)rate;

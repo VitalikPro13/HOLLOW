@@ -147,9 +147,10 @@ class NativeAudioManagement {
   /// the native capture processor (the same voice chain live calls run, set
   /// to [json]; the input gate when [inputGate]) and write the processed WAV
   /// to [outPath] (Hollow fork addition, issue #40 mic test). No live WebRTC
-  /// session involved. Without the chain the output is the input, which is
-  /// also what a call would send. Desktop (Windows, Linux) only; elsewhere
-  /// the call fails with MissingPluginException. No-op false on web.
+  /// session involved. A chain that could not start or run is a
+  /// PlatformException with the reason, never the raw take. Windows, Linux,
+  /// macOS and iOS; Android fails with MissingPluginException. No-op false on
+  /// web.
   static Future<bool> renderVoiceWav({
     required String inPath,
     required String outPath,

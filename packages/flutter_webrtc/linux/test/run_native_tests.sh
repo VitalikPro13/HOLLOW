@@ -32,13 +32,15 @@
 #                latch belongs to its handle, the offline render reports a
 #                chain that could not run.
 #   voice-glue-darwin  the same rules for the darwin port, read through
-#                captureLevel (macOS only, ASan, needs the WebRTC pod).
+#                captureLevel, the offline render too (macOS only, ASan, needs
+#                the WebRTC pod).
 #   voice-swap-darwin  the same for the darwin port (macOS only, needs the
 #                WebRTC pod in macos/Pods; skipped elsewhere).
 #   voice-abi-real  the same binding and processor against hollow_core's REAL
 #                chain: HOLLOW_CORE_LIB=<path to libhollow_core.so/.dylib>
 #                (skipped without it).
-#   voice-real-darwin  the darwin processor against the REAL chain, linked in
+#   voice-real-darwin  the darwin processor and the mic test's offline render
+#                against the REAL chain, linked in
 #                (HOLLOW_CORE_LIB=<libhollow_core.dylib>; macOS only).
 #   voice-abi    the real runtime binding against a passthrough stub of
 #                hollow_core's voice ABI (built as libhollow_core.so): frames,
@@ -319,7 +321,7 @@ voice_real_darwin() {
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
-  clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -framework WebRTC -framework Foundation \
+  clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -I"$common/include" -framework WebRTC -framework Foundation \
     -Wl,-rpath,"$fw" -Wl,-rpath,"$(dirname "$HOLLOW_CORE_LIB")" -Wl,-export_dynamic \
     "$plugin/common/darwin/test/voice_real_test.m" "$classes/CaptureGainProcessor.m" \
     "$HOLLOW_CORE_LIB" -o "$dir/voice_real_darwin" && "$dir/voice_real_darwin"
@@ -349,7 +351,7 @@ input_gate_darwin() {
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
-  clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -framework WebRTC -framework Foundation \
+  clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -I"$common/include" -framework WebRTC -framework Foundation \
     -Wl,-rpath,"$fw" -Wl,-export_dynamic \
     "$plugin/common/darwin/test/input_gate_test.m" "$classes/CaptureGainProcessor.m" \
     -o "$dir/input_gate_darwin" && "$dir/input_gate_darwin"
@@ -363,7 +365,7 @@ voice_glue_darwin() {
   classes="$plugin/common/darwin/Classes"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
-  clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -framework WebRTC -framework Foundation \
+  clang -fobjc-arc -g -fsanitize=address -F"$fw" -I"$classes" -I"$common/include" -framework WebRTC -framework Foundation \
     -Wl,-rpath,"$fw" -Wl,-export_dynamic \
     "$plugin/common/darwin/test/voice_glue_test.m" "$classes/CaptureGainProcessor.m" \
     -o "$dir/voice_glue_darwin" && "$dir/voice_glue_darwin" "$@"
@@ -378,7 +380,7 @@ voice_swap_darwin() {
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
   for san in thread address; do
-    clang -fobjc-arc -g "-fsanitize=$san" -F"$fw" -I"$classes" -framework WebRTC -framework Foundation \
+    clang -fobjc-arc -g "-fsanitize=$san" -F"$fw" -I"$classes" -I"$common/include" -framework WebRTC -framework Foundation \
       -Wl,-rpath,"$fw" -Wl,-export_dynamic \
       "$plugin/common/darwin/test/voice_swap_test.m" "$classes/CaptureGainProcessor.m" \
       -o "$dir/voice_swap_darwin_$san" && TSAN_OPTIONS="halt_on_error=1" \

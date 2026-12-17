@@ -1,11 +1,34 @@
 //! Who a channel post mentions: one rule for the sender's push flag and hint, a live
-//! post, a received hint and a post a woken device fetched. A receiver always judges by
-//! this itself and never trusts the sender's push flag.
+//! post, a received hint, a post a woken device fetched, the unread recount and the
+//! highlight. A receiver always judges by this itself and never trusts the sender's push
+//! flag.
 
+use std::borrow::Borrow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 
 use crate::crdt::server_state::ServerState;
+
+/// Every name a server's members go by as held here, lowercased, with who holds it. Built
+/// once for any number of posts.
+pub(crate) struct MemberNames(BTreeMap<String, Vec<(String, String)>>);
+
+impl MemberNames {
+    pub(crate) fn of(server: &ServerState, profile_names: &HashMap<String, String>) -> Self {
+        let mut held = Self(BTreeMap::new());
+        for member in server.members.keys() {
+            held.add(server, member, profile_names);
+        }
+        held
+    }
+
+    fn add(&mut self, server: &ServerState, member: &str, profile_names: &HashMap<String, String>) {
+        for name in names_of(server, member, profile_names.get(member).map(String::as_str)) {
+            self.0.entry(name.to_lowercase()).or_default().push((member.to_string(), name));
+        }
+    }
+}
 
 /// Every mention in one post, read once however many members are then asked about.
 #[derive(Default)]
@@ -28,17 +51,22 @@ impl PostMentions {
         reply_author: Option<String>,
         profile_names: impl FnOnce() -> HashMap<String, String>,
     ) -> Self {
+        Self::read_among(text, reply_author, || MemberNames::of(server, &profile_names()))
+    }
+
+    /// [`Self::read`] against names already built. `names` is asked for only when the post
+    /// may name someone.
+    pub(crate) fn read_among<N: Borrow<MemberNames>>(
+        text: &str,
+        reply_author: Option<String>,
+        names: impl FnOnce() -> N,
+    ) -> Self {
         let mut read = Self { everyone: text.contains("@everyone"), reply_author, ..Self::default() };
         if read.everyone || !text.contains('@') {
             return read;
         }
-        let profile_names = profile_names();
-        let mut held: BTreeMap<String, Vec<(&str, String)>> = BTreeMap::new();
-        for member in server.members.keys() {
-            for name in names_of(server, member, profile_names.get(member).map(String::as_str)) {
-                held.entry(name.to_lowercase()).or_default().push((member, name));
-            }
-        }
+        let names = names();
+        let held = &names.borrow().0;
         let mut found: BTreeSet<&str> = BTreeSet::new();
         let lower = text.to_lowercase();
         // Lowercasing can move a byte offset but never adds or drops an '@'.
@@ -47,7 +75,7 @@ impl PostMentions {
             if before.is_some_and(in_word) {
                 continue;
             }
-            if let Some(name) = longest_whole_name(&held, &lower[low + 1..]) {
+            if let Some(name) = longest_whole_name(held, &lower[low + 1..]) {
                 found.insert(name);
             } else if before.is_none_or(char::is_whitespace)
                 && let Some(word) = text[at + 1..].split(char::is_whitespace).next().filter(|w| !w.is_empty())
@@ -56,7 +84,7 @@ impl PostMentions {
             }
         }
         for (member, name) in found.into_iter().flat_map(|name| &held[name]) {
-            read.members.insert((*member).to_string());
+            read.members.insert(member.clone());
             read.names.push(name.clone());
         }
         read
@@ -66,6 +94,39 @@ impl PostMentions {
         self.everyone
             || self.members.contains(member)
             || self.reply_author.as_deref().is_some_and(|a| super::resolver::same_identity(a, member))
+    }
+}
+
+/// Whether stored posts of one server mention `me`, for the unread recount and the
+/// highlight: many posts are judged at once, so the server's names are read from the store
+/// at most once, and only when a post may name someone.
+pub(crate) struct StoredPostJudge<'a> {
+    store: &'a crate::storage::MessageStore,
+    server_id: &'a str,
+    me: &'a str,
+    names: OnceCell<MemberNames>,
+}
+
+impl<'a> StoredPostJudge<'a> {
+    pub(crate) fn new(store: &'a crate::storage::MessageStore, server_id: &'a str, me: &'a str) -> Self {
+        Self { store, server_id, me, names: OnceCell::new() }
+    }
+
+    pub(crate) fn mentions_me(&self, text: &str, reply_author: Option<String>) -> bool {
+        PostMentions::read_among(text, reply_author, || self.names.get_or_init(|| self.read_names())).include(self.me)
+    }
+
+    /// A meeting has no stored server: there only our own names are known.
+    fn read_names(&self) -> MemberNames {
+        let server = self.store.load_server_state(self.server_id).ok().flatten()
+            .and_then(|json| serde_json::from_str::<ServerState>(&json).ok())
+            .unwrap_or_else(|| ServerState::skeleton(self.server_id.into()));
+        let profile_names = self.store.profile_display_names().unwrap_or_default();
+        let mut names = MemberNames::of(&server, &profile_names);
+        if !server.members.contains_key(self.me) {
+            names.add(&server, self.me, &profile_names);
+        }
+        names
     }
 }
 
