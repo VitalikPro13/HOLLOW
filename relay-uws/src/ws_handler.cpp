@@ -16,6 +16,7 @@
 #include "roster_crypto.h"
 #include "validate.h"
 #include "turn_uris.h"
+#include "push_gone.h"
 #include "push_queue.h"
 #include "push_pref.h"
 #include "session_bounds.h"
@@ -35,7 +36,6 @@
 using json = nlohmann::json;
 
 static constexpr size_t MAX_ROOMS_PER_PEER = 10000;
-static constexpr int PUSH_DEBOUNCE_SECS = 10;
 // The live tests (test/run_live.sh) fill an address with a few sockets.
 // check_peers bounds (RELAY-3). The client asks about its offline friends, so a
 // few dozen ids is the real shape of a query; 256 is generous headroom. The
@@ -817,6 +817,7 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
             ghost->end(1000, "superseded");
         }
         state.peer_sockets[peer_id] = ws;
+        data->online_since = std::chrono::steady_clock::now();
         // Reset room bookkeeping for the new socket. MUST stay inside the
         // non-fetch branch: a fetch-mode auth for a peer whose full node is
         // connected used to wipe the FULL NODE's room set, so that node's
@@ -1395,15 +1396,9 @@ static void handle_join(SSLWebSocket* ws, PerSocketData* data,
         announce_door_change(ws_room, aud, room, data->peer_id, "peer_left");
     }
 
-    // Full-app join: reset the channel-push offline cap for this room — the
-    // app is (re)synced from here, so future offline bursts may push again.
-    if (!data->is_guest && !data->is_fetch) {
-        auto cit = state.channel_push_state.find(data->peer_id);
-        if (cit != state.channel_push_state.end()) {
-            cit->second.erase(room);
-            if (cit->second.empty()) state.channel_push_state.erase(cit);
-        }
-    }
+    // Full-app join: the app is (re)synced from here, so this server's channel pushes
+    // start over at their first gap.
+    if (!data->is_guest && !data->is_fetch) state.channel_pace.reset(data->peer_id, room);
 
     // Replay any buffered offline messages for this peer in this room.
     // Works for both fetch-mode (FCM wake) and full-node joins. Guests never
@@ -1484,14 +1479,13 @@ static void leave_room(RelayState& state, const std::string& peer_id,
     }
 }
 
-// Push-sidecar notifier — a SINGLE persistent worker thread draining a queue,
-// instead of spawning a detached std::thread per push. Per-push thread creation
-// caused churn during DM/file-sync bursts (each push does a blocking connect/
-// send/recv with 2s timeouts); a single worker serializes those off the event
-// loop with no spawn overhead. The job is one blocking HTTP POST to localhost.
+// Push-sidecar notifier — a few persistent worker threads draining a fair queue
+// (push_queue.h), never a thread per push: that churned during DM/file-sync bursts.
+// The job is one blocking HTTP POST to localhost.
 namespace {
 
 struct PushJob {
+    std::string device;  // who holds the token; never posted
     std::string token;
     std::string platform;
     std::string sender;
@@ -1502,17 +1496,39 @@ struct PushJob {
 };
 
 // Cap the backlog so a wedged/slow sidecar can't grow the queue unbounded during
-// a flood — drop oldest beyond this (push is best-effort; the DM still delivers).
+// a flood (push is best-effort; the DM still delivers).
 constexpr size_t PUSH_QUEUE_MAX = 4096;
+// One endpoint that never answers holds a worker for the whole PUSH_WAIT.
+constexpr size_t PUSH_WORKERS = 4;
+constexpr std::chrono::milliseconds PUSH_WAIT{2000};
+// A stopping relay posts everything it holds in PUSH_DRAIN: more workers, none waiting long
+// for an answer (the sidecar finishes a post whose caller left). Each line's bound is past
+// what that time can post, since every job copies its token.
+constexpr size_t PUSH_STOP_WORKERS = 16;
+constexpr std::chrono::milliseconds PUSH_STOP_WAIT{250};
+constexpr size_t PUSH_STOP_MAX = 16384;
+static std::atomic<int64_t> g_push_wait_ms{PUSH_WAIT.count()};
 
 // The sidecar's port (Config::push_port), set before the first push is queued.
 static std::atomic<uint16_t> g_push_port{push_port::DEFAULT};
+
+// Tokens the push service no longer knows, on their way from the workers to the loop
+// thread. Never freed: a worker may outlive the statics (push_queue.h).
+struct GoneTokens {
+    static constexpr size_t MAX = 1024;  // the next push to a token past it reports it again
+    std::mutex mtx;
+    std::vector<std::pair<std::string, std::string>> list;  // device, token
+};
+static GoneTokens& g_gone = *new GoneTokens;
 
 void deliver_push(const PushJob& job) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return;
 
-    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    const int64_t wait_ms = g_push_wait_ms.load();
+    struct timeval tv{};
+    tv.tv_sec = wait_ms / 1000;
+    tv.tv_usec = (wait_ms % 1000) * 1000;
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
@@ -1539,9 +1555,10 @@ void deliver_push(const PushJob& job) {
     // limit, not an authorization one: any local process could otherwise post
     // arbitrary tokens through it. Read once; empty (unset) sends no header and
     // the sidecar stays open, so either side can be deployed alone.
-    static const std::string push_token = [] {
+    // Never freed, like g_gone.
+    static const std::string& push_token = *[] {
         const char* t = getenv("HOLLOW_PUSH_TOKEN");
-        return t ? std::string(t) : std::string();
+        return new std::string(t ? t : "");
     }();
 
     std::string req = "POST /push HTTP/1.1\r\n"
@@ -1555,25 +1572,22 @@ void deliver_push(const PushJob& job) {
 
     send(fd, req.data(), req.size(), MSG_NOSIGNAL);
     char buf[128];
-    recv(fd, buf, sizeof(buf), 0);
+    const ssize_t got = recv(fd, buf, sizeof(buf), 0);
     close(fd);
+
+    // 410 = the push service says this token is gone (push-sidecar/index.js).
+    const std::string_view answer(buf, got > 0 ? static_cast<size_t>(got) : 0);
+    if (answer.size() >= 12 && answer.substr(0, 7) == "HTTP/1." && answer.substr(8, 4) == " 410") {
+        std::lock_guard<std::mutex> lock(g_gone.mtx);
+        if (g_gone.list.size() < GoneTokens::MAX) g_gone.list.emplace_back(job.device, job.token);
+    }
 }
 
-PushQueue<PushJob> g_push_queue(PUSH_QUEUE_MAX, deliver_push);
+PushQueue<PushJob> g_push_queue(PUSH_QUEUE_MAX, deliver_push, PUSH_WORKERS);
 
 } // namespace
 
-bool drain_pushes(std::chrono::milliseconds within) { return g_push_queue.drain(within); }
-
-// Enqueue a push for the persistent worker (fire-and-forget, off the event loop).
-static void notify_push_sidecar(PushJob job) {
-    g_push_queue.enqueue(std::move(job));
-}
-
-static void notify_push_sidecar(const std::string& token, const std::string& platform,
-                                 const std::string& sender) {
-    notify_push_sidecar(PushJob{token, platform, sender, "", "", false});
-}
+bool drain_pushes() { return g_push_queue.drain(PUSH_DRAIN); }
 
 static std::string build_direct_frame(std::string_view room,
                                        std::string_view sender,
@@ -1810,6 +1824,8 @@ void sweep_offline_buffer(RelayState& state) {
     if (evicted > 0) {
         fprintf(stderr, "[push] Swept %zu expired buffered msg(s)\n", evicted);
     }
+    state.dm_pace.sweep(now);
+    state.channel_pace.sweep(now);
 }
 
 void sweep_kill_list(RelayState& state) {
@@ -1860,72 +1876,127 @@ static bool dm_push_muted(const std::string& target_peer_id,
     return sit != dit->second.channels.end() && sit->second == "nothing";
 }
 
-static void send_wake(const std::string& target_peer_id, const std::string& sender_peer_id,
-                      std::chrono::steady_clock::time_point now, const RelayState::PushToken& token,
-                      RelayState& state);
-
-static void try_push_notify(const std::string& target_peer_id,
-                            const std::string& sender_peer_id, RelayState& state) {
-    auto tok_it = state.push_tokens.find(target_peer_id);
-    if (tok_it == state.push_tokens.end()) {
-        return;
-    }
-    // Only the wake-up is skipped; the deposit is already buffered.
-    if (dm_push_muted(target_peer_id, sender_peer_id, state)) return;
-
-    auto now = std::chrono::steady_clock::now();
-    auto& last = state.last_push_sent[target_peer_id];
-    if (wake_pace::inside(last, now, std::chrono::seconds(PUSH_DEBOUNCE_SECS))) {
-        // Held to the debounce's end, never dropped: the wake that spent it may have had
-        // nothing new behind it, and this one may be a real message.
-        wake_pace::hold(state.held_wakes, target_peer_id, sender_peer_id,
-                        last + std::chrono::seconds(PUSH_DEBOUNCE_SECS));
-        return;
-    }
-    send_wake(target_peer_id, sender_peer_id, now, tok_it->second, state);
+// Whether `device` has a live socket, and whether it had it long enough to have joined its
+// rooms and read what waited there. A younger one may still die with everything unread.
+enum class Online { No, Fresh, Settled };
+#ifdef HOLLOW_RELAY_TEST_GRACE_SECS
+static constexpr std::chrono::seconds SETTLED{4};  // the live tests watch it pass
+#else
+static constexpr std::chrono::seconds SETTLED = ONLINE_SETTLED;
+#endif
+static Online online(const RelayState& state, const std::string& device) {
+    auto it = state.peer_sockets.find(device);
+    if (it == state.peer_sockets.end()) return Online::No;
+    const auto up = std::chrono::steady_clock::now() - it->second->getUserData()->online_since;
+    return up < SETTLED ? Online::Fresh : Online::Settled;
 }
 
-// Wakes the device unless its hourly budget is spent, and starts its debounce.
-static void send_wake(const std::string& target_peer_id, const std::string& sender_peer_id,
-                      std::chrono::steady_clock::time_point now, const RelayState::PushToken& token,
-                      RelayState& state) {
-    // Rolling hourly ceiling (RELAY-7). The debounce bounds the rate but not
-    // the total, so a sender pacing itself at one frame every ten seconds could
-    // keep a phone awake all night. 30 wake-ups an hour is generous for what a
-    // push is FOR: the woken device connects and drains everything waiting, so
-    // every wake-up after the first says nothing new until it goes offline
-    // again — and pushes only fire for a target that is offline to begin with.
-    //
-    // Over budget the DEPOSIT IS ALREADY BUFFERED (every caller buffers before
-    // it pushes); only the wake-up is skipped. Nothing is dropped, it just
-    // arrives when the device next connects.
-    auto& budget = state.push_budget[target_peer_id];
-    if (budget.count == 0 ||
-        (now - budget.window_start) >= std::chrono::seconds(PUSH_BUDGET_WINDOW_SECS)) {
-        budget.window_start = now;
-        budget.count = 0;
+// A held wake or push at its turn, before its own settings are asked: nothing goes to a
+// device that is online or lost its token, nothing names a sender denied since.
+template <typename Verdict>
+static std::optional<Verdict> judge_held(const std::string& device, const std::string& sender, const RelayState& state) {
+    if (state.push_tokens.count(device) == 0) return Verdict::Drop;
+    switch (online(state, device)) {
+        case Online::Fresh: return Verdict::Hold;
+        case Online::Settled: return Verdict::Drop;
+        case Online::No: break;
     }
-    if (budget.count >= MAX_PUSH_WAKEUPS_PER_HOUR) return;
-    budget.count++;
-
-    state.last_push_sent[target_peer_id] = now;
-
-    // No logging of push routing — target/sender peer_ids are social-graph metadata.
-    notify_push_sidecar(token.token, token.platform, sender_peer_id);
-    wake_pace::woke(state.held_wakes, target_peer_id, sender_peer_id, now + std::chrono::seconds(PUSH_DEBOUNCE_SECS));
+    if (state.deny.peer_denied(sender)) return Verdict::Skip;
+    return std::nullopt;
 }
 
-void send_held_wakes(RelayState& state, bool all) {
-    const auto now = std::chrono::steady_clock::now();
-    auto held = all ? wake_pace::take_all(state.held_wakes) : wake_pace::take_due(state.held_wakes, now);
-    for (const auto& [device, sender] : held) {
-        // Back online, it reads what waits for it; a token since dropped wakes nothing.
-        if (state.peer_sockets.count(device) != 0) continue;
-        auto tok = state.push_tokens.find(device);
+static wake_pace::Verdict judge_dm_wake(const std::string& device, const std::string& sender,
+                                        const RelayState& state) {
+    if (const auto v = judge_held<wake_pace::Verdict>(device, sender, state)) return *v;
+    return dm_push_muted(device, sender, state) ? wake_pace::Verdict::Skip : wake_pace::Verdict::Send;
+}
+
+static bool channel_push_wanted(const std::string& target, const std::string& server, const std::string& channel,
+                                bool mention, const RelayState& state);
+
+static chan_pace::Verdict judge_channel_push(const std::string& target, const std::string& server,
+                                             const chan_pace::Post& post, const RelayState& state) {
+    if (const auto v = judge_held<chan_pace::Verdict>(target, post.sender, state)) return *v;
+    return channel_push_wanted(target, server, post.channel, post.mention, state) ? chan_pace::Verdict::Send
+                                                                                  : chan_pace::Verdict::Skip;
+}
+
+// Each job is queued under the share that asked for it. No logging of push routing: who
+// wakes whom, and in which server, is social-graph metadata.
+static void post_wakes(const wake_pace::Wakes& wakes, const RelayState& state) {
+    for (const auto& w : wakes) {
+        auto tok = state.push_tokens.find(w.device);
         if (tok == state.push_tokens.end()) continue;
-        if (dm_push_muted(device, sender, state)) continue;
-        send_wake(device, sender, now, tok->second, state);
+        g_push_queue.enqueue(PushJob{w.device, tok->second.token, tok->second.platform, w.sender, "", "", false}, w.share);
     }
+}
+
+static void post_channel_pushes(const std::vector<chan_pace::Push>& pushes, const RelayState& state, bool stopping) {
+    for (const auto& p : pushes) {
+        auto tok = state.push_tokens.find(p.target);
+        if (tok == state.push_tokens.end()) continue;
+        PushJob job{p.target, tok->second.token, tok->second.platform, p.post.sender, p.server, p.post.channel, p.post.mention};
+        if (stopping) {
+            g_push_queue.enqueue_last(std::move(job), p.share);
+        } else {
+            g_push_queue.enqueue(std::move(job), p.share);
+        }
+    }
+}
+
+// `sender` deposited for an offline `target`; `share` is the depositor's (socket_share).
+// The wake goes now or waits for the device's gap (wake_pace.h); only the wake is paced,
+// the deposit is already buffered.
+static void try_push_notify(const std::string& target_peer_id, const std::string& sender_peer_id,
+                            uint64_t share, RelayState& state) {
+    if (state.push_tokens.count(target_peer_id) == 0) return;
+    if (dm_push_muted(target_peer_id, sender_peer_id, state)) return;
+    state.dm_pace.ask(target_peer_id, sender_peer_id, share);
+    const auto judge = [&state](const std::string& d, const std::string& s) { return judge_dm_wake(d, s, state); };
+    post_wakes(state.dm_pace.due(target_peer_id, std::chrono::steady_clock::now(), judge), state);
+}
+
+static void forget_pace(RelayState& state, const std::string& device) {
+    state.dm_pace.forget(device);
+    state.channel_pace.forget(device);
+}
+
+static void charge_registrations(RelayState& state, const std::string& peer, uint64_t share);
+
+// A token the push service reported gone (push_gone.h) is never pushed again, unless the
+// app registered another since: pacing alone never ends the pushes to an uninstalled app.
+static void drop_gone_tokens(RelayState& state) {
+    std::vector<std::pair<std::string, std::string>> gone;
+    {
+        std::lock_guard<std::mutex> lock(g_gone.mtx);
+        gone.swap(g_gone.list);
+    }
+    for (const auto& [device, token] : gone) {
+        auto it = state.push_tokens.find(device);
+        if (it == state.push_tokens.end() || it->second.token != token) continue;
+        if (!push_gone::ends(it->second.platform, it->second.first_gone, push_gone::Clock::now())) continue;
+        state.push_tokens.erase(it);
+        forget_pace(state, device);
+        if (const auto share = state.registrations.share_of(device)) charge_registrations(state, device, *share);
+    }
+}
+
+void send_held_wakes(RelayState& state, bool stopping) {
+    const auto dm = [&state](const std::string& d, const std::string& s) { return judge_dm_wake(d, s, state); };
+    const auto ch = [&state](const std::string& t, const std::string& server, const chan_pace::Post& p) {
+        return judge_channel_push(t, server, p, state);
+    };
+    if (stopping) {
+        g_push_wait_ms = PUSH_STOP_WAIT.count();
+        g_push_queue.stop(PUSH_STOP_WORKERS, PUSH_STOP_MAX);
+        post_wakes(state.dm_pace.stop(dm), state);
+        post_channel_pushes(state.channel_pace.stop(ch), state, true);
+        return;
+    }
+    drop_gone_tokens(state);
+    const auto now = std::chrono::steady_clock::now();
+    post_wakes(state.dm_pace.due_all(now, dm), state);
+    post_channel_pushes(state.channel_pace.due_all(now, ch), state, false);
 }
 
 static void shed_registrations(RelayState& state);
@@ -1959,8 +2030,7 @@ static void shed_registrations(RelayState& state) {
         state.push_tokens.erase(*victim);
         state.push_prefs.erase(*victim);
         state.offline_optin.erase(*victim);
-        state.channel_push_state.erase(*victim);
-        state.last_channel_push_any.erase(*victim);
+        forget_pace(state, *victim);
         state.registrations.remove(*victim);
     }
 }
@@ -2052,6 +2122,7 @@ static void handle_register_push_token(SSLWebSocket* ws, PerSocketData* data,
 static void handle_unregister_push_token(PerSocketData* data, RelayState& state) {
     if (data->is_guest) return;
     state.push_tokens.erase(data->peer_id);
+    forget_pace(state, data->peer_id);
     charge_registrations(state, data->peer_id, socket_share(state, data));
     // No logging - associating a peer_id with a push token is sensitive.
 }
@@ -2510,49 +2581,32 @@ static void handle_topic_catchup(SSLWebSocket* ws, PerSocketData* data,
     }
 }
 
-// Fire a channel push for an offline server member, filtered by their
-// registered prefs (push_pref::level_for) + mention flag, with per-(peer,server)
-// debounce and an offline cap so a chatty server can't spam a phone that
-// never reconnects.
-static void try_channel_push_notify(const std::string& target, const std::string& sender,
-                                    const std::string& server, const std::string& channel,
-                                    bool mention, RelayState& state) {
-    auto tok_it = state.push_tokens.find(target);
-    if (tok_it == state.push_tokens.end()) return;
-
+// Whether `target`'s settings let a post in `server`'s `channel` push it (push_pref.h):
+// read when the post comes and again when a held push's turn comes.
+static bool channel_push_wanted(const std::string& target, const std::string& server, const std::string& channel,
+                                bool mention, const RelayState& state) {
     auto pit = state.push_prefs.find(target);
     const std::string level = push_pref::level_for(pit == state.push_prefs.end() ? nullptr : &pit->second, server, channel);
-    if (level == "nothing") return;
-    if (level == "mentions" && !mention) return;
+    return level != "nothing" && (level != "mentions" || mention);
+}
 
-    auto now = std::chrono::steady_clock::now();
-
-    // Per-peer floor across ALL channel pushes (multi-server burst guard).
-    auto& any_last = state.last_channel_push_any[target];
-    if ((now - any_last) < std::chrono::seconds(CHANNEL_PUSH_MIN_GAP_SECS)) return;
-
-    auto& per_server = state.channel_push_state[target];
-    if (per_server.size() >= MAX_PUSH_SERVERS_PER_TARGET && per_server.count(server) == 0) {
-        auto oldest = per_server.begin();
-        for (auto it = per_server.begin(); it != per_server.end(); ++it) {
-            if (it->second.last < oldest->second.last) oldest = it;
-        }
-        per_server.erase(oldest);
-    }
-    auto& cps = per_server[server];
-    int debounce = mention ? CHANNEL_PUSH_MENTION_DEBOUNCE_SECS : CHANNEL_PUSH_DEBOUNCE_SECS;
-    if ((now - cps.last) < std::chrono::seconds(debounce)) return;
-    if (!mention && cps.count_since_offline >= CHANNEL_PUSH_MAX_WHILE_OFFLINE) {
-        return;  // resets when the full app rejoins the server room
-    }
-
-    cps.last = now;
-    if (!mention) cps.count_since_offline++;
-    any_last = now;
-
-    // No logging — target peer + server + mention flag is membership/social metadata.
-    notify_push_sidecar(PushJob{tok_it->second.token, tok_it->second.platform,
-                                sender, server, channel, mention});
+// A channel push for an offline server member, filtered by the settings it registered
+// (push_pref::level_for) and paced per (device, server) by chan_pace.h: a post inside a
+// gap is held, never dropped, so a chatty server slows down and never goes silent. `share`
+// is the writer's (socket_share).
+static void try_channel_push_notify(const std::string& target, const std::string& sender,
+                                    const std::string& server, const std::string& channel,
+                                    bool mention, uint64_t share, RelayState& state) {
+    if (state.push_tokens.count(target) == 0) return;
+    // No push service carries a name this long, and a held one is kept for minutes.
+    if (channel.size() > MAX_PUSH_CHANNEL_BYTES) return;
+    if (!channel_push_wanted(target, server, channel, mention, state)) return;
+    const auto now = std::chrono::steady_clock::now();
+    state.channel_pace.ask(target, server, chan_pace::Post{channel, sender, mention}, share, now);
+    const auto judge = [&state](const std::string& t, const std::string& srv, const chan_pace::Post& p) {
+        return judge_channel_push(t, srv, p, state);
+    };
+    post_channel_pushes(state.channel_pace.due(target, now, judge), state, false);
 }
 
 // The send budget (send_budget.h): a fan-out holds one copy of the frame per live recipient
@@ -2713,7 +2767,7 @@ static void handle_binary_channel_direct(PerSocketData* data,
     // Push only for FULLY offline targets (a live socket needs no wake).
     if (fully_offline) {
         try_channel_push_notify(target_str, data->peer_id, room_str,
-                                std::string(channel), mention, state);
+                                std::string(channel), mention, socket_share(state, data), state);
     }
 }
 
@@ -2783,7 +2837,7 @@ static void handle_direct(PerSocketData* data, const std::string& room,
                            build_direct_frame(room, data->peer_id, msg_data), state,
                            data->peer_id, socket_share(state, data));
         if (!in_sockets) {
-            try_push_notify(target, data->peer_id, state);
+            try_push_notify(target, data->peer_id, socket_share(state, data), state);
         }
         return;
     }
@@ -2801,7 +2855,7 @@ static void handle_direct(PerSocketData* data, const std::string& room,
     // phone the wake-up an offline device gets.
     if (held) {
         send_held(state, target, out, false, meta);
-        if (tit == rit->second.peers.end()) try_push_notify(target, data->peer_id, state);
+        if (tit == rit->second.peers.end()) try_push_notify(target, data->peer_id, socket_share(state, data), state);
     }
 }
 
@@ -2925,7 +2979,7 @@ static void handle_binary_direct_msg(PerSocketData* data,
             buffer_offline_msg(target_str, room_str,
                                build_direct_frame(room_code, data->peer_id, payload), state,
                                data->peer_id, socket_share(state, data), is_image);
-            try_push_notify(target_str, data->peer_id, state);
+            try_push_notify(target_str, data->peer_id, socket_share(state, data), state);
             if (!g_forwarder_peer_id.empty() && target_str == g_forwarder_peer_id) {
                 state.diag.fwd_buffered++;
             }
@@ -2953,7 +3007,7 @@ static void handle_binary_direct_msg(PerSocketData* data,
                            build_direct_frame(room_code, data->peer_id, payload), state,
                            data->peer_id, socket_share(state, data), is_image);
         if (fully_offline) {
-            try_push_notify(target_str, data->peer_id, state);
+            try_push_notify(target_str, data->peer_id, socket_share(state, data), state);
         }
         // A CONNECTED forwarder missing from its own fwd room = the silent
         // blackhole shape (frames buffer, the long-lived socket never
@@ -2991,7 +3045,7 @@ static void handle_binary_direct_msg(PerSocketData* data,
     // phone the wake-up an offline device gets.
     if (held) {
         send_held(state, target_str, out, true, meta);
-        if (tit == rit->second.peers.end()) try_push_notify(target_str, data->peer_id, state);
+        if (tit == rit->second.peers.end()) try_push_notify(target_str, data->peer_id, socket_share(state, data), state);
     }
 }
 
@@ -3716,14 +3770,46 @@ static void release_bindings(RelayState& state, const std::string& peer_id) {
     }
 }
 
+// Who wrote the DMs the device has not read: in its offline queue, and in its session's
+// ring until the device acked them.
+static std::unordered_set<std::string> unread_dm_senders(const RelayState& state, const std::string& device) {
+    std::unordered_set<std::string> out;
+    if (auto q = state.offline_buffer.find(device); q != state.offline_buffer.end()) {
+        for (const auto& m : q->second) {
+            if (!m.is_channel) out.insert(m.sender);
+        }
+    }
+    if (auto s = state.sessions.find(device); s != state.sessions.end()) {
+        for (const session::Frame& f : s->second.ring.entries()) {
+            if (f.kind != session::Kind::Direct && f.kind != session::Kind::DirectImage) continue;
+            if (f.bytes) out.insert(binary_frame::direct_frame_sender(*f.bytes));
+        }
+    }
+    return out;
+}
+
 // The device's socket is gone: it is offline for presence and push.
 static void go_offline(RelayState& state, const std::string& peer_id) {
-    // Clear push debounce on disconnect (token stays — needed for offline
-    // pushes). The hourly wake-up budget goes with it: the budget exists to
-    // bound how often an OFFLINE device is woken, so each offline stretch
-    // starts fresh, and the map never outlives the peer's push token.
-    state.last_push_sent.erase(peer_id);
-    state.push_budget.erase(peer_id);
+    // Its DM wake pace starts over (the token stays, needed for offline pushes): the hourly
+    // budget bounds how often an OFFLINE device is woken, so each offline stretch starts
+    // fresh. What waited goes once the app was up long enough to read it all; a login that
+    // died before that leaves every wait whose message is still unread, and a held channel
+    // push until the app joins that server (handle_join).
+    switch (online(state, peer_id)) {
+        case Online::Settled:
+            state.dm_pace.forget(peer_id);
+            state.channel_pace.drop_held(peer_id);
+            break;
+        case Online::Fresh:
+            if (state.dm_pace.waiting(peer_id) == 0) {
+                state.dm_pace.forget(peer_id);
+            } else {
+                const auto unread = unread_dm_senders(state, peer_id);
+                state.dm_pace.restart(peer_id, [&](const std::string& sender) { return unread.count(sender) != 0; });
+            }
+            break;
+        case Online::No: break;
+    }
 
     // Its license seat is not touched here: a seat is a socket's, given back by .close.
     state.peer_sockets.erase(peer_id);
@@ -4023,6 +4109,7 @@ static void resume_session(RelayState& state, SSLWebSocket* ws, PerSocketData* d
     // How presence reaches the device stays what its first join fixed.
     data->presence_v = old ? old->getUserData()->presence_v : s.presence_v;
     state.peer_sockets[peer] = ws;
+    data->online_since = old ? old->getUserData()->online_since : std::chrono::steady_clock::now();
     auto& rooms_of = state.peer_rooms[peer];
     rooms_of.clear();
 
@@ -4086,12 +4173,8 @@ static void resume_session(RelayState& state, SSLWebSocket* ws, PerSocketData* d
         const Audience aud = audience(state, r, room);
         if (aud.sees(peer) && !data->hidden) announce_door_change(r, aud, room, peer, "peer_joined");
     }
-    // The app is back and in sync, so channel pushes may wake it again later.
-    auto cit = state.channel_push_state.find(peer);
-    if (cit != state.channel_push_state.end()) {
-        for (const auto& [room, owner] : s.rooms) cit->second.erase(room);
-        if (cit->second.empty()) state.channel_push_state.erase(cit);
-    }
+    // The app is back and in sync, so its servers' channel pushes start over.
+    for (const auto& [room, owner] : s.rooms) state.channel_pace.reset(peer, room);
     // A pass the old socket still owed.
     settle_presence(state, ws, data);
 }
@@ -4193,10 +4276,7 @@ static void deny_servers(RelayState& state, const std::set<std::string>& servers
         if (listed(name)) rooms.push_back(name);
     }
     for (const auto& name : rooms) drop_denied_room(state, name);
-    for (auto it = state.channel_push_state.begin(); it != state.channel_push_state.end();) {
-        for (auto c = it->second.begin(); c != it->second.end();) c = listed(c->first) ? it->second.erase(c) : std::next(c);
-        it = it->second.empty() ? state.channel_push_state.erase(it) : std::next(it);
-    }
+    state.channel_pace.forget_servers([&](const std::string& server) { return listed(server); });
     for (auto it = state.topic_buffers.begin(); it != state.topic_buffers.end();) {
         it = listed(std::string_view(it->first).substr(0, it->first.find('\0'))) ? erase_topic_buffer(state, it)
                                                                                  : std::next(it);
@@ -4220,10 +4300,7 @@ static void purge_denied_peers(RelayState& state, const std::set<std::string>& p
         state.push_tokens.erase(p);
         state.push_prefs.erase(p);
         state.offline_optin.erase(p);
-        state.channel_push_state.erase(p);
-        state.last_channel_push_any.erase(p);
-        state.last_push_sent.erase(p);
-        state.push_budget.erase(p);
+        forget_pace(state, p);
         state.registrations.remove(p);
         // Its own queue, and for the master its mailbox.
         if (auto q = state.offline_buffer.find(p); q != state.offline_buffer.end()) {
@@ -4407,7 +4484,9 @@ std::string deny_test_report(const std::string& peer, const std::string& room, c
                 {"server_denied", state.deny.server_denied(room)},
                 {"peer_denied", state.deny.peer_denied(peer)},
                 {"network_denied", state.deny.network_denied(net)},
-                {"woken", state.last_push_sent.count(peer) != 0},
+                {"woken", state.dm_pace.woken(peer)},
+                {"dm_waits", state.dm_pace.waiting(peer)},
+                {"push_servers", state.channel_pace.servers(peer)},
                 {"listed", json::array({state.deny.list.servers.size(), state.deny.list.identities.size(),
                                         state.deny.list.networks.size()})}}
         .dump();

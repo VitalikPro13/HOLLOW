@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <chrono>
+#include <optional>
 #include <cstdint>
 
 #include <App.h>
@@ -34,6 +35,7 @@
 #include "breaker.h"
 #include "old_clients.h"
 #include "send_budget.h"
+#include "chan_pace.h"
 #include "wake_pace.h"
 
 // No soft backpressure — let uWebSockets buffer handle delivery.
@@ -117,33 +119,17 @@ static constexpr size_t MAX_BUFFER_TOTAL_BYTES = 512ull * 1024 * 1024;
 static constexpr size_t MAX_REGISTRATION_BYTES = 128ull * 1024 * 1024;
 // An FCM or APNs token, or a UnifiedPush endpoint URL, with room to spare.
 static constexpr size_t MAX_PUSH_TOKEN_BYTES = 4096;
-// Channel-push throttle entries per target, one per server room. Past it the
-// entry pushed longest ago goes: losing one lets that server push once more.
-static constexpr size_t MAX_PUSH_SERVERS_PER_TARGET = 256;
+// The channel a push names; a push message holds 4 KB in all.
+static constexpr size_t MAX_PUSH_CHANNEL_BYTES = 1024;
+// How long after its login a device counts as having joined its rooms and read what waited.
+static constexpr std::chrono::seconds ONLINE_SETTLED{60};
 // Topic subscriptions per socket, in rooms and in topics. A set past either is
 // dropped, which leaves that room unfiltered: more frames, never fewer.
 static constexpr size_t MAX_SUBSCRIPTION_ROOMS = 1024;
 static constexpr size_t MAX_SUBSCRIPTION_TOPICS = 16384;
 
-// Anti-spam: non-mention channel pushes are heavily throttled — the banner has
-// no content until the device fetches, so repeats add nothing. Mentions are
-// urgent and bypass the long window.
-static constexpr int CHANNEL_PUSH_DEBOUNCE_SECS = 120;         // non-mention, per (peer, server)
-static constexpr int CHANNEL_PUSH_MENTION_DEBOUNCE_SECS = 10;  // mention, per (peer, server)
-static constexpr int CHANNEL_PUSH_MIN_GAP_SECS = 5;            // any channel push, per peer
-static constexpr uint32_t CHANNEL_PUSH_MAX_WHILE_OFFLINE = 3;  // non-mention cap until app reconnects
-
-// Rolling per-target ceiling on DM push wake-ups (RELAY-7). The 10-second
-// debounce bounds the RATE but not the TOTAL: a sender willing to wait ten
-// seconds between frames could keep a phone waking all night. 30 an hour is
-// generous for the thing a push actually does — a woken device connects and
-// drains everything waiting, so the wake-ups after the first carry no new
-// information until it goes offline again, and pushes only fire for targets
-// that are offline in the first place. Over budget the deposit STILL buffers;
-// only the wake-up is skipped, so nothing is ever lost, it just arrives when
-// the device next connects.
-static constexpr uint32_t MAX_PUSH_WAKEUPS_PER_HOUR = 30;
-static constexpr int PUSH_BUDGET_WINDOW_SECS = 3600;
+// Push pacing (DM wakes and channel pushes) lives in wake_pace.h and chan_pace.h: it
+// slows a chatty conversation or server down and never ends in silence.
 
 // Link-code guessing defence (RELAY-5). A link code is the passphrase of a full
 // identity backup over a 36^6 keyspace, so a failed resolve is a guess at a
@@ -172,6 +158,9 @@ using SSLWebSocket = uWS::WebSocket<true, true, struct PerSocketData>;
 struct PerSocketData {
     std::string peer_id;
     bool authenticated = false;
+    // When this device came online (a full socket's login; a resume from a live socket keeps
+    // that one's).
+    std::chrono::steady_clock::time_point online_since{};
     struct us_timer_t* auth_timer = nullptr;
     std::string license_key;
     bool is_guest = false;
@@ -415,24 +404,17 @@ struct RelayState {
     struct PushToken {
         std::string token;
         std::string platform;
+        // When the push service first called it gone (push_gone.h). Never snapshotted.
+        std::optional<std::chrono::steady_clock::time_point> first_gone{};
     };
     std::unordered_map<std::string, PushToken> push_tokens;
     // Every identity holding a push token, push prefs or the offline opt-in,
     // charged to the address share that last registered it.
     FairShare<std::string> registrations;
-    // Debounce: track last push time per peer to avoid flooding
-    std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_push_sent;
-    // Rolling hourly wake-up budget per target (RELAY-7). Keys are a subset of
-    // push_tokens (no token, no push, no budget entry), and cleanup_peer drops
-    // a peer's entry on disconnect so every offline stretch starts fresh.
-    struct PushBudget {
-        std::chrono::steady_clock::time_point window_start{};
-        uint32_t count = 0;
-    };
-    std::unordered_map<std::string, PushBudget> push_budget;
-    // A DM wake asked for inside a device's debounce, sent when it ends (wake_pace.h).
-    // RAM only and never snapshotted: an entry lives at most one debounce.
-    wake_pace::Table held_wakes;
+    // Each offline device's DM wake pace and the wakes waiting on it (wake_pace.h). RAM
+    // only and never snapshotted: a stopping relay sends what waits instead, as far as
+    // PUSH_DRAIN reaches (ws_handler.h).
+    wake_pace::Pace dm_pace;
 
     // Offline message buffer (RAM only). Key = target peer_id.
     // Each entry is the fully-formed 0x06 direct-message frame to replay when
@@ -502,16 +484,10 @@ struct RelayState {
     std::unordered_map<std::string,
         std::unordered_map<std::string, ServerPushPref>> push_prefs;
 
-    // Channel push throttling state. count_since_offline resets when the full
-    // app (non-fetch) rejoins the server room.
-    struct ChannelPushState {
-        std::chrono::steady_clock::time_point last{};
-        uint32_t count_since_offline = 0;
-    };
-    std::unordered_map<std::string,
-        std::unordered_map<std::string, ChannelPushState>> channel_push_state;
-    // Per-peer floor across ALL channel pushes (multi-server burst guard).
-    std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_channel_push_any;
+    // Each device's channel push pace per server and the pushes held on it
+    // (chan_pace.h); a server starts over when the full app joins its room again. RAM
+    // only and never snapshotted, like dm_pace.
+    chan_pace::Pace channel_pace;
 
     // Failed link-code guesses per ip_limit_key (RELAY-5, link_guess.h).
     //

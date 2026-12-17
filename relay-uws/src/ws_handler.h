@@ -24,11 +24,16 @@ void sweep_kill_list(RelayState& state);
 // End the grace of every door-locked room's provers who did not prove the new door
 // in time (door_room.h): the others see them leave. Called from main's timer loop.
 void sweep_door_grace(RelayState& state);
-// Sends the DM wakes held inside a debounce whose end has come (wake_pace.h), or every
-// one with `all` (a relay stopping: the next process never learns of them).
-void send_held_wakes(RelayState& state, bool all = false);
-// Waits up to `within` for the push worker to post every queued wake; false if it could not.
-bool drain_pushes(std::chrono::milliseconds within);
+// Sends the DM wakes and channel pushes whose gap has ended (wake_pace.h, chan_pace.h), or
+// with `stopping` hands every held one to the push workers, DM wakes first: no snapshot
+// keeps them, so what is not posted in PUSH_DRAIN is lost, each address share getting its
+// turns until then.
+void send_held_wakes(RelayState& state, bool stopping = false);
+// How long a stopping relay stays up for them, every socket closed by then: short beside
+// systemd's 90 s stop timeout and Docker's 10 s.
+inline constexpr std::chrono::milliseconds PUSH_DRAIN{5000};
+// Waits at most PUSH_DRAIN for the workers to post every queued push; false if they could not.
+bool drain_pushes();
 
 // Release multi-device link codes whose 5-minute TTL has elapsed (server-side
 // backstop; the live countdown is client-side). Called from main's timer loop.

@@ -106,9 +106,12 @@ ONLY — E2EE preserved).
 - `handle_join`: on DM-room join (full node OR fetch peer), **replay + drain** the
   buffer back-to-back. This is why one fetch usually returns the whole unread
   burst as an array.
-- `try_push_notify` → `notify_push_sidecar`: fires the push (debounced
-  `PUSH_DEBOUNCE_SECS`; a wake asked for inside the debounce is held to its end,
-  `wake_pace.h`). Only has peer IDs — **does NOT include ciphertext** (that
+- `try_push_notify` → `g_push_queue` (`push_queue.h`): fires the push, paced per device
+  (`wake_pace.h`: 10 s gaps for the first 30 wakes an hour, then 2 min; a wake
+  asked for inside a gap waits for its end, one per waiting sender). A 410 from the sidecar
+  (FCM or the UnifiedPush endpoint no longer knows the token) takes the token off the loop's
+  next 1 s tick, if it is still the stored one (`drop_gone_tokens`); a UnifiedPush endpoint
+  only at a second one 1 to 24 h later (`push_gone.h`, its server 404s while it restarts). Only has peer IDs — **does NOT include ciphertext** (that
   would leak metadata; see iOS section). `push_tokens: peer_id -> {token,platform}`.
 - The buffer is **latency glue, not durability** — DM-sync owns durability.
 
@@ -550,17 +553,25 @@ resumed on screen and for `"[]"` (DM and channel). App Lock on and the app off s
 the extension cannot look inside, so every wake there is a loud neutral banner. Guard
 `test/nse_quiet_entry_guard_test.dart`. The relay wakes a device for ANY direct frame
 it deposits while the device is offline or its session in grace (`try_push_notify`),
-whatever the frame is, so wakes with nothing new behind them are normal; a wake asked
-for inside the device's 10 s debounce is HELD and sent when the debounce ends
-(`wake_pace.h`, `send_held_wakes` on a 1 s timer, one per device naming the FIRST sender
-held (a later depositor never renames it), inside the hourly cap, dropped if the device
-came back online or lost its token). A wake sent meanwhile naming that sender covers it;
-one naming another moves it to that wake's debounce end (`wake_pace::woke`), so two never
-land a moment apart. RAM only: a stopping relay sends every held wake before its snapshot
-(`drain::shutdown`) and waits up to 3 s for the push worker (`drain_pushes`). Residual: a
-wake names ONE sender and its fetch joins only that conversation's room, so a second
-sender's DM inside one debounce gets no wake of its own (it waits for the app), and a
-stranger who deposits first names the held wake (its fetch reads as nothing new).
+whatever the frame is, so wakes with nothing new behind them are normal. The relay
+paces them and never goes silent (`wake_pace.h`, Dec 16 2026): a device's gap is 10 s
+for its first 30 wakes of an hour, then 2 min. A wake asked for inside the gap WAITS,
+once per (device, sender), and at the gap's end (`send_held_wakes`, 1 s timer) every
+waiting sender gets a wake of its own, at most 3 a gap, address shares in turn
+(`turns.h`), the rest at the next gap (a wake names ONE sender and its fetch joins only
+that conversation's room, so each waiting conversation needs its own; the cap keeps a
+flood of fresh identities from multiplying wakes). Worst case for a friend while N other
+addresses wait on the phone: ceil((N + 1) / 3) gaps, so two minutes against one or two
+addresses. A wait ends when the device lost its token or was online for
+`ONLINE_SETTLED` (60 s, time to join its rooms and read); a login that dies sooner leaves
+every wait whose DM is still unread (offline queue, or session ring not acked), and
+nothing is sent while a socket is up. A muted or denied sender is skipped. Waiting senders
+are charged to the depositor's address share (16 MiB of real heap, 32 per device,
+heaviest share shed first). RAM only: a stopping relay hands every waiting wake to the push
+workers, DMs before channel pushes, and stays up to 5 s for them (`drain_pushes`); what is
+not posted by then gets no wake, its message is in the snapshot. Residual: a stranger's
+wake is still a wake (its fetch reads as nothing new), and 31 or more other addresses
+waiting at once can shed a friend's single wait.
 5. `bannerContent`: render the LAST 3 messages as a multi-line body + "N new
    messages" subtitle. Image/sentinel texts → "📷 Image".
 6. Sample `task_vm_info.phys_footprint`, log to `<AppGroup>/push_diag/nse_metrics.log`
@@ -705,11 +716,22 @@ replayed as 0x06 on room join exactly like DMs) and calls
    `notification_provider._syncPushPrefsToRelay()` on loadAll/setServerLevel/
    setChannelOverride — **MOBILE-ONLY** (desktop sync would overwrite the
    phone's filters); swarm.rs caches + re-sends on every reconnect like the token.
-2. **Anti-spam throttles** (state.h): non-mention = 120s per (peer,server) +
-   max 3 pushes while continuously offline (`channel_push_state`, reset when the
-   full non-fetch app rejoins that server room in `handle_join`; deliberately NOT
-   cleared on disconnect); mention = 10s per (peer,server); 5s per-peer floor
-   across all servers (`last_channel_push_any`). Mentions bypass the long window.
+2. **Pacing, never silence** (`chan_pace.h`, Dec 16 2026): a post that is no
+   mention pushes once per 2 min per (device, server) for the first 3, then once
+   per 10 min, until the full non-fetch app rejoins that server room
+   (`handle_join`, or a resumed session; deliberately NOT reset on disconnect); a
+   mention once per 10 s, spending none of the three; any two pushes to one
+   device 5 s apart. A post inside a gap is HELD, the latest standing in (a held
+   mention gives way only to another mention), and pushed when the gap ends, so
+   the last post of a burst always notifies (until Dec 16 it was dropped, and a
+   server went silent after three). When several are ready, address shares take
+   turns, a mention counted as ready 30 s earlier: against N other addresses a
+   post goes 30 s + 5 s x (N + 1) after its own gap at the latest (40 s against
+   one), a mention 5 s x (N + 1), for N up to 32. Held entries are charged to the lightest of
+   their writers' address shares (64 MiB of real heap, 256 servers per device,
+   heaviest share shed first). A login that dies before it joined the server
+   leaves the hold; a stopping relay sends held pushes after the DM wakes, best
+   effort within the same 5 s.
 
 Sidecar: `channel_wake` data type (FCM data values must be STRINGS — mention is
 '1'/'0'); for a bare token iOS `apns-collapse-id = iosCollapseId("server:channel")`
