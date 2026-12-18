@@ -27878,7 +27878,11 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // stagger (1.2 s).
     // 2026-12-17 (w2-files): a vault manifest that must never arrive, for a member away and
     // for a channel restricted mid-upload, is two absence proofs plus one offline settle (3.5 s).
-    const BUDGET_MS: u64 = 1_426_842;
+    // 2026-12-18 (x2-wakes, x2-flaky): absence proofs that a settled friend request is not
+    // answered again, that a quiet direct parks nothing and wakes nobody, and that a
+    // restoring owner device writes no admission for an old-link newcomer (nothing marks
+    // "no answer" or "no op"), plus their offline settles (22.1 s).
+    const BUDGET_MS: u64 = 1_449_000;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
