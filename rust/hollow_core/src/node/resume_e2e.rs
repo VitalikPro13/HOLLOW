@@ -115,7 +115,7 @@ impl Kind {
         let room_code = room.to_string();
         let target_peer = target.to_string();
         match self {
-            Kind::Direct => WsCommand::SendDirect { room_code, target_peer, data },
+            Kind::Direct => WsCommand::SendDirect { room_code, target_peer, data, quiet: false },
             Kind::Broadcast => WsCommand::SendToRoom { room_code, data },
             Kind::Topic => WsCommand::SendToRoomTopic { room_code, topic: TOPIC.into(), data },
             Kind::Chunk => WsCommand::SendBinaryDirect { room_code, target_peer, data, credit: Default::default() },

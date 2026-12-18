@@ -140,6 +140,8 @@ struct Relay {
     credit: Option<i64>,
     /// Its breaker enforces: `auth_ok` and `resumed` say `enforced`.
     enforced: bool,
+    /// It takes quiet directs: `auth_ok` and `resumed` say `quiet_direct`.
+    quiet_direct: bool,
     /// Answer the next auth frame with the breaker's `cooldown` refusal for this long.
     cooldown_next: Option<u64>,
     /// When each counted client frame arrived, beside `got`.
@@ -443,6 +445,9 @@ async fn serve(state: Arc<Mutex<Relay>>, tcp: TcpStream) {
                 if s.enforced {
                     resumed["enforced"] = json!(true);
                 }
+                if s.quiet_direct {
+                    resumed["quiet_direct"] = json!(true);
+                }
                 first.push(text(resumed));
                 first.extend(replay);
                 if let Some(c) = old.and_then(|o| s.conns.get(&o)) {
@@ -468,6 +473,9 @@ async fn serve(state: Arc<Mutex<Relay>>, tcp: TcpStream) {
                 }
                 if s.enforced {
                     ok["enforced"] = json!(true);
+                }
+                if s.quiet_direct {
+                    ok["quiet_direct"] = json!(true);
                 }
                 if failed {
                     ok["resume_failed"] = json!(reason);
@@ -2301,8 +2309,8 @@ async fn a_small_frame_passes_a_paced_join_but_never_its_own_room() {
     for n in 0..3 {
         c.send(WsCommand::JoinRoom { room_code: server_room(n) });
     }
-    c.send(WsCommand::SendDirect { room_code: server_room(2), target_peer: "12D3KooWPeer".into(), data: b"after".to_vec() });
-    c.send(WsCommand::SendDirect { room_code: ROOM.into(), target_peer: "12D3KooWOther".into(), data: b"call".to_vec() });
+    c.send(WsCommand::SendDirect { room_code: server_room(2), target_peer: "12D3KooWPeer".into(), data: b"after".to_vec(), quiet: false });
+    c.send(WsCommand::SendDirect { room_code: ROOM.into(), target_peer: "12D3KooWOther".into(), data: b"call".to_vec(), quiet: false });
     relay.wait("the call signal", T, |r| r.got.iter().any(|(_, m)| matches!(m, Message::Binary(b) if b.ends_with(b"call")))).await;
     let order: Vec<String> = relay.with(|r| {
         r.got
@@ -2431,9 +2439,9 @@ async fn priority_lane_never_passes_an_earlier_frame_to_the_same_device() {
         c.send(WsCommand::JoinRoom { room_code: server_room(n) });
     }
     let x = "12D3KooWDeviceX";
-    c.send(WsCommand::SendDirect { room_code: server_room(2), target_peer: x.into(), data: b"prekey".to_vec() });
-    c.send(WsCommand::SendDirect { room_code: ROOM.into(), target_peer: x.into(), data: b"after-prekey".to_vec() });
-    c.send(WsCommand::SendDirect { room_code: ROOM.into(), target_peer: "12D3KooWDeviceY".into(), data: b"other".to_vec() });
+    c.send(WsCommand::SendDirect { room_code: server_room(2), target_peer: x.into(), data: b"prekey".to_vec(), quiet: false });
+    c.send(WsCommand::SendDirect { room_code: ROOM.into(), target_peer: x.into(), data: b"after-prekey".to_vec(), quiet: false });
+    c.send(WsCommand::SendDirect { room_code: ROOM.into(), target_peer: "12D3KooWDeviceY".into(), data: b"other".to_vec(), quiet: false });
     relay.wait("the frame to another device", T, |r| r.got.iter().any(|(_, m)| matches!(m, Message::Binary(b) if b.ends_with(b"other")))).await;
     let early = arrivals(&relay, &["prekey", "after-prekey", "other"]);
     assert!(!early.iter().any(|a| a == "after-prekey"), "the second frame to X passed its first: {early:?}");
@@ -2759,4 +2767,38 @@ async fn every_login_names_the_app_version_unsigned() {
         .await
         .expect("the fetch login stands");
     assert_eq!(relay.with(|r| r.auth_apps.clone()), vec![version]);
+}
+
+/// x2-wakes: a quiet direct goes as 0x0B only to a relay that said it takes them; an
+/// older relay drops an opcode it does not know, so it gets the 0x04 it parks as before.
+/// Every other direct stays 0x04.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_direct_is_0x0b_only_where_the_relay_takes_it() {
+    for takes in [true, false] {
+        let relay = FakeRelay::start_on(TcpListener::bind("127.0.0.1:0").await.unwrap(), true, |r| r.quiet_direct = takes);
+        let mut c = spawn_client(&relay.url(), quick());
+        c.wait_kind("Connected", T).await;
+        c.send(WsCommand::SendDirect { room_code: ROOM.into(), target_peer: "12D3KooWPeer".into(), data: b"quiet".to_vec(), quiet: true });
+        c.send(WsCommand::SendDirect { room_code: ROOM.into(), target_peer: "12D3KooWPeer".into(), data: b"loud".to_vec(), quiet: false });
+        let directs = |r: &Relay| -> Vec<(u8, bool)> {
+            r.got
+                .iter()
+                .filter_map(|(_, m)| match m {
+                    Message::Binary(b) if matches!(b.first(), Some(0x04 | 0x0B)) => Some((b[0], b.ends_with(b"quiet"))),
+                    _ => None,
+                })
+                .collect()
+        };
+        relay.wait("both directs", T, |r| directs(r).len() >= 2).await;
+        let ops = relay.with(|r| directs(r));
+        let want = if takes { 0x0B } else { 0x04 };
+        assert_eq!(ops, vec![(want, true), (0x04, false)], "relay takes quiet directs: {takes}");
+        // A resumed session is told again (`resumed` says it too).
+        relay.zombie();
+        c.wait_kind("Resumed", T).await;
+        c.send(WsCommand::SendDirect { room_code: ROOM.into(), target_peer: "12D3KooWPeer".into(), data: b"quiet".to_vec(), quiet: true });
+        let quiet_ones = |r: &Relay| directs(r).into_iter().filter(|(_, q)| *q).collect::<Vec<_>>();
+        relay.wait("the quiet direct after the resume", T, |r| quiet_ones(r).len() >= 2).await;
+        assert!(relay.with(|r| quiet_ones(r)).iter().all(|(op, _)| *op == want), "after a resume, relay takes quiet directs: {takes}");
+    }
 }

@@ -120,6 +120,260 @@ static void pace_login_that_dies(int lfd) {
     }
 }
 
+// A message that reaches an app between its login and its join of that room is kept for
+// the join; the wake is asked and held, so an app that dies before the join replays it
+// still wakes the phone, and one that read it does not.
+static void pace_before_the_join(int lfd) {
+    printf("push: a message that came before the dying app joined wakes the phone\n");
+    const std::string room = room_name("pace-early"), server = random_hex(16);
+    auto b = login(Ident());
+    join(*b, room);
+    join(*b, server);
+    settle({b.get()});
+    enum Kind { Dm, Json, Post };
+    for (Kind kind : {Dm, Json, Post}) {
+        Ident phone;
+        const std::string token = std::string("pace-early-") + (kind == Dm ? "dm" : kind == Json ? "json" : "post") + "-" + g_tag;
+        pace_phone_away(phone, token);
+        auto app = login(phone);
+        const std::string text = token + "-msg";
+        if (kind == Dm) b->send_bin(frame(0x04, {room, phone.peer}, text));
+        if (kind == Json) b->send({{"type", "direct"}, {"room", room}, {"target", phone.peer}, {"data", text}});
+        if (kind == Post) b->send_bin(channel_frame(server, phone.peer, "c", text));
+        settle({b.get()});
+        check("(nothing wakes the phone while its app is up)", push_bodies(lfd, token, 1000).empty());
+        app->ws.abort();
+        auto w = push_bodies(lfd, token, 3000);
+        const char* label = kind == Dm   ? "a DM that came before the dying app joined wakes the phone"
+                            : kind == Json ? "so does its JSON form"
+                                           : "and a post in a server it never joined";
+        check(label, w.size() == 1 && w[0].value("sender", "") == b->id.peer);
+        pace_unregister(phone);
+    }
+    {
+        Ident phone;
+        const std::string token = "pace-early-read-" + g_tag;
+        pace_phone_away(phone, token);
+        auto app = login(phone);
+        b->send_bin(frame(0x04, {room, phone.peer}, "per-1"));
+        settle({b.get()});
+        join(*app, room);
+        check("(the join replays it)", next(*app, bin(frame(0x06, {room, b->id.peer}, "per-1"))).has_value());
+        app->ws.abort();
+        check("one the app read before it died wakes nothing", push_bodies(lfd, token, 3000).empty());
+        pace_unregister(phone);
+    }
+    {
+        Ident phone;
+        const std::string token = "pace-early-settled-" + g_tag;
+        pace_phone_away(phone, token);
+        auto app = login(phone);
+        b->send_bin(frame(0x04, {room, phone.peer}, "pes-1"));
+        settle({b.get()});
+        check("an app that stays up past settling is woken for nothing", push_bodies(lfd, token, 5500).empty());
+        app->ws.abort();
+        check("nor once it is gone", push_bodies(lfd, token, 2500).empty());
+        pace_unregister(phone);
+    }
+}
+
+// A quiet direct (0x0B, x2-wakes): a live-only frame whose late copy its receiver drops
+// unread. Delivered as 0x04 is to a device that is up, never kept for one that is away,
+// never a wake, and never handed off when a session in grace ends.
+// A quiet direct kept for an app that was up but not in its room is no DM a wake waits
+// for, wherever it goes next: left in the queue, taken by a push fetch, or replayed into the
+// session's ring. The app read every ordinary DM before it died.
+static void pace_quiet_keeps_no_wait(int lfd) {
+    printf("push: a quiet direct keeps no wait for DMs the app read\n");
+    const std::string room = room_name("pace-qw"), other = room_name("pace-qw2");
+    auto b = login(Ident());
+    join(*b, room);
+    join(*b, other);
+    settle({b.get()});
+    enum Case { Control, Queued, Fetched, Ringed };
+    const char* labels[] = {
+        "(control) a read conversation wakes nothing",
+        "a quiet direct left in the queue keeps no wait",
+        "nor one a push fetch took",
+        "nor one replayed into the session's ring",
+    };
+    for (int c = Control; c <= Ringed; c++) {
+        Ident phone;
+        const std::string token = "pace-qw-" + std::to_string(c) + "-" + g_tag;
+        const auto quiet = bin(frame(0x06, {other, b->id.peer}, "qw-q"));
+        pace_phone_away(phone, token);
+        if (c == Fetched) {
+            auto app = login(phone);
+            b->send_bin(frame(0x0B, {other, phone.peer}, "qw-q"));
+            settle({b.get()});
+            app->ws.abort();
+        }
+        b->send_bin(frame(0x04, {room, phone.peer}, "qw-1"));
+        check("(the first DM wakes the phone)", push_bodies(lfd, token, 1500).size() == 1);
+        b->send_bin(frame(0x04, {room, phone.peer}, "qw-2"));
+        settle({b.get()});
+        if (c == Fetched) {
+            auto fetch = login(phone, "fetch");
+            fetch->send({{"type", "join"}, {"room", other}});
+            check("(a push fetch takes the quiet direct)", next(*fetch, quiet).has_value());
+            sync(*fetch);
+            fetch->ws.close_clean();
+            settle({b.get()});
+        }
+        {
+            auto app = c == Ringed ? login3(phone, "new", 0) : login(phone);
+            join(*app, room);
+            check("(it reads the conversation)", next(*app, bin(frame(0x06, {room, b->id.peer}, "qw-2"))).has_value());
+            if (c == Queued || c == Ringed) {
+                b->send_bin(frame(0x0B, {other, phone.peer}, "qw-q"));
+                settle({b.get()});
+            }
+            if (c == Ringed) {
+                app->send({{"type", "ack"}, {"h", app->ws.counted}});
+                sync(*app);
+                join(*app, other);
+                check("(the quiet direct is replayed into the ring, unacked)", next(*app, quiet).has_value());
+            }
+            app->ws.abort();
+        }
+        check(labels[c], push_bodies(lfd, token, 12000).empty());
+        pace_unregister(phone);
+    }
+}
+
+static void pace_quiet_direct(int lfd) {
+    printf("push: a quiet direct never parks for an away device and never wakes it\n");
+    const std::string room = room_name("pace-quiet");
+    auto b = login(Ident());
+    join(*b, room);
+    settle({b.get()});
+    {
+        Ident q;
+        auto s = login3(q, "new", 0);
+        check("a session's login says the relay takes quiet directs", s->answer.value("quiet_direct", false));
+        s->ws.abort();
+        auto r = login3(q, s->sid, s->ws.counted);
+        check("and so does its resume",
+              r->answer.value("type", "") == "resumed" && r->answer.value("quiet_direct", false));
+    }
+    {
+        Ident phone;
+        const std::string token = "pace-quiet-away-" + g_tag;
+        pace_phone_away(phone, token);
+        b->send_bin(frame(0x0B, {room, phone.peer}, "pq-1"));
+        settle({b.get()});
+        check("a quiet direct for an away phone wakes nothing", push_bodies(lfd, token, 2500).empty());
+        b->send_bin(frame(0x04, {room, phone.peer}, "pq-2"));
+        check("(an ordinary one does)", push_bodies(lfd, token, 2500).size() == 1);
+        auto app = login(phone);
+        join(*app, room);
+        check("(the ordinary one is replayed)", next(*app, bin(frame(0x06, {room, b->id.peer}, "pq-2"))).has_value());
+        check("and it was never kept for the join", !next(*app, bin(frame(0x06, {room, b->id.peer}, "pq-1")), 1500));
+        app->ws.abort();
+        pace_unregister(phone);
+    }
+    {
+        // A room nobody holds: the deposit branch with no membership to check.
+        Ident phone;
+        const std::string token = "pace-quiet-empty-" + g_tag, empty = room_name("pace-quiet-empty");
+        pace_phone_away(phone, token);
+        b->send_bin(frame(0x0B, {empty, phone.peer}, "pqx-1"));
+        settle({b.get()});
+        check("a quiet direct into a room nobody holds wakes nothing", push_bodies(lfd, token, 2500).empty());
+        b->send_bin(frame(0x04, {empty, phone.peer}, "pqx-2"));
+        check("(an ordinary one does)", push_bodies(lfd, token, 2500).size() == 1);
+        auto app = login(phone);
+        join(*app, empty);
+        check("(the ordinary one is replayed there)", next(*app, bin(frame(0x06, {empty, b->id.peer}, "pqx-2"))).has_value());
+        check("and the quiet one was never kept", !next(*app, bin(frame(0x06, {empty, b->id.peer}, "pqx-1")), 1500));
+        app->ws.abort();
+        pace_unregister(phone);
+    }
+    {
+        Ident phone;
+        const std::string token = "pace-quiet-early-" + g_tag;
+        pace_phone_away(phone, token);
+        {
+            auto app = login(phone);
+            b->send_bin(frame(0x0B, {room, phone.peer}, "pqe-1"));
+            settle({b.get()});
+            app->ws.abort();
+        }
+        check("an app that dies between its login and its join is woken for none", push_bodies(lfd, token, 3000).empty());
+        auto app = login(phone);
+        join(*app, room);
+        check("(kept for an app that was up: its join replays it)",
+              next(*app, bin(frame(0x06, {room, b->id.peer}, "pqe-1"))).has_value());
+        b->send_bin(frame(0x0B, {room, phone.peer}, "pqe-2"));
+        check("a quiet direct reaches an app in the room live", next(*app, bin(frame(0x06, {room, b->id.peer}, "pqe-2"))).has_value());
+        app->ws.abort();
+        pace_unregister(phone);
+    }
+    {
+        Ident phone;
+        const std::string token = "pace-quiet-grace-" + g_tag;
+        pace_phone_away(phone, token);
+        {
+            auto app = login3(phone, "new", 0);
+            join(*app, room);
+            settle({app.get()});
+            app->ws.abort();
+        }
+        settle({b.get()});
+        b->send_bin(frame(0x0B, {room, phone.peer}, "pqg-1"));
+        settle({b.get()});
+        check("a session in grace is woken for no quiet direct", push_bodies(lfd, token, 2500).empty());
+        b->send_bin(frame(0x04, {room, phone.peer}, "pqg-2"));
+        check("(an ordinary one wakes it)", push_bodies(lfd, token, 2500).size() == 1);
+        if (g_grace_secs == 0) g_grace_secs = login3(Ident(), "new", 0)->answer.value("grace_secs", 0);
+        sleep_ms(static_cast<int>(g_grace_secs) * 1000 + 1500);
+        auto back = login(phone);
+        join(*back, room);
+        check("(the grace's end hands the ordinary one to the mailbox)",
+              next(*back, bin(frame(0x06, {room, b->id.peer}, "pqg-2"))).has_value());
+        check("but no quiet direct", !next(*back, bin(frame(0x06, {room, b->id.peer}, "pqg-1")), 1500));
+        back->ws.abort();
+        pace_unregister(phone);
+    }
+    pace_quiet_keeps_no_wait(lfd);
+}
+
+// A quiet direct kept for an app that was up is live-only: no snapshot keeps it, so after a
+// restart it can never come back as an ordinary DM a wake waits for. The ordinary one beside
+// it is kept.
+struct QuietRestart {
+    Ident phone;
+    std::string room, sender;
+};
+static QuietRestart& qd_restart() {
+    static QuietRestart r;
+    return r;
+}
+
+static void qd_restart_before(Peer& sender) {
+    QuietRestart& r = qd_restart();
+    r.room = room_name("qd-rs");
+    r.sender = sender.id.peer;
+    join(sender, r.room);
+    settle({&sender});
+    auto app = login(r.phone);
+    sender.send_bin(frame(0x0B, {r.room, r.phone.peer}, "qd-rs-quiet"));
+    sender.send_bin(frame(0x04, {r.room, r.phone.peer}, "qd-rs-plain"));
+    settle({&sender});
+    app->ws.abort();
+}
+
+static void qd_restart_after() {
+    printf("push: a quiet direct is never kept across a relay restart\n");
+    QuietRestart& r = qd_restart();
+    auto app = login(r.phone);
+    join(*app, r.room);
+    check("(the ordinary direct kept for the app survives the restart)",
+          next(*app, bin(frame(0x06, {r.room, r.sender}, "qd-rs-plain"))).has_value());
+    check("the quiet one beside it does not", !next(*app, bin(frame(0x06, {r.room, r.sender}, "qd-rs-quiet")), 1500));
+    app->ws.abort();
+}
+
 static void pace_gone_token(int lfd) {
     printf("push: a token the push service reports gone is pushed no more\n");
     const std::string room = room_name("pace-gone"), server = random_hex(16);
@@ -635,6 +889,8 @@ static void test_push_pace_ends() {
     int lfd = hold_push_port();
     if (lfd < 0) return;
     pace_login_that_dies(lfd);
+    pace_before_the_join(lfd);
+    pace_quiet_direct(lfd);
     pace_fetch_reads(lfd);
     pace_live_to_a_fetch(lfd);
     pace_fetch_loses_nothing(lfd);

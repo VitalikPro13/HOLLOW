@@ -122,8 +122,10 @@ pub enum WsCommand {
     LeaveRoom { room_code: String },
     /// Broadcast an encrypted message to all peers in a room.
     SendToRoom { room_code: String, data: Vec<u8> },
-    /// Send directly to a specific peer in a room (for shard transfers).
-    SendDirect { room_code: String, target_peer: String, data: Vec<u8> },
+    /// Send directly to a specific peer in a room (for shard transfers). `quiet`: a
+    /// live-only frame whose parked copy would be dropped unread, so it goes as 0x0B on a
+    /// relay that takes it (never parked for an away device, never a push wake).
+    SendDirect { room_code: String, target_peer: String, data: Vec<u8>, quiet: bool },
     /// Send directly to a peer, flagged as carrying an inlined image. Identical
     /// to SendDirect except for a 0x08 frame, so the relay applies the image cap
     /// (3 per peer) to its offline buffer instead of the text cap.
@@ -1052,6 +1054,8 @@ struct Client {
     /// The relay refused a socket of this outage: the full backoff, whatever the grace,
     /// a call or a nudge.
     refused: bool,
+    /// This socket's relay takes quiet directs (0x0B).
+    quiet_directs: bool,
     /// A network change already bought one immediate retry since the refusal.
     refusal_retried: bool,
     background: bool,
@@ -1128,6 +1132,7 @@ impl Client {
             backoff: Backoff::default(),
             suspended_at: None,
             refused: false,
+            quiet_directs: false,
             refusal_retried: false,
             background,
             suspended: false,
@@ -1602,6 +1607,10 @@ impl Client {
                 Some((Frame::text(text), true))
             }
             WsCommand::Subscribe { .. } | WsCommand::SetOfflineBuffer { .. } => command_frame(cmd).map(|f| (f, true)),
+            // An older relay drops an opcode it does not know: it gets 0x04, parked as before.
+            WsCommand::SendDirect { room_code, target_peer, data, quiet: true } if self.quiet_directs => {
+                Some((binary_frame(0x0B, &[room_code, target_peer], data), false))
+            }
             _ => command_frame(cmd).map(|f| (f, false)),
         }
     }
@@ -2214,6 +2223,7 @@ impl Client {
         };
         let held = self.sid.is_some();
         let checks = result.as_ref().is_ok_and(|opened| opened.reply.answers_roster_check());
+        let quiet_directs = result.as_ref().is_ok_and(|opened| opened.reply.takes_quiet_directs());
         let judged = result.and_then(|opened| {
             relay_session::judge(&opened.ask, held, opened.reply)
                 .map(|established| (opened.stream, opened.door, established, opened.path))
@@ -2289,6 +2299,7 @@ impl Client {
         // Before the session's own events, so nothing the node does on them asks a relay
         // that no longer answers.
         let _ = self.event_tx.send(WsEvent::RelayRosterCheck { answers: checks });
+        self.quiet_directs = quiet_directs;
         self.establish_on(stream, door, established, path).await;
     }
 
@@ -2630,7 +2641,7 @@ fn binary_payload(frame: &[u8]) -> Option<&[u8]> {
     let (&op, mut rest) = frame.split_first()?;
     let fields = match op {
         0x03 => 1,
-        0x02 | 0x04 | 0x07 | 0x08 => 2,
+        0x02 | 0x04 | 0x07 | 0x08 | 0x0B => 2,
         0x09 => 3,
         _ => return None,
     };
@@ -2662,7 +2673,7 @@ fn command_frame(cmd: &WsCommand) -> Option<Frame> {
     match cmd {
         WsCommand::SendBinaryDirect { room_code, target_peer, data, .. } => Some(binary_frame(0x02, &[room_code, target_peer], data)),
         WsCommand::SendToRoom { room_code, data } => Some(binary_frame(0x03, &[room_code], data)),
-        WsCommand::SendDirect { room_code, target_peer, data } => Some(binary_frame(0x04, &[room_code, target_peer], data)),
+        WsCommand::SendDirect { room_code, target_peer, data, .. } => Some(binary_frame(0x04, &[room_code, target_peer], data)),
         // Same layout as 0x04, but 0x08 tells the relay this direct carries an inlined
         // image, so the image cap applies to its offline buffer.
         WsCommand::SendDirectImage { room_code, target_peer, data } => Some(binary_frame(0x08, &[room_code, target_peer], data)),
@@ -4738,7 +4749,7 @@ mod tests {
             other => panic!("not text: {other:?}"),
         };
         assert_eq!(bin(WsCommand::SendToRoom { room_code: "r".into(), data: vec![1, 2] }), b"\x03r\x00\x01\x02");
-        assert_eq!(bin(WsCommand::SendDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1] }), b"\x04r\x00p\x00\x01");
+        assert_eq!(bin(WsCommand::SendDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1], quiet: false }), b"\x04r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendDirectImage { room_code: "r".into(), target_peer: "p".into(), data: vec![1] }), b"\x08r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendBinaryDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1], credit: Default::default() }), b"\x02r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendToRoomTopic { room_code: "r".into(), topic: "t".into(), data: vec![1] }), b"\x07r\x00t\x00\x01");
@@ -4798,7 +4809,7 @@ mod tests {
         assert_eq!(sealed_class(b"{\"plain\":true}"), Class::Ordinary);
         assert_eq!(sealed_class(&live[..20]), Class::Ordinary);
 
-        let direct = WsCommand::SendDirect { room_code: "r".into(), target_peer: "12D3KooWTarget".into(), data: live.clone() };
+        let direct = WsCommand::SendDirect { room_code: "r".into(), target_peer: "12D3KooWTarget".into(), data: live.clone(), quiet: false };
         assert_eq!(direct.class(), Class::LiveOnly { sealed_ms: at });
         let wire = command_frame(&direct).unwrap();
         assert_eq!(WsCommand::frame_class(&wire), Class::LiveOnly { sealed_ms: at }, "a written frame keeps its rank");

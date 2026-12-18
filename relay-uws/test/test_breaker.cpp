@@ -91,7 +91,7 @@ static void test_vectors() {
         if (!text.empty()) type = json::parse(text).value("type", "");
         int64_t relay = 2;
         if (op == 3 || op == 7 || op == 10 || type == "msg" || type == "leave") relay = 1 + n;
-        if (op == 4 || op == 8 || op == 2) relay = (k.value("room", "").rfind("inbox:", 0) == 0 ? 2 : 1) + n;
+        if (op == 4 || op == 8 || op == 2 || op == 11) relay = (k.value("room", "").rfind("inbox:", 0) == 0 ? 2 : 1) + n;
         if (op == 9) relay = 1;
         if (type == "join") {
             size_t pos = 0;

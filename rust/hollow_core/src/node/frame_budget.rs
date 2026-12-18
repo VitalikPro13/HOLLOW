@@ -574,6 +574,7 @@ fn send_plain(
             room_code: room.to_string(),
             target_peer: device.to_string(),
             data,
+            quiet: false,
         });
     }
 }
@@ -895,7 +896,7 @@ mod tests {
         pump(&mut b, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &rooms, &mut pending).await;
         let mut sent = Vec::new();
         while let Ok(cmd) = ws_cmd_rx.try_recv() {
-            if let super::super::ws_client::WsCommand::SendDirect { room_code, target_peer, data } = cmd {
+            if let super::super::ws_client::WsCommand::SendDirect { room_code, target_peer, data, .. } = cmd {
                 assert_eq!((room_code.as_str(), target_peer.as_str()), ("room", "d"));
                 sent.push(data[0]);
             }

@@ -434,6 +434,9 @@ struct RelayState {
         bool is_channel = false;       // channel message frame (separate cap)
         uint64_t seq = 0;              // eviction-index stamp (OfflineIndex)
         uint64_t share = 0;            // the depositor's address share
+        // A quiet direct (0x0B) kept for a device that was up but not in the room: live-only,
+        // so it never counts as unread for a wake and never enters a snapshot.
+        bool quiet = false;
     };
     std::unordered_map<std::string, std::deque<BufferedMsg>> offline_buffer;
 

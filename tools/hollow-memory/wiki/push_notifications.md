@@ -563,7 +563,28 @@ resumed on screen and for `"[]"` (DM and channel). App Lock on and the app off s
 the extension cannot look inside, so every wake there is a loud neutral banner. Guard
 `test/nse_quiet_entry_guard_test.dart`. The relay wakes a device for ANY direct frame
 it deposits while the device is offline or its session in grace (`try_push_notify`),
-whatever the frame is, so wakes with nothing new behind them are normal. The relay
+whatever the frame is, so wakes with nothing new behind them are normal. So a client
+sends no direct a sleeping phone does not need: a settled friend request's mailbox
+replay is answered once per request frame (`social::settled_request_answered`, x2-wakes
+Dec 18; it used to re-answer on every connect for a day, a loud banner each under App
+Lock; a DM from the requester proves nothing, a pending requester may write). A live-only
+frame that has to be sent to a device that may be away goes as a QUIET direct (0x0B, only
+to a relay whose `auth_ok`/`resumed` says `quiet_direct`, else 0x04): the relay delivers
+it to a device that is up (in the room, in grace, or logged in and not joined yet) but
+never parks it for one that is away, never wakes for it, and never hands it from a ring
+to the mailbox. A copy kept for an app that was up (`BufferedMsg::quiet`) never keeps a
+held wake alive either: not as unread at `go_offline`, not when a push fetch takes it, not
+from a ring it was replayed into, and no snapshot keeps it. Today that is the restore hold's ask (`settled_out`, HOL-SEC-286, through
+the pinned server room, `NoSession::Reach`) and its key request: the member often cannot
+see the owner's devices (the locked room hides them), and the owner drops a late ask
+unread, so a parked copy only woke the phone (about 10 wakes in 8.5 h, then 4 a day).
+Traps: decide quiet where the message is typed (`olm_lane::deliver`, `OlmFrame::direct_as`),
+the relay cannot read inside Olm; never make a call signal or anything the phone must act
+on quiet (an away phone hears of a call only through the deposited `CallSignal`'s wake); a quiet
+frame to a relay rolled back to one without 0x0B under a resumed session is dropped
+(unknown opcode). Own siblings' directs wake nothing while the phone's `~dm`
+prefs list them (below). A device whose app logged in but has not joined the room yet
+has the wake held (`judge_held`): it goes only if that app dies first. The relay
 paces them and never goes silent (`wake_pace.h`, Dec 16 2026): a device's gap is 10 s
 for its first 30 wakes of an hour, then 2 min. A wake asked for inside the gap WAITS,
 once per (device, sender), and at the gap's end (`send_held_wakes`, 1 s timer) every

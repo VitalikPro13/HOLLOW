@@ -328,6 +328,9 @@ pub(crate) struct CarriedRequestRecord {
     /// So the carried path serves only the case the live path CANNOT.
     #[serde(default)]
     pub live_at_receipt: bool,
+    /// The seal of the request frame that carried it (its sender's clock); 0 when stored by an older build.
+    #[serde(default)]
+    pub sealed_ms: i64,
 }
 
 /// `app_settings` key for the bundle WE minted for `target_master`. Reused for
@@ -729,6 +732,7 @@ pub(crate) fn build_friend_request(
                     bundle: b.clone(),
                     device_list: dl.clone(),
                     live_at_receipt: false,
+                    sealed_ms: 0,
                 };
                 if let Ok(json) = serde_json::to_string(&rec) {
                     let _ = st.save_setting(&key, &json);
@@ -898,32 +902,157 @@ pub(crate) fn friend_accept_msg(requested_at: i64, device_list: Option<crate::id
 /// Answers to a settled friend request already re-sent on this connection, per
 /// requesting DEVICE (design D7): a mailbox replay of one device's request must never use
 /// up the answer another device of the same identity (a phrase-restored one) needs. Each
-/// device is answered once per connection whatever `requested_at` it claims, so a
-/// requester stepping it never draws an answer per frame. Cleared on reconnect.
+/// device is answered once per connection whatever `requested_at` it claims (a requester
+/// stepping it never draws an answer per frame); the stamp that answer carried says which
+/// frames it covers (the requester drops an accept older than its row). Cleared on reconnect.
 #[derive(Default)]
-pub(crate) struct AnswerResent(std::collections::HashSet<(String, String)>);
+pub(crate) struct AnswerResent(HashMap<(String, String), i64>);
 
 /// Requesting devices remembered per connection; only accepted or declined friends'
 /// devices reach it, and at the cap it starts over.
 const ANSWER_RESENT_MAX: usize = 4096;
 
 impl AnswerResent {
-    /// Whether to answer `device` of `master` again on this connection.
-    pub(crate) fn take(&mut self, master: &str, device: &str) -> bool {
+    /// Whether to answer `device` of `master` again on this connection, with an answer
+    /// stamped `requested_at`.
+    pub(crate) fn take(&mut self, master: &str, device: &str, requested_at: i64) -> bool {
         let key = (master.to_string(), device.to_string());
-        if self.0.contains(&key) {
+        if self.0.contains_key(&key) {
             return false;
         }
         if self.0.len() >= ANSWER_RESENT_MAX {
             self.0.clear();
         }
-        self.0.insert(key);
+        self.0.insert(key, requested_at);
         true
+    }
+
+    /// Whether the answer sent to `device` on this connection covers a request that needs
+    /// one stamped `requested_at`; a frame it does not cover is answered on a later one.
+    pub(crate) fn covers(&self, master: &str, device: &str, requested_at: i64) -> bool {
+        self.0.get(&(master.to_string(), device.to_string())).is_some_and(|sent| *sent >= requested_at)
     }
 
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }
+}
+
+/// `app_settings` key of the request frames, per requesting device of `master`, whose
+/// settled answer (accept or decline) has gone out from this device.
+fn answered_key(master: &str) -> String {
+    format!("friend_answered:{master}")
+}
+
+/// Requesting devices remembered per identity, and answered seals per device; past either
+/// the oldest goes, which costs at most one more answer.
+const ANSWERED_DEVICES_MAX: usize = 16;
+const ANSWERED_SEALS_MAX: usize = 32;
+
+/// One requesting device's answered request frames, by seal (its own clock).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Answered {
+    /// Every frame sealed at or before it counts as answered.
+    #[serde(default)]
+    floor: i64,
+    #[serde(default)]
+    seals: Vec<i64>,
+}
+
+impl Answered {
+    fn holds(&self, sealed_ms: i64) -> bool {
+        sealed_ms <= self.floor || self.seals.contains(&sealed_ms)
+    }
+
+    fn newest(&self) -> i64 {
+        self.seals.iter().copied().max().unwrap_or(0).max(self.floor)
+    }
+}
+
+fn answered_marks(store: &crate::storage::MessageStore, master: &str) -> HashMap<String, Answered> {
+    store
+        .load_setting(&answered_key(master))
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+fn save_answered(store: &crate::storage::MessageStore, master: &str, device: &str, mut marks: HashMap<String, Answered>) {
+    while marks.len() > ANSWERED_DEVICES_MAX {
+        let Some(oldest) = marks.iter().filter(|(d, _)| *d != device).min_by_key(|(_, a)| a.newest()).map(|(d, _)| d.clone()) else { break };
+        marks.remove(&oldest);
+    }
+    if let Ok(json) = serde_json::to_string(&marks) {
+        let _ = store.save_setting(&answered_key(master), &json);
+    }
+}
+
+/// Whether a mailbox replay of a request we already settled, from `device` of `master`
+/// and sealed at `sealed_ms`, was already answered from here. Each answer parks at the
+/// relay and wakes the requester's phone, and the TTL mailbox hands the same frame to
+/// every connect, so a frame is answered once. Never by seal order: an answer to a newer
+/// frame may have been lost where an older frame's would not. A requester still waiting
+/// re-deposits its request, newly sealed, on every fresh relay session. A frame without
+/// a seal is always answered.
+pub(crate) fn settled_request_answered(
+    store: &crate::storage::MessageStore,
+    master: &str,
+    device: &str,
+    sealed_ms: i64,
+) -> bool {
+    sealed_ms > 0 && answered_marks(store, master).get(device).is_some_and(|mark| mark.holds(sealed_ms))
+}
+
+/// Records that an answer covering the frame sealed at `sealed_ms` went out. Past the
+/// cap the oldest seal moves into the floor: every frame older than all kept seals was
+/// answered, and an evicted seal left out would be answered again on every connect.
+pub(crate) fn mark_settled_request_answered(
+    store: &crate::storage::MessageStore,
+    master: &str,
+    device: &str,
+    sealed_ms: i64,
+) {
+    if sealed_ms <= 0 {
+        return;
+    }
+    let mut marks = answered_marks(store, master);
+    let mark = marks.entry(device.to_string()).or_default();
+    if mark.holds(sealed_ms) {
+        return;
+    }
+    mark.seals.push(sealed_ms);
+    if mark.seals.len() > ANSWERED_SEALS_MAX {
+        mark.seals.sort_unstable();
+        let evicted = mark.seals.remove(0);
+        mark.floor = mark.floor.max(evicted);
+    }
+    save_answered(store, master, device, marks);
+}
+
+/// A friendship our sibling settled for `master`: the request we hold from it, and any
+/// older one from that device, was answered there, and that device answers again any
+/// replay its own answer may have lost.
+pub(crate) fn note_settled_by_sibling(store: &crate::storage::MessageStore, master: &str) {
+    let Some(rec) = store
+        .load_setting(&in_bundle_key(master))
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<CarriedRequestRecord>(&json).ok())
+    else {
+        return;
+    };
+    let Some(device) = super::crypto_handler::carried_bundle_sender_device(&rec.bundle) else { return };
+    if rec.sealed_ms <= 0 {
+        return;
+    }
+    let mut marks = answered_marks(store, master);
+    let mark = marks.entry(device.clone()).or_default();
+    if mark.floor >= rec.sealed_ms {
+        return;
+    }
+    mark.floor = rec.sealed_ms;
+    save_answered(store, master, &device, marks);
 }
 
 /// Sends an accept to `device` inside the deterministic DM room. A copy for a device
@@ -5563,11 +5692,77 @@ mod tests {
     #[test]
     fn an_answer_resent_is_kept_per_requesting_device() {
         let mut sent = crate::node::social::AnswerResent::default();
-        assert!(sent.take("m", "old"));
-        assert!(!sent.take("m", "old"), "the same replay twice");
-        assert!(sent.take("m", "new"), "the new device's request was used up by the old one's");
-        assert!(!sent.take("m", "new"), "a request on the same connection again");
+        assert!(sent.take("m", "old", 5));
+        assert!(!sent.take("m", "old", 5), "the same replay twice");
+        assert!(!sent.take("m", "old", 6), "a stepped request on the same connection");
+        assert!(sent.take("m", "new", 5), "the new device's request was used up by the old one's");
+        assert!(!sent.take("m", "new", 5), "a request on the same connection again");
         sent.clear();
-        assert!(sent.take("m", "old"), "a new connection answers again");
+        assert!(sent.take("m", "old", 5), "a new connection answers again");
+    }
+
+    /// x2-wakes F3: a frame counts as answered only when the answer that went out on this
+    /// connection carried its stamp or a newer one: a re-add's newer request replayed after
+    /// the older one is left for a later connection, never marked unanswered for good.
+    #[test]
+    fn a_newer_request_on_the_same_connection_is_not_covered_by_the_older_answer() {
+        let mut sent = crate::node::social::AnswerResent::default();
+        assert!(!sent.covers("m", "d", 100), "nothing went out yet");
+        assert!(sent.take("m", "d", 100));
+        assert!(sent.covers("m", "d", 100) && sent.covers("m", "d", 99));
+        assert!(!sent.take("m", "d", 200));
+        assert!(!sent.covers("m", "d", 200), "the answer that went out carried 100");
+        assert!(!sent.covers("m", "x", 100), "another device");
+    }
+}
+
+#[cfg(test)]
+mod x2r_review {
+    fn store() -> (crate::test_tmp::TestDir, crate::storage::MessageStore) {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let db = tmp.path().join("x2r.db").to_str().unwrap().to_string();
+        let pass = "ef".repeat(32);
+        crate::storage::MessageStore::migrate_auto_vacuum_once(&db, &pass).unwrap();
+        let store = crate::storage::MessageStore::open(&db, &pass).unwrap();
+        (tmp, store)
+    }
+
+    /// One connect of ours: the mailbox replays `seal`; true when it is answered (then marked).
+    fn answer(st: &crate::storage::MessageStore, seal: i64) -> bool {
+        if super::settled_request_answered(st, "M", "D", seal) {
+            return false;
+        }
+        super::mark_settled_request_answered(st, "M", "D", seal);
+        true
+    }
+
+    /// A requester that re-deposited on more than 32 connects while pending leaves more
+    /// than 32 frames of one device in our mailbox; after the accept, every later connect
+    /// of ours replays them all and the oldest is "not answered" again on EVERY connect.
+    #[test]
+    fn x2r_more_than_32_frames_are_not_answered_again_on_every_connect() {
+        let (_tmp, st) = store();
+        let seals: Vec<i64> = (0..40).map(|i| 1_800_000_000_000 + i * 60_000).collect();
+        // connect 1: the mailbox replays all 40 frames, oldest first
+        let first: Vec<bool> = seals.iter().map(|s| answer(&st, *s)).collect();
+        assert!(first.iter().all(|b| *b));
+        for connect in 2..=4 {
+            let again: Vec<i64> = seals
+                .iter()
+                .copied()
+                .filter(|s| answer(&st, *s))
+                .collect();
+            assert!(again.is_empty(), "connect {connect}: frames answered again (one wake each connect via AnswerResent): {again:?}");
+        }
+    }
+
+    /// A frame whose seal is 0 is never answered, not even once.
+    #[test]
+    fn x2r_a_zero_seal_is_answered() {
+        let (_tmp, st) = store();
+        assert!(answer(&st, 0), "a never-answered frame needs its answer");
+        assert!(answer(&st, 0), "and nothing marks it");
+        assert!(answer(&st, 1_800_000_000_000));
+        assert!(answer(&st, 0), "nor does a device's floor of 0 hold it");
     }
 }

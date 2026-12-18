@@ -995,8 +995,13 @@ impl OlmFrame {
 
     /// Sent to the device through `room`.
     pub(crate) fn direct(self, room_code: String) -> super::ws_client::WsCommand {
+        self.direct_as(room_code, false)
+    }
+
+    /// [`Self::direct`]; `quiet` = a live-only carry no relay parks or wakes a phone for.
+    pub(crate) fn direct_as(self, room_code: String, quiet: bool) -> super::ws_client::WsCommand {
         let target_peer = self.device.clone();
-        self.after_save(|data| super::ws_client::WsCommand::SendDirect { room_code, target_peer, data })
+        self.after_save(|data| super::ws_client::WsCommand::SendDirect { room_code, target_peer, data, quiet })
     }
 
     /// Sent to the device through `room` as an inlined image (0x08).
@@ -3616,6 +3621,7 @@ pub(crate) fn send_message_to_peer(
             room_code: room,
             target_peer: peer_str.to_string(),
             data: json.into_bytes(),
+            quiet: false,
         });
     } else {
         // Peer unreachable: the message is dropped (upper layers own retry), but NEVER
@@ -3649,6 +3655,7 @@ pub(crate) fn send_message_to_peer_in_room(
         room_code: room_code.to_string(),
         target_peer: peer_str.to_string(),
         data: json.into_bytes(),
+        quiet: false,
     });
 }
 
@@ -3766,6 +3773,7 @@ pub(crate) fn send_raw_to_peer(
             room_code: room,
             target_peer: peer_str.to_string(),
             data,
+            quiet: false,
         });
     }
 }
@@ -4982,6 +4990,7 @@ pub(crate) fn send_raw_to_identity(
                 room_code: room,
                 target_peer: dev.clone(),
                 data: data.clone(),
+                quiet: false,
             });
             sent += 1;
         }

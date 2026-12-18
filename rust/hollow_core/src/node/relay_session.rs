@@ -262,6 +262,9 @@ pub(crate) enum AuthReply {
         /// The relay answers `roster_check` (design ROSTER-CHECK).
         #[serde(default)]
         roster_check: bool,
+        /// The relay takes quiet directs (0x0B), which never park for an away device.
+        #[serde(default)]
+        quiet_direct: bool,
     },
     Resumed {
         h: u64,
@@ -273,6 +276,8 @@ pub(crate) enum AuthReply {
         enforced: bool,
         #[serde(default)]
         roster_check: bool,
+        #[serde(default)]
+        quiet_direct: bool,
     },
     AuthFailed {
         #[serde(default)]
@@ -295,7 +300,13 @@ impl AuthReply {
         matches!(self, Self::AuthOk { roster_check: true, .. } | Self::Resumed { roster_check: true, .. })
     }
 
-    /// The relay's clock a challenge carries, absent from a relay older than 0.12.1.
+    /// Whether a login or resume says the relay takes quiet directs (0x0B); told on both
+    /// for the same reason as `roster_check`.
+    pub(crate) fn takes_quiet_directs(&self) -> bool {
+        matches!(self, Self::AuthOk { quiet_direct: true, .. } | Self::Resumed { quiet_direct: true, .. })
+    }
+
+        /// The relay's clock a challenge carries, absent from a relay older than 0.12.1.
     pub(crate) fn relay_now(&self) -> Option<u64> {
         match self {
             Self::AuthChallenge { now: Some(v), .. } => v.as_u64(),

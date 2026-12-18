@@ -246,7 +246,9 @@ run_variant() {
     if [ "$name" = deny ]; then
         only=deny
     elif [ "$name" = push ]; then
+        # Its cases sit out real wake gaps: about 260 s under ASan on the Mac.
         only=push
+        client_timeout=420
     elif [ "$name" = fetch_fuzz ]; then
         # A phone holds up to four sockets at once and logs in as often as the dice say.
         only=fetch_fuzz
@@ -416,7 +418,7 @@ run_variant() {
         return
     fi
     if [ $rc = 124 ]; then
-        echo "FAIL test_relay_live/$name (hung, killed after 120 s)"
+        echo "FAIL test_relay_live/$name (hung, killed after $client_timeout s)"
     elif [ $exited = 0 ]; then
         echo "FAIL test_relay_live/$name (the relay ignored SIGTERM)"
     elif [ "$said" != ok ]; then

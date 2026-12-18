@@ -423,6 +423,12 @@ struct RelayInner {
     /// (sender, target) pairs whose direct frames the relay swallows: it keeps what
     /// it read (recording still sees it) and delivers nothing.
     swallowed_directs: HashSet<(String, String)>,
+    /// Acts as a relay older than 0x0B: a quiet direct parks like any other.
+    quiet_ignored: bool,
+    /// (sender, target) of every quiet direct this relay kept from an away target.
+    quiet_dropped: Vec<(String, String)>,
+    /// The same, as an older relay (`quiet_ignored`) parked them.
+    quiet_parked: Vec<(String, String)>,
     /// (sender, wire kind) pairs whose direct frames the relay swallows.
     swallowed_kinds: HashSet<(String, String)>,
     /// (sender, target) pairs whose direct frames the relay holds back, in order,
@@ -627,7 +633,7 @@ impl Wiretap {
             }
             WsCommand::SendToRoom { room_code, data } => (room_code, None, None, data),
             WsCommand::SendToRoomTopic { room_code, topic, data } => (room_code, None, Some(topic), data),
-            WsCommand::SendDirect { room_code, target_peer, data }
+            WsCommand::SendDirect { room_code, target_peer, data, .. }
             | WsCommand::SendDirectImage { room_code, target_peer, data }
             | WsCommand::SendBinaryDirect { room_code, target_peer, data, .. }
             | WsCommand::SendChannelDirect { room_code, target_peer, data, .. } => (room_code, Some(target_peer), None, data),
@@ -1831,8 +1837,25 @@ impl RelayInner {
                     m.bytes_out += delivered * n;
                 }
             }
-            WsCommand::SendDirect { room_code, target_peer, data }
-            | WsCommand::SendDirectImage { room_code, target_peer, data } => {
+            WsCommand::SendDirect { room_code, target_peer, data, quiet } => {
+                if let Some(m) = inner.meter.as_mut() { m.send_direct_cmds += 1; }
+                let data = inner.on_the_wire(from, &room_code, &target_peer, data);
+                let n = data.len() as u64;
+                // As a relay that takes 0x0B: a quiet direct never parks for a target with no socket.
+                let away = quiet && !inner.conns.get(&target_peer).is_some_and(|c| c.online);
+                if away {
+                    let pair = (from.to_string(), target_peer.clone());
+                    if inner.quiet_ignored { inner.quiet_parked.push(pair) } else { inner.quiet_dropped.push(pair) }
+                }
+                let away = away && !inner.quiet_ignored;
+                let delivered = inner.deliver_direct_as(&room_code, from, &target_peer, data, true, away);
+                if let Some(m) = inner.meter.as_mut() {
+                    m.deliveries += delivered;
+                    m.direct_deliveries += delivered;
+                    m.bytes_out += delivered * n;
+                }
+            }
+            WsCommand::SendDirectImage { room_code, target_peer, data } => {
                 if let Some(m) = inner.meter.as_mut() { m.send_direct_cmds += 1; }
                 let data = inner.on_the_wire(from, &room_code, &target_peer, data);
                 let n = data.len() as u64;
@@ -2673,6 +2696,12 @@ impl RelayInner {
     /// Deliver (or buffer) a direct frame. Returns 1 if it was delivered to a
     /// live socket, 0 if buffered offline (no egress now).
     fn deliver_direct(&mut self, room: &str, from: &str, target: &str, data: Vec<u8>, direct: bool) -> u64 {
+        self.deliver_direct_as(room, from, target, data, direct, false)
+    }
+
+    /// [`Self::deliver_direct`]; `away` = a quiet direct for a target with no socket, which
+    /// reaches the inbox's owners online but is never parked.
+    fn deliver_direct_as(&mut self, room: &str, from: &str, target: &str, data: Vec<u8>, direct: bool, away: bool) -> u64 {
         if !Self::paired(room, from, target) {
             return 0;
         }
@@ -2695,12 +2724,19 @@ impl RelayInner {
         } else if !self.peer_in_room(room, from) {
             return 0;
         }
-        self.deliver_admitted_direct(room, from, target, data, direct)
+        if away && self.room_slots(room).is_empty() {
+            return 0;
+        }
+        self.deliver_admitted_direct_as(room, from, target, data, direct, away)
     }
 
     /// [`Self::deliver_direct`] for a frame the relay already took in: one a test held
     /// at the relay is released past a sender that has left since.
     fn deliver_admitted_direct(&mut self, room: &str, from: &str, target: &str, data: Vec<u8>, direct: bool) -> u64 {
+        self.deliver_admitted_direct_as(room, from, target, data, direct, false)
+    }
+
+    fn deliver_admitted_direct_as(&mut self, room: &str, from: &str, target: &str, data: Vec<u8>, direct: bool, away: bool) -> u64 {
         if let Some(held) = self.held_directs.get_mut(&(from.to_string(), target.to_string())) {
             held.push(BufferedMsg { room: room.to_string(), from: from.to_string(), data, direct });
             return 0;
@@ -2728,6 +2764,9 @@ impl RelayInner {
                     delivered += 1;
                 }
             }
+            if away {
+                return delivered;
+            }
             self.offline.entry(target.to_string()).or_default().push(BufferedMsg {
                 room: room.to_string(),
                 from: from.to_string(),
@@ -2742,6 +2781,8 @@ impl RelayInner {
                 from: from.to_string(),
                 data,
             }))
+        } else if away {
+            0
         } else {
             // Target offline (or connected but not in the room): buffer for
             // replay on the target's next join of this room. This is the
@@ -21388,7 +21429,7 @@ async fn authz_a_stranger_in_a_forwarder_room_meets_only_the_forwarder() {
     let stranger = keys(193).peer_id();
     let (s_tx, mut s_rx) = relay.attach_raw(&stranger);
     let barrier = |tx: &mpsc::UnboundedSender<WsCommand>| tx.send(WsCommand::CheckPeers { peers: Vec::new(), rooms: Vec::new() }).unwrap();
-    let to = |target: &str, data: &[u8]| WsCommand::SendDirect { room_code: room.clone(), target_peer: target.to_string(), data: data.to_vec() };
+    let to = |target: &str, data: &[u8]| WsCommand::SendDirect { room_code: room.clone(), target_peer: target.to_string(), data: data.to_vec(), quiet: false };
     s_tx.send(WsCommand::JoinRoom { room_code: room.clone() }).unwrap();
     s_tx.send(WsCommand::SendToRoom { room_code: room.clone(), data: b"to the room".to_vec() }).unwrap();
     s_tx.send(to(&viewer, b"to the viewer")).unwrap();
@@ -23140,6 +23181,7 @@ async fn authz_an_inbox_shows_its_devices_only_to_each_other() {
         room_code: inbox.clone(),
         target_peer: m.clone(),
         data: b"asking".to_vec(),
+        quiet: false,
     }).unwrap();
     for (name, sock) in [("the first device", &mut one), ("the second device", &mut two)] {
         let saw = sock.events(500).await;
@@ -23168,6 +23210,7 @@ async fn authz_an_inbox_shows_its_devices_only_to_each_other() {
         room_code: inbox.clone(),
         target_peer: m.clone(),
         data: b"again".to_vec(),
+        quiet: false,
     }).unwrap();
     let got_again = one.events(400).await.into_iter().any(|e| matches!(e, WsEvent::DirectMessage { .. }));
     assert!(got_again, "and it still receives deposits live");
@@ -23202,6 +23245,7 @@ async fn mailbox_requires_a_roster_that_counts_the_device() {
         room_code: inbox.clone(),
         target_peer: b_master.clone(),
         data: b"the-request".to_vec(),
+        quiet: false,
     }).unwrap();
     assert!(
         wait_until(5, async || relay.buffered_count(&b_master) == 1).await,
@@ -27485,6 +27529,7 @@ async fn restricted_channel_history_and_files_never_reach_a_non_qualifier() {
                 room_code: server_id.clone(),
                 target_peer: o.device_id.clone(),
                 data: frame,
+                quiet: false,
             })
             .unwrap();
     }
@@ -89757,4 +89802,406 @@ async fn w2files_a_channel_restricted_during_the_upload_sends_nothing_and_says_s
         }
     }
     drop((o, a, m, relay, global_tmp));
+}
+
+// x2-wakes
+//
+// A settled friend request's mailbox replay is answered once per request frame: each
+// answer parks at the relay and wakes the requester's phone (under App Lock a loud
+// "New message"), and the TTL mailbox hands the same frame to every connect for a day.
+
+/// Friend accepts (or rejects) buffered for `target`, by the device that sent each.
+fn x2w_buffered_answers(relay: &MockRelay, target: &str, kind: &str) -> Vec<String> {
+    let inner = relay.inner.lock().unwrap();
+    inner.offline.get(target).map_or_else(Vec::new, |v| {
+        v.iter()
+            .filter(|m| {
+                serde_json::from_slice::<serde_json::Value>(super::frame_auth::unchecked_body(&m.data))
+                    .ok()
+                    .is_some_and(|v| v.get("type").and_then(|t| t.as_str()) == Some(kind))
+            })
+            .map(|m| m.from.clone())
+            .collect()
+    })
+}
+
+/// A asks B while both are on, and B sees the request; returns the id B saw it from.
+async fn x2w_request(a: &TestNode, b: &mut TestNode, b_master: &str) -> String {
+    a.cmd_tx.send(NodeCommand::SendFriendRequest { peer_id: b_master.to_string() }).await.unwrap();
+    let mut requester = None;
+    assert!(
+        wait_event(b, std::time::Duration::from_secs(10), |ev| {
+            if let NetworkEvent::FriendRequestReceived { peer_id } = ev {
+                requester = Some(peer_id.clone());
+                true
+            } else {
+                false
+            }
+        })
+        .await,
+        "B must see A's request",
+    );
+    requester.expect("requester")
+}
+
+/// `node` reconnects `times` times, each long enough for its inbox replay to be answered.
+async fn x2w_reconnects(relay: &MockRelay, node: &TestNode, times: usize) {
+    for _ in 0..times {
+        relay.set_online(&node.device_id, false);
+        relay.set_online(&node.device_id, true);
+        sleep_ms(1500).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn x2w_a_replayed_request_is_answered_once_not_on_every_connect() {
+    let _g = test_guard();
+    super::blocklist::clear_for_test();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(193)).peer_id();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(191)).peer_id();
+    let a = spawn_node_with_friends(&relay, 191, 192, &[]).await;
+    let mut b = spawn_node_with_friends(&relay, 193, 194, &[]).await;
+    sleep_ms(1500).await;
+    drain_events(&mut b);
+
+    let requester = x2w_request(&a, &mut b, &b_master).await;
+    b.cmd_tx.send(NodeCommand::AcceptFriendRequest { peer_id: requester }).await.unwrap();
+    assert!(
+        wait_until(10, async || friend_row(&a, &b_master).map(|(s, _)| s) == Some("accepted".to_string())).await,
+        "A must take B's live accept",
+    );
+    assert_eq!(friend_row(&b, &a_master).map(|(s, _)| s).as_deref(), Some("accepted"));
+
+    // A is put away; B starts three times while the mailbox still holds A's request.
+    relay.set_online(&a.device_id, false);
+    sleep_ms(500).await;
+    x2w_reconnects(&relay, &b, 3).await;
+    let parked = x2w_buffered_answers(&relay, &a.device_id, "friend_accept");
+    assert!(
+        parked.len() <= 1,
+        "each request frame is answered once (a live accept may have met a dead socket), not on every connect: {parked:?}",
+    );
+    drop((a, b, relay, global_tmp));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn x2w_a_requester_that_wrote_since_is_answered_at_most_once() {
+    let _g = test_guard();
+    super::blocklist::clear_for_test();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(193)).peer_id();
+    let a = spawn_node_with_friends(&relay, 191, 192, &[]).await;
+    let mut b = spawn_node_with_friends(&relay, 193, 194, &[]).await;
+    sleep_ms(1500).await;
+    drain_events(&mut b);
+
+    let requester = x2w_request(&a, &mut b, &b_master).await;
+    b.cmd_tx.send(NodeCommand::AcceptFriendRequest { peer_id: requester }).await.unwrap();
+    assert!(
+        wait_until(10, async || friend_row(&a, &b_master).map(|(s, _)| s) == Some("accepted".to_string())).await,
+        "A must take B's live accept",
+    );
+    drain_events(&mut b);
+    // A writes. A DM proves nothing about the friendship (a pending requester may write
+    // too, x2r below), so the replays are still answered, but once per frame.
+    a.cmd_tx
+        .send(NodeCommand::SendMessage {
+            peer_id: b_master.clone(),
+            text: "x2w hello".to_string(),
+            message_id: "x2w-wrote-1".to_string(),
+            reply_to_mid: None,
+            link_preview: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        wait_event(&mut b, std::time::Duration::from_secs(10), |ev| {
+            matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "x2w hello")
+        })
+        .await,
+        "B must get A's DM",
+    );
+
+    relay.set_online(&a.device_id, false);
+    sleep_ms(500).await;
+    x2w_reconnects(&relay, &b, 2).await;
+    let parked = x2w_buffered_answers(&relay, &a.device_id, "friend_accept");
+    assert!(parked.len() <= 1, "each request frame is answered once, not on every connect: {parked:?}");
+    drop((a, b, relay, global_tmp));
+}
+
+/// The one re-answer is lost too: the requester, still waiting, asks again when its app
+/// next starts (its pending request comes back from the database) with a newly sealed
+/// request, and that one is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn x2w_a_requester_still_waiting_is_answered_when_it_asks_again() {
+    let _g = test_guard();
+    super::blocklist::clear_for_test();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(193)).peer_id();
+    let a = spawn_node_with_friends(&relay, 191, 192, &[]).await;
+    let mut b = spawn_node_with_friends(&relay, 193, 194, &[]).await;
+    let (a_device, b_device) = (a.device_id.clone(), b.device_id.clone());
+    sleep_ms(1500).await;
+    drain_events(&mut b);
+
+    let requester = x2w_request(&a, &mut b, &b_master).await;
+    relay.hold_direct(&b_device, &a_device);
+    b.cmd_tx.send(NodeCommand::AcceptFriendRequest { peer_id: requester }).await.unwrap();
+    assert!(
+        wait_until(10, async || relay.held_kinds(&b_device, &a_device).iter().any(|k| k == "friend_accept")).await,
+        "B must answer",
+    );
+    sleep_ms(2000).await;
+    relay.discard_held_kind(&b_device, &a_device, "friend_accept");
+    relay.release_held(&b_device, &a_device);
+    relay.set_online(&a_device, false);
+    sleep_ms(500).await;
+    x2w_reconnects(&relay, &b, 2).await;
+    assert_eq!(x2w_buffered_answers(&relay, &a_device, "friend_accept").len(), 1, "the replay is answered once");
+    // That answer is lost as well (an evicted copy).
+    relay.expire_mailbox(&a_device);
+    assert_eq!(friend_row(&a, &b_master).map(|(s, _)| s).as_deref(), Some("pending"));
+
+    // A's app starts again while B is away: its re-deposit waits in B's mailbox for B's
+    // next start.
+    relay.set_online(&b_device, false);
+    let a = restart_node(&relay, a, 191, 192).await;
+    sleep_ms(1500).await;
+    relay.set_online(&b_device, true);
+    assert!(
+        wait_until(20, async || friend_row(&a, &b_master).map(|(s, _)| s) == Some("accepted".to_string())).await,
+        "A's new request must be answered, got {:?}",
+        friend_row(&a, &b_master),
+    );
+    drop((a, b, relay, global_tmp));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn x2w_a_declined_request_replay_is_answered_once() {
+    let _g = test_guard();
+    super::blocklist::clear_for_test();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(193)).peer_id();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(191)).peer_id();
+    let a = spawn_node_with_friends(&relay, 191, 192, &[]).await;
+    let mut b = spawn_node_with_friends(&relay, 193, 194, &[]).await;
+    sleep_ms(1500).await;
+    drain_events(&mut b);
+
+    let requester = x2w_request(&a, &mut b, &b_master).await;
+    relay.set_online(&a.device_id, false);
+    sleep_ms(500).await;
+    b.cmd_tx.send(NodeCommand::RejectFriendRequest { peer_id: requester }).await.unwrap();
+    assert!(
+        wait_until(10, async || !x2w_buffered_answers(&relay, &a_master, "friend_reject").is_empty()).await,
+        "B's decline must wait in A's mailbox",
+    );
+    let first = x2w_buffered_answers(&relay, &a_master, "friend_reject").len();
+    x2w_reconnects(&relay, &b, 3).await;
+    let after = x2w_buffered_answers(&relay, &a_master, "friend_reject").len();
+    assert!(after <= first + 1, "the declined request frame is answered once more at most, not per connect: {first} then {after}");
+    drop((a, b, relay, global_tmp));
+}
+
+/// B's other device holds the request too; once B's accept reaches it, its own starts
+/// answer the replay no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn x2w_a_sibling_that_learned_the_accept_does_not_answer_the_replay() {
+    let _g = test_guard();
+    super::blocklist::clear_for_test();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let a_master = NativeKeypair::from_secret_bytes(&seed_bytes(191)).peer_id();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(193)).peer_id();
+    let a = spawn_node_with_friends(&relay, 191, 192, &[]).await;
+    let mut b1 = spawn_node_full(&relay, 193, 194, &[], Some(&[194, 195])).await;
+    let mut b2 = spawn_node_full(&relay, 193, 195, &[], Some(&[194, 195])).await;
+    sleep_ms(2000).await;
+    drain_events(&mut b1);
+    drain_events(&mut b2);
+
+    let requester = x2w_request(&a, &mut b1, &b_master).await;
+    assert!(
+        wait_until(10, async || friend_row(&b2, &a_master).map(|(s, _)| s) == Some("pending".to_string())).await,
+        "B2 must hold the request too",
+    );
+    relay.set_online(&a.device_id, false);
+    sleep_ms(800).await;
+    b1.cmd_tx.send(NodeCommand::AcceptFriendRequest { peer_id: requester }).await.unwrap();
+    assert!(
+        wait_until(10, async || friend_row(&b2, &a_master).map(|(s, _)| s) == Some("accepted".to_string())).await,
+        "B2 must learn the accept from B1",
+    );
+    sleep_ms(500).await;
+    x2w_reconnects(&relay, &b2, 2).await;
+    let from_b2: Vec<String> =
+        x2w_buffered_answers(&relay, &a.device_id, "friend_accept").into_iter().filter(|f| *f == b2.device_id).collect();
+    assert!(from_b2.is_empty(), "B2 answered a request its sibling settled: {from_b2:?}");
+    drop((a, b1, b2, relay, global_tmp));
+}
+
+/// Review F3: a re-add's newer request sits in the mailbox behind the older one. The one
+/// answer per connection carries the older stamp, which the requester drops, so the newer
+/// frame is not marked answered: a later connection answers it with its own stamp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn x2w_a_newer_request_behind_an_older_one_is_answered_on_a_later_connect() {
+    let _g = test_guard();
+    super::blocklist::clear_for_test();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_master, b_master) = (tag_kp(181).peer_id(), tag_kp(183).peer_id());
+    let a = spawn_node_with_friends(&relay, 181, 182, &[&b_master]).await;
+    let b = spawn_node_with_friends(&relay, 183, 184, &[&a_master]).await;
+    sleep_ms(1500).await;
+    let request = |at: i64| {
+        serde_json::to_vec(&super::types::HavenMessage::FriendRequest { requested_at: at, carried_bundle: None, device_list: None, sealed_card: None }).unwrap()
+    };
+    relay.set_recording(&b.device_id, true);
+    let inbox = format!("inbox:{b_master}");
+    {
+        // Both wait in B's mailbox, as the requester's deposits would.
+        let mut inner = relay.inner.lock().unwrap();
+        for at in [1_000, 2_000] {
+            let data = inner.sealed_as(&a.device_id, &inbox, &b_master, request(at));
+            inner.offline.entry(b_master.clone()).or_default().push(BufferedMsg { room: inbox.clone(), from: a.device_id.clone(), data, direct: true });
+        }
+    }
+    let stamps = || -> Vec<i64> {
+        relay
+            .recorded_frames(&b.device_id)
+            .iter()
+            .filter_map(|f| match recorded_message(f) {
+                Ok(super::types::HavenMessage::FriendAccept { requested_at, .. }) => Some(requested_at.unwrap_or(0)),
+                _ => None,
+            })
+            .collect()
+    };
+    x2w_reconnects(&relay, &b, 3).await;
+    let got = stamps();
+    assert!(got.contains(&2_000), "the newer request was never answered with its own stamp: {got:?}");
+    assert!(got.len() <= 2, "answered again after both frames were covered: {got:?}");
+    drop((a, b, relay, global_tmp));
+}
+
+/// HOL-SEC-286 restore-hold asks to an owner device that is away: a quiet direct (0x0B)
+/// the relay neither parks nor wakes a phone for, since the owner drops a late ask unread.
+/// `older_relay`: a relay without 0x0B parks it as before.
+async fn x2w_restore_ask_to_an_away_owner(tags: [u8; 6], older_relay: bool) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let _g = test_guard();
+    let w = hs286_floor(tags, true).await;
+    {
+        let mut inner = w.relay.inner.lock().unwrap();
+        inner.quiet_ignored = older_relay;
+        inner.quiet_dropped.clear();
+        inner.quiet_parked.clear();
+    }
+    let Hs286Floor { relay, master: _m, d2, j, k, sid, k_tag, d2_id, _tmp, .. } = w;
+    assert!(!relay.inner.lock().unwrap().conns.get(&d2.device_id).is_some_and(|c| c.online), "precondition: the owner device is away");
+    let k = restart_node(&relay, k, k_tag, k_tag).await;
+    assert!(wait_until(30, async || k.live_server_state(&sid).await.is_some_and(|s| s.in_recovery())).await, "precondition: K still holds");
+    let k_dev = k.device_id.clone();
+    let seen = async || {
+        let inner = relay.inner.lock().unwrap();
+        inner.quiet_dropped.iter().chain(inner.quiet_parked.iter()).any(|(f, t)| *f == k_dev && *t == d2_id)
+    };
+    assert!(wait_until(40, seen).await, "K never asked the away owner device");
+    let inner = relay.inner.lock().unwrap();
+    let mine = |v: &Vec<(String, String)>| v.iter().filter(|(f, _)| *f == k_dev).cloned().collect::<Vec<_>>();
+    let out = (mine(&inner.quiet_dropped), mine(&inner.quiet_parked));
+    drop(inner);
+    drop((relay, d2, j, k, _tmp));
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn x2w_a_restore_ask_never_parks_for_an_away_owner_device() {
+    let (dropped, parked) = x2w_restore_ask_to_an_away_owner([121, 122, 123, 124, 125, 126], false).await;
+    assert!(!dropped.is_empty(), "the ask to the away owner device went as a direct the relay parks");
+    assert!(parked.is_empty(), "{parked:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests vs the global resolver
+async fn x2w_an_older_relay_parks_the_restore_ask_as_before() {
+    let (dropped, parked) = x2w_restore_ask_to_an_away_owner([131, 132, 133, 134, 135, 136], true).await;
+    assert!(dropped.is_empty() && !parked.is_empty(), "dropped {dropped:?}, parked {parked:?}");
+}
+
+/// Review x2r (F1): a requester whose accept was lost is still "pending", and Rust neither
+/// refuses its DM send nor gates the receiver's DM store on the friendship, so a DM it
+/// writes while waiting proves nothing: the replays are still answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn x2r_a_pending_requester_that_writes_is_still_answered() {
+    let _g = test_guard();
+    super::blocklist::clear_for_test();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let b_master = NativeKeypair::from_secret_bytes(&seed_bytes(193)).peer_id();
+    let a = spawn_node_with_friends(&relay, 191, 192, &[]).await;
+    let mut b = spawn_node_with_friends(&relay, 193, 194, &[]).await;
+    let (a_device, b_device) = (a.device_id.clone(), b.device_id.clone());
+    sleep_ms(1500).await;
+    drain_events(&mut b);
+
+    let requester = x2w_request(&a, &mut b, &b_master).await;
+    relay.hold_direct(&b_device, &a_device);
+    b.cmd_tx.send(NodeCommand::AcceptFriendRequest { peer_id: requester }).await.unwrap();
+    assert!(
+        wait_until(10, async || relay.held_kinds(&b_device, &a_device).iter().any(|k| k == "friend_accept")).await,
+        "B must answer",
+    );
+    sleep_ms(2000).await;
+    relay.discard_held_kind(&b_device, &a_device, "friend_accept");
+    relay.release_held(&b_device, &a_device);
+    assert_eq!(friend_row(&a, &b_master).map(|(s, _)| s).as_deref(), Some("pending"), "the accept was lost");
+
+    // A, still "Sent", writes B anyway ("did you get my request?").
+    drain_events(&mut b);
+    a.cmd_tx
+        .send(NodeCommand::SendMessage {
+            peer_id: b_master.clone(),
+            text: "x2r did you get it".to_string(),
+            message_id: "x2r-pending-1".to_string(),
+            reply_to_mid: None,
+            link_preview: None,
+        })
+        .await
+        .unwrap();
+    let got = wait_event(&mut b, std::time::Duration::from_secs(15), |ev| {
+        matches!(ev, NetworkEvent::MessageReceived { text, .. } if text == "x2r did you get it")
+    })
+    .await;
+    eprintln!("[x2r] B stored the pending requester's DM: {got}");
+
+    relay.set_online(&a_device, false);
+    sleep_ms(500).await;
+    x2w_reconnects(&relay, &b, 2).await;
+    let parked = x2w_buffered_answers(&relay, &a_device, "friend_accept");
+    assert!(
+        !parked.is_empty() || !got,
+        "A still waits for an accept (row {:?}) but B answered none of the replays: its DM counted as holding the friendship",
+        friend_row(&a, &b_master),
+    );
+    drop((a, b, relay, global_tmp));
 }

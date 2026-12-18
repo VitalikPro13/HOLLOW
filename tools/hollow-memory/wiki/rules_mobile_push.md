@@ -192,6 +192,12 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   entry goes through the plain handler and replaces only an earlier quiet entry. The
   relay holds a wake asked for inside the debounce to its end (`wake_pace.h`). Wiki
   `push_notifications` "Quiet entries".
+- Every direct the relay parks wakes a phone (under App Lock a loud banner), so send none a
+  sleeping phone does not need. A live-only frame that must reach a device that may be away
+  goes QUIET (`SendDirect { quiet: true }`, 0x0B only to a relay that says `quiet_direct`):
+  delivered if the device is up, never parked, never a wake. Decide it where the message is
+  typed (`olm_lane::deliver` for `NoSession::Reach` carries); never for anything the phone
+  must act on (call signals, messages). Wiki `push_notifications`, gate row "A quiet direct".
 - A fetch socket is told NOTHING about the room it joins: no relay version sends it
   `members`. Never wait for a join answer by JSON; the push fetch's answer is the Pong to
   the Ping it sends right behind the join (`fetch::JoinAnswer`), which the relay writes

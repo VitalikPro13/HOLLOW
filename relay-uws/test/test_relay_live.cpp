@@ -1342,6 +1342,7 @@ static void test_guests() {
     Ident t_g, t_n;
     g->send_bin(frame(0x04, {room, m->id.peer}, "g-direct"));
     g->send_bin(frame(0x08, {room, m->id.peer}, "g-image"));
+    g->send_bin(frame(0x0B, {room, m->id.peer}, "g-quiet"));
     g->send_bin(frame(0x07, {room, "t"}, "g-topic"));
     g->send_bin(channel_frame(room, t_g.peer, "c", "g-chan"));
     g->send({{"type", "direct"}, {"room", room}, {"target", m->id.peer}, {"data", "g-json"}});
@@ -1356,6 +1357,7 @@ static void test_guests() {
     settle({g.get(), n.get(), m.get()});
     check("a guest's direct (0x04) is dropped", !got(*m, bin(frame(0x06, {room, g->id.peer}, "g-direct"))));
     check("its image direct (0x08) too", !got(*m, bin(frame(0x06, {room, g->id.peer}, "g-image"))));
+    check("its quiet direct (0x0B) too", !got(*m, bin(frame(0x06, {room, g->id.peer}, "g-quiet"))));
     check("its topic frame (0x07) too", !got(*m, bin(frame(0x08, {room, "t", g->id.peer}, "g-topic"))));
     check("its JSON direct too", !got(*m, json_where([](const json& j) { return j.value("data", "") == "g-json"; })));
     auto tg = login(t_g);
@@ -4071,6 +4073,9 @@ static void t14_restart_after();
 // The push default's part of the restart case (live_push_default.inc).
 static void pd_restart_before();
 static void pd_restart_after();
+// The quiet direct's part of the restart case (live_push_pace.inc).
+static void qd_restart_before(Peer& sender);
+static void qd_restart_after();
 
 // The held wake's part of the restart case: a DM wake held inside a phone's debounce, and a
 // channel push held inside its server's gap, when the relay stops go out as it stops, since
@@ -4173,6 +4178,7 @@ static void hs_restart(const std::string& dir) {
     t14_restart_before();
     pd_restart_before();
     wk_restart_before(*b, plain);
+    qd_restart_before(*b);
 
     if (FILE* f = fopen((dir + "/ready").c_str(), "w")) {
         fputs("1", f);
@@ -4258,6 +4264,8 @@ static void hs_restart(const std::string& dir) {
     e2->send({{"type", "active"}});
     check("until it says active", next(*b2, about("peer_joined", plain, ide.peer)).has_value());
     deny_restart_after(dir);
+    // Last: its quiet check waits, and the sessions above must resume inside their grace.
+    qd_restart_after();
 }
 
 // ---------------------------------------------------------------------------
@@ -7449,6 +7457,16 @@ int main(int argc, char** argv) {
     // =fetch_fuzz: random lives of push fetches beside the app, seeded (live_fetch_fuzz.inc).
     if (only && std::string(only) == "fetch_fuzz") {
         fetch_fuzz::run();
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =quiet: the quiet direct (0x0B) cases alone (the mutation pass).
+    if (only && std::string(only) == "quiet") {
+        const int lfd = hold_push_port();
+        if (lfd >= 0) pace_quiet_direct(lfd);
+        if (lfd >= 0) close(lfd);
+        test_guests();
         SSL_CTX_free(g_ctx);
         if (failures) printf("%d FAILED\n", failures);
         return failures ? 1 : 0;

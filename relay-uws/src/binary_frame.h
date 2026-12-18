@@ -14,7 +14,7 @@
 // None checks the opcode byte: the dispatcher picked the parser by it.
 namespace binary_frame {
 
-// 0x02 (file chunk) and 0x04/0x08 (direct): [op][room\0][target\0][payload].
+// 0x02 (file chunk) and 0x04/0x08/0x0B (direct): [op][room\0][target\0][payload].
 struct Direct {
     std::string_view room;
     std::string_view target;

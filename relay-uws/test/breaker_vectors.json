@@ -33,6 +33,8 @@
      "hex_op": 7, "room": "0123456789abcdef0123456789abcdef01234567", "topic": "chan", "told": 100, "bound": 100, "w": 114, "joins": 0, "relay_deliveries": 100},
     {"name": "a direct, live and held at once",
      "hex_op": 4, "room": "dm-a", "target": "peer", "w": 3, "joins": 0, "relay_deliveries": 2},
+    {"name": "a quiet direct prices as a direct",
+     "hex_op": 11, "room": "dm-a", "target": "peer", "w": 3, "joins": 0, "relay_deliveries": 2},
     {"name": "a deposit into a stranger's inbox reaches its owners",
      "hex_op": 4, "room": "inbox:12D3KooWMaster", "target": "12D3KooWMaster", "w": 11, "joins": 0, "relay_deliveries": 8},
     {"name": "a channel copy for an offline member",

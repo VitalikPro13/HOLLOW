@@ -32,6 +32,13 @@ pub(crate) enum NoSession {
 /// Between two key requests a [`NoSession::Reach`] carry sends through its pinned room.
 pub(crate) const PINNED_KEY_REQUEST_GAP: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Where a quiet pinned key request stamps its gap: apart from the device's own stamp,
+/// since the relay drops a quiet one for an away device and a durable carry's request
+/// right after must still go. Never a peer id (those are hex).
+fn quiet_key_request(device: &str) -> String {
+    format!("~quiet:{device}")
+}
+
 /// How long the sealing stage waits for the session save an Olm frame needs before it
 /// keeps the frame back.
 pub(crate) const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -430,13 +437,18 @@ impl<'a> OlmLane<'a> {
         let online = super::crypto_handler::send_room_for_peer(self.ws_room_peers, device);
         let pinned = room.map(str::to_string);
         let room = pinned.clone().or(online.clone());
+        // A reach into a pinned room may find the device away; a live-only carry parked
+        // there would be dropped unread when it comes back, and its deposit would wake a
+        // phone for nothing.
+        let quiet = no_session == NoSession::Reach
+            && serde_json::from_str::<MessageEnvelope>(json).is_ok_and(|env| env.live_only());
         if self.olm.has_session(device)
             && let Some(room) = room
         {
             match sealed.map_or_else(|| self.olm.encrypt(device, json.as_bytes()), Ok) {
                 Ok((msg_type, ciphertext)) => {
                     let frame = super::crypto_handler::olm_frame(self.olm, self.crypto_store, device, msg_type, &ciphertext, json);
-                    return vec![frame.direct(room)];
+                    return vec![frame.direct_as(room, quiet)];
                 }
                 Err(e) => hollow_log!("[HOLLOW-CRYPTO] Olm lane encrypt to {device} failed: {e}"),
             }
@@ -447,19 +459,23 @@ impl<'a> OlmLane<'a> {
         self.park(device, json);
         let since = self.key_request_in_flight.get(device).map(|t| t.elapsed());
         let fresh = since.is_some_and(|t| t < std::time::Duration::from_secs(10));
+        let in_gap = |since: Option<std::time::Duration>| since.is_some_and(|t| t < PINNED_KEY_REQUEST_GAP);
+        let gapped = in_gap(since) || (quiet && in_gap(self.key_request_in_flight.get(&quiet_key_request(device)).map(|t| t.elapsed())));
         let key_room = match (online, pinned) {
-            (Some(room), _) => Some(room),
-            (None, Some(room)) if no_session == NoSession::Reach && since.is_none_or(|t| t >= PINNED_KEY_REQUEST_GAP) => Some(room),
+            (Some(room), _) => Some((room, false)),
+            (None, Some(room)) if no_session == NoSession::Reach && !gapped => Some((room, quiet)),
             _ => None,
         };
         match key_room {
-            Some(room) if !fresh && !self.olm.has_session(device) => {
-                self.key_request_in_flight.insert(device.to_string(), Instant::now());
+            Some((room, quiet)) if !fresh && !self.olm.has_session(device) => {
+                let stamp = if quiet { quiet_key_request(device) } else { device.to_string() };
+                self.key_request_in_flight.insert(stamp, Instant::now());
                 let request = super::crypto_handler::signed_key_request(self.device_keypair, self.device_peer_id, device);
                 vec![WsCommand::SendDirect {
                     room_code: room,
                     target_peer: device.to_string(),
                     data: serde_json::to_vec(&request).unwrap_or_default(),
+                    quiet,
                 }]
             }
             _ => Vec::new(),
@@ -544,16 +560,69 @@ mod tests {
         let (mut pending, mut in_flight) = (HashMap::new(), HashMap::new());
         let kp = NativeKeypair::from_secret_bytes(&[7u8; 32]);
         let me = kp.peer_id();
-        let json = carried_json(&HavenMessage::StatusUpdate { status: "x".into() }).unwrap();
+        let live = carried_json(&HavenMessage::StatusUpdate { status: "x".into() }).unwrap();
+        let durable = carried_json(&HavenMessage::CrdtOpBroadcast { server_id: "srv".into(), op_json: "{}".into() }).unwrap();
         let mut lane = OlmLane::new(&mut olm, &store, &peers, &mut pending, &mut in_flight, &kp, &me);
         let key_requests = |out: &[WsCommand]| out.iter().filter(|c| matches!(c, WsCommand::SendDirect { room_code, target_peer, .. } if room_code == "srv" && target_peer == "bob")).count();
-        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Queue, None)), 0, "a queued carry with no route asks nobody");
-        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Reach, None)), 1, "a reach carry asks through its pinned room");
-        lane.key_request_in_flight.insert("bob".into(), Instant::now() - std::time::Duration::from_secs(60));
-        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Reach, None)), 0, "not again within the gap");
-        lane.key_request_in_flight.insert("bob".into(), Instant::now() - PINNED_KEY_REQUEST_GAP - std::time::Duration::from_secs(1));
-        assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), &json, NoSession::Reach, None)), 1, "again once the gap passed");
-        assert_eq!(key_requests(&lane.deliver("carol", None, &json, NoSession::Reach, None)), 0, "nothing pinned, nothing reached");
+        // A quiet (live-only) request keeps its gap under its own stamp.
+        for (json, stamp) in [(&live, quiet_key_request("bob")), (&durable, "bob".to_string())] {
+            lane.key_request_in_flight.clear();
+            assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), json, NoSession::Queue, None)), 0, "a queued carry with no route asks nobody");
+            assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), json, NoSession::Reach, None)), 1, "a reach carry asks through its pinned room");
+            lane.key_request_in_flight.insert(stamp.clone(), Instant::now() - std::time::Duration::from_secs(60));
+            assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), json, NoSession::Reach, None)), 0, "not again within the gap");
+            lane.key_request_in_flight.insert(stamp, Instant::now() - PINNED_KEY_REQUEST_GAP - std::time::Duration::from_secs(1));
+            assert_eq!(key_requests(&lane.deliver("bob", Some("srv"), json, NoSession::Reach, None)), 1, "again once the gap passed");
+            assert_eq!(key_requests(&lane.deliver("carol", None, json, NoSession::Reach, None)), 0, "nothing pinned, nothing reached");
+        }
+    }
+
+    /// x2-wakes: a live-only carry reaching through a pinned room (the HOL-SEC-286 ask)
+    /// goes quiet, frame and key request alike: a parked copy is dropped unread and its
+    /// deposit only wakes a phone. A durable reach (the owner's notice) and an ordinary
+    /// carry stay ordinary directs.
+    #[tokio::test]
+    async fn only_a_live_only_reach_carry_goes_quiet() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("lane.db").to_string_lossy().into_owned();
+        let store = CryptoStore::open(path, "6e".repeat(32)).unwrap();
+        let peers = WsRoomPeers::default();
+        let (mut pending, mut in_flight) = (HashMap::new(), HashMap::new());
+        let kp = NativeKeypair::from_secret_bytes(&[8u8; 32]);
+        let me = kp.peer_id();
+        let live = carried_json(&HavenMessage::StatusUpdate { status: "x".into() }).unwrap();
+        let durable = carried_json(&HavenMessage::CrdtOpBroadcast { server_id: "srv".into(), op_json: "{}".into() }).unwrap();
+        assert!(serde_json::from_str::<MessageEnvelope>(&live).unwrap().live_only());
+        assert!(!serde_json::from_str::<MessageEnvelope>(&durable).unwrap().live_only());
+        let quiet_of = |out: &[WsCommand]| -> Vec<bool> {
+            out.iter()
+                .filter_map(|c| match c {
+                    WsCommand::SendDirect { quiet, .. } => Some(*quiet),
+                    WsCommand::AfterSave { frame, .. } => match frame.as_ref() {
+                        WsCommand::SendDirect { quiet, .. } => Some(*quiet),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        // No session: the key request through the pinned room.
+        let mut olm = OlmManager::new();
+        {
+            let mut lane = OlmLane::new(&mut olm, &store, &peers, &mut pending, &mut in_flight, &kp, &me);
+            assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None)), vec![true], "the ask's key request");
+            assert!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None)).is_empty(), "a second ask inside the gap");
+            // The quiet request may have been dropped for an away device: the notice still asks.
+            assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &durable, NoSession::Reach, None)), vec![false], "the notice's key request");
+            assert!(quiet_of(&lane.deliver("bob", Some("srv"), &durable, NoSession::Reach, None)).is_empty(), "a second notice inside the gap");
+            assert!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None)).is_empty(), "an ask behind a durable request");
+        }
+        // A session: the carried frame itself.
+        let (mut alice, _bob) = established();
+        let mut lane = OlmLane::new(&mut alice, &store, &peers, &mut pending, &mut in_flight, &kp, &me);
+        assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Reach, None)), vec![true], "the ask");
+        assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &durable, NoSession::Reach, None)), vec![false], "the notice");
+        assert_eq!(quiet_of(&lane.deliver("bob", Some("srv"), &live, NoSession::Queue, None)), vec![false], "an ordinary carry");
     }
 
     const REFUSED: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -743,7 +812,7 @@ mod tests {
     fn after_save(saved: crate::crypto::SessionSaved, plaintext: &str) -> WsCommand {
         WsCommand::AfterSave {
             saved,
-            frame: Box::new(WsCommand::SendDirect { room_code: "r".into(), target_peer: "bob".into(), data: b"olm".to_vec() }),
+            frame: Box::new(WsCommand::SendDirect { room_code: "r".into(), target_peer: "bob".into(), data: b"olm".to_vec(), quiet: false }),
             device: "bob".into(),
             plaintext: plaintext.into(),
         }
@@ -1152,7 +1221,7 @@ mod g13_mls_save_retry {
         sealer.send(WsCommand::AfterMlsSave { saved, frame: Box::new(copy) }).unwrap();
         sealer.send(WsCommand::AfterSave {
             saved: crate::crypto::SessionSaved::stored_for_test(),
-            frame: Box::new(WsCommand::SendDirect { room_code: "dm".into(), target_peer: "x".into(), data: vec![2] }),
+            frame: Box::new(WsCommand::SendDirect { room_code: "dm".into(), target_peer: "x".into(), data: vec![2], quiet: false }),
             device: "x".into(),
             plaintext: "twin".into(),
         })

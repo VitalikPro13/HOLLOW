@@ -56,6 +56,7 @@ pub(crate) fn fan_to_own_siblings(
                 room_code: room,
                 target_peer: dev.clone(),
                 data: data.clone(),
+                quiet: false,
             });
             sent += 1;
         }

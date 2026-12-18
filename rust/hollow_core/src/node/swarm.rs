@@ -4289,6 +4289,7 @@ async fn run_event_loop(
                                                 room_code: room.clone(),
                                                 target_peer: peer_id.clone(),
                                                 data: bytes,
+                                                quiet: false,
                                             });
                                         }
                                     }
@@ -5888,6 +5889,7 @@ async fn run_event_loop(
                                                                     room_code: pool.room_code(),
                                                                     target_peer: from.clone(),
                                                                     data: bytes,
+                                                                    quiet: false,
                                                                 });
                                                             }
                                                         }
@@ -14802,6 +14804,7 @@ async fn handle_incoming_request_inner(
                         live_at_receipt: crypto_handler::ws_room_for_peer(
                             ws_room_peers, peer_str,
                         ).is_some(),
+                        sealed_ms: frame_ts_ms,
                     };
                     // Key by the roster's master, not the resolver: the roster is the
                     // authenticated statement of who this device speaks for.
@@ -14827,49 +14830,69 @@ async fn handle_incoming_request_inner(
             // AFTER the carried-bundle store, since a half-formed friendship may want
             // its bundle refreshed, and BEFORE `is_mutual`, which must still fire.
             {
-                let existing = crate::storage::MessageStore::lease(db_path, db_passphrase)
-                    .ok()
-                    .and_then(|s| s.get_friend_row(&req_master_early).ok().flatten());
-                match existing.as_ref().map(|(s, d, r)| (s.as_str(), d.as_str(), *r)) {
+                // One lease for the row and its answered marks: a settled arm never stays
+                // silent because a second lease failed.
+                let lease = crate::storage::MessageStore::lease(db_path, db_passphrase).ok();
+                let existing = lease.as_ref().and_then(|s| s.get_friend_row(&req_master_early).ok().flatten());
+                let store = lease.as_deref();
+                match existing.as_ref().map(|(s, d, r)| (s.as_str(), d.as_str(), *r)).zip(store) {
                     // Already friends: a re-delivered replay of a friendship we already
-                    // hold. Never saved (no downgrade) or emitted, but answered again, once
-                    // per connection: our accept may have gone to a socket that was already
-                    // dead, or answered an older request than this one, and the requester
-                    // shows "Sent" until one lands. Into the DM room, where the relay parks
-                    // it while the requester is away.
-                    Some(("accepted", _, stored_req)) => {
-                        hollow_log!("[HOLLOW-FRIENDS] Re-delivered request from {peer_str} — already accepted, answering again");
-                        if answer_resent.take(&req_master_early, peer_str) {
+                    // hold. Never saved (no downgrade) or emitted, but a request frame we have
+                    // not answered yet is answered, once per connection: our accept may have
+                    // gone to a socket that was already dead, or answered an older request than
+                    // this one, and the requester shows "Sent" until one lands. Into the DM
+                    // room, where the relay parks it and wakes the requester's phone, so never
+                    // a frame already answered. A frame is marked only once an answer covering
+                    // it went out (the stamp it carried is the frame's or newer).
+                    Some((("accepted", _, stored_req), store)) => {
+                        if social::settled_request_answered(store, &req_master_early, peer_str, frame_ts_ms) {
+                            hollow_log!("[HOLLOW-FRIENDS] Re-delivered request from {peer_str} — already accepted and answered");
+                            return;
+                        }
+                        let answer_at = stored_req.max(requested_at);
+                        if answer_resent.take(&req_master_early, peer_str, answer_at) {
+                            hollow_log!("[HOLLOW-FRIENDS] Re-delivered request from {peer_str} — already accepted, answering again");
                             social::send_friend_accept(
                                 ws_cmd_tx, local_peer_str, master_keypair, &req_master_early,
-                                peer_str, stored_req.max(requested_at), db_path, db_passphrase,
+                                peer_str, answer_at, db_path, db_passphrase,
                             );
+                        }
+                        if answer_resent.covers(&req_master_early, peer_str, answer_at) {
+                            social::mark_settled_request_answered(store, &req_master_early, peer_str, frame_ts_ms);
                         }
                         return;
                     }
                     // The user already refused this person and the TTL-only mailbox is
                     // merely replaying the SAME or an older request, so do not resurrect
                     // it. A strictly NEWER requested_at is a genuine re-add and falls through.
-                    Some(("declined", _, stored_req)) if requested_at <= stored_req => {
+                    Some((("declined", _, stored_req), store)) if requested_at <= stored_req => {
                         hollow_log!("[HOLLOW-FRIENDS] Re-delivered request from {peer_str} (requested_at {requested_at} <= stored {stored_req}) — already declined, ignoring");
                         // RE-ARM THE ANSWER. Swallowing silently is exactly how a decline
                         // failed to converge: our reject sits in the requester's TTL-only
                         // mailbox, and when that copy expires before the requester next boots
                         // it re-deposits this very request and nobody answers again. So every
-                        // swallow re-sends the decline, ONCE per requester per process.
-                        if answer_resent.take(&req_master_early, peer_str) {
+                        // swallow re-sends the decline, ONCE per requester per process, for a
+                        // request frame not answered yet (a re-deposit is a new frame).
+                        // Every frame here is covered by the one reject (it carries `stored_req`).
+                        if social::settled_request_answered(store, &req_master_early, peer_str, frame_ts_ms) {
+                            return;
+                        }
+                        if answer_resent.take(&req_master_early, peer_str, stored_req) {
                             social::send_friend_reject(
                                 ws_cmd_tx, ws_room_peers, peer_str,
                                 &req_master_early, stored_req,
                                 super::roster_book::own_roster(&master_keypair.peer_id(), db_path, db_passphrase),
                             );
                         }
+                        if answer_resent.covers(&req_master_early, peer_str, stored_req) {
+                            social::mark_settled_request_answered(store, &req_master_early, peer_str, frame_ts_ms);
+                        }
                         return;
                     }
                     // A duplicate delivery of a request we already SHOW; re-emitting would
                     // spam the notification for a row already on screen. Only a strictly
                     // NEWER `requested_at` is a genuine re-request and refreshes it.
-                    Some(("pending", "incoming", stored_req)) if requested_at <= stored_req => {
+                    Some((("pending", "incoming", stored_req), _)) if requested_at <= stored_req => {
                         hollow_log!("[HOLLOW-FRIENDS] Duplicate incoming request from {peer_str} (requested_at {requested_at} <= stored {stored_req}) — already shown, ignoring");
                         return;
                     }
@@ -15376,6 +15399,9 @@ async fn handle_incoming_request_inner(
                         inserted += 1;
                         if let Some(at) = accepted {
                             social::note_sibling_accept(&store, &fmaster, at);
+                        }
+                        if held.is_some() {
+                            social::note_settled_by_sibling(&store, &fmaster);
                         }
                     }
                     backfilled.push((entry.peer_id.clone(), fmaster));

@@ -1730,7 +1730,7 @@ static uint64_t buffer_offline_msg(const std::string& target_peer_id,
                                const std::string& room,
                                std::string frame, RelayState& state,
                                const std::string& sender, uint64_t share,
-                               bool is_image = false, bool is_channel = false) {
+                               bool is_image = false, bool is_channel = false, bool quiet = false) {
     // Nothing is kept for a denied room, nor for a denied identity or device, which can
     // never collect it: the second layer behind the direct handlers' own room checks. Nor
     // from one: a ring's hand-off would bring back what the purge took (decision 3).
@@ -1741,7 +1741,7 @@ static uint64_t buffer_offline_msg(const std::string& target_peer_id,
     auto& q = state.offline_buffer[target_peer_id];
     uint64_t seq = state.buffer_index.stamp(target_peer_id, false, share, frame.size());
     q.push_back({room, std::move(frame), sender, std::chrono::steady_clock::now(),
-                 is_image, is_channel, seq, share});
+                 is_image, is_channel, seq, share, quiet});
     // Three independent caps: DM text, inlined-image and channel frames evict
     // separately so a chatty server never pushes out buffered DMs (and
     // vice-versa).
@@ -1801,15 +1801,17 @@ static void replay_buffered_msgs(SSLWebSocket* ws, const std::string& peer_id,
     std::deque<RelayState::BufferedMsg> remaining;
     for (auto& m : q) {
         if (m.room == room) {
-            // Unacked when the session ends, it goes back where it came from.
-            const session::Kind kind = m.is_image     ? session::Kind::DirectImage
+            // Unacked when the session ends, it goes back where it came from; a quiet one
+            // nowhere, and taking it keeps no wake.
+            const session::Kind kind = m.quiet        ? session::Kind::Other
+                                       : m.is_image   ? session::Kind::DirectImage
                                        : m.is_channel ? session::Kind::ChannelCopy
                                                       : session::Kind::Direct;
             send_stream(ws, m.frame, true, Meta{m.share, kind, m.room});
             state.buffer_index.released(m.seq);
             if (stamps) {
                 stamps->push_back(m.seq);
-                if (!m.is_channel) state.dm_pace.taken(peer_id, m.sender);
+                if (!m.is_channel && !m.quiet) state.dm_pace.taken(peer_id, m.sender);
             }
         } else {
             remaining.push_back(std::move(m));
@@ -2848,8 +2850,9 @@ static void handle_binary_channel_direct(PerSocketData* data,
         if (fetch && stamp) reading = begin_fetch_read(fetch, {stamp});
     }
     // Push only for FULLY offline targets (a live socket needs no wake). An app that just
-    // logged in beside its fetch has not joined here: its push is held (judge_held).
-    if (fully_offline || fetch) {
+    // logged in, beside its fetch or alone, has not joined here: its push is held
+    // (judge_held) until it joins or settles, and goes if it dies first.
+    if (fully_offline || fetch || online(state, target_str) == Online::Fresh) {
         try_channel_push_notify(target_str, data->peer_id, room_str, std::string(channel), mention,
                                 socket_share(state, data), stamp, state, reading);
     }
@@ -2946,7 +2949,9 @@ static void handle_direct(PerSocketData* data, const std::string& room,
         const uint64_t stamp = buffer_offline_msg(target, room,
                                                   build_direct_frame(room, data->peer_id, msg_data), state,
                                                   data->peer_id, socket_share(state, data));
-        if (!in_sockets) {
+        // A target that just logged in may die before its join replays this: the wake is
+        // asked and held (judge_held), as for the binary form below.
+        if (!in_sockets || online(state, target) == Online::Fresh) {
             try_push_notify(target, data->peer_id, socket_share(state, data), stamp, state);
         }
         return;
@@ -3050,9 +3055,13 @@ static void handle_binary_msg(PerSocketData* data, std::string_view raw, RelaySt
     }
 }
 
+// `quiet` (0x0B): a live-only direct whose late copy its receiver drops unread. It
+// reaches a live socket, a session in grace and a device that is up but not in the room
+// yet, as 0x04 does, but nothing deposits it for a device that is away and nothing wakes
+// a phone for it; in a ring it never moves to offline_buffer.
 static void handle_binary_direct_msg(PerSocketData* data,
                                       std::string_view raw, RelayState& state,
-                                      bool is_image = false) {
+                                      bool is_image = false, bool quiet = false) {
     const auto f = binary_frame::parse_direct(raw);
     if (!f) return;
     const std::string_view room_code = f->room, target_peer = f->target, payload = f->payload;
@@ -3085,7 +3094,7 @@ static void handle_binary_direct_msg(PerSocketData* data,
         // (socket_share), and the push budget, no rate limit (see
         // buffer_offline_msg). The frame itself is ciphertext the target's
         // client verifies and drops if unwanted.
-        if (state.peer_sockets.find(target_str) == state.peer_sockets.end()) {
+        if (!quiet && state.peer_sockets.find(target_str) == state.peer_sockets.end()) {
             const uint64_t stamp = buffer_offline_msg(target_str, room_str,
                                                       build_direct_frame(room_code, data->peer_id, payload), state,
                                                       data->peer_id, socket_share(state, data), is_image);
@@ -3107,18 +3116,22 @@ static void handle_binary_direct_msg(PerSocketData* data,
         //  - fully offline (not in peer_sockets): buffer + push.
         //  - connected but not yet in the room (race: a DM sent in the gap
         //    between the recipient's WS auth and its DM-room join, or during a
-        //    reconnect/supersede room flap): buffer WITHOUT a push so it replays
-        //    the instant they join the room. Previously this case dropped the
+        //    reconnect/supersede room flap): buffer so it replays the instant they
+        //    join the room, and while that login is younger than SETTLED ask the
+        //    wake held (judge_held): it goes only if the app dies before it read
+        //    the copy, and ends once the app settles. Previously this case dropped the
         //    message silently — the "first message is lost, later ones arrive"
         //    symptom. The buffer is per-(peer,room) capped + TTL-swept, and the
         //    full node owns durability via DM-sync, so a redundant buffered copy
         //    is harmless (the receiver dedups by message_id).
         bool fully_offline = state.peer_sockets.find(target_str) == state.peer_sockets.end();
-        const uint64_t stamp = buffer_offline_msg(target_str, room_str,
-                                                  build_direct_frame(room_code, data->peer_id, payload), state,
-                                                  data->peer_id, socket_share(state, data), is_image);
-        if (fully_offline) {
-            try_push_notify(target_str, data->peer_id, socket_share(state, data), stamp, state);
+        if (!quiet || !fully_offline) {
+            const uint64_t stamp = buffer_offline_msg(target_str, room_str,
+                                                      build_direct_frame(room_code, data->peer_id, payload), state,
+                                                      data->peer_id, socket_share(state, data), is_image, false, quiet);
+            if (!quiet && (fully_offline || online(state, target_str) == Online::Fresh)) {
+                try_push_notify(target_str, data->peer_id, socket_share(state, data), stamp, state);
+            }
         }
         // A CONNECTED forwarder missing from its own fwd room = the silent
         // blackhole shape (frames buffer, the long-lived socket never
@@ -3150,11 +3163,12 @@ static void handle_binary_direct_msg(PerSocketData* data,
     }
     // Unacked when the target's session ends, it moves to offline_buffer like a deposit.
     const Bytes out = shared_bytes(build_direct_frame(room_code, data->peer_id, payload));
-    const Meta meta{socket_share(state, data), is_image ? session::Kind::DirectImage : session::Kind::Direct, room_str};
+    const session::Kind kind = quiet ? session::Kind::Other : is_image ? session::Kind::DirectImage : session::Kind::Direct;
+    const Meta meta{socket_share(state, data), kind, room_str};
     if (tit != rit->second.peers.end()) send_stream(tit->second, out, true, meta);
     // Delivery follows the session: a device in grace gets it in its ring.
     if (held) send_held(state, target_str, out, true, meta);
-    wake_unless_read(state, data, room_str, target_str, fetch_slot(rit->second, target_str), held, out, is_image);
+    if (!quiet) wake_unless_read(state, data, room_str, target_str, fetch_slot(rit->second, target_str), held, out, is_image);
 }
 
 // Whether a topic frame passes a room's filter: no filter = every topic.
@@ -3879,12 +3893,12 @@ static void release_bindings(RelayState& state, const std::string& peer_id) {
 }
 
 // Who wrote the DMs the device has not read: in its offline queue, and in its session's
-// ring until the device acked them.
+// ring until the device acked them. A quiet direct is no DM a wake waits for.
 static std::unordered_set<std::string> unread_dm_senders(const RelayState& state, const std::string& device) {
     std::unordered_set<std::string> out;
     if (auto q = state.offline_buffer.find(device); q != state.offline_buffer.end()) {
         for (const auto& m : q->second) {
-            if (!m.is_channel) out.insert(m.sender);
+            if (!m.is_channel && !m.quiet) out.insert(m.sender);
         }
     }
     if (auto s = state.sessions.find(device); s != state.sessions.end()) {
@@ -4113,6 +4127,8 @@ static void mint_session(RelayState& state, SSLWebSocket* ws, PerSocketData* dat
     // The relay answers `roster_check`: told on every login and resume, so a client never
     // asks a relay a restart replaced by one without it.
     ok["roster_check"] = true;
+    // The relay takes quiet directs (0x0B): told on login and resume like `roster_check`.
+    ok["quiet_direct"] = true;
     if (resume_failed) ok["resume_failed"] = resume_failed;
     state.sessions[data->peer_id] = std::move(s);
     write_raw(ws, ok.dump(), uWS::OpCode::TEXT);
@@ -4250,6 +4266,7 @@ static void resume_session(RelayState& state, SSLWebSocket* ws, PerSocketData* d
     // Said again on a resume: a restart may have brought up a relay that enforces.
     if (breaker::enforced()) resumed["enforced"] = true;
     resumed["roster_check"] = true;
+    resumed["quiet_direct"] = true;
     write_raw(ws, resumed.dump(), uWS::OpCode::TEXT);
     session_bounds::ring_ack(state, s, in_h);
     send_kill_signals(state, ws, peer);
@@ -4853,6 +4870,7 @@ static void measure_binary(PerSocketData* d, std::string_view raw) {
             break;
         case 0x04:
         case 0x08:
+        case 0x0B:
             if (auto f = binary_frame::parse_direct(raw)) target = f->target;
             break;
         case 0x09:
@@ -5151,6 +5169,7 @@ static breaker::Plan plan_binary(RelayState& state, const PerSocketData* data, s
             break;
         case 0x04:
         case 0x08:
+        case 0x0B:
             plan.w = 3;
             if (auto f = binary_frame::parse_direct(raw)) {
                 plan_deposit(state, data, std::string(f->room), std::string(f->target), true, plan);
@@ -5281,7 +5300,7 @@ static bool guest_broadcast_refused(PerSocketData* data) {
 static bool guest_refuses(PerSocketData* data, std::string_view message) {
     if (message.size() < 2) return false;
     const uint8_t opcode = static_cast<uint8_t>(message[0]);
-    if (opcode == 0x04 || opcode == 0x07 || opcode == 0x08 || opcode == 0x09) return true;
+    if (opcode == 0x04 || opcode == 0x07 || opcode == 0x08 || opcode == 0x09 || opcode == 0x0B) return true;
     if (opcode != 0x03 && opcode != 0x0A) return false;
     return guest_broadcast_refused(data);
 }
@@ -5731,6 +5750,9 @@ void setup_ws_handler(uWS::SSLApp& app, RelayState& state, const Config& config)
                             // Direct message carrying an inlined image —
                             // buffered under the per-peer image cap when offline.
                             handle_binary_direct_msg(data, message, state, /*is_image=*/true);
+                            break;
+                        case 0x0B:
+                            handle_binary_direct_msg(data, message, state, /*is_image=*/false, /*quiet=*/true);
                             break;
                         case 0x07:
                             handle_binary_topic_msg(data, message, state, seen);
