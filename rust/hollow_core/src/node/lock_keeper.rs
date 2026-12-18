@@ -348,6 +348,39 @@ impl LockKeeper {
         }
     }
 
+    /// Read, never write, the chains of `asking`, the servers a recovery hold leaves us
+    /// uncounted in and we ask the owner about (HOL-SEC-286): an owner's lock move past
+    /// us is news of its settling, and only a counted member's tick reads otherwise. At
+    /// most once per [`ASK_GAP`] a server, never while an offer to it waits out a miss.
+    pub(crate) fn read_in_question<'a>(
+        &mut self,
+        server_states: &ServerStates,
+        asking: impl Iterator<Item = &'a String>,
+        local_master: &str,
+        ws_cmd_tx: &WsCmdTx,
+    ) {
+        let now = Instant::now();
+        let due: Vec<(String, String)> = asking
+            .filter_map(|server_id| {
+                let state = server_states.get(server_id)?;
+                let reads = !state.is_deleted()
+                    && super::settled_out::in_question(state, local_master)
+                    && self.asked.get(server_id).is_none_or(|t| now.saturating_duration_since(*t) >= ASK_GAP)
+                    && self.quiet_until.get(server_id).is_none_or(|t| now >= *t);
+                if !reads {
+                    return None;
+                }
+                Some((server_id.clone(), lookup_owner(state)?))
+            })
+            .collect();
+        for (server_id, _) in &due {
+            self.asked.insert(server_id.clone(), now);
+        }
+        for chunk in due.chunks(64) {
+            let _ = ws_cmd_tx.send(WsCommand::LockGet { locks: chunk.to_vec() });
+        }
+    }
+
     /// A server we just made or joined: read its chain now rather than on the next
     /// connection.
     pub(crate) fn watch(&mut self, server_id: &str, owner: &str, ws_cmd_tx: &WsCmdTx) {

@@ -27930,7 +27930,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // a card gets nothing unasked (4 s, 3 s), two waits for catch-up pages no event marks as
     // the last (5 s each), the silent-holder window of the stream test (4 s) and its queue
     // settle (0.3 s), and three 20 ms post staggers; offline settles poll (21.32 s).
-    const BUDGET_MS: u64 = 1_470_400;
+    // 2026-12-18 (x2-hs286): the spawn staggers and offline settles of the new hand-over,
+    // migration and route-book harness tests; the lock-chain window polls instead (8.0 s).
+    const BUDGET_MS: u64 = 1_478_400;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -88527,8 +88529,10 @@ async fn hs286_a_restoring_member_rejoins_the_server_room_at_start() {
     let Hs286Floor { relay, master: _m, d2: _d2, j, k, sid, k_tag, _tmp, .. } = w;
     let (k_dev, j_dev) = (k.device_id.clone(), j.device_id.clone());
     let k = restart_node_with(&relay, k, k_tag, k_tag, |_, _| {
+        // Members' own frames for the stopped K may be buffered too.
+        let before = relay.buffered_in(&k_dev, &sid);
         relay.send_direct_as(&sid, &j_dev, &k_dev, b"{\"hs286\":\"buffered\"}".to_vec());
-        assert_eq!(relay.buffered_in(&k_dev, &sid), 1, "precondition: the relay buffered the frame for the stopped K");
+        assert_eq!(relay.buffered_in(&k_dev, &sid), before + 1, "precondition: the relay buffered the frame for the stopped K");
     })
     .await;
     let k_master = k.master_id.clone();
@@ -88688,17 +88692,24 @@ async fn hs286_a_hidden_owner_device_answers_nothing() {
     use super::sync_handler::OwnListing::{HeldOut, Restoring};
     let _g = test_guard();
     let _quiet = Hs286Quiet::telling(&tag_kp(71).peer_id());
+    // K asks only once D2 is hidden: an ask D2 met on screen, between its settling and
+    // the switch, was rightly answered and failed this test. Quiet from the start: K's
+    // hold opens inside the floor, and an ask made then waits for the away D2 and
+    // reaches it on its return.
+    let quiet_k = Hs286Quiet::asks(&tag_kp(76).peer_id());
     let w = hs286_floor([71, 72, 73, 74, 75, 76], true).await;
     let (k, sid) = (&w.k, w.sid.clone());
-    // K asks only once D2 is hidden: an ask D2 met on screen, between its settling and
-    // the switch, was rightly answered and failed this test (2 of 10 PC runs).
-    let quiet_k = Hs286Quiet::asks(&k.master_id);
     hs286_settle(&w).await;
     w.relay.set_background(&w.d2, true);
     let asked_before = super::settled_out::asked(&k.master_id, &sid);
     drop(quiet_k);
     assert!(!wait_until(12, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "a backgrounded owner device answered K's ask");
     assert!(super::settled_out::asked(&k.master_id, &sid) > asked_before, "K sent no ask while D2 was hidden, so the silence proves nothing");
+    // Past the join hold's wait (`HOLD_WAIT`) the hold no longer stops D2: only its
+    // being off screen does.
+    let asked_late = super::settled_out::asked(&k.master_id, &sid);
+    assert!(!wait_until(14, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "a backgrounded owner device answered K's ask past the hold's wait");
+    assert!(super::settled_out::asked(&k.master_id, &sid) > asked_late, "K sent no ask past the hold's wait, so the silence proves nothing");
     assert_eq!(a16g_listing(k, &sid).await, Some(Restoring));
     w.relay.set_background(&w.d2, false);
     assert!(wait_until(60, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "the owner device back on screen never answered");
@@ -89916,6 +89927,257 @@ async fn w2files_a_channel_restricted_during_the_upload_sends_nothing_and_says_s
         }
     }
     drop((o, a, m, relay, global_tmp));
+}
+
+// x2-hs286
+
+/// x2-hs286: an Olm frame due for a friend's device no room shows (its socket just
+/// dropped) is neither encrypted nor lost: it waits, and goes out once the device is back.
+/// Before, it was encrypted, logged "peer unreachable" and dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn x2hs_an_olm_frame_with_no_room_waits_for_the_device_and_goes_on_its_return() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_tag, b_tag) = (161u8, 162u8);
+    let (a_master, b_master) = (tag_kp(a_tag).peer_id(), tag_kp(b_tag).peer_id());
+    let a = spawn_node_with_friends(&relay, a_tag, a_tag, &[&b_master]).await;
+    sleep_ms(1500).await;
+    let b = spawn_node_with_friends(&relay, b_tag, b_tag, &[&a_master]).await;
+    let (a_dev, b_dev) = (a.device_id.clone(), b.device_id.clone());
+    assert!(
+        wait_until(30, async || a.olm_session_id(&b_dev).await.is_some() && b.olm_session_id(&a_dev).await.is_some()).await,
+        "precondition: the friends hold a session",
+    );
+    relay.set_online(&b_dev, false);
+    let sees_b = async || a.debug_snapshot().await.is_some_and(|s| s.rooms.values().any(|peers| peers.contains(&b_dev)));
+    assert!(wait_until(15, async || !sees_b().await).await, "precondition: no room shows B to A");
+    relay.set_recording(&a_dev, true);
+    let op = w3c1_device_op("x2hs", &tag_kp(a_tag), &tag_kp(a_tag), crate::crdt::operations::CrdtPayload::ServerRenamed { new_name: "waits".into() }, 0);
+    let envelope = super::types::MessageEnvelope::Carried { msg: Box::new(crdt_broadcast("x2hs", &op)), at_ms: super::frame_auth::seal_stamp_ms() };
+    a.cmd_tx.send(NodeCommand::TestEnvelope { olm_device: Some(b_dev.clone()), mls_server: None, envelope: Box::new(envelope) }).await.unwrap();
+    let carried = || relay.recorded_frames(&a_dev).iter().any(|f| carried_crdt_op(f).is_some_and(|o| o.hlc == op.hlc && o.author == op.author));
+    // ABSENCE: a frame with a room goes on the loop's next turn.
+    sleep_ms(2000).await;
+    assert!(!carried(), "a frame went out with no room to B");
+    relay.set_online(&b_dev, true);
+    assert!(wait_until(30, async || carried()).await, "the frame that had no room never went once B was back");
+    drop((a, b, relay, global_tmp));
+}
+
+/// x2-hs286: the vault coordinator's migration of a shard it holds reaches the new
+/// holder and is stored. Placements name a MASTER: before, the shard went to that id
+/// (no device, no session) and, from our own master, never left at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn x2hs_a_migrated_vault_shard_lands_on_the_new_holder() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    // Devices are not their masters, as on every fresh install: placements name masters.
+    let tags: [(u8, u8); 6] = [(163, 183), (164, 184), (165, 185), (166, 186), (167, 187), (168, 188)];
+    let masters: Vec<String> = tags.iter().map(|(t, _)| tag_kp(*t).peer_id()).collect();
+    let mut nodes = Vec::new();
+    for (i, (tag, dev)) in tags.iter().enumerate() {
+        let friends: Vec<&str> = masters.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m.as_str()).collect();
+        nodes.push(spawn_node_with_friends(&relay, *tag, *dev, &friends).await);
+    }
+    assert!(nodes.iter().all(|n| n.device_id != n.master_id), "precondition: no device is its master");
+    let server_id = create_server_and_wait(&mut nodes[0], "Vault Moves").await;
+    for node in nodes.iter_mut().skip(1) {
+        node.cmd_tx
+            .send(NodeCommand::JoinServer {
+                server_id: server_id.clone(),
+                twitch_proof_json: None,
+                nsfw_confirmed: false,
+                owner_pin: None,
+                join_key: invite_key(&server_id),
+            })
+            .await
+            .unwrap();
+        let joined = wait_event(node, std::time::Duration::from_secs(30), |ev| {
+            matches!(ev, NetworkEvent::ServerJoined { server_id: sid, .. } if *sid == server_id)
+        })
+        .await;
+        assert!(joined, "precondition: {} joins the server", node.device_id);
+    }
+    let refs: Vec<&TestNode> = nodes.iter().collect();
+    expect_mls_group(&refs, &server_id, 60).await;
+    let pledged = async |node: &TestNode| {
+        node.live_server_state(&server_id).await.is_some_and(|s| s.members.len() == 6 && masters.iter().all(|m| s.get_storage_pledge(m) > 0))
+    };
+    for node in &nodes {
+        assert!(wait_until(30, async || pledged(node).await).await, "precondition: {} sees six pledged members", node.device_id);
+    }
+    // The coordinator under standing: the second online leaf holder.
+    let state = nodes[0].live_server_state(&server_id).await.expect("state");
+    let ranked = super::standing::rank_masters(&state, masters.iter().cloned());
+    let c = nodes.iter().position(|n| n.master_id == ranked[1]).expect("the coordinator is one of ours");
+    for (i, node) in nodes.iter().enumerate() {
+        if i != c {
+            let dev = node.device_id.clone();
+            assert!(
+                wait_until(30, async || nodes[c].olm_session_id(&dev).await.is_some()).await,
+                "precondition: the coordinator holds a session with {dev}",
+            );
+        }
+    }
+
+    // Content the coordinator placed wholly on itself before the server grew: one file
+    // in #general, one in a channel no member but the owner can read.
+    let store = vault_store_of(&nodes[c]);
+    let pledges: std::collections::HashMap<String, u64> = state.storage_pledges.iter().map(|(k, v)| (k.clone(), *v.read())).collect();
+    let members: Vec<String> = state.members.keys().cloned().collect();
+    let place = |plaintext: &[u8], channel: String| {
+        let sealed = crate::vault::pipeline::aes_encrypt(plaintext).expect("encrypt");
+        let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+        let shards = crate::vault::erasure::encode(&sealed.ciphertext, 3, 2, &cid).expect("split");
+        let tier = crate::vault::content_store::StorageTier::Standard;
+        for (si, shard) in shards.iter().enumerate() {
+            store.store_shard(&server_id, &cid, si as u16, 3, 2, sealed.ciphertext.len() as u64, tier, shard).expect("the coordinator holds every shard");
+        }
+        let manifest = crate::vault::pipeline::VaultManifest {
+            content_id: cid.clone(),
+            encryption_key: hex::encode(sealed.key),
+            nonce: hex::encode(sealed.nonce),
+            original_size: plaintext.len() as u64,
+            k: 3,
+            m: 2,
+            shard_count: 5,
+            file_name: "moves.txt".into(),
+            mime_type: "text/plain".into(),
+            storage_tier: "standard".into(),
+            created_at: 1,
+            creator_peer_id: nodes[c].master_id.clone(),
+            channel_id: channel,
+            message_id: String::new(),
+            shard_hashes: shards.iter().map(|s| crate::vault::content_store::content_id(s)).collect(),
+        };
+        let old: Vec<_> = (0..5u16)
+            .map(|si| crate::vault::placement::ShardPlacement {
+                shard_index: si,
+                target_peer: nodes[c].master_id.clone(),
+                shard_key: crate::vault::content_store::shard_key(&cid, si),
+            })
+            .collect();
+        store.save_manifest(&server_id, &manifest.channel_id, &manifest).expect("manifest");
+        store.save_placements(&server_id, &cid, &old).expect("placements");
+        let new = crate::vault::placement::compute_shard_placements(&cid, 5, &members, &pledges);
+        let moves: Vec<(u16, String)> = new.iter().filter(|p| p.target_peer != nodes[c].master_id).map(|p| (p.shard_index, p.target_peer.clone())).collect();
+        (cid, moves)
+    };
+    let (cid, moves) = place(b"a file placed while the server was small", general_channel_of(&server_id));
+    let (unread, unread_moves) = place(b"a file of a channel members cannot read", "x2hs-unreadable".into());
+    let unread_moves: Vec<(u16, String)> = unread_moves.into_iter().filter(|(_, m)| *m != nodes[0].master_id).collect();
+    assert!(!moves.is_empty() && !unread_moves.is_empty(), "precondition: six members take shards off the coordinator");
+
+    // A presence change in the server room is what starts a rebalance.
+    let bounce = nodes.iter().position(|n| n.master_id != nodes[c].master_id && moves.iter().all(|(_, m)| *m != n.master_id)).unwrap_or((c + 1) % 6);
+    let bounce_dev = nodes[bounce].device_id.clone();
+    relay.set_online(&bounce_dev, false);
+    sleep_ms(1500).await;
+    relay.set_online(&bounce_dev, true);
+    for (si, master) in &moves {
+        let holder = nodes.iter().find(|n| n.master_id == *master).expect("a member");
+        let key = crate::vault::content_store::shard_key(&cid, *si);
+        assert!(
+            wait_until(60, async || vault_store_of(holder).has_shard(&key).unwrap_or(false)).await,
+            "shard {si} never landed on its new holder {master}",
+        );
+    }
+    // ABSENCE: the same rebalance pass judged the other file; its shards go nowhere the
+    // serve gate refuses.
+    sleep_ms(3000).await;
+    for (si, master) in &unread_moves {
+        let holder = nodes.iter().find(|n| n.master_id == *master).expect("a member");
+        let key = crate::vault::content_store::shard_key(&unread, *si);
+        assert!(!vault_store_of(holder).has_shard(&key).unwrap_or(true), "shard {si} of a file {master} may not read was migrated to it");
+    }
+    drop((nodes, relay, global_tmp));
+}
+
+/// x2-hs286: a higher device of the owner that took a joiner's KeyPackage, then finds a
+/// lower sibling seated and online, hands the package to it: the joiner already has its
+/// "commit" answer, and the package never reached the sibling (here held by the relay;
+/// in the field it came before the sibling held the group). Before, it was dropped and
+/// the joiner never got a leaf.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn x2hs_a_deferring_owner_device_hands_the_joiners_key_package_to_its_sibling() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (m_tag, r_tag, j_tag) = (171u8, 174u8, 175u8);
+    // D1 creates the server; D2, the LOWER device id, commits for the identity.
+    let (d1_tag, d2_tag) = if tag_kp(172).peer_id() > tag_kp(173).peer_id() { (172u8, 173u8) } else { (173, 172) };
+    let master = tag_kp(m_tag);
+    let m_id = master.peer_id();
+    let (d1_id, d2_id) = (tag_kp(d1_tag).peer_id(), tag_kp(d2_tag).peer_id());
+    let j_master = tag_kp(j_tag).peer_id();
+    super::resolver::seed_self(&m_id, &[d1_id.clone(), d2_id.clone()]);
+    let mut roster = crate::identity::roster::Roster::genesis(&master, &tag_kp(r_tag), &tag_kp(d1_tag), super::roster_book::now_ms());
+    roster.add_vouch(crate::identity::roster::sign_vouch(&tag_kp(d1_tag), &m_id, &roster.base(), &d2_id));
+    roster.add_consent(crate::identity::roster::sign_consent(&tag_kp(d2_tag), &m_id));
+    let mut d1 = spawn_node_seeded(&relay, m_tag, d1_tag, &[&j_master], Some(roster.clone())).await;
+    let d2 = spawn_node_seeded(&relay, m_tag, d2_tag, &[&j_master], Some(roster)).await;
+    let j = spawn_node_with_friends(&relay, j_tag, j_tag, &[&m_id]).await;
+    expect_siblings_ready(&relay, &d1, &d2, 15).await;
+    expect_dm_pair_ready(&relay, &d1, &j, 15).await;
+    expect_dm_pair_ready(&relay, &d2, &j, 15).await;
+    let sid = create_server_and_wait(&mut d1, "Hand over").await;
+    expect_mls_group(&[&d1, &d2], &sid, 30).await;
+
+    relay.hold_direct(&j.device_id, &d2_id);
+    j.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+        .await
+        .unwrap();
+    expect_mls_leaf(&j, &sid, &d2_id, 30).await;
+    expect_mls_leaf(&d1, &sid, &j.device_id, 15).await;
+    relay.release_held(&j.device_id, &d2_id);
+    drop((d1, d2, j, relay, global_tmp));
+}
+
+/// x2-hs286: a member a restore leaves in question reads the server's join-lock chain
+/// on its own every few seconds while it asks, with no lock move or presence change to
+/// prompt it: a lock move is how it hears of the settling. Reads only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn x2hs_a_member_in_question_reads_the_lock_chain_while_it_asks() {
+    let _g = test_guard();
+    let m_tag = 191u8;
+    let _q1 = Hs286Quiet::telling(&tag_kp(m_tag).peer_id());
+    let _q2 = Hs286Quiet::answers(&tag_kp(m_tag).peer_id());
+    let w = hs286_floor([m_tag, 192, 193, 194, 195, 196], true).await;
+    // The door never hides K, so no door news prompts a read (a hidden member already
+    // reads on its own; one the relay still counts as a prover, as through a lock move's
+    // grace, read nothing before).
+    w.relay.keep_in_view(&w.k.device_id, &w.sid);
+    hs286_settle(&w).await;
+    let (k, sid) = (&w.k, w.sid.clone());
+    let d2_dev = w.d2.device_id.clone();
+    let asks = async || k.carried_to(&d2_dev).await.iter().filter(|m| matches!(m, super::types::HavenMessage::SettledAsk { .. })).count();
+    assert!(wait_until(30, async || asks().await >= 1).await, "precondition: K asks");
+    // A window with no lock move (the settling's own moves come first).
+    let mut quiet_window = None;
+    for _ in 0..4 {
+        let tip = relay_tip(&w.relay, &sid).n;
+        w.relay.hold_lock_reads(&k.device_id);
+        // K reads on its own about every 10 s: two reads inside 30 s, or the window fails.
+        wait_until(30, async || w.relay.held_lock_reads(&k.device_id) >= 2).await;
+        let reads = w.relay.held_lock_reads(&k.device_id);
+        w.relay.release_lock_reads(&k.device_id);
+        if relay_tip(&w.relay, &sid).n == tip {
+            quiet_window = Some(reads);
+            break;
+        }
+    }
+    let reads = quiet_window.expect("precondition: a 30 s window with no lock move");
+    assert!(reads >= 2, "K read the chain {reads} time(s) in 30 s while it asked");
 }
 
 // x2-wakes

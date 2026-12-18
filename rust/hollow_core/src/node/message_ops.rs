@@ -644,6 +644,7 @@ async fn send_dm_online_recipient(
         let overflow = q.len() - RETRY_QUEUE_CAP;
         q.drain(0..overflow);
     }
+    super::olm_lane::bound_queue(pending_messages, device_peer);
 }
 
 /// Session exists but the recipient device is offline: encrypt and send to the DM
@@ -697,13 +698,19 @@ fn queue_pending_envelope(
         .entry(device_peer.to_string())
         .or_default()
         .push(envelope_json.to_string());
+    super::olm_lane::bound_queue(pending_messages, device_peer);
 }
 
-/// What waits in the resend queue for `device`, taken out of it. A blocked identity's
+/// What waits in the resend queue for `device`, taken out of it, after the frames that
+/// were due earlier with no room to it (`olm_lane::take_held`). A blocked identity's
 /// copies are dropped instead: nothing written before a block reaches it after, even
 /// when its device shows up before the node hears of the block.
 pub(crate) fn take_queued(pending_messages: &mut HashMap<String, Vec<String>>, device: &str) -> Option<Vec<String>> {
-    let queued = pending_messages.remove(device)?;
+    let mut queued = super::olm_lane::take_held(device);
+    queued.extend(pending_messages.remove(device).unwrap_or_default());
+    if queued.is_empty() {
+        return None;
+    }
     if super::blocklist::is_blocked(device) {
         hollow_log!("[HOLLOW-FRIENDS] Dropped {} queued message(s) for blocked {device}", queued.len());
         return None;
@@ -5731,5 +5738,16 @@ mod hs286_tests {
             );
         })
         .await;
+    }
+
+    /// x2-hs286: a device's resend queue stays bounded whichever path fills it.
+    #[test]
+    fn queued_envelopes_are_capped_per_device() {
+        let mut pending = HashMap::new();
+        for i in 0..super::super::olm_lane::QUEUE_CAP + 5 {
+            queue_pending_envelope(&mut pending, "d", &format!("e{i}"));
+        }
+        assert_eq!(pending["d"].len(), super::super::olm_lane::QUEUE_CAP);
+        assert_eq!(pending["d"][0], "e5", "the oldest went first");
     }
 }

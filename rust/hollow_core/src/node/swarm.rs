@@ -1433,6 +1433,9 @@ async fn run_event_loop(
     let mut rebalance_debounce = tokio::time::interval(Duration::from_secs(10));
     rebalance_debounce.tick().await; // consume immediate first tick
     let mut rebalance_pending: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Shards this run already sent to a new holder (content id, index, its master), so a
+    // rebalance on every presence change does not send them again.
+    let mut shards_migrated: std::collections::HashSet<(String, u16, String)> = std::collections::HashSet::new();
 
     // Stream transfer progress poll timer (500ms) — emits FileProgress events
     // to Dart based on bytes received by the FileStreamCodec.
@@ -6319,6 +6322,7 @@ async fn run_event_loop(
                         .collect(),
                 );
                 let due_ops = lock_keeper.tick(&server_states, keys, &ws_room_peers, &ws_cmd_tx, &leaves);
+                lock_keeper.read_in_question(&server_states, crdt_resync.settled.asking(), &local_peer_str, &ws_cmd_tx);
                 for (server_id, payload) in due_ops {
                     sync_handler::author_join_lock_op(
                         &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
@@ -6498,12 +6502,23 @@ async fn run_event_loop(
                         let (server_id, channel_id) = crate::crypto::split_group_key(&group_key);
                         let Some(state) = server_states.get(&server_id) else { continue };
                         let re_added: Vec<String> = queued_adds.iter().map(|(p, _)| p.clone()).collect();
-                        if !super::conference::is_conference_sid(&server_id)
-                            && !crate::node::crypto_handler::we_commit_for_our_identity(
+                        let lower = (!super::conference::is_conference_sid(&server_id))
+                            .then(|| crate::node::crypto_handler::lower_committing_sibling(
                                 mls_mgr, &group_key, &local_peer_str, &device_peer_id, &ws_room_peers, &re_added,
-                            )
-                        {
+                            ))
+                            .flatten();
+                        if let Some(lower) = lower {
                             hollow_log!("[HOLLOW-MLS] Leaving {group_key}'s commit to a lower device of ours");
+                            // The adds we took (and may have answered "commit" to) go to it: the
+                            // KeyPackage may have reached it before it held the group, and the
+                            // joiner waits on the answer it already has.
+                            for (peer_id, kp_bytes) in &queued_adds {
+                                let key_package = base64::engine::general_purpose::STANDARD.encode(kp_bytes);
+                                let msg = HavenMessage::MlsKeyPackageForward { server_id: server_id.clone(), key_package, channel_id: channel_id.clone() };
+                                if crate::node::crypto_handler::carry_key_package(&ws_cmd_tx, &ws_room_peers, &lower, &msg) {
+                                    hollow_log!("[HOLLOW-MLS] Handed {peer_id}'s KeyPackage for {group_key} to {lower}, which commits for us");
+                                }
+                            }
                             continue;
                         }
                         let rules = super::mls_authority::GroupRules::Server {
@@ -7508,24 +7523,36 @@ async fn run_event_loop(
                                     &manifest.content_id, old_placements, &new_placements,
                                 );
                                 for migration in &migrations {
-                                    if !online_peers.contains(&migration.from_peer) { continue; }
-                                    // Migrate shards we hold locally to new targets.
-                                    if migration.from_peer == local_peer_str {
-                                        if let Ok(shard_data) = cs.read_shard_unchecked(server_id, &migration.shard_key) {
-                                            let data_b64 = base64::engine::general_purpose::STANDARD.encode(&shard_data);
-                                            let envelope = MessageEnvelope::ShardMigrate {
-                                                sid: server_id.clone(),
-                                                cid: manifest.content_id.clone(),
-                                                si: migration.shard_index,
-                                                sk: migration.shard_key.clone(),
-                                                data: data_b64,
-                                                target: None,
-                                            };
-                                            let env_json = serde_json::to_string(&envelope).unwrap_or_default();
-                                            send_encrypted_message(&mut olm, &crypto_store, &migration.to_peer, &env_json, &event_tx, &ws_cmd_tx, &ws_room_peers).await;
-                                            total_requested += 1;
-                                            hollow_log!("[HOLLOW-VAULT] Migrating shard {} of {} from local → {}", migration.shard_index, manifest.content_id, migration.to_peer);
+                                    // Only shards we hold move from here. Placements name a MASTER:
+                                    // ours is never in `online_peers`, and the shard goes to ONE
+                                    // online device of the new holder.
+                                    if migration.from_peer != local_peer_str { continue; }
+                                    let sent = (manifest.content_id.clone(), migration.shard_index, migration.to_peer.clone());
+                                    if shards_migrated.contains(&sent) { continue; }
+                                    let Some(dev) = crate::node::crypto_handler::preferred_online_device(&ws_room_peers, &migration.to_peer) else { continue };
+                                    if let Some(reason) = vault_ops::shard_serve_refused(&server_states, &cs, &dev, server_id, &manifest.content_id) {
+                                        hollow_log!("[HOLLOW-VAULT] Shard {} of {} not migrated to {dev}: {reason}", migration.shard_index, manifest.content_id);
+                                        continue;
+                                    }
+                                    if let Ok(shard_data) = cs.read_shard_unchecked(server_id, &migration.shard_key) {
+                                        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&shard_data);
+                                        let envelope = MessageEnvelope::ShardMigrate {
+                                            sid: server_id.clone(),
+                                            cid: manifest.content_id.clone(),
+                                            si: migration.shard_index,
+                                            sk: migration.shard_key.clone(),
+                                            data: data_b64,
+                                            target: None,
+                                        };
+                                        let env_json = serde_json::to_string(&envelope).unwrap_or_default();
+                                        if send_encrypted_message(&mut olm, &crypto_store, &dev, &env_json, &event_tx, &ws_cmd_tx, &ws_room_peers).await {
+                                            if shards_migrated.len() >= 4096 {
+                                                shards_migrated.clear();
+                                            }
+                                            shards_migrated.insert(sent);
                                         }
+                                        total_requested += 1;
+                                        hollow_log!("[HOLLOW-VAULT] Migrating shard {} of {} from local → {} (device {dev})", migration.shard_index, manifest.content_id, migration.to_peer);
                                     }
                                 }
                             }
@@ -11205,6 +11232,13 @@ async fn handle_incoming_request_inner(
                                 peer_str, master_peer_str,
                                 ws_cmd_tx, ws_room_peers, db_path, db_passphrase,
                             )).await;
+                            // What waited for a confirmed session (a return drains only then)
+                            // goes now, not at the peer's next return.
+                            resend_on_new_session(
+                                olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers, pending_messages, frame_budget,
+                                master_peer_str, peer_str,
+                            )
+                            .await;
                         }
                         opened.plaintext
                     }

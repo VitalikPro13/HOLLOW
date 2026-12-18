@@ -2098,15 +2098,33 @@ pub(crate) fn we_commit_for_our_identity(
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
     skip: &[String],
 ) -> bool {
-    !mls.group_leaves(group_key).iter().any(|leaf| {
-        let id = leaf.id();
-        id < local_device
-            && leaf.bound().is_none_or(|b| b.master == local_master)
-            && !skip.iter().any(|s| s == id)
-            && super::resolver::is_device_of(id, local_master)
-            && !super::resolver::is_revoked(id)
-            && ws_room_peers.values().any(|peers| peers.contains(id))
-    })
+    lower_committing_sibling(mls, group_key, local_master, local_device, ws_room_peers, skip).is_none()
+}
+
+/// The device of ours that commits in `group_key` in our place (see
+/// [`we_commit_for_our_identity`]): the lowest such one, so what we were sent to commit
+/// can be handed to it.
+pub(crate) fn lower_committing_sibling(
+    mls: &MlsManager,
+    group_key: &str,
+    local_master: &str,
+    local_device: &str,
+    ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
+    skip: &[String],
+) -> Option<String> {
+    mls.group_leaves(group_key)
+        .iter()
+        .map(|leaf| (leaf.id(), leaf))
+        .filter(|(id, leaf)| {
+            *id < local_device
+                && leaf.bound().is_none_or(|b| b.master == local_master)
+                && !skip.iter().any(|s| s == id)
+                && super::resolver::is_device_of(id, local_master)
+                && !super::resolver::is_revoked(id)
+                && ws_room_peers.values().any(|peers| peers.contains(*id))
+        })
+        .map(|(id, _)| id.to_string())
+        .min()
 }
 
 /// Whether we commit a newcomer's add or a revoked device's removal in a server group:
@@ -3452,8 +3470,12 @@ pub(crate) fn send_mls_broadcast_topic(
     Ok((data, saved))
 }
 
-/// Encrypt and send a message to a peer via WS relay.
-/// Returns `true` on success, `false` if encryption failed.
+/// Encrypt and send a message to a peer via WS relay: into the room its parked carry
+/// pinned while we are still in it, else a room that reaches the device. Returns `true`
+/// once the frame is handed to the relay sender; `false` when encryption failed or no
+/// room reaches the device, in which case a frame to a device we hold a session with
+/// that still means something late (not live-only, not an answer the device asks
+/// again for) waits, unencrypted, for its next queue drain (`olm_lane::hold_unrouted`).
 pub(crate) async fn send_encrypted_message(
     olm: &mut OlmManager,
     crypto_store: &CryptoStore,
@@ -3463,6 +3485,22 @@ pub(crate) async fn send_encrypted_message(
     ws_cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::ws_client::WsCommand>,
     ws_room_peers: &HashMap<String, std::collections::HashSet<String>>,
 ) -> bool {
+    // Routed before encrypting: a frame with nowhere to go spends no message key. A pin
+    // to a room we have left is dropped: the relay refuses a sender outside the room.
+    let route = super::olm_lane::take_pin(peer_id_str, text)
+        .filter(|(room, _)| ws_room_peers.contains_key(room))
+        .or_else(|| send_room_for_peer(ws_room_peers, peer_id_str).map(|room| (room, false)));
+    if route.is_none() && olm.has_session(peer_id_str) {
+        let envelope = serde_json::from_str::<MessageEnvelope>(text).ok();
+        let keeps = envelope.is_some_and(|env| !env.live_only() && !env.answers_an_ask())
+            && !super::resolver::is_bare_master(peer_id_str);
+        if keeps && super::olm_lane::hold_unrouted(peer_id_str, text) {
+            hollow_log!("[HOLLOW-CRYPTO] No room to {peer_id_str} yet: its frame waits for the next drain");
+        } else {
+            hollow_log!("[HOLLOW-CRYPTO] No room to {peer_id_str}: a frame not sent (live-only, an answer, or nowhere to keep it)");
+        }
+        return false;
+    }
     match super::olm_lane::encrypt_in_turn(olm, peer_id_str, text.as_bytes()) {
         Ok((msg_type, ciphertext)) => {
             if msg_type == 0 {
@@ -3470,14 +3508,12 @@ pub(crate) async fn send_encrypted_message(
             }
 
             let frame = olm_frame(olm, crypto_store, peer_id_str, msg_type, &ciphertext, text);
-
-            if let Some(room) = send_room_for_peer(ws_room_peers, peer_id_str) {
-                let _ = ws_cmd_tx.send(frame.direct(room));
-                true
-            } else {
+            let Some((room, quiet)) = route else {
                 hollow_log!("[HOLLOW-CRYPTO] Encrypted message for {peer_id_str} but peer unreachable — not delivered");
-                false
-            }
+                return false;
+            };
+            let _ = ws_cmd_tx.send(frame.direct_as(room, quiet));
+            true
         }
         Err(e) => {
             let _ = event_tx
@@ -9779,5 +9815,67 @@ mod s300_sig_tests {
         let pk_bytes = { use base64::Engine as _; base64::engine::general_purpose::STANDARD.decode(&pk).unwrap() };
         let sig_bytes = { use base64::Engine as _; base64::engine::general_purpose::STANDARD.decode(&sig).unwrap() };
         assert!(crate::identity::native_identity::NativeKeypair::verify_peer_signature(&pk_bytes, &sig_bytes, payload.as_bytes()).unwrap());
+    }
+}
+
+/// x2-hs286: whom a deferring device of ours hands what it was sent to commit.
+#[cfg(test)]
+mod lower_sibling {
+    use super::*;
+    use crate::crypto::mls_manager_test_keys::{bound, keypair, seat};
+
+    /// Our committing sibling is the LOWEST of our devices below us that holds a leaf bound
+    /// to our master (or none), is online, not revoked and not skipped; a lower leaf bound
+    /// to another master never stands in for us, whatever the resolver says.
+    #[test]
+    fn the_lowest_online_unrevoked_sibling_commits_for_us() {
+        let _l = super::super::resolver::test_lock();
+        let ours = keypair(70).peer_id();
+        let mut tags: Vec<u8> = vec![71, 72, 73, 74];
+        tags.sort_by_key(|t| keypair(*t).peer_id());
+        let [low, mid, foreign, top] = [tags[0], tags[1], tags[2], tags[3]];
+        let (mut me, me_id) = bound(70, top);
+        let group = "srv";
+        me.create_group(group).unwrap();
+        let mut ids = Vec::new();
+        for (master, tag) in [(70, low), (70, mid), (80, foreign)] {
+            let (member, id) = bound(master, tag);
+            seat(&mut me, group, &member, &id);
+            ids.push(id);
+        }
+        let [low_id, mid_id, foreign_id] = [ids[0].clone(), ids[1].clone(), ids[2].clone()];
+        for id in [&low_id, &mid_id, &me_id] {
+            super::super::resolver::update(id, &ours);
+        }
+        // Claimed ours by the resolver, but its leaf names the other master.
+        super::super::resolver::update(&foreign_id, &ours);
+        let online = |set: &[&String]| -> HashMap<String, std::collections::HashSet<String>> {
+            HashMap::from([("srv".to_string(), set.iter().map(|s| s.to_string()).collect())])
+        };
+        let pick = |peers: &HashMap<String, std::collections::HashSet<String>>, skip: &[String]| {
+            lower_committing_sibling(&me, group, &ours, &me_id, peers, skip)
+        };
+        let all = online(&[&low_id, &mid_id, &foreign_id]);
+        let picked = [
+            pick(&all, &[]),
+            pick(&all, std::slice::from_ref(&low_id)),
+            pick(&online(&[&mid_id, &foreign_id]), &[]),
+            pick(&online(&[&foreign_id]), &[]),
+        ];
+        let defers = !we_commit_for_our_identity(&me, group, &ours, &me_id, &all, &[]);
+        super::super::resolver::mark_revoked(std::slice::from_ref(&low_id));
+        // A link that comes back keeps a revoked device out on its own mark.
+        super::super::resolver::update(&low_id, &ours);
+        let revoked = pick(&all, &[]);
+        for id in [&low_id, &mid_id, &foreign_id, &me_id] {
+            super::super::resolver::forget_for_test(id);
+        }
+        super::super::resolver::unmark_revoked(std::slice::from_ref(&low_id));
+        assert_eq!(picked[0].as_deref(), Some(low_id.as_str()), "the lowest online sibling");
+        assert_eq!(picked[1].as_deref(), Some(mid_id.as_str()), "a skipped (re-added) sibling stands aside");
+        assert_eq!(picked[2].as_deref(), Some(mid_id.as_str()), "an offline sibling stands aside");
+        assert_eq!(picked[3], None, "another master's lower leaf never commits for us");
+        assert_eq!(revoked.as_deref(), Some(mid_id.as_str()), "a revoked sibling stands aside");
+        assert!(defers, "we commit nothing while a sibling does");
     }
 }

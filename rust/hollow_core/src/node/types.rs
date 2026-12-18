@@ -5157,6 +5157,23 @@ impl MessageEnvelope {
         }
     }
 
+    /// An answer to the receiver's own ask (a sync page, a shard, a file header, a sync
+    /// reply): one that cannot go now is never kept for later, since the asker asks
+    /// again on its return and a page can be megabytes.
+    pub(crate) fn answers_an_ask(&self) -> bool {
+        match self {
+            Self::Carried { msg, .. } => {
+                matches!(**msg, HavenMessage::SyncResponse { .. } | HavenMessage::ServerStateSnapshot { .. })
+            }
+            Self::ChannelSyncBatch { .. }
+            | Self::DmSyncBatch { .. }
+            | Self::DmSiblingSyncBatch { .. }
+            | Self::ShardResponse { .. }
+            | Self::FileHeader { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Message content, which a restricted channel carries only in its own subgroup.
     /// Presence, typing, voice and vault traffic ride the server-wide group by design.
     pub(crate) fn is_channel_content(&self) -> bool {

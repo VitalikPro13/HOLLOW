@@ -496,6 +496,7 @@ pub(crate) fn requeue(pending_messages: &mut HashMap<String, Vec<String>>, devic
     }
     items.extend(pending_messages.remove(device).unwrap_or_default());
     pending_messages.insert(device.to_string(), items);
+    super::olm_lane::bound_queue(pending_messages, device);
 }
 
 /// Send what the budget allows now. A device we can no longer reach (it left, or our
@@ -548,9 +549,15 @@ async fn pump_inner(
             continue;
         }
         let rest = budget.take_back(&device, room.is_some());
+        let session = olm.has_session(&device);
         let (mut back, mut lost) = (Vec::new(), 0usize);
         for item in items.into_iter().chain(rest) {
             match item {
+                // A carry pinned to a room still goes there: a device the relay hides
+                // from us is reached no other way.
+                Paced::Kept(text) if session && super::olm_lane::has_pin(&device, &text) => {
+                    super::crypto_handler::send_encrypted_message(olm, crypto_store, &device, &text, event_tx, ws_cmd_tx, ws_room_peers).await;
+                }
                 Paced::Kept(text) => back.push(text),
                 Paced::Plain(data) if room.is_some() => send_plain(ws_cmd_tx, room.as_deref(), &device, data),
                 Paced::Answer(_) | Paced::Plain(_) => lost += 1,
@@ -1024,5 +1031,53 @@ mod tests {
         b.pace("d", Paced::Plain(b"plain".to_vec()), t0);
         let left: Vec<String> = b.entries_mut().map(|e| e.clone()).collect();
         assert_eq!(left, vec![dm("m1")]);
+    }
+
+    /// x2-hs286: a kept envelope whose parked carry pinned a room goes there though no
+    /// room shows the device (a peer the relay hides from us); one with no pin waits.
+    #[tokio::test]
+    async fn a_pinned_envelope_goes_to_its_room_when_no_room_shows_the_device() {
+        super::super::olm_lane::with_carry_book(async {
+            let tmp = crate::test_tmp::tempdir().unwrap();
+            let path = tmp.path().join("budget.db").to_string_lossy().into_owned();
+            let crypto_store = crate::crypto::CryptoStore::open(path, "ab".repeat(32)).unwrap();
+            let (mut olm, mut d) = (crate::crypto::OlmManager::new(), crate::crypto::OlmManager::new());
+            let key = d.generate_one_time_key();
+            olm.create_outbound_session("d", &d.identity_key_base64(), &key).unwrap();
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+            let (ws_cmd_tx, mut ws_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            super::super::olm_lane::pin_parked("d", "ask 0", "srv", false);
+            let t0 = Instant::now();
+            let mut b = FrameBudget::default();
+            b.pace("d", ask(0), t0);
+            b.pace("d", ask(1), t0);
+            let mut pending = HashMap::new();
+            // We are in the server room; the relay shows us no one there.
+            let in_srv = HashMap::from([("srv".to_string(), Default::default())]);
+            pump(&mut b, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &in_srv, &mut pending).await;
+            let mut rooms = Vec::new();
+            while let Ok(cmd) = ws_cmd_rx.try_recv() {
+                let cmd = match cmd {
+                    super::super::ws_client::WsCommand::AfterSave { frame, .. } => *frame,
+                    other => other,
+                };
+                if let super::super::ws_client::WsCommand::SendDirect { room_code, .. } = cmd {
+                    rooms.push(room_code);
+                }
+            }
+            assert_eq!(rooms, vec!["srv".to_string()], "the pinned envelope went to its room");
+            assert_eq!(pending["d"], vec!["ask 1".to_string()], "the unpinned one waits for the device's return");
+        })
+        .await;
+    }
+
+    /// x2-hs286: what the pump puts back stays within the device's queue cap.
+    #[test]
+    fn a_requeue_keeps_the_queue_bounded() {
+        let cap = super::super::olm_lane::QUEUE_CAP;
+        let mut pending = HashMap::from([("d".to_string(), vec!["old".to_string()])]);
+        requeue(&mut pending, "d", (0..cap).map(|i| format!("back {i}")).collect());
+        assert_eq!(pending["d"].len(), cap);
+        assert_eq!(pending["d"].last().map(String::as_str), Some("old"), "the oldest of the put-back frames went");
     }
 }
