@@ -583,6 +583,7 @@ pub(crate) fn label_carried_frame(frame: &[u8], plaintext: &str) {
     note_sealed_channel_batch(frame, plaintext);
     t1_history::note_sealed_page(frame, plaintext);
     t14_deny::note_olm(frame, plaintext);
+    note_dm_batch_frame(frame, plaintext);
     let Ok(super::types::MessageEnvelope::Carried { msg, .. }) = serde_json::from_str(plaintext) else { return };
     if let super::types::HavenMessage::CrdtOpBroadcast { op_json, .. } = msg.as_ref()
         && let Ok(super::types::HavenMessage::Encrypted { body, .. }) = serde_json::from_slice(super::frame_auth::unchecked_body(frame))
@@ -614,7 +615,31 @@ fn carried_message(body: &[u8]) -> Option<super::types::HavenMessage> {
 }
 
 fn frame_label(body: &[u8]) -> Option<String> {
+    if let Ok(super::types::HavenMessage::Encrypted { body: ct, .. }) = serde_json::from_slice(body)
+        && DM_BATCH_FRAMES.lock().unwrap_or_else(|p| p.into_inner()).contains(&ct)
+    {
+        return Some(DM_BATCH_LABEL.to_string());
+    }
     carried_message(body).map(|m| m.wire_kind())
+}
+
+/// The label an Olm frame carrying a newest-first DM page (a friend's or a sibling's)
+/// holds and releases by; a catch-up or compare page keeps its plain kind.
+pub(crate) const DM_BATCH_LABEL: &str = "dm_history_page";
+
+/// Ciphertexts of the Olm frames that carry a newest-first DM page (test only).
+static DM_BATCH_FRAMES: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+fn note_dm_batch_frame(frame: &[u8], plaintext: &str) {
+    if !plaintext.contains("\"dm_sync\"") && !plaintext.contains("\"dm_sib_sync\"") {
+        return;
+    }
+    if let Ok(super::types::MessageEnvelope::DmSyncBatch { newest_first: true, .. } | super::types::MessageEnvelope::DmSiblingSyncBatch { newest_first: true, .. }) =
+        serde_json::from_str(plaintext)
+        && let Ok(super::types::HavenMessage::Encrypted { body, .. }) = serde_json::from_slice(super::frame_auth::unchecked_body(frame))
+    {
+        DM_BATCH_FRAMES.lock().unwrap_or_else(|p| p.into_inner()).insert(body);
+    }
 }
 
 /// The message a recorded frame holds: its plaintext body, or the KeyPackage message a
@@ -69746,6 +69771,9 @@ async fn a15_kick_a_kick_ends_no_join_a_sibling_announced() {
         &sid, &o.master_id, crate::crdt::operations::CrdtPayload::MemberRemoved { peer_id: m_master.clone(), seen: None },
         0, Some(&o.master_kp),
     );
+    // The owner carries the kick to C only once it counts C in the server's room: an Olm
+    // frame for a device in no room we share is never sent.
+    assert!(wait_until(15, async || o.sees_in_room(&sid, &c.device_id).await).await, "precondition: the owner sees C in the server's room");
     send_as(&relay, &sid, &o, &c, sync_response(&sid, std::slice::from_ref(&kick))).await;
     assert!(wait_until(15, async || g13_dropped(&c, &sid).await).await, "precondition: C hears the kick and drops the server");
     assert!(wait_until(10, async || t14_book_holds(&c, "left", &sid)).await, "precondition: C notes the kick");
@@ -78500,7 +78528,17 @@ async fn pr_f5_members_admit_again_once_the_owner_is_back() {
 
     pr_f5_choose_pick(&f, &sid, 90).await;
     let both = [j_master.as_str(), k_master.as_str()];
-    assert!(wait_until(40, async || pr_f5_settled(&j, &sid, &both).await && pr_f5_settled(&k, &sid, &both).await).await, "the settling never reached J and K");
+    if !wait_until(40, async || pr_f5_settled(&j, &sid, &both).await && pr_f5_settled(&k, &sid, &both).await).await {
+        let mut lines = Vec::new();
+        for (who, n) in [("J", &j), ("K", &k), ("F", &f)] {
+            let st = n.live_server_state(&sid).await;
+            lines.push(format!(
+                "{who}: {:?}",
+                st.map(|s| (s.is_member(&j_master), s.is_member(&k_master), s.in_recovery(), s.base.as_ref().map(|b| (b.hash_hex()[..8].to_string(), b.state.cp_settles.is_some())), s.op_log.len(), s.stored.len()))
+            ));
+        }
+        panic!("the settling never reached J and K (member J, member K, recovery, base, log, stored): {lines:?}");
+    }
     let new_key = pr_f5_key(&f, &sid).await.expect("F's key");
     assert!(wait_until(20, async || pr_f5_key(&j, &sid).await.as_deref() == Some(new_key.as_str())).await, "J never took F's key");
     let mut p = spawn_node_with_friends(&relay, p_tag, p_tag, &[]).await;
@@ -81244,7 +81282,17 @@ async fn sec234b_a_kept_member_and_its_newcomer_get_the_key_during_the_hold() {
         .await
         .unwrap();
     let n_in = async || j.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id)) && n.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id));
-    assert!(wait_until(60, n_in).await, "the newcomer never joined by J's link during the hold: {:?}", j.live_server_state(sid).await.map(|h| sec234b_hold_line(&h, &w)));
+    if !wait_until(60, n_in).await {
+        let chain: Vec<(u64, Option<(String, String)>)> = w.relay.lock_chain(sid, "").iter().map(|l| (l.n, super::join_lock::link_device(sid, l))).collect();
+        let j_chain: Vec<u64> = j.live_server_state(sid).await.map(|s| s.join_lock.chain().iter().map(|l| l.n).collect()).unwrap_or_default();
+        panic!(
+            "the newcomer never joined by J's link during the hold: {:?} relay={chain:?} j_chain={j_chain:?} d1={} d2={} f={} n_pending={:?} n_state={:?}",
+            j.live_server_state(sid).await.map(|h| sec234b_hold_line(&h, &w)),
+            w.d1.device_id, w.d2.device_id, f.device_id,
+            n.store().load_pending_joins().unwrap_or_default().into_iter().map(|r| (r.state, r.reason)).collect::<Vec<_>>(),
+            n.live_server_state(sid).await.map(|s| (s.is_member(&n.master_id), s.is_member(&j.master_id))),
+        );
+    }
     assert!(j.live_server_state(sid).await.is_some_and(|s| s.in_recovery() && s.takes_secrets(&n.master_id)), "precondition: still the hold, the newcomer counted");
     assert!(wait_until(30, async || live_join_key(&n, sid).await.as_deref() == Some(key.as_str())).await, "the newcomer never got the hold's key");
     f5sl_choose(&w, &f).await;
@@ -90204,4 +90252,306 @@ async fn x2r_a_pending_requester_that_writes_is_still_answered() {
         friend_row(&a, &b_master),
     );
     drop((a, b, relay, global_tmp));
+}
+
+// x2-flaky
+
+/// A linked device whose only copy of a row came from a holder that missed the row's
+/// card (here the friend, cut off from the sender after the row) still gets the card
+/// from its sibling: a backfill that took rows from one holder compares them with the
+/// other holders it asked. The friend's newest page lands after the sibling's and
+/// reaches down to the start, so no fill asks the sibling for the stretch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn x2_a_backfill_from_a_stale_holder_still_lands_the_card() {
+    let _g = test_guard();
+    x2_stale_card((238, 239, 240, 241), true).await;
+}
+
+/// As [`x2_a_backfill_from_a_stale_holder_still_lands_the_card`], the pages the other
+/// way round (review F4): the friend's page alone closes the hole first; the sibling's
+/// page after it (its tail opens a hole the friend's fill closes) still brings the compare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn x2_a_holder_whose_page_lands_after_the_hole_closed_is_still_compared() {
+    let _g = test_guard();
+    x2_stale_card((242, 243, 244, 245), false).await;
+}
+
+/// The stale-card world: friend A missed the card on M's row, M's sibling B holds it, and
+/// M's new device C takes its first history from both. `sibling_first` = B's newest page
+/// lands before A's.
+async fn x2_stale_card(tags: (u8, u8, u8, u8), sibling_first: bool) {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_tag, m_tag, b_tag, c_tag) = tags;
+    let a_master = keys(a_tag).peer_id();
+    let m_master = keys(m_tag).peer_id();
+    let (b_dev, c_dev) = (keys(b_tag).peer_id(), keys(c_tag).peer_id());
+    super::resolver::seed_self(&m_master, std::slice::from_ref(&b_dev));
+    super::resolver::update_many(&m_master, [b_dev.as_str()]);
+
+    let a = spawn_node_with_friends(&relay, a_tag, a_tag, &[&m_master]).await;
+    let b = spawn_node_with_friends(&relay, m_tag, b_tag, &[&a_master]).await;
+    expect_dm_pair_ready(&relay, &a, &b, 15).await;
+
+    const MID: &str = "stale-card-1";
+    const SEEN: usize = 89;
+    const TRAILING: usize = 180;
+    let send = |mid: String, text: String| NodeCommand::SendMessage {
+        peer_id: a_master.clone(),
+        text,
+        message_id: mid,
+        reply_to_mid: None,
+        link_preview: None,
+    };
+    b.cmd_tx.send(send(MID.to_string(), "see https://example.com/stale".to_string())).await.unwrap();
+    for i in 0..SEEN {
+        b.cmd_tx.send(send(format!("stale-{i}"), format!("filler {i}"))).await.unwrap();
+    }
+    let a_store = a.store();
+    let last_seen = format!("stale-{}", SEEN - 1);
+    assert!(
+        wait_until(20, async || a_store.dm_message_exists(&last_seen)).await,
+        "precondition: the friend holds the first rows"
+    );
+    // The friend hears nothing more from the sender: not the later rows, not the card.
+    relay.swallow_direct(&b_dev, &a_master);
+    for i in SEEN..TRAILING {
+        b.cmd_tx.send(send(format!("stale-{i}"), format!("filler {i}"))).await.unwrap();
+    }
+    let preview = crate::node::LinkPreviewRef {
+        url: "https://example.com/stale".to_string(),
+        title: "Stale".to_string(),
+        description: "a card".to_string(),
+        domain: "example.com".to_string(),
+        site_name: "Example".to_string(),
+        thumb_webp_b64: None,
+        thumb_w: None,
+        thumb_h: None,
+        rich: None,
+    };
+    b.cmd_tx
+        .send(NodeCommand::AttachDmLinkPreview { peer_id: a_master.clone(), message_id: MID.to_string(), preview: Some(Box::new(preview)) })
+        .await
+        .unwrap();
+    assert!(b.debug_snapshot().await.is_some(), "the sender has stored every row and the card");
+    assert!(
+        b.store().get_dm_message_sig_row(MID).is_some_and(|r| r.link_preview.is_some()),
+        "precondition: the sender's row holds the card"
+    );
+
+    super::resolver::seed_self(&m_master, &[b_dev.clone(), c_dev.clone()]);
+    super::resolver::update_many(&m_master, [b_dev.as_str(), c_dev.as_str()]);
+    // Every fill page the sibling answers is lost.
+    relay.hold_direct(&a_master, &c_dev);
+    relay.hold_direct(&b_dev, &c_dev);
+    let mut c = spawn_node_full(&relay, m_tag, c_tag, &[&a_master], Some(&[b_tag])).await;
+    let reader = c.store();
+    let pass = |from: &str, pages: bool| {
+        let held = relay.held_kinds(from, &c_dev);
+        for kind in held.iter().filter(|k| *k != DM_BATCH_LABEL) {
+            relay.release_held_kind(from, &c_dev, kind);
+        }
+        if pages {
+            relay.release_held_kind(from, &c_dev, DM_BATCH_LABEL);
+        }
+        held.iter().any(|k| k == DM_BATCH_LABEL)
+    };
+    let both = wait_until(20, async || pass(&a_master, false) & pass(&b_dev, false)).await;
+    assert!(both, "precondition: both newest pages wait at the relay");
+    let newest = format!("stale-{}", TRAILING - 1);
+    let sibling_page = async || {
+        assert!(wait_until(20, async || { pass(&a_master, false); pass(&b_dev, true); reader.dm_message_exists(&newest) }).await, "precondition: the sibling's newest page landed");
+        relay.discard_held_kind(&b_dev, &c_dev, DM_BATCH_LABEL);
+    };
+    if sibling_first {
+        sibling_page().await;
+        assert!(!reader.dm_message_exists(MID), "precondition: the card's row is not in the sibling's newest page");
+    }
+    relay.release_held(&a_master, &c_dev);
+    let friend_landed = wait_until(20, async || {
+        pass(&b_dev, false);
+        if sibling_first {
+            relay.discard_held_kind(&b_dev, &c_dev, DM_BATCH_LABEL);
+        }
+        reader.dm_message_exists(MID) && reader.dm_hole(&a_master).is_none()
+    })
+    .await;
+    assert!(friend_landed, "precondition: the friend's newest page landed the card's row and closed the hole");
+    if !sibling_first {
+        assert!(!reader.dm_message_exists(&newest), "precondition: the friend's page alone closed the hole");
+        // Its tail page opens a hole again, which the friend's fill closes.
+        sibling_page().await;
+    }
+    let carded = wait_until(30, async || {
+        pass(&b_dev, false);
+        relay.discard_held_kind(&b_dev, &c_dev, DM_BATCH_LABEL);
+        reader.get_dm_message_sig_row(MID).is_some_and(|r| r.link_preview.is_some())
+    })
+    .await;
+    assert!(carded, "the linked device never got the card its sibling holds");
+    assert!(
+        wait_event(&mut c, std::time::Duration::from_secs(5), |ev| {
+            matches!(ev, NetworkEvent::DmLinkPreviewUpdated { message_id, .. } if message_id == MID)
+        })
+        .await,
+        "the card landed without its event"
+    );
+    relay.release_held(&b_dev, &c_dev);
+    assert!(
+        a_store.get_dm_message_sig_row(MID).is_some_and(|r| r.link_preview.is_none()),
+        "precondition held throughout: the friend never had the card"
+    );
+    drop((a, b, c, relay, global_tmp));
+}
+
+/// HOL-SEC-234's hold, the newcomer's side: until the person picks a restore point a
+/// newcomer's fold seats no member (the base is the cut-off device's checkpoint), so a
+/// kept member's admission of it never folds there. The owner's restoring device that
+/// answers the same ask seats it itself, even when it holds that member's admission
+/// already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn x2_a_newcomer_a_kept_member_admitted_is_seated_by_the_owners_answer_during_the_hold() {
+    let _g = test_guard();
+    let w = f5sl_world([181, 182, 183, 184, 185, 186], false).await;
+    let f = f5sl_offered(&w, (184, 187)).await;
+    let (j, sid) = (&w.j, &w.sid);
+    let same_key = async || {
+        let (fk, jk) = (live_join_key(&f, sid).await, live_join_key(j, sid).await);
+        fk.is_some() && fk == jk && j.live_server_state(sid).await.is_some_and(|s| s.in_recovery())
+    };
+    assert!(wait_until(60, same_key).await, "precondition: J holds the key the owner set for the hold");
+    let key = live_join_key(j, sid).await.unwrap();
+    let n = spawn_node_with_friends(&w.relay, 188, 188, &[&j.master_id]).await;
+    // The owner's device hears the newcomer's ask only once J's admission reached it.
+    w.relay.hold_direct(&n.device_id, &f.device_id);
+    w.relay.hold_broadcasts(&n.device_id, &f.device_id);
+    n.cmd_tx
+        .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: Some(key.clone()) })
+        .await
+        .unwrap();
+    let by_j = async || {
+        f.live_server_state(sid).await.is_some_and(|s| {
+            s.is_member(&n.master_id)
+                && s.op_log.iter().any(|o| matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, .. } if *peer_id == n.master_id) && o.author == j.master_id)
+        })
+    };
+    assert!(wait_until(60, by_j).await, "precondition: the owner's device holds J's admission of the newcomer");
+    assert!(pr_f5_restore(&f, sid).is_some(), "precondition: the owner's device is still restoring");
+    w.relay.release_held(&n.device_id, &f.device_id);
+    w.relay.release_broadcasts(&n.device_id, &f.device_id);
+    let seated = async || n.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id));
+    assert!(wait_until(60, seated).await, "the newcomer never folded an admission during the hold: {:?}", n.live_server_state(sid).await.map(|s| s.members.len()));
+    // Once per seat: a newer ask of the same newcomer gets no second admission of F's.
+    let f_master = w.master.peer_id();
+    let ours = async || x2_admissions_by(&f, sid, &n.master_id, &f_master).await;
+    assert_eq!(ours().await, 1, "precondition: F wrote its one admission");
+    let again = crate::crdt::operations::JoinAsk::sign_for_invite(sid, super::types::now_ms(), &key, &n.master_kp).expect("an ask");
+    x2_inject_ask(&w.relay, sid, &n, &f, &again, &key).await;
+    assert!(!wait_until(10, async || ours().await > 1).await, "F admitted the same newcomer twice in one seat");
+    drop((w, f, n));
+}
+
+/// How many `MemberAdded` of `member` that `author` wrote `node` holds for `sid`.
+async fn x2_admissions_by(node: &TestNode, sid: &str, member: &str, author: &str) -> usize {
+    node.live_server_state(sid).await.map_or(0, |s| {
+        s.op_log.iter().filter(|o| matches!(&o.payload, crate::crdt::operations::CrdtPayload::MemberAdded { peer_id, .. } if peer_id == member) && o.author == author).count()
+    })
+}
+
+/// `node`'s own join request carrying `ask`, sealed to the relay's newest door and to
+/// `invite` (an invite key's public text), handed to `to` twice (the first may meet the
+/// join hold).
+async fn x2_inject_ask(relay: &MockRelay, sid: &str, node: &TestNode, to: &TestNode, ask: &crate::crdt::operations::JoinAsk, invite: &str) {
+    let msg = super::types::HavenMessage::ServerJoinRequest {
+        server_id: sid.to_string(),
+        twitch_proof_json: None,
+        nsfw_confirmed: false,
+        requested_at: ask.at,
+        device_list: super::roster_book::own_roster(&node.master_id, &node.db_path, &node.passphrase),
+        parked: false,
+        key_package: None,
+        reply_key: fresh_reply_key(),
+        card: None,
+        avatar_b64: String::new(),
+        ask: Some(ask.clone()),
+        follows_leave: None,
+    };
+    let tip = relay.lock_chain(sid, "").last().cloned().expect("a lock on the relay");
+    let pubkey = super::sealed_box::key_from_text(invite).expect("an invite key");
+    let sealed = super::join_lane::seal_to_members(&tip.door_key().expect("a door"), &pubkey, tip.n, sid, &node.device_id, &msg).expect("seals");
+    relay.inject(sid, &node.device_id, &to.device_id, sealed.clone());
+    sleep_ms(300).await;
+    relay.inject(sid, &node.device_id, &to.device_id, sealed);
+}
+
+/// Review F1: a member that does not judge the key (a 0.14 app) admits a newcomer during
+/// the hold on the link from before the owner's cut, which HOL-SEC-235 says admits nobody;
+/// the restoring owner device, whose fold seats that newcomer, writes no admission of
+/// its own on the newcomer's ask. F's missing-key tick is off, so F still names no key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn x2_a_newcomer_seated_on_the_old_link_during_the_hold_gets_no_owner_admission() {
+    let _g = test_guard();
+    let w = f5sl_world([191, 192, 193, 194, 195, 196], false).await;
+    let m_id = w.master.peer_id();
+    super::sync_handler::MISSING_KEY_OFF.lock().unwrap_or_else(|e| e.into_inner()).insert(m_id.clone());
+    let f = f5sl_offered(&w, (194, 197)).await;
+    let (j, sid) = (&w.j, &w.sid);
+    let old = invite_key(sid).expect("the link from before the cut");
+    let no_new_key = f.live_server_state(sid).await.is_some_and(|s| s.join_public_text().is_none_or(|k| k == old));
+    assert!(no_new_key, "precondition: F set no key for the hold");
+    let n = spawn_node_with_friends(&w.relay, 198, 198, &[&j.master_id]).await;
+    let ask = crate::crdt::operations::JoinAsk::sign_for_invite(sid, super::types::now_ms(), &old, &n.master_kp).expect("an ask");
+    let mut js = j.live_server_state(sid).await.expect("J holds the server");
+    assert_eq!(js.join_public_text(), Some(old.clone()), "precondition: J's hold keeps the old key in force");
+    let op = js
+        .author_checked(crate::crdt::operations::CrdtPayload::MemberAdded {
+            peer_id: n.master_id.clone(),
+            display_name: super::join_verdict::admission_name(&n.master_id),
+            follow: None,
+            ask: Some(ask.clone()),
+        })
+        .expect("J's fold admits on the key in force");
+    send_as(&w.relay, sid, j, &f, crdt_broadcast(sid, &op)).await;
+    assert!(wait_until(30, async || f.live_server_state(sid).await.is_some_and(|s| s.is_member(&n.master_id))).await, "precondition: F's fold seats the newcomer on J's admission");
+    assert!(pr_f5_restore(&f, sid).is_some(), "precondition: F still restores");
+    x2_inject_ask(&w.relay, sid, &n, &f, &ask, &old).await;
+    let wrote = wait_until(10, async || x2_admissions_by(&f, sid, &n.master_id, &m_id).await > 0).await;
+    super::sync_handler::MISSING_KEY_OFF.lock().unwrap_or_else(|e| e.into_inner()).remove(&m_id);
+    assert!(!wrote, "the restoring owner device admitted a newcomer on the link from before its cut");
+    drop((w, f, n));
+}
+
+/// Vitalik, Dec 18 (review F5): a member the lost device admitted, which the settling will
+/// drop, may join anew during the pick through the current invite link (the one the owner
+/// set for the hold), as any holder of it: the restoring owner device admits it, and a
+/// kept member then hands it secrets. A leaked link is the owner's invite reset to close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn x2_a_dropped_member_rejoins_through_the_holds_link_as_any_newcomer() {
+    let _g = test_guard();
+    let w = f5sl_world([221, 222, 223, 224, 225, 226], false).await;
+    let f = f5sl_offered(&w, (224, 227)).await;
+    let (j, k, sid) = (&w.j, &w.k, &w.sid);
+    let same_key = async || {
+        let (fk, jk) = (live_join_key(&f, sid).await, live_join_key(j, sid).await);
+        fk.is_some() && fk == jk && fk != invite_key(sid)
+    };
+    assert!(wait_until(60, same_key).await, "precondition: J holds the key the owner set for the hold");
+    let key = live_join_key(&f, sid).await.expect("the hold's key");
+    let held = j.live_server_state(sid).await.expect("J holds the server");
+    assert!(held.in_recovery() && !held.takes_secrets(&k.master_id), "precondition: K takes no secret during the hold: {}", sec234b_hold_line(&held, &w));
+    drop(held);
+    assert!(pr_f5_restore(&f, sid).is_some(), "precondition: F still restores");
+    let ask = crate::crdt::operations::JoinAsk::sign_for_invite(sid, super::types::now_ms(), &key, &k.master_kp).expect("an ask");
+    x2_inject_ask(&w.relay, sid, k, &f, &ask, &key).await;
+    let f_master = w.master.peer_id();
+    assert!(wait_until(30, async || x2_admissions_by(&f, sid, &k.master_id, &f_master).await > 0).await, "the owner's device never admitted K on the current link");
+    let takes = async || j.live_server_state(sid).await.is_some_and(|s| s.in_recovery() && s.takes_secrets(&k.master_id));
+    assert!(wait_until(30, takes).await, "J never counted K, admitted anew on the current link, during the hold");
+    drop((w, f));
 }

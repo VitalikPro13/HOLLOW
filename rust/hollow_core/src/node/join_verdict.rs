@@ -169,6 +169,27 @@ pub(crate) fn verdict(
     Verdict::Admit
 }
 
+/// HOL-SEC-234's hold, a newcomer's side: whether our owner device, still restoring the
+/// server, writes its own admission of `member_master`, whom our fold already seats, on
+/// `ask`. A newcomer's fold seats no member until the settling (its only base is a cut-off
+/// device's checkpoint), so a kept member's admission of it never folds there. Only for a
+/// seat opened after the owner's newest cut (a seat from before stands everywhere), only
+/// on an ask the newcomer gate would take now ([`verdict`] skips it for a member), and
+/// once per seat.
+pub(crate) fn owner_reseats(state: &ServerState, member_master: &str, ask: Option<&JoinAsk>, old_link: bool, local_master: &str) -> bool {
+    let Some(ask) = ask.filter(|a| a.verifies(&state.server_id, member_master)) else { return false };
+    let Some(cut) = state.owner_cut_ms() else { return false };
+    let spans = crate::crdt::members::derive(&state.events_of(member_master));
+    let Some(seat) = spans.last().filter(|s| s.until_ms == u64::MAX) else { return false };
+    member_master != local_master
+        && state.current_owner().as_deref() == Some(local_master)
+        && seat.from_ms > cut
+        && !seat.admitted.iter().any(|(by, _)| by == local_master)
+        && link_refusal(state, Some(ask), old_link).is_none()
+        && !state.join_key_waits()
+        && !state.ask_withdrawn(member_master, ask.at)
+}
+
 /// The refusal a non-staff answerer gives an identity that holds `MAX_SPANS_PER_IDENTITY`
 /// spans (HOL-SEC-264); a moderator or the owner still admits it.
 pub(crate) const REJOIN_LIMIT: &str = "rejoin_limit";
@@ -313,6 +334,84 @@ mod tests {
         set(&mut s, 3);
         let fresh = JoinAsk::sign_for_invite("s1", 1, &key(3), &joiner).unwrap();
         assert_eq!(judge(&s, &fresh, false), Verdict::Admit, "a key set after the cut admits");
+    }
+
+    /// x2-flaky F1: during the owner's restore its device writes its own admission of a
+    /// seated member only for a seat someone else opened after the owner's cut, on an ask
+    /// the newcomer gate would take now (current link, a key set after the cut, not
+    /// withdrawn), and once per seat. MEMBER's replica under part A's hold is the fold.
+    #[test]
+    fn x2_the_owner_reseats_only_a_newcomer_of_the_hold_on_an_ask_the_gate_takes() {
+        use crate::crdt::hold::tests::{baseless_replica, baseless_world, view_after, LAPTOP, MEMBER, MEMBER_OLD, MEMBER_PHONE, MOD, MOD_PHONE, NEWCOMER, OWNER};
+        use crate::crdt::operations::{CrdtPayload as P, JoinSecret};
+        use crate::crdt::testkeys::keys;
+        let key = |b: u8| super::super::sealed_box::key_to_text(&super::super::sealed_box::public_of(&[b; 32]));
+        let set_key = |s: &mut ServerState, b: u8| s.author_checked(P::JoinKeySet { secret: JoinSecret(hex::encode([b; 32])) }).expect("the laptop sets a key");
+        let admit = |s: &mut ServerState, who: u8, ask: &JoinAsk| {
+            s.author_checked(P::MemberAdded { peer_id: keys(who).1, display_name: "m".into(), follow: None, ask: Some(ask.clone()) }).expect("an admission")
+        };
+        let pass = |ms: u64| {
+            while crate::crdt::hlc::wall_clock_ms() <= ms {
+                std::thread::yield_now();
+            }
+        };
+        let (_, mut log) = baseless_world();
+        // Before the cut: the owner's counted laptop sets key 6, MOD admits MEMBER_OLD on it.
+        let mut laptop = baseless_replica(&log, OWNER, LAPTOP, true);
+        log.push(set_key(&mut laptop, 6));
+        let mut moderator = baseless_replica(&log, MOD, MOD_PHONE, true);
+        let sid = moderator.server_id.clone();
+        let ask_at = |who: u8, b: u8| JoinAsk::sign_for_invite(&sid, crate::crdt::hlc::wall_clock_ms() as i64, &key(b), &keys(who).0).unwrap();
+        log.push(admit(&mut moderator, MEMBER_OLD, &ask_at(MEMBER_OLD, 6)));
+        let mut m = baseless_replica(&log, MEMBER, MEMBER_PHONE, true);
+        m.authority = view_after(false);
+        let _ = m.rebuild_now();
+        let cut = m.recovery.as_ref().and_then(|r| r.owner_at).expect("the owner's cut");
+        assert!(m.in_recovery() && m.owner_cut_ms().is_some(), "precondition: part A holds");
+        let (owner, member) = (keys(OWNER).1, keys(MEMBER).1);
+        let reseats = |s: &ServerState, who: u8, ask: &JoinAsk, old: bool, local: &str| owner_reseats(s, &keys(who).1, Some(ask), old, local);
+        pass(cut);
+
+        // A key in force at the cut (HOL-SEC-235): its newcomer is not re-seated.
+        let on_6 = ask_at(NEWCOMER, 6);
+        admit(&mut m, NEWCOMER, &on_6);
+        assert!(m.is_member(&keys(NEWCOMER).1) && m.join_public_text() == Some(key(6)) && !m.join_key_dropped(&m.authority), "precondition");
+        assert!(m.join_key_waits(), "precondition: the key waits");
+        assert!(!reseats(&m, NEWCOMER, &on_6, false, &owner), "a seat on a key in force at the cut");
+
+        // The laptop sets key 7 after the cut; a kept member admits a newcomer on it.
+        laptop.authority = view_after(false);
+        let _ = laptop.rebuild_now();
+        let k7 = set_key(&mut laptop, 7);
+        m.ingest_remote(std::slice::from_ref(&k7));
+        assert!(m.join_public_text() == Some(key(7)) && !m.join_key_waits(), "precondition: key 7 admits");
+        const N2: u8 = 40;
+        let on_7 = ask_at(N2, 7);
+        admit(&mut m, N2, &on_7);
+        assert!(reseats(&m, N2, &on_7, false, &owner), "control: the hold's newcomer is re-seated");
+        assert!(!reseats(&m, N2, &on_7, true, &owner), "an ask a retired key's box held");
+        assert!(!reseats(&m, N2, &ask_at(N2, 6), false, &owner), "an ask naming the old link");
+        let forged = JoinAsk::sign_for_invite(&sid, on_7.at, &key(7), &keys(41).0).unwrap();
+        assert!(!reseats(&m, N2, &forged, false, &owner), "an ask another identity signed");
+        assert!(!reseats(&m, N2, &on_7, false, &keys(MOD).1), "a device of an identity that does not own the server");
+        assert!(!reseats(&m, N2, &on_7, false, &member), "the admitter itself");
+        assert!(m.is_member(&keys(MEMBER_OLD).1), "precondition: MEMBER_OLD keeps its seat");
+        assert!(!reseats(&m, MEMBER_OLD, &ask_at(MEMBER_OLD, 7), false, &owner), "a seat opened before the cut");
+
+        // No fold holds a seat whose ask was withdrawn (a withdrawal folds only for a
+        // non-member and voids the asks it covers), so the stamp is set by hand.
+        let mut withdrawn = m.clone();
+        let at = withdrawn.op_log.last().map(|o| o.hlc.clone()).expect("an op");
+        withdrawn.stamps.withdraw(&keys(N2).1, on_7.at, &at, &owner);
+        assert!(withdrawn.is_member(&keys(N2).1) && withdrawn.ask_withdrawn(&keys(N2).1, on_7.at), "precondition: withdrawn, still seated");
+        assert!(!reseats(&withdrawn, N2, &on_7, false, &owner), "a withdrawn ask");
+
+        // Once per seat: an admission of ours in it already, even on a newer ask.
+        let mut ours = m.clone();
+        ours.ingest_remote(&[admit(&mut laptop, N2, &on_7)]);
+        let seat = crate::crdt::members::derive(&ours.events_of(&keys(N2).1)).pop().expect("a seat");
+        assert!(seat.admitted.iter().any(|(by, _)| *by == owner), "precondition: our admission in the seat");
+        assert!(!reseats(&ours, N2, &ask_at(N2, 7), false, &owner), "a second admission of ours");
     }
 
     /// A member whose device lost the server (a reset, a fresh install) is asked the

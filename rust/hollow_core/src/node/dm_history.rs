@@ -43,6 +43,8 @@ fn rescan_idle() -> Duration {
 }
 /// Holes a scan reads.
 const HOLES_MAX: usize = 1_024;
+/// Holders of one conversation's history noted for its change compare.
+const SOURCES_MAX: usize = 8;
 /// A first catch-up page offering more rows than this that we do not hold turns the
 /// conversation newest first (A2, the channel threshold).
 pub(crate) const DM_RETURN_MISSING: u32 = 2_000;
@@ -127,6 +129,14 @@ pub(crate) struct Plan {
     pub(crate) sibling: bool,
 }
 
+/// A holder whose newest-first page carried rows of a conversation.
+#[derive(Debug)]
+struct Source {
+    device: String,
+    sibling: bool,
+    parked: bool,
+}
+
 /// What the store shows of one conversation for the filler.
 #[derive(Default)]
 pub(crate) struct DmHistory {
@@ -138,6 +148,10 @@ pub(crate) struct DmHistory {
     scanned_at: Option<Instant>,
     dirty: bool,
     landed_at: HashMap<String, Instant>,
+    /// Per conversation, the devices whose newest-first pages carried rows here, whether
+    /// each is our own sibling, and whether its compare was parked (see
+    /// [`DmHistory::note_source`]).
+    sources: HashMap<String, (Vec<Source>, Instant)>,
     done: HashMap<String, (u32, Instant)>,
     counted: HashMap<(u64, String), Counted>,
     /// Devices whose page carried the newest-first echo this session.
@@ -316,6 +330,7 @@ impl DmHistory {
         }
         self.short.retain(|_, at| now.saturating_duration_since(*at) < SHORT_TTL);
         self.counted.retain(|_, c| now.saturating_duration_since(c.at) < COUNTED_TTL);
+        self.sources.retain(|_, (_, at)| now.saturating_duration_since(*at) < SHORT_TTL);
         silent
     }
 
@@ -345,6 +360,35 @@ impl DmHistory {
     /// The holes as last read.
     pub(crate) fn holes(&self) -> &[DmHole] {
         &self.holes
+    }
+
+    /// Note that a page from `device` carried rows of `convo`, new here or not. Each
+    /// holder's copy of a row can lack a change another holds (a card, an edit, a
+    /// deletion it missed), and a first ask carries no change digest, so nothing compared
+    /// the copies yet.
+    pub(crate) fn note_source(&mut self, convo: &str, device: &str, sibling: bool, now: Instant) {
+        if self.sources.len() >= HOLES_MAX && !self.sources.contains_key(convo) {
+            return;
+        }
+        let (devices, at) = self.sources.entry(convo.to_string()).or_insert_with(|| (Vec::new(), now));
+        *at = now;
+        if devices.len() < SOURCES_MAX && !devices.iter().any(|s| s.device == device) {
+            devices.push(Source { device: device.to_string(), sibling, parked: false });
+        }
+    }
+
+    /// While `convo`'s history is whole here: the holders not compared yet, once its rows
+    /// came from more than one (one holder's rows are its copy alone; the routine compares
+    /// cover it). Kept until the TTL, so a holder whose page comes after the hole closed
+    /// is still compared, each once.
+    pub(crate) fn take_sources(&mut self, convo: &str) -> Vec<(String, bool)> {
+        let Some((devices, _)) = self.sources.get_mut(convo).filter(|(d, _)| d.len() > 1) else { return Vec::new() };
+        let mut due = Vec::new();
+        for s in devices.iter_mut().filter(|s| !s.parked) {
+            s.parked = true;
+            due.push((s.device.clone(), s.sibling));
+        }
+        due
     }
 
     pub(crate) fn landed(&mut self, convo: &str, now: Instant) {
@@ -679,6 +723,7 @@ pub(crate) async fn receive_desc_page(
     let landed = super::dm_sync::land_dm_items(&store, &items, convo, local_master, invert, peer_str, cut);
     let mut settled = settle(&store, convo, &asked, &items, has_more == Some(true), held_from, super::types::now_ms());
     settled.opened |= opened;
+    let whole = store.dm_hole(convo).is_none();
     drop(store);
     hollow_log!(
         "[HOLLOW-SYNC] Newest-first DM page of {convo} from {peer_str}: {} row(s), {} new ({:?}, more={has_more:?}, held_from={held_from:?}, {settled:?})",
@@ -696,6 +741,15 @@ pub(crate) async fn receive_desc_page(
         h.landed(convo, now);
         if !tail {
             h.note_done(convo, landed.new_count, now);
+        }
+        if !items.is_empty() {
+            h.note_source(convo, peer_str, !invert, now);
+        }
+        // Rows from two holders: compare each one's changes with what we now hold.
+        let compare = if whole { h.take_sources(convo) } else { Vec::new() };
+        for (device, sibling) in compare {
+            hollow_log!("[HOLLOW-SYNC] {convo} came from more than one holder: comparing its changes with {device}");
+            a.park_ask(&device, convo, super::dm_change_asks::ParkedAsk { both: true, sibling, at: now });
         }
     });
     for ev in landed.events {
@@ -1000,5 +1054,30 @@ pub(crate) fn acts_old(device: &str) -> bool {
 pub(crate) fn as_old_page(page: &mut MessageEnvelope) {
     if let MessageEnvelope::DmSyncBatch { newest_first, held_from, total, .. } | MessageEnvelope::DmSiblingSyncBatch { newest_first, held_from, total, .. } = page {
         (*newest_first, *held_from, *total) = (false, None, None);
+    }
+}
+
+#[cfg(test)]
+mod x2_sources_tests {
+    use super::*;
+
+    /// x2-flaky F4: a holder whose page comes after the hole closed is still compared,
+    /// with every holder not compared yet, each once; one holder alone is never compared.
+    #[test]
+    fn a_late_holder_is_compared_each_holder_once() {
+        let mut h = DmHistory::default();
+        let now = Instant::now();
+        h.note_source("c", "friend", false, now);
+        assert!(h.take_sources("c").is_empty(), "one holder alone");
+        h.note_source("c", "friend", false, now);
+        assert!(h.take_sources("c").is_empty(), "the same holder again");
+        h.note_source("c", "sibling", true, now);
+        let mut both = h.take_sources("c");
+        both.sort();
+        assert_eq!(both, vec![("friend".to_string(), false), ("sibling".to_string(), true)], "a late holder compares both");
+        assert!(h.take_sources("c").is_empty(), "each holder once");
+        h.note_source("c", "third", true, now);
+        assert_eq!(h.take_sources("c"), vec![("third".to_string(), true)], "only the new holder");
+        assert!(h.take_sources("other").is_empty());
     }
 }

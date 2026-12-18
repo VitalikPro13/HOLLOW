@@ -12978,7 +12978,14 @@ async fn handle_incoming_request_inner(
                 // the ring applies exactly what a member who was online received.
                 let mut admitted_op_json: Option<String> = None;
 
-                if !already_member {
+                // HOL-SEC-234's hold, a newcomer's side: the owner's restoring device seats a
+                // newcomer a kept member admitted on its own ask (`owner_reseats`).
+                let owner_seats = already_member
+                    && !is_sibling
+                    && crdt_resync.witness.is_restoring(&server_id)
+                    && super::join_verdict::owner_reseats(state, &member_master, ask.as_ref(), old_link, local_peer_str);
+
+                if !already_member || owner_seats { 'admit: {
                     // Add the new member via CRDT op, keyed by the MASTER identity.
                     // The short display label is derived from the master id.
                     let display_name = super::join_verdict::admission_name(&member_master);
@@ -13011,6 +13018,9 @@ async fn handle_incoming_request_inner(
                         ask,
                     }) else {
                         state.hlc = clock_before;
+                        if owner_seats {
+                            break 'admit;
+                        }
                         hollow_log!("[HOLLOW-CRDT] Not admitting {member_master} to {server_id}: the admission rules refuse it here");
                         return;
                     };
@@ -13061,6 +13071,10 @@ async fn handle_incoming_request_inner(
                         );
                     }
 
+                    if owner_seats {
+                        hollow_log!("[HOLLOW-CRDT] Seated {member_master} in {server_id} on its own ask: a newcomer places no member until our restore settles");
+                        break 'admit;
+                    }
                     let _ = event_tx.send(NetworkEvent::MemberJoined {
                         server_id: server_id.clone(),
                         peer_id: member_master.clone(),
@@ -13077,7 +13091,7 @@ async fn handle_incoming_request_inner(
                             },
                         }).await;
                     }
-                }
+                } }
 
                 // RUNG 2: a PARKED request carries the joiner's KeyPackage, so the
                 // leaf goes in the same batch as the membership and the joiner comes

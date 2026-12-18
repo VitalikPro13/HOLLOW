@@ -1513,3 +1513,55 @@ mod rev247 {
         );
     }
 }
+
+// x2-flaky
+/// x2-flaky F3: parked change-only compares to one sibling leave as ONE ask per
+/// `DM_SIBLING_COMPARE_MAX` conversations (each ask names every held conversation), a
+/// friend's as its own ask, every conversation compared exactly once.
+#[test]
+fn parked_sibling_compares_leave_as_one_ask_per_device() {
+    let _g = clean();
+    let s = open();
+    const N: usize = crate::node::dm_change_asks::DM_SIBLING_COMPARE_MAX + 2;
+    let peers: Vec<NativeKeypair> = (0..N).map(|i| NativeKeypair::from_secret_bytes(&[0x40u8.wrapping_add(i as u8); 32])).collect();
+    let t = now() - HOUR;
+    for (i, kp) in peers.iter().enumerate() {
+        let mid = format!("x2b-{i}");
+        dm(&s, kp, &a(), &kp.peer_id(), false, t + i as i64, &mid);
+        react(&s, kp, &mid, "👍", t + i as i64 + 1);
+    }
+    s.ready_dm_change_keys_for_test(&a());
+    let mut book = DmChangeAsks::default();
+    let t0 = Instant::now();
+    for kp in &peers {
+        book.park_ask("sib-dev", &kp.peer_id(), ParkedAsk { both: true, sibling: true, at: t0 });
+    }
+    book.park_ask("friend-dev", &peers[0].peer_id(), ParkedAsk { both: true, sibling: false, at: t0 });
+    let sent = dm_sync::ready_asks(&s, &mut book, t0);
+    let sibling: Vec<&HavenMessage> = sent.iter().filter(|(d, _)| d == "sib-dev").map(|(_, m)| m).collect();
+    assert_eq!(sibling.len(), 2, "one sibling ask per {} conversations", crate::node::dm_change_asks::DM_SIBLING_COMPARE_MAX);
+    let mut compared: Vec<String> = Vec::new();
+    let mut nonces = Vec::new();
+    for msg in sibling {
+        let HavenMessage::DmSiblingSyncRequest { per_convo_since, changes, changes_after, ask, .. } = msg else { panic!("not a sibling ask") };
+        assert_eq!(per_convo_since.len(), N, "the held-conversation list rides each ask once");
+        let mut keys: Vec<&String> = changes.keys().collect();
+        let mut after: Vec<&String> = changes_after.keys().collect();
+        keys.sort();
+        after.sort();
+        assert_eq!(keys, after, "every compare is a chain's start");
+        compared.extend(changes.keys().cloned());
+        nonces.push(ask.expect("a nonce"));
+    }
+    compared.sort();
+    let mut all: Vec<String> = peers.iter().map(NativeKeypair::peer_id).collect();
+    all.sort();
+    assert_eq!(compared, all, "every conversation compared once");
+    assert_ne!(nonces[0], nonces[1], "each ask its own nonce");
+    for convo in &all {
+        let rec = book.record_of("sib-dev", convo).expect("a record");
+        assert!(nonces.contains(&rec.nonce), "a conversation recorded under the ask that carries it");
+    }
+    let friend: Vec<&HavenMessage> = sent.iter().filter(|(d, _)| d == "friend-dev").map(|(_, m)| m).collect();
+    assert!(matches!(friend.as_slice(), [HavenMessage::DmSyncRequest { changes: Some(_), .. }]), "the friend's compare is its own ask");
+}

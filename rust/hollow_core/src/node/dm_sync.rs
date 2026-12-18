@@ -277,6 +277,10 @@ pub(crate) fn ready_asks(store: &MessageStore, asks: &mut impl Book, now: Instan
         let mut is_ready = |c: &str| ready.contains(c);
         let parked = asks.take_ready_asks(&mut is_ready, now);
         let mut built = Vec::new();
+        // One sibling ask per device carries up to DM_SIBLING_COMPARE_MAX conversations:
+        // each ask names every held conversation (`base`), so one per conversation costs
+        // the square of their count.
+        let mut sibling_ask: HashMap<String, (u64, usize)> = HashMap::new();
         for (device, convo, p) in parked {
             if super::blocklist::is_blocked(&convo) || !asks.change_only_allowed(&device, &convo, now) {
                 continue;
@@ -284,7 +288,18 @@ pub(crate) fn ready_asks(store: &MessageStore, asks: &mut impl Book, now: Instan
             let Some(ours) = ours.get(&convo).cloned() else { continue };
             let mut sent = ours.clone();
             asks.apply_settled(&device, &convo, Part::Change, &mut sent, &ours, now);
-            let nonce = asks.next_nonce();
+            let joins = p.sibling && sibling_ask.get(&device).is_some_and(|(_, n)| *n < DM_SIBLING_COMPARE_MAX);
+            let nonce = if joins {
+                let entry = sibling_ask.get_mut(&device).expect("checked above");
+                entry.1 += 1;
+                entry.0
+            } else {
+                let nonce = asks.next_nonce();
+                if p.sibling {
+                    sibling_ask.insert(device.clone(), (nonce, 1));
+                }
+                nonce
+            };
             let mut rec = asks.record_of(&device, &convo).cloned().filter(|r| r.sibling == p.sibling).unwrap_or_else(|| DmSent::new(nonce, p.sibling, p.both, now));
             rec.prev_nonce = Some(rec.nonce).filter(|n| *n != nonce);
             rec.nonce = nonce;
@@ -303,29 +318,39 @@ pub(crate) fn ready_asks(store: &MessageStore, asks: &mut impl Book, now: Instan
         }
         built
     });
-    built
-        .into_iter()
-        .map(|(device, convo, p, sent, nonce)| {
-            let msg = if p.sibling {
-                HavenMessage::DmSiblingSyncRequest {
-                    per_convo_since: base.clone(),
-                    gaps: HashMap::new(),
-                    changes: HashMap::from([(convo.clone(), sent)]),
-                    changes_after: HashMap::from([(convo, chain_start())]),
-                    gap_after: HashMap::new(),
-                    ask: Some(nonce),
-                    tails: false, limit: None, desc: HashMap::new(),
-                }
-            } else {
-                HavenMessage::DmSyncRequest {
-                    since_timestamp: NOTHING_NEWER, both_directions: p.both, gap: None,
-                    changes: Some(Box::new(sent)), changes_after: Some(Box::new(chain_start())), gap_after: None, ask: Some(nonce),
-                    newest_first: false, limit: None, until: None, until_mid: None,
-                }
-            };
-            (device, msg)
-        })
-        .collect()
+    let mut out: Vec<(String, HavenMessage)> = Vec::new();
+    for (device, convo, p, sent, nonce) in built {
+        if p.sibling {
+            let joined = out.iter_mut().find_map(|(d, msg)| match msg {
+                HavenMessage::DmSiblingSyncRequest { changes, changes_after, ask, .. } if *d == device && *ask == Some(nonce) => Some((changes, changes_after)),
+                _ => None,
+            });
+            if let Some((changes, changes_after)) = joined {
+                changes_after.insert(convo.clone(), chain_start());
+                changes.insert(convo, sent);
+                continue;
+            }
+        }
+        let msg = if p.sibling {
+            HavenMessage::DmSiblingSyncRequest {
+                per_convo_since: base.clone(),
+                gaps: HashMap::new(),
+                changes: HashMap::from([(convo.clone(), sent)]),
+                changes_after: HashMap::from([(convo, chain_start())]),
+                gap_after: HashMap::new(),
+                ask: Some(nonce),
+                tails: false, limit: None, desc: HashMap::new(),
+            }
+        } else {
+            HavenMessage::DmSyncRequest {
+                since_timestamp: NOTHING_NEWER, both_directions: p.both, gap: None,
+                changes: Some(Box::new(sent)), changes_after: Some(Box::new(chain_start())), gap_after: None, ask: Some(nonce),
+                newest_first: false, limit: None, until: None, until_mid: None,
+            }
+        };
+        out.push((device, msg));
+    }
+    out
 }
 
 /// The continuations due now, each recorded under a fresh nonce: they repeat the
