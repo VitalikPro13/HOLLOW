@@ -10,6 +10,10 @@
 //             and Dart can listen the moment it hears of the channel
 //   refused   WebRTC refuses a channel: an error, not a null dereference
 //   leftover  channels Dart never closed go with their connection
+//   cap       a connection keeps at most 16 channels; Dart never hears of
+//             a refused one, and a channel Dart closes makes room
+//   disposed  a closed then disposed connection frees its observer, and a
+//             channel still on its way to Dart then is closed, not kept
 //   streams   a peer adds streams while the platform thread looks tracks up
 //   track     a track the peer replaces stays alive while a call uses it
 //
@@ -275,8 +279,13 @@ class FakeSender : public RTCRtpSender {
   std::string sent;
 };
 
+std::atomic<int> connections_alive{0};
+
 class FakePeerConnection : public RTCPeerConnection {
  public:
+  FakePeerConnection() { connections_alive++; }
+  ~FakePeerConnection() override { connections_alive--; }
+
   // The far end opens a channel, as libwebrtc reports it. Signaling thread.
   std::shared_ptr<NativeChannel> PeerOpens(const std::string& label, int id) {
     auto native = std::make_shared<NativeChannel>();
@@ -781,8 +790,12 @@ void Churn() {
   };
   constexpr int kChannels = 400;
   std::atomic<int> sent{0};
+  // Opened and not yet closed by Dart: kept under the cap, so none is refused.
+  std::atomic<int> unclosed{0};
   std::thread peer([&] {
     for (int i = 0; i < kChannels; i++) {
+      while (unclosed >= 8) std::this_thread::yield();
+      unclosed++;
       Signaling().Post([&, i] {
         auto native = theirs->PeerOpens("theirs", i);
         native->Receive("one");
@@ -812,6 +825,7 @@ void Churn() {
       Check(app.OnChannel("dataChannelClose", their_pc, peer_uuid)
                 .error.empty(),
             "closing the peer's channel failed");
+      unclosed--;
     }
     Check(app.OnChannel("dataChannelClose", our_pc, uuid).error.empty(),
           "closing our channel failed");
@@ -938,6 +952,78 @@ void Leftover() {
   Check(live_channels == 0, "a channel leaked");
 }
 
+void Cap() {
+  const std::string handlers = "FlutterWebRTC/dataChannelEvent";
+  App app;
+  FakePeerConnection* connection;
+  const std::string pc = app.Connect(&connection);
+  const std::string ours = findString(app.CreateChannel(pc).value, "flutterId");
+  app.engine.Listen(PcChannel(pc));
+  std::vector<std::string> opened;
+  app.engine.on_channel = [&](const std::string& uuid) {
+    opened.push_back(uuid);
+  };
+  std::vector<std::shared_ptr<NativeChannel>> natives;
+  Signaling().BlockingCall([&] {
+    for (int i = 0; i < 41; i++) {
+      natives.push_back(connection->PeerOpens("theirs", i));
+    }
+  });
+  app.tasks.Pump();
+  Check(opened.size() == 15,
+        "a peer that opened 41 channels beside ours left " +
+            std::to_string(opened.size()) + " announced");
+  Check(app.engine.HandlersOf(handlers) == 16, "a refused channel has a handler");
+  size_t detached = 0;
+  Signaling().BlockingCall([&] {
+    for (size_t i = 15; i < natives.size(); i++) {
+      if (natives[i]->wrapper == nullptr) detached++;
+    }
+  });
+  Check(detached == natives.size() - 15, "a refused channel was not closed");
+  // Dart closes one: the peer's next channel is let in.
+  Check(app.OnChannel("dataChannelClose", pc, opened[0]).error.empty(),
+        "close failed");
+  Signaling().BlockingCall([&] { connection->PeerOpens("theirs", 99); });
+  app.tasks.Pump();
+  Check(opened.size() == 16, "a closed channel made no room");
+  Check(app.OnChannel("dataChannelSend", pc, ours).error.empty(),
+        "our own channel went");
+}
+
+void Disposed() {
+  App app;
+  const int alive = connections_alive;
+  FakePeerConnection* connection;
+  const std::string pc = app.Connect(&connection);
+  app.engine.Listen(PcChannel(pc));
+  std::vector<std::string> opened;
+  app.engine.on_channel = [&](const std::string& uuid) {
+    opened.push_back(uuid);
+  };
+  // Opened, then closed and disposed before its task runs: the order Dart uses.
+  std::shared_ptr<NativeChannel> native;
+  Signaling().BlockingCall([&] { native = connection->PeerOpens("theirs", 1); });
+  app.Call("peerConnectionClose", Map({{"peerConnectionId", pc}}));
+  Check(app.engine.HandlersOf(PcChannel(pc)) == 1,
+        "close took the handler Dart still cancels");
+  // Someone else may still hold the wrapper: it must name no freed observer.
+  scoped_refptr<RTCPeerConnection> held = connection;
+  app.Call("peerConnectionDispose", Map({{"peerConnectionId", pc}}));
+  Check(app.engine.HandlersOf(PcChannel(pc)) == 0,
+        "a disposed connection kept its observer");
+  Check(connection->observer == nullptr,
+        "the wrapper still points at the freed observer");
+  held = nullptr;
+  app.tasks.Pump();
+  Check(opened.empty(), "Dart heard of a channel of a disposed connection");
+  Check(app.engine.HandlersOf("FlutterWebRTC/dataChannelEvent") == 0,
+        "a channel arrived after its connection was disposed");
+  Signaling().BlockingCall([&] { native->Receive("late"); });
+  Check(live_channels == 0, "a channel leaked");
+  Check(connections_alive == alive, "the closed connection was never let go");
+}
+
 void Streams() {
   App app;
   FakePeerConnection* connection;
@@ -1002,6 +1088,10 @@ int main(int argc, char** argv) {
     Refused();
   } else if (name == "leftover") {
     Leftover();
+  } else if (name == "cap") {
+    Cap();
+  } else if (name == "disposed") {
+    Disposed();
   } else if (name == "streams") {
     Streams();
   } else if (name == "track") {

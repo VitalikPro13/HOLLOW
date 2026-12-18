@@ -264,6 +264,11 @@ static NSString* HollowStringArg(id value) {
   // Hollow fork (#154): the CallKit-mode safety net's once-a-second check.
   BOOL _hollowNetArmed;
   CFAbsoluteTime _hollowNetSince;
+
+  // Hollow fork: the event channels of each connection closed and not yet
+  // disposed (Dart cancels in between), by connection id. Main thread only.
+  // A registered handler holds its connection or channel for good.
+  NSMutableDictionary<NSString*, NSArray<FlutterEventChannel*>*>* _closedChannels;
 }
 
 static FlutterWebRTCPlugin *sharedSingleton;
@@ -1555,8 +1560,22 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
       // Clean up peerConnection's dataChannels.
       // There is no need to close them: the RTCPeerConnection owns and closes them.
       // Only after [close], as in peerConnectionClose:.
+      NSMutableArray<FlutterEventChannel*>* channels = [NSMutableArray array];
+      if (peerConnection.eventChannel) [channels addObject:peerConnection.eventChannel];
+      for (RTCDataChannel* dataChannel in peerConnection.dataChannels.allValues) {
+        if (dataChannel.eventChannel) [channels addObject:dataChannel.eventChannel];
+      }
       [peerConnection.dataChannels removeAllObjects];
       peerConnection.closingDataChannels = nil;
+      if (!_closedChannels) _closedChannels = [NSMutableDictionary new];
+      _closedChannels[peerConnectionId] = channels;
+    }
+    if ([@"peerConnectionDispose" isEqualToString:call.method]) {
+      // Dart cancelled its subscription before disposing, so the handlers can go.
+      for (FlutterEventChannel* channel in _closedChannels[peerConnectionId]) {
+        [channel setStreamHandler:nil];
+      }
+      [_closedChannels removeObjectForKey:peerConnectionId];
     }
     [self deactiveRtcAudioSession];
     result(nil);

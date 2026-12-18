@@ -35,7 +35,7 @@ void FlutterDataChannel::CreateDataChannel(
 
   std::string protocol = "sctp";
 
-  if (dataChannelDict.find(EncodableValue("protocol")) ==
+  if (dataChannelDict.find(EncodableValue("protocol")) !=
       dataChannelDict.end()) {
     protocol = GetValue<std::string>(
         dataChannelDict.find(EncodableValue("protocol"))->second);

@@ -631,7 +631,10 @@ void FlutterWebRTC::HandleMethodCall(
     const std::string peerConnectionId = findString(params, "peerConnectionId");
     RTCPeerConnection* pc = PeerConnectionForId(peerConnectionId);
     if (pc == nullptr) {
-      // Dart closes before it disposes, so this is the usual way through.
+      // Dart closes before it disposes, so this is the usual way through. The
+      // observer kept the event channel for Dart's cancel; it goes now, with the
+      // closed connection, its streams and tracks.
+      RemovePeerConnectionObserversForId(peerConnectionId);
       RemoveDataChannelsOf(peerConnectionId);
       result->Success();
       return;

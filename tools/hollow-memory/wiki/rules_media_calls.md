@@ -284,11 +284,16 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   and the destructor are platform thread only: neither engine locks its handler table
   (`IncomingMessageDispatcher::callbacks_`, `fl_binary_messenger`'s hash table); sending and
   replying are safe from any thread. A channel the PEER opens is observed at once on the
-  signaling thread (`CreateUnregistered` queues its events, nothing is lost), then registered and
-  mapped by a task posted BEFORE `didOpenDataChannel`, so Dart never listens to a missing handler.
-  `peerConnectionDispose` frees the channels Dart never closed (a peer opens as many as it likes,
-  Dart keeps the last). Hold looked-up tracks and channels in a `scoped_refptr`, never a raw
-  pointer. Until 0.15.2 the channel map was changed on both threads. Test:
+  signaling thread (`CreateUnregistered` queues its events, nothing is lost), then counted,
+  registered, mapped and ANNOUNCED (`didOpenDataChannel`) by one task on the platform thread
+  (`AddRemoteDataChannel`), so Dart never listens to a missing handler and never hears of a
+  channel the connection refused: one already holding `kMaxDataChannelsPerConnection` (16, ours
+  included) or already disposed closes it unannounced. `peerConnectionDispose` frees the channels
+  Dart never closed (Dart keeps only the last) AND, in the usual close-then-dispose order, the
+  connection's observer (event channel, the closed connection, its streams and tracks; its
+  destructor deregisters from the wrapper). Hold looked-up tracks and channels in a
+  `scoped_refptr`, never a raw pointer. Until 0.15.2 the channel map was changed on both threads;
+  until Dec 18, 2026 a closed connection's observer was never freed. Test:
   `run_native_tests.sh data-channels` (the whole real plugin over a fake libwebrtc and engine,
   TSan and ASan, any host with clang and GLib; `COMMON_DIR` = another copy).
 - Desktop libwebrtc (dll+so) is OUR patched build, vendored at `third_party/libwebrtc/`
@@ -741,8 +746,23 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
     further wait. Main thread only.
   - Bounds: closing channels hold their stream ids (1024 at most); a connection already holding 16
     (`kHollowMaxDataChannels`, ours included) refuses its peer's next one, since each is kept until
-    the connection closes and a peer can open and close them without end. Hollow uses one. Android,
-    Windows and Linux have no such bound yet.
+    the connection closes and a peer can open and close them without end. Hollow uses one. Every
+    port keeps the same 16 and Dart never hears of a refused channel: Android
+    (`PeerConnectionObserver.MAX_DATA_CHANNELS`, checked and mapped under the map's lock in
+    `onDataChannel`, the refused one closed and disposed with no observer ever registered;
+    `DataChannelCapTest`), Windows and Linux (`kMaxDataChannelsPerConnection`, below).
+  - Android lets go of a connection's channels at `PeerConnectionObserver.dispose()` ONLY, after
+    `peerConnection.close()` (no callback runs after it): per channel the handler, then
+    `unregisterObserver()`, then `dispose()` (`DataChannelObserver.release`; unregister first, so
+    no callback holds the last reference). `dataChannelClose` only removes the handler (Dart has
+    cancelled) and keeps the channel, since WebRTC still calls it while it closes. Every
+    `DataChannelObserver` event hops to the main thread before it touches the sink or queue, like
+    darwin's `sendEvent`. Until Dec 18, 2026 none of this was freed and the queue was written on
+    the signaling thread. `DataChannelReleaseTest`, `DataChannelEventThreadTest`.
+  - `peerConnectionClose` keeps the event channels of the connection and of every channel Dart
+    did not close; `peerConnectionDispose` (after Dart's cancel) removes their handlers. A handler
+    left registered holds its connection and all it holds until the app quits, and removing it at
+    close would make Dart's later cancel a MissingPluginException.
   - A data channel's event sink and queue are touched on the main thread ONLY (`sendEvent` hops,
     `listen` hands the queue over in place, never posted, or a newer event overtakes it). Every sink
     or callback block another thread reads is ATOMIC and set through its property, never its ivar

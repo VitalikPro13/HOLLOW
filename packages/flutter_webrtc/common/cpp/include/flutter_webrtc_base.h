@@ -76,6 +76,12 @@ class HollowAudioOpQueue {
   bool stop_ = false;
 };
 
+// HOLLOW: each data channel is kept until Dart closes it or the connection is
+// disposed, and a peer can open and close them without end, so a connection
+// holding this many (ours included) refuses its peer's next one, as darwin and
+// Android do. Hollow uses one.
+constexpr size_t kMaxDataChannelsPerConnection = 16;
+
 class FlutterWebRTCBase {
  public:
   friend class FlutterMediaStream;
@@ -140,12 +146,13 @@ class FlutterWebRTCBase {
 
   void RemovePeerConnectionObserversForId(const std::string& id);
 
-  // Opens a channel the peer created to Dart, or drops it when its connection
-  // is gone. One Dart closed before disposing still counts as here, since its
-  // observer stays.
+  // Opens a channel the peer created to Dart (`announce` is the connection's
+  // event for it), or closes it unannounced when its connection is disposed or
+  // already holds kMaxDataChannelsPerConnection.
   void AddRemoteDataChannel(
       const std::string& uuid,
-      std::shared_ptr<FlutterRTCDataChannelObserver> observer);
+      std::shared_ptr<FlutterRTCDataChannelObserver> observer,
+      const EncodableMap& announce);
 
   // Frees the channels of a connection Dart never closed itself: a peer opens
   // as many as it likes.

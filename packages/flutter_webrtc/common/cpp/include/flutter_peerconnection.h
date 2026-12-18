@@ -16,6 +16,7 @@ class FlutterPeerConnectionObserver : public RTCPeerConnectionObserver {
                                 TaskRunner* task_runner,
                                 const std::string& channel_name,
                                 std::string& peerConnectionId);
+  ~FlutterPeerConnectionObserver() override;
 
   virtual void OnSignalingState(RTCSignalingState state) override;
   virtual void OnPeerConnectionState(RTCPeerConnectionState state) override;
@@ -39,6 +40,9 @@ class FlutterPeerConnectionObserver : public RTCPeerConnectionObserver {
   scoped_refptr<RTCMediaTrack> MediaTrackForId(const std::string& id);
 
   void RemoveStreamForId(const std::string& id);
+
+  // Tells Dart of a channel the peer opened. Platform thread.
+  void AnnounceDataChannel(const EncodableMap& params);
 
  private:
   std::unique_ptr<EventChannelProxy> event_channel_;

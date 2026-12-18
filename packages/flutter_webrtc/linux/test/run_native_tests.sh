@@ -239,7 +239,7 @@ data_channels() {
     for pid in "${pids[@]}"; do wait "$pid" || return 1; done
     "$cxx" "-fsanitize=$san" "$dir/$san"/*.o -lpthread -ldl \
       -o "$dir/data_channels_$san" || return 1
-    for name in ${DATA_CHANNEL_CASES:-churn handler first refused leftover streams track}; do
+    for name in ${DATA_CHANNEL_CASES:-churn handler first refused leftover cap disposed streams track}; do
       if ! TSAN_OPTIONS="halt_on_error=1" ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
            "${run[@]}" "$dir/data_channels_$san" "$name" 2>"$dir/err"; then
         rc=1

@@ -628,6 +628,36 @@ static void channelsOfOneConnectionAreBounded(void) {
   closePair(pair);
 }
 
+static NSUInteger handlersOf(NSString* prefix) {
+  NSUInteger count = 0;
+  @synchronized(messenger) {
+    for (NSString* channel in messenger.handlers) count += [channel hasPrefix:prefix];
+  }
+  return count;
+}
+
+// Dart closes, cancels, then disposes. A handler left registered holds its
+// connection (or channel) and everything it holds until the app quits.
+static void disposeLetsTheConnectionGo(void) {
+  __block _Atomic int announced = 0;
+  Pair pair;
+  if (!connectPair(&pair, ^{ announced++; })) return check(NO, @"a pair connects");
+  for (int i = 0; i < 3; i++) newDc(pair.theirs);
+  for (int i = 0; i < 100 && announced < 3; i++) usleep(50 * 1000);
+  NSString* channels = [@"FlutterWebRTC/dataChannelEvent" stringByAppendingString:pair.ours];
+  const NSUInteger before = handlersOf(channels);
+  rtc(@"peerConnectionClose", @{@"peerConnectionId" : pair.ours});
+  cancelOn(pcChannel(pair.ours));
+  rtc(@"peerConnectionDispose", @{@"peerConnectionId" : pair.ours});
+  const NSUInteger connection = handlersOf(pcChannel(pair.ours)), left = handlersOf(channels);
+  check(announced == 3 && before == 4 && connection == 0 && left == 0,
+        [NSString stringWithFormat:@"a disposed connection keeps no event handler (%lu of its own, %lu of "
+                                   @"%lu channels; %d announced)",
+                                   (unsigned long)connection, (unsigned long)left,
+                                   (unsigned long)before, (int)announced]);
+  closePair(pair);
+}
+
 #pragma mark - Sinks other threads read
 
 // A thread reads [read] as WebRTC or a capture does while the main thread sets
@@ -792,6 +822,7 @@ int main(int argc, char** argv) {
       openChannelOutlivesItsCallbacks();
       connectionCloseEndsItsCallbacks();
       channelsOfOneConnectionAreBounded();
+      disposeLetsTheConnectionGo();
       sharedDictionariesAreLocked();
       eventsRaceListenAndCancel();
       sinksSurviveOtherThreads();

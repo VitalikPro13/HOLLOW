@@ -1260,6 +1260,16 @@ FlutterPeerConnectionObserver::FlutterPeerConnectionObserver(
   peerconnection->RegisterRTCPeerConnectionObserver(this);
 }
 
+FlutterPeerConnectionObserver::~FlutterPeerConnectionObserver() {
+  // A closed connection calls nobody, but its wrapper may outlive us.
+  peerconnection_->DeRegisterRTCPeerConnectionObserver();
+}
+
+void FlutterPeerConnectionObserver::AnnounceDataChannel(
+    const EncodableMap& params) {
+  event_channel_->Success(EncodableValue(params));
+}
+
 
 void FlutterPeerConnectionObserver::OnSignalingState(RTCSignalingState state) {
   EncodableMap params;
@@ -1472,27 +1482,28 @@ void FlutterPeerConnectionObserver::OnDataChannel(
   std::string event_channel =
       "FlutterWebRTC/dataChannelEvent" + id_ + channel_uuid;
 
-  // HOLLOW: this is WebRTC's signaling thread. Observing starts here, or the
-  // peer's first messages are lost; the event channel queues them. The rest
-  // runs on the platform thread, posted before the event below, so Dart finds
-  // the handler when it hears of the channel.
-  auto observer = std::make_shared<FlutterRTCDataChannelObserver>(
-      data_channel,
-      EventChannelProxy::CreateUnregistered(
-          base_->messenger_, base_->task_runner_, event_channel),
-      id_);
-  base_->task_runner_->EnqueueTask(
-      [base = base_, channel_uuid, observer = std::move(observer)]() mutable {
-        base->AddRemoteDataChannel(channel_uuid, std::move(observer));
-      });
-
   EncodableMap params;
   params[EncodableValue("event")] = "didOpenDataChannel";
   params[EncodableValue("id")] = EncodableValue(channel_id);
   params[EncodableValue("label")] =
       EncodableValue(data_channel->label().std_string());
   params[EncodableValue("flutterId")] = EncodableValue(channel_uuid);
-  event_channel_->Success(EncodableValue(params));
+
+  // HOLLOW: this is WebRTC's signaling thread. Observing starts here, or the
+  // peer's first messages are lost; the event channel queues them. The rest
+  // runs on the platform thread, which alone may count a connection's channels
+  // (the cap) and so alone tells Dart: a refused channel is never announced,
+  // and an accepted one has its handler registered before Dart hears of it.
+  auto observer = std::make_shared<FlutterRTCDataChannelObserver>(
+      data_channel,
+      EventChannelProxy::CreateUnregistered(
+          base_->messenger_, base_->task_runner_, event_channel),
+      id_);
+  base_->task_runner_->EnqueueTask(
+      [base = base_, channel_uuid, observer = std::move(observer),
+       params = std::move(params)]() mutable {
+        base->AddRemoteDataChannel(channel_uuid, std::move(observer), params);
+      });
 }
 
 void FlutterPeerConnectionObserver::OnRenegotiationNeeded() {
