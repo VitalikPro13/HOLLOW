@@ -100,7 +100,7 @@ public:
         }
         s.writers.add(share, t.turns);
         s.unread.add(stamp);
-        s.fetched_by = {};
+        s.fetched_by = Clock::time_point::min();
         ledger_.put(k, s.share, weight(target, server, s));
         waiting_.insert(target);
         while (ledger_.total() > MAX_BYTES) {
@@ -152,7 +152,7 @@ public:
         Target& t = it->second;
         for (auto& [server, s] : t.servers) {
             if (!s.holding) continue;
-            s.fetched_by = {};
+            s.fetched_by = Clock::time_point::min();
             const size_t before = s.unread.size();
             if (proved && s.unread.take(read)) {
                 release(s);
@@ -310,7 +310,8 @@ private:
         Clock::time_point held_at{};
         Writers writers;     // of the push it holds
         Unread unread;       // the copies behind it
-        Clock::time_point fetched_by{};  // until then a fetch may be reading them
+        // min(), never {}: steady-clock zero is boot, so a time just after boot minus a few minutes sits below {}.
+        Clock::time_point fetched_by = Clock::time_point::min();  // until then a fetch may be reading them
         uint64_t share = 0;  // what it is charged to
         uint64_t used = 0;   // when it was last written, in ask order
     };
@@ -396,7 +397,7 @@ private:
         s.held = Post{};
         s.writers.clear();
         s.unread.clear();
-        s.fetched_by = {};
+        s.fetched_by = Clock::time_point::min();
     }
 
     static void settle_turns(Target& t) {

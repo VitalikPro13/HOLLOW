@@ -68,7 +68,7 @@ public:
         if (ledger_.contains(k)) {
             Waiting& w = *find(d, sender);
             w.unread.add(stamp);
-            w.fetched_by = {};
+            w.fetched_by = Clock::time_point::min();
             ledger_.reweigh(k, weight(device, w));
             shed_over_budget(k);
             return;
@@ -137,7 +137,7 @@ public:
         if (it == devices_.end()) return;
         auto& q = it->second.waiting;
         for (auto w = q.begin(); w != q.end();) {
-            w->fetched_by = {};
+            w->fetched_by = Clock::time_point::min();
             const size_t before = w->unread.size();
             if (proved && w->unread.take(read)) {
                 ledger_.remove(key(device, w->sender));
@@ -227,7 +227,8 @@ private:
         uint64_t share = 0;
         uint64_t asked = 0;  // Device::tick when it came
         Unread unread;
-        Clock::time_point fetched_by{};  // until then a fetch may be reading it
+        // min(), never {}: steady-clock zero is boot, so a time just after boot minus a few minutes sits below {}.
+        Clock::time_point fetched_by = Clock::time_point::min();  // until then a fetch may be reading it
         bool taken = false;              // a fetch took copies of it off the queue
     };
     struct Device {
