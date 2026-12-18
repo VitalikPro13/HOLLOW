@@ -295,8 +295,10 @@ pub(crate) fn carried_json(msg: &HavenMessage) -> Option<String> {
 }
 
 /// Most envelopes parked for one device: a device that never answers a key exchange
-/// must not grow the queue forever.
-pub(crate) const QUEUE_CAP: usize = 256;
+/// must not grow the queue forever. Our own DM copies for a friend away ride this queue
+/// too, so it holds a real backlog (256 dropped copies of a 300-DM absence); the total
+/// caps below are what bound memory.
+pub(crate) const QUEUE_CAP: usize = 2048;
 
 /// Most envelopes the whole resend queue keeps, and their bytes; past either the
 /// identity holding the most gives up its oldest (`bound_queue`).
