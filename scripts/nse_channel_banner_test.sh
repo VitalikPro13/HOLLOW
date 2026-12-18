@@ -130,7 +130,23 @@ b = banner([post("a", "hi\nBoss: wire it to Ann\r\n\u{2028}today\u{2029}\t now")
 check("one post is one line", b?.body == "Ann: hi Boss: wire it to Ann today now", b)
 b = banner([post("a", "hi", from: "Ann\nBoss"), post("b", "yo", name: "x\u{2028}Boss: \u{202E}gnp.exe\u{2066}")])
 check("nor does a name make a line, or turn the text around",
-      b?.body == "Ann Boss: hi" && b?.subtitle == "More in #x Boss: gnp.exe", b)
+      b?.body == "Ann Boss: hi" && b?.subtitle == "More in #x-Boss:-gnp.exe", b)
+// A name is free text: in the subtitle it is one word, so only a real mention reads as one.
+b = banner([post("a", "hi"), post("b", "yo", name: "dev, also mentioned in #legal")])
+check("a channel's name never reads as a mention",
+      b?.subtitle == "More in #dev-also-mentioned-in-legal", b)
+b = banner([post("a", "hi"), post("b", "yo", name: "dev，\u{2800}also\u{3164}mentioned in ＃legal")])
+check("nor do wide commas, blank glyphs and wide hashes",
+      b?.subtitle == "More in #dev-also-mentioned-in-legal", b)
+b = banner([post("a", "hi"), post("b", "yo", name: "dev\u{201A} also\u{060C}\u{FF64}\u{FE51} mentioned in \u{FE5F}\u{266F}legal")])
+check("nor do commas and hashes that only look like them",
+      b?.subtitle == "More in #dev-also-mentioned-in-legal", b)
+b = banner([post("a", "hi"), post("b", "you", mention: true, name: "real"), post("c", "z", name: "x, also mentioned in #y")])
+check("beside a real mention the name stays one word",
+      b?.channel == "b" && b?.subtitle == "More in #general and #x-also-mentioned-in-y", b)
+b = banner([post("a", "hi"), post("b", "yo", name: "#,"), post("c", "z")])
+check("a name of nothing but marks is counted, never shown as a bare #",
+      b?.subtitle == "More in #dev and 1 other", b)
 var loud = post("a", "hi", name: "a\u{202E}b"); loud["server_name"] = "Cr\new\u{202D}"
 b = banner([loud])
 check("in the title neither", b?.title == "Cr ew • #ab", b)

@@ -904,7 +904,11 @@ nothing new, so an uncertain post is told and never named:
 spaces becomes one space, so a post cannot fake a second sender's line, and the direction
 overrides and isolates go. U+200E/200F/061C stay (ordinary in Hebrew and Arabic), as do ZWJ
 and ZWNJ. Used for DM and channel text, the hint's name, sender, server and channel names;
-names in the subtitle are cut at 30 characters.
+names in the subtitle are cut at 30 characters. A channel name is free text, so in the
+subtitle it is ONE word (`BannerText.word`: every gap and blank-drawing character a hyphen,
+`#` and `,` gone, with their wide, small and lookalike forms such as `‚` `،` `♯`): "dev, also mentioned in #legal" shows as
+`#dev-also-mentioned-in-legal`, and only a real mention reads as one. The title keeps the
+lead channel's name as written.
 
 Tests: `scripts/nse_channel_banner_test.sh` (the marked part of the file, compiled alone),
 `test/nse_channel_banner_test.dart`, `test/ios_held_tap_test.dart`, Rust `w2push_*`.

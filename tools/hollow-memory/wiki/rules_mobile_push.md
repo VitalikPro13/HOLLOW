@@ -158,7 +158,9 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   one of its thread that tells something no newer one does (`BannerThread`, `banner_told`).
 - A userInfo key the extension writes and the app or the next banner trusts goes into
   `ChannelBanner.withoutOwnKeys`, which runs before ANY delivery: a push's userInfo is
-  whatever its writer chose. Peer text and names enter a banner only through `BannerText.line`.
+  whatever its writer chose. Peer text and names enter a banner only through `BannerText.line`;
+  a channel name inside the subtitle's sentence only through `BannerText.word` (one word, no
+  `#` or `,`), or a name can read as a mention.
 - Push tap -> chat: all 3 entry points (onMessageOpenedApp / getInitialMessage /
   local-notif payload + launch); `plugin.show()` MUST set `payload: sender`; cold-start
   taps are buffered. `feedback_push_tap_navigation`.

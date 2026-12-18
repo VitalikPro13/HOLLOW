@@ -683,6 +683,24 @@ enum BannerText {
     let line = String(out)
     return line.count > max ? String(line.prefix(max)) + "…" : line
   }
+
+  /// A channel name as one word, for a sentence that names several: every gap (and
+  /// every character that draws as one) is a hyphen, and "#" and "," go. A name is free
+  /// text, so "dev, also mentioned in #legal" would otherwise read as a mention.
+  static func word(_ name: String, max: Int = .max) -> String {
+    var out = String.UnicodeScalarView()
+    for u in line(name).unicodeScalars {
+      switch u.value {
+      // # and , with their wide, small and lookalike forms
+      case 0x23, 0x2C, 0xFF03, 0xFF0C, 0xFE50, 0x3001, 0x201A, 0xFE5F, 0x266F, 0x060C, 0xFF64, 0xFE51:
+        continue
+      case 0x20, 0x2800, 0x3164, 0x115F, 0x1160, 0xFFA0, 0x180E, 0x200B: out.append("-")
+      default: out.append(u)
+      }
+    }
+    let word = String(out)
+    return word.count > max ? String(word.prefix(max)) + "…" : word
+  }
 }
 
 /// The banners of one conversation, on this phone.
@@ -842,8 +860,9 @@ struct ChannelBanner {
   /// long name leaves room for the rest. A channel whose name this phone does not hold is
   /// counted, never shown by its id.
   private static func list(_ cids: [String], _ names: [String: String]) -> (String, [String]) {
-    let named = Array(cids.filter { !(names[$0] ?? "").isEmpty }.prefix(2))
-    let shown = named.map { "#" + BannerText.line(names[$0] ?? "", max: 30) }
+    let word = { (cid: String) in BannerText.word(names[cid] ?? "", max: 30) }
+    let named = Array(cids.filter { !word($0).isEmpty }.prefix(2))
+    let shown = named.map { "#" + word($0) }
     let left = cids.count - named.count
     if named.isEmpty { return (left == 1 ? "another channel" : "\(left) other channels", named) }
     if left == 0 { return (shown.joined(separator: " and "), named) }
