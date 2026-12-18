@@ -108,6 +108,7 @@ import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/components/peer_id_text.dart';
 import 'package:hollow/src/ui/mobile/mobile_member_panel.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
+import 'package:hollow/src/ui/mobile/phone_keyboard.dart';
 import 'package:hollow/src/ui/mobile/mobile_notification_banner.dart';
 import 'package:hollow/src/ui/mobile/mobile_minimised_call.dart';
 import 'package:hollow/src/ui/mobile/mobile_message_actions.dart';
@@ -184,7 +185,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   final _controller = EmoteComposerController();
   final _composerLink = LayerLink();
-  final _focusNode = FocusNode();
+  final _focusNode = OnTopFocusNode();
   final _scrollController = ItemScrollController();
   final _positionsListener = ItemPositionsListener.create();
 
@@ -193,7 +194,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   String? _replyToSenderName;
   String? _editingMessageId;
   final _editController = TextEditingController();
-  final _editFocusNode = FocusNode();
+  final _editFocusNode = OnTopFocusNode();
   DateTime? _lastTypingSent;
   /// Slow mode: earliest time the next send is allowed (null = no cooldown).
   DateTime? _slowModeReadyAt;
@@ -221,7 +222,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   String get _channelKey => '${widget.serverId}:${widget.channelId}';
   final _searchController = TextEditingController();
-  final _searchFocusNode = FocusNode();
+  final _searchFocusNode = OnTopFocusNode();
   final _search = ChatSearchResults<storage_api.StoredChannelMessage>();
   final _dmSearch = ChatSearchResults<storage_api.StoredMessage>();
   int? _highlightIndex;
@@ -1330,6 +1331,16 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     _searchFocusNode.unfocus();
   }
 
+  /// A finger pulling the list back through older messages is done typing
+  /// (iOS onDrag). Toward the newest it is heading back to the composer, and
+  /// at the bottom that drag is only the overscroll, so the keyboard stays.
+  void _dismissOnDragToOlder(ScrollNotification n) {
+    if (n is! ScrollUpdateNotification || n.dragDetails == null) return;
+    if (n.depth != 0 || n.metrics.axis != Axis.vertical) return;
+    // Reversed list: older is the growing offset.
+    if ((n.scrollDelta ?? 0) > 0) _dismissKeyboard();
+  }
+
   /// Inserts [text] at the composer's cursor, replacing any selection.
   void _insertAtCursor(String text, {bool refocus = true}) {
     final sel = _controller.selection;
@@ -1829,10 +1840,15 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
             : MediaContext(contextType: 'channel', contextId: _channelKey),
         actions: _mediaActions(),
         // The whole area, empty space included, so a tap anywhere on the
-        // conversation counts; rows that take taps still win first.
+        // conversation counts; rows that take taps still win first. The drag
+        // only arrives when the list does not take it (a chat too short to
+        // scroll): the same pull down as `_dismissOnDragToOlder`.
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: _dismissKeyboard,
+          onVerticalDragUpdate: (d) {
+            if (d.delta.dy > 0) _dismissKeyboard();
+          },
           child: SizedBox.expand(
             child: Stack(
               children: [
@@ -2274,10 +2290,12 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     );
 
     return NotificationListener<ScrollNotification>(
-      onNotification: (n) =>
-          _pager?.onScrollNotification(n) ??
-          _dmPager?.onScrollNotification(n) ??
-          false,
+      onNotification: (n) {
+        _dismissOnDragToOlder(n);
+        return _pager?.onScrollNotification(n) ??
+            _dmPager?.onScrollNotification(n) ??
+            false;
+      },
       child: reversedChatList(
       context: context,
       itemScrollController: _scrollController,

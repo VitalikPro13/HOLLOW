@@ -44,6 +44,7 @@ import 'package:hollow/src/core/models/strip_item.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/ui_scale.dart';
 import 'package:hollow/src/ui/mobile/mobile_shell.dart';
+import 'package:hollow/src/ui/mobile/phone_keyboard.dart';
 import 'package:hollow/src/ui/shell/hollow_shell.dart';
 
 import 'test_data.dart';
@@ -176,6 +177,8 @@ Future<void> pumpHollowMobile(
           child: UiScaleBox(scale: uiScale, child: child!),
         ),
         home: const MobileShell(),
+        // As app.dart: the phone keyboard's rule.
+        navigatorObservers: [phoneKeyboardObserver],
       ),
     ),
   );

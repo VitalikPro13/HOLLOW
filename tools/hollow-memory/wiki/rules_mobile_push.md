@@ -20,6 +20,22 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   never does. Facing margins stay even (take the wider side inset for both). Its sheets are
   `showHollowSheet`s at the 640 cap, centred, their content clear of what the sheet still overlaps,
   and its controls 44 pt targets (Dec 11, iPhone 13 mini; wiki `ui_media_viewer` "Phone layout").
+- Phone keyboard (Dec 18, `ui/mobile/phone_keyboard.dart`): the keyboard is up only while the
+  person types in a field of the page ON TOP. `phoneKeyboardObserver` (root navigator, `app.dart`;
+  `pumpHollowMobile` adds it too) runs before every pushed route takes focus: a focused field
+  under it is unfocused with the SCOPE disposition, which also clears that page's focus history.
+  Without it Flutter restores the field when the route above closes, so the keyboard came back
+  after a long-press sheet and rose on the Chats page when a chat opened from the Chats search was
+  left. The observer also installs a FocusManager guard: a field that takes focus while its page
+  is covered or gone gives it back, and the chat's own fields (`OnTopFocusNode`) refuse such a
+  request before the keyboard is ever asked for (the attach picker answering after a sheet
+  opened put the keyboard over the sheet). An action that goes on typing (Reply, Edit, an emoji
+  picked, the expression sheet closed with no pick) asks for focus itself after the pop. Leaving a
+  page needs nothing: Flutter moves focus down on a pop, and a swipe back makes the leaving page
+  unfocusable as it starts. `MobileShell` wraps each hidden tab in `ExcludeFocus`: the tab being
+  left takes its keyboard with it, and a late request on a hidden tab is refused. Desktops keep
+  Flutter's restore (`phoneKeyboardRulesOn` is iOS and Android only). Tests
+  `test/widget/mobile_keyboard_test.dart`.
 - A drag that brings a page in (`HollowSwipeIn`) lands nothing once its page is no longer
   current: a route pushed mid-drag (the lock cover, a call, a dialog) cancels the finger
   as a RELEASE, and must stay on top. Its preview is a raw entry: `OverlayHosts`.

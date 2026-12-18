@@ -211,9 +211,14 @@ class _MobileShellState extends ConsumerState<MobileShell> {
               child: Stack(
                 children: [
                   // Switching tabs is instant; every tab stays mounted so
-                  // its scroll and state survive the switch.
+                  // its scroll and state survive the switch. A hidden tab
+                  // holds no focus: the tab being left takes its keyboard
+                  // with it, and no late request raises one there.
                   for (final MapEntry(key: tab, value: body) in _tabs.entries)
-                    Offstage(offstage: tab != currentTab, child: body),
+                    ExcludeFocus(
+                      excluding: tab != currentTab,
+                      child: Offstage(offstage: tab != currentTab, child: body),
+                    ),
                 ],
               ),
             ),
