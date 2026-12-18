@@ -456,7 +456,7 @@ class _GifPickerBodyState extends ConsumerState<GifPickerBody> {
     // query or the old grid sits there. `ref.listen` belongs in build and
     // no-ops in initState, and the re-query waits a frame because _runQuery
     // calls setState from inside someone else's build.
-    void requery(_, __) => WidgetsBinding.instance.addPostFrameCallback((_) {
+    void requery(_, _) => WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _runQuery();
         });
     ref.listen(gifRatingHereProvider, requery);

@@ -90,11 +90,11 @@ void main() {
     const blue = Color(0xff3366ff); // design-ignore: test fixture colour
     await tester.pumpWidget(MaterialApp(
       theme: HollowThemeData.dark(),
-      home: Scaffold(
+      home: const Scaffold(
         body: Center(
           child: TypingIndicatorBar(
-            names: const ['Ada', 'Bo'],
-            paints: [const NamePaint([_red]), const NamePaint([blue])],
+            names: ['Ada', 'Bo'],
+            paints: [NamePaint([_red]), NamePaint([blue])],
           ),
         ),
       ),

@@ -25,7 +25,7 @@ const _enterKeys = {
 /// no Windows code for the numpad one.
 TargetPlatformVariant _platformsFor(LogicalKeyboardKey key) =>
     key == LogicalKeyboardKey.numpadEnter
-        ? TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.linux})
+        ? const TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.linux})
         : TargetPlatformVariant.desktop();
 
 void main() {

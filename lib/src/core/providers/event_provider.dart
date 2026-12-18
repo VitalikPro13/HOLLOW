@@ -1766,8 +1766,7 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_GossipRelayFile(
             :final broadcastId, :final ttl, :final originPeerId,
             :final filePath, :final totalSize, :final kind,
-            :final shardIndex, :final excludePeerId,
-            :final serverId, :final channelId):
+            :final shardIndex, :final excludePeerId):
         ref.read(webRtcProvider.notifier).relayBroadcast(
           broadcastId: broadcastId,
           ttl: ttl,

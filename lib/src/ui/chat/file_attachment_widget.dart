@@ -455,11 +455,10 @@ class FileAttachmentWidget extends ConsumerWidget {
             ),
             const SizedBox(height: HollowSpacing.sm),
             Text(
-              vaultPhase != null
-                  ? vaultPhase
-                  : progress > 0
+              vaultPhase ??
+                  (progress > 0
                       ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
-                      : 'Downloading...',
+                      : 'Downloading...'),
               style: HollowTypography.micro.copyWith(color: hollow.textSecondary),
             ),
           ] else if (progress > 0 && progress < 1) ...[

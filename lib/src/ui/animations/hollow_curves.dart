@@ -17,24 +17,21 @@ abstract final class HollowCurves {
 /// controller starts), never once in `initState`, so a live Reduce motion
 /// change reaches widgets that are already on screen.
 abstract final class HollowDurations {
-  static bool _disabled = false;
-
-  static set animationsDisabled(bool value) => _disabled = value;
-  static bool get animationsDisabled => _disabled;
+  static bool animationsDisabled = false;
 
   /// Something leaving: a popover, a tooltip, a toast. Exits are quicker than
   /// entrances because nobody waits to watch a thing go.
   static Duration get exit =>
-      _disabled ? Duration.zero : const Duration(milliseconds: 100);
+      animationsDisabled ? Duration.zero : const Duration(milliseconds: 100);
 
   static Duration get fast =>
-      _disabled ? Duration.zero : const Duration(milliseconds: 150);
+      animationsDisabled ? Duration.zero : const Duration(milliseconds: 150);
 
   static Duration get normal =>
-      _disabled ? Duration.zero : const Duration(milliseconds: 250);
+      animationsDisabled ? Duration.zero : const Duration(milliseconds: 250);
 
   static Duration get slow =>
-      _disabled ? Duration.zero : const Duration(milliseconds: 400);
+      animationsDisabled ? Duration.zero : const Duration(milliseconds: 400);
 }
 
 /// The one motion for things that arrive on top of the app (design language

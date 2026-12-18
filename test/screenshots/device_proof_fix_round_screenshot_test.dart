@@ -168,13 +168,15 @@ void main() {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Container(
+                    ColoredBox(
                       color: hollow.surface,
-                      padding: const EdgeInsets.all(HollowSpacing.sm),
-                      child: MediaQuery.withNoTextScaling(
-                        child: Text(label,
-                            style: HollowTypography.caption
-                                .copyWith(color: hollow.textSecondary)),
+                      child: Padding(
+                        padding: const EdgeInsets.all(HollowSpacing.sm),
+                        child: MediaQuery.withNoTextScaling(
+                          child: Text(label,
+                              style: HollowTypography.caption
+                                  .copyWith(color: hollow.textSecondary)),
+                        ),
                       ),
                     ),
                     Expanded(

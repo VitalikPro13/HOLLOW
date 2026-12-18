@@ -56,7 +56,7 @@ class _Autoplay extends GifAutoplayNotifier {
 class _EmptyCatalog extends GifCatalog {
   @override
   gifs_api.GifPage? peek(String query, int page, String rating) =>
-      gifs_api.GifPage(items: const [], page: 1, hasNext: false, backoffUntil: 0);
+      const gifs_api.GifPage(items: [], page: 1, hasNext: false, backoffUntil: 0);
 
   @override
   Future<gifs_api.GifPage> page(String query, int page, String rating) async =>
@@ -362,14 +362,14 @@ void main() {
         },
       );
 
-  Widget phoneSettings() => MobileSettingsSubPage(
+  Widget phoneSettings() => const MobileSettingsSubPage(
         title: kExpressionsTitle,
         child: SettingsDensity(
           touch: true,
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(HollowSpacing.lg,
+            padding: EdgeInsets.fromLTRB(HollowSpacing.lg,
                 HollowSpacing.sm, HollowSpacing.lg, HollowSpacing.xl),
-            child: const ExpressionsSettingsPage(),
+            child: ExpressionsSettingsPage(),
           ),
         ),
       );

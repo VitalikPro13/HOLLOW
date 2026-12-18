@@ -108,6 +108,8 @@ class RTCVideoViewState extends State<RTCVideoView> {
             capturedFrame = img;
           });
         }
+      // Web is no Hollow target; upstream's check is kept as it is.
+      // ignore: invalid_runtime_check_with_js_interop_types
       } on web.DOMException catch (err) {
         lastFrameTime = null;
         if (err.name == 'InvalidStateError') {

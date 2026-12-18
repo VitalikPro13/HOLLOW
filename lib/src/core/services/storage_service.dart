@@ -1,4 +1,3 @@
-import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:hollow/src/rust/api/storage.dart' as ffi;
 
 /// Thin wrapper around the FFI storage layer for testability.

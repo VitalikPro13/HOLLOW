@@ -48,7 +48,7 @@ Future<(double, double, double, double)> _ends(
 }
 
 void main() {
-  final paint = NamePaint(const [_red, _blue]);
+  final paint = const NamePaint([_red, _blue]);
 
   Future<void> check(WidgetTester tester, String label,
       Widget Function(Widget name) wrap) async {

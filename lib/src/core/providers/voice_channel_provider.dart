@@ -4,7 +4,6 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -74,7 +73,7 @@ class PeerAudioState {
 
 /// Immutable state for voice channel participation.
 class VoiceChannelState {
-  /// Map: server_id -> channel_id -> Set<peer_id>
+  /// Map: server_id -> channel_id -> `Set<peer_id>`
   final Map<String, Map<String, Set<String>>> participants;
 
   /// The voice channel the local user is currently in (null = not in any).
@@ -5310,7 +5309,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   ) async {
     if (!state.isInVoiceChannel) return;
     if (state.currentServerId != serverId ||
-        state.currentChannelId != channelId) return;
+        state.currentChannelId != channelId) {
+      return;
+    }
 
     final neighborSet = gossipNeighbors.toSet();
     final oldMode = state.voiceMode;

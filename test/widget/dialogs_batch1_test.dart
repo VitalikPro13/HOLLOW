@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/server_info.dart';
@@ -254,7 +253,7 @@ void main() {
     });
 
     testWidgets('a signature that does not match is invalid', (tester) async {
-      api.proof = network_api.MessageProofV2(
+      api.proof = const network_api.MessageProofV2(
         hasSignature: true,
         valid: false,
         sigVersion: 0,

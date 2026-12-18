@@ -1498,7 +1498,7 @@ class ChannelChatNotifier
       // Prefer the SENDER (most likely holder) when online, else any other online
       // member (sorted for determinism). ONE request only: Rust reroutes a failed
       // target, and parallel streams would poison the single FileHeader AES key.
-      final senderMaster = links.identityOf(msg.senderId ?? '');
+      final senderMaster = links.identityOf(msg.senderId);
       final others = onlineMembers
           .where((m) => m != senderMaster && m != myMaster)
           .toList()

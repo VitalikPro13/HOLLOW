@@ -45,13 +45,13 @@ class ScreenAudioRenderer {
 
     if (Platform.isWindows) {
       candidates.add(
-        '$appDir$sep..${sep}..${sep}..${sep}..${sep}..${sep}packages'
+        '$appDir$sep..$sep..$sep..$sep..$sep..${sep}packages'
         '${sep}flutter_webrtc${sep}test_apps${sep}screen_audio_test'
         '${sep}build${sep}Release${sep}screen_audio_test.exe',
       );
     } else {
       candidates.add(
-        '$appDir$sep..${sep}..${sep}..${sep}..${sep}..${sep}packages'
+        '$appDir$sep..$sep..$sep..$sep..$sep..${sep}packages'
         '${sep}flutter_webrtc${sep}test_apps${sep}screen_audio_test'
         '${sep}build${sep}screen_audio_test',
       );
