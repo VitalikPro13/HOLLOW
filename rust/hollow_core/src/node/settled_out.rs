@@ -814,6 +814,8 @@ pub(crate) fn tick(desk: &mut Desk, cx: &TickCtx<'_>, now: Instant) -> Tick {
         };
         let targets = ask_targets(auth.counted.iter().cloned(), &cx.device.peer_id());
         hollow_log!("[HOLLOW-CRDT] Asking {} owner device(s) whether the restore of {sid} kept us", targets.len());
+        #[cfg(test)]
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((cx.us.to_string(), sid.clone()));
         for t in targets {
             super::olm_lane::carry(cx.ws_cmd_tx, &t, Some(&sid), &ask, super::olm_lane::NoSession::Reach);
         }
@@ -853,6 +855,15 @@ pub(crate) static NO_ASKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new
 pub(crate) static NO_TELLING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static NO_ANSWERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// TEST-ONLY: every ask round sent, as (our master, server), so a case can tell that an
+/// ask it expects silence to has really left.
+#[cfg(test)]
+pub(crate) static ASKED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn asked(master: &str, server: &str) -> usize {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(m, s)| m == master && s == server).count()
+}
 
 fn quiet_for_test(_list: u8, _master: &str) -> bool {
     #[cfg(test)]

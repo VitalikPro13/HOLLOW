@@ -113,6 +113,9 @@ struct Memo {
     /// The last compared set, for the burst of asks a reconnect makes: (what it was built
     /// from, (ms, id, index into the log, or into the kept ops when `kept`)).
     last: Option<(SetStamp, Vec<Row>)>,
+    /// How many sets were built, so a test sees reuse without timing it.
+    #[cfg(test)]
+    builds: usize,
 }
 
 /// One op of a cached set: (ms, id, index into the log, or into the kept ops when true).
@@ -309,6 +312,10 @@ pub fn entries<'a>(state: &'a ServerState, kept: &[KeptRef<'a>], asker: Option<A
     rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     let out = rebuild(&rows);
     memo.last = Some((stamp, rows));
+    #[cfg(test)]
+    {
+        memo.builds += 1;
+    }
     out
 }
 

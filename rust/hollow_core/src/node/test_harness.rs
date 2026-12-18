@@ -88296,6 +88296,13 @@ async fn hs286_floor(tags: [u8; 6], k_dropped: bool) -> Hs286Floor {
     relay.set_online(&d2.device_id, true);
     let holds_both = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&j_master) && s.is_member(&k_master));
     assert!(wait_until(40, async || holds_both(&j).await && holds_both(&k).await && holds_both(&d2).await).await, "precondition: J, K and D2 hold both members");
+    // The settler tells only the devices its held roster of a dropped member counts
+    // (`roster_devices`). K joined while D2 was away: a roster still on its way when D2
+    // settles gets K no notice (its own asks are its way then).
+    assert!(
+        wait_until(30, async || super::settled_out::roster_devices(&d2.store(), &k_master).contains(&k.device_id)).await,
+        "precondition: D2 holds K's roster",
+    );
     let t_ms = match t_ms {
         Some(t) => t,
         None => {
@@ -88524,9 +88531,15 @@ async fn hs286_a_hidden_owner_device_answers_nothing() {
     let _quiet = Hs286Quiet::telling(&tag_kp(71).peer_id());
     let w = hs286_floor([71, 72, 73, 74, 75, 76], true).await;
     let (k, sid) = (&w.k, w.sid.clone());
+    // K asks only once D2 is hidden: an ask D2 met on screen, between its settling and
+    // the switch, was rightly answered and failed this test (2 of 10 PC runs).
+    let quiet_k = Hs286Quiet::asks(&k.master_id);
     hs286_settle(&w).await;
     w.relay.set_background(&w.d2, true);
+    let asked_before = super::settled_out::asked(&k.master_id, &sid);
+    drop(quiet_k);
     assert!(!wait_until(12, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "a backgrounded owner device answered K's ask");
+    assert!(super::settled_out::asked(&k.master_id, &sid) > asked_before, "K sent no ask while D2 was hidden, so the silence proves nothing");
     assert_eq!(a16g_listing(k, &sid).await, Some(Restoring));
     w.relay.set_background(&w.d2, false);
     assert!(wait_until(60, async || a16g_listing(k, &sid).await == Some(HeldOut)).await, "the owner device back on screen never answered");

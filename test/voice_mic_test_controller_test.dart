@@ -4,6 +4,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/services/mic_level_capture.dart';
 import 'package:hollow/src/core/services/overlay_mic.dart';
@@ -74,13 +75,19 @@ void main() {
     expect(renders.single.preset, VoicePreset.defaults);
 
     current = VoiceChainSettings.natural;
-    c.settingsChanged();
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    c.settingsChanged();
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    expect(renders.length, 1, reason: 'waits for the changes to stop');
-    await Future<void>.delayed(const Duration(milliseconds: 400));
-    expect(renders.length, 2, reason: 'one render for a burst of changes');
+    // Fake time: the debounce (400 ms) is judged exactly, never against a
+    // loaded machine's timer slack.
+    fakeAsync((time) {
+      c.settingsChanged();
+      time.elapse(const Duration(milliseconds: 300));
+      c.settingsChanged();
+      time.elapse(const Duration(milliseconds: 399));
+      expect(renders.length, 1, reason: 'waits for the changes to stop');
+      time.elapse(const Duration(milliseconds: 1));
+      expect(renders.length, 2, reason: 'one render for a burst of changes');
+      time.elapse(const Duration(seconds: 2));
+      expect(renders.length, 2, reason: 'and no other');
+    });
     expect(renders.last.preset, VoicePreset.natural);
     c.dispose();
   });
@@ -94,8 +101,10 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     await c.finish();
     c.discard();
-    c.settingsChanged();
-    await Future<void>.delayed(const Duration(milliseconds: 500));
+    fakeAsync((time) {
+      c.settingsChanged();
+      time.elapse(const Duration(seconds: 2));
+    });
     expect(renders.length, 1);
     c.dispose();
   });

@@ -125,6 +125,8 @@ dev_dependencies:
     sdk: flutter
   # The fleet probe's `mem` op reads its own isolate's heap (leak soaks, #176).
   vm_service: ^15.0.2
+  # Tests drive timers with fake time (voice_mic_test_controller_test).
+  fake_async: ^1.3.3
   freezed: ^4.0.3
   build_runner: ^2.17.1
   flutter_launcher_icons: ^0.14.4

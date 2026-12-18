@@ -1891,10 +1891,12 @@ mod tests {
         state.apply_op(&op).unwrap();
         let (tx, mut rx) = mpsc::channel(8);
         let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        // A real path: the refusal may lease the store, and a bare name lands in the crate dir.
+        let (_tmp, db, pass) = temp_db();
         handle_vault_upload_file(
             &states, &tx, &HashMap::new(), &cmd_tx, &local,
             "srv".into(), "srv-general".into(), "a.txt".into(), "text/plain".into(), "m1".into(),
-            vec![1, 2, 3], vec![0; 32], vec![0; 12], 3, "c".repeat(64), "unused.db", "00",
+            vec![1, 2, 3], vec![0; 32], vec![0; 12], 3, "c".repeat(64), &db, &pass,
         ).await;
         assert!(
             matches!(rx.try_recv(), Ok(NetworkEvent::VaultUploadFailed { .. })),

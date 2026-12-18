@@ -1698,16 +1698,19 @@ pub(crate) mod tests {
     /// the first of a few for which `pick` holds. Wide enough that a `cp` whose content id
     /// sorts near the top still finds one (64 tries failed about one run in 65).
     fn variant_at(cp: &CrdtOp, pick: impl Fn(&CrdtOp) -> bool) -> CrdtOp {
-        (0..4096)
+        // The content id leaves out the signatures: search unsigned, sign the one found.
+        // A wide search, since a miss has chance 1/(N+1) for an id that moves per run.
+        let mut v = (0..1u32 << 20)
             .map(|i| {
                 let mut v = cp.clone();
                 v.payload = P::ServerRenamed { new_name: format!("v{i}") };
-                v.sign(&keys(OWNER).0, &keys(OWNER).2);
-                v.sign_device(&keys(PHONE).0);
                 v
             })
             .find(|v| pick(v))
-            .expect("a variant")
+            .expect("a variant");
+        v.sign(&keys(OWNER).0, &keys(OWNER).2);
+        v.sign_device(&keys(PHONE).0);
+        v
     }
 
     /// HOL-SEC-225: B is the answered checkpoint itself, found by its own content id, even
