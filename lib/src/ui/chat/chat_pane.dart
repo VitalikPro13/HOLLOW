@@ -49,7 +49,6 @@ import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -91,6 +90,7 @@ import 'package:hollow/src/ui/chat/expression_picker.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 // The twins' shared building blocks live in chat_pane_shared.dart, re-exported
 // here for the existing consumers (mobile routes, archive viewers).
@@ -280,6 +280,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
 
   @override
   void dispose() {
+    unawaited(forgetPickedCopies(_staged));
     _urlDebounce?.cancel();
     _latePreview.disarm();
     _emoteAutocomplete.dismiss();
@@ -573,8 +574,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     if (!mounted || incoming.isEmpty) return;
     final accepted = await admitStagedAttachments(context,
         current: _staged, incoming: incoming);
+    final staged = mounted ? appendStaged(_staged, accepted) : _staged;
+    unawaited(forgetPickedCopies(incoming, kept: staged));
     if (!mounted || accepted.isEmpty) return;
-    setState(() => _staged = appendStaged(_staged, accepted));
+    setState(() => _staged = staged);
     _focusNode.requestFocus();
   }
 
@@ -582,12 +585,13 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     if (_isPicking) return;
     _isPicking = true;
     try {
-      final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+      final result = await PickedCopies.pickFiles(allowMultiple: true);
       if (result == null || result.files.isEmpty) return;
       await _stageFiles([
         for (final f in result.files)
           if (f.path != null)
-            StagedAttachment(path: f.path!, name: f.name, sizeBytes: f.size),
+            StagedAttachment(
+                path: f.path!, name: f.name, sizeBytes: f.size, picked: true),
       ]);
       // Defer the re-focus until the OS has returned window focus from the
       // native file dialog: a synchronous requestFocus() marks the node focused
@@ -674,6 +678,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
+        if (read) unawaited(forgetPickedCopies([item]));
       },
     );
     if (outcome.failed > 0 && mounted) {
@@ -1241,8 +1246,11 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           if (_staged.isNotEmpty)
             StagedAttachmentStrip(
               items: _staged,
-              onRemove: (i) =>
-                  setState(() => _staged = [..._staged]..removeAt(i)),
+              onRemove: (i) {
+                final gone = _staged[i];
+                setState(() => _staged = [..._staged]..removeAt(i));
+                unawaited(forgetPickedCopies([gone], kept: _staged));
+              },
               onReorder: (from, to) =>
                   setState(() => _staged = reorderStaged(_staged, from, to)),
             ),

@@ -155,25 +155,8 @@ fn write_zip_fixtures() {
             &root.join("vault"),
         )
         .unwrap();
-        let shard = [9u8; 512];
-        let cid = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(shard));
-        let manifest = crate::vault::pipeline::VaultManifest {
-            content_id: cid.clone(),
-            encryption_key: "00".repeat(32),
-            nonce: "00".repeat(12),
-            original_size: 512,
-            k: 0,
-            m: 0,
-            shard_count: 1,
-            file_name: "shard.bin".into(),
-            mime_type: "application/octet-stream".into(),
-            storage_tier: "standard".into(),
-            created_at: 1_700_000_000,
-            creator_peer_id: keypair.peer_id(),
-            channel_id: CHANNEL.into(),
-            message_id: "mid-zip-1".into(),
-            shard_hashes: Vec::new(),
-        };
+        let (shard, manifest) = fixture_shard(&keypair.peer_id());
+        let cid = manifest.content_id.clone();
         store.save_manifest(SERVER, CHANNEL, &manifest).unwrap();
         store
             .store_shard(SERVER, &cid, 0, 0, 0, 512, crate::vault::content_store::StorageTier::from_str("standard"), &shard)
@@ -190,6 +173,29 @@ fn write_zip_fixtures() {
     std::fs::write(out.join("release_slash.zip"), release_style_zip(false)).unwrap();
     let mut stamp = std::fs::File::create(out.join("written_by.txt")).unwrap();
     writeln!(stamp, "{}", env!("CARGO_PKG_VERSION")).unwrap();
+}
+
+/// The vault shard the fixtures carry, and its manifest.
+fn fixture_shard(creator: &str) -> ([u8; 512], crate::vault::pipeline::VaultManifest) {
+    let shard = [9u8; 512];
+    let manifest = crate::vault::pipeline::VaultManifest {
+        content_id: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(shard)),
+        encryption_key: "00".repeat(32),
+        nonce: "00".repeat(12),
+        original_size: 512,
+        k: 0,
+        m: 0,
+        shard_count: 1,
+        file_name: "shard.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        storage_tier: "standard".into(),
+        created_at: 1_700_000_000,
+        creator_peer_id: creator.into(),
+        channel_id: CHANNEL.into(),
+        message_id: "mid-zip-1".into(),
+        shard_hashes: Vec::new(),
+    };
+    (shard, manifest)
 }
 
 /// Reads one fixture through the path the app imports it by; `Ok` names what landed.
@@ -237,11 +243,19 @@ fn load_one(path: &Path, work: &Path) -> Result<String, String> {
         return landed(&root);
     }
     if name.ends_with(".hollow-archive") {
+        let root = fresh("archive");
+        crate::node::at_rest::reset_for_test();
+        crate::node::at_rest::init(root.join("messages.db").to_str().unwrap(), &"7a".repeat(32))?;
         let loaded = crate::archive::loader::load_archive(&bytes)?;
+        let unpacked = loaded.files_dir.as_ref().and_then(|d| std::fs::read_dir(d).ok()).map(|d| d.count()).unwrap_or(0);
+        if let Some(dir) = &loaded.files_dir {
+            let _ = crate::archive::loader::close_view(dir);
+        }
+        // The next fixture's root brings its own ring.
+        crate::node::at_rest::reset_for_test();
         if !loaded.archive_signature_valid || loaded.messages.is_empty() {
             return Err(format!("signature valid {}, {} messages", loaded.archive_signature_valid, loaded.messages.len()));
         }
-        let unpacked = loaded.files_dir.as_ref().and_then(|d| std::fs::read_dir(d).ok()).map(|d| d.count()).unwrap_or(0);
         let included = loaded.file_metadata.iter().filter(|f| f.included).count();
         if included != unpacked {
             return Err(format!("{included} attachment(s) listed, {unpacked} unpacked"));
@@ -268,9 +282,21 @@ fn load_one(path: &Path, work: &Path) -> Result<String, String> {
         return Ok(format!("verified, {} file(s)", v.files.len()));
     }
     if name.ends_with(".hollow-shards") {
-        data_root(&work.join("shards"), 0x5c);
+        // An ex-member's fallback bundle (HOL-SEC-206): no server state here, so none of
+        // the bundle's manifests is believed, and its shard lands against the manifest
+        // this root already holds.
+        let root = work.join("shards");
+        let keypair = data_root(&root, 0x5c);
+        let proto = keypair.to_protobuf_encoding().unwrap();
+        let held = crate::vault::content_store::ContentStore::open(
+            root.join("messages.db").to_str().unwrap(),
+            &hex::encode(&proto[..32]),
+            &root.join("vault"),
+        )?;
+        held.save_manifest(SERVER, CHANNEL, &fixture_shard("creator").1)?;
+        drop(held);
         let got = crate::api::archive::import_server_shards(path.to_string_lossy().into_owned())?;
-        if got.manifests_imported == 0 || got.shards_imported == 0 {
+        if got.manifests_imported != 0 || got.shards_imported == 0 {
             return Err(format!("{} manifest(s), {} shard(s) imported", got.manifests_imported, got.shards_imported));
         }
         return Ok(format!(
@@ -457,7 +483,7 @@ fn hostile_answers(path: &Path, work: &Path) -> Vec<String> {
     data_root(&work.join("root"), 0x5d);
     vec![
         format!("snapshot   {}", if crate::api::storage::fuzz_check_snapshot(&bytes) { "ACCEPTED".into() } else { short(crate::api::storage::import_snapshot_bytes(&bytes).map(|_| "landed".into())) }),
-        format!("archive    {}", short(crate::archive::loader::load_archive(&bytes).map(|l| format!("{} messages", l.messages.len())))),
+        format!("archive    {}", short(crate::archive::loader::read_archive(&bytes).map(|l| format!("{} messages", l.messages.len())))),
         format!("stickers   {}", short(crate::api::stickers::import_sticker_pack(p.clone(), String::new()).map(|r| format!("{} added", r.added)))),
         format!("hollowpack {}", short(crate::hollowpack::verify_pack(&bytes).map(|v| format!("{} files", v.files.len())))),
         format!("shards     {}", short(crate::api::archive::import_server_shards(p.clone()).map(|r| format!("{} shards", r.shards_imported)))),

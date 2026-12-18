@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use base64::Engine;
@@ -13,12 +13,22 @@ type ZipReader<'a> = zip::ZipArchive<std::io::Cursor<&'a [u8]>>;
 const ARCHIVE_MIN_UNPACKED: u64 = 256 << 20;
 const ARCHIVE_UNPACK_RATIO: u64 = 16;
 
-/// Load and verify a `.hollow-archive` zip from bytes.
+/// Load and verify a `.hollow-archive` zip from bytes for the viewer.
 ///
 /// Returns the full archive data with per-message and archive-level
-/// signature verification results. Extracted file bytes (if any) are
-/// written to a temp directory whose path is returned in `files_dir`.
+/// signature verification results. The attachments are sealed into a folder
+/// of this load's own, `files_dir`, which [`close_view`] deletes.
 pub(crate) fn load_archive(zip_bytes: &[u8]) -> Result<LoadedArchive, String> {
+    read_archive_into(zip_bytes, true)
+}
+
+/// [`load_archive`] that writes nothing: `files_dir` is `None` and no attachment counts
+/// as included.
+pub(crate) fn read_archive(zip_bytes: &[u8]) -> Result<LoadedArchive, String> {
+    read_archive_into(zip_bytes, false)
+}
+
+fn read_archive_into(zip_bytes: &[u8], unpack: bool) -> Result<LoadedArchive, String> {
     let cursor = std::io::Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| format!("Invalid archive: failed to open zip: {e}"))?;
@@ -47,7 +57,11 @@ pub(crate) fn load_archive(zip_bytes: &[u8]) -> Result<LoadedArchive, String> {
 
     let mut file_metadata = parse_file_metadata(&entries.file_meta_entries);
 
-    let files_dir = extract_files_to_temp(&entries.file_data_entries);
+    let (files_dir, landed) = if unpack {
+        seal_files_for_view(&entries.file_data_entries)
+    } else {
+        (None, BTreeSet::new())
+    };
 
     let msg_type = if manifest.archive_type == "dm" { "dm" } else { "ch" };
     let is_dm = manifest.archive_type == "dm";
@@ -71,7 +85,7 @@ pub(crate) fn load_archive(zip_bytes: &[u8]) -> Result<LoadedArchive, String> {
     // The viewer opens `{files_dir}/{file_id}.{file_ext}`: only a file that landed there
     // under exactly that name is included.
     for fm in &mut file_metadata {
-        fm.included = fm.included && entries.file_data_entries.contains_key(&format!("{}.{}", fm.file_id, fm.file_ext));
+        fm.included = fm.included && landed.contains(&format!("{}.{}", fm.file_id, fm.file_ext));
     }
 
     Ok(LoadedArchive {
@@ -244,19 +258,78 @@ fn parse_file_metadata(file_meta_entries: &BTreeMap<String, Vec<u8>>) -> Vec<Arc
     file_metadata
 }
 
-/// Write extracted file bytes to a temp directory; returns its path
-/// (or `None` when the archive contains no file bytes).
-fn extract_files_to_temp(file_data_entries: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+/// Names a viewer load's folder under `data_dir()/temp`: the prefix and 32 hex digits.
+const VIEW_PREFIX: &str = "archive_view_";
+
+fn is_view_name(name: &str) -> bool {
+    name.strip_prefix(VIEW_PREFIX)
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Seals the attachments into a new folder under the data root's temp, which every boot
+/// empties and every wipe erases; returns the folder and the names that landed. Sealed,
+/// because they are content files (at-rest rule): a locked or missing key ring lands
+/// nothing rather than plaintext.
+fn seal_files_for_view(file_data_entries: &BTreeMap<String, Vec<u8>>) -> (Option<String>, BTreeSet<String>) {
+    let mut landed = BTreeSet::new();
     if file_data_entries.is_empty() {
-        return None;
+        return (None, landed);
     }
-    let tmp = std::env::temp_dir().join(format!("hollow-archive-{}", export_timestamp_slug()));
-    let _ = std::fs::create_dir_all(&tmp);
+    let mut id = [0u8; 16];
+    let Ok(temp) = crate::identity::data_dir().map(|d| d.join("temp")) else { return (None, landed) };
+    if getrandom::fill(&mut id).is_err() {
+        return (None, landed);
+    }
+    let name = format!("{VIEW_PREFIX}{}", hex::encode(id));
+    let dir = temp.join(&name);
+    // Held before it exists: a node start in between must not take it.
+    crate::node::at_rest::hold_in_temp(&name);
+    if std::fs::create_dir_all(&dir).is_err() {
+        crate::node::at_rest::release_in_temp(&name);
+        return (None, landed);
+    }
     for (name, bytes) in file_data_entries {
-        let path = tmp.join(name);
-        let _ = std::fs::write(&path, bytes);
+        if crate::node::at_rest::write_all(&dir.join(name), bytes).is_ok() {
+            landed.insert(name.clone());
+        }
     }
-    Some(tmp.to_string_lossy().to_string())
+    if landed.is_empty() {
+        crate::node::at_rest::erase_tree(&dir);
+        crate::node::at_rest::release_in_temp(&name);
+        return (None, landed);
+    }
+    (Some(dir.to_string_lossy().into_owned()), landed)
+}
+
+/// Deletes one viewer load's folder with its files' key rows. Anything but a folder
+/// [`load_archive`] made directly in the data root's temp is refused.
+pub(crate) fn close_view(files_dir: &str) -> Result<(), String> {
+    let dir = std::path::Path::new(files_dir);
+    let temp = crate::identity::data_dir()?.join("temp");
+    let name = dir.file_name().and_then(|n| n.to_str()).filter(|n| is_view_name(n));
+    let Some(name) = name.filter(|_| dir.parent() == Some(temp.as_path())) else {
+        return Err("Not an archive view folder".to_string());
+    };
+    crate::node::at_rest::erase_tree(dir);
+    crate::node::at_rest::release_in_temp(name);
+    Ok(())
+}
+
+/// Removes what versions through 0.15.2 unpacked into the OS temp folder
+/// (`hollow-archive-<ms>`, in plain, never deleted). Only folders under exactly that
+/// name; the folder is shared with other programs, so nothing is zeroed through it.
+pub(crate) fn sweep_legacy_unpacks_in(temp: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(temp) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let old = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("hollow-archive-"))
+            .is_some_and(|ms| !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit()));
+        if old && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Verify a single message's Ed25519 signature against its signing payload.
@@ -401,7 +474,7 @@ fn verify_archive_level_signature(
 
 /// Quick-verify an archive: parse, check signatures, return summary.
 pub(crate) fn verify_archive(zip_bytes: &[u8]) -> Result<VerifyResult, String> {
-    let loaded = load_archive(zip_bytes)?;
+    let loaded = read_archive(zip_bytes)?;
 
     let mut valid = 0u32;
     let mut invalid = 0u32;
@@ -507,29 +580,12 @@ fn verify_archive_signature(
     NativeKeypair::verify_peer_signature(&pk_bytes, &sig_bytes, signed).unwrap_or(false)
 }
 
-/// Generate a short timestamp slug for temp directory naming.
-fn export_timestamp_slug() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .to_string()
-}
-
-/// An archive someone exported, loaded as the viewer loads it; whatever it unpacked
-/// is removed again (fuzzing and its replay tests).
+/// An archive someone exported, read as the viewer reads it short of sealing the
+/// attachments, which needs a data root and its key ring (fuzzing and its replay tests).
 #[cfg(any(fuzzing, test))]
 pub(crate) mod fuzz_hooks {
     pub(crate) fn load(zip_bytes: &[u8]) -> bool {
-        match super::load_archive(zip_bytes) {
-            Ok(loaded) => {
-                if let Some(dir) = loaded.files_dir {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
-                true
-            }
-            Err(_) => false,
-        }
+        super::read_archive(zip_bytes).is_ok()
     }
 }
 
@@ -538,7 +594,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    fn archive_of(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    pub(super) fn archive_of(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
         archive_in_format(ARCHIVE_WRITE_FORMAT, entries)
     }
 
@@ -567,7 +623,20 @@ mod tests {
         out.into_inner()
     }
 
-    fn meta(file_id: &str, ext: &str) -> Vec<u8> {
+    /// A data root of its own with the file key ring on it, under the lock every test of
+    /// the process-global ring and data dir takes.
+    pub(super) fn viewer_root() -> (std::sync::MutexGuard<'static, ()>, crate::test_tmp::TestDir) {
+        let guard = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().unwrap();
+        // SAFETY: serialized by the lock above.
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        crate::node::at_rest::reset_for_test();
+        let db = dir.path().join("messages.db");
+        crate::node::at_rest::init(db.to_str().unwrap(), &"7a".repeat(32)).unwrap();
+        (guard, dir)
+    }
+
+    pub(super) fn meta(file_id: &str, ext: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "file_id": file_id, "file_name": "x", "file_ext": ext, "mime_type": "image/png",
             "size_bytes": 5, "is_image": true, "included": true,
@@ -580,9 +649,9 @@ mod tests {
     /// and the viewer is pointed only at what landed there.
     #[test]
     fn an_archive_lands_attachments_only_in_its_own_folder() {
-        let tmp = crate::test_tmp::tempdir().unwrap();
+        let (_g, tmp) = viewer_root();
         let escaped_name = format!("hollow-archive-escape-{}.bin", std::process::id());
-        let escaped = std::env::temp_dir().join(&escaped_name);
+        let escaped = tmp.path().join("temp").join(&escaped_name);
         let _ = std::fs::remove_file(&escaped);
         let loaded = load_archive(&archive_of(&[
             (format!("files/../{escaped_name}"), b"planted".to_vec()),
@@ -595,8 +664,8 @@ mod tests {
         assert!(!escaped_landed, "a relative name wrote out of the viewer's folder");
         let loaded = loaded.expect("an archive with one bad name still opens");
         let dir = std::path::PathBuf::from(loaded.files_dir.clone().expect("the genuine file landed"));
-        let landed = std::fs::read(dir.join("ab12.png"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let landed = crate::node::at_rest::read_all(&dir.join("ab12.png"));
+        let _ = close_view(&dir.to_string_lossy());
         assert_eq!(landed.unwrap(), b"image");
         let included: BTreeMap<&str, bool> =
             loaded.file_metadata.iter().map(|f| (f.file_id.as_str(), f.included)).collect();
@@ -606,7 +675,7 @@ mod tests {
         let absolute = tmp.path().join("absolute.bin");
         let loaded = load_archive(&archive_of(&[(format!("files/{}", absolute.display()), b"planted".to_vec())]));
         if let Ok(LoadedArchive { files_dir: Some(dir), .. }) = &loaded {
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = close_view(dir);
         }
         assert!(!absolute.exists(), "an absolute name wrote where it pointed");
 
@@ -618,7 +687,7 @@ mod tests {
             let leaf = format!("hollow-drive-escape-{}.bin", std::process::id());
             let loaded = load_archive(&archive_of(&[(format!("files/{drive}{leaf}"), b"planted".to_vec())]));
             if let Ok(LoadedArchive { files_dir: Some(dir), .. }) = &loaded {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = close_view(dir);
             }
             let escaped = cwd.join(&leaf).exists();
             let _ = std::fs::remove_file(cwd.join(&leaf));
@@ -777,5 +846,192 @@ mod w1_archive_tests {
             let verdict = loaded.per_message_results.iter().find(|v| v.message_id == "w1-arch-ch").unwrap();
             assert!(verdict.signature_valid, "{kind}: the viewer verifies the v4 post");
         }
+    }
+}
+
+// x1-r4-archive-view
+#[cfg(test)]
+mod x1_r4_view_tests {
+    use super::tests::{archive_of, meta, viewer_root};
+    use super::*;
+    use crate::node::at_rest;
+    use std::path::PathBuf;
+
+
+    fn one_picture() -> Vec<u8> {
+        archive_of(&[
+            ("files/ab12.png".to_string(), b"image".to_vec()),
+            ("files/ab12.meta.json".to_string(), meta("ab12", "png")),
+        ])
+    }
+
+    /// The viewer's copies of an imported archive's attachments: sealed under the data
+    /// root's temp folder (emptied every boot, erased by every wipe), gone with their key
+    /// rows when the viewer closes.
+    #[test]
+    fn x1_r4_an_archive_view_seals_its_files_in_the_data_root_temp() {
+        let (_g, root) = viewer_root();
+        let loaded = load_archive(&one_picture()).unwrap();
+        let dir = PathBuf::from(loaded.files_dir.clone().expect("the picture landed"));
+        let temp = root.path().join("temp");
+        if dir.parent() != Some(temp.as_path()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("the viewer unpacked outside the data root's temp: {dir:?}");
+        }
+        let file = dir.join("ab12.png");
+        assert_ne!(std::fs::read(&file).unwrap(), b"image", "an attachment sat in plain");
+        assert_eq!(at_rest::read_all(&file).unwrap(), b"image");
+        let uid = at_rest::uid_of(&file).expect("sealed");
+        assert!(loaded.file_metadata.iter().any(|f| f.file_id == "ab12" && f.included));
+
+        close_view(dir.to_str().unwrap()).unwrap();
+        assert!(!dir.exists(), "the viewer closed and its copies stayed");
+        assert!(!at_rest::key_row_exists_for_test(&uid), "a closed view kept its key row");
+    }
+
+    /// A viewer the app was killed over: the next boot's temp wipe takes its copies and
+    /// their key rows.
+    #[test]
+    fn x1_r4_the_boot_wipe_takes_an_archive_view_a_kill_left() {
+        let (_g, root) = viewer_root();
+        let loaded = load_archive(&one_picture()).unwrap();
+        let dir = PathBuf::from(loaded.files_dir.expect("the picture landed"));
+        let under_root = dir.starts_with(root.path());
+        let uid = at_rest::uid_of(&dir.join("ab12.png"));
+
+        // The app was killed: the next process holds nothing.
+        at_rest::release_all_in_temp_for_test();
+        at_rest::wipe_temp_dir();
+
+        let left = dir.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(under_root && !left, "the boot wipe left the view at {dir:?}");
+        assert!(!uid.is_some_and(|u| at_rest::key_row_exists_for_test(&u)), "the boot wipe kept a key row");
+    }
+
+    /// Verifying an archive (its list entry, the import check) unpacks nothing.
+    #[test]
+    fn x1_r4_verifying_an_archive_unpacks_nothing() {
+        let (_g, root) = viewer_root();
+        verify_archive(&one_picture()).unwrap();
+        let temp = root.path().join("temp");
+        let landed = std::fs::read_dir(&temp).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(landed, 0, "a verify unpacked into {temp:?}");
+    }
+
+    /// Only a folder a viewer load made is ever deleted through `close_view`.
+    #[test]
+    fn x1_r4_closing_a_view_deletes_only_a_view_folder() {
+        let (_g, root) = viewer_root();
+        let files = root.path().join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("keep.bin"), b"content").unwrap();
+        let temp = root.path().join("temp");
+        let other = temp.join("vthumb_ab12");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("p.webp"), b"poster").unwrap();
+        let view_shaped = format!("archive_view_{}", "0".repeat(32));
+        let outside = root.path().join(&view_shaped);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x"), b"x").unwrap();
+        for refused in [
+            files.clone(),
+            other.clone(),
+            outside.clone(),
+            temp.join(&view_shaped).join("..").join("vthumb_ab12"),
+            temp.join("archive_view_short"),
+        ] {
+            assert!(close_view(refused.to_str().unwrap()).is_err(), "{refused:?} was not refused");
+        }
+        assert!(files.join("keep.bin").exists() && other.join("p.webp").exists() && outside.join("x").exists());
+    }
+
+    /// What versions through 0.15.2 unpacked into the OS temp folder, in plain and never
+    /// deleted, goes at boot; nothing else of that folder does.
+    #[test]
+    fn x1_r4_the_old_os_temp_unpacks_are_swept() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let old = tmp.path().join("hollow-archive-1765000000000");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("ab12.png"), b"plain").unwrap();
+        let not_ours = tmp.path().join("hollow-archive-notes");
+        std::fs::create_dir_all(&not_ours).unwrap();
+        let loose = tmp.path().join("hollow-archive-1765000000001");
+        std::fs::write(&loose, b"a file, not a folder").unwrap();
+
+        sweep_legacy_unpacks_in(tmp.path());
+
+        assert!(!old.exists(), "an old unpack stayed");
+        assert!(not_ours.exists() && loose.exists(), "the sweep took what no old version made");
+    }
+
+    /// No key ring (a locked or missing identity): the attachments land nowhere rather
+    /// than in plain, and the viewer shows them as not included.
+    #[test]
+    fn x1_r4_without_a_key_ring_no_attachment_lands() {
+        let _g = crate::node::resolver::test_lock();
+        let root = crate::test_tmp::tempdir().unwrap();
+        // SAFETY: serialized by the lock above.
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", root.path()) };
+        at_rest::reset_for_test();
+        let loaded = load_archive(&one_picture()).unwrap();
+        let landed = std::fs::read_dir(root.path().join("temp"))
+            .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        assert!(landed.is_empty(), "something landed without a key ring: {landed:?}");
+        assert!(loaded.files_dir.is_none());
+        assert!(loaded.file_metadata.iter().all(|f| !f.included), "a picture that never landed counts as included");
+    }
+
+    /// The boot wipe unlinks a link it finds in temp and never erases what it points at.
+    #[cfg(unix)]
+    #[test]
+    fn x1_r4_the_boot_wipe_never_follows_a_link() {
+        let (_g, root) = viewer_root();
+        let kept = root.path().join("files").join("ab12.png");
+        at_rest::write_all(&kept, b"image").unwrap();
+        let temp = root.path().join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::os::unix::fs::symlink(&kept, temp.join("link.png")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("files"), temp.join("link_dir")).unwrap();
+
+        at_rest::wipe_temp_dir();
+
+        assert!(std::fs::read_dir(&temp).unwrap().next().is_none(), "the links stayed");
+        assert_eq!(at_rest::read_all(&kept).unwrap(), b"image", "the wipe erased a file a link named");
+    }
+
+    /// Review rr3 F8: a node restart inside a running app keeps an open viewer's copies;
+    /// closing the viewer still takes them.
+    #[test]
+    fn x1_r5_a_node_restart_keeps_an_open_archive_view() {
+        let (_g, _root) = viewer_root();
+        let loaded = load_archive(&one_picture()).unwrap();
+        let dir = PathBuf::from(loaded.files_dir.expect("the picture landed"));
+
+        at_rest::wipe_temp_dir();
+
+        let kept = at_rest::read_all(&dir.join("ab12.png"));
+        close_view(dir.to_str().unwrap()).unwrap();
+        assert_eq!(kept.as_deref(), Ok(&b"image"[..]), "the node restart emptied an open viewer");
+        assert!(!dir.exists(), "the viewer closed and its copies stayed");
+        std::fs::create_dir_all(&dir).unwrap();
+        at_rest::wipe_temp_dir();
+        assert!(!dir.exists(), "a closed view's name stayed held");
+    }
+
+    /// Review rr3 F3: a phone keeps an imported archive sealed in the data root; the
+    /// Imported list's check and the viewer read it through the key ring.
+    #[test]
+    fn x1_r5_a_kept_archive_is_read_sealed() {
+        let (_g, root) = viewer_root();
+        let kept = root.path().join("kept").join("from_ab").join("chat.hollow-archive");
+        at_rest::write_all(&kept, &one_picture()).unwrap();
+        assert!(at_rest::uid_of(&kept).is_some());
+        let path = kept.to_string_lossy().to_string();
+        crate::api::archive::verify_archive(path.clone()).expect("a sealed archive verifies");
+        let data = crate::api::archive::load_archive(path).expect("a sealed archive opens");
+        let dir = data.files_dir.expect("its picture landed");
+        close_view(&dir).unwrap();
     }
 }

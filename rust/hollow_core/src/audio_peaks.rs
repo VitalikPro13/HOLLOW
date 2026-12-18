@@ -1,6 +1,5 @@
 //! Decodes an audio file into a peak envelope for the ringtone trim waveform.
 
-use std::fs::File;
 use std::path::Path;
 
 use symphonia::core::audio::SampleBuffer;
@@ -118,11 +117,22 @@ impl Blocks {
     }
 }
 
+impl symphonia::core::io::MediaSource for crate::node::at_rest::Reader {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.plain_len())
+    }
+}
+
 /// Decodes the whole file (the container's length header is not trusted, so
 /// a file without one still gets its real duration) into [buckets] buckets.
 pub(crate) fn decode_peaks(path: &Path, buckets: usize) -> Result<Peaks, String> {
-    let file = File::open(path).map_err(|e| format!("Cannot open the file: {e}"))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    // A phone's ringtone is kept sealed in the data root, and read in place.
+    let source = crate::node::at_rest::open_reader(path).map_err(|e| format!("Cannot open the file: {e}"))?;
+    let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
@@ -184,6 +194,7 @@ pub(crate) fn decode_peaks(path: &Path, buckets: usize) -> Result<Peaks, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
 
     /// PCM16 WAV; [declared_len] overrides the RIFF and data sizes, as a
@@ -319,5 +330,48 @@ mod tests {
                 Err(e) => println!("{}: ERROR {e}", path.display()),
             }
         }
+    }
+
+    /// Review rr3 F3: a phone's ringtone is kept sealed in the data root, and the trim
+    /// dialog still draws its waveform.
+    #[test]
+    fn x1_r5_a_sealed_ringtone_decodes() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().unwrap();
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        crate::node::at_rest::reset_for_test();
+        crate::node::at_rest::init(&dir.path().join("messages.db").to_string_lossy(), &"3e".repeat(32)).unwrap();
+        let plain = dir.path().join("tone.wav");
+        write_wav(&plain, 8000, 1, &quiet_silent_loud(8000), None);
+        let kept = dir.path().join("kept").join("1_0").join("tone.wav");
+        crate::node::at_rest::write_all(&kept, &std::fs::read(&plain).unwrap()).unwrap();
+        let peaks = decode_peaks(&kept, 30).expect("a sealed ringtone decodes");
+        assert!((peaks.duration_secs - 3.0).abs() < 0.01, "{}", peaks.duration_secs);
+        crate::node::at_rest::reset_for_test();
+    }
+
+    // x1-r6: a long sealed ringtone decodes in place
+    /// Review rr4 F6: a sealed ringtone longer than one chunk decodes whole, read in
+    /// place: an hour of WAV held whole in RAM gets the app killed on a phone.
+    #[test]
+    fn x1_r6_a_long_sealed_ringtone_decodes_in_place() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().unwrap();
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        crate::node::at_rest::reset_for_test();
+        crate::node::at_rest::init(&dir.path().join("messages.db").to_string_lossy(), &"3e".repeat(32)).unwrap();
+        let plain = dir.path().join("tone.wav");
+        let samples: Vec<i16> = (0..8000 * 200).map(|i| ((i % 64) as i16 - 32) * 500).collect();
+        write_wav(&plain, 8000, 1, &samples, None);
+        let kept = dir.path().join("kept").join("ringtone").join("1_0").join("tone.wav");
+        crate::node::at_rest::write_all(&kept, &std::fs::read(&plain).unwrap()).unwrap();
+        assert!(std::fs::metadata(&kept).unwrap().len() > 3 * 1024 * 1024, "one chunk only");
+        let peaks = decode_peaks(&kept, 30).expect("a long sealed ringtone decodes");
+        assert!((peaks.duration_secs - 200.0).abs() < 0.01, "{}", peaks.duration_secs);
+        let src = include_str!("audio_peaks.rs");
+        let body = &src[src.find("pub(crate) fn decode_peaks").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(!body.contains("read_all"), "decode_peaks reads a sealed file whole");
+        crate::node::at_rest::reset_for_test();
     }
 }

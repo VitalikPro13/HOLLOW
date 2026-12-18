@@ -212,7 +212,9 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   anything that ended in the background, so code that waited asks for the lock only once the app
   is `resumed` (`_coveredByLock`, attachment_export.dart). Android's picker answers before that
   `resumed`: the writing then waits for the unlock (`untilUnlocked`), because choosing a folder
-  easily outlasts the 15 s relock span. iOS closes an open Save sheet when the lock rises. A
+  easily outlasts the 15 s relock span. iOS closes an open Save sheet when the lock rises; the
+  Photos access prompt cannot be closed, so a Save asks it before decrypting anything and asks
+  the lock again after its answer, after a picture's conversion and after a Photos refusal. A
   desktop's native dialog cannot be closed: it stays up, and its answer waits for the unlock.
 - A banner's avatar (large icon, push or live) is ONLY `getPushProfile`'s (the iOS push
   hints: `getNotificationAvatar`): a PNG Rust drew from the checked still. A name-only read

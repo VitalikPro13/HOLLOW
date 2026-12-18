@@ -95,6 +95,7 @@ import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 class ChannelChatPane extends ConsumerStatefulWidget {
   final String serverId;
@@ -374,6 +375,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
 
   @override
   void dispose() {
+    unawaited(forgetPickedCopies(_staged));
     _dismissMentionOverlay();
     _emoteAutocomplete.dismiss();
     _urlDebounce?.cancel();
@@ -1059,8 +1061,10 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     if (!mounted || incoming.isEmpty) return;
     final accepted = await admitStagedAttachments(context,
         current: _staged, incoming: incoming, mediaOnly: _channelMediaOnly);
+    final staged = mounted ? appendStaged(_staged, accepted) : _staged;
+    unawaited(forgetPickedCopies(incoming, kept: staged));
     if (!mounted || accepted.isEmpty) return;
-    setState(() => _staged = appendStaged(_staged, accepted));
+    setState(() => _staged = staged);
     _focusNode.requestFocus();
   }
 
@@ -1071,17 +1075,18 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       // Restrict the native picker to what a media-only channel accepts, rather
       // than failing after the selection.
       final result = _channelMediaOnly
-          ? await FilePicker.platform.pickFiles(
+          ? await PickedCopies.pickFiles(
               type: FileType.custom,
               allowedExtensions: _mediaExtensions.toList(),
               allowMultiple: true,
             )
-          : await FilePicker.platform.pickFiles(allowMultiple: true);
+          : await PickedCopies.pickFiles(allowMultiple: true);
       if (result == null || result.files.isEmpty) return;
       await _stageFiles([
         for (final f in result.files)
           if (f.path != null)
-            StagedAttachment(path: f.path!, name: f.name, sizeBytes: f.size),
+            StagedAttachment(
+                path: f.path!, name: f.name, sizeBytes: f.size, picked: true),
       ]);
       // Defer the re-focus until the OS has returned window focus from the
       // native file dialog: a synchronous requestFocus() marks the node focused
@@ -1181,6 +1186,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
+        if (read) unawaited(forgetPickedCopies([item]));
       },
     );
     _recomputeSlowMode();
@@ -2385,7 +2391,11 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   Widget _buildStagedFilePreview() {
     return StagedAttachmentStrip(
       items: _staged,
-      onRemove: (i) => setState(() => _staged = [..._staged]..removeAt(i)),
+      onRemove: (i) {
+        final gone = _staged[i];
+        setState(() => _staged = [..._staged]..removeAt(i));
+        unawaited(forgetPickedCopies([gone], kept: _staged));
+      },
       onReorder: (from, to) =>
           setState(() => _staged = reorderStaged(_staged, from, to)),
     );

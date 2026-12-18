@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `image_shown`, `under_data_root`
+// These functions are ignored because they are not marked as `pub`: `image_shown`, `under_data_root`, `write_plain`, `write_whole`
 
 Future<Uint8List> readAtRest({required String path}) =>
     RustLib.instance.api.crateApiAtRestReadAtRest(path: path);
@@ -33,12 +33,38 @@ Future<void> writeAtRest({required String path, required List<int> bytes}) =>
 Future<void> removeAtRest({required String path}) =>
     RustLib.instance.api.crateApiAtRestRemoveAtRest(path: path);
 
+/// A sealed copy of `src_path`, a plaintext file outside the data root (a phone's
+/// picker copy the app keeps, such as a ringtone or an imported archive), at
+/// `dest_path` under it; returns the bytes sealed. `src_path` stays; a link there, or
+/// a source inside the data root, is refused.
+Future<BigInt> sealIntoAtRest({
+  required String srcPath,
+  required String destPath,
+}) => RustLib.instance.api.crateApiAtRestSealIntoAtRest(
+  srcPath: srcPath,
+  destPath: destPath,
+);
+
 Future<BigInt> exportAtRest({
   required String srcPath,
   required String destPath,
 }) => RustLib.instance.api.crateApiAtRestExportAtRest(
   srcPath: srcPath,
   destPath: destPath,
+);
+
+/// The picture at `src_path` converted to `target_format` through the image gate (as
+/// `convert_image_format`), written to `dest_path` rather than returned: a phone Save's
+/// stage, so an animation turned GIF (up to 128 MiB) never crosses to Dart whole.
+/// Nothing is created when the gate refuses or the conversion fails.
+Future<BigInt> exportAtRestConverted({
+  required String srcPath,
+  required String destPath,
+  required String targetFormat,
+}) => RustLib.instance.api.crateApiAtRestExportAtRestConverted(
+  srcPath: srcPath,
+  destPath: destPath,
+  targetFormat: targetFormat,
 );
 
 Future<BigInt> atRestPlaintextLen({required String path}) =>

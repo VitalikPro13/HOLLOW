@@ -117,6 +117,40 @@ class _Api implements RustLibApi {
   }) async =>
       asked.add(peerId);
 
+  bool convertFails = false;
+  String convertError = 'Hollow is busy checking other pictures.';
+
+  /// The formats Save turned a stored picture into.
+  final converted = <String>[];
+
+  @override
+  Future<Uint8List> crateApiNetworkConvertImageFormat({
+    required String sourcePath,
+    required String targetFormat,
+  }) async {
+    if (convertFails) throw 'Hollow is busy checking other pictures.';
+    converted.add(targetFormat);
+    return Uint8List(3);
+  }
+
+  /// Holds a conversion into a stage open until it completes.
+  Completer<void>? converting;
+  var convertStarted = false;
+
+  @override
+  Future<BigInt> crateApiAtRestExportAtRestConverted({
+    required String srcPath,
+    required String destPath,
+    required String targetFormat,
+  }) async {
+    convertStarted = true;
+    await converting?.future;
+    if (convertFails) throw convertError;
+    converted.add(targetFormat);
+    File(destPath).writeAsBytesSync([1, 2, 3]);
+    return BigInt.from(3);
+  }
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -169,6 +203,10 @@ void main() {
     api.exporting = null;
     api.vault.clear();
     api.exported.clear();
+    api.converted.clear();
+    api
+      ..converting = null
+      ..convertStarted = false;
     picker = _Picker();
     FilePicker.platform = picker;
   });
@@ -534,6 +572,12 @@ void main() {
     Completer<void>? sheetOpen;
     String? failing;
     var saidSaved = false;
+    var shown = <String>[];
+    // What iOS answers about Photos: its access, then whether it took the copy.
+    var access = 'granted';
+    Completer<void>? accessAsked;
+    Object? intoPhotos = 'saved';
+    Completer<void>? photosGate;
 
     List<String> methods() => [for (final c in calls) c.method];
     int written() => [
@@ -546,6 +590,10 @@ void main() {
       answer = 'content://documents/1';
       sheetOpen = null;
       failing = null;
+      access = 'granted';
+      accessAsked = null;
+      intoPhotos = 'saved';
+      photosGate = null;
       calls.clear();
       api.plain = Uint8List(2500000);
       temp = Directory.systemTemp.createTempSync('phone_save');
@@ -559,6 +607,14 @@ void main() {
         calls.add(call);
         if (call.method == failing) throw PlatformException(code: 'save_failed');
         if (call.method == 'close') sheetOpen?.complete();
+        if (call.method == 'photosAccess') {
+          await accessAsked?.future;
+          return access;
+        }
+        if (call.method == 'photos') {
+          await photosGate?.future;
+          return intoPhotos;
+        }
         if (call.method != 'pick' && call.method != 'save') return null;
         await sheetOpen?.future;
         return sheetOpen != null && call.method == 'save' ? null : answer;
@@ -566,6 +622,9 @@ void main() {
     });
     tearDown(() {
       debugMobileMediaPlatform = null;
+      AtRest.debugRead = null;
+      AtRest.debugReadRange = null;
+      api.convertFails = false;
       temp.deleteSync(recursive: true);
     });
 
@@ -576,7 +635,19 @@ void main() {
       try {
         await tester.runAsync(body);
         await settle(tester);
-        saidSaved = find.text('File saved').evaluate().isNotEmpty;
+        shown = [
+          for (final m in [
+            'File saved',
+            kSavedToPhotos,
+            kPhotosOff,
+            kPhotosOffSaved,
+            kPhotosRestricted,
+            kPhotosRestrictedSaved,
+            kSaveBusy,
+          ])
+            if (find.text(m).evaluate().isNotEmpty) m,
+        ];
+        saidSaved = shown.contains('File saved');
         await drain(tester);
         // A fetch still polling ends once its overlay goes, so the next test's
         // Save of the same file is not taken for a second tap.
@@ -588,9 +659,17 @@ void main() {
       }
     }
 
+    /// Pumps until [done]. The fake clock moves at most 36 s; past that only real
+    /// time does, as long as the file work behind [done] needs on a loaded machine
+    /// (a fixed step count gave it about a second). A step that never comes fails.
     Future<void> until(WidgetTester tester, bool Function() done) async {
-      for (var i = 0; i < 60 && !done(); i++) {
-        await tester.pump(const Duration(milliseconds: 600));
+      final real = Stopwatch()..start();
+      for (var i = 0; !done(); i++) {
+        if (real.elapsed > const Duration(seconds: 60)) {
+          fail('the awaited step never came; calls so far: ${methods()}');
+        }
+        await tester.pump(
+            i < 60 ? const Duration(milliseconds: 600) : Duration.zero);
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
     }
@@ -672,7 +751,8 @@ void main() {
           await aWhile(tester);
         });
         AtRest.debugRead = null;
-        expect(calls, isEmpty);
+        // iOS asked about Photos before the lock rose; nothing came after it.
+        expect(methods(), android ? isEmpty : ['photosAccess']);
         expect(temp.listSync(), isEmpty);
       });
 
@@ -700,7 +780,7 @@ void main() {
                     isComplete: true,
                     diskPath: '/hollow/files/f1.webp',
                   )),
-              isNull);
+              same(PhoneSave.nothing));
           c.dispose();
         });
         AtRest.debugRead = null;
@@ -717,10 +797,10 @@ void main() {
         await phone(tester, platform, () async {
           await save(tester, poster);
           await until(tester,
-              () => methods().contains(android ? 'finish' : 'save'));
+              () => methods().contains(android ? 'finish' : 'photos'));
           await Future<void>.delayed(const Duration(milliseconds: 200));
         });
-        expect(saidSaved, isTrue);
+        expect(shown, [android ? 'File saved' : kSavedToPhotos]);
         expect(picker.suggested, isEmpty);
         if (android) {
           expect(calls.first.arguments, {'name': 'holiday.mp4'});
@@ -732,8 +812,8 @@ void main() {
           expect(from, '/hollow/vault_cache/vid.mp4');
           expect(staged, startsWith(temp.path));
           expect(staged, endsWith('/holiday.mp4'));
-          expect(methods(), ['save']);
-          expect(calls.single.arguments, {'path': staged});
+          expect(methods(), ['photosAccess', 'photos']);
+          expect(calls.last.arguments, {'path': staged, 'video': true});
         }
         expect(temp.listSync(), isEmpty, reason: 'the plain copy goes');
       });
@@ -811,6 +891,406 @@ void main() {
       });
       expect(methods(), ['save', 'close']);
       expect(temp.listSync(), isEmpty);
+    });
+
+    /// A received picture stored as WebP, still or moving.
+    FileAttachment picture(String name) => FileAttachment(
+          fileId: 'p-$name',
+          fileName: name,
+          fileExt: 'webp',
+          mimeType: 'image/webp',
+          sizeBytes: 9000,
+          isImage: true,
+          totalChunks: 0,
+          isComplete: true,
+          diskPath: '/hollow/files/p.webp',
+        );
+    FileAttachment video(String name) => FileAttachment(
+          fileId: 'v-$name',
+          fileName: name,
+          fileExt: name.split('.').last,
+          mimeType: '',
+          sizeBytes: 2500000,
+          isImage: false,
+          totalChunks: 0,
+          isComplete: true,
+          diskPath: '/hollow/files/v',
+        );
+    Uint8List webp({required bool animated}) {
+      final b = Uint8List(40);
+      b.setAll(0, 'RIFF'.codeUnits);
+      b.setAll(8, 'WEBPVP8X'.codeUnits);
+      b[16] = 10;
+      b[20] = animated ? 0x02 : 0;
+      return b;
+    }
+
+    /// The staged file [method] was handed.
+    String stagedFor(String method) =>
+        (calls.firstWhere((c) => c.method == method).arguments as Map)['path']
+            as String;
+
+    /// The stored file every read of [path] sees, whole or a piece at a time.
+    void stored(Uint8List bytes) {
+      AtRest.debugRead = (_) async => bytes;
+      AtRest.debugReadRange = (_, offset, len) async => Uint8List.sublistView(
+          bytes,
+          offset.clamp(0, bytes.length),
+          (offset + len).clamp(0, bytes.length));
+    }
+
+    // Photos takes a picture only as our own re-encode, which Rust writes
+    // straight into the stage.
+    for (final (name, animated, kept) in [
+      ('cat.png', false, 'png'),
+      ('cat.gif', true, 'gif'),
+      ('cat.jpg', false, 'jpg'),
+      ('cat.jpeg', false, 'jpg'),
+      ('cat.jpg', true, 'gif'),
+    ]) {
+      final what = animated ? 'moving' : 'still';
+      testWidgets(
+          'iOS: a $what picture sent as $name goes to Photos as '
+          '${kept.toUpperCase()}', (tester) async {
+        stored(webp(animated: animated));
+        await phone(tester, TargetPlatform.iOS, () async {
+          await save(tester, picture(name));
+          await until(tester, () => methods().contains('photos'));
+          await aWhile(tester);
+        });
+        expect(methods(), ['photosAccess', 'photos']);
+        expect(stagedFor('photos'), endsWith('/cat.$kept'));
+        expect((calls.last.arguments as Map)['video'], isFalse);
+        expect(api.converted, [kept]);
+        expect(api.exported, isEmpty, reason: 'the stored bytes never stage');
+        expect(shown, [kSavedToPhotos]);
+        expect(temp.listSync(), isEmpty, reason: 'the plain copy goes');
+      });
+    }
+
+    testWidgets('iOS: a stored picture that is not WebP is re-encoded too',
+        (tester) async {
+      stored(Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, ...List.filled(40, 0)]));
+      await phone(tester, TargetPlatform.iOS, () async {
+        await save(
+            tester,
+            const FileAttachment(
+              fileId: 'pj',
+              fileName: 'photo.jpg',
+              fileExt: 'jpg',
+              mimeType: 'image/jpeg',
+              sizeBytes: 9000,
+              isImage: true,
+              totalChunks: 0,
+              isComplete: true,
+              diskPath: '/hollow/files/pj.jpg',
+            ));
+        await until(tester, () => methods().contains('photos'));
+        await aWhile(tester);
+      });
+      expect(api.converted, ['jpg']);
+      expect(api.exported, isEmpty);
+      expect(stagedFor('photos'), endsWith('/photo.jpg'));
+    });
+
+    // REVIEW rr: Photos takes only bytes our image gate re-encoded.
+    testWidgets('RR iOS: a still picture the gate refused never reaches Photos',
+        (tester) async {
+      AtRest.debugRead = (_) async => webp(animated: false);
+      api.convertFails = true;
+      await phone(tester, TargetPlatform.iOS, () async {
+        await save(tester, picture('cat.jpg'));
+        await until(tester, () => methods().contains('photos') || methods().contains('save'));
+        await aWhile(tester);
+      });
+      AtRest.debugRead = null;
+      api.convertFails = false;
+      expect(methods(), isNot(contains('photos')),
+          reason: 'the sender raw bytes went to Photos after the gate refused them');
+    });
+
+    testWidgets('RR iOS: a moving picture the gate refused never reaches Photos',
+        (tester) async {
+      AtRest.debugRead = (_) async => webp(animated: true);
+      api.convertFails = true;
+      await phone(tester, TargetPlatform.iOS, () async {
+        await save(tester, picture('cat.gif'));
+        await until(tester, () => methods().contains('photos') || methods().contains('save'));
+        await aWhile(tester);
+      });
+      AtRest.debugRead = null;
+      api.convertFails = false;
+      expect(methods(), isNot(contains('photos')),
+          reason: 'the sender raw WebP went to Photos after the gate refused it');
+    });
+
+    testWidgets('RR iOS: a stored non-WebP picture reaches Photos only re-encoded',
+        (tester) async {
+      await phone(tester, TargetPlatform.iOS, () async {
+        await save(
+            tester,
+            const FileAttachment(
+              fileId: 'pj',
+              fileName: 'photo.jpg',
+              fileExt: 'jpg',
+              mimeType: 'image/jpeg',
+              sizeBytes: 9000,
+              isImage: true,
+              totalChunks: 0,
+              isComplete: true,
+              diskPath: '/hollow/files/pj.jpg',
+            ));
+        await until(tester, () => methods().contains('photos') || methods().contains('save'));
+        await aWhile(tester);
+      });
+      final toPhotos = methods().contains('photos');
+      expect(toPhotos && api.converted.isEmpty, isFalse,
+          reason: 'raw sender JPEG handed to Photos, no gate re-encode');
+    });
+
+    // Refused or failed: the Files sheet takes what it took before Photos.
+    for (final animated in [false, true]) {
+      final what = animated ? 'moving' : 'still';
+      testWidgets(
+          'iOS: a $what picture that will not convert goes to the Files sheet '
+          'as before', (tester) async {
+        stored(webp(animated: animated));
+        api.convertFails = true;
+        await phone(tester, TargetPlatform.iOS, () async {
+          await save(tester, picture('cat.gif'));
+          await until(tester, () => methods().contains('save'));
+          await aWhile(tester);
+        });
+        api.convertFails = false;
+        expect(methods(), ['photosAccess', 'save']);
+        expect(stagedFor('save'), endsWith('/cat.webp'));
+        expect(shown, ['File saved']);
+        expect(temp.listSync(), isEmpty, reason: 'both stages go');
+      });
+    }
+
+    // Review nit: every check slot taken is no reason to leave Photos, and
+    // saying "File saved" for a Files save the person did not ask for misled.
+    testWidgets('iOS: a picture the checks are too busy for says so and saves '
+        'nothing', (tester) async {
+      stored(webp(animated: false));
+      api.convertFails = true;
+      api.convertError = kSaveBusy;
+      await phone(tester, TargetPlatform.iOS, () async {
+        await save(tester, picture('cat.png'));
+        await until(tester, () => api.convertStarted);
+        await aWhile(tester);
+      });
+      api.convertFails = false;
+      api.convertError = 'Hollow is busy checking other pictures.';
+      expect(methods(), ['photosAccess'], reason: 'no Files sheet, no Photos');
+      expect(shown, [kSaveBusy]);
+      expect(temp.listSync(), isEmpty);
+    });
+
+    testWidgets(
+        'iOS: a stored picture that is not WebP and will not convert goes to '
+        'the Files sheet as it is', (tester) async {
+      stored(Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, ...List.filled(40, 0)]));
+      api.convertFails = true;
+      await phone(tester, TargetPlatform.iOS, () async {
+        await save(
+            tester,
+            const FileAttachment(
+              fileId: 'pj',
+              fileName: 'photo.jpg',
+              fileExt: 'jpg',
+              mimeType: 'image/jpeg',
+              sizeBytes: 9000,
+              isImage: true,
+              totalChunks: 0,
+              isComplete: true,
+              diskPath: '/hollow/files/pj.jpg',
+            ));
+        await until(tester, () => methods().contains('save'));
+        await aWhile(tester);
+      });
+      expect(methods(), ['photosAccess', 'save']);
+      expect(stagedFor('save'), endsWith('/photo.jpg'));
+      expect(shown, ['File saved']);
+    });
+
+    testWidgets('iOS: a lock that rose during the conversion opens nothing',
+        (tester) async {
+      stored(webp(animated: true));
+      api.converting = Completer<void>();
+      await phone(tester, TargetPlatform.iOS, () async {
+        final c = await save(tester, picture('cat.gif'));
+        await until(tester, () => api.convertStarted);
+        c.read(appLockedProvider.notifier).setLocked(true);
+        api.converting!.complete();
+        await aWhile(tester);
+      });
+      expect(methods(), ['photosAccess']);
+      expect(shown, isEmpty);
+      expect(temp.listSync(), isEmpty, reason: 'the converted copy goes');
+    });
+
+    testWidgets('iOS: a slow conversion says the picture is being prepared',
+        (tester) async {
+      stored(webp(animated: true));
+      api.converting = Completer<void>();
+      var preparing = false;
+      // The threshold's timer is ours to run: a fixed real sleep raced it when
+      // the machine was loaded.
+      Duration? after;
+      void Function()? elapse;
+      debugPreparingTimer = (d, callback) {
+        after = d;
+        elapse = callback;
+        return Timer(const Duration(days: 1), () {});
+      };
+      addTearDown(() => debugPreparingTimer = Timer.new);
+      await phone(tester, TargetPlatform.iOS, () async {
+        await save(tester, picture('cat.gif'));
+        await until(tester, () => api.convertStarted && elapse != null);
+        await tester.pump();
+        expect(find.text(kPreparingPicture), findsNothing,
+            reason: 'a quick conversion says nothing');
+        expect(after, kPreparingAfter);
+        elapse!();
+        await until(
+            tester, () => find.text(kPreparingPicture).evaluate().isNotEmpty);
+        preparing = find.text(kPreparingPicture).evaluate().isNotEmpty;
+        api.converting!.complete();
+        await until(tester, () => methods().contains('photos'));
+        await aWhile(tester);
+      });
+      expect(preparing, isTrue);
+      expect(shown, [kSavedToPhotos], reason: 'the result replaces it');
+    });
+
+    for (final (where, accessAnswer, photosAnswer) in [
+      ('before the save', 'restricted', 'saved'),
+      ('during the save', 'granted', 'restricted'),
+    ]) {
+      testWidgets(
+          'iOS: Photos the device forbids ($where) goes to Files without '
+          'pointing at a setting', (tester) async {
+        access = accessAnswer;
+        intoPhotos = photosAnswer;
+        await phone(tester, TargetPlatform.iOS, () async {
+          await save(tester, video('clip.mp4'));
+          await until(tester, () => methods().contains('save'));
+          await aWhile(tester);
+        });
+        expect(methods().last, 'save');
+        expect(shown, [kPhotosRestrictedSaved]);
+        expect(kPhotosRestrictedSaved, isNot(contains('Settings')));
+      });
+    }
+
+    for (final name in ['clip.webm', 'clip.mkv', 'notes.mp3']) {
+      testWidgets('iOS: $name goes to the Files sheet without asking Photos',
+          (tester) async {
+        await phone(tester, TargetPlatform.iOS, () async {
+          await save(tester, video(name));
+          await until(tester, () => calls.isNotEmpty);
+          await aWhile(tester);
+        });
+        expect(methods(), ['save']);
+        expect(shown, ['File saved']);
+      });
+    }
+
+    testWidgets('iOS: a video Photos will not take goes to the Files sheet',
+        (tester) async {
+      intoPhotos = 'refused';
+      await phone(tester, TargetPlatform.iOS, () async {
+        await save(tester, video('clip.mp4'));
+        await until(tester, () => methods().contains('save'));
+        await aWhile(tester);
+      });
+      expect(methods(), ['photosAccess', 'photos', 'save']);
+      expect(stagedFor('save'), stagedFor('photos'), reason: 'one plain copy');
+      expect(api.exported, hasLength(1));
+      expect(shown, ['File saved']);
+      expect(temp.listSync(), isEmpty);
+    });
+
+    for (final saved in [true, false]) {
+      final cancelled = saved ? '' : ' (cancelled)';
+      testWidgets(
+          'iOS: Photos access off still saves through Files and says where '
+          'to turn it on$cancelled', (tester) async {
+        access = 'denied';
+        if (!saved) answer = null;
+        AtRest.debugRead = (_) async => webp(animated: true);
+        await phone(tester, TargetPlatform.iOS, () async {
+          await save(tester, picture('cat.gif'));
+          await until(tester, () => methods().contains('save'));
+          await aWhile(tester);
+        });
+        AtRest.debugRead = null;
+        expect(methods(), ['photosAccess', 'save']);
+        expect(stagedFor('save'), endsWith('/cat.webp'),
+            reason: 'Files keeps a moving WebP as it is');
+        expect(api.converted, isEmpty);
+        expect(shown, [saved ? kPhotosOffSaved : kPhotosOff]);
+        expect(temp.listSync(), isEmpty);
+      });
+    }
+
+    for (final what in ['a video', 'a picture']) {
+      testWidgets(
+          'iOS: a lock that rose behind the Photos prompt decrypts nothing ($what)',
+          (tester) async {
+        var reads = 0;
+        AtRest.debugRead = (_) async {
+          reads++;
+          return webp(animated: true);
+        };
+        accessAsked = Completer<void>();
+        await phone(tester, TargetPlatform.iOS, () async {
+          final c = await save(
+              tester, what == 'a video' ? video('clip.mp4') : picture('cat.gif'));
+          await until(tester, () => calls.isNotEmpty);
+          c.read(appLockedProvider.notifier).setLocked(true);
+          accessAsked!.complete();
+          await aWhile(tester);
+        });
+        AtRest.debugRead = null;
+        expect(methods(), ['photosAccess']);
+        expect(api.exported, isEmpty, reason: 'decrypted while locked');
+        expect(reads, 0, reason: 'read whole while locked');
+        expect(api.converted, isEmpty);
+        expect(shown, isEmpty);
+        expect(temp.listSync(), isEmpty);
+      });
+    }
+
+    testWidgets('iOS: a lock that rose while Photos refused opens no sheet',
+        (tester) async {
+      intoPhotos = 'refused';
+      photosGate = Completer<void>();
+      await phone(tester, TargetPlatform.iOS, () async {
+        final c = await save(tester, video('clip.mp4'));
+        await until(tester, () => methods().contains('photos'));
+        c.read(appLockedProvider.notifier).setLocked(true);
+        photosGate!.complete();
+        await aWhile(tester);
+      });
+      expect(methods(), ['photosAccess', 'photos']);
+      expect(temp.listSync(), isEmpty);
+    });
+
+    testWidgets('android: a picture and a video never ask about Photos',
+        (tester) async {
+      AtRest.debugRead = (_) async => webp(animated: true);
+      await phone(tester, TargetPlatform.android, () async {
+        await save(tester, picture('cat.gif'));
+        await until(tester, () => methods().contains('finish'));
+        await aWhile(tester);
+      });
+      AtRest.debugRead = null;
+      expect(methods().where((m) => m.startsWith('photos')), isEmpty);
+      expect(calls.first.arguments, {'name': 'cat.webp'});
+      expect(api.converted, isEmpty);
     });
 
     testWidgets('the sweep takes only the stages a killed app left',

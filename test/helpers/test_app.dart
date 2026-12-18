@@ -240,6 +240,10 @@ class TestRelayStatus extends ConnectionStatusNotifier {
 class _MockIdentityNotifier extends IdentityNotifier {
   @override
   IdentityState build() => testIdentity;
+
+  /// Already loaded: a shell test's launch passes its unlock and goes on.
+  @override
+  Future<void> load() async {}
 }
 
 class _MockNodeNotifier extends NodeNotifier {

@@ -163,7 +163,8 @@ pub struct ArchiveData {
     pub pubkeys: Vec<ArchivePubKeyFfi>,
     pub files: Vec<ArchiveFileFfi>,
     pub verification: ArchiveVerifyResult,
-    /// Path to temp directory with extracted file bytes (if any).
+    /// This load's folder of sealed attachment copies (if any), read through `AtRest`;
+    /// [`close_archive_view`] deletes it.
     pub files_dir: Option<String>,
 }
 
@@ -287,8 +288,7 @@ pub fn export_server_archive(
 /// reports validity summary without loading full message data.
 #[frb]
 pub fn verify_archive(archive_path: String) -> Result<ArchiveVerifyResult, String> {
-    let zip_bytes = std::fs::read(&archive_path)
-        .map_err(|e| format!("Failed to read archive file: {e}"))?;
+    let zip_bytes = read_archive_file(&archive_path)?;
 
     let result = crate::archive::loader::verify_archive(&zip_bytes)?;
     let (history_from, history_reason) =
@@ -319,12 +319,26 @@ pub fn verify_archive(archive_path: String) -> Result<ArchiveVerifyResult, Strin
     })
 }
 
+/// An imported archive's bytes: a phone keeps it sealed in the data root, a computer
+/// reads the person's own file in place.
+#[frb(ignore)]
+fn read_archive_file(archive_path: &str) -> Result<Vec<u8>, String> {
+    crate::node::at_rest::read_all(std::path::Path::new(archive_path))
+        .map_err(|e| format!("Failed to read archive file: {e}"))
+}
+
+/// Deletes the attachment copies one [`load_archive`] made, when its viewer closes. Any
+/// folder but such a one is refused.
+#[frb]
+pub fn close_archive_view(files_dir: String) -> Result<(), String> {
+    crate::archive::loader::close_view(&files_dir)
+}
+
 /// Load a `.hollow-archive` file for the viewer: every message, edit, deletion, file
 /// and verification result.
 #[frb]
 pub fn load_archive(archive_path: String) -> Result<ArchiveData, String> {
-    let zip_bytes = std::fs::read(&archive_path)
-        .map_err(|e| format!("Failed to read archive file: {e}"))?;
+    let zip_bytes = read_archive_file(&archive_path)?;
 
     let loaded = crate::archive::loader::load_archive(&zip_bytes)?;
 

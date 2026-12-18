@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
 
@@ -37,6 +38,7 @@ import 'gif_picker.dart' show GifMenuItem;
 import 'emote_image.dart';
 import 'package:hollow/src/ui/components/overlay_hosts.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Quick-reaction defaults (mobile long-press row, hover bar shortcuts).
 const kQuickReactionEmojis = [
@@ -976,6 +978,7 @@ Future<({emotes_api.ProcessedEmote processed, String name})?> pickAndNameEmote(
   final processedHash = ValueNotifier<String?>(null);
   final processing = emotes_api
       .processAndStoreEmoteFile(path: path)
+      .whenComplete(() => unawaited(PickedCopies.forget([path])))
       .then<emotes_api.ProcessedEmote?>((p) {
     processedHash.value = p.hash;
     return p;

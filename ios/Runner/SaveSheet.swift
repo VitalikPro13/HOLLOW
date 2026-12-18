@@ -1,10 +1,12 @@
 import Flutter
 import ObjectiveC
+import Photos
 import UIKit
 
 /// The system's Save sheet for a file Dart already decrypted to a stage
-/// (attachment_export.dart). The file picker plugin takes the bytes themselves, which
-/// holds a whole video in memory; this one copies from file to file.
+/// (attachment_export.dart), or the photo library for a picture or video. The file picker
+/// plugin takes the bytes themselves, which holds a whole video in memory; this one copies
+/// from file to file.
 ///
 /// Dart refuses a second Save until the first is answered, so every sheet answers:
 /// refused by UIKit, swiped away, closed by the app lock, or gone for any other reason.
@@ -17,6 +19,14 @@ final class SaveSheet {
     if call.method == "close" {
       open?.close()
       return result(nil)
+    }
+    if call.method == "photosAccess" { return Self.photosAccess(result) }
+    if call.method == "photos" {
+      let args = call.arguments as? [String: Any]
+      guard let path = args?["path"] as? String, let video = args?["video"] as? Bool else {
+        return result(FlutterError(code: "bad_args", message: nil, details: nil))
+      }
+      return Self.intoPhotos(path, video: video, result)
     }
     guard call.method == "save" else { return result(FlutterMethodNotImplemented) }
     guard let path = (call.arguments as? [String: Any])?["path"] as? String else {
@@ -80,6 +90,59 @@ final class SaveSheet {
     /// A swipe down closes the sheet without a word to the picker's own delegate.
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
       finish(nil)
+    }
+  }
+}
+
+extension SaveSheet {
+  /// "granted", "denied", or "restricted" when the device forbids it (Screen Time, a
+  /// management profile) and no setting of the person's can change that. Add-only access:
+  /// Hollow never reads the library. The first ask is the system's prompt, which Dart treats
+  /// like a sheet.
+  static func photosAccess(_ result: @escaping FlutterResult) {
+    let answer: (PHAuthorizationStatus) -> Void = { status in
+      DispatchQueue.main.async { result(Self.word(for: status)) }
+    }
+    let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+    if status == .notDetermined {
+      PHPhotoLibrary.requestAuthorization(for: .addOnly, handler: answer)
+    } else {
+      answer(status)
+    }
+  }
+
+  private static func word(for status: PHAuthorizationStatus) -> String {
+    switch status {
+    case .authorized, .limited: return "granted"
+    case .restricted: return "restricted"
+    default: return "denied"
+    }
+  }
+
+  /// Adds the staged file to the library by URL, so Photos copies it and no video sits in
+  /// memory. "saved", "denied", "restricted", or "refused" when Photos cannot take this file
+  /// (a container or codec it does not play) and the Files sheet should. The video check
+  /// opens the file, so it runs off the main thread.
+  static func intoPhotos(_ path: String, video: Bool, _ result: @escaping FlutterResult) {
+    let answer: (String) -> Void = { word in DispatchQueue.main.async { result(word) } }
+    DispatchQueue.global(qos: .userInitiated).async {
+      if video && !UIVideoAtPathIsCompatibleWithSavedPhotosAlbum(path) { return answer("refused") }
+      let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+      guard status == .authorized else { return answer(Self.word(for: status)) }
+      let url = URL(fileURLWithPath: path)
+      PHPhotoLibrary.shared().performChanges({
+        let options = PHAssetResourceCreationOptions()
+        options.originalFilename = url.lastPathComponent
+        PHAssetCreationRequest.forAsset()
+          .addResource(with: video ? .video : .photo, fileURL: url, options: options)
+      }) { done, error in
+        if done { return answer("saved") }
+        switch (error as? PHPhotosError)?.code {
+        case .accessUserDenied: answer("denied")
+        case .accessRestricted: answer("restricted")
+        default: answer("refused")
+        }
+      }
     }
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,6 +12,7 @@ import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/dialogs/export_to_file.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Show the export shards dialog for a server.
 void showExportShardsDialog(
@@ -50,6 +52,7 @@ class _ExportShardsDialogState extends State<_ExportShardsDialog>
     int? size;
     final ok = await runDialogAction(
       () async => size = await exportToFile(
+        container: ProviderScope.containerOf(context, listen: false),
         fileName: '${exportFileStem(widget.serverName)}.hollow-shards',
         extension: 'hollow-shards',
         pickerTitle: 'Save file pieces',
@@ -122,18 +125,20 @@ class _ImportShardsDialogState extends State<_ImportShardsDialog>
   archive_api.ShardImportResultFfi? _result;
 
   Future<void> _pickAndImport() async {
-    final picked = await FilePicker.platform.pickFiles(
+    final picked = await PickedCopies.pickFiles(
       dialogTitle: 'Choose a file of pieces',
       type: FileType.custom,
       allowedExtensions: ['hollow-shards'],
     );
     final path = picked?.files.firstOrNull?.path;
-    if (path == null || !mounted) return;
+    if (path == null) return;
+    if (!mounted) return unawaited(PickedCopies.forget([path]));
 
     late final archive_api.ShardImportResultFfi result;
     final ok = await runDialogAction(
-      () async =>
-          result = await archive_api.importServerShards(archivePath: path),
+      () async => result = await archive_api
+          .importServerShards(archivePath: path)
+          .whenComplete(() => unawaited(PickedCopies.forget([path]))),
       fallback: "Couldn't read that file. Check it's a .hollow-shards file "
           'and try again.',
     );

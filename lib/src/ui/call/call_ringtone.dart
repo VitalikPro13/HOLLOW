@@ -3,6 +3,37 @@ import 'dart:io';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
+import 'package:hollow/src/core/services/at_rest.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
+
+/// Points [player] at the ringtone file [path]. A phone keeps its ringtone
+/// sealed in the data root: the player gets the loopback URL, or the bytes
+/// where a backend refuses it (iOS's player takes no bytes); a computer's
+/// ringtone is the person's own file, played in place.
+Future<void> setRingtoneSource(AudioPlayer player, String path) =>
+    _withRingtone(path, player.setSource);
+
+const _sealSlack = 64 * 1024;
+
+/// [setRingtoneSource], then plays.
+Future<void> playRingtoneFile(AudioPlayer player, String path) =>
+    _withRingtone(path, player.play);
+
+Future<void> _withRingtone(
+    String path, Future<void> Function(Source source) use) async {
+  if (!AtRest.isManaged(path)) return use(DeviceFileSource(path));
+  try {
+    await use(UrlSource(await AtRest.mediaUrlFor(path)));
+  } catch (_) {
+    // Read whole only up to what a pick may be (a ringtone an earlier version
+    // stored was never capped); the seal adds a header and a tag a chunk.
+    if (await File(path).length() >
+        PickedCopies.ringtoneMaxBytes + _sealSlack) {
+      rethrow;
+    }
+    await use(BytesSource(await AtRest.read(path)));
+  }
+}
 
 /// The incoming-call ringtone: the user's trimmed clip looped over its range,
 /// else the bundled default looped whole. One per incoming surface (the
@@ -43,7 +74,7 @@ class CallRingtone {
       }
       // Looping is manual, within the clip range.
       final from = Duration(milliseconds: (startSec * 1000).round());
-      await player.play(DeviceFileSource(path));
+      await playRingtoneFile(player, path);
       await player.seek(from);
       player.onPositionChanged.listen((pos) {
         final at = pos.inMilliseconds / 1000.0;

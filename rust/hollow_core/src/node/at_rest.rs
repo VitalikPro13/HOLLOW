@@ -397,6 +397,99 @@ pub fn read_range(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
+/// A content file read in place, one decrypted chunk in memory at a time, so a
+/// long sealed file (a phone's kept ringtone) is never held whole. A legacy
+/// plaintext file reads as it is.
+pub struct Reader {
+    inner: ReaderInner,
+    plain_len: u64,
+}
+
+enum ReaderInner {
+    Plain(File),
+    Sealed(Box<SealedReader>),
+}
+
+struct SealedReader {
+    file: File,
+    header: Header,
+    file_len: u64,
+    key: FileKey,
+    chunks: u32,
+    pos: u64,
+    chunk: Option<(u32, Vec<u8>)>,
+}
+
+/// `path` opened for [`Reader`], judged by the header in the handle it reads.
+pub fn open_reader(path: &Path) -> Result<Reader, String> {
+    match open_for_read(path)? {
+        Opened::Plain(file) => {
+            let plain_len = file.metadata().map_err(|e| format!("Failed to stat file: {e}"))?.len();
+            Ok(Reader { inner: ReaderInner::Plain(file), plain_len })
+        }
+        Opened::Sealed { file, header, len, key } => {
+            let chunks = chunk_count_from_len(len, header.chunk_size);
+            let plain_len = plain_len_from(len, header.chunk_size);
+            let sealed = SealedReader { file, header, file_len: len, key, chunks, pos: 0, chunk: None };
+            Ok(Reader { inner: ReaderInner::Sealed(Box::new(sealed)), plain_len })
+        }
+    }
+}
+
+impl Reader {
+    /// The plaintext length.
+    pub fn plain_len(&self) -> u64 {
+        self.plain_len
+    }
+}
+
+impl Read for Reader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let total = self.plain_len;
+        let s = match &mut self.inner {
+            ReaderInner::Plain(f) => return f.read(out),
+            ReaderInner::Sealed(s) => s,
+        };
+        if s.pos >= total || out.is_empty() {
+            return Ok(0);
+        }
+        let cs = s.header.chunk_size as u64;
+        let idx = (s.pos / cs) as u32;
+        if s.chunk.as_ref().map(|(i, _)| *i) != Some(idx) {
+            let at = HEADER_LEN + idx as u64 * (cs + TAG_LEN);
+            let take = s.file_len.saturating_sub(at).min(cs + TAG_LEN) as usize;
+            s.file.seek(SeekFrom::Start(at))?;
+            let mut buf = vec![0u8; take];
+            s.file.read_exact(&mut buf)?;
+            let pt = open_chunk(&s.key, &s.header.uid, idx, idx + 1 == s.chunks, &buf).map_err(std::io::Error::other)?;
+            s.chunk = Some((idx, pt));
+        }
+        let Some((_, pt)) = s.chunk.as_ref() else { return Ok(0) };
+        let lo = (s.pos - idx as u64 * cs) as usize;
+        let n = pt.len().saturating_sub(lo).min(out.len());
+        out[..n].copy_from_slice(&pt[lo..lo + n]);
+        s.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Reader {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let total = self.plain_len;
+        let s = match &mut self.inner {
+            ReaderInner::Plain(f) => return f.seek(to),
+            ReaderInner::Sealed(s) => s,
+        };
+        let next = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => total.checked_add_signed(d),
+            SeekFrom::Current(d) => s.pos.checked_add_signed(d),
+        };
+        s.pos = next.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Seek before the start"))?;
+        Ok(s.pos)
+    }
+}
+
 /// Decrypt `src` into `dest`, streaming a chunk at a time. Returns bytes written.
 pub fn export_to(src: &Path, dest: &Path) -> Result<u64, String> {
     if let Some(parent) = dest.parent() {
@@ -510,19 +603,38 @@ fn remove_orphan_temps(target: &Path, cutoff: SystemTime) {
 /// Encrypt `plaintext` to `path`, replacing whatever is there. Atomic: the
 /// ciphertext lands on a sibling temp and is renamed over the target.
 pub fn write_all(path: &Path, plaintext: &[u8]) -> Result<(), String> {
+    land_sealed(path, |tmp, uid, fk| write_sealed(tmp, uid, fk, DEFAULT_CHUNK_SIZE, plaintext))
+}
+
+/// Seal a copy of the plaintext file `src` (outside the data root) to `dest`, one chunk
+/// in memory at a time, as [`write_all`] lands it; returns the bytes sealed. `src` is
+/// opened without following a link and must be a regular file; it is left in place.
+pub fn seal_from(src: &Path, dest: &Path) -> Result<u64, String> {
+    let mut file = open_no_follow(src).map_err(|e| format!("Failed to open file: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("Failed to stat file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Not a regular file".to_string());
+    }
+    let len = meta.len();
+    land_sealed(dest, |tmp, uid, fk| write_sealed_from_reader(tmp, uid, fk, DEFAULT_CHUNK_SIZE, &mut file, len))?;
+    Ok(len)
+}
+
+/// `fill` seals into a temp under a new key, which then replaces whatever `path` held.
+fn land_sealed(
+    path: &Path,
+    fill: impl FnOnce(&Path, &[u8; 16], &FileKey) -> Result<(), String>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let (uid, fk) = mint_key()?;
     persist_key(&uid, &fk)?;
     let tmp = tmp_sibling(path, &uid);
-    match write_sealed(&tmp, &uid, &fk, DEFAULT_CHUNK_SIZE, plaintext) {
-        Ok(()) => {}
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            forget_key(&uid);
-            return Err(e);
-        }
+    if let Err(e) = fill(&tmp, &uid, &fk) {
+        let _ = std::fs::remove_file(&tmp);
+        forget_key(&uid);
+        return Err(e);
     }
     // The target may still be a legacy plaintext file or an older ciphertext:
     // its key row dies with it.
@@ -737,16 +849,61 @@ pub fn rename(from: &Path, to: &Path) -> Result<(), String> {
 // ── boot: temp wipe and the plaintext sweep ─────────────────────────────────
 
 /// Empty `data_dir()/temp`, where the recorder, the mic test, pasted images and
-/// video posters stage plaintext.
+/// video posters stage plaintext and the archive viewer keeps its sealed copies.
+/// An entry this process still uses (an open archive view) is spared: the node can
+/// restart inside a running app, and the first start of a process finds none held.
 pub fn wipe_temp_dir() {
     let Ok(dir) = crate::identity::data_dir() else { return };
     let temp = dir.join("temp");
     let Ok(entries) = std::fs::read_dir(&temp) else { return };
     for entry in entries.flatten() {
-        let _ = match entry.file_type() {
-            Ok(t) if t.is_dir() => std::fs::remove_dir_all(entry.path()),
-            _ => std::fs::remove_file(entry.path()),
-        };
+        if is_held_in_temp(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        erase_tree(&entry.path());
+    }
+}
+
+fn temp_holds() -> &'static Mutex<HashSet<String>> {
+    static HOLDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    HOLDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Keeps the entry `name` of `data_dir()/temp` out of [`wipe_temp_dir`] until
+/// [`release_in_temp`].
+pub(crate) fn hold_in_temp(name: &str) {
+    temp_holds().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
+}
+
+pub(crate) fn release_in_temp(name: &str) {
+    temp_holds().lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+}
+
+fn is_held_in_temp(name: &str) -> bool {
+    temp_holds().lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+}
+
+/// A new process, as far as the temp wipe can tell: nothing is held.
+#[cfg(test)]
+pub(crate) fn release_all_in_temp_for_test() {
+    temp_holds().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Removes `path` and everything under it, a sealed file with its key row. Links are
+/// unlinked, never followed: a header read through one would name another file's key.
+pub(crate) fn erase_tree(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if meta.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                erase_tree(&entry.path());
+            }
+        }
+        let _ = std::fs::remove_dir_all(path);
+    } else if meta.is_file() {
+        let _ = remove(path);
+    } else {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -2719,5 +2876,55 @@ mod tests {
         assert!(std::fs::symlink_metadata(&download).unwrap().file_type().is_symlink(), "the junction was replaced");
         assert!(target.is_dir(), "the junction's folder was touched");
         assert!(noted_for_test(&f).is_empty(), "a junction stayed noted");
+    }
+
+    // x1-r6: a long sealed file read in place
+    /// Review rr4 F6: a sealed file reads through [`Reader`] piece by piece and by
+    /// seeks, a chunk at a time, as `read_all` would whole; a legacy plain file too.
+    #[test]
+    fn x1_r6_reader_reads_a_sealed_file_in_place() {
+        let _g = guard();
+        let f = fixture();
+        let data = body(3 * 1024 * 1024 + 17);
+        let p = f.root.join("kept").join("ringtone").join("1_0").join("long.wav");
+        write_all(&p, &data).expect("write");
+        let mut r = open_reader(&p).expect("open");
+        assert_eq!(r.plain_len(), data.len() as u64);
+        let mut got = Vec::new();
+        let mut piece = vec![0u8; 70_001];
+        loop {
+            let n = r.read(&mut piece).expect("read");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&piece[..n]);
+        }
+        assert_eq!(got, data, "a piecewise read differs from the file");
+        for (to, at) in [
+            (SeekFrom::Start(1024 * 1024 - 3), 1024 * 1024 - 3),
+            (SeekFrom::End(-5), data.len() - 5),
+            (SeekFrom::Current(-100), data.len() - 100),
+            (SeekFrom::Start(0), 0),
+        ] {
+            assert_eq!(r.seek(to).expect("seek"), at as u64);
+            let mut six = [0u8; 6];
+            let n = 6.min(data.len() - at);
+            r.read_exact(&mut six[..n]).expect("read after seek");
+            assert_eq!(&six[..n], &data[at..at + n], "after a seek to {at}");
+        }
+        assert!(r.seek(SeekFrom::End(-(data.len() as i64) - 1)).is_err(), "a seek before the start");
+        let ReaderInner::Sealed(s) = &r.inner else { panic!("a sealed file read as plain") };
+        assert!(
+            s.chunk.as_ref().is_some_and(|(_, c)| c.len() <= DEFAULT_CHUNK_SIZE as usize),
+            "more than one chunk in memory"
+        );
+
+        let legacy = f.root.join("plain.wav");
+        std::fs::write(&legacy, &data[..1000]).unwrap();
+        let mut r = open_reader(&legacy).expect("open plain");
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        assert_eq!(all, &data[..1000]);
+        assert_eq!(r.plain_len(), 1000);
     }
 }

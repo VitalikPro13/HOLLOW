@@ -337,11 +337,13 @@ Each is deserialized as `Vec<T>` (since each file is a JSON array per message_id
 
 Deserializes each `file_meta_entries` value to `ArchiveFileMetadata`. Malformed entries logged and skipped.
 
-#### Step 9: Extract file bytes to temp directory
+#### Step 9: Seal the attachments for the viewer (`seal_files_for_view`)
 
-If any file data entries exist, creates a temp directory at `{std::env::temp_dir()}/hollow-archive-{timestamp_millis}/`. Writes each file's bytes to `{tmp}/{name}`. Returns the directory path as `files_dir: Option<String>`.
+Only `load_archive` does this; `read_archive` (used by `verify_archive`, the fuzz hook and the zip-compat report) writes nothing. If any file data entries exist, creates `data_dir()/temp/archive_view_<32 random hex>/` and writes each attachment through `at_rest::write_all` (HFE1, a key row per file), so the viewer reads them like any content file (`AttachmentImage`, `AtRest.read`, `atRestMediaUrl`, `exportAttachmentTo`). A file that fails to seal (no key ring: locked or missing identity) does not land and is not `included`; nothing is ever written in plain. Returns the folder as `files_dir: Option<String>` (None when nothing landed).
 
-Uses `export_timestamp_slug()` for unique directory naming.
+The folder dies three ways: `close_view` (FFI `close_archive_view`) when the viewer's `importedArchiveDataProvider` is disposed (closing the viewer, removing the archive from the list, or a load the viewer left before it finished), refusing anything but an `archive_view_<hex>` folder directly in the data root's temp; `at_rest::wipe_temp_dir` at a process's first node start (each sealed file through `at_rest::remove`, so its key row goes too; links unlinked, never followed; a node restart inside a running app spares a folder an open viewer holds: `seal_files_for_view` calls `at_rest::hold_in_temp` before making it, `close_view` releases it, review rr3 F8); and every wipe (the data root goes whole). Through 0.15.2 the viewer (and every verify) unpacked in PLAIN into `std::env::temp_dir()/hollow-archive-<ms>/` and never deleted it (on Android that folder is not writable, so attachments never showed); a node start removes those folders (`sweep_legacy_unpacks_in`, never in tests: harness nodes share the machine's temp), and a wipe's `Outside::clear` still matches `hollow-archive-`. Tests `x1_r4_*`, `x1_r5_*` in `loader.rs`.
+
+The FFI `load_archive`/`verify_archive` read the archive file through `at_rest::read_all` (`read_archive_file`): a phone keeps an imported archive SEALED in `<data root>/kept/` (wiki `rules_files_assets`, R-AR-18); a computer's own plain file passes through unchanged.
 
 #### Step 10: Per-message signature verification
 
@@ -372,7 +374,7 @@ The `message_signing_payload()` and `verify_message_signature()` functions are i
 
 **Signature:** `pub(crate) fn verify_archive(zip_bytes: &[u8]) -> Result<VerifyResult, String>`
 
-Quick-verify wrapper. Calls `load_archive()` internally, then summarizes:
+Quick-verify wrapper. Calls `read_archive()` internally (nothing is unpacked or written), then summarizes:
 - Counts messages into three buckets: `messages_with_valid_sig`, `messages_with_invalid_sig`, `messages_without_sig`.
 - Copies manifest metadata into `VerifyResult`.
 - Does NOT return the full message/edit/deletion data — only the summary.

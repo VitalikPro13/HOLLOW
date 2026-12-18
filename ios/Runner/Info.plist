@@ -90,7 +90,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Hollow needs photo library access so you can send images in chats.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Hollow needs permission to save images you receive to your photo library.</string>
+	<string>Hollow saves the pictures and videos you choose to your photo library.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Hollow uses network information to choose the best connection route for voice and video calls.</string>
 	<key>NSFaceIDUsageDescription</key>

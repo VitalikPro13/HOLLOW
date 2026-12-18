@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -17,6 +18,7 @@ import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Importing a `.hollowpack`: the pickers, the drop handler's back end, and
 /// the "here is what you got, want to wear it" dialog.
@@ -35,7 +37,7 @@ bool looksLikeHollowpack(String path) =>
 Future<void> pickAndImportHollowpack(
     BuildContext context, WidgetRef ref) async {
   final mobile = Platform.isAndroid || Platform.isIOS;
-  final result = await FilePicker.platform.pickFiles(
+  final result = await PickedCopies.pickFiles(
     // Custom extensions are unreliable on mobile, where the system picker maps
     // them through MIME types it does not know, so the name check is the gate.
     type: mobile ? FileType.any : FileType.custom,
@@ -45,8 +47,12 @@ Future<void> pickAndImportHollowpack(
   if (result == null || result.files.isEmpty) return;
   final path = result.files.first.path;
   if (path == null || path.isEmpty) return;
-  if (!context.mounted) return;
-  await importHollowpackAt(context, ref, path);
+  try {
+    if (!context.mounted) return;
+    await importHollowpackAt(context, ref, path);
+  } finally {
+    unawaited(PickedCopies.forget([path]));
+  }
 }
 
 /// Import the pack at [path], then show what it landed.

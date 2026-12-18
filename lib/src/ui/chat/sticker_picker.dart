@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:typed_data';
 
@@ -39,6 +40,7 @@ import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/overlay_hosts.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Picks a file, makes it a sticker and keeps it in [pack]. The upload outlives
 /// the surface that started it (the picker closes mid-convert): the provider
@@ -81,7 +83,7 @@ Future<stickers_api.ProcessedSticker?> pickAndProcessSticker(
     BuildContext context) async {
   String? path;
   try {
-    final result = await FilePicker.platform.pickFiles(
+    final result = await PickedCopies.pickFiles(
       type: FileType.custom,
       allowedExtensions: const ['png', 'jpg', 'jpeg', 'webp', 'gif'],
       dialogTitle: 'Upload a sticker',
@@ -96,7 +98,9 @@ Future<stickers_api.ProcessedSticker?> pickAndProcessSticker(
   }
   if (path == null) return null;
   try {
-    return await stickers_api.processAndStoreStickerFile(path: path);
+    return await stickers_api
+        .processAndStoreStickerFile(path: path)
+        .whenComplete(() => unawaited(PickedCopies.forget([path!])));
   } catch (e) {
     if (context.mounted) {
       HollowToast.show(

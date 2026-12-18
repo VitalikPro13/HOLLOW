@@ -935,6 +935,10 @@ async fn run_event_loop(
             hollow_log!("[HOLLOW-ATREST] key ring unavailable: {e}");
         }
         crate::node::at_rest::wipe_temp_dir();
+        // Harness nodes share the machine's temp folder with other test runs.
+        if !cfg!(test) {
+            crate::archive::loader::sweep_legacy_unpacks_in(&std::env::temp_dir());
+        }
         // Directories the app fills with content, plus the one loose content file
         // at the data root. The root itself is NEVER swept: identity.key, the
         // database, the logs and profiles.json live there.

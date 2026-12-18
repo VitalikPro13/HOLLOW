@@ -1848,13 +1848,14 @@ mod tests {
         root_with(&root, 0x59, 0x59, "typo");
         put(&root.join("identity.duress"), b"slot");
         put(&root.join("profiles.json"), b"{}");
+        put(&root.join("kept").join("1_0").join("bell.wav"), b"sealed");
         mark_set_aside_at(&root, Some("relay.example.org".into()), DAY).unwrap();
 
         settle_set_aside_at(&root, DAY);
 
         let target = tmp.path().join("data-old-2025-10-10");
         assert_eq!(who(&target, 0x59).unwrap(), "typo");
-        for name in ["identity.key", "identity.device", "identity.duress"] {
+        for name in ["identity.key", "identity.device", "identity.duress", "kept/1_0/bell.wav"] {
             assert!(target.join(name).exists(), "{name} did not move with the identity");
         }
         assert!(origin_of(&target).is_some_and(|o| o.set_aside), "the folder is not marked as set aside");
@@ -2187,6 +2188,8 @@ mod tests {
             put(&root.join(name), b"stays");
         }
         put(&root.join("files").join("f.webp"), b"x");
+        // A phone's kept ringtone or archive (review rr3 F5) goes with its identity.
+        put(&root.join("kept").join("from_ab").join("chat.hollow-archive"), b"sealed");
         put(&root.join("unreadable-2025-01-01").join("messages.db"), b"older repair");
 
         let target = relink_at(&root, DAY).unwrap();
@@ -2199,6 +2202,7 @@ mod tests {
         assert_eq!(who(&target, 0x40).unwrap(), "ours");
         assert!(target.join("identity.key").exists() && target.join("identity.device").exists());
         assert!(target.join("files").join("f.webp").exists() && target.join("unreadable-2025-01-01").exists());
+        assert!(target.join("kept").join("from_ab").join("chat.hollow-archive").exists(), "a kept pick stayed behind");
         let origin: Origin = serde_json::from_slice(&std::fs::read(target.join(RELINK_ORIGIN)).unwrap()).unwrap();
         assert!(same_path(&origin.root, &root.to_string_lossy()));
         assert_eq!(std::fs::read_to_string(root.join(RELINK_WELCOME)).unwrap(), target.to_string_lossy());

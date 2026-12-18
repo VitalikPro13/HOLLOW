@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -27,6 +28,7 @@ import 'package:hollow/src/ui/dialogs/terms_agreement_dialog.dart';
 import 'package:hollow/src/ui/dialogs/welcome_frame.dart';
 import 'package:hollow/src/ui/dialogs/welcome_phrase_step.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// [agreedTerms] is always true: Welcome lets nobody on without agreeing.
 /// [branch] names how a `'restored_phrase'` came back, null for every other
@@ -168,6 +170,7 @@ class _WelcomeContentState extends State<_WelcomeContent> {
 
   bool _relayIsUsable() {
     if (_relayDomain != null) return true;
+    _forgetBackup();
     setState(() {
       _backup = null;
       _showAdvanced = true;
@@ -194,8 +197,12 @@ class _WelcomeContentState extends State<_WelcomeContent> {
     return false;
   }
 
+  /// The picker's copy of the chosen backup, once it is no longer chosen.
+  void _forgetBackup() => unawaited(PickedCopies.forget([_backup?.path]));
+
   @override
   void dispose() {
+    _forgetBackup();
     _relayController.dispose();
     _passController.dispose();
     super.dispose();
@@ -206,15 +213,17 @@ class _WelcomeContentState extends State<_WelcomeContent> {
     // Mobile does not recognise the custom `.hollow` extension, so a
     // `FileType.custom` filter hides the backup file.
     final isMobile = Platform.isAndroid || Platform.isIOS;
-    final result = await FilePicker.platform.pickFiles(
+    final result = await PickedCopies.pickFiles(
       dialogTitle: 'Choose a backup',
       type: isMobile ? FileType.any : FileType.custom,
       allowedExtensions: isMobile ? null : ['hollow'],
     );
-    if (result == null || result.files.isEmpty || !mounted) return;
+    if (result == null || result.files.isEmpty) return;
+    if (!mounted) return unawaited(PickedCopies.forgetPick(result));
     final picked = result.files.single;
     final path = picked.path;
     if (path == null) return;
+    if (path != _backup?.path) _forgetBackup();
     var meta = formatBytes(picked.size);
     // The size alone still says which file this is.
     try {
@@ -662,6 +671,7 @@ class _WelcomeContentState extends State<_WelcomeContent> {
       title: 'Restore from a backup',
       backEnabled: !_restoring,
       onBack: () => setState(() {
+        _forgetBackup();
         _backup = null;
         _restoreError = null;
         _passController.clear();

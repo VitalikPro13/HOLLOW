@@ -137,6 +137,16 @@ void main() {
       // The lock closes an open sheet; one that goes unanswered still answers.
       ('ios/Runner/SaveSheet.swift', 'call.method == "close"'),
       ('ios/Runner/SaveSheet.swift', 'deinit {'),
+      // Photos: add-only access, the OS judges a video, the file goes by URL.
+      ('ios/Runner/SaveSheet.swift', 'call.method == "photosAccess"'),
+      ('ios/Runner/SaveSheet.swift', 'call.method == "photos"'),
+      ('ios/Runner/SaveSheet.swift', 'for: .addOnly'),
+      (
+        'ios/Runner/SaveSheet.swift',
+        'UIVideoAtPathIsCompatibleWithSavedPhotosAlbum('
+      ),
+      ('ios/Runner/SaveSheet.swift', 'fileURL: url'),
+      ('ios/Runner/Info.plist', 'NSPhotoLibraryAddUsageDescription'),
       ('ios/Runner/AppDelegate.swift', 'SaveSheet.channelName'),
       ('ios/Runner.xcodeproj/project.pbxproj', 'SaveSheet.swift in Sources'),
     ]) {

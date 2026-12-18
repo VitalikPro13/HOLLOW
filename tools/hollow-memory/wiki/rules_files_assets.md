@@ -130,9 +130,118 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   needs a real file, so a decrypted stage sits in the app's temp folder while it is open and a
   launch sweeps what a kill left. Size limit: none of its own, so the 34 MB send limit is what
   bounds a saved file.
+- On an iPhone a picture or a video goes to Photos through the same channel (`photosAccess`,
+  then `photos`: `PHAssetCreationRequest` by file URL, add-only access, no read of the library);
+  Vitalik Dec 18: ONE Save, pictures and videos to Photos, every other file to Files, no "Save to
+  Files" row. Access is asked BEFORE anything is decrypted (the first ask is a system prompt,
+  judged like a sheet: `_coveredByLock` after its answer too). A picture (`isImage`) reaches
+  Photos ONLY as our own re-encode through the image gate (`export_at_rest_converted` =
+  `image_gate::save_as` written by Rust straight into the stage, so a 128 MiB GIF never crosses to
+  Dart): GIF when its head says it moves, JPEG when it was sent as one, else PNG; a stored picture
+  that is not WebP is converted too. The gate refusing it or any failure sends it to the Files
+  sheet as before (a moving WebP as itself, a still as PNG or WebP), never raw bytes to Photos:
+  Photos decodes at once and again on every device of the iCloud library, where Files decoded
+  only when browsed (BLASTPASS class). A conversion past 1 s shows "Preparing the picture...".
+  A video goes as itself (in-app playback already parses it in our process, no Rust video gate),
+  only for `mp4`/`m4v`/`mov`/`3gp`/`3g2` and only when `UIVideoAtPathIsCompatibleWithSavedPhotosAlbum`
+  agrees (asked off the main thread); what Photos refuses, and everything while access is off or
+  restricted, goes to the Files sheet, with a toast naming Settings > Privacy & Security > Photos
+  for off and none for restricted (Screen Time or a management profile: no setting to change).
+  Android keeps the Files sheet. No gallery plugin (guard `save_name_guard_test.dart`): they skip
+  the lock and stage rules.
+- The file picker copies every phone pick in plain outside the at-rest store and never deletes
+  it (file_picker 10.3.10): iOS `Documents/picked_images` for library picks (device backups
+  included), `tmp/<name>` for Files picks (the next pick of that name REPLACES it), Android
+  `<cache>/file_picker/<ms>/`. Every pick goes through `PickedCopies.pickFiles` (guard in
+  `picked_copies_test.dart`: never `FilePicker.platform.pickFiles` elsewhere, and every file
+  that picks forgets or keeps), which on iOS moves each Files pick into `tmp/pick_<us>_<n>/`, so
+  two open chats never share one copy. `PickedCopies.forget` deletes a copy once its use is over:
+  the composers (phone route AND desktop panes) mark picks `StagedAttachment.picked` and
+  `forgetPickedCopies` runs on a refusal at admit, an unstage, a send the node has READ, and the
+  route's dispose; every other pick site right after its read, or when its dialog closes (backup
+  restore). A pick used AFTER a relaunch (the ringtone, an imported archive's list entry) is
+  `PickedCopies.keep`-SEALED into `<data root>/kept/<us>_<n>/`, a ringtone into
+  `kept/ringtone/<us>_<n>/` (`keepRingtone`, which refuses a pick over 50 MiB and forgets its
+  copy), by Rust `seal_into_at_rest`: it streams the plain copy into an HFE1 file with its own key
+  row, lands ONLY below `kept/` and refuses a source inside the root or a link (a root file sealed
+  where the loopback plays would go out decrypted, rr4 F4), and the picker's copy is deleted.
+  Readers go through the ring: Rust `load_archive`/`verify_archive` via `at_rest::read_all` (a
+  computer's own plain archive passes through), the trim dialog's waveform via `decode_peaks` on
+  `at_rest::open_reader` (one chunk in memory; an hour of WAV whole got the app killed, rr4 F6),
+  and every ringtone player via `setRingtoneSource`/`playRingtoneFile` (`call_ringtone.dart`: the
+  loopback URL, since iOS's audioplayers takes no bytes, else `AtRest.read`, never past the cap;
+  `kept/ringtone` is the one kept `at_rest_server` content folder, a kept archive is never served).
+  Living in the root it is out of backups, every wipe takes it (the iPhone extension's and the
+  Android push fetch's remote kill too) and it moves with the identity on relink/set-aside;
+  replacing it or taking it off the list removes it WITH its key (`AtRest.remove`), and
+  `settleStoredPicks` deletes at every launch what no setting names (a relink, link landing or
+  backup restore left it), sparing what this run kept (`_keptThisRun`: an import mid-settle is
+  not named yet). `sweep` empties the picker's own folders,
+  on iOS the WHOLE temp folder (nothing of Hollow's lives there across launches: the archive
+  viewer seals into the data root's temp since 0.15.3, the push extension has its own
+  container), awaited at launch before `RustLib.init` (`sweepAtLaunch`), in every app wipe
+  (`_emptyAppTempDirs`) and when a launch finds no identity (awaited before Welcome). Through
+  0.15.2 the ringtone and imported archives were stored by the PICKER's path, inside those
+  folders: until `stored_picks_kept` (a marker in the app support folder, outside every swept
+  folder) exists, the launch sweeps only Save stages, and so does a Save's own `_newStage`
+  sweep. `_bootstrap` runs `settleStoredPicks` right after the identity load (database open)
+  and BEFORE the shell opens on it, on EVERY launch (also `_afterRepair`): an existing
+  identity's shell once opened before the unlock, so an update's first launch had Settings and
+  Imported live while it sealed (rr4 F1); the guard in `picked_copies_test.dart` allows an
+  earlier `_openShell()` only right before `return`/`rethrow`, and before the unlock only the
+  bare canvas (and `_UnlockingOverlay`) shows. `keepPicksStoredBeforeThisVersion` seals each
+  stored pick lying in a swept folder to `kept/from_<sha256 of the stored path>/` (the ringtone
+  under `kept/ringtone/`; a crash between the seal and the setting rewrite finds it there again)
+  and rewrites each ENTRY read-modify-write through `editSetting` (`setting_edits.dart`: one edit
+  per key at a time, on the value stored then), so a ringtone picked or an archive imported
+  meanwhile stays; ONLY when every one was kept does it write the marker and run the held-back
+  sweep, which spares every pick this run already handed out (`PickedCopies.notePicked`, fed by
+  `pickFiles` and Android's photo picker); one failure = no marker, no sweep, the next launch
+  retries (review rr3 F1), at most `kStoredPickTries` (3) launches, counted in
+  `stored_picks_kept_failed_launches` beside the marker: then the failed entries go (the
+  ringtone rings as the default, the archive leaves Imported), the person is told once
+  (`takeStoredPicksNotice`, a toast once unlocked) and the marker and sweep run, so the plain
+  copy never stays outside the root (rr4 F3). The ringtone and archive-list providers filter
+  what they read and NEVER save it (one built mid-migration saved its filtered list over the
+  migrated one, rr3 F4); `addPath`/`removePath`/`setPath` edit the STORED setting through
+  `editSetting`, never the list or path they hold (rr4 F1).
+  A launch that finds no identity writes the marker too. A new setting that stores a picked path
+  joins `keepPicksStoredBeforeThisVersion` AND `_namedPicks`. iOS can move the app's container on
+  an update, so a stored absolute path is read through `PickedCopies.resolveStored` (same file
+  under this container's `tmp`/`Documents`/`Library`, never outside it). "Is this a picker copy"
+  compares paths the OS resolved (`PickedCopies.resolved`/`resolvedFolder`): the picker and Dart
+  may name one iPhone folder `/var/...` and `/private/var/...` (rr3 F6). The Android push
+  fetch's Rust wipe removes `<cache>/file_picker` (`Outside::picker_copies`); `AppDelegate` keeps
+  `picked_images` out of
+  backups. `forget`/`keep` only touch paths inside those folders (a desktop pick is the person's
+  own file); a test on a computer never treats its own temp folder as iOS's (`debugIosTemp`).
+  Android's photo picker (`MediaPick.kt`) counts copied bytes against the send limit
+  (`copyAtMost`; a provider's SIZE can be missing or wrong), asks for at most the album's room,
+  and answers a failed copy as `failed` for the composer to name. A new pick site uses
+  `PickedCopies.pickFiles` and forgets or keeps the copy. R-AR-18.
 - No Save sheet or dialog opens, and nothing is decrypted, while the app is locked:
-  `saveFromPhone`, `saveBytesFromPhone` and `pickSavePathFor` ask, on a phone only once it is on
-  screen again (`rules_mobile_push`, App Lock). A new Save calls one of them.
+  `saveFromPhone`, `saveBytesFromPhone`, `saveFileFromPhone` and `pickSavePathFor` ask, on a
+  phone only once it is on screen again (`rules_mobile_push`, App Lock). A new Save calls one of
+  them, and an export that writes before its sheet (backup, archive, file pieces, sticker pack)
+  asks `coveredByLock` before the write; an export Rust writes for the sheet goes through
+  `saveExportFromPhone`, which writes it INSIDE a `.save_<n>` stage (a loose temp file beside the
+  stage outlived a kill until a wipe). The sweep spares stages this run still uses
+  (`_liveStages`): `_newStage` sweeps first, and a second Save once deleted the first one's open
+  copy. A Photos save every image check slot is busy for saves nothing and says `kSaveBusy`
+  (= Rust `SAVE_BUSY`) instead of going to the Files sheet. Only `attachment_export.dart` calls
+  `FilePicker.platform.saveFile` (guard `save_name_guard_test.dart`): on iOS the plugin's Save
+  writes `Documents/<name>` first and never deletes it, so every backup, archive export, debug-log
+  export, template and sticker pack through 0.15.2 left a copy there (device backups included,
+  missed by the wipe). `sweepStaleSaveStages` deletes every loose FILE directly in iOS Documents
+  (Hollow keeps only folders there; guard "Hollow keeps no loose file in iOS Documents") and
+  every loose `.hollow-archive`/`.hollow-shards`/`.hollow-pack` in the temp folder (what 0.15.2's
+  exports left), at launch, before each stage and in every wipe, ON A PHONE ONLY: a
+  computer's temp folder is shared with its other programs (the Linux tarball's is `/tmp`) and
+  holds another Hollow profile's live stages, so `sweepStaleSaveStages` does nothing there
+  (rr4 F2). A sticker pack shared into a chat is written into a stage of its own
+  (`withStagedFile`) that goes once the chat has read it: a phone's Save stage, a computer's
+  `.save_<n>` in the data root's `temp/` (every node start empties it, every wipe takes it)
+  (through round 4 it sat in `<cache>/pack_share/` until a wipe, rr3 F7).
 - File card wording = ONE helper `file_card_status.dart`, mirrored by the hover bar,
   menu and sheet via `fileBarAction` (stop = `cancel_file_request`).
   `project_file_card_honest_states`.
@@ -249,9 +358,10 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   up keeps its mark and key until its THREAD ends (never a second decode, a death meanwhile
   still counts). Stopped between frames at 30 s, a still after its decode. Suggested Save names
   keep their extension: the base is shortened under `safe_file_name`'s 200-byte cut. An
-  animation becomes an APNG or animated GIF, never frame 0 (#195), capped at 128 MiB. Phones
-  never convert a moving WebP: they save the stored bytes as `.webp` (`phoneSaveCopy`), and a
-  still that cannot become a PNG saves as WebP too. Desktop defaults follow the sent name
+  animation becomes an APNG or animated GIF, never frame 0 (#195), capped at 128 MiB. The Files
+  sheet on a phone never gets a moving WebP converted: it saves the stored bytes as `.webp`
+  (`phoneSaveCopy`), and a still that cannot become a PNG saves as WebP too; only an iPhone's
+  Photos save converts an animation (to GIF, see the phone Save bullet). Desktop defaults follow the sent name
   (`saveAsDefaultName`: `.gif` stays GIF, `.webp` stays WebP, else PNG).
 - User avatar/banner ANIMATION rides the rail (`AssetKind::Profile`), only the STILL
   rides the push: hash absent = PRESERVE, `""` = clear; the hash is signed with every
@@ -322,6 +432,16 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   (`.stream_send_{stream_id}.tmp`), bytes complete only the file whose pending header their
   own sender gave us (`file_of_stream`), early bytes wait under their stream id. Dart sends a
   file or shard only on that exact device's data channel, never a sibling's.
+- The archive viewer's attachments are content files: each load seals them into
+  `data_dir()/temp/archive_view_<random>/` (at_rest, never plain; nothing lands without the key
+  ring), the viewer reads them through `AtRest`/`AttachmentImage`, and they go with their key
+  rows when `importedArchiveDataProvider` is disposed (`close_archive_view`, which refuses any
+  other folder), at a process's first node start (`wipe_temp_dir`; a node restart inside a
+  running app spares a folder an open viewer holds, `at_rest::hold_in_temp`, rr3 F8) and in
+  every wipe. An imported archive itself is a kept pick: sealed in `kept/` on a phone, read via
+  `at_rest::read_all`. Verifying an archive
+  writes nothing. Through 0.15.2 they sat in plain in the OS temp, never deleted (a node start
+  removes those). R-AR-19, wiki `rust_archive`.
 - Any zip we unpack names entries via `enclosed_name()` against an allowlist and a size
   budget (snapshot import, archive viewer, updater). HOL-SEC-129. The budget is a cap PER
   ENTRY plus one for the whole zip, counted in bytes actually inflated (`Read::take`,

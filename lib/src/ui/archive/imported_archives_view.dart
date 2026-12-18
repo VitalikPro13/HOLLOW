@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart';
@@ -37,6 +38,7 @@ import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 import 'package:hollow/src/ui/dialogs/message_proof_dialog.dart';
 import 'package:hollow/src/ui/media/media_viewer_scope.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// True while an archive is being verified, which takes seconds on a big one.
 /// Gates the Load button AND drag and drop: a re-drop mid-verify would
@@ -44,9 +46,9 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 final importedArchiveBusyProvider = StateProvider<bool>((ref) => false);
 
 /// Verifies an archive file and adds it to the list, selected.
-Future<void> loadImportedArchive(
+Future<bool> loadImportedArchive(
     BuildContext context, WidgetRef ref, String path) async {
-  if (ref.read(importedArchiveBusyProvider)) return;
+  if (ref.read(importedArchiveBusyProvider)) return false;
   ref.read(importedArchiveBusyProvider.notifier).state = true;
   try {
     await archive_api.verifyArchive(archivePath: path);
@@ -57,6 +59,7 @@ Future<void> loadImportedArchive(
       HollowToast.show(context, 'Archive loaded',
           type: HollowToastType.success);
     }
+    return true;
   } catch (e) {
     if (context.mounted) {
       HollowToast.show(
@@ -66,22 +69,27 @@ Future<void> loadImportedArchive(
                   'again.'),
           type: HollowToastType.error);
     }
+    return false;
   } finally {
     ref.read(importedArchiveBusyProvider.notifier).state = false;
   }
 }
 
-/// Asks for a .hollow-archive file, then verifies and adds it.
+/// Asks for a .hollow-archive file, then verifies and adds it. A phone keeps
+/// the picker's copy out of the launch sweep's way while the list names it;
+/// removing it from the list deletes it.
 Future<void> pickAndLoadImportedArchive(
     BuildContext context, WidgetRef ref) async {
-  final result = await FilePicker.platform.pickFiles(
+  final result = await PickedCopies.pickFiles(
     type: FileType.custom,
     allowedExtensions: ['hollow-archive'],
     dialogTitle: 'Load an archive',
   );
   final path = result?.files.firstOrNull?.path;
-  if (path != null && context.mounted) {
-    await loadImportedArchive(context, ref, path);
+  if (path == null) return;
+  final kept = await PickedCopies.keep(path);
+  if (!context.mounted || !await loadImportedArchive(context, ref, kept)) {
+    unawaited(PickedCopies.forget([kept]));
   }
 }
 

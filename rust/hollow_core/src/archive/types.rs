@@ -343,7 +343,7 @@ pub(crate) struct LoadedArchive {
     pub reaction_removals: Vec<ArchiveReactionRemoval>,
     pub pubkeys: Vec<ArchivePubKey>,
     pub file_metadata: Vec<ArchiveFileMetadata>,
-    /// Path to temp directory containing extracted file bytes (if any).
+    /// This load's folder of sealed attachment copies under the data root's temp (if any).
     pub files_dir: Option<String>,
     pub archive_signature_valid: bool,
     pub per_message_results: Vec<MessageVerification>,

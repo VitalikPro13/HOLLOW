@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,6 +11,8 @@ import 'package:hollow/src/core/providers/shell_tab.dart' show ProviderRead;
 import 'package:hollow/src/rust/api/archive.dart' as archive_api;
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/core/services/picked_copies.dart';
+import 'package:hollow/src/core/services/setting_edits.dart';
 
 /// Controls whether the Archive tab is open (replaces main content area).
 final archiveTabOpenProvider = StateProvider<bool>((ref) => false);
@@ -371,41 +374,53 @@ final importedArchivePathsProvider =
     AsyncNotifierProvider<ImportedArchivePathsNotifier, List<String>>(
         ImportedArchivePathsNotifier.new);
 
+/// The setting that lists the imported archives by path.
+const kImportedArchivePathsSetting = 'imported_archive_paths';
+
 class ImportedArchivePathsNotifier extends AsyncNotifier<List<String>> {
-  static const _settingsKey = 'imported_archive_paths';
+  static const _settingsKey = kImportedArchivePathsSetting;
 
   @override
-  Future<List<String>> build() async {
-    final raw = await storage_api.loadSetting(key: _settingsKey);
+  Future<List<String>> build() async =>
+      _shown(await storage_api.loadSetting(key: _settingsKey));
+
+  /// The stored list as this run finds it, gone files left out. Filtered
+  /// here, never saved: a list read while the launch keeps the picks an
+  /// earlier version stored would overwrite what that wrote.
+  static List<String> _shown(String? raw) => [
+        for (final path in _stored(raw))
+          if (File(PickedCopies.resolveStored(path)).existsSync())
+            PickedCopies.resolveStored(path),
+      ];
+
+  static List<String> _stored(String? raw) {
     if (raw == null || raw.isEmpty) return [];
     try {
-      final paths = (jsonDecode(raw) as List).cast<String>();
-      final valid = paths.where((p) => File(p).existsSync()).toList();
-      if (valid.length != paths.length) {
-        await storage_api.saveSetting(
-            key: _settingsKey, value: jsonEncode(valid));
-      }
-      return valid;
+      return (jsonDecode(raw) as List).cast<String>().toList();
     } catch (_) {
       return [];
     }
   }
 
-  Future<void> addPath(String path) async {
-    final current = state.valueOrNull ?? [];
-    if (current.contains(path)) return;
-    final updated = [...current, path];
-    await storage_api.saveSetting(
-        key: _settingsKey, value: jsonEncode(updated));
-    state = AsyncData(updated);
+  /// Edits the STORED list, never the one this notifier holds: that one can
+  /// predate the launch's rewrite of the list (`stored_picks.dart`).
+  Future<void> _edit(List<String>? Function(List<String> stored) edit) async {
+    final raw = await editSetting(_settingsKey, (raw) {
+      final next = edit(_stored(raw));
+      return next == null ? null : jsonEncode(next);
+    });
+    state = AsyncData(_shown(raw));
   }
 
+  Future<void> addPath(String path) => _edit(
+      (stored) => stored.contains(path) ? null : [...stored, path]);
+
   Future<void> removePath(String path) async {
-    final current = state.valueOrNull ?? [];
-    final updated = current.where((p) => p != path).toList();
-    await storage_api.saveSetting(
-        key: _settingsKey, value: jsonEncode(updated));
-    state = AsyncData(updated);
+    await _edit((stored) => [
+          for (final s in stored)
+            if (s != path && PickedCopies.resolveStored(s) != path) s,
+        ]);
+    unawaited(PickedCopies.forget([path]));
     if (ref.read(selectedImportedArchiveProvider) == path) {
       ref.read(selectedImportedArchiveProvider.notifier).state = null;
     }
@@ -419,11 +434,22 @@ final importedArchiveVerifyProvider =
   return await archive_api.verifyArchive(archivePath: path);
 });
 
-/// Full-load an imported archive. Auto-disposes when user navigates away.
+/// Full-load an imported archive. Auto-disposes when user navigates away, and
+/// takes the attachment copies this load sealed for the viewer with it.
 final importedArchiveDataProvider =
     FutureProvider.autoDispose.family<archive_api.ArchiveData, String>(
         (ref, path) async {
-  return await archive_api.loadArchive(archivePath: path);
+  var closed = false;
+  ref.onDispose(() => closed = true);
+  final data = await archive_api.loadArchive(archivePath: path);
+  final dir = data.filesDir;
+  if (dir != null) {
+    void close() => unawaited(
+        archive_api.closeArchiveView(filesDir: dir).catchError((_) {}));
+    // Closed while it loaded: nothing will show these copies.
+    closed ? close() : ref.onDispose(close);
+  }
+  return data;
 });
 
 List<ChatMessage> convertArchiveDmMessages(

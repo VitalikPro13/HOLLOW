@@ -22,15 +22,18 @@ const STREAM_PIECE: usize = 1024 * 1024;
 
 /// The data-root folders whose files are content (HOL-SEC-254). The token rides
 /// every URL a player is handed, so nothing else under the root (identity,
-/// database, logs, profiles.json, temp) is ever served.
-const CONTENT_FOLDERS: [&str; 4] = ["files", "audio_cache", "vault_cache", "shares"];
+/// database, logs, profiles.json, temp) is ever served. Of a phone's kept picks
+/// only the ringtone plays; a kept archive (whole conversations) never leaves.
+const CONTENT_FOLDERS: [&str; 5] = ["files", "audio_cache", "vault_cache", "shares", "kept/ringtone"];
 
 /// The content folder `rel` (relative to the data root) lies in, or `None`.
 /// Dot-named temps inside a folder hold that folder's own content in flight, so
 /// they are not refused: refusing them guarded nothing and broke dot-named shares.
 fn content_folder(rel: &Path) -> Option<&'static str> {
-    let Some(Component::Normal(first)) = rel.components().next() else { return None };
-    CONTENT_FOLDERS.into_iter().find(|f| first == std::ffi::OsStr::new(f))
+    if !matches!(rel.components().next(), Some(Component::Normal(_))) {
+        return None;
+    }
+    CONTENT_FOLDERS.into_iter().find(|f| rel.starts_with(f))
 }
 
 fn server_slot() -> &'static Mutex<Option<(u16, String)>> {
@@ -756,6 +759,71 @@ mod tests {
         {
             let s = status_of(port, &format!("/{token}/files/r/messages.db"));
             assert!(s.starts_with("HTTP/1.1 404"), "linked dot folder at root: {s}");
+        }
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+    }
+
+    // x1-r6: of the kept picks only the ringtone plays
+    /// Review rr4 F4/F5: the kept ringtone plays from `kept/ringtone/`; a kept
+    /// archive (whole conversations), the kept folder itself and a link out of the
+    /// ringtone folder are never served, and get no URL.
+    #[test]
+    fn x1_r6_only_the_kept_ringtone_is_served() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        at_rest::reset_for_test();
+        let db = dir.path().join("messages.db").to_string_lossy().to_string();
+        at_rest::init(&db, &"5e".repeat(32)).expect("ring");
+        let root = dir.path();
+        let tone = root.join("kept").join("ringtone").join("1_0").join("bell.mp3");
+        let archive = root.join("kept").join("2_0").join("chat.hollow-archive");
+        let migrated = root.join("kept").join("from_ab").join("old.hollow-archive");
+        at_rest::write_all(&tone, b"ring ring").expect("tone");
+        at_rest::write_all(&archive, b"whole conversations").expect("archive");
+        at_rest::write_all(&migrated, b"older conversations").expect("migrated");
+
+        let url = media_url(&tone).expect("the kept ringtone gets a URL");
+        let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback only");
+        let (port_s, path) = rest.split_once('/').expect("path");
+        let port: u16 = port_s.parse().expect("port");
+        let token = path.split('/').next().expect("token").to_string();
+        let (head, body) = http(port, &format!("GET /{token}/kept/ringtone/1_0/bell.mp3 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+        assert!(head.starts_with("HTTP/1.1 200"), "the kept ringtone must play: {head}");
+        assert_eq!(body, b"ring ring");
+
+        assert!(media_url(&archive).is_err(), "a kept archive got a player URL");
+        assert!(media_url(&migrated).is_err(), "a migrated archive got a player URL");
+        for rel in [
+            "kept/2_0/chat.hollow-archive",
+            "kept/from_ab/old.hollow-archive",
+            "kept/ringtone/../2_0/chat.hollow-archive",
+            "kept/ringtone%2F..%2F2_0%2Fchat.hollow-archive",
+            "kept/ringtone",
+            "kept/ringtone/1_0",
+            "kept/ringtonex/1_0/bell.mp3",
+            "kept",
+        ] {
+            let s = status_of(port, &format!("/{token}/{rel}"));
+            assert!(s.starts_with("HTTP/1.1 404"), "{rel} must not be served: {s}");
+        }
+        #[cfg(unix)]
+        {
+            let link = root.join("kept").join("ringtone").join("1_0").join("link.mp3");
+            std::os::unix::fs::symlink(&archive, &link).expect("link out");
+            let s = status_of(port, &format!("/{token}/kept/ringtone/1_0/link.mp3"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a link out of the ringtone folder must not be served: {s}");
+            assert!(media_url(&link).is_err(), "a link out of the ringtone folder got a URL");
+            std::os::unix::fs::symlink(root.join("kept").join("2_0"), root.join("kept").join("ringtone").join("dir"))
+                .expect("dir link out");
+            let s = status_of(port, &format!("/{token}/kept/ringtone/dir/chat.hollow-archive"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a linked folder out of the ringtone folder: {s}");
+        }
+        #[cfg(windows)]
+        {
+            junction(&root.join("kept").join("ringtone").join("dir"), &root.join("kept").join("2_0"));
+            let s = status_of(port, &format!("/{token}/kept/ringtone/dir/chat.hollow-archive"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a junction out of the ringtone folder: {s}");
         }
         unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
     }

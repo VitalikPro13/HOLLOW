@@ -3,6 +3,7 @@ import 'dart:io' show Platform, Process, ProcessResult;
 import 'package:file_picker/file_picker.dart';
 
 import '../../rust/api/network.dart' as network_api;
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Test-only seam: a widget test arms this to answer the NEXT pick, because a
 /// native picker is an OS modal no widget test can open or dismiss. Consumed
@@ -12,6 +13,7 @@ Future<String?> Function()? debugArmedImagePick;
 
 /// Picks one image and returns its PATH, for Rust to read under its own size
 /// cap: Dart never holds a picked file's bytes. Null means the user cancelled.
+/// On a phone it is the picker's copy: `PickedCopies.forget` it once read.
 ///
 /// Linux sessions without an xdg-desktop-portal backend make file_picker throw,
 /// and that throw used to reach the zone handler with nothing on screen, so a
@@ -24,7 +26,7 @@ Future<String?> pickImagePath({required List<String> extensions}) async {
   }
 
   try {
-    final result = await FilePicker.platform.pickFiles(
+    final result = await PickedCopies.pickFiles(
       type: FileType.custom,
       allowedExtensions: extensions,
     );

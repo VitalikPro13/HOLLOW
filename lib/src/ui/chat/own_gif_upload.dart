@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,6 +7,7 @@ import '../../core/friendly_error.dart';
 import '../../core/providers/own_gif_provider.dart';
 import '../../rust/api/own_gifs.dart' as own_gifs_api;
 import '../components/hollow_toast.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// What an own GIF may be made from: GIF, animated WebP and APNG.
 const kOwnGifExtensions = ['gif', 'webp', 'png'];
@@ -22,7 +24,7 @@ Future<int> uploadOwnGifs(BuildContext context, {bool several = false}) async {
   final container = ProviderScope.containerOf(context, listen: false);
   List<PlatformFile> files;
   try {
-    final result = await FilePicker.platform.pickFiles(
+    final result = await PickedCopies.pickFiles(
       type: FileType.custom,
       allowedExtensions: kOwnGifExtensions,
       allowMultiple: several,
@@ -43,7 +45,9 @@ Future<int> uploadOwnGifs(BuildContext context, {bool several = false}) async {
     if (path == null) continue;
     final uploads = container.read(ownGifUploadsProvider.notifier)..started();
     try {
-      await own_gifs_api.processAndStoreOwnGif(path: path, name: '');
+      await own_gifs_api
+          .processAndStoreOwnGif(path: path, name: '')
+          .whenComplete(() => unawaited(PickedCopies.forget([path])));
       added++;
     } catch (e) {
       lastError = friendlyError(e,

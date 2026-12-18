@@ -4,9 +4,9 @@
 // build, so the see-through theme has to sit ABOVE the shell.
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/background_provider.dart';
@@ -19,16 +19,20 @@ import 'package:hollow/src/ui/shell/hollow_shell.dart';
 
 import '../helpers/test_app.dart';
 
-/// A launch with an identity on disk that waits at the unlock: the shell is
-/// built behind it, and nothing past it runs.
+/// A launch with an identity on disk: the shell opens once it is unlocked and
+/// loaded, and the start then waits at its first call.
 class _BootApi implements RustLibApi {
   @override
   Future<bool> crateApiStorageHasIdentity() async => true;
+  // The launch's settle of stored picks reads these; no pick is stored.
+  @override
+  Future<String?> crateApiStorageLoadSetting({required String key}) async =>
+      null;
   @override
   Future<void> crateApiStorageMarkLinkThrowaway() async {}
   @override
   Future<IdentityInfo> crateApiIdentityUnlockIdentity({String? password}) =>
-      Completer<IdentityInfo>().future;
+      Future.value(const IdentityInfo(peerId: 'me', devicePeerId: 'me-device'));
   @override
   Future<bool> crateApiStorageSettleLinkThrowaway() async => false;
   @override
@@ -97,6 +101,11 @@ final _shellBody = find.byWidgetPredicate(
 
 void main() {
   setUpAll(() => RustLib.initMock(api: _BootApi()));
+  // A phone's settle of stored picks finds no folders here, so it touches none.
+  setUp(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          (_) async => null));
 
   testWidgets('desktop panes over a wallpaper paint no opaque canvas',
       (tester) async {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -27,6 +28,7 @@ import 'package:hollow/src/ui/settings/settings_shared.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/ui/shell/sidebar_places.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Settings > Appearance. Everything saves on change.
 class AppearanceSettingsView extends ConsumerWidget {
@@ -166,10 +168,12 @@ class _BackgroundImageRowState extends ConsumerState<_BackgroundImageRow> {
   Future<void> _pick() async {
     setState(() => _picking = true);
     try {
-      final result = await FilePicker.platform.pickFiles(type: FileType.image);
+      final result = await PickedCopies.pickFiles(type: FileType.image);
       final file = result?.files.singleOrNull;
       if (file == null) return;
-      final raw = await file.xFile.readAsBytes();
+      final raw = await file.xFile
+          .readAsBytes()
+          .whenComplete(() => unawaited(PickedCopies.forgetPick(result)));
       if (!mounted) return;
       // A phone's background stands upright and crops on a full-screen route.
       final phone = Platform.isAndroid || Platform.isIOS;

@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -25,6 +24,7 @@ import 'package:hollow/src/ui/components/version_egg_tap_target.dart';
 import 'package:hollow/src/ui/settings/about_shared.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/updates_section.dart';
+import 'package:hollow/src/core/services/attachment_export.dart';
 
 /// Settings > About: which Hollow this is, its updates, how to reach us, and
 /// the legal documents. The header stands in for the page title.
@@ -197,13 +197,18 @@ class _ExportDiagnosticsRowState extends State<_ExportDiagnosticsRow> {
   Future<void> _export() async {
     setState(() => _busy = true);
     try {
+      final container = ProviderScope.containerOf(context, listen: false);
       final bytes =
           Uint8List.fromList(utf8.encode(await _collectDiagnostics()));
-      final saved = await FilePicker.platform.saveFile(
-        dialogTitle: 'Export debug logs',
-        fileName: 'hollow_diagnostics.txt',
-        bytes: bytes, // required on iOS and Android
-      );
+      const name = 'hollow_diagnostics.txt';
+      final String? saved;
+      if (Platform.isAndroid || Platform.isIOS) {
+        saved = await saveBytesFromPhone(container, name, bytes);
+      } else {
+        saved = await pickSavePathFor(container, name,
+            dialogTitle: 'Export debug logs', allowedExtensions: ['txt']);
+        if (saved != null) await File(saved).writeAsBytes(bytes);
+      }
       if (!mounted) return;
       HollowToast.show(
         context,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -31,6 +32,7 @@ import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
 import 'package:hollow/src/ui/shop/owned_art_panel.dart';
 import 'package:hollow/src/ui/settings/name_color_editor.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Below this the preview goes above the rows rather than beside them.
 const double _kSideBySideMinWidth = 560;
@@ -182,9 +184,11 @@ class _ProfileEditor extends ConsumerWidget {
 /// cropper and silently arrive as a still.
 Future<void> _pickImage(BuildContext context, WidgetRef ref,
     {required bool avatar}) async {
-  final result = await FilePicker.platform.pickFiles(type: FileType.image);
+  final result = await PickedCopies.pickFiles(type: FileType.image);
   if (result == null || result.files.isEmpty) return;
-  final raw = await result.files.first.xFile.readAsBytes();
+  final raw = await result.files.first.xFile
+      .readAsBytes()
+      .whenComplete(() => unawaited(PickedCopies.forgetPick(result)));
   if (!context.mounted) return;
   final draft = ref.read(profileDraftProvider.notifier);
   if (isAnimatedImageBytes(raw)) {

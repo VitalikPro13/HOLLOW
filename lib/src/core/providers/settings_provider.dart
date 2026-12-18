@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show File;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/services/input_gate.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
+import 'package:hollow/src/core/services/setting_edits.dart';
 import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/core/voice/voice_chain_settings.dart';
@@ -533,19 +536,40 @@ final ringtonePathProvider =
     AsyncNotifierProvider<RingtonePathNotifier, String?>(
         RingtonePathNotifier.new);
 
+/// The setting that names the ringtone file by path.
+const kRingtonePathSetting = 'ringtone_path';
+
 class RingtonePathNotifier extends AsyncNotifier<String?> {
   @override
   Future<String?> build() async {
-    final val = await storage_api.loadSetting(key: 'ringtone_path');
-    return (val == null || val.isEmpty) ? null : val;
+    final stored = await storage_api.loadSetting(key: kRingtonePathSetting);
+    if (stored == null || stored.isEmpty) return null;
+    // Never saved here, as the archive list (`ImportedArchivePathsNotifier`).
+    final val = PickedCopies.resolveStored(stored);
+    // A phone's ringtone is its own kept copy; one that is gone rings as the
+    // default.
+    final phone = defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+    if (phone && !File(val).existsSync()) {
+      return null;
+    }
+    return val;
   }
 
+  /// [path] as the ringtone; a kept copy it replaces is deleted. The one
+  /// replaced is read from the store, never from [state], which can predate
+  /// the launch's rewrite of the setting.
   Future<void> setPath(String? path) async {
-    await storage_api.saveSetting(
-      key: 'ringtone_path',
-      value: path ?? '',
-    );
+    String? old;
+    await editSetting(kRingtonePathSetting, (stored) {
+      old = stored;
+      return path ?? '';
+    });
     state = AsyncData(path);
+    final was = old;
+    if (was == null || was.isEmpty) return;
+    final at = PickedCopies.resolveStored(was);
+    if (at != path) unawaited(PickedCopies.forget([at]));
   }
 }
 

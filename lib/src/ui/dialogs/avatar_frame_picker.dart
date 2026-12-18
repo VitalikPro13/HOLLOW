@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -18,6 +19,7 @@ import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// A frame picked but not yet committed. [bytes] is set only for a fresh
 /// upload, so the preview renders before the profile save lands.
@@ -83,17 +85,22 @@ class _AvatarFramePickerDialogState
   String? _uploadError;
 
   Future<void> _upload() async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.image);
+    final result = await PickedCopies.pickFiles(type: FileType.image);
     if (result == null || result.files.isEmpty) return;
     final path = result.files.single.path;
-    if (path == null || !mounted) return;
+    if (path == null || !mounted) {
+      unawaited(PickedCopies.forgetPick(result));
+      return;
+    }
 
     setState(() {
       _busy = true;
       _uploadError = null;
     });
     try {
-      final raw = await File(path).readAsBytes();
+      final raw = await File(path)
+          .readAsBytes()
+          .whenComplete(() => unawaited(PickedCopies.forgetPick(result)));
       final processed = await network_api.processAndStoreAvatarFrame(
         rawBytes: raw,
       );

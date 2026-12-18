@@ -9,6 +9,7 @@ import 'package:hollow/src/core/services/android_version.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/services/destroy_flow.dart';
+import 'package:hollow/src/core/services/stored_picks.dart';
 import 'package:hollow/src/core/services/overlay_publisher.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/app_relaunch.dart'
@@ -697,6 +698,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
       // First: the offers below concern the identity this copy runs on, and the
       // person may want the other one.
       await _noteDefaultProfileLeftBehind();
+      await _tellStoredPicksDropped();
       await _askTermsAgreement();
       await _offerPhraseUpgrade();
       await _offerProtection();
@@ -1232,11 +1234,9 @@ class _HollowShellState extends ConsumerState<HollowShell>
       _openShell();
       rethrow;
     }
-    if (hasExisting) {
-      _openShell();
-    } else {
-      unawaited(clearTracesOfAGoneIdentity());
-    }
+    // An existing identity's shell opens once its picks are settled below:
+    // until then nothing on screen reads the settings or the archive list.
+    if (!hasExisting) await clearTracesOfAGoneIdentity();
 
     WelcomeResult? welcomeResult;
     if (!hasExisting && mounted) {
@@ -1261,8 +1261,14 @@ class _HollowShellState extends ConsumerState<HollowShell>
     }
 
     if (hasExisting && mounted) {
+      // No spinner waits behind an unlock prompt; the unlock's own shows.
+      _setPreparing(false);
       final unlocked = await _unlockIdentity();
-      if (!unlocked || !mounted) return;
+      if (!unlocked || !mounted) {
+        _openShell();
+        return;
+      }
+      _setPreparing(true);
     } else {
       // A file something held at launch kept the wipe from finishing; it may be
       // free by now, and the identity about to be made must not wait for a
@@ -1282,11 +1288,13 @@ class _HollowShellState extends ConsumerState<HollowShell>
     if (welcomeResult?.action == 'link_device') {
       await storage_api.markLinkThrowaway().catchError((_) {});
     }
+    await _settleStoredPicks();
     // The throwaway is never the person's: every way out of the first-run
-    // link relaunches, so no shell is built for it.
+    // link relaunches, so no shell is built for it. A load that failed shows
+    // the repair screen, and the repair opens the shell once it settled.
     if (welcomeResult?.action == 'link_device') {
       _setPreparing(false);
-    } else {
+    } else if (ref.read(identityProvider).error == null) {
       _openShell();
     }
 
@@ -1324,6 +1332,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
   Future<void> _afterRepair(String relay) async {
     await ref.read(identityProvider.notifier).load();
     if (ref.read(identityProvider).error != null || !mounted) return;
+    await _settleStoredPicks();
     _openShell();
     if (relay != kDefaultRelayDomain) {
       await ref.read(relayDomainProvider.notifier).setDomain(relay);
@@ -1335,6 +1344,32 @@ class _HollowShellState extends ConsumerState<HollowShell>
           type: HollowToastType.success);
     }
     await _afterIdentity(welcomeResult: null, linkedThisLaunch: false);
+  }
+
+  /// With the database open and before the shell opens on it: the ringtone and
+  /// imported archives an earlier version stored by the picker's path are
+  /// kept, and kept picks no setting names go.
+  Future<void> _settleStoredPicks() async {
+    if (ref.read(identityProvider).error != null) return;
+    if (await settleStoredPicks().catchError((_) => false)) {
+      ref.invalidate(ringtonePathProvider);
+      ref.invalidate(importedArchivePathsProvider);
+    }
+    _storedPicksNotice ??= takeStoredPicksNotice();
+  }
+
+  /// What the launch could not keep of the picks an earlier version stored,
+  /// told once the app is unlocked.
+  String? _storedPicksNotice;
+
+  Future<void> _tellStoredPicksDropped() async {
+    final notice = _storedPicksNotice;
+    if (notice == null) return;
+    _storedPicksNotice = null;
+    await _untilUnlocked();
+    if (!mounted) return;
+    HollowToast.show(context, notice,
+        type: HollowToastType.error, duration: const Duration(seconds: 10));
   }
 
   /// Everything a launch does once the identity and its database are open.
@@ -2111,12 +2146,16 @@ class _HollowShellState extends ConsumerState<HollowShell>
       return DataTroubleScreen(error: identityError, onRepaired: _afterRepair);
     }
     if (!_shellOpen) {
-      return ColoredBox(
+      final canvas = ColoredBox(
         color: hollow.background,
-        child: _preparing
+        child: _preparing && !_unlocking
             ? const Center(child: HollowSpinner.large(delayed: true))
             : null,
       );
+      if (!_unlocking) return canvas;
+      return Stack(
+          fit: StackFit.expand,
+          children: [canvas, _UnlockingOverlay(hollow: hollow)]);
     }
 
     final nodeState = ref.watch(nodeProvider);

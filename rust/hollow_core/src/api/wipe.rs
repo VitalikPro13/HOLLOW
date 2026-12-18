@@ -56,8 +56,9 @@ fn kept_by_wipe(name: &str) -> bool {
     name == "profiles.json" || name.ends_with(".lock") || name == MARKER
 }
 
-/// Hollow's own names in the shared OS temp dir: vault recovery shards, opened
-/// archives' attachments, video posters, toast avatars and older pasted images.
+/// Hollow's own names in the shared OS temp dir: vault recovery shards, what
+/// versions through 0.15.2 unpacked of opened archives, video posters, toast
+/// avatars and older pasted images.
 fn is_hollow_temp(name: &str) -> bool {
     ["hollow_recovery", "hollow-archive-", "hollow_vthumb_", "hollow_notif_"]
         .iter()
@@ -160,6 +161,10 @@ struct Outside {
     /// Shared with other apps, so only Hollow's own names go, and only unlinked:
     /// zeroing through a planted link would write over someone else's file.
     os_temp: Option<PathBuf>,
+    /// Android: the file picker's copies of what was picked to send, plain, in the
+    /// app's cache folder (`<app>/cache/file_picker`), which a push fetch's wipe would
+    /// otherwise leave until the next launch. Unlinked whole.
+    picker_copies: Option<PathBuf>,
 }
 
 impl Outside {
@@ -177,10 +182,16 @@ impl Outside {
             exe_dir,
             app_group: in_app_group.then(|| root.parent().map(Path::to_path_buf)).flatten(),
             os_temp: Some(std::env::temp_dir()),
+            picker_copies: if cfg!(target_os = "android") { android_picker_copies(root) } else { None },
         }
     }
 
     fn clear(&self) {
+        if let Some(dir) = &self.picker_copies
+            && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         if let Some(dir) = &self.exe_dir {
             scrub(&dir.join("hollow_debug.log"));
         }
@@ -200,6 +211,14 @@ impl Outside {
             };
         }
     }
+}
+
+/// `<app>/cache/file_picker` for an Android root at `<app>/app_flutter/hollow`
+/// (`hollow_data_dir.dart`); None for a root anywhere else.
+fn android_picker_copies(root: &Path) -> Option<PathBuf> {
+    let flutter_dir = root.parent().filter(|_| root.file_name().is_some_and(|n| n == "hollow"))?;
+    let app = flutter_dir.parent().filter(|_| flutter_dir.file_name().is_some_and(|n| n == "app_flutter"))?;
+    Some(app.join("cache").join("file_picker"))
 }
 
 /// Zeroes a regular file before unlinking it. Anything else (a link, a device) is
@@ -796,6 +815,7 @@ mod tests {
             exe_dir: Some(exe_dir.clone()),
             app_group: Some(group.clone()),
             os_temp: Some(os_temp.clone()),
+            ..Outside::default()
         };
         destroy_with(&root, &outside).expect("wipe");
 
@@ -808,6 +828,39 @@ mod tests {
         for path in &kept {
             assert!(path.exists(), "the wipe took what is not Hollow's: {}", path.display());
         }
+    }
+
+    /// An Android push fetch's wipe also takes the picker's plain copies of what
+    /// was picked to send, and nothing else in the cache folder.
+    #[test]
+    fn x1_a_wipe_takes_the_android_pickers_copies() {
+        let _g = crate::node::resolver::test_lock();
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let app = tmp.path().join("com.anonlisten.hollow");
+        let root = app.join("app_flutter").join("hollow");
+        std::fs::create_dir_all(&root).unwrap();
+        seed_root(&root);
+        let copies = android_picker_copies(&root).expect("an Android root");
+        assert_eq!(copies, app.join("cache").join("file_picker"));
+        let picked = copies.join("1766040000000").join("holiday.mp4");
+        std::fs::create_dir_all(picked.parent().unwrap()).unwrap();
+        std::fs::write(&picked, b"a picked video").unwrap();
+        let other = app.join("cache").join("other.bin");
+        std::fs::write(&other, b"not the picker's").unwrap();
+        // Review rr3 F2: a kept ringtone or imported archive lives in the data root, so
+        // the push fetch's remote kill (and the iPhone extension's) takes it too.
+        let kept = root.join("kept").join("from_ab").join("chat.hollow-archive");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"HFE1 an imported archive").unwrap();
+
+        let outside = Outside { picker_copies: Some(copies.clone()), ..Outside::default() };
+        destroy_with(&root, &outside).expect("wipe");
+        assert!(!copies.exists(), "a picked copy outlived the wipe");
+        assert!(!kept.exists() && !root.join("kept").exists(), "a kept pick outlived the wipe");
+        assert!(other.exists());
+
+        assert_eq!(android_picker_copies(&tmp.path().join("data").join("hollow")), None);
+        assert_eq!(android_picker_copies(&app.join("app_flutter").join("other")), None);
     }
 
     fn list_recordings(root: &Path, paths: &[&PathBuf]) {

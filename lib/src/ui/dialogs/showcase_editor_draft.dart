@@ -9,6 +9,7 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/showcase_board.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/rust/api/showcase.dart' as showcase_api;
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// The two boards a block can sit on. The wide artwork is not a side.
 enum ShowcaseSide { left, right }
@@ -297,7 +298,7 @@ class ShowcaseDraft extends ChangeNotifier {
   /// Picks an image, processes it and returns the artwork block, or null when
   /// the person backed out. Throws what processing threw.
   Future<ShowcaseBlock?> pickArtwork({ShowcaseSide? forSide}) async {
-    final picked = await FilePicker.platform.pickFiles(
+    final picked = await PickedCopies.pickFiles(
       type: FileType.image,
       withData: true,
     );
@@ -307,6 +308,7 @@ class ShowcaseDraft extends ChangeNotifier {
     if (bytes == null && path != null) {
       bytes = await File(path).readAsBytes();
     }
+    unawaited(PickedCopies.forgetPick(picked));
     if (bytes == null) return null;
     processingSide = forSide;
     processingWide = forSide == null;

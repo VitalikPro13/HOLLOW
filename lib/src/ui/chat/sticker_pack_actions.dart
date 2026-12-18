@@ -1,15 +1,17 @@
-import 'dart:io' show File, Platform;
+import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path_provider/path_provider.dart' as path_provider;
 
 import '../../core/friendly_error.dart';
 import '../../core/providers/sticker_provider.dart';
 import '../../rust/api/stickers.dart' as stickers_api;
 import '../components/hollow_toast.dart';
 import 'sticker_pack_card.dart' show kStickerPackExtension;
+import 'package:hollow/src/core/services/picked_copies.dart';
+import 'package:hollow/src/core/services/attachment_export.dart';
 
 /// The collection-level sticker pack actions, shared by the picker (share to
 /// this chat) and Settings > Stickers, GIFs & emotes (everything else).
@@ -34,19 +36,22 @@ String stickerPackFileName(String pack) {
   return '${safe.isEmpty ? 'stickers' : safe}.$kStickerPackExtension';
 }
 
-/// Writes [pack] to a temp `.hollow-pack` and hands it to [share], which drops
-/// it into the open conversation.
+/// Writes [pack] to a `.hollow-pack` in a Save stage and hands it to [share],
+/// which drops it into the open conversation and returns once the node has
+/// read it; the stage goes then, and one a kill left goes at the next launch.
 Future<void> shareStickerPackToChat(
   BuildContext context,
   String pack,
   Future<void> Function(String path, String fileName) share,
 ) async {
   try {
-    final tmp = await path_provider.getTemporaryDirectory();
     final fileName = stickerPackFileName(pack);
-    final path = '${tmp.path}/$fileName';
-    await stickers_api.exportPersonalStickerPack(pack: pack, outputPath: path);
-    await share(path, fileName);
+    await withStagedFile(
+      fileName,
+      (path) =>
+          stickers_api.exportPersonalStickerPack(pack: pack, outputPath: path),
+      (path) => share(path, fileName),
+    );
   } catch (e) {
     if (!context.mounted) return;
     HollowToast.show(
@@ -59,39 +64,25 @@ Future<void> shareStickerPackToChat(
 /// LINK: Hollow hosts no bytes, and a live vault link would tell the author who
 /// added them (see `api/stickers.rs`).
 ///
-/// Phones take the temp-file detour because `saveFile` REQUIRES `bytes:` on
-/// Android and iOS, while Rust writes to a path.
+/// A phone has no writable path to offer, so Rust writes into a Save stage the
+/// system sheet then copies.
 Future<void> saveStickerPackToFile(BuildContext context, String pack) async {
   final fileName = stickerPackFileName(pack);
   final isMobile = Platform.isAndroid || Platform.isIOS;
+  final container = ProviderScope.containerOf(context, listen: false);
   try {
-    String outputPath;
     if (isMobile) {
-      final tmp = await path_provider.getTemporaryDirectory();
-      outputPath = '${tmp.path}/$fileName';
-    } else {
-      final picked = await FilePicker.platform.saveFile(
-        dialogTitle: 'Save sticker pack',
-        fileName: fileName,
-      );
-      if (picked == null) return;
-      outputPath = picked;
-    }
-
-    await stickers_api.exportPersonalStickerPack(
-        pack: pack, outputPath: outputPath);
-
-    if (isMobile) {
-      final bytes = await File(outputPath).readAsBytes();
-      final saved = await FilePicker.platform.saveFile(
-        dialogTitle: 'Save sticker pack',
-        fileName: fileName,
-        bytes: bytes,
-      );
-      try {
-        await File(outputPath).delete();
-      } catch (_) {}
+      final saved = await saveExportFromPhone(container, fileName,
+          (path) => stickers_api.exportPersonalStickerPack(
+              pack: pack, outputPath: path));
       if (saved == null) return;
+    } else {
+      final picked = await pickSavePathFor(container, fileName,
+          dialogTitle: 'Save sticker pack',
+          allowedExtensions: [kStickerPackExtension]);
+      if (picked == null) return;
+      await stickers_api.exportPersonalStickerPack(
+          pack: pack, outputPath: picked);
     }
 
     if (!context.mounted) return;
@@ -111,7 +102,7 @@ Future<void> saveStickerPackToFile(BuildContext context, String pack) async {
 Future<String?> addStickerPackFromFile(
     BuildContext context, WidgetRef ref) async {
   try {
-    final result = await FilePicker.platform.pickFiles(
+    final result = await PickedCopies.pickFiles(
       type: FileType.custom,
       // A pack IS a ZIP and often comes back renamed from a mail client, so
       // both extensions open.
@@ -120,8 +111,9 @@ Future<String?> addStickerPackFromFile(
     );
     final path = result?.files.single.path;
     if (path == null) return null;
-    final imported =
-        await stickers_api.importStickerPack(path: path, intoPack: '');
+    final imported = await stickers_api
+        .importStickerPack(path: path, intoPack: '')
+        .whenComplete(() => unawaited(PickedCopies.forget([path])));
     ref.invalidate(personalStickersProvider);
     if (context.mounted) {
       HollowToast.show(context, stickerImportSummary(imported),

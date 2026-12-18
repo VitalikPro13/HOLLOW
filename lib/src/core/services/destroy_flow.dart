@@ -7,8 +7,11 @@ import 'package:hollow/src/core/crash_log.dart';
 import 'package:hollow/src/core/duress_result.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/services/app_lock_service.dart';
+import 'package:hollow/src/core/services/attachment_export.dart'
+    show sweepStaleSaveStages;
 import 'package:hollow/src/core/services/desktop_notification_service.dart';
 import 'package:hollow/src/core/services/overlay_mic.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/core/services/push_hints_cache.dart';
 import 'package:hollow/src/core/services/push_notification_service.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
@@ -76,37 +79,50 @@ Future<void> settleProfileAfterBootWipe() async {
 
 /// A launch that finds no identity on a phone: a wipe the push extension or
 /// the background fetch ran never reached this clean-up, so its leftovers go
-/// now, without stopping anything the next identity will need.
+/// now, without stopping anything the next identity will need. What lies
+/// outside the data root is gone when this returns, so the launch awaits it
+/// before Welcome, which picks into the folders it empties; the keystore and
+/// push leftovers follow behind.
 Future<void> clearTracesOfAGoneIdentity() async {
+  // Picked, kept and staged files, which the push fetch's wipe cannot see.
+  await _emptyAppTempDirs();
+  // No setting names a pick any more: launches sweep from now on.
+  await PickedCopies.markStoredPicksKept().catchError((_) {});
+  unawaited(_forgetGoneIdentitySecrets());
+}
+
+Future<void> _forgetGoneIdentitySecrets() async {
   // Entries a gone identity's App Lock left would greet the next one.
   try {
     await AppLockService().clearAll();
   } catch (_) {}
   if (!Platform.isAndroid && !Platform.isIOS) return;
-  await forgetPushRegistration(quiet: false);
   try {
+    await forgetPushRegistration(quiet: false);
     await PushHintsCache.forget(stopWriting: false);
   } catch (_) {}
 }
 
-/// Phones keep picker copies, pack exports and staged media in temp folders
-/// private to the app, so they are emptied whole.
+/// Phones keep picker copies, kept picks (a ringtone, imported archives),
+/// pack exports and staged media in temp folders private to the app, so they
+/// are emptied whole, and iOS keeps library picks in its documents folder
+/// (`PickedCopies`).
 Future<void> _emptyAppTempDirs() async {
-  if (!Platform.isAndroid && !Platform.isIOS) return;
-  final dirs = <Directory>[];
-  try {
-    dirs.add(await getTemporaryDirectory());
-  } catch (_) {}
-  if (Platform.isIOS) dirs.add(Directory.systemTemp);
-  for (final dir in dirs) {
-    try {
-      for (final entity in dir.listSync(followLinks: false)) {
-        try {
-          entity.deleteSync(recursive: true);
-        } catch (_) {}
-      }
-    } catch (_) {}
+  // Empties iOS's temp folder whole too.
+  await PickedCopies.sweep();
+  if (defaultTargetPlatform != TargetPlatform.android &&
+      defaultTargetPlatform != TargetPlatform.iOS) {
+    return;
   }
+  await sweepStaleSaveStages();
+  try {
+    final dir = await getTemporaryDirectory();
+    for (final entity in dir.listSync(followLinks: false)) {
+      try {
+        entity.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  } catch (_) {}
 }
 
 /// What a duress code typed at a Settings prompt does next. Swappable in tests.

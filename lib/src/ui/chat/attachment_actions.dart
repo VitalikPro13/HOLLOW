@@ -59,8 +59,21 @@ Future<bool> saveAttachment(
   _saving = true;
   try {
     if (isMobileMediaPlatform) {
-      final saved = await saveFromPhone(container, file);
-      if (saved != null) _toast(overlay, 'File saved', HollowToastType.success);
+      var preparing = false;
+      final saved = await saveFromPhone(container, file, onPreparing: () {
+        preparing = true;
+        _toast(overlay, kPreparingPicture, HollowToastType.info,
+            duration: const Duration(minutes: 1));
+      });
+      final message = phoneSaveMessage(saved);
+      final refused = saved.notPhotos != null || saved.busy;
+      if (message != null) {
+        _toast(overlay, message,
+            refused ? HollowToastType.info : HollowToastType.success,
+            duration: refused ? const Duration(seconds: 6) : null);
+      } else if (preparing) {
+        HollowToast.dismissCurrent();
+      }
       return true;
     }
     final savePath = await pickSavePathFor(
@@ -103,9 +116,13 @@ Future<bool> saveAttachment(
   return true;
 }
 
-void _toast(OverlayState overlay, String message, HollowToastType type) {
+void _toast(OverlayState overlay, String message, HollowToastType type,
+    {Duration? duration}) {
   if (!overlay.mounted) return;
-  HollowToast.show(overlay.context, message, type: type, overlayState: overlay);
+  HollowToast.show(overlay.context, message,
+      type: type,
+      overlayState: overlay,
+      duration: duration ?? const Duration(seconds: 3));
 }
 
 /// The video a [poster] row stands for, rebuilt on disk under its own name; null

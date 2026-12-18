@@ -23,6 +23,7 @@ import 'package:hollow/src/ui/components/hollow_slider.dart';
 import 'package:hollow/src/ui/components/hollow_text_link.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
+import 'package:hollow/src/ui/call/call_ringtone.dart';
 import 'package:hollow/src/ui/dialogs/ringtone_clip_editor_dialog.dart';
 import 'package:hollow/src/ui/settings/input_threshold_rows.dart';
 import 'package:hollow/src/ui/settings/keybind_capture_field.dart';
@@ -31,6 +32,7 @@ import 'package:hollow/src/ui/settings/voice_mic_test.dart';
 import 'package:hollow/src/ui/settings/voice_processing_editor.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:win32audio/win32audio.dart' as win32audio;
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Settings > Audio & Video: devices, the voice chain, the microphone test,
 /// push to talk and sounds.
@@ -197,9 +199,11 @@ class _AudioVideoSettingsViewState
     _ringtonePreview = AudioPlayer();
     await _ringtonePreview!.setReleaseMode(ReleaseMode.loop);
     await _ringtonePreview!.setVolume(volume);
-    await _ringtonePreview!.play(hasCustom
-        ? DeviceFileSource(path)
-        : AssetSource('sounds/default_ringtone.wav'));
+    if (hasCustom) {
+      await playRingtoneFile(_ringtonePreview!, path);
+    } else {
+      await _ringtonePreview!.play(AssetSource('sounds/default_ringtone.wav'));
+    }
   }
 
   void _stopRingtonePreview() {
@@ -931,19 +935,29 @@ class _AudioVideoSettingsViewState
   }
 
   Future<void> _pickRingtoneFile() async {
-    final result = await FilePicker.platform.pickFiles(
+    final result = await PickedCopies.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a'],
       dialogTitle: 'Select ringtone',
     );
     if (result != null && result.files.single.path != null) {
-      final path = result.files.single.path!;
+      // A phone's pick is the picker's copy, which the next launch would sweep.
+      final path = await PickedCopies.keepRingtone(result.files.single);
+      if (path == null) {
+        if (mounted) {
+          HollowToast.show(context,
+              'That file is too big for a ringtone. Pick one under 50 MB.',
+              type: HollowToastType.error);
+        }
+        return;
+      }
+      if (!mounted) return unawaited(PickedCopies.forget([path]));
       ref.read(ringtonePathProvider.notifier).setPath(path);
       ref.read(ringtoneStartProvider.notifier).setStart(0.0);
       ref.read(ringtoneEndProvider.notifier).setEnd(30.0);
       // Cached now so the trim dialog opens instantly.
       final probe = AudioPlayer();
-      probe.setSource(DeviceFileSource(path)).then((_) async {
+      setRingtoneSource(probe, path).then((_) async {
         final dur = await probe.getDuration();
         await probe.dispose();
         if (dur != null && dur.inMilliseconds > 0) {

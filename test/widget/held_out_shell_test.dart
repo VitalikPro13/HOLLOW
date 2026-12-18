@@ -9,6 +9,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -35,12 +36,17 @@ import '../helpers/test_data.dart';
 class _BootApi implements RustLibApi {
   @override
   Future<bool> crateApiStorageHasIdentity() async => true;
+  // The launch's settle of stored picks reads these; no pick is stored.
+  @override
+  Future<String?> crateApiStorageLoadSetting({required String key}) async =>
+      null;
   @override
   Future<void> crateApiStorageMarkLinkThrowaway() async {}
-  // The shell stands behind an unlock that never ends.
+  // The shell opens once the identity is unlocked and loaded; the launch
+  // then waits at the start's first call.
   @override
   Future<IdentityInfo> crateApiIdentityUnlockIdentity({String? password}) =>
-      Completer<IdentityInfo>().future;
+      Future.value(const IdentityInfo(peerId: 'me', devicePeerId: 'me-device'));
   @override
   Future<bool> crateApiStorageSettleLinkThrowaway() async => false;
   @override
@@ -136,6 +142,11 @@ void main() {
     RustLib.initMock(api: _BootApi());
     FlutterLocalNotificationsPlatform.instance = _QuietTray();
   });
+  // A phone's settle of stored picks finds no folders here, so it touches none.
+  setUp(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          (_) async => null));
 
   Future<void> pumpShell(WidgetTester tester, LayoutMode mode) async {
     IOOverrides.global = _NoProfiles();

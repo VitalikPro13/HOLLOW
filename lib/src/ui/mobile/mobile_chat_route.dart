@@ -12,6 +12,7 @@ import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/sibling_call_provider.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/message_limits.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -133,6 +134,7 @@ import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Wire prefix marking a message whose text is a file token (no copyable text).
 const String _kFilePrefix = '[file:';
@@ -404,6 +406,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
 
   @override
   void dispose() {
+    unawaited(forgetPickedCopies(_staged));
     _pager?.dispose();
     _dmPager?.dispose();
     _chats?.paneClosed(widget.serverId!, widget.channelId!, reader: _reader);
@@ -1164,6 +1167,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         ? null
         : ref.read(serverMembersProvider(widget.serverId!)).valueOrNull;
     var unread = 0;
+    final readItems = <StagedAttachment>[];
     final outcome = await sendStagedAttachments(
       items: items,
       caption: caption,
@@ -1216,8 +1220,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                 album: albumId,
               );
         if (!read) unread++;
+        if (read) readItems.add(item);
       },
     );
+    // The node holds its own copy now; the bubble already points at it.
+    unawaited(forgetPickedCopies(readItems));
     if (outcome.failed > 0 && mounted && !_routeDeactivated) {
       final cause = outcome.firstError;
       HollowToast.show(context,
@@ -1226,24 +1233,37 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     }    return outcome.failed == 0 && unread == 0;
   }
 
-  Future<void> _pickFile({bool imagesOnly = false}) async {
-    // Restrict the picker to what a media-only channel accepts.
-    final FileType pickerType;
-    if (imagesOnly) {
-      pickerType = FileType.image;
-    } else if (_channelMediaOnly) {
-      pickerType = FileType.custom;
-    } else {
-      pickerType = FileType.any;
+  Future<void> _pickFile({bool photosAndVideos = false}) async {
+    final filter = phonePickFilter(defaultTargetPlatform,
+        photosAndVideos: photosAndVideos, mediaOnly: _channelMediaOnly);
+    final room = kMaxAlbumItems - _staged.length;
+    var incoming = const <StagedAttachment>[];
+    var failed = 0;
+    try {
+      incoming = filter == null
+          ? await _pickFromMediaPicker(room, onFailed: (n) => failed = n)
+          : await _pickFromPlugin(filter);
+    } on PlatformException catch (e) {
+      // `busy`: a picker is already open, and its answer stages the pick.
+      if (e.code == 'busy') return;
+      if (e.code == 'no_picker') {
+        incoming = await _pickFromPlugin(
+            (type: FileType.media, extensions: null)).catchError((_) =>
+            const <StagedAttachment>[]);
+      } else if (mounted) {
+        HollowToast.show(context, "Couldn't open your photos and videos. Try again.",
+            type: HollowToastType.error);
+      }
     }
-    final result = await FilePicker.platform.pickFiles(
-      type: pickerType,
-      allowedExtensions: !imagesOnly && _channelMediaOnly
-          ? kMediaOnlyExtensions.toList()
-          : null,
-      allowMultiple: true,
-    );
-    if (result == null || result.files.isEmpty || !mounted) return;
+    if (failed > 0 && mounted) {
+      HollowToast.show(context, pickFailedNotice(failed),
+          type: HollowToastType.error);
+    }
+    if (incoming.isEmpty) return;
+    if (!mounted) {
+      unawaited(forgetPickedCopies(incoming));
+      return;
+    }
 
     // STAGED rather than auto-sent, so a caption can be added and more files
     // joined into an album; a file over the send limit is left out with a
@@ -1252,19 +1272,50 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     final accepted = await admitStagedAttachments(
       context,
       current: _staged,
-      incoming: [
-        for (final f in result.files)
-          if (f.path != null)
-            StagedAttachment(path: f.path!, name: f.name, sizeBytes: f.size),
-      ],
+      incoming: incoming,
       mediaOnly: _channelMediaOnly,
     );
+    final staged = mounted ? appendStaged(_staged, accepted) : _staged;
+    unawaited(forgetPickedCopies(incoming, kept: staged));
     if (!mounted || accepted.isEmpty) return;
-    setState(() => _staged = appendStaged(_staged, accepted));
+    setState(() => _staged = staged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusNode.requestFocus();
     });
   }
+  /// Android's photo picker, for at most [room] more items; an album with no
+  /// room left says so without opening it.
+  Future<List<StagedAttachment>> _pickFromMediaPicker(int room,
+      {void Function(int failed)? onFailed}) async {
+    if (room <= 0) {
+      if (mounted) {
+        HollowToast.show(
+            context, 'You can attach up to $kMaxAlbumItems files at a time',
+            type: HollowToastType.info);
+      }
+      return const [];
+    }
+    final picked = await pickPhotosAndVideos(maxItems: room);
+    if (picked == null) return const [];
+    if (picked.failed.isNotEmpty) onFailed?.call(picked.failed.length);
+    return picked.picks;
+  }
+
+  Future<List<StagedAttachment>> _pickFromPlugin(
+      ({FileType type, List<String>? extensions}) filter) async {
+    final result = await PickedCopies.pickFiles(
+      type: filter.type,
+      allowedExtensions: filter.extensions,
+      allowMultiple: true,
+    );
+    return [
+      for (final f in result?.files ?? const <PlatformFile>[])
+        if (f.path != null)
+          StagedAttachment(
+              path: f.path!, name: f.name, sizeBytes: f.size, picked: true),
+    ];
+  }
+
   /// The emoji, GIF and sticker picker as a tall sheet over the chat. Like the
   /// desktop popover, an emoji goes into the text and closes it, and a GIF or
   /// sticker sends (issue #36) and closes it.
@@ -1393,7 +1444,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
           mainAxisSize: MainAxisSize.min,
           children: [
             row(LucideIcons.image, 'Photo or video',
-                () => _pickFile(imagesOnly: true)),
+                () => _pickFile(photosAndVideos: true)),
             row(LucideIcons.paperclip, 'File', _pickFile),
             const SizedBox(height: HollowSpacing.sm),
           ],
@@ -1641,8 +1692,11 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
                       if (_staged.isNotEmpty)
                         StagedAttachmentStrip(
                           items: _staged,
-                          onRemove: (i) =>
-                              setState(() => _staged = [..._staged]..removeAt(i)),
+                          onRemove: (i) {
+                            final gone = _staged[i];
+                            setState(() => _staged = [..._staged]..removeAt(i));
+                            unawaited(forgetPickedCopies([gone], kept: _staged));
+                          },
                           onReorder: (from, to) => setState(
                               () => _staged = reorderStaged(_staged, from, to)),
                         ),

@@ -658,6 +658,8 @@ struct TaskHolds {
     }
     if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
       dirs.append(docs.appendingPathComponent("hollow", isDirectory: true))
+      // file_picker copies every library pick here in plain; Dart deletes them.
+      dirs.append(docs.appendingPathComponent("picked_images", isDirectory: true))
     }
     for dir in dirs {
       var url = dir

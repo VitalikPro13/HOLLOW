@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -28,6 +29,7 @@ import 'package:hollow/src/ui/server_settings/server_settings_catalog.dart';
 import 'package:hollow/src/ui/settings/server_template.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Below this the invite preview goes above the fields rather than beside.
 const double _kSideBySideMinWidth = 560;
@@ -62,9 +64,11 @@ class _OverviewPageState extends ConsumerState<OverviewPage> {
   /// Reads a picked image, cropping a still to [aspect]; null when cancelled.
   Future<Uint8List?> _pick({required double aspect, required String title,
       required String tooBig}) async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.image);
+    final result = await PickedCopies.pickFiles(type: FileType.image);
     if (result == null || result.files.isEmpty) return null;
-    final raw = await result.files.first.xFile.readAsBytes();
+    final raw = await result.files.first.xFile
+        .readAsBytes()
+        .whenComplete(() => unawaited(PickedCopies.forgetPick(result)));
     if (!mounted) return null;
     if (isAnimatedImageBytes(raw)) {
       if (raw.length > _kAnimatedMaxBytes) {
