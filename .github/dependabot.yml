@@ -64,7 +64,7 @@ updates:
       - dependency-name: "libwebp-sys2"
       - dependency-name: "zip"
     commit-message:
-      prefix: "deps(rust)"
+      prefix: "build(deps)"
 
   - package-ecosystem: pub
     directory: "/"
@@ -88,4 +88,4 @@ updates:
         versions: [">=1.6.0"]
       - dependency-name: "unifiedpush"
     commit-message:
-      prefix: "deps(dart)"
+      prefix: "build(deps)"
