@@ -1801,11 +1801,20 @@ pub(crate) async fn build_channel_sync_batch_off_loop(
     partial_ok: bool,
     until: Option<i64>,
     shape: PageShape,
+    // The asker may read the channel and it has no subgroup: its cards go with the
+    // vault manifests their creators sent us.
+    hand_manifests: bool,
 ) -> Option<(MessageEnvelope, usize)> {
     let (path, pass) = (db_path.to_string(), db_passphrase.to_string());
     tokio::task::spawn_blocking(move || {
         let store = crate::storage::MessageStore::lease(&path, &pass).ok()?;
-        build_channel_sync_batch(&store, &sid, &cid, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape).ok()
+        let (mut envelope, count) = build_channel_sync_batch(&store, &sid, &cid, since_timestamp, &sender_timestamps, gap.as_ref(), partial_ok, until, shape).ok()?;
+        // The manifests ride inside the page's wire budget, never past it.
+        let room = SYNC_PAGE_WIRE_BYTES.saturating_sub(json_len(&envelope));
+        if hand_manifests && let MessageEnvelope::ChannelSyncBatch { messages, .. } = &mut envelope {
+            super::vault_ops::attach_handed_manifests(&store, &path, &pass, &sid, &cid, messages, room);
+        }
+        Some((envelope, count))
     })
     .await
     .ok()
@@ -6579,6 +6588,10 @@ pub(crate) struct PageLanded {
     /// An ascending chain ended: emit its completion now (descending pages complete in
     /// batches, `HistoryFill::flush`).
     pub(crate) completed: bool,
+    /// Vault manifests the page's accepted rows handed over with their cards, (file id,
+    /// post, manifest JSON), judged against our stored cards by
+    /// `vault_ops::hear_handed_manifests`.
+    pub(crate) handed: Vec<(String, String, String)>,
 }
 
 /// Reactions one synced item may carry into the verifier (HOL-SEC-255): the store keeps
@@ -6924,7 +6937,7 @@ pub(crate) fn receive_channel_page(
             let eager_from = (held_nothing && starts && !ours).then(|| taken.asked.sent_ms().saturating_sub(max_drift_ms()));
             let before = store.channel_hole(sid, cid);
             let returning = before.as_ref().is_some_and(|h| h.returned);
-            let (new_count, events, bottom) = land_desc_rows(store, sid, cid, &page.messages, local_peer, contiguous, held_nothing, end_from, eager_from);
+            let (new_count, events, bottom, handed) = land_desc_rows(store, sid, cid, &page.messages, local_peer, contiguous, held_nothing, end_from, eager_from);
             let outcome = match (page.has_more == Some(true), page.held_from) {
                 (true, _) => match first {
                     Some(next) if full => DescPage::More(next),
@@ -6988,7 +7001,7 @@ pub(crate) fn receive_channel_page(
             asks.history.landed(sid, new_count, urgency, now);
             let below = store.channel_hole(sid, cid).map(|h| h.below);
             let fill = asks.history.line_page(sid, cid, page.messages.len(), new_count, below, || fill_span(store, state, sid, cid, before.as_ref()), now);
-            Some(PageLanded { new_count, events, next: None, progress: None, fill, completed: false })
+            Some(PageLanded { new_count, events, next: None, progress: None, fill, completed: false, handed })
         }
     }
 }
@@ -7132,12 +7145,13 @@ fn land_rows(
     let before = judged.then(|| store.change_snapshot(&mids, limit));
     let _ = store.begin_transaction();
     let mut pk_cache = PkCache::new();
-    let (mut new_count, mut events, mut refused) = (0u32, Vec::new(), false);
+    let (mut new_count, mut events, mut refused, mut handed) = (0u32, Vec::new(), false, Vec::new());
     for msg in messages.iter() {
         let (inserted, item_events, accepted) = ingest_synced_channel_item_judged(store, sid, cid, msg, local_peer, &mut pk_cache);
         new_count += inserted;
         refused |= !accepted;
         events.extend(item_events);
+        handed.extend(accepted.then(|| handed_manifest(msg)).flatten());
     }
     if let Err(e) = store.commit_transaction() {
         hollow_log!("[HOLLOW-SYNC] Dropped a page of {cid}: {e}");
@@ -7146,7 +7160,16 @@ fn land_rows(
     }
     let applied_nothing = new_count == 0 && before.is_some_and(|b| b.is_ok_and(|b| store.change_snapshot(&mids, limit).is_ok_and(|a| a == b)));
     let landing = Landing { applied_nothing, quiet: applied_nothing && !filtered && !refused };
-    (PageLanded { new_count, events, ..PageLanded::default() }, landing)
+    (PageLanded { new_count, events, handed, ..PageLanded::default() }, landing)
+}
+
+/// The vault manifest a row ingest accepted hands over with its own card, as (file id,
+/// post, JSON).
+fn handed_manifest(msg: &SyncMessageItem) -> Option<(String, String, String)> {
+    let fm = msg.file_meta.as_ref()?;
+    let vm = fm.vm.as_deref().filter(|vm| vm.len() <= super::vault_ops::HANDED_MANIFEST_MAX)?;
+    (msg.file_id.as_deref() == Some(fm.fid.as_str())).then_some(())?;
+    Some((fm.fid.clone(), msg.mid.clone()?, vm.clone()))
 }
 
 /// What a catch-up page's echoes mean here (HOL-SEC-245): a whole change compare that
@@ -7232,14 +7255,16 @@ fn land_desc_rows(
     held_nothing: bool,
     end_from: Option<i64>,
     eager_from: Option<i64>,
-) -> (u32, Vec<NetworkEvent>, Option<(i64, String)>) {
+) -> (u32, Vec<NetworkEvent>, Option<(i64, String)>, Vec<(String, String, String)>) {
     let _ = store.begin_transaction();
     let mut pk_cache = PkCache::new();
     let (mut new_count, mut events, mut bottom): (u32, Vec<NetworkEvent>, Option<(i64, String)>) = (0, Vec::new(), None);
+    let mut handed = Vec::new();
     for msg in messages {
         let (inserted, item_events, accepted) = ingest_synced_channel_item_judged(store, sid, cid, msg, local_peer, &mut pk_cache);
         new_count += inserted;
         events.extend(item_events);
+        handed.extend(accepted.then(|| handed_manifest(msg)).flatten());
         if let (true, Some(mid)) = (accepted, msg.mid.as_ref()) {
             let row = (msg.ts, mid.clone());
             if bottom.as_ref().is_none_or(|b| row < *b) {
@@ -7254,11 +7279,11 @@ fn land_desc_rows(
         _ => store.note_top_page(sid, cid, contiguous, held_nothing, top),
     };
     match noted.and_then(|_| store.commit_transaction()) {
-        Ok(()) => (new_count, events, bottom),
+        Ok(()) => (new_count, events, bottom, handed),
         Err(e) => {
             hollow_log!("[HOLLOW-SYNC] Dropped a page of {cid}: {e}");
             let _ = store.rollback_transaction();
-            (0, Vec::new(), None)
+            (0, Vec::new(), None, Vec::new())
         }
     }
 }
@@ -8933,6 +8958,41 @@ mod w3_ar39 {
         (land_rows(asker, Some(&state), "srv", "ch", &mut messages, "us", false).0, held_from)
     }
 
+    /// A1, N4: the vault manifests an ascending page hands over with its cards reach the
+    /// swarm's hearing (`PageLanded.handed`) only from rows ingest accepted, each with its
+    /// own card and post; one over the cap never does.
+    #[test]
+    fn x2v_an_ascending_page_passes_its_handed_manifests_on() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let j = store(tmp.path(), "j.db");
+        let state = ServerState::new("srv".into(), "srv".into(), "owner".into());
+        let alice = kp(11);
+        let carded = |mid: &str, ts: i64, vm: String| -> SyncMessageItem {
+            let bytes = mid.as_bytes();
+            let sha = super::super::file_commit::sha256_hex(bytes);
+            let fid = super::super::file_commit::file_id_for(&super::super::file_commit::FileCommit {
+                author: &alice.peer_id(), mid, size: bytes.len() as u64, sha256: &sha, name: "a.pdf", ext: "pdf", vthumb: None,
+            });
+            let pk = base64::engine::general_purpose::STANDARD.encode(alice.public_key_protobuf());
+            let extras = SignedExtras { mid: Some(mid), reply_to: None, file_id: Some(&fid), order_us: Some(ts * 1000), lp_digest: None, album: None, blob_pin: None, ext: None };
+            let (sig, pk) = super::super::crypto_handler::sign_message_versioned(&alice, &pk, "ch", "srv:ch", &alice.peer_id(), ts, &extras, mid);
+            serde_json::from_value(serde_json::json!({
+                "s": alice.peer_id(), "t": mid, "ts": ts, "mid": mid, "sig": sig, "pk": pk, "order_us": ts * 1000, "file_id": fid,
+                "file_meta": { "fid": fid, "name": "a.pdf", "ext": "pdf", "mime": "application/pdf", "size": bytes.len(), "img": false,
+                               "ts": ts, "sender": alice.peer_id(), "mid": mid, "sha256": sha, "vm": vm },
+            }))
+            .unwrap()
+        };
+        let big = "x".repeat(super::super::vault_ops::HANDED_MANIFEST_MAX + 1);
+        let mut forged = carded("m3", T + 3, "{}".into());
+        forged.t = "tampered".into();
+        let mut messages = vec![carded("m1", T + 1, "{}".into()), carded("m2", T + 2, big), forged];
+        let fid = messages[0].file_id.clone().unwrap();
+        let (landed, _) = land_rows(&j, Some(&state), "srv", "ch", &mut messages, "us", false);
+        assert_eq!(landed.new_count, 2, "SETUP two rows land, the forged one does not");
+        assert_eq!(landed.handed, vec![(fid, "m1".to_string(), "{}".to_string())], "a refused row or an oversized manifest was handed on");
+    }
+
     /// Of a page we asked for, only a row ingest accepted says where our history starts:
     /// a forged row below the first real one never moves the hole down to it.
     #[test]
@@ -8944,7 +9004,7 @@ mod w3_ar39 {
         let mut forged = signed(&alice, "forged", T + 500);
         forged.t = "tampered".into();
         assert_eq!(j.open_top_holes("srv", &["ch".into()], T, T).unwrap(), vec!["ch".to_string()]);
-        let (landed, _, bottom) = land_desc_rows(&j, "srv", "ch", &[real, forged], "us", true, false, None, None);
+        let (landed, _, bottom, _) = land_desc_rows(&j, "srv", "ch", &[real, forged], "us", true, false, None, None);
         assert_eq!(landed, 1);
         assert_eq!(bottom, Some((T + 900, "real".into())));
         let hole = j.channel_hole("srv", "ch").expect("the hole stays");

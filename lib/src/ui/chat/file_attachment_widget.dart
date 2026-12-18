@@ -10,8 +10,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage.dart'
+    show VaultCardPress, VaultCardPress_Linked, VaultCardPress_NotVaulted, VaultCardPress_Pulling;
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
@@ -671,18 +674,48 @@ Future<void> startManualAttachmentDownload(
       throw Exception('no known holder for this file');
     }
     if (contextType == 'channel' && (fromVault || !attachment.isImage)) {
-      final contentId =
-          await storage_api.getContentIdForFile(fileId: attachment.fileId);
-      if (contentId != null && contentId.isNotEmpty) {
-        if (!context.mounted) return;
+      if (!context.mounted) return;
+      final serverId = contextId.split(':').first;
+      final container = ProviderScope.containerOf(context, listen: false);
+      final transfers = container.read(fileTransferProvider.notifier);
+      bool asking() =>
+          container.read(fileTransferProvider)[attachment.fileId]?.availability
+              ?.state ==
+          FileAvailabilityState.requesting;
+      // The card shows the request from the press on: a card a member has yet
+      // to hand its manifest waits here for the answer, then downloads by it.
+      transfers.onFileAvailability(
+          attachment.fileId, FileAvailabilityState.requesting, '');
+      final since =
+          container.read(vaultStatusProvider)[serverId]?.activeDownloads;
+      final VaultCardPress press;
+      try {
+        press = await storage_api.pressVaultCard(fileId: attachment.fileId);
+      } catch (_) {
+        if (asking()) transfers.clearAvailability(attachment.fileId);
+        rethrow;
+      }
+      // "Stop waiting" while the press waited.
+      if (!asking()) return;
+      final (contentId, pulling) = switch (press) {
+        VaultCardPress_Linked(:final contentId) => (contentId, false),
+        VaultCardPress_Pulling(:final contentId) => (contentId, true),
+        VaultCardPress_NotVaulted() => (null, false),
+      };
+      if (contentId == null || !context.mounted) {
+        transfers.clearAvailability(attachment.fileId);
+      } else {
         final path = await fetchVaultFile(context, ref,
-            serverId: contextId.split(':').first,
+            serverId: serverId,
             contentId: contentId,
-            fileId: attachment.fileId);
+            fileId: attachment.fileId,
+            pulling: pulling,
+            pullingSince: since?[contentId]);
         if (path == null || !context.mounted) return;
         await saveAttachment(context, ref, attachment, sourcePath: path);
         return;
       }
+      if (!context.mounted) return;
     }
     await network_api.requestFileFromPeer(
         fileId: attachment.fileId, peerId: target, chunks: []);

@@ -1996,15 +1996,18 @@ impl RelayInner {
                     }
                 }
             }
-            WsCommand::TopicCatchup { room_code, channel_id, end, .. } => {
+            WsCommand::TopicCatchup { room_code, channel_id, end, max_age_secs } => {
                 // A ring names who wrote what, when: only for those who see the room.
                 if !inner.peer_in_room(&room_code, from) || !inner.receives(&room_code, from) {
                     return;
                 }
-                // max_age_secs ignored — the mock doesn't model frame age.
+                // Frame age is modelled only as one age for every frame (`X2V_RING_AGE`),
+                // which the relay's max_age rule then skips or keeps.
+                let ring_age = X2V_RING_AGE.load(std::sync::atomic::Ordering::SeqCst);
                 let frames: Vec<(String, Vec<u8>)> = inner
                     .topic_buffers
                     .get(&(room_code.clone(), channel_id.clone()))
+                    .filter(|_| max_age_secs <= 0 || ring_age <= max_age_secs)
                     .map(|v| v.iter().filter(|(s, _)| s != from).cloned().collect())
                     .unwrap_or_default();
                 for (sender, data) in frames {
@@ -9644,6 +9647,41 @@ async fn vault_download(node: &mut TestNode, server_id: &str, cid: &str) -> Resu
     Err("the manifest never arrived".into())
 }
 
+/// A person's Download on card `fid` of vault content `cid`, as Dart does it: a linked
+/// card downloads its content, any other tells the node of the press, which downloads by
+/// a manifest the card was handed. The cache path, or the error it failed with.
+async fn press_download(node: &mut TestNode, server_id: &str, fid: &str, cid: &str) -> Result<String, String> {
+    drain_events(node);
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    node.cmd_tx.send(NodeCommand::VaultCardPressed { file_id: fid.to_string(), reply: Some(reply) }).await.unwrap();
+    let press = tokio::time::timeout(std::time::Duration::from_secs(15), answer).await;
+    match press {
+        Ok(Ok(super::VaultCardPress::Linked(linked))) if linked == cid => return vault_download(node, server_id, cid).await,
+        Ok(Ok(super::VaultCardPress::Pulling(pulled))) if pulled == cid => {}
+        other => return Err(format!("the press pulled nothing: {other:?}")),
+    }
+    // Dart opens the file the moment its download event lands: the card names it by then.
+    let store = node.store();
+    let mut outcome = None;
+    wait_event(node, std::time::Duration::from_secs(40), |ev| {
+        match ev {
+            NetworkEvent::VaultDownloadComplete { content_id, disk_path, .. } if content_id == cid => {
+                let linked = store.get_content_id_for_file(fid).ok().flatten();
+                outcome = Some(if linked.as_deref() == Some(cid) {
+                    Ok(disk_path.clone())
+                } else {
+                    Err(format!("the download landed before its card named the content ({linked:?})"))
+                });
+            }
+            NetworkEvent::VaultDownloadFailed { content_id, error, .. } if content_id == cid => outcome = Some(Err(error.clone())),
+            _ => {}
+        }
+        outcome.is_some()
+    })
+    .await;
+    outcome.unwrap_or_else(|| Err("the download never finished".into()))
+}
+
 /// `owner` uploads `sealed` (the encrypted `size`-byte file) to the vault in #general.
 async fn vault_upload(owner: &mut TestNode, server_id: &str, sealed: crate::vault::pipeline::EncryptedFile, size: usize) {
     let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
@@ -9779,8 +9817,14 @@ async fn a_holder_that_answers_with_a_wrong_shard_is_not_asked_again() {
     // Only the bad holder is online: its answer is refused and nobody else can help.
     go_offline(&relay, &o, &server_id).await;
     assert!(wait_until(15, async || !a.sees_peer(&o.device_id).await).await, "A sees the owner leave");
+    let started = std::time::Instant::now();
     let first = vault_download(&mut a, &server_id, &cid).await;
     assert!(first.is_err(), "a wrong shard from the only holder online rebuilt a file: {first:?}");
+    assert!(
+        first.as_ref().is_err_and(|e| e != "the download never finished") && started.elapsed() < super::vault_ops::SHARD_STREAM_WAIT,
+        "the refused answer left the download hanging instead of failing at once: {first:?} after {:?}",
+        started.elapsed(),
+    );
     assert!(
         !vault_store_of(&a).has_shard(&crate::vault::content_store::shard_key(&cid, 0)).unwrap(),
         "the wrong shard was kept",
@@ -27882,7 +27926,11 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // answered again, that a quiet direct parks nothing and wakes nobody, and that a
     // restoring owner device writes no admission for an old-link newcomer (nothing marks
     // "no answer" or "no op"), plus their offline settles (22.1 s).
-    const BUDGET_MS: u64 = 1_449_000;
+    // 2026-12-18 (x2-vault): the vault walk and handover tests keep two absence proofs that
+    // a card gets nothing unasked (4 s, 3 s), two waits for catch-up pages no event marks as
+    // the last (5 s each), the silent-holder window of the stream test (4 s) and its queue
+    // settle (0.3 s), and three 20 ms post staggers; offline settles poll (21.32 s).
+    const BUDGET_MS: u64 = 1_470_400;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -87298,7 +87346,7 @@ async fn s300_a_file_card_under_another_authors_id_is_refused_and_the_vault_reli
         message_id: x.clone(), shard_hashes: Vec::new(),
     })
     .unwrap();
-    super::vault_ops::ingest_vault_manifest(&states, &a.device_id, &sid, &general, &manifest, &v.db_path, &v.passphrase);
+    super::vault_ops::ingest_vault_manifest(&states, &v.device_id, &a.device_id, &sid, &general, &manifest, &v.db_path, &v.passphrase);
     assert_eq!(v.store().get_content_id_for_file(&fid).unwrap(), Some(content), "A's vault relink of its post lands");
     drop((a, v, e, relay));
 }
@@ -90572,4 +90620,581 @@ async fn x2_a_dropped_member_rejoins_through_the_holds_link_as_any_newcomer() {
     let takes = async || j.live_server_state(sid).await.is_some_and(|s| s.in_recovery() && s.takes_secrets(&k.master_id));
     assert!(wait_until(30, takes).await, "J never counted K, admitted anew on the current link, during the hold");
     drop((w, f));
+}
+
+// x2-vault
+
+/// The age, in seconds, the mock relay gives every ring frame (0 = new): its max_age rule
+/// then skips or keeps them as the real relay does (`ws_handler.cpp` topic catch-up).
+static X2V_RING_AGE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// How a member came to miss a vaulted file's manifest on the channel ring.
+#[derive(Clone, Copy, PartialEq)]
+enum X2vAway {
+    /// A member joined while it was away: the MLS epoch moved, the ring replay fails.
+    JoinMeanwhile,
+    /// A push fetch stored a later post: the replay window starts past the frames.
+    FetchedLaterPost,
+}
+
+/// A vaulted file posted while `m` is away, in one of the ways the ring alone cannot
+/// bring its manifest back (w2-files review A1, A2): channel sync hands it over with the
+/// card, the card names its content, and the download that proves it keeps it as ours.
+async fn x2v_away_at_the_post(case: X2vAway, tags: [u8; 4]) {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    X2V_RING_AGE.store(0, std::sync::atomic::Ordering::SeqCst);
+    let relay = MockRelay::new();
+    let (mut o, a, mut m, sid) = vault_trio(&relay, tags[0], tags[1], tags[2]).await;
+    let general = general_channel_of(&sid);
+    // History from before the trip: the rows a catch-up compares behind its watermark.
+    post_in(&o, &sid, &general, "x2v before the trip").await;
+    assert!(reads_live(&mut m, "x2v before the trip").await, "SETUP m holds the channel's earlier post");
+    go_offline(&relay, &m, &sid).await;
+    drain_events(&mut m);
+
+    let mut n = None;
+    if case == X2vAway::JoinMeanwhile {
+        let o_master = NativeKeypair::from_secret_bytes(&seed_bytes(tags[0])).peer_id();
+        let mut node = spawn_node_with_friends(&relay, tags[3], tags[3], &[&o_master]).await;
+        node.cmd_tx.send(NodeCommand::JoinServer {
+            server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid),
+        }).await.unwrap();
+        assert!(wait_event(&mut node, std::time::Duration::from_secs(20), |ev| {
+            matches!(ev, NetworkEvent::ServerJoined { server_id, .. } if *server_id == sid)
+        }).await, "SETUP a fourth member joins");
+        expect_mls_group(&[&o, &a, &node], &sid, 30).await;
+        n = Some(node);
+    }
+
+    let bytes = vec![9u8; 40_000];
+    let doc = global_tmp.path().join("away.pdf");
+    std::fs::write(&doc, &bytes).unwrap();
+    o.cmd_tx.send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+        peer_id: None, server_id: Some(sid.clone()), channel_id: Some(general.clone()),
+        file_path: doc.to_str().unwrap().to_string(), message_id: "x2v-away".into(), message_text: String::new(),
+        vthumb: None, override_width: None, override_height: None, voice: false, poster: None, album: None, read: None,
+    }))).await.unwrap();
+    let sealed = crate::vault::pipeline::aes_encrypt(&bytes).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    o.cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(super::types::VaultUploadFilePayload {
+        server_id: sid.clone(), channel_id: general.clone(), file_name: "away.pdf".into(), mime_type: "application/pdf".into(),
+        message_id: "x2v-away".into(), ciphertext: sealed.ciphertext, aes_key: sealed.key.to_vec(), aes_nonce: sealed.nonce.to_vec(),
+        original_size: bytes.len() as u64, content_id: cid.clone(),
+    }))).await.unwrap();
+    assert!(wait_event(&mut o, std::time::Duration::from_secs(20), |ev| {
+        matches!(ev, NetworkEvent::VaultUploadComplete { content_id, .. } if *content_id == cid)
+    }).await, "SETUP the upload completes");
+    // The manifest left the owner while the member was offline.
+    expect_relay_drained(&relay, &o, "x2v-away-manifest").await;
+    assert!(vault_store_of(&m).load_manifest(&cid).unwrap().is_none(), "SETUP the member was away for it");
+
+    if case == X2vAway::FetchedLaterPost {
+        // Every frame is two hours old, and the relay keeps only those the ask's window holds.
+        X2V_RING_AGE.store(2 * 3600, std::sync::atomic::Ordering::SeqCst);
+        // What a push fetch leaves: a newer post of the channel, stored while the app was away.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        m.store().insert_channel_message(
+            &sid, &general, &o.device_id, "a later post the push fetch stored", false, now,
+            None, None, Some("11111111-2222-4333-8444-555555555555"), None, None, None,
+            None, crate::storage::messages::RowV4::NONE,
+        ).expect("SETUP the fetched row");
+    }
+
+    relay.set_online(&m.device_id, true);
+    let mut fid = None;
+    wait_event(&mut m, std::time::Duration::from_secs(30), |ev| {
+        if let NetworkEvent::FileHeaderReceived { file_id, file_name, .. } = ev
+            && file_name == "away.pdf"
+        {
+            fid = Some(file_id.clone());
+        }
+        fid.is_some()
+    }).await;
+    let fid = fid.expect("SETUP the card comes back by sync");
+    // The card's link, else a manifest a member handed it.
+    let names = |m: &TestNode| {
+        m.store().get_content_id_for_file(&fid).ok().flatten()
+            .or_else(|| vault_store_of(m).heard_content_of_card(&fid).ok().flatten())
+    };
+    let linked = wait_until(15, async || names(&m).as_deref() == Some(cid.as_str())).await;
+    X2V_RING_AGE.store(0, std::sync::atomic::Ordering::SeqCst);
+    let vault = vault_store_of(&m);
+    assert!(linked, "the card of a file posted while away never got its manifest");
+
+    let path = press_download(&mut m, &sid, &fid, &cid).await.expect("the member rebuilds the file");
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    assert!(vault.load_manifest(&cid).unwrap().is_some(), "the rebuild that proved the handed manifest kept it");
+    assert!(vault.heard_content_of_card(&fid).unwrap().is_none(), "a proven card keeps its candidates");
+    assert_eq!(m.store().get_content_id_for_file(&fid).unwrap().as_deref(), Some(cid.as_str()), "the proven card stays unlinked");
+    drop((o, a, m, n, relay, global_tmp));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn x2v_a_member_who_missed_a_commit_gets_the_manifest_by_sync() {
+    x2v_away_at_the_post(X2vAway::JoinMeanwhile, [201, 202, 203, 204]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn x2v_a_push_fetched_later_post_still_gets_the_manifest_by_sync() {
+    x2v_away_at_the_post(X2vAway::FetchedLaterPost, [205, 206, 207, 208]).await;
+}
+
+/// The member a download asks first, with the other one, as (first, second): placements
+/// list the holders in master id order, and a download asks the first it can reach.
+fn x2v_holders_in_order<'a>(a: &'a TestNode, b: &'a TestNode) -> (&'a TestNode, &'a TestNode) {
+    let master = |n: &TestNode| super::resolver::resolve(&n.device_id);
+    if master(a) < master(b) { (a, b) } else { (b, a) }
+}
+
+/// `m` holds the manifest of an uploaded file but no copy, so its download must ask.
+async fn x2v_uploaded_for_a_download(tags: [u8; 3]) -> (MockRelay, TestNode, TestNode, TestNode, String, String, Vec<u8>, crate::test_tmp::TestDir) {
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (mut o, a, m, sid) = vault_trio(&relay, tags[0], tags[1], tags[2]).await;
+    let bytes = b"a vault file two holders keep and one goes quiet about".to_vec();
+    let sealed = crate::vault::pipeline::aes_encrypt(&bytes).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    vault_upload(&mut o, &sid, sealed, bytes.len()).await;
+    for node in [&o, &a, &m] {
+        assert!(
+            wait_until(20, async || {
+                let vault = vault_store_of(node);
+                vault.load_manifest(&cid).unwrap().is_some()
+                    && vault.has_shard(&crate::vault::content_store::shard_key(&cid, 0)).unwrap()
+            }).await,
+            "SETUP {} holds the manifest and its copy",
+            node.device_id
+        );
+    }
+    vault_store_of(&m).delete_content(&sid, &cid).expect("SETUP m drops its own copy");
+    (relay, o, a, m, sid, cid, bytes, global_tmp)
+}
+
+/// A holder that never answers a shard ask costs one short wait: the download asks the
+/// next holder (one at a time) instead of waiting out the person's minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn x2v_a_silent_vault_holder_costs_one_short_wait() {
+    let _g = test_guard();
+    let (relay, o, a, mut m, sid, cid, bytes, global_tmp) = x2v_uploaded_for_a_download([209, 210, 211]).await;
+    let (first, _) = x2v_holders_in_order(&o, &a);
+    relay.hold_direct(&first.device_id, &m.device_id);
+
+    let started = std::time::Instant::now();
+    let path = vault_download(&mut m, &sid, &cid).await.expect("the next holder serves the file");
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "the silent holder held the download {:?}", started.elapsed());
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    relay.release_held(&first.device_id, &m.device_id);
+    drop((o, a, m, relay, global_tmp));
+}
+
+/// A holder that answers it lacks the shard is passed over at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn x2v_a_vault_holder_without_the_shard_is_passed_over() {
+    let _g = test_guard();
+    let (relay, o, a, mut m, sid, cid, bytes, global_tmp) = x2v_uploaded_for_a_download([212, 213, 214]).await;
+    let (first, _) = x2v_holders_in_order(&o, &a);
+    vault_store_of(first).delete_content(&sid, &cid).expect("SETUP the first holder loses its copy");
+
+    let started = std::time::Instant::now();
+    let path = vault_download(&mut m, &sid, &cid).await.expect("the next holder serves the file");
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "an empty holder held the download {:?}", started.elapsed());
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    drop((o, a, m, relay, global_tmp));
+}
+
+/// A handed manifest with a wrong key costs one failed download: the copy we hold stays,
+/// nothing is kept as ours, and the next handed one may take its place; a right one is
+/// kept as ours by the rebuild that proves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn x2v_a_wrong_handed_manifest_costs_one_download_and_keeps_our_copy() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, a, mut m, sid) = vault_trio(&relay, 215, 216, 217).await;
+    let general = general_channel_of(&sid);
+    let bytes = vec![5u8; 30_000];
+    let doc = global_tmp.path().join("kept.pdf");
+    std::fs::write(&doc, &bytes).unwrap();
+    o.cmd_tx.send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+        peer_id: None, server_id: Some(sid.clone()), channel_id: Some(general.clone()),
+        file_path: doc.to_str().unwrap().to_string(), message_id: "x2v-kept".into(), message_text: String::new(),
+        vthumb: None, override_width: None, override_height: None, voice: false, poster: None, album: None, read: None,
+    }))).await.unwrap();
+    let sealed = crate::vault::pipeline::aes_encrypt(&bytes).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    o.cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(super::types::VaultUploadFilePayload {
+        server_id: sid.clone(), channel_id: general.clone(), file_name: "kept.pdf".into(), mime_type: "application/pdf".into(),
+        message_id: "x2v-kept".into(), ciphertext: sealed.ciphertext, aes_key: sealed.key.to_vec(), aes_nonce: sealed.nonce.to_vec(),
+        original_size: bytes.len() as u64, content_id: cid.clone(),
+    }))).await.unwrap();
+    let shard = crate::vault::content_store::shard_key(&cid, 0);
+    assert!(
+        wait_until(20, async || {
+            let vault = vault_store_of(&m);
+            vault.load_manifest(&cid).unwrap().is_some()
+                && vault.has_shard(&shard).unwrap()
+                && !m.store().files_with_content_id(&cid).unwrap_or_default().is_empty()
+        }).await,
+        "SETUP m holds the card, the manifest and its copy"
+    );
+    let vault = vault_store_of(&m);
+    let real = vault.load_manifest(&cid).unwrap().unwrap();
+    let fid = m.store().files_with_content_id(&cid).unwrap()[0].file_id.clone();
+    vault.delete_manifest(&cid).unwrap();
+
+    m.store().set_file_content_id("x2v-kept", "").unwrap();
+    // Catch-up pages may hand the card its real manifest: let them land, then forget
+    // them, so each step below tries only the one handed there (counted in BUDGET_MS).
+    sleep_ms(5000).await;
+    vault.forget_heard_card(&fid).unwrap();
+    let author = o.master_id.clone();
+    let hear = |m: &crate::vault::pipeline::VaultManifest| vault.hear_manifest(&fid, "hander", &author, &sid, &general, m, 0).unwrap();
+
+    // A right key with a wrong size rebuilds the file but proves nothing about the manifest.
+    let resized = crate::vault::pipeline::VaultManifest { original_size: real.original_size + 1, ..real.clone() };
+    assert!(hear(&resized), "SETUP a member handed a wrong size");
+    assert!(press_download(&mut m, &sid, &fid, &cid).await.is_err(), "a manifest of the wrong size was taken");
+    assert!(vault.load_manifest(&cid).unwrap().is_none(), "a wrong-size manifest was kept as ours");
+    assert!(!vault.card_candidates(&fid).unwrap().iter().any(|c| c.source == "hander"), "a manifest that proved wrong stayed heard");
+    let wrong = crate::vault::pipeline::VaultManifest { encryption_key: "11".repeat(32), ..real.clone() };
+    assert!(hear(&wrong), "SETUP a member handed a wrong key");
+
+    assert!(press_download(&mut m, &sid, &fid, &cid).await.is_err(), "a wrong key rebuilt the file");
+    assert!(vault.has_shard(&shard).unwrap(), "a handed manifest cost us the copy we hold for the server");
+    assert!(vault.load_manifest(&cid).unwrap().is_none(), "a wrong handed manifest was kept as ours");
+    assert!(hear(&real), "SETUP the right one is handed");
+
+    let path = press_download(&mut m, &sid, &fid, &cid).await.expect("the right handed manifest rebuilds our copy");
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    assert!(vault.load_manifest(&cid).unwrap().is_some(), "the proven manifest was not kept as ours");
+    drop((o, a, m, relay, global_tmp));
+}
+
+/// Item (a): a member holding a vaulted card whose manifest never came (every file of
+/// 0.15.1 and 0.15.2 a member was away for) gets it when the person asks for the file: the
+/// post is asked for by id, its answer hands the manifest over, and Download rebuilds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn x2v_a_card_held_without_its_manifest_asks_for_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, a, mut m, sid) = vault_trio(&relay, 221, 222, 223).await;
+    let general = general_channel_of(&sid);
+    let bytes = vec![6u8; 30_000];
+    let doc = global_tmp.path().join("held.pdf");
+    std::fs::write(&doc, &bytes).unwrap();
+    o.cmd_tx.send(NodeCommand::SendFile(Box::new(super::types::SendFilePayload {
+        peer_id: None, server_id: Some(sid.clone()), channel_id: Some(general.clone()),
+        file_path: doc.to_str().unwrap().to_string(), message_id: "x2v-held".into(), message_text: String::new(),
+        vthumb: None, override_width: None, override_height: None, voice: false, poster: None, album: None, read: None,
+    }))).await.unwrap();
+    let sealed = crate::vault::pipeline::aes_encrypt(&bytes).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    o.cmd_tx.send(NodeCommand::VaultUploadFile(Box::new(super::types::VaultUploadFilePayload {
+        server_id: sid.clone(), channel_id: general.clone(), file_name: "held.pdf".into(), mime_type: "application/pdf".into(),
+        message_id: "x2v-held".into(), ciphertext: sealed.ciphertext, aes_key: sealed.key.to_vec(), aes_nonce: sealed.nonce.to_vec(),
+        original_size: bytes.len() as u64, content_id: cid.clone(),
+    }))).await.unwrap();
+    assert!(
+        wait_until(20, async || {
+            vault_store_of(&m).load_manifest(&cid).unwrap().is_some() && !m.store().files_with_content_id(&cid).unwrap_or_default().is_empty()
+        }).await,
+        "SETUP m holds the card and its manifest"
+    );
+    // The post's own catch-up pages hand the manifest over too: let them land first
+    // (no event marks the last one; counted in BUDGET_MS).
+    sleep_ms(5000).await;
+    // What a member away for the manifest holds: the card, unlinked, and no manifest.
+    let card = m.store().files_with_content_id(&cid).unwrap().remove(0);
+    vault_store_of(&m).delete_manifest(&cid).unwrap();
+    m.store().set_file_content_id(card.message_id.as_deref().unwrap(), "").unwrap();
+    drain_events(&mut m);
+    // An absence proof: nothing brings the manifest unasked (counted in BUDGET_MS).
+    sleep_ms(4000).await;
+    assert_eq!(vault_store_of(&m).heard_content_of_card(&card.file_id).unwrap(), None, "SETUP the manifest came back unasked");
+
+    // An auto-pull of the card asks nobody for its manifest (N6).
+    m.cmd_tx.send(NodeCommand::RequestFile { file_id: card.file_id.clone(), peer_id: o.master_id.clone(), chunks: vec![] }).await.unwrap();
+    // ABSENCE: an ask that never went leaves nothing to poll for (BUDGET_MS).
+    sleep_ms(3000).await;
+    assert_eq!(vault_store_of(&m).heard_content_of_card(&card.file_id).unwrap(), None, "an auto-pull asked for the manifest");
+    // ONE press, with no content to name: it asks a member for the post, waits for the
+    // answer to hand the card its manifest, and downloads by it.
+    let path = press_download(&mut m, &sid, &card.file_id, &cid).await.expect("one press rebuilds the file");
+    assert_eq!(super::at_rest::read_all(std::path::Path::new(&path)).unwrap(), bytes);
+    assert_eq!(m.store().get_content_id_for_file(&card.file_id).unwrap().as_deref(), Some(cid.as_str()), "the proven card stays unlinked");
+    drop((o, a, m, relay, global_tmp));
+}
+
+/// Item (b) (w2-files A2, first run): a member away while three posts land, whose push
+/// fetch stored the newest of them exactly as it was posted, gets the two before it from
+/// the catch-up when the ring no longer replays them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn x2v_b_a_push_fetched_real_post_never_hides_the_posts_before_it() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    X2V_RING_AGE.store(0, std::sync::atomic::Ordering::SeqCst);
+    let relay = MockRelay::new();
+    let (o, a, mut m, sid) = vault_trio(&relay, 224, 225, 226).await;
+    let general = general_channel_of(&sid);
+    post_in(&o, &sid, &general, "x2vb before the trip").await;
+    assert!(reads_live(&mut m, "x2vb before the trip").await, "SETUP m holds the channel's earlier post");
+    go_offline(&relay, &m, &sid).await;
+    drain_events(&mut m);
+
+    let texts = ["x2vb one", "x2vb two", "x2vb three"];
+    for text in texts {
+        post_in(&o, &sid, &general, text).await;
+        // Each post its own send millisecond, so the three keep their order (BUDGET_MS).
+        sleep_ms(20).await;
+    }
+    let posted = |n: &TestNode| -> Vec<crate::storage::messages::StoredChannelMessage> {
+        n.store().load_channel_messages(&sid, &general, 50).unwrap_or_default()
+    };
+    assert!(
+        wait_until(10, async || texts.iter().all(|t| posted(&o).iter().any(|r| r.text == *t))).await,
+        "SETUP o holds its posts"
+    );
+    // The push fetch stored the newest post as it was posted, and the ring is too old to replay.
+    let newest = posted(&o).into_iter().find(|r| r.text == "x2vb three").unwrap();
+    X2V_RING_AGE.store(2 * 3600, std::sync::atomic::Ordering::SeqCst);
+    m.store().insert_channel_message(
+        &sid, &general, &newest.sender_id, &newest.text, false, newest.timestamp,
+        newest.signature.as_deref(), newest.public_key.as_deref(), newest.message_id.as_deref(),
+        newest.reply_to_mid.as_deref(), newest.file_id.as_deref(), newest.order_us, newest.album_id.as_deref(),
+        crate::storage::messages::RowV4::new(newest.blob_pin.as_deref(), newest.ext.as_ref()),
+    ).expect("SETUP the fetched row");
+
+    relay.set_online(&m.device_id, true);
+    let held = wait_until(30, async || texts.iter().all(|t| posted(&m).iter().any(|r| r.text == *t))).await;
+    X2V_RING_AGE.store(0, std::sync::atomic::Ordering::SeqCst);
+    let have: Vec<String> = posted(&m).into_iter().map(|r| r.text).collect();
+    assert!(held, "the posts before a push-fetched one never came back: {have:?}");
+    drop((o, a, m, relay, global_tmp));
+}
+
+
+/// A download that passes a silent holder over walks its shards again, and must not ask
+/// again for a shard whose holder already answered and whose bytes are on their way:
+/// one holder per shard at a time, and no second copy of the same shard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn rr_x2v_passing_a_silent_holder_never_pulls_a_shard_on_its_way_twice() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let tags: [u8; 6] = [161, 162, 163, 164, 165, 166];
+    let masters: Vec<String> = tags.iter().map(|t| tag_kp(*t).peer_id()).collect();
+    let mut nodes = Vec::new();
+    for (i, t) in tags.iter().enumerate() {
+        let friends: Vec<&str> = masters.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m.as_str()).collect();
+        nodes.push(spawn_node_with_friends(&relay, *t, *t, &friends).await);
+    }
+    for i in 0..nodes.len() {
+        for j in (i + 1)..nodes.len() {
+            expect_dm_pair_ready(&relay, &nodes[i], &nodes[j], 20).await;
+        }
+    }
+    let sid = create_server_and_wait(&mut nodes[0], "Six vault").await;
+    for n in &nodes[1..] {
+        n.cmd_tx
+            .send(NodeCommand::JoinServer { server_id: sid.clone(), twitch_proof_json: None, nsfw_confirmed: false, owner_pin: None, join_key: invite_key(&sid) })
+            .await
+            .unwrap();
+        let who = n.master_id.clone();
+        assert!(wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| s.is_member(&who))).await, "SETUP {who} joined");
+    }
+    for n in &nodes {
+        assert!(
+            wait_until(30, async || n.live_server_state(&sid).await.is_some_and(|s| {
+                s.members.len() >= 6 && masters.iter().all(|p| s.get_storage_pledge(p) > 0)
+            })).await,
+            "SETUP {} sees six members and their pledges", n.device_id
+        );
+    }
+    {
+        let refs: Vec<&TestNode> = nodes.iter().collect();
+        expect_mls_group(&refs, &sid, 40).await;
+    }
+
+    let bytes = vec![3u8; 60_000];
+    let sealed = crate::vault::pipeline::aes_encrypt(&bytes).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    vault_upload(&mut nodes[0], &sid, sealed, bytes.len()).await;
+    let placements = vault_store_of(&nodes[0]).load_placements(&cid).unwrap();
+    assert!(placements.len() >= 5, "SETUP an erasure upload ({} placements)", placements.len());
+    let m_idx = 5;
+    for p in &placements {
+        let holder = nodes.iter().find(|n| n.master_id == p.target_peer).expect("a holder node");
+        assert!(
+            wait_until(20, async || vault_store_of(holder).has_shard(&p.shard_key).unwrap_or(false)).await,
+            "SETUP {} holds shard {}", holder.device_id, p.shard_index
+        );
+    }
+    assert!(
+        wait_until(20, async || vault_store_of(&nodes[m_idx]).load_manifest(&cid).unwrap().is_some()).await,
+        "SETUP the downloader holds the manifest"
+    );
+    // The downloader asks shards in index order, each of its one holder.
+    let mut asked: Vec<_> = placements.iter().filter(|p| p.target_peer != nodes[m_idx].master_id).collect();
+    asked.sort_by_key(|p| p.shard_index);
+    let dev_of = |master: &str| nodes.iter().find(|n| n.master_id == master).unwrap().device_id.clone();
+    let (silent, streaming) = (dev_of(&asked[0].target_peer), dev_of(&asked[1].target_peer));
+    assert_ne!(silent, streaming, "SETUP two holders");
+    let m_dev = nodes[m_idx].device_id.clone();
+    relay.hold_direct(&silent, &m_dev);
+    relay.hold_streams(&streaming, &m_dev);
+    drain_events(&mut nodes[m_idx]);
+
+    nodes[m_idx].cmd_tx.send(NodeCommand::VaultDownloadFile { server_id: sid.clone(), content_id: cid.clone() }).await.unwrap();
+    assert!(wait_until(10, async || relay.held_stream_count(&streaming, &m_dev) > 0).await, "SETUP the streaming holder answered");
+    // Its whole shard is queued at the relay long before the silent holder's second runs
+    // out; the holder streams on its own task, so no barrier marks the last frame (BUDGET_MS).
+    sleep_ms(300).await;
+    let first = relay.held_stream_count(&streaming, &m_dev);
+    // ABSENCE: the silent holder is passed over after SHARD_SILENT_AFTER (1 s in tests);
+    // a second stream of the shard on its way would land past that (BUDGET_MS).
+    sleep_ms(4_000).await;
+    let after = relay.held_stream_count(&streaming, &m_dev);
+    assert_eq!(after, first, "the holder whose shard was on its way was asked again and streamed it again ({first} -> {after} frames)");
+    relay.release_streams(&streaming, &m_dev, true);
+    relay.release_held(&silent, &m_dev);
+    drop((nodes, relay, global_tmp));
+}
+
+// x2-vault-r3
+/// rr2 F-D: the bad holder (asked first) streams junk; its answer is refused and the very
+/// same download pulls afresh from the next holder at once (HOL-SEC-117). F2's streaming
+/// mark on that shard must not make the fresh pull ask nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn rr2_a_refused_shard_stream_is_asked_of_the_next_holder_at_once() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    let id = |tag: u8| NativeKeypair::from_secret_bytes(&seed_bytes(tag)).peer_id();
+    let (o_tag, m_tag) = if id(155) < id(154) { (154, 155) } else { (155, 154) };
+    let (mut o, mut a, m, server_id) = vault_trio(&relay, o_tag, 153, m_tag).await;
+    assert!(m.master_id < o.master_id, "the bad holder is the first one asked");
+    a.cmd_tx
+        .send(NodeCommand::SetStoragePledge { server_id: server_id.clone(), pledge_bytes: 0 })
+        .await
+        .unwrap();
+    for node in [&o, &a] {
+        assert!(
+            wait_until(20, async || node
+                .live_server_state(&server_id)
+                .await
+                .is_some_and(|s| s.get_storage_pledge(&a.master_id) == 0))
+            .await,
+            "{} must see A's pledge withdrawn",
+            node.device_id,
+        );
+    }
+    let plaintext = b"only the owner and the bad holder hold this one".to_vec();
+    let sealed = crate::vault::pipeline::aes_encrypt(&plaintext).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    let junk = b"what the bad holder serves".to_vec();
+    vault_store_of(&m)
+        .store_shard(&server_id, &cid, 0, 0, 0, junk.len() as u64, crate::vault::content_store::StorageTier::Standard, &junk)
+        .expect("seed the bad holder's copy");
+    vault_upload(&mut o, &server_id, sealed, plaintext.len()).await;
+    expect_relay_drained(&relay, &o, "vault-manifest").await;
+
+    // Both holders online: the bad one answers first, the owner must be asked next.
+    let started = std::time::Instant::now();
+    let got = vault_download(&mut a, &server_id, &cid).await;
+    let path = got.unwrap_or_else(|e| panic!(
+        "rr2 F-D: after the bad holder's streamed shard was refused, the fresh pull asked nobody (the shard still counted as on its way) and the download hung: {e}"
+    ));
+    assert_eq!(crate::node::at_rest::read_all(std::path::Path::new(&path)).expect("read the rebuilt file"), plaintext);
+    assert!(started.elapsed() < super::vault_ops::SHARD_STREAM_WAIT, "the fresh pull waited out the streaming mark");
+    drop((o, a, m, relay, global_tmp));
+}
+
+// x2-vault-r4
+/// HOL-SEC-117 under pins no rebuild proved: A holds junk at every index of a file,
+/// planted before its manifest came. A's download sets them aside, the owner's answers
+/// stream in and wait beside them, and once the rebuild proves the content the junk goes
+/// and the true shards take its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn r4_planted_copies_give_way_to_the_answers_a_rebuild_proves() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+
+    let relay = MockRelay::new();
+    let (o, mut a, m, server_id) = vault_trio(&relay, 163, 164, 165).await;
+    let plaintext = b"an erasure file whose every index was planted at A first".to_vec();
+    let sealed = crate::vault::pipeline::aes_encrypt(&plaintext).expect("encrypt");
+    let cid = crate::vault::content_store::content_id(&sealed.ciphertext);
+    let shards = crate::vault::erasure::encode(&sealed.ciphertext, 3, 2, &cid).expect("split");
+    let tier = crate::vault::content_store::StorageTier::Standard;
+    for (si, shard) in shards.iter().enumerate() {
+        vault_store_of(&o)
+            .store_shard(&server_id, &cid, si as u16, 3, 2, sealed.ciphertext.len() as u64, tier, shard)
+            .expect("the owner holds every shard");
+        vault_store_of(&a)
+            .store_shard(&server_id, &cid, si as u16, 3, 2, 0, tier, b"planted before the manifest came")
+            .expect("junk planted at A");
+    }
+    let manifest = crate::vault::pipeline::VaultManifest {
+        content_id: cid.clone(),
+        encryption_key: hex::encode(sealed.key),
+        nonce: hex::encode(sealed.nonce),
+        original_size: plaintext.len() as u64,
+        k: 3,
+        m: 2,
+        shard_count: 5,
+        file_name: "pinned.txt".into(),
+        mime_type: "text/plain".into(),
+        storage_tier: "standard".into(),
+        created_at: 1,
+        creator_peer_id: o.master_id.clone(),
+        channel_id: general_channel_of(&server_id),
+        message_id: String::new(),
+        shard_hashes: shards.iter().map(|s| crate::vault::content_store::content_id(s)).collect(),
+    };
+    let placements: Vec<_> = (0..5u16)
+        .map(|si| crate::vault::placement::ShardPlacement {
+            shard_index: si,
+            target_peer: o.master_id.clone(),
+            shard_key: crate::vault::content_store::shard_key(&cid, si),
+        })
+        .collect();
+    vault_store_of(&a).save_manifest(&server_id, &manifest.channel_id, &manifest).expect("A holds the manifest");
+    vault_store_of(&a).save_placements(&server_id, &cid, &placements).expect("every shard placed on the owner");
+
+    let path = vault_download(&mut a, &server_id, &cid)
+        .await
+        .unwrap_or_else(|e| panic!("HOL-SEC-117: copies planted before the manifest blocked the download: {e}"));
+    assert_eq!(crate::node::at_rest::read_all(std::path::Path::new(&path)).expect("read the rebuilt file"), plaintext);
+    let store = vault_store_of(&a);
+    for (si, shard) in shards.iter().enumerate() {
+        let key = crate::vault::content_store::shard_key(&cid, si as u16);
+        assert_eq!(
+            store.read_shard_unchecked(&server_id, &key).ok().as_ref(),
+            Some(shard),
+            "HOL-SEC-117: the planted copy of shard {si} outlived the rebuild that proved the content",
+        );
+        assert!(!store.has_staged(&cid, si as u16), "a staged answer outlived the rebuild");
+    }
+    drop((o, a, m, relay, global_tmp));
 }

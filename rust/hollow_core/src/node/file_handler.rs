@@ -3439,7 +3439,9 @@ async fn handle_shard_stream_complete(
         let vault_dir = data_dir.join("vault");
         if let Ok(content_store) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) {
             let key = crate::vault::content_store::shard_key(&pss.content_id, pss.shard_index);
-            if content_store.has_shard(&key).unwrap_or(true) {
+            // An answer we asked for waits beside a copy an unproven pin contradicts.
+            let staged = pss.asked && super::vault_ops::slot_contested(&content_store, &content_id, shard_index);
+            if !staged && content_store.has_shard(&key).unwrap_or(true) {
                 hollow_log!("[HOLLOW-VAULT] Shard {shard_index} of {content_id} from {sender_peer} dropped: already held");
                 let _ = tokio::fs::remove_file(&request.temp_path).await;
                 return None;
@@ -3468,10 +3470,14 @@ async fn handle_shard_stream_complete(
                 });
             }
             let tier = crate::vault::content_store::StorageTier::from_str(&pss.tier);
-            let _ = content_store.store_shard(
-                &pss.server_id, &pss.content_id, pss.shard_index,
-                pss.k, pss.m, pss.total_size, tier, &shard_bytes,
-            );
+            let _ = if staged {
+                content_store.stage_shard(&pss.content_id, pss.shard_index, &shard_bytes)
+            } else {
+                content_store.store_shard(
+                    &pss.server_id, &pss.content_id, pss.shard_index,
+                    pss.k, pss.m, pss.total_size, tier, &shard_bytes,
+                ).map(|_| ())
+            };
             hollow_log!("[HOLLOW-STREAM] Shard stored: cid={content_id} si={shard_index}");
             let _ = event_tx.send(NetworkEvent::ShardStored {
                 server_id: pss.server_id.clone(),
@@ -3515,7 +3521,7 @@ async fn attempt_vault_reconstruction(
     // The caller already removed the pending-download registration — bailing
     // out here without rolling it back would wedge this content_id forever
     // (later shards find no pending entry and never retry reconstruction).
-    let manifest = match content_store.load_manifest(content_id) {
+    let (manifest, heard) = match super::vault_ops::download_manifest(&content_store, content_id) {
         Ok(Some(m)) => m,
         Ok(None) => {
             // Manifest genuinely absent — reconstruction can never succeed;
@@ -3554,23 +3560,18 @@ async fn attempt_vault_reconstruction(
         return None;
     }
     let ext = crate::vault::pipeline::ext_from_filename(&manifest.file_name);
-    let rebuilt = crate::vault::pipeline::reconstruct_file(&manifest, &packed);
-    // The fresh pull decides which unvouched copies go: it knows what we hold for others.
-    if let Err(e) = &rebuilt
-        && super::vault_ops::holds_unpinned(&manifest, &packed)
-    {
-        hollow_log!("[HOLLOW-VAULT] Rebuild of {content_id} failed ({e}): pulling its shards again");
-        return Some(repull(dl_server_id));
-    }
-    let reconstructed = rebuilt.and_then(|plaintext| {
-        match crate::storage::MessageStore::lease(db_path, db_passphrase) {
-            Ok(store) => match super::file_commit::vault_plaintext_refused(&store, content_id, &plaintext) {
-                Some(reason) => Err(format!("{FORGED_FILE_ERROR} ({reason})")),
-                None => Ok(plaintext),
-            },
-            Err(e) => Err(e),
+    let reconstructed = super::vault_ops::rebuild_checked(
+        &content_store, content_id, &manifest, heard.as_ref(), &packed, db_path, db_passphrase,
+    );
+    let reconstructed = match reconstructed {
+        // The fresh pull decides which unvouched copies go: it knows what we hold for others.
+        Err(super::vault_ops::RebuildFailed::Shards(e)) if super::vault_ops::holds_unpinned(&manifest, &packed) => {
+            hollow_log!("[HOLLOW-VAULT] Rebuild of {content_id} failed ({e}): pulling its shards again");
+            return Some(repull(dl_server_id));
         }
-    });
+        Err(super::vault_ops::RebuildFailed::Shards(e) | super::vault_ops::RebuildFailed::File(e)) => Err(e),
+        Ok(plaintext) => Ok(plaintext),
+    };
     match reconstructed {
         Ok(plaintext) => {
             if let Ok(path) = crate::vault::pipeline::write_to_cache(content_id, &ext, &plaintext) {
@@ -4904,7 +4905,7 @@ mod tests {
         let fid = super::super::file_commit::file_id_for(&super::super::file_commit::FileCommit {
             author: "bob", mid: "m1", size: 7, sha256: &sha, name: "invoice.pdf", ext: "pdf", vthumb: None,
         });
-        let card = super::super::types::SyncFileMetaItem { dev: None, held_ref: None,
+        let card = super::super::types::SyncFileMetaItem { dev: None, held_ref: None, vm: None,
             fid: fid.clone(), name: "invoice.pdf".into(), ext: "pdf".into(), mime: "application/pdf".into(),
             size: 7, img: false, w: None, h: None, mid: Some("m1".into()), ts: 1, sender: "bob".into(),
             vthumb: None, thumb: None, sha256: Some(sha.clone()),
@@ -5118,13 +5119,14 @@ mod tests {
             "a stream completion deleted unvouched copies without knowing which we hold for others",
         );
 
-        // Hashes in the manifest: only the refuted copy goes, and the download pulls again.
+        // Hashes no rebuild proved: the copy they refute stays (it may be the real one), and
+        // the download waits for the answer asked for in its place, staged beside it.
         let pinned = "e1".repeat(32);
         cs.save_manifest("srv", "srv-general", &manifest(&pinned, shards.iter().map(|s| content_id(s)).collect())).unwrap();
         cs.store_shard("srv", &pinned, 0, 3, 2, 0, StorageTier::Standard, &shards[0]).unwrap();
         cs.store_shard("srv", &pinned, 1, 3, 2, 0, StorageTier::Standard, b"planted").unwrap();
-        assert!(rebuild(&pinned).await.is_some(), "HOL-SEC-117: a deleted copy was never asked for again");
-        assert!(cs.has_shard(&shard_key(&pinned, 0)).unwrap() && !cs.has_shard(&shard_key(&pinned, 1)).unwrap());
+        assert!(rebuild(&pinned).await.is_none(), "a copy only an unproven pin refutes was pulled afresh");
+        assert!(cs.has_shard(&shard_key(&pinned, 0)).unwrap() && cs.has_shard(&shard_key(&pinned, 1)).unwrap(), "an unproven pin deleted a held copy");
 
         // Every copy is the one its manifest pins: a failed rebuild is not theirs to pull again.
         let vouched = "e2".repeat(32);

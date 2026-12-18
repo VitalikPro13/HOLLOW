@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `image_shown`, `under_data_root`, `write_plain`, `write_whole`
+// These functions are ignored because they are not marked as `pub`: `image_shown`, `resolved_under_root`, `under_data_root`, `write_plain`, `write_whole`
 
 Future<Uint8List> readAtRest({required String path}) =>
     RustLib.instance.api.crateApiAtRestReadAtRest(path: path);
@@ -35,8 +35,10 @@ Future<void> removeAtRest({required String path}) =>
 
 /// A sealed copy of `src_path`, a plaintext file outside the data root (a phone's
 /// picker copy the app keeps, such as a ringtone or an imported archive), at
-/// `dest_path` under it; returns the bytes sealed. `src_path` stays; a link there, or
-/// a source inside the data root, is refused.
+/// `dest_path` in the root's `kept/`; returns the bytes sealed. `src_path` stays; a
+/// link there, or a source inside the data root, is refused: sealing a root file
+/// (the identity, the database, profiles.json, a log) where the loopback server
+/// plays from would hand it out decrypted.
 Future<BigInt> sealIntoAtRest({
   required String srcPath,
   required String destPath,

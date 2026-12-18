@@ -1313,14 +1313,53 @@ pub fn get_file_metadata(file_id: String) -> Result<Option<StoredFileInfo>, Stri
     Ok(row.map(stored_file_to_ffi))
 }
 
-/// Get the vault content_id linked to a file by its file_id.
-/// Returns None if no vault content_id is set (e.g. DM files, <6 member files).
+/// What Download does with a channel file card.
+pub enum VaultCardPress {
+    /// The card names its vault content: rebuild it (`vault_download_file`).
+    Linked { content_id: String },
+    /// The node already pulls this content by a manifest a member handed the card. Its
+    /// download events (`VaultDownloadComplete`/`VaultDownloadFailed`) land once a
+    /// rebuild proved the manifest and linked the card; never start it again.
+    Pulling { content_id: String },
+    /// The vault has nothing to pull it by: ask the file's holder.
+    NotVaulted,
+}
+
+/// How long a press waits for the node's word: a press whose card lacks its manifest
+/// waits for a member's answer (`vault_ops::PRESS_WAIT`).
+const PRESS_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// A person pressed Download (or Save from the vault) on channel card `file_id`. A card
+/// that names no content yet is the node's to pull: by a manifest a member handed it, or
+/// by one a member hands it now in answer to an ask (`vault_ops::handle_card_pressed`),
+/// so one press downloads it. A handed manifest names the content only once a rebuild
+/// the card accepts proved it.
 #[frb]
-pub fn get_content_id_for_file(file_id: String) -> Result<Option<String>, String> {
-    let store = get_store();
-    let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    let ms = guard.as_ref().ok_or("Message store is not open")?;
-    ms.get_content_id_for_file(&file_id)
+pub fn press_vault_card(file_id: String) -> Result<VaultCardPress, String> {
+    let linked = {
+        let store = get_store();
+        let guard = store.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        let ms = guard.as_ref().ok_or("Message store is not open")?;
+        ms.get_content_id_for_file(&file_id)?.filter(|cid| !cid.is_empty())
+    };
+    if let Some(content_id) = linked {
+        return Ok(VaultCardPress::Linked { content_id });
+    }
+    let cmd_tx = match super::network::get_node().lock() {
+        Ok(node) => node.as_ref().map(|state| state.cmd_tx.clone()),
+        Err(_) => None,
+    };
+    let Some(cmd_tx) = cmd_tx else { return Ok(VaultCardPress::NotVaulted) };
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    if cmd_tx.try_send(crate::node::NodeCommand::VaultCardPressed { file_id, reply: Some(reply) }).is_err() {
+        return Ok(VaultCardPress::NotVaulted);
+    }
+    let press = super::network::get_runtime().block_on(tokio::time::timeout(PRESS_ANSWER_WAIT, answer));
+    Ok(match press {
+        Ok(Ok(crate::node::VaultCardPress::Linked(content_id))) => VaultCardPress::Linked { content_id },
+        Ok(Ok(crate::node::VaultCardPress::Pulling(content_id))) => VaultCardPress::Pulling { content_id },
+        _ => VaultCardPress::NotVaulted,
+    })
 }
 
 /// Get all files attached to a message.

@@ -168,6 +168,6 @@ mod rr_mfix_tests;
 mod e15_t5b_tests;
 
 pub(crate) use crdt_store::CrdtStore;
-pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, SignedDeviceList, VaultUploadFilePayload, VideoThumbRef};
+pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, SignedDeviceList, VaultCardPress, VaultUploadFilePayload, VideoThumbRef};
 pub(crate) use crypto_handler::verify_message_signature;
 pub(crate) use swarm::spawn_node;

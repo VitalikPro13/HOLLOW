@@ -12048,6 +12048,40 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Link the one card `file_id` to vault content `content_id` (a handed manifest its
+    /// rebuild proved for that card alone).
+    pub fn link_file_content(&self, file_id: &str, content_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE files SET content_id = ?1 WHERE file_id = ?2", params![content_id, file_id])
+            .map_err(|e| format!("Failed to link a file to its content: {e}"))?;
+        Ok(())
+    }
+
+    /// Unlink card `file_id` from vault content `content_id`: its bytes are not that
+    /// content's.
+    pub fn unlink_file_content(&self, file_id: &str, content_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE files SET content_id = NULL WHERE file_id = ?1 AND content_id = ?2", params![file_id, content_id])
+            .map_err(|e| format!("Failed to unlink a file from its content: {e}"))?;
+        Ok(())
+    }
+
+    /// Every video poster card whose video is vault content `content_id`.
+    pub fn posters_of_content(&self, content_id: &str) -> Result<Vec<StoredFile>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {FILE_COLS} FROM files WHERE video_thumb_json IS NOT NULL
+                 AND json_extract(video_thumb_json, '$.cid') = ?1"
+            ))
+            .map_err(|e| format!("Failed to prepare poster query: {e}"))?;
+        let rows = stmt
+            .query_map(params![content_id], stored_file_from_row)
+            .map_err(|e| format!("Failed to query posters: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read a poster: {e}"))
+    }
+
     /// Every file card linked to a vault content id.
     pub fn files_with_content_id(&self, content_id: &str) -> Result<Vec<StoredFile>, String> {
         let mut stmt = self

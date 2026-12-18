@@ -1158,6 +1158,18 @@ pub(crate) fn new_channel_id(server_id: &str) -> String {
     format!("{}-{}", &server_id[..8.min(server_id.len())], hex::encode(buf))
 }
 
+/// What a press on a channel file card's Download does (`NodeCommand::VaultCardPressed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VaultCardPress {
+    /// The card names its vault content: Dart downloads it.
+    Linked(String),
+    /// The node pulls this content by a manifest a member handed the card: the
+    /// download's events land once a rebuild proved it and linked the card.
+    Pulling(String),
+    /// The vault has nothing to pull it by: Download asks the file's holder.
+    NotVaulted,
+}
+
 /// Commands the FFI layer can send into the swarm event loop.
 pub(crate) enum NodeCommand {
     SendMessage { peer_id: String, text: String, message_id: String, reply_to_mid: Option<String>, link_preview: Option<LinkPreviewRef> },
@@ -1395,6 +1407,9 @@ pub(crate) enum NodeCommand {
     ReadvertiseAutoDlPref,
     // -- Vault shard distribution --
     VaultDownloadFile { server_id: String, content_id: String },
+    /// Internal: a person pressed Download (or Save from the vault) on channel card
+    /// `file_id` (`api::storage::press_vault_card`); `reply` hears what the press does.
+    VaultCardPressed { file_id: String, reply: Option<tokio::sync::oneshot::Sender<VaultCardPress>> },
     VaultUploadFile(Box<VaultUploadFilePayload>),
     /// Internal: erasure coding finished off-loop; resume the upload.
     VaultUploadPrepared(Box<VaultUploadPreparedPayload>),
@@ -1756,6 +1771,7 @@ impl NodeCommand {
             Self::CancelFileRequest { .. } => "CancelFileRequest",
             Self::ReadvertiseAutoDlPref => "ReadvertiseAutoDlPref",
             Self::VaultDownloadFile { .. } => "VaultDownloadFile",
+            Self::VaultCardPressed { .. } => "VaultCardPressed",
             Self::VaultUploadFile(..) => "VaultUploadFile",
             Self::VaultUploadPrepared(..) => "VaultUploadPrepared",
             Self::DeleteVaultContent { .. } => "DeleteVaultContent",
@@ -5386,6 +5402,12 @@ pub(crate) struct SyncFileMetaItem {
     /// card (`node_placeholder`); never sent by this build.
     #[serde(rename = "blob", default, skip_serializing, deserialize_with = "super::node_placeholder::capture")]
     pub held_ref: Option<Box<super::node_placeholder::HeldBlobRef>>,
+    /// A channel answer's vault manifest of this card (JSON), handed over by a member
+    /// holding the one its creator sent: kept only as heard (`vault_ops::hear_handed_manifests`).
+    /// Boxed: one pointer on every card that carries none.
+    #[allow(clippy::box_collection)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<Box<String>>,
 }
 
 impl SyncFileMetaItem {
@@ -5408,6 +5430,7 @@ impl SyncFileMetaItem {
             sha256: f.sha256.clone(),
             dev: None,
             held_ref: None,
+            vm: None,
         }
     }
 }

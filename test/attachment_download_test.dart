@@ -94,11 +94,24 @@ class _Api implements RustLibApi {
         nodePinned: false,
       );
 
+  /// What the node pulls for a card that names no content yet (a manifest a
+  /// member handed it), and the press's answer when it waits for one.
+  String? pulling;
+  Completer<void>? pressAnswer;
+  final pressed = <String>[];
+
   @override
-  Future<String?> crateApiStorageGetContentIdForFile({
+  Future<VaultCardPress> crateApiStoragePressVaultCard({
     required String fileId,
-  }) async =>
-      contentId;
+  }) async {
+    pressed.add(fileId);
+    await pressAnswer?.future;
+    final linked = contentId;
+    if (linked != null) return VaultCardPress.linked(contentId: linked);
+    final pulled = pulling;
+    if (pulled != null) return VaultCardPress.pulling(contentId: pulled);
+    return const VaultCardPress.notVaulted();
+  }
 
   @override
   Future<String> crateApiCrdtVaultDownloadFile({
@@ -198,8 +211,11 @@ void main() {
     api
       ..contextType = 'dm'
       ..contentId = null
+      ..pulling = null
+      ..pressAnswer = null
       ..cached = '';
     api.asked.clear();
+    api.pressed.clear();
     api.exporting = null;
     api.vault.clear();
     api.exported.clear();
@@ -351,6 +367,62 @@ void main() {
     await tester.pump(const Duration(minutes: 2));
     expect(api.exported, hasLength(1), reason: 'the person stopped waiting');
     expect(find.textContaining('timed out'), findsNothing);
+    handle.dispose();
+  });
+
+  testWidgets('one press downloads a card whose manifest came by sync',
+      (tester) async {
+    final handle = tester.ensureSemantics();
+    api
+      ..contextType = 'channel'
+      ..pulling = 'cid'
+      ..pressAnswer = Completer<void>();
+    final c = await pump(tester);
+    final transfers = c.read(fileTransferProvider.notifier);
+
+    await tester.tap(find.bySemanticsLabel('Download report.pdf'));
+    await settle(tester);
+    // A member is still handing the card its manifest: the card is at work,
+    // never "unavailable".
+    expect(api.pressed, ['f1']);
+    expect(find.text('Requesting...'), findsOneWidget);
+    expect(find.textContaining('no longer has'), findsNothing);
+    api.pressAnswer!.complete();
+    await settle(tester);
+    expect(find.text('Requesting...'), findsOneWidget);
+
+    transfers.onVaultDownloadComplete('cid', '/hollow/vault_cache/cid.pdf');
+    await settle(tester);
+    expect(api.vault, isEmpty, reason: 'the node already pulls it');
+    expect(api.asked, isEmpty, reason: 'no member holds a vaulted file whole');
+    expect(api.exported,
+        [('/hollow/vault_cache/cid.pdf', '/home/me/Documents/report.pdf')]);
+    expect(api.pressed, ['f1'], reason: 'one press');
+    expect(c.read(fileTransferProvider)['f1']?.availability, isNull);
+    await drain(tester);
+    handle.dispose();
+  });
+
+  testWidgets('a pull by a handed manifest that fails says so once',
+      (tester) async {
+    final handle = tester.ensureSemantics();
+    api
+      ..contextType = 'channel'
+      ..pulling = 'cid';
+    final c = await pump(tester);
+    // An earlier try's failure is no answer to this press.
+    c.read(vaultStatusProvider.notifier).onDownloadFailed('srv', 'cid', 'old');
+    await tester.tap(find.bySemanticsLabel('Download report.pdf'));
+    await settle(tester);
+    expect(find.text(kVaultFetchFailed), findsNothing);
+    c.read(vaultStatusProvider.notifier).onDownloadFailed('srv', 'cid', 'x/3 shard holders online');
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+    expect(find.text(kVaultFetchFailed), findsOneWidget);
+    expect(api.exported, isEmpty);
+    expect(api.asked, isEmpty);
+    expect(find.bySemanticsLabel('Download report.pdf'), findsOneWidget);
+    await drain(tester);
     handle.dispose();
   });
 

@@ -909,6 +909,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt dco_decode_usize(dynamic raw);
 
   @protected
+  VaultCardPress dco_decode_vault_card_press(dynamic raw);
+
+  @protected
   VaultFileStatusFfi dco_decode_vault_file_status_ffi(dynamic raw);
 
   @protected
@@ -1993,6 +1996,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt sse_decode_usize(SseDeserializer deserializer);
+
+  @protected
+  VaultCardPress sse_decode_vault_card_press(SseDeserializer deserializer);
 
   @protected
   VaultFileStatusFfi sse_decode_vault_file_status_ffi(
@@ -3418,6 +3424,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_usize(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_vault_card_press(
+    VaultCardPress self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_vault_file_status_ffi(

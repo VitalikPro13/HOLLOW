@@ -171,12 +171,18 @@ Future<FileAttachment?> _videoBehind(
 ///
 /// With [fileId] its card shows the request, and "Stop waiting" ends this
 /// without a word. Without one a toast says what is going on.
+///
+/// With [pulling] the node already pulls [contentId] (a Download press on a card
+/// a member handed its manifest): this only waits for it, and a failure counts
+/// only when it differs from [pullingSince], the download's state before the press.
 Future<String?> fetchVaultFile(
   BuildContext context,
   WidgetRef ref, {
   required String serverId,
   required String contentId,
   String? fileId,
+  bool pulling = false,
+  VaultFileStatus? pullingSince,
 }) async {
   final overlay = Overlay.of(context);
   final container = ProviderScope.containerOf(context, listen: false);
@@ -193,13 +199,15 @@ Future<String?> fetchVaultFile(
   VaultFileStatus? status() =>
       container.read(vaultStatusProvider)[serverId]?.activeDownloads[contentId];
   // An earlier try's failure stays in the map, so only a new one counts.
-  final before = status();
+  final before = pulling ? pullingSince : status();
   try {
-    final cached = await crdt_api.vaultDownloadFile(
-      serverId: serverId,
-      contentId: contentId,
-    );
-    if (cached.isNotEmpty) return cached;
+    if (!pulling) {
+      final cached = await crdt_api.vaultDownloadFile(
+        serverId: serverId,
+        contentId: contentId,
+      );
+      if (cached.isNotEmpty) return cached;
+    }
     if (fileId == null) _toast(overlay, kGettingVideo, HollowToastType.info);
 
     for (var i = 0; i < 120; i++) {

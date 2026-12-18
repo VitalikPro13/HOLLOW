@@ -107,10 +107,37 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   viewport sweep skips such files (`sweepTakes(vaulted:)`). A landed plain file offers Save on
   its own card: it is ciphertext under its file id, so nobody can find it on disk (#206).
   Wiki `ui_message_bubbles`. The content id reaches a member only with the vault manifest,
-  which rides the channel's relay ring beside the card (0.15.2). A member who was away gets it
-  only if the server's catch-up is on, the ring still holds it, the MLS epoch has not moved and
-  no later post was stored by a push fetch; channel sync never hands it over, so past those the
-  card's Download is dead. Wiki `rust_vault`.
+  which rides the channel's relay ring beside the card (0.15.2); a member who missed it there
+  (catch-up off, ring expired or evicted, the MLS epoch moved, a push-fetched later post) gets
+  it from channel sync, which hands the creator's manifest over with each card it serves
+  (0.15.3, `vault_ops::attach_handed_manifests`, never for a restricted channel, inside the
+  page budget). The receiver keeps it only as a CANDIDATE of the card it came with
+  (`vault_heard_manifests`, one per giving member, 4 per card), judged against the card WE
+  STORED (`handed_manifest_refused`), with the card's name and type; it writes NOTHING to
+  `files`, and `press_vault_card` names LINKED content only. ONE press on such a card (that
+  FFI, the only one Dart calls on Download) downloads by its candidate (author's first), or
+  asks a member and waits up to 10 s for the answer to hand one; Dart only waits for the
+  node's download (`Pulling`) with the card on "Requesting...", and asks the holder only when
+  the vault has nothing (`NotVaulted`); a candidate is read only by that card's downloads, with no erasure pins,
+  never handed on, deletes only copies its own download pulled, and becomes ours (linking THAT
+  card alone, replacing another creator's first-come manifest) only after a rebuild that card
+  accepts (`rebuild_checked` -> `promote_heard`). Another linked card that refuses the bytes is
+  unlinked, never a veto; that try completes nothing. A cache hit is judged again (the cache is
+  keyed by content alone). A press on a card with no candidate asks the next member for its
+  post (`ask_card_manifests`; author first, then by standing; vault servers only, never a voice
+  note, never an auto-pull). Wiki `rust_vault`.
+- A manifest's erasure pins never DELETE a held shard copy until a rebuild proves the
+  manifest: a contradicted copy is set aside and the asked answer staged beside it
+  (`vault/.staged/`); `settle_proven` then replaces copies that are not the content's shards.
+  Never delete stored data on a peer's unverified word (round-4 pins finding). Wiki `rust_vault`.
+- A vault download asks ONE holder per shard at a time (a shard whose bytes stream counts as
+  asked until the stream lands or is refused: `settle_streams` after EVERY shard completion on
+  both lanes, before any repull); a holder silent for `SHARD_SILENT_AFTER` (8 s), answering
+  `found: false`, or whose stream never lands within `SHARD_STREAM_WAIT` (120 s) is passed
+  over for the next one at the next 500 ms sweep (`vault_ops::quiet_pulls`), its late answer
+  refused by the ask book. The sweep only asks again: never a rebuild on the event loop.
+  The person's next press asks everyone again. Never fan out a shard ask: two answers for one
+  slot race the one-copy rule.
 - A vault upload asks `channel_uses_subgroup` twice: when it starts and in
   `handle_vault_upload_prepared`, because the encode runs off the loop. Refused there, nothing
   leaves and the local shards go; the sender reads "Members can't open ..." when no whole copy

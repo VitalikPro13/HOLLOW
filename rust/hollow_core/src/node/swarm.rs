@@ -3059,6 +3059,12 @@ async fn run_event_loop(
 
                     // -- Vault shard distribution --
                     NodeCommand::VaultDownloadFile { server_id, content_id } => {
+                        // A video poster we hold whose manifest never came goes by the one it
+                        // was handed, or asks for it.
+                        vault_ops::poster_pressed(
+                            &mut vault_shard_asks, &mut channel_asks, &ws_cmd_tx, &ws_room_peers, &server_states,
+                            &local_peer_str, &content_id, &db_path, &db_passphrase,
+                        );
                         vault_ops::handle_vault_download_file(
                             &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
                             &mut olm, &crypto_store, &mut mls,
@@ -3182,6 +3188,15 @@ async fn run_event_loop(
                         );
                     }
 
+                    NodeCommand::VaultCardPressed { file_id, reply } => {
+                        Box::pin(vault_ops::handle_card_pressed(
+                            &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks, &mut channel_asks,
+                            &mut olm, &crypto_store, &mut mls,
+                            &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair, &device_peer_id, &local_peer_str,
+                            file_id, reply, &db_path, &db_passphrase,
+                        )).await;
+                    }
+
                     NodeCommand::RequestFile { file_id, peer_id: peer_id_str, chunks } => {
                         // Explicit pull: the response header must pass the size cap and the
                         // auto-download gate (issue #41). The ask table re-stamps both on every retry,
@@ -3244,14 +3259,19 @@ async fn run_event_loop(
                                 file_id,
                                 error: "auto_download_off".to_string(),
                             }).await;
-                        } else if let Some(repull) = file_handler::handle_webrtc_transfer_complete(
-                            transfer_id, temp_path, sender_peer_id, kind, shard_index, &device_peer_id,
-                            &mut pending_file_streams, &mut pending_shard_streams,
-                            &mut pending_vault_downloads, &mut early_file_streams,
-                            &bundle_keypair, &event_tx,
-                            &ws_cmd_tx, &ws_room_peers,
-                            &db_path, &db_passphrase,
-                        ).await {
+                        } else if let Some(repull) = {
+                            let repull = file_handler::handle_webrtc_transfer_complete(
+                                transfer_id, temp_path, sender_peer_id, kind, shard_index, &device_peer_id,
+                                &mut pending_file_streams, &mut pending_shard_streams,
+                                &mut pending_vault_downloads, &mut early_file_streams,
+                                &bundle_keypair, &event_tx,
+                                &ws_cmd_tx, &ws_room_peers,
+                                &db_path, &db_passphrase,
+                            ).await;
+                            // A landed or refused stream no longer holds its shard.
+                            vault_ops::settle_streams(&mut vault_shard_asks, &pending_shard_streams);
+                            repull
+                        } {
                             Box::pin(vault_ops::handle_vault_repull(
                                 &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
                                 &mut olm, &crypto_store, &mut mls,
@@ -5365,20 +5385,25 @@ async fn run_event_loop(
                                     file_id,
                                     error: "auto_download_off".to_string(),
                                 }).await;
-                            } else if let Some(repull) = file_handler::handle_completed_stream(
-                                completed,
-                                &from,
-                                &device_peer_id,
-                                &mut pending_file_streams,
-                                &mut pending_shard_streams,
-                                &mut pending_vault_downloads,
-                                &mut early_file_streams,
-                                &mut pending_link_snapshots,
-                                &bundle_keypair,
-                                &event_tx,
-                                &ws_cmd_tx, &ws_room_peers,
-                                &db_path, &db_passphrase,
-                            ).await {
+                            } else if let Some(repull) = {
+                                let repull = file_handler::handle_completed_stream(
+                                    completed,
+                                    &from,
+                                    &device_peer_id,
+                                    &mut pending_file_streams,
+                                    &mut pending_shard_streams,
+                                    &mut pending_vault_downloads,
+                                    &mut early_file_streams,
+                                    &mut pending_link_snapshots,
+                                    &bundle_keypair,
+                                    &event_tx,
+                                    &ws_cmd_tx, &ws_room_peers,
+                                    &db_path, &db_passphrase,
+                                ).await;
+                                // A landed or refused stream no longer holds its shard.
+                                vault_ops::settle_streams(&mut vault_shard_asks, &pending_shard_streams);
+                                repull
+                            } {
                                 Box::pin(vault_ops::handle_vault_repull(
                                     &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
                                     &mut olm, &crypto_store, &mut mls,
@@ -7140,6 +7165,29 @@ async fn run_event_loop(
             // -- Stream transfer progress poll (every 500ms) --
             _ = stream_progress_timer.tick() => {
                 arm_started = Some(("timer", "stream_progress", std::time::Instant::now()));
+                // A press whose card an ask's answer handed a manifest pulls by it now.
+                for (file_id, reply) in vault_ops::due_presses(&mut vault_shard_asks, &db_path, &db_passphrase) {
+                    Box::pin(vault_ops::handle_card_pressed(
+                        &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks, &mut channel_asks,
+                        &mut olm, &crypto_store, &mut mls,
+                        &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair, &device_peer_id, &local_peer_str,
+                        file_id, Some(reply), &db_path, &db_passphrase,
+                    )).await;
+                }
+                // A vault holder that stays silent or lacks its shard costs one short wait.
+                if !pending_vault_downloads.is_empty() {
+                    vault_ops::settle_streams(&mut vault_shard_asks, &pending_shard_streams);
+                    for (server_id, content_id) in vault_ops::quiet_pulls(&mut vault_shard_asks, &pending_vault_downloads) {
+                        Box::pin(vault_ops::walk_on_pending_download(
+                            &server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
+                            &mut olm, &crypto_store,
+                            &event_tx, &ws_cmd_tx, &ws_room_peers,
+                            &device_peer_id,
+                            server_id, content_id,
+                            &db_path, &db_passphrase,
+                        )).await;
+                    }
+                }
                 // Snapshot progress under lock, then emit events outside lock.
                 let snapshot: Vec<(String, Option<String>, u64, u64)> = {
                     let Ok(map) = super::ws_stream_transfer::stream_progress().lock() else { continue };
@@ -7231,6 +7279,9 @@ async fn run_event_loop(
                             }
                         }
                     }
+
+                    // 2b'. Handed manifests go with their card, server and retention.
+                    vault_ops::sweep_heard_manifests(&cs, &server_states, now_ts);
 
                     // 2c. Message retention (absent = PERMANENT) and this device's history
                     // window, off the event loop: never a row held at first sight on 0.15.
@@ -11277,6 +11328,10 @@ async fn handle_incoming_request_inner(
                     ) else {
                         return;
                     };
+                    drop(store);
+                    vault_ops::hear_handed_manifests_off_loop(
+                        server_states.get(&sid), &sid, &cid, local_peer_str, peer_str, landed.handed, db_path, db_passphrase,
+                    ).await;
                     // After the commit: Dart re-reads the rows these name.
                     for ev in landed.events {
                         let _ = event_tx.send(ev).await;
@@ -12091,7 +12146,7 @@ async fn handle_incoming_request_inner(
                     };
                     let incoming = (shard_bytes.len() as u64).max(1);
                     let refusal = vault_ops::shard_write_refused(
-                        server_states, &content_store, peer_str, &sid, &cid, si, local_peer_str, incoming,
+                        server_states, &content_store, peer_str, &sid, &cid, si, local_peer_str, incoming, false,
                     );
                     let result = match refusal {
                         Some("that shard is already held") => Ok(()),
@@ -12238,6 +12293,7 @@ async fn handle_incoming_request_inner(
                         return;
                     }
                     if !found {
+                        vault_ops::holder_lacks_shard(vault_shard_asks, &cid, peer_str);
                         let _ = event_tx.send(NetworkEvent::ShardRequestFailed {
                             server_id: sid, content_id: cid, shard_index: si,
                             error: "Shard not found on peer".into(),
@@ -12248,8 +12304,11 @@ async fn handle_incoming_request_inner(
                     let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
                     let Ok(shard_bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else { return };
                     let incoming = (shard_bytes.len() as u64).max(1);
+                    // The copy held there may be one an unproven pin contradicts: the
+                    // answer we asked for then waits beside it for a rebuild to decide.
+                    let staged = vault_ops::slot_contested(&cs, &cid, si);
                     if let Some(reason) = vault_ops::shard_write_refused(
-                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, incoming,
+                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, incoming, staged,
                     ) {
                         hollow_log!("[HOLLOW-VAULT] Shard response {si} of {cid} from {peer_str} not taken: {reason}");
                         return;
@@ -12268,13 +12327,18 @@ async fn handle_incoming_request_inner(
                             asked: true,
                             recovery: false,
                         });
+                        vault_ops::note_shard_streaming(vault_shard_asks, &cid, si, peer_str);
                         hollow_log!("[HOLLOW-VAULT] Registered pending shard stream for response: {key}");
                     } else if let Some(reason) = vault_ops::shard_bytes_refused(&cs, &cid, si, &shard_bytes, false) {
                         hollow_log!("[HOLLOW-SECURITY] REJECTED shard answer {si} of {cid} from {peer_str}: {reason}");
                         vault_ops::refute_holder(vault_shard_asks, &cid, peer_str);
                     } else {
                         let tier = crate::vault::content_store::StorageTier::Standard;
-                        let _ = cs.store_shard(&sid, &cid, si, 0, 0, 0, tier, &shard_bytes);
+                        let _ = if staged {
+                            cs.stage_shard(&cid, si, &shard_bytes)
+                        } else {
+                            cs.store_shard(&sid, &cid, si, 0, 0, 0, tier, &shard_bytes).map(|_| ())
+                        };
                         let _ = event_tx.send(NetworkEvent::ShardReceived {
                             server_id: sid, content_id: cid, shard_index: si,
                             from_peer: peer_str.to_string(),
@@ -12285,7 +12349,7 @@ async fn handle_incoming_request_inner(
                 Ok(MessageEnvelope::VaultManifestBroadcast { sid, cid, chid, manifest }) => {
                     hollow_log!("[HOLLOW-VAULT] VaultManifest received: cid={cid} in {sid}/{chid} from {peer_str}");
                     vault_ops::ingest_vault_manifest(
-                        server_states, peer_str, &sid, &chid, &manifest, db_path, db_passphrase,
+                        server_states, local_peer_str, peer_str, &sid, &chid, &manifest, db_path, db_passphrase,
                     );
                 }
 
@@ -12295,7 +12359,7 @@ async fn handle_incoming_request_inner(
                     let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
                     let Ok(shard_bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else { return };
                     match vault_ops::shard_write_refused(
-                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, shard_bytes.len() as u64,
+                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, shard_bytes.len() as u64, false,
                     )
                     .or_else(|| vault_ops::shard_bytes_refused(
                         &cs, &cid, si, &shard_bytes, vault_ops::pull_waiting(vault_shard_asks, &cid),
@@ -13397,8 +13461,10 @@ async fn handle_incoming_request_inner(
             {
                 // Per-sender sync when watermarks were sent, legacy single-timestamp
                 // fallback otherwise — shared with the MLS/Olm responders.
+                let hand_manifests = vault_ops::hands_manifests_in(server_states.get(&server_id), &channel_id);
                 if let Some((envelope, count)) = Box::pin(super::sync_handler::build_channel_sync_batch_off_loop(
                     db_path, db_passphrase, server_id.clone(), channel_id.clone(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape,
+                    hand_manifests,
                 )).await {
                     hollow_log!("[HOLLOW-SYNC] Sending {count} sync messages for {channel_id}");
                     // Over Olm, never MLS: a peer that asked before its Welcome cannot
@@ -13946,7 +14012,7 @@ async fn handle_incoming_request_inner(
 
                             MessageEnvelope::VaultManifestBroadcast { sid, chid, manifest, .. } => {
                                 vault_ops::ingest_vault_manifest(
-                                    server_states, &sender_peer_id, &sid, &chid, &manifest,
+                                    server_states, local_peer_str, &sender_peer_id, &sid, &chid, &manifest,
                                     db_path, db_passphrase,
                                 );
                             }

@@ -141,19 +141,54 @@ pub(crate) fn content_refused(
     (file_id_for(&commit) != row.file_id).then_some("the bytes are not the ones the file id commits to")
 }
 
-/// Why a vault download's plaintext may not stand for the cards linked to its content
-/// id. A thumbnail's card commits to the video's content id, which reconstruction
-/// already checks against the ciphertext; any other card must hash to the bytes.
-pub(crate) fn vault_plaintext_refused(
+/// Why vault `plaintext` may not stand for `card` as the content `content_id`. A video
+/// poster commits to the video's content id, which the rebuild already checked against the
+/// ciphertext; any other card must hash to the bytes.
+fn vault_card_refused(card: &crate::storage::StoredFile, content_id: &str, len: u64, sha256: &str) -> Option<&'static str> {
+    match &card.video_thumb {
+        Some(video) if video.cid == content_id => None,
+        _ => content_refused(card, len, sha256),
+    }
+}
+
+/// Judge vault `plaintext` of `content_id` card by card: `Err` when `for_card` (the card
+/// a download is for) refuses it, or, with none given, when every card linked to the
+/// content does. A linked card that refuses it is not a veto for the others: it is
+/// unlinked (with `unlink`) and counted, and a download that met one completes nothing
+/// this time, as the person may have asked for that very card.
+pub(crate) fn vault_plaintext_judged(
     store: &crate::storage::MessageStore,
     content_id: &str,
     plaintext: &[u8],
-) -> Option<&'static str> {
-    let rows = store.files_with_content_id(content_id).unwrap_or_default();
-    let sha256 = rows.iter().any(|r| is_committed_id(&r.file_id)).then(|| sha256_hex(plaintext));
-    rows.iter()
-        .filter(|r| r.video_thumb.as_ref().is_none_or(|v| v.cid != content_id))
-        .find_map(|r| content_refused(r, plaintext.len() as u64, sha256.as_deref().unwrap_or("")))
+    for_card: Option<&crate::storage::StoredFile>,
+    unlink: bool,
+) -> Result<usize, &'static str> {
+    let (len, sha256) = (plaintext.len() as u64, sha256_hex(plaintext));
+    if let Some(why) = for_card.and_then(|card| vault_card_refused(card, content_id, len, &sha256)) {
+        return Err(why);
+    }
+    let (mut standing, mut refusing) = (0usize, 0usize);
+    let mut last = None;
+    for row in store.files_with_content_id(content_id).unwrap_or_default() {
+        if for_card.is_some_and(|card| card.file_id == row.file_id) {
+            continue;
+        }
+        match vault_card_refused(&row, content_id, len, &sha256) {
+            None => standing += 1,
+            Some(why) => {
+                hollow_log!("[HOLLOW-SECURITY] Card {} named vault content {content_id} it does not commit to: {why}", row.file_id);
+                if unlink {
+                    let _ = store.unlink_file_content(&row.file_id, content_id);
+                }
+                refusing += 1;
+                last = Some(why);
+            }
+        }
+    }
+    match last {
+        Some(why) if for_card.is_none() && standing == 0 => Err(why),
+        _ => Ok(refusing),
+    }
 }
 
 /// Why these plaintext bytes may not complete `fid`, `None` when they may. The ONE
@@ -336,14 +371,14 @@ mod tests {
         let cid = "c".repeat(64);
         let (_tmp, store, _fid) = card_store(b"the vaulted file", None);
         store.set_file_content_id("m1", &cid).unwrap();
-        assert_eq!(vault_plaintext_refused(&store, &cid, b"the vaulted file"), None);
-        assert!(vault_plaintext_refused(&store, &cid, b"another file").is_some());
+        assert_eq!(vault_plaintext_judged(&store, &cid, b"the vaulted file", None, false), Ok(0));
+        assert!(vault_plaintext_judged(&store, &cid, b"another file", None, false).is_err());
 
         // A thumbnail's card commits to the video's content id, not to the video's bytes.
         let video = VideoThumbRef { cid: cid.clone(), ext: "mp4".into(), name: "v.mp4".into(), size: 5, dur_ms: 1 };
         let (_tmp2, store2, _thumb) = card_store(b"thumbnail", Some(&video));
         store2.set_file_content_id("m1", &cid).unwrap();
-        assert_eq!(vault_plaintext_refused(&store2, &cid, b"video"), None);
+        assert_eq!(vault_plaintext_judged(&store2, &cid, b"video", None, false), Ok(0));
     }
 
     /// Every path that completes a file runs the gate first; a new completion path
@@ -356,7 +391,7 @@ mod tests {
         for (file, completes, gates) in [
             ("node/swarm.rs", 1, &["file_commit::completion_refused(", "file_commit::header_claim_refused("][..]),
             ("node/fetch.rs", 1, &["file_commit::completion_refused(", "file_commit::header_claim_refused("][..]),
-            ("node/file_handler.rs", 2, &["file_commit::completion_refused_hashed(", "file_commit::header_claim_refused(", "file_commit::vault_plaintext_refused("][..]),
+            ("node/file_handler.rs", 2, &["file_commit::completion_refused_hashed(", "file_commit::header_claim_refused(", "vault_ops::rebuild_checked("][..]),
             ("api/storage.rs", 1, &["file_commit::content_refused("][..]),
         ] {
             let text = production(&read(file));
@@ -368,12 +403,16 @@ mod tests {
                 assert!(text.contains(gate), "{file} no longer calls {gate}");
             }
         }
-        let vault = production(&read("node/vault_ops.rs"));
-        assert_eq!(
-            vault.matches("reconstruct_file(").count(),
-            vault.matches("vault_bytes_checked(").count() - vault.matches("fn vault_bytes_checked(").count(),
-            "node/vault_ops.rs: every reconstruction is checked against its cards",
+        assert!(
+            !production(&read("node/file_handler.rs")).contains("reconstruct_file("),
+            "node/file_handler.rs rebuilds vault files outside vault_ops::rebuild_checked",
         );
+        let vault = production(&read("node/vault_ops.rs"));
+        // Each decrypted rebuild is judged by its cards, or by the candidate's own card.
+        let judged = vault.matches("vault_bytes_checked(").count() - vault.matches("fn vault_bytes_checked(").count()
+            + vault.matches("promote_heard(").count() - vault.matches("fn promote_heard(").count();
+        assert!(!vault.contains("reconstruct_file("), "node/vault_ops.rs rebuilds through reconstruct_file, which judges no card");
+        assert_eq!(vault.matches("decrypt_content(").count(), judged, "node/vault_ops.rs: every reconstruction is checked against its cards");
     }
 
     #[test]

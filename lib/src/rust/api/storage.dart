@@ -6,6 +6,8 @@
 import '../frb_generated.dart';
 import 'network.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
+part 'storage.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `backup_database`, `boot_gates_pending_at`, `build_snapshot_bytes`, `call_record_from_row`, `channel_page`, `channel_row_to_ffi`, `check_snapshot`, `clean_staged_database`, `clear_landing_leftovers`, `clear_link_throwaway_mark`, `commit_new_set`, `database_opens_with`, `databases_kept_in`, `db_key_of`, `decrypt_backup_bytes`, `derive_db_key_public`, `derive_db_key`, `dir_size_bytes`, `dm_row_to_ffi`, `drop_pending_link`, `export_backup_bytes`, `export_scratch_name`, `finish_clear_between_calls`, `finish_interrupted_clear`, `finish_landing`, `finish_wipe_before_a_new_identity`, `get_peer_id`, `get_store`, `identity_open_here`, `identity_set_gone`, `import_backup_bytes`, `import_snapshot_bytes`, `keep_aside_a_database_this_identity_cannot_open`, `land_snapshot`, `land_stashed_link`, `landing_in_progress`, `link_throwaway_digest`, `move_database_to`, `note_store_refusal`, `others_write_at_start`, `pending_link_blob_path`, `pending_link_code_path`, `pending_link_device_path`, `pending_link_tries_path`, `pending_wipe_marker_path`, `place_content`, `present`, `put_back_a_kept_database_this_identity_opens`, `put_database_back`, `raise`, `recover_interrupted_landing`, `referenced_asset_hashes`, `refuse_while_not_ready`, `release_pages_between_calls`, `remove_database`, `remove_landing_dir`, `remove_set_file`, `rename_when_free`, `roll_back_landing`, `scrubbed_copy_under`, `scrubbed_db_copy`, `set_aside_old_set`, `set_database_aside`, `shown`, `snapshot_landing`, `snapshot_leaf`, `snapshot_state_summary`, `spend_link_try`, `stage_new_set`, `stash_pending_link`, `stored_file_to_ffi`, `transfer_temp`, `unlink_cleared_files`, `utc_stamp`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CheckedSnapshot`, `LandingFlag`, `LinkImportFailure`
@@ -405,10 +407,13 @@ Future<PinnedHeld> loadPinnedMessages({
 Future<StoredFileInfo?> getFileMetadata({required String fileId}) =>
     RustLib.instance.api.crateApiStorageGetFileMetadata(fileId: fileId);
 
-/// Get the vault content_id linked to a file by its file_id.
-/// Returns None if no vault content_id is set (e.g. DM files, <6 member files).
-Future<String?> getContentIdForFile({required String fileId}) =>
-    RustLib.instance.api.crateApiStorageGetContentIdForFile(fileId: fileId);
+/// A person pressed Download (or Save from the vault) on channel card `file_id`. A card
+/// that names no content yet is the node's to pull: by a manifest a member handed it, or
+/// by one a member hands it now in answer to an ask (`vault_ops::handle_card_pressed`),
+/// so one press downloads it. A handed manifest names the content only once a rebuild
+/// the card accepts proved it.
+Future<VaultCardPress> pressVaultCard({required String fileId}) =>
+    RustLib.instance.api.crateApiStoragePressVaultCard(fileId: fileId);
 
 /// Get all files attached to a message.
 Future<List<StoredFileInfo>> getFilesForMessage({required String messageId}) =>
@@ -1546,4 +1551,22 @@ class UserProfile {
           bannerAnim == other.bannerAnim &&
           supportCreds == other.supportCreds &&
           nameColor == other.nameColor;
+}
+
+@freezed
+sealed class VaultCardPress with _$VaultCardPress {
+  const VaultCardPress._();
+
+  /// The card names its vault content: rebuild it (`vault_download_file`).
+  const factory VaultCardPress.linked({required String contentId}) =
+      VaultCardPress_Linked;
+
+  /// The node already pulls this content by a manifest a member handed the card. Its
+  /// download events (`VaultDownloadComplete`/`VaultDownloadFailed`) land once a
+  /// rebuild proved the manifest and linked the card; never start it again.
+  const factory VaultCardPress.pulling({required String contentId}) =
+      VaultCardPress_Pulling;
+
+  /// The vault has nothing to pull it by: ask the file's holder.
+  const factory VaultCardPress.notVaulted() = VaultCardPress_NotVaulted;
 }

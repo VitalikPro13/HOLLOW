@@ -356,7 +356,7 @@ async fn mfix_diag_loop_cost_of_a_change_ask_at_the_scan_cap() {
     let HavenMessage::ChannelSyncRequest { since_timestamp, sender_timestamps, gap, partial_ok, until, changes, ask: nonce, .. } = ask else { unreachable!() };
     let shape = PageShape { changes: changes.map(|c| *c), ask: nonce, ..PageShape::default() };
     let started = Instant::now();
-    let fut = crate::node::sync_handler::build_channel_sync_batch_off_loop(&path, &pass, SID.into(), CID.into(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape);
+    let fut = crate::node::sync_handler::build_channel_sync_batch_off_loop(&path, &pass, SID.into(), CID.into(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape, false);
     let handed = started.elapsed();
     let built = fut.await;
     let responder_total = started.elapsed();

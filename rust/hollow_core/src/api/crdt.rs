@@ -2003,8 +2003,12 @@ pub fn vault_download_file(server_id: String, content_id: String) -> Result<Stri
     if let Ok(cs) = crate::vault::content_store::ContentStore::open(&db_path, &passphrase, &vault_dir) {
         if let Ok(Some(manifest)) = cs.load_manifest(&content_id) {
             let ext = crate::vault::pipeline::ext_from_filename(&manifest.file_name);
+            // The cache is keyed by content alone: it stands only while every card linked
+            // to the content commits to it, else the node judges (and unlinks) first.
             if let Some(cached_path) = crate::vault::pipeline::check_cache(&content_id, &ext) {
-                return Ok(cached_path.to_string_lossy().to_string());
+                if cache_stands(&content_id, &cached_path) {
+                    return Ok(cached_path.to_string_lossy().to_string());
+                }
             }
         }
     }
@@ -2025,6 +2029,19 @@ pub fn vault_download_file(server_id: String, content_id: String) -> Result<Stri
     .map_err(|e| format!("Failed to send command: {e}"))?;
 
     Ok(String::new()) // Async — Dart watches VaultDownloadComplete event
+}
+
+fn cache_stands(content_id: &str, path: &std::path::Path) -> bool {
+    let Ok(plaintext) = crate::node::at_rest::read_all(path) else { return false };
+    let store = super::storage::get_store();
+    let Ok(guard) = store.lock() else { return false };
+    guard.as_ref().is_some_and(|ms| cached_vault_file_stands(ms, content_id, &plaintext))
+}
+
+/// Whether every card linked to vault content `content_id` accepts its cached `plaintext`
+/// (judged without unlinking: the node does that on the slow path).
+pub(crate) fn cached_vault_file_stands(store: &crate::storage::MessageStore, content_id: &str, plaintext: &[u8]) -> bool {
+    crate::node::file_commit::vault_plaintext_judged(store, content_id, plaintext, None, false) == Ok(0)
 }
 
 #[cfg(test)]

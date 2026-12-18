@@ -797,7 +797,7 @@ pub fn import_server_shards(archive_path: String) -> Result<ShardImportResultFfi
         };
         let Some(held) = held else { continue };
         let write_refused = states.contains_key(&server_id).then(|| {
-            crate::node::vault_ops::shard_write_refused(&states, &content_store, &us, &server_id, cid, shard_index, &us, *size)
+            crate::node::vault_ops::shard_write_refused(&states, &content_store, &us, &server_id, cid, shard_index, &us, *size, false)
         });
         if let Some(Some(reason)) = write_refused {
             crate::hollow_log!("[HOLLOW-SECURITY] Skipped bundle shard {shard_index} of {cid}: {reason}");
@@ -1145,6 +1145,7 @@ mod tests {
         let states = std::collections::HashMap::from([("srv".to_string(), state)]);
         crate::node::vault_ops::ingest_vault_manifest(
             &states,
+            &keys(US).1,
             &keys(Y).1,
             "srv",
             "srv-general",
