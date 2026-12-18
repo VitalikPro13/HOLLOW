@@ -1812,6 +1812,33 @@ pub(crate) fn dm_mid_refused(mid: &str, local_master: &str, peer_id: &str, is_mi
     crate::node::mid_commit::refused(mid, author, context)
 }
 
+/// The page cache of a connection opened here, in KiB.
+const PAGE_CACHE_KIB: i64 = 8000;
+
+/// The page cache of every connection this process opens once [`use_lean_page_cache`]
+/// ran, in KiB: SQLite fills the 8 MB one and malloc keeps it after the close.
+pub(crate) const LEAN_PAGE_CACHE_KIB: i64 = 256;
+
+static LEAN_PAGE_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Every connection this process opens from now on gets the small page cache. Only the
+/// iPhone notification extension's entry sets it: a process of its own that iOS kills
+/// at about 24 MB. Never Android's fetch node, which can run inside the app.
+pub(crate) fn use_lean_page_cache() {
+    LEAN_PAGE_CACHE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The page cache a connection opened now gets, in KiB.
+pub(crate) fn page_cache_kib() -> i64 {
+    if LEAN_PAGE_CACHE.load(std::sync::atomic::Ordering::Relaxed) { LEAN_PAGE_CACHE_KIB } else { PAGE_CACHE_KIB }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The next MLS row read's RELEASE fails, as SQLite's own could.
+    pub(crate) static FAIL_MLS_READ_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// Opens made on this thread, so a test can prove an event-loop handler left the
@@ -1868,9 +1895,10 @@ impl MessageStore {
         conn.execute_batch(&format!(
             "{journal_pragma}
              PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = -8000;
+             PRAGMA cache_size = -{};
              PRAGMA temp_store = MEMORY;
-             PRAGMA busy_timeout = 4000;"
+             PRAGMA busy_timeout = 4000;",
+            page_cache_kib()
         )).map_err(|e| format!("Failed to set performance PRAGMAs: {e}"))?;
 
         // The schema DDL used to replay on EVERY open, costing real milliseconds on the
@@ -6753,22 +6781,85 @@ impl MessageStore {
         &self,
         wanted: impl Fn(&str) -> bool,
     ) -> Result<(Vec<MlsRow>, Vec<String>), String> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT scope, k, v FROM mls_storage")
-            .map_err(|e| format!("Failed to prepare mls_storage query: {e}"))?;
-        let mut rows = stmt.query([]).map_err(|e| format!("Failed to query mls_storage: {e}"))?;
-        let (mut kept, mut others) = (Vec::new(), std::collections::BTreeSet::new());
+        self.load_mls_rows_where(|scope, _| wanted(scope))
+    }
+
+    /// The stored MLS rows `wanted` keeps by scope and key, and the scopes none of whose
+    /// rows it kept. A value left out is never read, not even by SQLite: a scan that
+    /// names `v` pages in every value (a push fetch's memory, x2-push).
+    pub fn load_mls_rows_where(
+        &self,
+        wanted: impl Fn(&str, &[u8]) -> bool,
+    ) -> Result<(Vec<MlsRow>, Vec<String>), String> {
         let fail = |e: rusqlite::Error| format!("Failed to read mls_storage row: {e}");
-        while let Some(row) = rows.next().map_err(fail)? {
-            let scope: String = row.get(0).map_err(fail)?;
-            if wanted(&scope) {
-                kept.push((scope, row.get(1).map_err(fail)?, zeroize::Zeroizing::new(row.get(2).map_err(fail)?)));
-            } else {
-                others.insert(scope);
+        // One snapshot for both reads: rows of one group from two saves do not make a
+        // group. A savepoint, since a caller may already hold a transaction here.
+        self.conn.execute_batch("SAVEPOINT mls_rows_read").map_err(fail)?;
+        let read = || -> Result<(Vec<MlsRow>, Vec<String>), rusqlite::Error> {
+            let (mut kept, mut others) = (Vec::new(), std::collections::BTreeSet::new());
+            let mut keys = self.conn.prepare_cached("SELECT scope, k FROM mls_storage")?;
+            let mut rows = keys.query([])?;
+            while let Some(row) = rows.next()? {
+                let scope: String = row.get(0)?;
+                let key: Vec<u8> = row.get(1)?;
+                if wanted(&scope, &key) {
+                    kept.push((scope, key));
+                } else {
+                    others.insert(scope);
+                }
             }
+            let mut value = self.conn.prepare_cached("SELECT v FROM mls_storage WHERE scope = ?1 AND k = ?2")?;
+            let mut out = Vec::with_capacity(kept.len());
+            for (scope, key) in kept {
+                let v: Vec<u8> = value.query_row(params![scope, key], |row| row.get(0))?;
+                others.remove(&scope);
+                out.push((scope, key, zeroize::Zeroizing::new(v)));
+            }
+            Ok((out, others.into_iter().collect()))
+        };
+        let rows = read();
+        #[cfg(test)]
+        let release = if FAIL_MLS_READ_RELEASE.with(|f| f.replace(false)) { "RELEASE no_such_savepoint" } else { "RELEASE mls_rows_read" };
+        #[cfg(not(test))]
+        let release = "RELEASE mls_rows_read";
+        if let Err(e) = self.conn.execute_batch(release) {
+            // Else a pooled connection stays inside the transaction the savepoint opened:
+            // an old snapshot, and no later write on it ever commits.
+            let _ = self.conn.execute_batch("ROLLBACK TO mls_rows_read; RELEASE mls_rows_read");
+            return Err(fail(e));
         }
-        Ok((kept, others.into_iter().collect()))
+        rows.map_err(fail)
+    }
+
+    /// [`Self::load_mls_rows_where`] through a page cache of 256 KB: each value is read
+    /// once, and the connection's own 8 MB cache filled with them stayed in a push
+    /// process's memory after it closed (x2-push measurement).
+    pub fn load_mls_rows_lean(
+        &self,
+        wanted: impl Fn(&str, &[u8]) -> bool,
+    ) -> Result<(Vec<MlsRow>, Vec<String>), String> {
+        let fail = |e: rusqlite::Error| format!("Failed to set the MLS read's page cache: {e}");
+        let cache: i64 = self.conn.query_row("PRAGMA cache_size", [], |row| row.get(0)).map_err(fail)?;
+        self.conn.pragma_update(None, "cache_size", -LEAN_PAGE_CACHE_KIB).map_err(fail)?;
+        let rows = self.load_mls_rows_where(wanted);
+        self.conn.pragma_update(None, "cache_size", cache).map_err(fail)?;
+        rows
+    }
+
+    /// Every stored MLS row's scope, key and value size, no value read.
+    pub fn mls_row_sizes(&self) -> Result<Vec<(String, Vec<u8>, usize)>, String> {
+        let fail = |e: rusqlite::Error| format!("Failed to read mls_storage sizes: {e}");
+        let mut stmt = self.conn.prepare_cached("SELECT scope, k, length(v) FROM mls_storage").map_err(fail)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.max(0) as usize)))
+            .map_err(fail)?;
+        rows.collect::<Result<_, _>>().map_err(fail)
+    }
+
+    /// TEST-ONLY: one integer this connection's `sql` answers.
+    #[cfg(test)]
+    pub(crate) fn query_i64_for_test(&self, sql: &str) -> i64 {
+        self.conn.query_row(sql, [], |row| row.get(0)).unwrap()
     }
 
     /// TEST-ONLY: run raw SQL on this connection.
@@ -16547,5 +16638,94 @@ mod tests_w2_node_card {
         assert!(pinned(&s, "f1"));
         s.set_dm_message_hidden("m1", 5_000).unwrap();
         assert_eq!(s.held_blob_ref("f1"), None, "the triggers came back");
+    }
+}
+
+#[cfg(test)]
+mod rr2_probe {
+    use super::*;
+
+    fn store() -> (crate::test_tmp::TestDir, String, MessageStore) {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("rr2.db").to_string_lossy().into_owned();
+        let s = MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        s.conn_execute_for_test("INSERT INTO mls_storage(scope, k, v) VALUES ('', x'01', x'AA'), ('', x'02', x'BB'), ('p', x'03', x'CC');");
+        (tmp, path, s)
+    }
+
+    /// rr2: a write from another connection between the key scan and the value reads
+    /// never shows up half way: one snapshot.
+    #[test]
+    fn rr2_a_write_between_key_scan_and_value_read_is_not_seen() {
+        let (_tmp, path, s) = store();
+        let wrote = std::cell::Cell::new(false);
+        let (rows, unread) = s
+            .load_mls_rows_where(|_, _| {
+                if !wrote.replace(true) {
+                    let other = MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+                    other.conn_execute_for_test("DELETE FROM mls_storage WHERE k = x'02'; UPDATE mls_storage SET v = x'DD' WHERE k = x'01';");
+                }
+                true
+            })
+            .expect("a concurrent write broke the load");
+        let got: Vec<(String, Vec<u8>, Vec<u8>)> = rows.into_iter().map(|(a, b, c)| (a, b, c.to_vec())).collect();
+        assert_eq!(
+            got,
+            vec![("".into(), vec![1], vec![0xAA]), ("".into(), vec![2], vec![0xBB]), ("p".into(), vec![3], vec![0xCC])]
+        );
+        assert!(unread.is_empty());
+        assert!(s.conn.is_autocommit(), "the read left a transaction open");
+        let after = s.load_mls_rows().unwrap();
+        assert_eq!(after.len(), 2, "the other connection's write was lost");
+    }
+
+    /// rr2: a read that fails half way leaves no transaction open and the page cache as
+    /// it was, also inside a caller's transaction.
+    #[test]
+    fn rr2_a_failed_read_restores_the_connection() {
+        let (_tmp, _path, s) = store();
+        s.conn_execute_for_test("INSERT INTO mls_storage(scope, k, v) VALUES ('', 'text-key', x'00');");
+        let before: i64 = s.conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert!(s.load_mls_rows_lean(|_, _| true).is_err(), "a text key read as a blob");
+        let after: i64 = s.conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, after, "the page cache stayed lean after an error");
+        assert!(s.conn.is_autocommit(), "a failed read left a transaction open");
+        s.conn_execute_for_test("BEGIN;");
+        assert!(s.load_mls_rows_lean(|_, _| true).is_err());
+        assert!(!s.conn.is_autocommit(), "a failed read ended the caller's transaction");
+        s.conn_execute_for_test("INSERT INTO mls_storage(scope, k, v) VALUES ('q', x'09', x'09'); COMMIT;");
+        assert!(s.conn.is_autocommit());
+        let kept: i64 = s.conn.query_row("SELECT count(*) FROM mls_storage WHERE scope = 'q'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the caller's write was lost");
+    }
+
+    /// x2-push R2-1: a RELEASE that fails still ends the read's savepoint, so a pooled
+    /// connection never stays inside the transaction it opened (an old snapshot, and every
+    /// later write on it never committed); inside a caller's transaction, that one stays.
+    #[test]
+    fn x2push_a_failed_release_leaves_no_transaction_open() {
+        let (_tmp, _path, s) = store();
+        FAIL_MLS_READ_RELEASE.with(|f| f.set(true));
+        assert!(s.load_mls_rows_lean(|_, _| true).is_err(), "the injected RELEASE failure was not seen");
+        assert!(s.conn.is_autocommit(), "a failed RELEASE left the read's transaction open");
+        assert_eq!(s.load_mls_rows().unwrap().len(), 3);
+
+        s.conn_execute_for_test("BEGIN;");
+        FAIL_MLS_READ_RELEASE.with(|f| f.set(true));
+        assert!(s.load_mls_rows_where(|_, _| true).is_err());
+        assert!(!s.conn.is_autocommit(), "a failed RELEASE ended the caller's transaction");
+        s.conn_execute_for_test("INSERT INTO mls_storage(scope, k, v) VALUES ('q', x'09', x'09'); COMMIT;");
+        assert!(s.conn.is_autocommit());
+        let kept: i64 = s.conn.query_row("SELECT count(*) FROM mls_storage WHERE scope = 'q'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the caller's write was lost");
+    }
+
+    /// x2-push: only the iPhone extension's entry makes this process's connections lean;
+    /// a plain open keeps SQLite's 8 MB page cache (the app's speed).
+    #[test]
+    fn x2push_a_plain_open_keeps_the_8_mb_page_cache() {
+        let (_tmp, _path, s) = store();
+        let cache: i64 = s.conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(cache, -8000);
     }
 }

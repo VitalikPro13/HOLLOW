@@ -795,8 +795,10 @@ phone (thread `server:channel`); same generic alert body.
 ### Fetch + MLS decrypt (fetch.rs)
 `run_fetch` gained `server_room: Option<&str>` + `mls: &mut Option<MlsManager>`.
 Channel wake joins the SERVER room (fetch=true, invisible), parses 0x06 replays
-+ live 0x05/0x08 frames, decrypts `MlsChannelMessage` via
-`MlsManager::from_persisted(signer, cred, storage, &[server_id])`, inserts
++ live 0x05/0x08 frames, decrypts `MlsChannelMessage` with the state
+`fetch::channel_wake_mls` loads (the server's group plus, within a byte budget, the own
+group of each channel the stored state restricts and lets us see; Android's fetch and the
+iOS extension both call it, and it holds no other server's rows), inserts
 channel rows (dedup `channel_message_exists`). **It saves the reads of stored posts
 ONLY (HOL-SEC-249, 0.14.2):** the copy that decrypted every frame (to learn what it
 was) is dropped unsaved; `save_posts_read` reloads the group from disk, decrypts again
@@ -879,9 +881,12 @@ page. A new key joins the list in `withoutOwnKeys`.
 
 **Posts the phone cannot place or read.** Nothing is shown only for a wake KNOWN to hold
 nothing new, so an uncertain post is told and never named:
-- opened by our leaf in a channel the STORED state hides from us (a grant renewed or a role
-  regained while the phone slept, or access really lost): the row is stored as the live node
-  stores it, and `unplaced_post` hands back an unread entry with no channel;
+- a restricted channel the STORED state hides from us (a grant renewed or a role regained
+  while the phone slept, or access really lost): its group is not loaded (x2-push), so the post
+  is unread and not stored, and the wake ends in the nameless banner;
+- opened by our leaf in a channel the stored state hides only by the time the post is judged
+  (it changed between the load and the judging, a narrow window): the row is stored as the
+  live node stores it, and `unplaced_post` hands back an unread entry with no channel;
 - opened in the server's group while the stored state gives the channel a group of its own (it
   was opened to everyone meanwhile): the same entry, and the row is NOT stored, since the post's
   group does not fit its channel. Sync brings it once the state does;
@@ -893,12 +898,50 @@ nothing new, so an uncertain post is told and never named:
   banner "Crew / New channel messages", silent when others sounded, which any channel of that
   server opened in the app clears. Nothing readable at all is still an error and the generic
   banner.
-- The extension loads only the server's OWN group (`push_enrich::fetch_and_decrypt`; Android
-  loads the channel groups too), so on an iPhone every restricted-channel post is unread: told,
-  never shown.
+- Restricted channels (per-channel subgroups): both push processes load their groups through
+  ONE helper, `fetch::channel_wake_mls` (x2-push, Dec 18). Until then the iPhone extension loaded
+  only the server's group, so every restricted-channel post was unread there ("more waiting",
+  or the generic banner), mentions included, while Android read them. A post opened in a
+  subgroup goes through the same gates as any other (`mls_envelope_fits_group`, signature,
+  `fetch_post_refused`, then `can_see_channel` -> `unplaced_post`), so a channel the stored
+  state hides is still told and never named (HOL-SEC-295). A channel restricted while the phone
+  slept is not in the stored list: its group is not loaded and its posts are unread.
+- What a channel wake loads (x2-push round 2, memory): only the groups it can show. A channel
+  the stored state hides is not loaded (its post is unread: the same nameless banner as
+  `unplaced_post`). The rest load smallest first while the stored bytes fit `WAKE_MLS_BYTES`
+  (iOS 4 MiB, elsewhere 24 MiB), the server's group counted first; past that, unread. A server
+  group over `WAKE_SERVER_MLS_BYTES` (iOS 5 MiB, about 1.5k members; elsewhere 64 MiB) loads
+  nothing: unread, never a killed extension. Measured (round 3): a 1.5k-member group (4.4 MiB
+  stored) costs +10.7 MB, +15.6 MB while a late frame opens one of its past epochs (a past
+  epoch unpacks the group's rows again), beside the real extension's ~3 MB. `MlsManager::load_groups` reads of the live store only those groups' rows
+  and the rows of no group (KeyPackages, key pairs: `mls_storage::live_row_group` tells them by
+  key), through a 256 KB page cache (`load_mls_rows_lean`). Until then every push fetch held
+  EVERY group's live rows (`load_from`, `scope_wanted`) and SQLite's 8 MB page cache filled with
+  them: measured on a Mac with the extension's metric (phys_footprint, `x2push_footprint_probe`),
+  a phone in three 1k-member servers took +18 MB for a wake of a 200-member one (0.15.2), +20 MB
+  with round 1's channel groups; now +5 MB for the same wake with 40 channel groups. Traps: a
+  scan that NAMES `v` pages in every value even when the row is skipped (`load_mls_rows_where`
+  reads keys first, then each kept value in one savepoint snapshot); a partial copy refuses a
+  whole save (`MlsManager.partial`), which would erase every group it did not load, so a failed
+  save ENDS its saving (every later save errs and the store keeps the snapshot it loaded; a
+  later delta would mix two generations of a group) and it never encrypts (an unsaved ratchet
+  step must not leave): drop it after one save. A RELEASE of the read's savepoint that fails
+  rolls back to it and releases it, else a pooled connection stays in that transaction. A
+  pre-0.13 blob still loads whole. `save_posts_read` reloads the same groups the same way.
+- The extension's page cache (round 3): `hollow_push_fetch_and_decrypt`, the extension's only
+  fetch entry and a process of its own, calls `messages::use_lean_page_cache` first, so every
+  connection that process opens (`MessageStore::open`, and so the lease pool) gets a 256 KB
+  cache instead of 8 MB, which SQLite fills and malloc keeps after the close. Never in
+  Android's `start_fetch_node` or the shared fetch code: that can run inside the app's process
+  (guard `x2push_only_the_extension_entry_makes_its_process_connections_lean`). Measured: the
+  0.15.2 full read of a 1k-member server fell from +23 MB to +13 MB; the scoped load gains
+  nothing (it already read lean, and the size scan reads no value pages).
 - Android, a mentions-only channel and a fetch that read nothing: still no banner
   (`channelWakeShowsFallback`), since the push's mention flag is the sender's word. iOS shows
-  its generic one.
+  its generic one. Changed by x2-push: a mention in a restricted channel the stored state
+  hides used to alert on Android through `unplaced_post`; that group is no longer loaded, so
+  the post is unread and a mentions-only server stays silent. Accepted: that stored state
+  means access was lost (or regained while the phone slept, and the app shows it on open).
 
 **Peer text in a banner (`BannerText.line`).** Every line break (U+2028/2029 too) and run of
 spaces becomes one space, so a post cannot fake a second sender's line, and the direction

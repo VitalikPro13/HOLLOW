@@ -95,6 +95,36 @@ pub(crate) mod label {
     pub const MESSAGE_SECRETS: &[u8] = b"MessageSecrets";
 }
 
+/// The labels of the rows keyed by one group's id first (an epoch's key pairs by the id,
+/// then the epoch and leaf). A queued proposal is keyed by the pair `[id, ref]`.
+const GROUP_LABELS: [&[u8]; 13] = [
+    label::TREE,
+    label::GROUP_CONTEXT,
+    label::INTERIM_TRANSCRIPT_HASH,
+    label::CONFIRMATION_TAG,
+    label::JOIN_CONFIG,
+    label::OWN_LEAF_NODES,
+    label::GROUP_STATE,
+    label::PROPOSAL_QUEUE_REFS,
+    label::OWN_LEAF_NODE_INDEX,
+    label::EPOCH_SECRETS,
+    label::RESUMPTION_PSK,
+    label::MESSAGE_SECRETS,
+    label::EPOCH_KEY_PAIRS,
+];
+
+/// The id of the group a live row belongs to. `None` for a row of no group (a KeyPackage,
+/// a key pair, a PSK) and for a key of a shape this build does not know: a load of some
+/// groups keeps those, since a group it loads may need them.
+pub(crate) fn live_row_group(key: &[u8]) -> Option<Vec<u8>> {
+    let rest = GROUP_LABELS
+        .iter()
+        .find_map(|l| key.strip_prefix(*l).filter(|rest| rest.first() == Some(&b'{')))
+        .or_else(|| key.strip_prefix(label::QUEUED_PROPOSAL)?.strip_prefix(b"["))?;
+    let gid = serde_json::Deserializer::from_slice(rest).into_iter::<openmls::prelude::GroupId>().next()?.ok()?;
+    Some(gid.as_slice().to_vec())
+}
+
 fn json<K: Serialize + ?Sized>(key: &K) -> Vec<u8> {
     serde_json::to_vec(key).unwrap_or_default()
 }
@@ -831,5 +861,28 @@ mod row_write_bench {
         );
         use std::io::Write;
         std::fs::OpenOptions::new().create(true).append(true).open(out).unwrap().write_all(line.as_bytes()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod x2push_row_groups {
+    use super::*;
+
+    /// x2-push: every group row key names its group, whatever the label, and a group
+    /// whose id another one's starts with is never taken for it.
+    #[test]
+    fn x2push_each_group_row_key_names_its_group() {
+        let gid = openmls::prelude::GroupId::from_slice(b"srv-a#chan");
+        let longer = openmls::prelude::GroupId::from_slice(b"srv-a#channel");
+        for l in GROUP_LABELS {
+            assert_eq!(live_row_group(&row_key(l, &gid)).as_deref(), Some(b"srv-a#chan".as_slice()), "{}", String::from_utf8_lossy(l));
+            assert_eq!(live_row_group(&row_key(l, &longer)).as_deref(), Some(b"srv-a#channel".as_slice()));
+        }
+        assert_eq!(live_row_group(&row_key(label::QUEUED_PROPOSAL, &(&gid, 7u8))).as_deref(), Some(b"srv-a#chan".as_slice()));
+        assert_eq!(live_row_group(&epoch_key_pairs_key(&gid, &3u64, 1)).as_deref(), Some(b"srv-a#chan".as_slice()));
+        for l in [label::KEY_PACKAGE, label::PSK, label::ENCRYPTION_KEY_PAIR, label::SIGNATURE_KEY_PAIR] {
+            assert_eq!(live_row_group(&row_key(l, &gid)), None, "{}", String::from_utf8_lossy(l));
+        }
+        assert_eq!(live_row_group(b"SomethingNew{\"value\":1}\0\x01"), None);
     }
 }

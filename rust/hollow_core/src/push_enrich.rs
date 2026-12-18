@@ -56,6 +56,8 @@ pub unsafe extern "C" fn hollow_push_fetch_and_decrypt(
 ) -> *mut c_char {
     crate::crash_dumps::keep_secrets_out();
     crate::open_files::raise_soft_limit();
+    // The extension's own process, so the app never gets it.
+    crate::storage::messages::use_lean_page_cache();
     let (data_dir, relay_domain, sender, license, server_room) = unsafe {
         let data_dir = match cstr(data_dir) {
             Some(s) if !s.is_empty() => s,
@@ -103,6 +105,7 @@ pub const SERVER_UNKNOWN: i32 = -1;
 pub unsafe extern "C" fn hollow_push_server_hidden(data_dir: *const c_char, server_id: *const c_char) -> i32 {
     crate::crash_dumps::keep_secrets_out();
     crate::open_files::raise_soft_limit();
+    crate::storage::messages::use_lean_page_cache();
     let (Some(dir), Some(sid)) = (unsafe { cstr(data_dir) }, unsafe { cstr(server_id) }) else {
         return SERVER_UNKNOWN;
     };
@@ -186,6 +189,7 @@ pub unsafe extern "C" fn hollow_push_open_wake(
 ) -> *mut c_char {
     crate::crash_dumps::keep_secrets_out();
     crate::open_files::raise_soft_limit();
+    crate::storage::messages::use_lean_page_cache();
     let verdict = match (unsafe { cstr(data_dir) }, unsafe { cstr(fields_json) }) {
         (Some(dir), Some(fields)) => open_wake_json(&dir, &fields),
         _ => Err(WAKE_UNREADABLE),
@@ -303,12 +307,14 @@ fn fetch_and_decrypt(
     // Empty: `run_fetch` dials the relay this install uses.
     let relay = relay_domain;
 
-    // Channel wake: load the one server's MLS group so buffered group ciphertext
-    // decrypts. Failure degrades to a content-free line, synced on next open.
+    // Channel wake: failure degrades to a content-free line, synced on next open.
     let mut mls: Option<crate::crypto::MlsManager> = match server_room {
         Some(room) => {
             let store = crate::storage::MessageStore::open(&db_path, &passphrase)?;
-            crate::crypto::MlsManager::load_from(&store, &[room.to_string()]).ok().flatten()
+            crate::node::fetch::channel_wake_mls(&store, room, &local_master).unwrap_or_else(|_| {
+                crate::hollow_log!("[HOLLOW-FETCH] MLS restore failed, content-free fallback");
+                None
+            })
         }
         None => None,
     };
@@ -437,6 +443,43 @@ pub(crate) fn fuzz_open_wake(data_dir: &str, fields_json: &str) -> Option<String
 #[cfg(test)]
 mod tests {
     use std::ffi::{CStr, CString};
+
+    /// x2-push: the extension's entry makes every connection of its process lean (SQLite's
+    /// 8 MB page cache stayed in its memory), and Android's fetch node, which can share the
+    /// app's process, never does. In a child process, so no other test's opens change.
+    #[test]
+    fn x2push_only_the_extension_entry_makes_its_process_connections_lean() {
+        const NAME: &str = "push_enrich::tests::x2push_only_the_extension_entry_makes_its_process_connections_lean";
+        let cache = || {
+            let tmp = crate::test_tmp::tempdir().unwrap();
+            let path = tmp.path().join("lean.db").to_string_lossy().into_owned();
+            let store = crate::storage::MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+            store.query_i64_for_test("PRAGMA cache_size")
+        };
+        if std::env::var("HOLLOW_X2_LEAN_CHILD").is_ok() {
+            assert_eq!(cache(), -8000, "the cache was lean before the entry ran");
+            let out = unsafe { super::hollow_push_fetch_and_decrypt(std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 1, std::ptr::null()) };
+            assert!(out.is_null());
+            assert_eq!(cache(), -crate::storage::messages::LEAN_PAGE_CACHE_KIB, "the extension's entry left the page cache at 8 MB");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env("HOLLOW_X2_LEAN_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "child: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(cache(), -8000, "this process's opens went lean");
+
+        let code = include_str!("api/network.rs").replace("\r\n", "\n");
+        let body = &code[code.find("pub fn start_fetch_node(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(!body.contains("use_lean_page_cache"), "Android's fetch node shrank the app process's page cache");
+        let fetch = include_str!("node/fetch.rs").replace("\r\n", "\n");
+        let product = &fetch[..fetch.find("\n#[cfg(test)]\nmod ").unwrap()];
+        assert!(!product.contains("use_lean_page_cache"), "the shared fetch code shrank the app process's page cache");
+    }
 
     /// The extension saves the Olm account a fetch moved on before an answer that read
     /// nothing returns early (consumed one-time keys must never be minted again).
@@ -596,19 +639,33 @@ mod tests {
 
     /// The extension's fetch as a process of its own, for a simulator, where a pushed
     /// notification never starts the extension (`xcrun simctl push` skips it): spawned
-    /// inside the simulator against the App Group data dir, it leaves a count of what it
-    /// read next to the data.
+    /// inside the simulator against the app's data dir, it leaves what it read next to the
+    /// data. `HOLLOW_NSE_SERVER_NAME` makes it a channel wake for the server of that name.
     #[test]
     #[ignore]
     fn extension_fetch_stand_in() {
         let (Ok(dir), Ok(sender)) = (std::env::var("HOLLOW_NSE_DATA_DIR"), std::env::var("HOLLOW_NSE_SENDER")) else {
             return;
         };
-        let summary = match super::fetch_and_decrypt(&dir, "relay.anonlisten.com", &sender, None, 18, None) {
-            Ok(json) => {
-                let read = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v.as_array().map(Vec::len));
-                format!("ok, {} message(s)", read.unwrap_or(0))
-            }
+        let server = std::env::var("HOLLOW_NSE_SERVER_NAME").ok().map(|name| {
+            crate::identity::set_data_dir(dir.clone()).expect("the data dir");
+            let id = crate::identity::load_existing_identity().expect("the identity").expect("an identity");
+            let proto = id.keypair.to_protobuf_encoding().expect("the master key");
+            let pass = hex::encode(&proto[..32]);
+            let db = std::path::Path::new(&dir).join("messages.db");
+            let store = crate::storage::MessageStore::open(db.to_str().unwrap(), &pass).expect("the store");
+            let servers = store.load_all_servers().expect("the servers");
+            servers
+                .into_iter()
+                .find(|(_, json)| {
+                    serde_json::from_str::<crate::crdt::server_state::ServerState>(json).is_ok_and(|s| s.name.read() == &name)
+                })
+                .map(|(sid, _)| sid)
+                .expect("no server of that name")
+        });
+        // "" dials the relay this install uses, as the extension does.
+        let summary = match super::fetch_and_decrypt(&dir, "", &sender, None, 18, server.as_deref()) {
+            Ok(json) => format!("ok {json}"),
             Err(e) => format!("failed: {e}"),
         };
         std::fs::write(std::path::Path::new(&dir).join("extension_stand_in.txt"), summary).expect("write the summary");

@@ -3046,36 +3046,14 @@ pub fn start_fetch_node(
         // dials the relay this install saved.
         .unwrap_or_default();
 
-    // Channel wake: load the one server's MLS group so buffered group ciphertext
-    // decrypts. A missing identity degrades to a content-free banner.
+    // Channel wake: a missing identity or a failed restore degrades to a content-free banner.
     let mut mls: Option<crate::crypto::MlsManager> = match server_room {
         Some(ref room) => {
             let store = MessageStore::open(&db_path, &passphrase)?;
-            match store.load_mls_identity() {
-                Ok(Some(_)) => {
-                    // Restore the server-wide group PLUS every restricted-channel subgroup so a
-                    // buffered restricted-channel message decrypts. The fetch node has no live
-                    // ServerState, so read the persisted state JSON to enumerate them.
-                    let mut group_keys: Vec<String> = vec![room.clone()];
-                    if let Ok(Some(state_json)) = store.load_server_state(room) {
-                        if let Ok(state) = serde_json::from_str::<crate::crdt::server_state::ServerState>(&state_json) {
-                            for cid in state.subgroup_channel_ids() {
-                                group_keys.push(crate::crypto::subgroup_id(room, &cid));
-                            }
-                        }
-                    }
-                    let restored = crate::crypto::MlsManager::load_from(&store, &group_keys)
-                        .and_then(|mgr| mgr.ok_or_else(|| "the MLS identity vanished".to_string()));
-                    match restored {
-                        Ok(m) => Some(m),
-                        Err(e) => {
-                            hollow_log!("[HOLLOW-FETCH] MLS restore failed: {e} — content-free fallback");
-                            None
-                        }
-                    }
-                }
-                _ => None,
-            }
+            node::fetch::channel_wake_mls(&store, room, &local_master).unwrap_or_else(|e| {
+                hollow_log!("[HOLLOW-FETCH] MLS restore failed: {e} — content-free fallback");
+                None
+            })
         }
         None => None,
     };

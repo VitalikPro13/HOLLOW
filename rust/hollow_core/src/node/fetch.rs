@@ -970,7 +970,7 @@ pub(crate) fn save_posts_read(
     let groups = read.group_ids();
     drop(read);
     let saved = crate::storage::MessageStore::lease(db_path, db_passphrase)
-        .and_then(|store| MlsManager::load_from(&store, &groups));
+        .and_then(|store| MlsManager::load_groups(&store, &groups));
     let mut saved = match saved {
         Ok(Some(saved)) => saved,
         Ok(None) => return,
@@ -1138,6 +1138,86 @@ fn stored_server_state(
     let store = crate::storage::MessageStore::open(db_path, db_passphrase)?;
     let Some(json) = store.load_server_state(server_id)? else { return Ok(None) };
     serde_json::from_str(&json).map(Some).map_err(|e| format!("stored server state: {e}"))
+}
+
+/// Stored MLS bytes a channel wake loads at most: its server's group, then the groups of
+/// the restricted channels this device may see, smallest first, while they fit. A post in
+/// a channel left out reads as unread (the generic banner). Measured (x2-push), a load
+/// costs 1.7 to 2.4 times its stored bytes in memory, and the iPhone extension dies at ~24 MB.
+#[cfg(target_os = "ios")]
+pub(crate) const WAKE_MLS_BYTES: usize = 4 << 20;
+#[cfg(not(target_os = "ios"))]
+pub(crate) const WAKE_MLS_BYTES: usize = 24 << 20;
+
+/// A server's own group past this many stored bytes is not loaded at all: its posts read
+/// as unread, where loading it would kill the iPhone extension. iOS: about 1.5k members;
+/// measured (x2-push round 3) a group at the cap costs about 12 MB, 18 MB while a late
+/// frame opens one of its past epochs, beside the extension's ~3 MB.
+#[cfg(target_os = "ios")]
+pub(crate) const WAKE_SERVER_MLS_BYTES: usize = 5 << 20;
+#[cfg(not(target_os = "ios"))]
+pub(crate) const WAKE_SERVER_MLS_BYTES: usize = 64 << 20;
+
+/// The MLS state a channel wake reads `server_id`'s posts with, for both push processes
+/// (Android's fetch and the iPhone extension): the server's group and, within the
+/// budget, the own group of each channel the stored state restricts and lets
+/// `local_master` see. A post anywhere else ends in the same nameless banner either way.
+/// Whether a post read here may be shown is judged per post. `None` when this install
+/// holds no MLS identity, or the server's group is too large to load here.
+pub(crate) fn channel_wake_mls(
+    store: &crate::storage::MessageStore,
+    server_id: &str,
+    local_master: &str,
+) -> Result<Option<MlsManager>, String> {
+    let mut seen = Vec::new();
+    // A state that will not read leaves the server's group alone: a restricted channel's
+    // posts are then unread, which still alerts.
+    if let Ok(Some(json)) = store.load_server_state(server_id)
+        && let Ok(state) = serde_json::from_str::<crate::crdt::server_state::ServerState>(&json)
+    {
+        seen = state
+            .subgroup_channel_ids()
+            .iter()
+            .filter(|cid| state.can_see_channel(local_master, cid))
+            .map(|cid| crate::crypto::subgroup_id(server_id, cid))
+            .collect();
+    }
+    let Some(channels) = within_wake_budget(store, server_id, seen, WAKE_SERVER_MLS_BYTES, WAKE_MLS_BYTES) else {
+        hollow_log!("[HOLLOW-FETCH] The server's MLS group is too large for a push fetch, its posts stay unread");
+        return Ok(None);
+    };
+    MlsManager::load_groups(store, &[vec![server_id.to_string()], channels].concat())
+}
+
+/// The channel groups that fit in `budget` stored bytes beside `server_id`'s, smallest
+/// first, never one this device does not hold; none when their sizes will not read.
+/// `None` when the server's own group is past `server_cap`.
+fn within_wake_budget(
+    store: &crate::storage::MessageStore,
+    server_id: &str,
+    channel_groups: Vec<String>,
+    server_cap: usize,
+    budget: usize,
+) -> Option<Vec<String>> {
+    let mut all = channel_groups.clone();
+    all.push(server_id.to_string());
+    let Ok(bytes) = MlsManager::stored_group_bytes(store, &all) else { return Some(Vec::new()) };
+    let mut used = bytes.get(server_id).copied().unwrap_or(0);
+    if used > server_cap {
+        return None;
+    }
+    let mut held: Vec<(usize, String)> =
+        channel_groups.into_iter().filter_map(|g| bytes.get(&g).map(|&n| (n, g))).collect();
+    held.sort();
+    Some(
+        held.into_iter()
+            .take_while(|(n, _)| {
+                used += n;
+                used <= budget
+            })
+            .map(|(_, g)| g)
+            .collect(),
+    )
 }
 
 /// A direct frame in a channel wake that is not a post: the app gets it if it is durable
@@ -4485,6 +4565,406 @@ mod lgpush2_replays {
         let shown = push.wake(&[&post]);
         assert_ne!(shown, Ok(0), "a new post the store failed to take reads as nothing new");
         crate::node::resolver::clear_all();
+    }
+
+    /// x2-push: a push process loads its MLS state from disk, as the app saved it. The
+    /// iPhone extension loaded only the server's group, so every post of a restricted
+    /// channel read as unread there ("more waiting"), even in one this person may see.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn x2push_a_push_process_reads_a_restricted_channel_it_may_see() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        push.restrict();
+        let crypto_store = CryptoStore::open(push.path.clone(), push.pass.clone()).unwrap();
+        let saved = crate::node::crypto_handler::persist_mls_state_awaited(push.mls.as_ref().unwrap(), &crypto_store)
+            .settled(Duration::from_secs(10))
+            .await;
+        assert_eq!(saved, crate::crypto::Saved::Stored);
+        let loaded = |push: &ChannelPush| {
+            let store = crate::storage::MessageStore::open(&push.path, &push.pass).unwrap();
+            channel_wake_mls(&store, &push.sid, &push.me).unwrap().expect("the identity the app saved")
+        };
+
+        // The server's own group still reads.
+        let restricted = push.subgroup.take();
+        push.mls = Some(loaded(&push));
+        let open = push.post_text("x2push-open", "lunch at noon");
+        let shown = push.answer(&[&open]).expect("a post in the server's group read as unread");
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        push.subgroup = restricted;
+
+        push.admins_only_with_grant(crate::node::frame_auth::now_ms() + 3_600_000);
+        push.mls = Some(loaded(&push));
+
+        let post = push.post_text("x2push-restricted", "the plan for friday");
+        let shown = push.answer(&[&post]).expect("a post this phone may see read as unread");
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(!shown[0].unread, "{:?}", shown[0]);
+        assert_eq!(shown[0].channel_id.as_deref(), Some(push.cid.as_str()));
+        assert_eq!(shown[0].text, "the plan for friday");
+        assert!(push.holds("x2push-restricted"));
+
+        // The grant ran out while the phone slept: the group is not loaded, and the post
+        // ends in the generic banner, naming nothing.
+        push.admins_only_with_grant(crate::node::frame_auth::now_ms() - 1_000);
+        push.mls = Some(loaded(&push));
+        assert!(!push.mls.as_ref().unwrap().has_group(&push.group()), "a channel this phone may not see was loaded");
+        let hidden = push.post_text("x2push-lost", "the plan for saturday");
+        assert!(push.answer(&[&hidden]).is_err(), "a post in a channel this phone may not see was read");
+        assert!(!push.holds("x2push-lost"));
+        crate::node::resolver::clear_all();
+    }
+
+    /// x2-push part 2: a channel wake holds no other server's group, and a stored state
+    /// that will not read leaves the server's group alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // the resolver guard is process-global
+    async fn x2push_a_channel_wake_loads_no_other_servers_group() {
+        let _g = crate::node::resolver::test_lock();
+        crate::node::resolver::clear_all();
+        crate::node::blocklist::clear_for_test();
+        let mut push = ChannelPush::new();
+        push.restrict();
+        push.admins_only_with_grant(crate::node::frame_auth::now_ms() + 3_600_000);
+        let other = "0f".repeat(16);
+        push.sender.create_group(&other).unwrap();
+        let crypto_store = CryptoStore::open(push.path.clone(), push.pass.clone()).unwrap();
+        let receiver = push.mls.as_mut().unwrap();
+        let package = crate::node::crypto_handler::mint_key_package(receiver, &crypto_store).unwrap();
+        let welcome = push.sender.add_members_batch(&other, &[(bound(3, 4).1, package)]).unwrap().1;
+        push.sender.merge_pending_commit(&other).unwrap();
+        receiver.join_from_welcome(&other, &welcome).unwrap();
+        let saved = crate::node::crypto_handler::persist_mls_state_awaited(receiver, &crypto_store)
+            .settled(Duration::from_secs(10))
+            .await;
+        assert_eq!(saved, crate::crypto::Saved::Stored);
+        let store = crate::storage::MessageStore::open(&push.path, &push.pass).unwrap();
+
+        let wake = channel_wake_mls(&store, &push.sid, &push.me).unwrap().unwrap();
+        assert!(wake.has_group(&push.sid) && wake.has_group(&push.group()));
+        assert!(!wake.has_group(&other) && !wake.holds_rows_of(&other), "a channel wake loaded another server's group");
+
+        // Its posts still read, and saving the one stored leaves the other server alone.
+        let other_rows = |store: &crate::storage::MessageStore| {
+            let mut rows: Vec<_> = store.load_mls_rows().unwrap().into_iter().map(|(s, k, v)| (s, k, v.to_vec())).collect();
+            rows.retain(|(s, k, _)| s.ends_with(&other) || crate::crypto::mls_storage::live_row_group(k).as_deref() == Some(other.as_bytes()));
+            rows.sort();
+            rows
+        };
+        let before = other_rows(&store);
+        push.mls = Some(wake);
+        let post = push.post_text("x2push-scoped", "only this server");
+        let mut posts = Vec::new();
+        let frame = serde_json::to_string(&HavenMessage::MlsChannelMessage {
+            server_id: push.sid.clone(),
+            body: base64::engine::general_purpose::STANDARD.encode(&post),
+            channel_id: push.subgroup.clone(),
+        })
+        .unwrap();
+        let read = try_process_channel_msg(&frame, &mut push.mls, &mut posts, &push.path, &push.pass, &push.me).expect("read");
+        assert_eq!(read.text, "only this server");
+        save_posts_read(&mut push.mls, &posts, &crypto_store, &push.path, &push.pass);
+        assert!(crypto_store.flushed(Duration::from_secs(10)).await);
+        assert_eq!(other_rows(&store), before, "a channel wake's save touched another server's group");
+        let mut app = MlsManager::load_from(&store, &[push.sid.clone(), push.group(), other.clone()]).unwrap().unwrap();
+        let ct = push.sender.encrypt(&other, b"still here").unwrap();
+        assert!(app.decrypt(&other, &ct).is_ok(), "the other server's group no longer reads");
+
+        // A stored state that will not read: the server's group alone, its posts unread.
+        store.save_server_state(&push.sid, "{").unwrap();
+        let wake = channel_wake_mls(&store, &push.sid, &push.me).unwrap().unwrap();
+        assert!(wake.has_group(&push.sid) && !wake.has_group(&push.group()) && !wake.holds_rows_of(&push.group()));
+        crate::node::resolver::clear_all();
+    }
+
+    /// x2-push F1: the channel groups a wake loads fit a budget beside the server's,
+    /// smallest first; one this device does not hold is never counted.
+    #[test]
+    fn x2push_channel_groups_past_the_budget_are_left_out() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let (path, pass) = (tmp.path().join("budget.db").to_string_lossy().into_owned(), "ab".repeat(32));
+        let store = crate::storage::MessageStore::open(&path, &pass).unwrap();
+        let (mut phone, _) = bound(3, 4);
+        let sid = "ab".repeat(16);
+        let group = |c: &str| crate::crypto::subgroup_id(&sid, c);
+        phone.create_group(&sid).unwrap();
+        for (c, extra) in [("aa", 1u8), ("bb", 3), ("cc", 6)] {
+            phone.create_group(&group(c)).unwrap();
+            for i in 0..extra {
+                let (joiner, dev) = bound(40 + 2 * i, 41 + 2 * i);
+                crate::crypto::mls_manager_test_keys::seat(&mut phone, &group(c), &joiner, &dev);
+            }
+        }
+        store.save_mls_state(&phone.take_whole_save().unwrap()).unwrap();
+        let all = [sid.clone(), group("aa"), group("bb"), group("cc"), group("dd")];
+        let bytes = MlsManager::stored_group_bytes(&store, &all).unwrap();
+        assert!(!bytes.contains_key(&group("dd")), "a group stored nowhere has a size");
+        let stored: usize = store.load_mls_rows().unwrap().iter().map(|(_, k, v)| k.len() + v.len()).sum();
+        assert!(bytes.values().sum::<usize>() <= stored && bytes[&group("aa")] < bytes[&group("bb")] && bytes[&group("bb")] < bytes[&group("cc")]);
+        // Past epochs count too.
+        let past_aa: usize = store
+            .load_mls_rows()
+            .unwrap()
+            .iter()
+            .filter(|(s, _, _)| crate::crypto::mls_storage::parse_past_scope(s).is_some_and(|(g, _)| g == group("aa")))
+            .map(|(_, k, v)| k.len() + v.len())
+            .sum();
+        assert!(past_aa > 0);
+        let live_aa: usize = store
+            .load_mls_rows()
+            .unwrap()
+            .iter()
+            .filter(|(s, k, _)| s.is_empty() && crate::crypto::mls_storage::live_row_group(k).as_deref() == Some(group("aa").as_bytes()))
+            .map(|(_, k, v)| k.len() + v.len())
+            .sum();
+        assert_eq!(bytes[&group("aa")], live_aa + past_aa);
+
+        let asked = vec![group("cc"), group("dd"), group("aa"), group("bb")];
+        let fits = |budget: usize| within_wake_budget(&store, &sid, asked.clone(), usize::MAX, budget).unwrap();
+        let (s, a, b, c) = (bytes[&sid], bytes[&group("aa")], bytes[&group("bb")], bytes[&group("cc")]);
+        assert_eq!(fits(s + a + b + c), vec![group("aa"), group("bb"), group("cc")]);
+        assert_eq!(fits(s + a + b + c - 1), vec![group("aa"), group("bb")]);
+        assert_eq!(fits(s + a), vec![group("aa")]);
+        assert!(fits(s + a - 1).is_empty());
+        assert!(fits(0).is_empty(), "a server's group past the budget left room for its channels");
+        // The server's own group past what this process can hold: nothing loads.
+        assert_eq!(within_wake_budget(&store, &sid, asked.clone(), s, usize::MAX).map(|g| g.len()), Some(3));
+        assert_eq!(within_wake_budget(&store, &sid, asked.clone(), s - 1, usize::MAX), None, "a group too large to hold was loaded");
+    }
+
+    /// Android's fetch loaded the channel groups and the iPhone extension did not: both
+    /// now load them one way.
+    #[test]
+    fn x2push_both_push_processes_load_a_channel_wakes_groups_one_way() {
+        let src = |f: &str| {
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f))
+                .unwrap()
+                .replace("\r\n", "\n")
+        };
+        for (file, entry) in [("src/api/network.rs", "pub fn start_fetch_node("), ("src/push_enrich.rs", "fn fetch_and_decrypt(")] {
+            let code = src(file);
+            let body = code[code.find(entry).unwrap()..].split("\n}\n").next().unwrap();
+            assert!(body.contains("channel_wake_mls("), "{file} loads its own groups");
+            assert!(!body.contains("MlsManager::load_from("), "{file} loads its own groups");
+        }
+        // The reload that saves the posts read takes the same groups alone (part 2).
+        let code = src("src/node/fetch.rs");
+        for entry in ["pub(crate) fn save_posts_read(", "pub(crate) fn channel_wake_mls("] {
+            let body = code[code.find(entry).unwrap()..].split("\n}\n").next().unwrap();
+            assert!(body.contains("MlsManager::load_groups("), "{entry} loads every server's rows");
+            assert!(!body.contains("load_from("), "{entry} loads every server's rows");
+        }
+    }
+}
+
+// x2-push: what a channel wake's MLS load costs in memory
+#[cfg(test)]
+mod x2push_footprint {
+    use super::*;
+    use crate::identity::native_identity::NativeKeypair;
+
+    fn key(domain: u8, index: u32) -> NativeKeypair {
+        let mut secret = [0u8; 32];
+        secret[0] = domain;
+        secret[1..5].copy_from_slice(&index.to_be_bytes());
+        for (i, slot) in secret.iter_mut().enumerate().skip(5) {
+            *slot = (i as u8).wrapping_mul(29).wrapping_add(domain).wrapping_add(index as u8);
+        }
+        NativeKeypair::from_secret_bytes(&secret)
+    }
+
+    fn env(name: &str, default: usize) -> usize {
+        std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+
+    /// This process's memory as iOS counts it against the extension (phys_footprint), now
+    /// and at its highest, in bytes.
+    #[cfg(target_os = "macos")]
+    fn footprint() -> (u64, u64) {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V4, (&mut info as *mut libc::rusage_info_v4).cast()) };
+        assert_eq!(rc, 0);
+        (info.ri_phys_footprint, info.ri_lifetime_max_phys_footprint)
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn footprint() -> (u64, u64) {
+        (0, 0)
+    }
+
+    const PASS: &str = "abababababababababababababababababababababababababababababababab";
+
+    /// A member of server A (the one woken, `HOLLOW_X2_A` members) with `HOLLOW_X2_R`
+    /// restricted channels of `HOLLOW_X2_M` members it may see, and of `HOLLOW_X2_OTHER`
+    /// other servers of `HOLLOW_X2_OTHER_M` members each.
+    fn build(dir: &std::path::Path) {
+        crate::crypto::mls_storage::verify::set(false);
+        let (a, r, m) = (env("HOLLOW_X2_A", 200), env("HOLLOW_X2_R", 40), env("HOLLOW_X2_M", 30));
+        let (others, other_m) = (env("HOLLOW_X2_OTHER", 3), env("HOLLOW_X2_OTHER_M", 1000));
+        let pool_size = [a, m, other_m].into_iter().max().unwrap();
+        let t = std::time::Instant::now();
+        let pool: Vec<(String, Vec<u8>)> = (0..pool_size as u32)
+            .map(|i| {
+                let device = key(2, i);
+                (device.peer_id(), crate::crypto::mls_manager_test_keys::filler_key_package(&device, &key(1, i)))
+            })
+            .collect();
+        println!("[x2foot] {} filler key packages in {:.1}s", pool.len(), t.elapsed().as_secs_f64());
+        let (me_master, me_device) = (key(3, 0), key(4, 0));
+        let mut phone = MlsManager::new(&me_device, &me_master).unwrap();
+        let grow = |phone: &mut MlsManager, group: &str, members: usize| {
+            phone.create_group(group).unwrap();
+            for chunk in pool[..members.saturating_sub(1)].chunks(500) {
+                phone.add_members_batch(group, chunk).unwrap();
+                phone.merge_pending_commit(group).unwrap();
+            }
+        };
+        let sid = "aa".repeat(16);
+        grow(&mut phone, &sid, a);
+        // A frame of the epoch before the last one, so a load can open a past epoch.
+        let late = phone.encrypt(&sid, b"late").unwrap();
+        phone.add_members_batch(&sid, &pool[a - 1..a]).unwrap();
+        phone.merge_pending_commit(&sid).unwrap();
+        std::fs::write(dir.join("late.bin"), late).unwrap();
+        let mut state = crate::crdt::server_state::ServerState::new(sid.clone(), "A".into(), me_master.peer_id());
+        let founder = state.channels.values().next().unwrap().clone();
+        for i in 0..r {
+            let cid = format!("{:08x}-{:08x}", i, i);
+            let mut ch = founder.clone();
+            ch.channel_id = cid.clone();
+            ch.name = format!("staff-{i}");
+            ch.visibility = crate::crdt::server_state::ChannelVisibility::AdminPlus;
+            state.channels.insert(cid.clone(), ch);
+            grow(&mut phone, &crate::crypto::subgroup_id(&sid, &cid), m);
+        }
+        for o in 0..others {
+            grow(&mut phone, &format!("{:032x}", o + 1), other_m);
+        }
+        let db = dir.join("messages.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&db, PASS).unwrap();
+        store.save_server_state(&sid, &serde_json::to_string(&state).unwrap()).unwrap();
+        store.save_mls_state(&phone.take_whole_save().unwrap()).unwrap();
+        println!(
+            "[x2foot] fixture A={a} R={r} M={m} other={others}x{other_m} built in {:.1}s, stored MLS {} KB",
+            t.elapsed().as_secs_f64(),
+            store.mls_row_sizes().unwrap().iter().map(|(_, k, n)| k.len() + n).sum::<usize>() / 1024,
+        );
+    }
+
+    /// One load in this process, as `mode` does it (`HOLLOW_X2_LEAN`: as the extension's
+    /// entry leaves its process).
+    fn measure(dir: &str, mode: &str) {
+        crate::crypto::mls_storage::verify::set(false);
+        if std::env::var("HOLLOW_X2_LEAN").is_ok() {
+            crate::storage::messages::use_lean_page_cache();
+        }
+        let db = std::path::Path::new(dir).join("messages.db").to_string_lossy().into_owned();
+        let store = crate::storage::MessageStore::open(&db, PASS).unwrap();
+        let sid = "aa".repeat(16);
+        let me = key(3, 0).peer_id();
+        let state: crate::crdt::server_state::ServerState =
+            serde_json::from_str(&store.load_server_state(&sid).unwrap().unwrap()).unwrap();
+        let subgroups: Vec<String> =
+            state.subgroup_channel_ids().iter().map(|c| crate::crypto::subgroup_id(&sid, c)).collect();
+        let (before, _) = footprint();
+        let t = std::time::Instant::now();
+        let all: Vec<String> = [vec![sid.clone()], subgroups.clone()].concat();
+        if mode == "rows_sc" {
+            store.conn_execute_for_test("PRAGMA cache_size = -256;");
+        }
+        if mode == "sizes" || mode.starts_with("rows") {
+            let held = if mode == "sizes" {
+                store.mls_row_sizes().unwrap().len()
+            } else {
+                let wanted: std::collections::HashSet<&[u8]> = all.iter().map(|g| g.as_bytes()).collect();
+                let (rows, _) = store
+                    .load_mls_rows_where(|scope, key| {
+                        scope.is_empty()
+                            && crate::crypto::mls_storage::live_row_group(key).is_none_or(|g| wanted.contains(g.as_slice()))
+                    })
+                    .unwrap();
+                rows.iter().map(|(_, k, v)| k.len() + v.len()).sum::<usize>() / 1024
+            };
+            let (after, peak) = footprint();
+            drop(store);
+            let (closed, _) = footprint();
+            println!(
+                "[x2foot] mode={mode} held={held} before_kb={} after_kb={} peak_kb={} store_closed_kb={}",
+                before / 1024,
+                after / 1024,
+                peak / 1024,
+                closed / 1024
+            );
+            return;
+        }
+        let mgr = match mode {
+            // 0.15.2's iPhone extension: the server's group, every live row.
+            "main" => MlsManager::load_from(&store, std::slice::from_ref(&sid)),
+            // Round 1: every restricted channel's group too.
+            "round1" => MlsManager::load_from(&store, &[vec![sid.clone()], subgroups.clone()].concat()),
+            // Every channel group, only their rows: footprint against stored bytes.
+            "scoped_all" => MlsManager::load_groups(&store, &[vec![sid.clone()], subgroups.clone()].concat()),
+            // This change with the iPhone's budgets, wherever it runs.
+            "ios" | "ios_late" => {
+                let channels = within_wake_budget(&store, &sid, subgroups.clone(), 5 << 20, 4 << 20).unwrap();
+                MlsManager::load_groups(&store, &[vec![sid.clone()], channels].concat())
+            }
+            _ => channel_wake_mls(&store, &sid, &me),
+        }
+        .unwrap()
+        .unwrap();
+        let mut mgr = mgr;
+        if mode == "ios_late" {
+            // The phone's own frame: its past epoch unpacks before the read refuses it.
+            let late = std::fs::read(std::path::Path::new(dir).join("late.bin")).unwrap();
+            let read = mgr.decrypt_fresh(&sid, &late).map(|_| ()).map_err(|e| e.to_string());
+            println!("[x2foot] late frame: {read:?}, past epochs {:?}", mgr.past_epochs(&sid));
+        }
+        let secs = t.elapsed().as_secs_f64();
+        let (after, peak) = footprint();
+        let groups = mgr.group_ids();
+        let stored: usize = MlsManager::stored_group_bytes(&store, &groups).unwrap().values().sum();
+        println!(
+            "[x2foot] mode={mode} groups={} stored_groups_kb={} live_store_kb={} before_kb={} after_kb={} peak_kb={} load_s={secs:.2}",
+            groups.len(),
+            stored / 1024,
+            mgr.store_bytes_for_test() / 1024,
+            before / 1024,
+            after / 1024,
+            peak / 1024,
+        );
+    }
+
+    /// Measurement, not a check: builds the fixture, then loads it in a fresh process per
+    /// mode so each reads its own peak. `HOLLOW_X2_FOOT_KEEP=<dir>` keeps the fixture.
+    #[test]
+    #[ignore = "measurement: builds large MLS groups; run with --ignored --nocapture on a Mac"]
+    fn x2push_footprint_probe() {
+        if let (Ok(dir), Ok(mode)) = (std::env::var("HOLLOW_X2_FOOT_DIR"), std::env::var("HOLLOW_X2_FOOT_MODE")) {
+            return measure(&dir, &mode);
+        }
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let dir = std::env::var("HOLLOW_X2_FOOT_KEEP").map(std::path::PathBuf::from).unwrap_or_else(|_| tmp.path().to_path_buf());
+        std::fs::create_dir_all(&dir).unwrap();
+        if !dir.join("messages.db").exists() {
+            build(&dir);
+        }
+        let modes = std::env::var("HOLLOW_X2_MODES").unwrap_or_else(|_| "main,round1,scoped_all,now".into());
+        for mode in modes.split(',') {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "node::fetch::x2push_footprint::x2push_footprint_probe", "--ignored", "--nocapture", "--test-threads=1"])
+                .env("HOLLOW_X2_FOOT_DIR", &dir)
+                .env("HOLLOW_X2_FOOT_MODE", mode)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines().filter_map(|l| l.find("[x2foot]").map(|at| &l[at..])) {
+                println!("{line}");
+            }
+            assert!(out.status.success(), "{mode}: {}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 }
 
