@@ -3857,6 +3857,7 @@ async fn run_event_loop(
                         snap.denied_rooms = denials.rooms();
                         snap.unsent_marks = server_states.keys().filter(|s| crdt_resync.unsent.marked(s)).cloned().collect();
                         snap.channel_catch_ups = channel_asks.catch_ups();
+                        snap.catch_ups_collecting = sync_coordinator.pending.iter().filter(|(_, p)| !p.dispatched && !p.available_peers.is_empty() && !p.channels.is_empty()).map(|(sid, _)| sid.clone()).collect();
                         if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
                             snap.device_links = store.get_all_device_links().unwrap_or_default();
                         }

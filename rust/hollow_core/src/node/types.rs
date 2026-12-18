@@ -1908,6 +1908,9 @@ pub(crate) struct DebugSnapshotReply {
     pub device_links: Vec<(String, String)>,
     /// "server/channel" of every channel catch-up not yet ended (`ChannelAsks`).
     pub channel_catch_ups: Vec<String>,
+    /// Servers whose catch-up still collects peers and will dispatch (`SyncCoordinator`):
+    /// its asks, built then, are not in `channel_catch_ups` yet.
+    pub catch_ups_collecting: Vec<String>,
 }
 
 // -- Wire protocol types (v2: encrypted) --

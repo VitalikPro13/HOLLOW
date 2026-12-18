@@ -55581,8 +55581,8 @@ async fn g13w3_a_silent_channel_holder_hands_the_ask_to_the_next() {
 
     // L's join took the empty channel from its creator: its start is known.
     assert!(
-        wait_until(20, async || l.store().channel_start_confirmed(&server_id, &general)).await,
-        "precondition: L's join-time tail ended: {:?}",
+        t2_start_known(&l, &server_id, &general).await,
+        "precondition: L's join-time tail and catch-ups ended: {:?}",
         l.store().channel_hole(&server_id, &general),
     );
     // O and K hold the history; L, already a member, holds none of it.
@@ -55690,6 +55690,10 @@ async fn g13w3_pages_nobody_asked_for_never_keep_a_channel_ask() {
     expect_mls_leaf(&o, &server_id, &k.device_id, 15).await;
     let has_offtopic = async |n: &TestNode| n.live_server_state(&server_id).await.is_some_and(|s| s.channels.contains_key(&offtopic));
     assert!(wait_until(15, async || has_offtopic(&k).await && has_offtopic(&l).await).await, "the second channel reaches K and L");
+    // A join-time tail or catch-up still out would carry the rows planted below to L.
+    for n in [&k, &l] {
+        assert!(t2_start_known(n, &server_id, &general).await, "precondition: {}'s join-time history of the channel never ended", n.device_id);
+    }
 
     // Only O holds the history; L, already a member, holds none of it.
     let start = super::types::now_ms() - 60_000;
@@ -59180,13 +59184,14 @@ async fn w2c_cleared_history_stays_cleared_and_stays_on_other_members() {
 
 /// Wait (20 s) until `node` knows where `cid` starts: its join's tail ended at the
 /// channel's creator (or two identities), so it holds the channel whole from then on.
-/// `node`'s join took `cid` whole (its start is confirmed) and every catch-up that owed
-/// or opened has ended (S1 after the tail, a welcoming sibling's): rows planted after
-/// this reach it only by a later ask.
+/// `node`'s join took `cid` whole (its start is confirmed) and every catch-up that owed,
+/// opened or still collects peers has ended (S1 after the tail, a welcoming sibling's, a
+/// peer's arrival): rows planted after this reach it only by a later ask.
 async fn t2_start_known(node: &TestNode, sid: &str, cid: &str) -> bool {
     let key = format!("{sid}/{cid}");
     wait_until(20, async || {
-        node.store().channel_start_confirmed(sid, cid) && node.debug_snapshot().await.is_some_and(|s| !s.channel_catch_ups.contains(&key))
+        node.store().channel_start_confirmed(sid, cid)
+            && node.debug_snapshot().await.is_some_and(|s| !s.channel_catch_ups.contains(&key) && !s.catch_ups_collecting.iter().any(|c| c == sid))
     })
     .await
 }
@@ -73976,10 +73981,17 @@ mod e15_sec247 {
     async fn s247_ask_friend(asker: &TestNode, responder: &TestNode, control: &str) {
         s247_ready(asker, &responder.master_id).await;
         s247_ready(responder, &asker.master_id).await;
-        for both in [false, true] {
-            let store = asker.store();
-            let mut book = super::super::dm_change_asks::BookAt(&asker.db_path);
-            let ask = super::super::dm_sync::dm_sync_request(&store, &mut book, &responder.device_id, &responder.master_id, both, std::time::Instant::now()).expect("a routine ask");
+        // Both built before either leaves: an answer landing a change between them leaves
+        // the asker's keys dirty, and the second ask then rightly parks its change part.
+        let asks: Vec<_> = [false, true]
+            .into_iter()
+            .map(|both| {
+                let store = asker.store();
+                let mut book = super::super::dm_change_asks::BookAt(&asker.db_path);
+                super::super::dm_sync::dm_sync_request(&store, &mut book, &responder.device_id, &responder.master_id, both, std::time::Instant::now()).expect("a routine ask")
+            })
+            .collect();
+        for ask in asks {
             assert!(matches!(&ask, super::super::types::HavenMessage::DmSyncRequest { changes: Some(_), .. }), "precondition: the ask carries a change digest");
             send_envelope_as(asker, responder, &carried(ask)).await;
         }
@@ -74257,6 +74269,8 @@ mod e15_t5 {
         for n in [&o, &m, &x] {
             assert!(wait_until(30, async || n.store().channel_held_from(&sid, &cid).is_none()).await, "{} never held the channel whole", n.device_id);
         }
+        // A join-time catch-up of M's still out would carry the rows planted below to it.
+        assert!(t2_start_known(&m, &sid, &cid).await, "precondition: M's join-time catch-ups never ended");
         let now = super::super::types::now_ms();
         let old: Vec<(i64, String)> = (0..n_old).map(|i| (now - 6 * 60_000 + i as i64 * 10, format!("t5o-{i:04}"))).collect();
         let newer: Vec<(i64, String)> = (0..20).map(|i| (now - 60_000 + i as i64 * 10, format!("t5h-{i:04}"))).collect();
