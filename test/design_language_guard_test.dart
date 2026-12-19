@@ -203,11 +203,87 @@ void main() {
         reason: 'Raw-exception toasts went DOWN. Lower '
             '_rawExceptionToastBaseline to ${hits.length} in the same commit.');
   });
+
+  test('a settings description is one short line', () {
+    // Vitalik, Dec 13 + Dec 19: under a setting goes ONE short line (what it
+    // does or costs, and any privacy consequence); the rest goes in `info:`,
+    // behind an "i" (HOLLOW_DESIGN_LANGUAGE.md 4.3). Counts each run of
+    // adjacent string literals after `subtitle:`, so each arm of a ternary or
+    // switch is judged alone.
+    final hits = <String>[];
+    for (final dir in ['lib/src/ui/settings', 'lib/src/ui/server_settings']) {
+      for (final entity in Directory(dir).listSync(recursive: true)) {
+        if (entity is! File || !entity.path.endsWith('.dart')) continue;
+        final path = entity.path.replaceAll(r'\', '/');
+        final source = _blankComments(entity.readAsStringSync());
+        // `subtitle:` arguments, and the named constants some rows pass.
+        final sites = RegExp(r'\bsubtitle:|\bconst\s+k\w*Subtitle\s*=');
+        for (final m in sites.allMatches(source)) {
+          for (final run in _literalRuns(source, m.end)) {
+            if (run.length <= _kSettingsLineMax) continue;
+            final line = '\n'.allMatches(source.substring(0, m.start)).length;
+            hits.add('$path:${line + 1} (${run.length} chars)');
+          }
+        }
+      }
+    }
+    expect(hits, isEmpty,
+        reason: 'A settings subtitle over $_kSettingsLineMax characters. Keep '
+            'one short line (privacy consequences stay in it) and move the '
+            'rest to the row\'s info: (HollowInfoButton):\n  '
+            '${hits.join('\n  ')}');
+  });
 }
 
 /// Toasts that interpolate `$e`, `${e}`, `$err` or `$error`, the day the rule
 /// landed. May fall, never rise.
 const _rawExceptionToastBaseline = 0;
+
+/// The longest settings subtitle: about one line beside the control on the
+/// 720 px desktop column.
+const _kSettingsLineMax = 120;
+
+/// The text of each run of adjacent string literals in the argument that
+/// starts at [start], up to its `,` or closing bracket.
+List<String> _literalRuns(String source, int start) {
+  final literal = RegExp(r"r?'(?:[^'\\\n]|\\.)*'" r'|r?"(?:[^"\\\n]|\\.)*"');
+  final runs = <String>[];
+  var run = StringBuffer();
+  var depth = 0;
+  var i = start;
+  void close() {
+    if (run.isNotEmpty) runs.add(run.toString());
+    run = StringBuffer();
+  }
+
+  while (i < source.length) {
+    final c = source[i];
+    final m = literal.matchAsPrefix(source, i);
+    if (m != null && (c != 'r' || !RegExp(r'\w').hasMatch(source[i - 1]))) {
+      final text = m.group(0)!;
+      final quote = text.startsWith('r') ? 2 : 1;
+      run.write(text.substring(quote, text.length - 1));
+      i = m.end;
+      continue;
+    }
+    if (c.trim().isEmpty) {
+      i++;
+      continue;
+    }
+    close();
+    if ('([{'.contains(c)) {
+      depth++;
+    } else if (')]}'.contains(c)) {
+      if (depth == 0) break;
+      depth--;
+    } else if ((c == ',' || c == ';') && depth == 0) {
+      break;
+    }
+    i++;
+  }
+  close();
+  return runs;
+}
 
 /// The text between the `(` at [open] and its matching `)`.
 String _balancedArgs(String source, int open) {

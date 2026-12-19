@@ -266,17 +266,20 @@ Future<void> showHollowMenu({
   double minWidth = _kMenuMinWidth,
   double maxWidth = _kMenuMaxWidth,
   bool alignEnd = false,
+  double? aboveY,
+  String barrierLabel = 'Dismiss menu',
 }) {
   return showGeneralDialog<void>(
     context: context,
     barrierDismissible: true,
-    barrierLabel: 'Dismiss menu',
+    barrierLabel: barrierLabel,
     barrierColor: Colors.transparent,
     transitionDuration: HollowDurations.fast,
     // Built ONCE in pageBuilder: transitionBuilder reruns every animation
     // frame, and the host owns the drill-in state.
     pageBuilder: (_, _, _) => _HollowMenuHost(
       anchor: anchor,
+      aboveY: aboveY,
       alignEnd: alignEnd,
       entriesBuilder: builder,
       minWidth: minWidth,
@@ -320,6 +323,7 @@ Future<void> showHollowMenu({
 
 class _HollowMenuHost extends StatefulWidget {
   final Offset anchor;
+  final double? aboveY;
   final bool alignEnd;
   final HollowMenuBuilder entriesBuilder;
   final double minWidth;
@@ -327,6 +331,7 @@ class _HollowMenuHost extends StatefulWidget {
 
   const _HollowMenuHost({
     required this.anchor,
+    this.aboveY,
     required this.alignEnd,
     required this.entriesBuilder,
     required this.minWidth,
@@ -401,7 +406,8 @@ class _HollowMenuHostState extends State<_HollowMenuHost> {
     return HollowMenuScope(
       dismiss: _dismiss,
       child: CustomSingleChildLayout(
-        delegate: _MenuLayoutDelegate(widget.anchor, alignEnd: widget.alignEnd),
+        delegate: _MenuLayoutDelegate(widget.anchor,
+            alignEnd: widget.alignEnd, aboveY: widget.aboveY),
         child: ConstrainedBox(
           constraints: BoxConstraints(
             minWidth: widget.minWidth,
@@ -643,9 +649,13 @@ class _MenuRow extends StatelessWidget {
 class _MenuLayoutDelegate extends SingleChildLayoutDelegate {
   final Offset anchor;
   final bool alignEnd;
+
+  /// Where a menu flipped upward ends, when that is not [anchor] (a popover
+  /// under a row flips to above the row, never over it).
+  final double? aboveY;
   static const double _margin = 8;
 
-  const _MenuLayoutDelegate(this.anchor, {this.alignEnd = false});
+  const _MenuLayoutDelegate(this.anchor, {this.alignEnd = false, this.aboveY});
 
   @override
   BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
@@ -665,7 +675,7 @@ class _MenuLayoutDelegate extends SingleChildLayoutDelegate {
     }
     var y = anchor.dy;
     if (y + childSize.height > size.height - _margin) {
-      y = anchor.dy - childSize.height;
+      y = (aboveY ?? anchor.dy) - childSize.height;
     }
     return Offset(
       x.clamp(_margin, (size.width - childSize.width - _margin).clamp(_margin, double.infinity)),
@@ -675,5 +685,7 @@ class _MenuLayoutDelegate extends SingleChildLayoutDelegate {
 
   @override
   bool shouldRelayout(_MenuLayoutDelegate oldDelegate) =>
-      oldDelegate.anchor != anchor || oldDelegate.alignEnd != alignEnd;
+      oldDelegate.anchor != anchor ||
+      oldDelegate.alignEnd != alignEnd ||
+      oldDelegate.aboveY != aboveY;
 }

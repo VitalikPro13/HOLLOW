@@ -86,8 +86,9 @@ class OverlayPrivacySection extends ConsumerWidget {
         SettingsSwitchRow(
           title: 'Let others show me on their stream overlay',
           subtitle: 'Friends and people in a voice room with you can add you '
-              'to the overlay they use in OBS. Turn it off and nobody can. '
-              'Their Hollow apps delete what they held for you.',
+              'to their OBS overlay.',
+          info: 'Turned off, nobody can, and their Hollow apps delete what '
+              'they held for you.',
           value: allow,
           trailingTop: true,
           onChanged: ready
@@ -161,8 +162,8 @@ class _OverlayMyLookSectionState extends ConsumerState<OverlayMyLookSection> {
     });
 
     const title = 'My overlay look';
-    const subtitle = "How you look on anyone's stream overlay. Changes save "
-        'as you make them and reach the people who added you.';
+    const subtitle = "How you look on anyone's stream overlay. Changes reach "
+        'the people who added you.';
     if (value == null) {
       return SettingsSection(
         title: title,

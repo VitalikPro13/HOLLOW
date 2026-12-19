@@ -34,6 +34,7 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/label_visuals.dart';
 import 'package:hollow/src/rust/api/crdt.dart' show LabelFfi;
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
+import 'package:hollow/src/ui/settings/settings_kit.dart';
 
 /// Every design-language primitive in every state, dark beside light, in one
 /// screenshot.
@@ -463,6 +464,29 @@ class _GalleryPane extends StatelessWidget {
                   const HollowToggle(
                       value: true, semanticLabel: 'Disabled', onChanged: null),
                 ],
+              ),
+              const SizedBox(height: HollowSpacing.xl),
+
+              const HollowSectionHeader('Settings row with an "i"'),
+              SettingsSwitchRow(
+                title: 'Direct connections with non-friends',
+                subtitle: "When on, people who aren't your friends can see "
+                    'your IP address.',
+                info: 'That covers server members and people in a meeting.',
+                value: false,
+                onChanged: (_) {},
+              ),
+              SettingsDensity(
+                touch: true,
+                child: SettingsSwitchRow(
+                  title: 'Always relay calls',
+                  subtitle: 'Nobody you talk to sees your IP address, friends '
+                      'included.',
+                  info: 'Calls, video, screen shares and files go through '
+                      'the relay.',
+                  value: true,
+                  onChanged: (_) {},
+                ),
               ),
               const SizedBox(height: HollowSpacing.xl),
 

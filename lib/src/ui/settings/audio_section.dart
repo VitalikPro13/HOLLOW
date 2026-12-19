@@ -44,9 +44,10 @@ class VoiceSwitchPromptRow extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return SettingsSwitchRow(
       title: 'Ask before switching voice rooms',
-      subtitle: 'Asks first when joining another voice room would leave '
-          'people behind in the one you are in, and whenever you move '
-          'between a voice room and a meeting or from one meeting to another.',
+      subtitle: 'Asks first when switching would leave people behind in your '
+          'voice room.',
+      info: 'It also asks whenever you move between a voice room and a '
+          'meeting, or from one meeting to another.',
       value: ref.watch(askBeforeVoiceSwitchProvider).valueOrNull ??
           kAskBeforeVoiceSwitchDefault,
       onChanged: (v) => ref
@@ -92,9 +93,9 @@ class _StartCallsOnSpeakerRowState
     final stored = ref.watch(startCallsOnSpeakerProvider);
     return SettingsSwitchRow(
       title: 'Start calls on the speaker',
-      subtitle: 'When this is off, voice calls start on the earpiece. Video '
-          'calls and voice rooms use the speaker either way, and a connected '
-          'headset comes first.',
+      subtitle: 'Off, voice calls start on the earpiece.',
+      info: 'Video calls and voice rooms use the speaker either way, and a '
+          'connected headset always comes first.',
       value: stored.valueOrNull ?? kStartCallsOnSpeakerDefault,
       onChanged: !stored.hasValue ? null : (v) => ref
           .read(startCallsOnSpeakerProvider.notifier)

@@ -411,6 +411,7 @@ class AlwaysRelayCallsToggle extends ConsumerWidget {
     return SettingsSwitchRow(
       title: 'Always relay calls',
       subtitle: kAlwaysRelaySubtitle,
+      info: kAlwaysRelayInfo,
       value: ref.watch(alwaysRelayCallsProvider),
       onChanged: (val) async {
         final notifier = ref.read(alwaysRelayCallsProvider.notifier);
@@ -453,15 +454,26 @@ Future<void> _offerRestart(
 
 @visibleForTesting
 const kAlwaysRelaySubtitle =
-    "Calls, video, screen shares and files go through the relay, your "
-    "friends' too, so no one you talk to sees your IP address. Quality may "
-    'drop a little. Calls already open keep their route until a restart.';
+    'Nobody you talk to sees your IP address, friends included. Quality may '
+    'drop a little.';
+
+@visibleForTesting
+const kAlwaysRelayInfo =
+    'Calls, video, screen shares and files go through the relay instead of '
+    "straight to the other person. They stay end-to-end encrypted, so the relay "
+    "can't see or hear them. A call already open keeps its route until Hollow "
+    'restarts.';
 
 @visibleForTesting
 const kPeerForwardingSubtitle =
-    "Pass a share you watch on to viewers who can't connect directly. Uses "
-    'some upload. You carry shares for your friends, and for everyone else '
-    'only while direct connections with non-friends are on.';
+    "Passes a share you watch on to viewers who can't reach it directly. Uses "
+    'some upload.';
+
+@visibleForTesting
+const kPeerForwardingInfo =
+    'The share stays end-to-end encrypted as it passes through your computer. '
+    'You carry shares for your friends, and for everyone else only while '
+    'Direct connections with non-friends is on.';
 
 @visibleForTesting
 const kPeerForwardingOffUnderRelay =
@@ -472,13 +484,18 @@ const kDirectWithNonFriendsTitle = 'Direct connections with non-friends';
 
 @visibleForTesting
 const kDirectWithNonFriendsSubtitle =
-    "When this is off, people who aren't your friends, such as server members "
-    "and people in a meeting, reach you through the relay and don't see your "
-    'IP address in calls, video, screen shares or files. Turn this on to '
-    'connect to non-friends directly when you '
-    'can. They can then see your IP address, and if Help carry screen shares '
-    'is on, you carry shares for them too. Calls already open keep their '
-    'route until a restart.';
+    "When on, people who aren't your friends can see your IP address.";
+
+/// The details behind the "i"; a computer also carries shares, so its copy
+/// says what this does to that.
+@visibleForTesting
+String directWithNonFriendsInfo({required bool carriesShares}) =>
+    'That covers server members and people in a meeting. While this is off, '
+    'they reach you through the relay in calls, video, screen shares and '
+    'files. Turned on, you connect to them directly when you can'
+    '${carriesShares ? ', and with Help carry screen shares on you carry '
+        'shares for them too' : ''}. A call already open keeps its route until '
+    'Hollow restarts.';
 
 /// "Direct connections with non-friends" (HOL-SEC-237): off by default, so a
 /// call or data channel with anyone who is not a friend is relay-only.
@@ -490,6 +507,9 @@ class DirectWithNonFriendsToggle extends ConsumerWidget {
     return SettingsSwitchRow(
       title: kDirectWithNonFriendsTitle,
       subtitle: kDirectWithNonFriendsSubtitle,
+      info: directWithNonFriendsInfo(
+          carriesShares:
+              Platform.isWindows || Platform.isLinux || Platform.isMacOS),
       value: ref.watch(directWithNonFriendsProvider),
       onChanged: (val) async {
         final notifier = ref.read(directWithNonFriendsProvider.notifier);
@@ -525,6 +545,8 @@ class PeerForwardingToggle extends ConsumerWidget {
     return SettingsSwitchRow(
       title: 'Help carry screen shares',
       subtitle: relayed ? kPeerForwardingOffUnderRelay : kPeerForwardingSubtitle,
+      // Forced off: the details would describe carrying that is not happening.
+      info: relayed ? null : kPeerForwardingInfo,
       value: !relayed && ref.watch(peerForwardingProvider),
       onChanged: relayed ? null : (val) async {
         try {
@@ -928,8 +950,10 @@ class _SecurityAppLockSectionState
         else if (!_hasPassword)
           SettingsRow(
             title: 'Password',
-            subtitle: 'Locks Hollow and encrypts your identity file. Without '
-                'one, anyone using this computer can copy your identity.',
+            subtitle: 'Encrypts your identity file. Without one, anyone on '
+                'this computer can copy it.',
+            info: 'Hollow asks for the password whenever it locks. Your files '
+                'on disk are protected with the same key as your messages.',
             trailing: HollowButton.filled(
               compact: true,
               onPressed: _enablePassword,
@@ -944,17 +968,17 @@ class _SecurityAppLockSectionState
             (_hasOsKeychain || _keychainEligible))
           SettingsSwitchRow(
             title: 'Lock to this computer',
-            subtitle: 'Encrypts your identity file with a key '
-                '${keychainStoreName()} keeps for your account, so a copy '
-                "won't open anywhere else",
+            subtitle:
+                "A copy of your identity file won't open on another computer.",
+            info: 'Hollow encrypts the file with a key ${keychainStoreName()} '
+                'keeps for your account.',
             value: _hasOsKeychain,
             onChanged: _toggleKeychainLock,
           ),
         const DuressCodeCard(wideScopes: true),
         const SettingsNote(
           'Forgot the password? Your recovery phrase brings your identity '
-          'back. Your files on disk are protected with the same key as your '
-          'messages.',
+          'back.',
         ),
       ],
     );
@@ -1011,10 +1035,11 @@ class _SecurityAppLockSectionState
         SettingsSwitchRow(
           title: 'Ask before Hollow starts',
           subtitle: _askForced
-              ? "Always on, since this profile isn't in Hollow's usual "
-                  'folder. Hollow stays offline until you type the '
-                  '$_secretWord'
+              ? "Always on for a profile outside Hollow's usual folder."
               : 'Hollow stays offline until you type the $_secretWord',
+          info: _askForced
+              ? 'Hollow stays offline until you type the $_secretWord.'
+              : null,
           value: _askBeforeStart,
           onChanged: _askForced ? null : _toggleRequireOnLaunch,
         ),
@@ -1046,8 +1071,11 @@ class BackupWaitToggle extends ConsumerWidget {
     if (status == null || !status.member) return const SizedBox.shrink();
     return SettingsSwitchRow(
       title: 'Let restored backups join on their own',
-      subtitle: 'A device restored from a backup joins after seven days if none '
-          'of your devices refuses it. Changing this needs your recovery phrase.',
+      subtitle: 'A restored backup joins after seven days if none of your '
+          'devices refuses it.',
+      info: 'Off, a restored backup needs your approval from another device, '
+          'or your recovery phrase. Changing this setting needs your recovery '
+          'phrase.',
       value: status.backupWait,
       onChanged: (allowed) => _change(context, ref, allowed),
     );
@@ -1125,8 +1153,8 @@ class SecurityRecoverySection extends ConsumerWidget {
         if (upgradePending)
           SettingsRow(
             title: 'Confirm your recovery phrase',
-            subtitle: 'Hollow still keeps the copy it stored before. Confirm '
-                'it once and that copy is erased.',
+            subtitle: 'Hollow still keeps an older copy. Confirm the phrase '
+                'once to erase it.',
             trailing: HollowButton.outline(
               compact: true,
               onPressed: () => _confirmStored(context, ref),

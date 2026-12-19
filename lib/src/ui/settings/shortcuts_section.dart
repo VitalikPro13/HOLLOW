@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
+import 'package:hollow/src/core/providers/hotkey_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/services/hotkeys/hotkey_binding.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -159,9 +160,15 @@ class _ShortcutsSettingsViewState extends ConsumerState<ShortcutsSettingsView> {
                 label: 'Deafen',
                 provider: deafenKeybindProvider,
                 fallback: 'ctrl+shift+d'),
-            const SettingsNote(
-              'In a call these work system-wide on Windows and Linux (X11). '
-              'On macOS and Wayland, only while Hollow is focused.',
+            // The live backend decides, not a guess from the session type:
+            // a Wayland desktop with the GlobalShortcuts portal is system-wide.
+            ValueListenableBuilder<bool>(
+              valueListenable: ref.watch(hotkeyControllerProvider).systemWide,
+              builder: (_, systemWide, _) => SettingsNote(
+                systemWide
+                    ? 'In a call these work system-wide.'
+                    : 'In a call these work only while Hollow is focused.',
+              ),
             ),
           ],
         ),

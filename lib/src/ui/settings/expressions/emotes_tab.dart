@@ -152,9 +152,8 @@ class _PersonalEmotesTabState extends ConsumerState<PersonalEmotesTab> {
               ),
             ),
           ),
-        const SettingsNote('Your emotes work in every chat and reach your other '
-            'devices. A new name changes what you type. Messages you already '
-            'sent keep the old one.'),
+        const SettingsNote('Renaming changes what you type. Messages you '
+            'already sent keep the old name.'),
       ],
     );
     if (me == null || me.isEmpty) return section;

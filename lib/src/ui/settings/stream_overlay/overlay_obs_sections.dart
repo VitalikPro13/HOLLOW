@@ -134,8 +134,9 @@ class _OverlayObsSectionState extends ConsumerState<OverlayObsSection> {
           ),
           SettingsRow(
             title: 'Reset link',
-            subtitle: 'Makes new links and stops the old ones. Do this if you '
-                'shared an OBS scene collection, because it holds the link.',
+            subtitle: 'Makes new links and stops the old ones.',
+            info: 'Do this if you shared an OBS scene collection, since it '
+                'holds the link.',
             trailing: HollowButton.outline(
               compact: true,
               danger: true,
@@ -413,9 +414,12 @@ class _OverlayListenSectionState extends ConsumerState<OverlayListenSection> {
               : mic.paused
                   ? 'Paused while a call or the mic test uses the mic. It '
                       'starts again afterwards.'
-                  : "Lets your overlay react to your voice when you're not in "
-                      'a call. A call takes the mic over while it runs. It '
-                      'turns off when Hollow restarts.',
+                  : "Your overlay reacts to your voice when you're not in a "
+                      'call.',
+          info: running && !mic.paused
+              ? 'A call takes the mic over while it runs. It turns off when '
+                  'Hollow restarts.'
+              : null,
           value: mic.on,
           onChanged: _busy || (!running && !mic.on) ? null : _toggle,
         ),
@@ -504,8 +508,8 @@ class OverlayCssSection extends StatelessWidget {
     final hollow = HollowTheme.of(context);
     return SettingsSection(
       title: 'Customise with CSS in OBS',
-      subtitle: 'Each browser source in OBS has a Custom CSS box that can '
-          'restyle the overlay. These names stay the same between updates.',
+      subtitle: 'Names for the Custom CSS box of an OBS browser source. They '
+          "don't change between updates.",
       children: [
         for (final (hook, what) in _hooks)
           Padding(

@@ -497,9 +497,10 @@ class OfflineDeliverySection extends ConsumerWidget {
         SettingsSwitchRow(
           title: 'Hold my messages',
           subtitle: "Messages and files sent to you while you're offline wait "
-              "on the relay, encrypted, and arrive when you're back, even if "
-              "the sender has gone offline. The relay can't read them, and "
-              "senders don't need this on.",
+              'on the relay, encrypted.',
+          info: "They arrive when you're back, even if the sender has gone "
+              "offline. The relay can't read them, and senders don't need this "
+              'on.',
           value: enabled,
           onChanged: (v) => _saveSetting(
               context, ref.read(offlineInboxProvider.notifier).setEnabled(v)),
@@ -558,8 +559,8 @@ class GifAutoplayRow extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return SettingsSwitchRow(
       title: 'Play GIFs automatically',
-      subtitle: 'Animates every GIF in the picker. Off loads still frames '
-          'and uses less data; hovering a GIF still plays it on desktop.',
+      subtitle: 'Animates GIFs in the picker. Off shows still frames and uses '
+          'less data.',
       value: ref.watch(gifAutoplayProvider),
       onChanged: (v) => _saveSetting(
           context, ref.read(gifAutoplayProvider.notifier).setEnabled(v)),
@@ -591,8 +592,8 @@ class _ShowLinkPreviewsRowState extends ConsumerState<ShowLinkPreviewsRow> {
   Widget build(BuildContext context) {
     return SettingsSwitchRow(
       title: 'Show link previews',
-      subtitle: 'Shows a card with the title and image under a link in chat. '
-          'Off leaves just the link, which still opens. Nothing is deleted, '
+      subtitle: 'Shows a card with the title and image under links in chat.',
+      info: 'Off leaves just the link, which still opens. Nothing is deleted, '
           'so the cards come back when you turn this on again. Hollow '
           'invites and other Hollow links keep their card.',
       value: ref.watch(showLinkPreviewsProvider),
@@ -626,9 +627,10 @@ class _LinkPreviewsRowState extends ConsumerState<LinkPreviewsRow> {
   Widget build(BuildContext context) {
     return SettingsSwitchRow(
       title: 'Previews for links I send',
-      subtitle: 'Your device fetches the title and image and sends them with '
-          'the message, so the people who get it never open the link. Off: '
-          'your device never touches a link you paste.',
+      subtitle: 'Your device opens the link to make the card, so that site '
+          'sees your IP address.',
+      info: 'The card goes with your message, so the people who get it never '
+          'open the link. Off, your device never touches a link you paste.',
       value: ref.watch(linkPreviewsEnabledProvider),
       // Swallow taps mid-save rather than disabling the row: the write is a
       // single settings key and finishes in a frame or two.
@@ -706,6 +708,7 @@ class GifsAndPreviewsSection extends StatelessWidget {
 class _FieldRow extends StatelessWidget {
   final String title;
   final String? subtitle;
+  final String? info;
   final Widget field;
   final List<Widget> actions;
 
@@ -715,6 +718,7 @@ class _FieldRow extends StatelessWidget {
   const _FieldRow({
     required this.title,
     this.subtitle,
+    this.info,
     required this.field,
     required this.actions,
     this.secondary,
@@ -744,6 +748,7 @@ class _FieldRow extends StatelessWidget {
     return SettingsRow(
       title: title,
       subtitle: subtitle,
+      info: info,
       wideTrailing: true,
       trailing: SettingsDensity.touchOf(context)
           ? controls
@@ -858,10 +863,10 @@ class _KlipyKeyRowsState extends ConsumerState<KlipyKeyRows> {
       children: [
         _FieldRow(
           title: 'Your own KLIPY key',
-          subtitle: "Optional. Your key talks to KLIPY directly instead of "
-              "Hollow's no-log proxy, with your own rate limit, but KLIPY then "
-              'sees your IP address and every search. Keys at '
-              'klipy.com/developers.',
+          subtitle: 'Optional. With your own key, KLIPY sees your IP address '
+              'and every search.',
+          info: "Your key talks to KLIPY directly instead of Hollow's no-log "
+              'proxy, with your own rate limit. Keys at klipy.com/developers.',
           field: HollowTextField(
             controller: _keyController,
             hintText: 'Paste your KLIPY API key',
@@ -1069,9 +1074,10 @@ class _SocialPreviewProxyRowState extends ConsumerState<SocialPreviewProxyRow> {
     final proxy = ref.watch(embedProxyUrlProvider);
     return _FieldRow(
       title: 'Social preview proxy',
-      subtitle: 'Optional, empty is normal. X and TikTok cards go through a '
-          'public read-only service; point this at your own to put a hop in '
-          'between.',
+      subtitle: 'Optional. X and TikTok cards come from a public service, '
+          'which sees your IP address.',
+      info: 'Leave it empty unless you run your own copy. Pointing this at it '
+          'puts a hop between you and the public service.',
       field: HollowTextField(
         controller: _controller,
         hintText: 'https://embed.example.com',

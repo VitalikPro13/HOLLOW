@@ -9,6 +9,7 @@ import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_chip.dart';
 import 'package:hollow/src/ui/components/hollow_divider.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
+import 'package:hollow/src/ui/components/hollow_info_button.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_section_header.dart';
 import 'package:hollow/src/ui/components/hollow_slider.dart';
@@ -236,7 +237,8 @@ class SettingsSection extends StatelessWidget {
 
 /// The one settings row: [title], an optional line of [subtitle], and the
 /// [trailing] control. [leading] is for a thing the row IS about (an avatar, a
-/// server), never a decorative icon.
+/// server), never a decorative icon. [subtitle] is ONE short line; what does
+/// not fit goes in [info], behind an "i".
 class SettingsRow extends StatelessWidget {
   final String title;
   final String? subtitle;
@@ -282,9 +284,15 @@ class SettingsRow extends StatelessWidget {
   /// title's line too.
   final bool trailingTop;
 
+  /// Details behind an "i": after the name on a computer, before the control
+  /// on a phone (where its 48 px target fits the row). Privacy consequences
+  /// stay in [subtitle], never only here.
+  final String? info;
+
   const SettingsRow({
     super.key,
     required this.title,
+    this.info,
     this.subtitle,
     this.subtitleWidget,
     this.leading,
@@ -322,21 +330,44 @@ class SettingsRow extends StatelessWidget {
                 style: HollowTypography.bodySmall
                     .copyWith(color: hollow.textSecondary),
               ));
+    final info = this.info;
+    final mark = info == null
+        ? null
+        : HollowInfoButton(
+            setting: title,
+            details: info,
+            touch: touch,
+            alignEnd: touch,
+          );
+    // On a computer the "i" follows the name, wrapping with its last word.
+    final inlineMark = touch ? null : mark;
+    Widget plainTitle() => inlineMark == null
+        ? Text(title, style: titleStyle)
+        : HollowTitleWithInfo(
+            title: title, style: titleStyle, mark: inlineMark);
+    Widget withMark(Widget t) => inlineMark == null
+        ? t
+        : Wrap(
+            spacing: HollowSpacing.xs,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [t, inlineMark],
+          );
     final text = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
         if (titleWidget != null)
-          DefaultTextStyle.merge(style: titleStyle, child: titleWidget!)
+          withMark(
+              DefaultTextStyle.merge(style: titleStyle, child: titleWidget!))
         else if (peerIdTitle)
-          PeerIdText(title, style: titleStyle)
+          withMark(PeerIdText(title, style: titleStyle))
         else if (titleTrailing == null)
-          Text(title, style: titleStyle)
+          plainTitle()
         else
           Wrap(
             spacing: HollowSpacing.sm,
             crossAxisAlignment: WrapCrossAlignment.center,
-            children: [Text(title, style: titleStyle), titleTrailing!],
+            children: [plainTitle(), titleTrailing!],
           ),
         if (sub != null) ...[
           const SizedBox(height: HollowSpacing.xxs),
@@ -348,7 +379,35 @@ class SettingsRow extends StatelessWidget {
         ],
       ],
     );
-    final stacked = touch && wideTrailing && trailing != null;
+    final row = _layout(
+      touch: touch,
+      text: text,
+      // On a phone the "i" sits just before the control.
+      touchMark: touch ? mark : null,
+    );
+    return info == null ? row : HollowInfoAnchor(child: row);
+  }
+
+  Widget _layout({
+    required bool touch,
+    required Widget text,
+    required Widget? touchMark,
+  }) {
+    var trailing = this.trailing;
+    final stackedBelow = touch && wideTrailing && trailing != null;
+    if (touchMark != null) {
+      if (stackedBelow) {
+        text = Row(children: [Expanded(child: text), touchMark]);
+      } else {
+        trailing = trailing == null
+            ? touchMark
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [touchMark, trailing],
+              );
+      }
+    }
+    final stacked = stackedBelow;
     return ConstrainedBox(
       constraints: BoxConstraints(minHeight: touch ? 56 : 48),
       child: Padding(
@@ -388,7 +447,7 @@ class SettingsRow extends StatelessWidget {
                               Flexible(child: text),
                             ],
                           ),
-                    trail: trailing!,
+                    trail: trailing,
                   )
                 : Row(
                 crossAxisAlignment: trailingTop
@@ -402,7 +461,7 @@ class SettingsRow extends StatelessWidget {
                   Expanded(child: text),
                   if (trailing != null) ...[
                     const SizedBox(width: HollowSpacing.lg),
-                    trailing!,
+                    trailing,
                   ],
                 ],
               ),
@@ -426,9 +485,13 @@ class SettingsSwitchRow extends StatelessWidget {
   /// As on [SettingsRow].
   final bool trailingTop;
 
+  /// As on [SettingsRow].
+  final String? info;
+
   const SettingsSwitchRow({
     super.key,
     required this.title,
+    this.info,
     this.subtitle,
     required this.value,
     required this.onChanged,
@@ -440,6 +503,7 @@ class SettingsSwitchRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return SettingsRow(
       title: title,
+      info: info,
       subtitle: subtitle,
       enabled: onChanged != null,
       titleTrailing: titleTrailing,
@@ -466,9 +530,13 @@ class SettingsChoiceRow<T> extends StatelessWidget {
   /// Beside the title, as on [SettingsRow].
   final Widget? titleTrailing;
 
+  /// As on [SettingsRow].
+  final String? info;
+
   const SettingsChoiceRow({
     super.key,
     required this.title,
+    this.info,
     this.subtitle,
     required this.value,
     required this.options,
@@ -480,6 +548,7 @@ class SettingsChoiceRow<T> extends StatelessWidget {
   Widget build(BuildContext context) {
     return SettingsRow(
       title: title,
+      info: info,
       subtitle: subtitle,
       wideTrailing: true,
       enabled: onChanged != null,
@@ -524,9 +593,13 @@ class SettingsSliderRow extends StatelessWidget {
   /// A live level drawn as the track ([HollowSlider.meter]).
   final ValueListenable<double>? meter;
 
+  /// As on [SettingsRow].
+  final String? info;
+
   const SettingsSliderRow({
     super.key,
     required this.title,
+    this.info,
     this.subtitle,
     required this.value,
     required this.min,
@@ -569,6 +642,7 @@ class SettingsSliderRow extends StatelessWidget {
     );
     return SettingsRow(
       title: title,
+      info: info,
       subtitle: subtitle,
       enabled: onChanged != null,
       wideTrailing: true,

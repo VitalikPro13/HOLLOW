@@ -57,6 +57,11 @@ class HotkeyController {
   HotkeyBackend? _poller;
   final InAppKeyBackend _inApp = InAppKeyBackend();
 
+  /// Whether call keys reach Hollow while another app is in front: a
+  /// system-wide backend is up. The Wayland portal answers late, so this can
+  /// turn true after init.
+  final ValueNotifier<bool> systemWide = ValueNotifier<bool>(false);
+
   Timer? _pttReleaseTimer;
   bool _running = false;
   bool _suspended = false;
@@ -84,6 +89,7 @@ class HotkeyController {
             return;
           }
           _poller = backend;
+          systemWide.value = backend.isSystemWide;
           _log('[HOLLOW-HOTKEY] Wayland GlobalShortcuts portal backend up');
           _reevaluate();
         }).catchError((Object e) {
@@ -91,6 +97,8 @@ class HotkeyController {
         });
       }
     }
+
+    systemWide.value = _poller?.isSystemWide ?? false;
 
     _ref.listen(voiceChannelProvider.select((s) => s.isInVoiceChannel),
         (_, _) => _reevaluate());
@@ -292,6 +300,7 @@ class HotkeyController {
   void dispose() {
     _disposed = true;
     _stopBackends();
+    systemWide.dispose();
     final poller = _poller;
     if (poller is WaylandPortalBackend) {
       // The portal session is kept across calls; only a teardown closes it.

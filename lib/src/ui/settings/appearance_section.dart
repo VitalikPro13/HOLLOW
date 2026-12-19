@@ -140,8 +140,8 @@ class SidebarItemsSection extends ConsumerWidget {
         shopAvailable: ref.watch(shopAvailableProvider));
     return SettingsSection(
       title: 'Places',
-      subtitle: 'Choose which places show beside your servers. Home always '
-          'shows, and a hidden place still opens from the Home menu.',
+      subtitle: 'Home always shows. A hidden place still opens from the Home '
+          'menu.',
       children: [
         for (final item in items)
           SettingsSwitchRow(

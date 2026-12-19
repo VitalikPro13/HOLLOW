@@ -439,7 +439,9 @@ void main() {
       await pumpSection(tester);
       expect(coldStart().value, isTrue);
       expect(coldStart().onChanged, isNull);
-      expect(coldStart().subtitle, contains("isn't in Hollow's usual folder"));
+      expect(coldStart().subtitle, contains("outside Hollow's usual folder"));
+      expect(coldStart().info, contains('stays offline'),
+          reason: 'what the forced prompt means sits behind its "i"');
 
       // A 0.12.1 profile here still has its password key cached in the keychain
       // (flags 0x03): the switch shows the silent start and can turn the prompt

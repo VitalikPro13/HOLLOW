@@ -281,6 +281,15 @@ explanation of what each row means or how it is measured, no parenthetical notes
 sentence; meaning comes from the row's label and the badge colour. Never a dash as the separator
 in copy. If something truly needs explaining, it belongs in Help, not in a hover.
 
+**A setting shows ONE short line; the rest goes behind its "i"** (Vitalik, Dec 13 and Dec 19).
+The line says what the setting does or costs and carries EVERY privacy consequence ("can see
+your IP address"); anything longer is the row's `info:`, drawn as `HollowInfoButton`. On a
+computer the "i" follows the name (28 px, `HollowTitleWithInfo` keeps the name a plain `Text`)
+and a click opens a popover under the whole row; on a phone it sits just before the control
+(48 px target) and a tap opens a bottom sheet titled with the setting. Never a tooltip, never a
+long press; only rows that need it; a destructive action's cost stays visible. A settings
+subtitle over 120 characters fails `design_language_guard_test`.
+
 Already-settled surfaces: `showHollowMenu` via
 `ContextMenuTarget`, `HollowToast`, `HollowScrollBehavior`.
 
@@ -377,7 +386,8 @@ never the padding numbers in code** (he once measured 10 vs 20 px himself).
 - **Controls:** a show/hide toggle keeps one position in both states; a control that opens a panel
   closes it when pressed again; a card or popup has one primary plus an icon strip, never a stack
   of full-width buttons; a section's Save sits below every field it saves.
-- **Settings:** a hairline between big sections; a choice row says what the chosen option means; a
+- **Settings:** ONE short line under each setting, privacy consequences in it, the rest behind
+  its "i"; a hairline between big sections; a choice row says what the chosen option means; a
   group that matters is its own section, not a tiny dense sub-header. A setting saves the moment it
   changes (a slider on release, debounced): no Save/Undo pair on a Settings page, since no other
   page has one; an editor dialog closes with a single "Done" (plus "Reset all" if it overrides).

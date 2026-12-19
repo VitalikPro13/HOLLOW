@@ -136,7 +136,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   AsyncNotifier-in-build, #58): Dock (default, `bottom_bar.dart`) / Classic (4-panel,
   never inherits Dock surfaces). Centre tabs = ONE via `setShellTab()` (CI-guarded);
   Settings = `openSettings()`, pages ONLY via `settings_kit.dart`; server settings ONLY
-  via `openServerSettings(read, id)`, never the bare flag.
+  via `openServerSettings(read, id)`, never the bare flag. A setting shows ONE short line
+  (privacy consequences always in it); longer details go in the row's `info:` (the "i",
+  `HollowInfoButton`), never a tooltip or a long press (guard: subtitles <= 120 chars;
+  wiki `ui_user_settings` "The kit").
   `feedback_shell_centre_tabs_exclusive`, `feedback_settings_sections_dividers_explanations`.
 - The optional places beside the servers (Archive, Conferences, Shop) come
   from ONE list, `sidebarItemsShown(hiddenSidebarItemsProvider, shopAvailable:, open:)`, in both the

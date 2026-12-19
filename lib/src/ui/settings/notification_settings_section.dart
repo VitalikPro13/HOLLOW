@@ -350,10 +350,16 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
         return SettingsSection(
           title: 'Push delivery',
           subtitle: 'Wakes this phone for messages while Hollow is closed. '
-              'Messages stay encrypted either way.',
+              'Messages stay encrypted.',
           children: [
             SettingsRow(
               title: 'Wake-up service',
+              info: _busy == null &&
+                      status.phase == UnifiedPushPhase.off &&
+                      _distributors.isEmpty
+                  ? 'To use another service, install a UnifiedPush app such '
+                      'as ntfy, then pick it here.'
+                  : null,
               subtitleWidget: Text(
                 _busy != null
                     ? 'Switching…'
@@ -385,9 +391,8 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
             ),
             SettingsSwitchRow(
               title: 'Fall back to Google',
-              subtitle: 'If the service you picked stops working, Google '
-                  'wakes the phone instead, so notifications keep coming but '
-                  'Google sees when they arrive.',
+              subtitle: 'If your service stops working, Google wakes the '
+                  'phone and sees when messages arrive.',
               value: fallback,
               onChanged: _setFallback,
             ),
@@ -402,8 +407,7 @@ class _PushDeliverySectionState extends ConsumerState<_PushDeliverySection> {
     final name = distributorLabel(status.distributor ?? '');
     return switch (status.phase) {
       UnifiedPushPhase.off => noneInstalled
-          ? 'Wake-ups come through Google. To use another service, install '
-              'a UnifiedPush app such as ntfy, then pick it here.'
+          ? 'Wake-ups come through Google, which sees when messages arrive.'
           : 'Wake-ups come through Google.',
       UnifiedPushPhase.registering => 'Connecting to $name…',
       UnifiedPushPhase.active => 'Wake-ups come through $name.',

@@ -53,13 +53,24 @@ One row for every page, desktop and phone:
   ones keep xl.
 - `SettingsSection(title, subtitle, action, children)`, `SettingsRow(title, subtitle |
   subtitleWidget, leading, trailing, wideTrailing, stackWhenNarrow, stackLeadShare,
-  trailingTop, enabled, titleTrailing, titleWidget, monoTitle)`,
+  trailingTop, enabled, titleTrailing, titleWidget, monoTitle, info)`,
   `SettingsSwitchRow`, `SettingsChoiceRow<T>` (chips; its subtitle describes the SELECTED
   option), `SettingsSliderRow` (slider 200 + mono readout), `SettingsExpandRow` (reveals a
   list), `SettingsAdvanced` (the one fold per page, open when something inside is
   non-default), `SettingsNote`.
 - `SettingsDensity(touch: true)`: rows 56, wide controls stack under the title, the page
   title hides (the phone's route bar names the page).
+- ONE short line under a setting (Vitalik, Dec 13; built Dec 19): what it does or costs, and
+  EVERY privacy consequence ("can see your IP address"); the rest is `info:`, a
+  `HollowInfoButton` ("i"). On a computer it follows the name (`HollowTitleWithInfo`: the name
+  stays one plain `Text`, the "i" after its last word, 28 px) and a click opens a popover
+  (`showHollowMenu` surface, 320 px, no title) UNDER the whole row (`HollowInfoAnchor`), so the
+  visible line stays readable; on a phone it sits just before the control (48 px target, no
+  row growth) and a tap opens a bottom sheet titled with the setting. Never a tooltip, never a
+  long press. A subtitle over 120 characters fails `design_language_guard_test` ("a settings
+  description is one short line"); a destructive row's cost stays visible. Copy audit:
+  the y1-infomock AUDIT (23 rows behind an "i"). Search keywords carry the words that moved
+  (`settings_catalog.dart`, `settings_search_info_words_test`).
 - No cards and no row icons. `leading` only for the thing the row IS (avatar, server,
   device tile). `SettingsCard` survives for Server settings until its own pass.
 
