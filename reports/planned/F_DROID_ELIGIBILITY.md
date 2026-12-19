@@ -109,7 +109,7 @@ Also checked: every `Cargo.toml`, `pubspec.yaml` and `package.json` has a lock f
 
 ### 2.7 Build plumbing that has to exist (not policy, but the build fails without it)
 
-- **Pin Flutter in the repo.** Add `.flutter-version` (or `.fvmrc`) containing `3.47.9`. FluffyChat's recipe reads `.fvmrc` and checks out that tag in the `flutter` srclib. Today the version lives only in `release-apple.yml`.
+- **Pin Flutter in the repo.** Add `.flutter-version` (or `.fvmrc`) containing `3.50.3`. FluffyChat's recipe reads `.fvmrc` and checks out that tag in the `flutter` srclib. Today the version lives only in `release-apple.yml`.
 - **Pin Rust.** Our cargokit already honours `HOLLOW_RUST_TOOLCHAIN` (`builder.dart`). Put `1.99.1` in a repo file (for example `rust/rust-version`) that the recipe exports. The third-party cargokit copies in `super_native_extensions` and `irondash_engine_context` use `'stable'`. FluffyChat seds the same string in `flutter_vodozemac`, and we should do the same for these two.
 - **Stop cargokit from downloading prebuilt `.so` files.** `super_native_extensions` 0.9.1 and `irondash_engine_context` 0.5.5 ship `precompiled_binaries` (GitHub release URLs plus a signing key). Cargokit uses them whenever `rustup` is missing (`defaultUsePrecompiledBinaries() => Rustup.executablePath() == null`). Install rustup in the recipe and write `cargokit_options.yaml` with `use_precompiled_binaries: false` at the repo root, so a missing toolchain fails loudly instead of fetching binaries.
 - **Per-ABI version codes.** F-Droid wants one build block per ABI, each with its own versionCode, the ABI digit lowest, ordered armeabi-v7a < arm64-v8a < x86 < x86_64 (Quick Start Guide). Flutter's `--split-per-abi` default (ABI×1000 + code) does not fit that rule. Copy Obtainium's `versionCodeOverride = versionCode * 10 + abi` in `android/app/build.gradle.kts`, active only under `hollow.fdroid`.
@@ -251,7 +251,7 @@ Builds:
       - export PUB_CACHE=$(pwd)/.pub-cache
       - $$flutter$$/bin/flutter build apk --release --split-per-abi --target-platform android-arm
         --dart-define=HOLLOW_FDROID=true -Phollow.fdroid=true
-    ndk: r28c                     # = 28.2.13676358, what Flutter 3.47 asks for
+    ndk: r28c                     # = 28.2.13676358, what Flutter 3.50 asks for
 
   # Same block twice more:
   #   versionCode 652, output app-arm64-v8a-release.apk, target aarch64-linux-android,

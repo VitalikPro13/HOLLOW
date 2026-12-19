@@ -89,3 +89,7 @@ If %ERRORLEVEL% equ 253 (
     "%DART%" compile kernel bin/build_tool_runner.dart
     "%DART%" "%PRECOMPILED%" %*
 )
+
+REM Run through CreateProcess (Gradle's exec, cmd /c), a batch file that ends on the IF above
+REM exits 0 whatever the build tool returned, and Gradle packages the stale library.
+exit /b %ERRORLEVEL%

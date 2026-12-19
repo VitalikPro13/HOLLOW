@@ -516,11 +516,21 @@ jobs:
       - name: Flutter pub get
         run: flutter pub get
 
-      # Errors only. The tree currently carries 113 pre-existing info/warning
-      # items; gating on those would fail the job on day one for reasons that
-      # have nothing to do with the commit under test.
+      # The tree analyzes clean, so any finding fails, except one: Flutter 3.50
+      # deprecates importing material.dart / cupertino.dart (about 690 files),
+      # which the material_ui/cupertino_ui migration clears as its own step
+      # (reports/planned/STACK_UPGRADE_2026_12.md). Only that exact message is
+      # let through; every other deprecation still fails. `shell: bash` adds
+      # pipefail, so an analyzer that dies before listing anything fails too.
       - name: Analyze
-        run: flutter analyze --no-fatal-warnings --no-fatal-infos
+        shell: bash
+        run: |
+          flutter analyze --no-fatal-warnings --no-fatal-infos | tee "$RUNNER_TEMP/analyze.txt"
+          if grep ' • ' "$RUNNER_TEMP/analyze.txt" \
+              | grep -v -E "'package:flutter/(material|cupertino)\.dart' is deprecated and shouldn't be used\." ; then
+            echo "::error::flutter analyze reported findings (listed above)"
+            exit 1
+          fi
 
       # 670 tests, ~35s, no device needed. These are the "CI-guarded"
       # invariants CLAUDE.md keeps referring to (call-hold-open, the a11y

@@ -299,6 +299,10 @@ if (-not $SkipAndroid) {
             $native | ForEach-Object { Write-Host "  $($_.Line)" -ForegroundColor Red }
             throw "flutter build apk reported native (cargokit) build errors; the APK may carry a STALE libhollow_core.so. Full log: $apkLog"
         }
+        # gradle.properties switches AGP's AAR compileSdk checks off for one known library;
+        # with them back on, anything else they would catch stops the release.
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'android_compile_sdk_check.ps1') -Repo $repo
+        if ($LASTEXITCODE -ne 0) { throw 'the AAR compileSdk check failed (android_compile_sdk_check.ps1 output above)' }
     } finally { Pop-Location }
     # Gradle leaves the release APK unsigned; the committed pins decide what happens to it.
     $android = Invoke-AndroidReleaseStep -Repo $repo -OutDir $outDir -Tag $Tag `

@@ -5,8 +5,8 @@
 # requires every action, nested ones included, pinned to a full commit SHA.
 set -euo pipefail
 
-FLUTTER_VERSION=3.47.9
-FLUTTER_SHA256=25ed8c3c29d51a7353f2a944310b478af8214920639524b19c50a19e6c044c5a
+FLUTTER_VERSION=3.50.3
+FLUTTER_SHA256=2e33e549e2dc61593bad95296ca55da2bae072c2d84e9c010d80a982037364ce
 ARCHIVE="flutter_linux_${FLUTTER_VERSION}-stable.tar.xz"
 DIR="$HOME/flutter"
 

@@ -152,9 +152,14 @@ release pipeline is the `release` skill.
 
 ## Toolchain pins (0.14)
 
-- Flutter 3.47.9 everywhere (CI, `release-apple.yml`, BUILDING.md, and the old iMac that signs
-  Apple builds). Bump all of them together. Wiki `couplings_gotchas` "Flutter 3.47.9
-  upgrade leftovers".
+- Flutter 3.50.3 everywhere (CI `scripts/ci_install_flutter.sh` with the archive's SHA-256,
+  `release-apple.yml` tag + `FLUTTER_COMMIT`, BUILDING.md, and the M4 Mac mini, which
+  builds and signs every Apple release); `pubspec.yaml` says `flutter: ">=3.50.3"`, so an older SDK fails `pub get` at once
+  (never 3.50.0/3.50.1). Bump all of them together. The Dart language version stays `^3.10.4`
+  (a bump reflows formatting and changes lints: its own step). Flutter 3.50 deprecates importing
+  `material.dart`/`cupertino.dart` (about 690 files); CI's analyze step lets exactly that message
+  through and fails on any other finding until the material_ui migration lands. Wiki
+  `couplings_gotchas` "Flutter 3.50.3 upgrade".
 - mdk (fvp's media engine) = the 0.40.1 release asset (fvp 0.40.0) pinned by SHA-256 on
   Windows, Linux and Android (`FVP_DEPS_URL` + `FVP_DEPS_SHA256`; a wrong digest fails the
   build); Apple takes it through fvp's checksummed Swift package, never a CocoaPods pin (it
@@ -215,10 +220,16 @@ release pipeline is the `release` skill.
 
 - SQLCipher links vendored static OpenSSL **3.5.8** per arch
   (`.cargo/android-openssl-headers/`, README inside; built on the Linux VM); the env vars
-  must be SYSTEM env vars (Cargo `[env]` never reaches cargokit). **A failed cargokit
-  Rust build does NOT fail `flutter build apk`: Gradle packages the STALE `.so`**;
-  `build_release.ps1` scans the log for it. Rust TLS uses `webpki-roots`, NEVER
-  `native-roots`. `feedback_android_platform`.
+  must be SYSTEM env vars (Cargo `[env]` never reaches cargokit). Rust TLS uses
+  `webpki-roots`, NEVER `native-roots`. `feedback_android_platform`.
+- **A failed cargokit Rust build must fail `flutter build apk`, or Gradle packages the STALE
+  `.so`** (the 0.11 APK shipped 0.10.1's core). On Windows it did not: Gradle runs
+  `rust_builder/cargokit/run_build_tool.cmd` through CreateProcess, and a batch file run that
+  way exits with its LAST command's status, which was the `If %ERRORLEVEL% equ 253` retry
+  check, so every failure exited 0. The script now ends with `exit /b %ERRORLEVEL%` (guard
+  `test/toolchain_pins_guard_test.dart`; keep it on any cargokit update). The `.sh` side always
+  failed. `build_release.ps1` still scans the log for cargokit errors. The cargokit copies in
+  super_native_extensions/irondash have the same tail but download prebuilt libraries.
 - **Release APK signing** (`scripts/android_signing.ps1`; runbook
   the release skill): minSdk is 28 (Android 7 to 8.1 dropped, Dec 11
   2026) and Gradle leaves the release APK UNSIGNED (`signingConfig = null`; debug and profile
@@ -247,6 +258,41 @@ release pipeline is the `release` skill.
   file picks the mode, never the machine; the `new` pin is never removed; release keys never
   go to CI. Self-test `pwsh scripts/android_signing_selftest.ps1` (also Windows PowerShell
   5.1; needs git).
+- Build tools (Flutter 3.50.3): AGP 9.3.1, Gradle 9.5.0, KGP 2.4.20, JDK 17+ (minimums 9.1.1 /
+  9.3.1 / 2.4.10; AGP 10 is refused). `gradle.properties` keeps `android.builtInKotlin=false` and
+  `android.newDsl=false`, as 3.50's template writes them: with built-in Kotlin, every plugin that
+  still applies `kotlin-android` (flutter_webrtc fork, firebase_messaging, file_picker, record,
+  fvp and others in Dec 2026) fails the build. The app module applies no Kotlin plugin itself
+  (Flutter's Gradle plugin applies it while built-in Kotlin is off) and sets `jvmTarget` in a
+  top-level `kotlin { compilerOptions }`. A move to built-in Kotlin waits for every plugin.
+- Gradle 9 removed `Project.exec`, which every cargokit copy calls to build its Rust (ours in
+  `rust_builder/`, and the ones super_native_extensions and irondash_engine_context ship in the pub
+  cache): "Could not find method exec()" on `cargokitCargoBuild*`. `android/build.gradle.kts` gives
+  every subproject a closure-valued `exec` extra property backed by `ExecOperations`, which answers
+  the call without patching the pub cache. Keep it until all three copies use `ExecOperations`;
+  `test/toolchain_pins_guard_test.dart` pins it and the Flutter/Gradle/AGP/KGP pins. Its scan
+  reads every plugin's `android/build.gradle` and what it applies, found through
+  `.dart_tool/package_config.json` (pub cache or a vendored `packages/` copy), and fails if it
+  stops reaching the three cargokit copies.
+- compileSdk stays Flutter's (36) with `android.experimental.disableCompileSdkChecks=true`: AGP 9
+  checks MINOR API levels and core-telecom 1.1.0 asks for 36.1 (AGP 8.11 built 0.15 against 36
+  unchecked). compileSdk 37 is blocked by cargokit: AGP 9 names it `android-37.0` and the cargokit
+  copies inside super_native_extensions 0.9.1 and irondash_engine_context 0.5.5 (pub cache, not
+  ours) parse the text after `android-` as an int and fail configuration. Drop the flag once those
+  parse a minor level. The flag silences every AAR compileSdk check (major, minor, extension,
+  preview), so `build_release.ps1` runs `scripts/android_compile_sdk_check.ps1` after the APK
+  build: `:app:checkReleaseAarMetadata` with the flag OFF, passing only when every complaint is
+  the core-telecom 36.1 line (any other, or another Gradle failure, stops the release). Run it by
+  hand with `pwsh scripts/android_compile_sdk_check.ps1` after a build or
+  `flutter build apk --config-only`; a new allowed line gets the same look first. It takes the JDK
+  from `flutter doctor -v` when JAVA_HOME is unset (Flutter never exports its own) and runs Gradle
+  `--no-daemon`: a daemon left behind holds a redirected caller's output open (an ssh job hung on it).
+- R8 keeps AGP 8's keep-rule semantics: `android.r8.strictFullModeForKeepRules=false`. AGP 9's
+  default (strict full mode) stops a bodiless `-keep class X` from keeping X's no-argument
+  constructor; on the 3.50.3 tree it dropped 26 (plugin classes, Firebase's KTX registrars that
+  `ComponentRuntime` builds by reflection, AndroidX parcelables). None broke a path we use, but
+  the next reflective one would fail only in a release APK. Drop the pin only after auditing
+  the keep rules (diff the R8 `mapping.txt` of the two settings).
 - Kotlin incremental compilation is OFF (`android/gradle.properties`, `kotlin.incremental=false`).
   Plugin sources live in version-named pub-cache dirs, so a package bump moves every file, and
   incremental Kotlin then emitted NO class for a moved file whose class kept its name: desktop_drop

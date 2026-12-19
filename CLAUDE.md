@@ -4,7 +4,7 @@
 Distributed, encrypted Discord alternative; no central servers, members host it. `HOLLOW_PLAN.md` = architecture, phases, TODO.
 
 ## Tech Stack
-- **UI:** Flutter 3.47.9 (Dart), 5 platforms, no web
+- **UI:** Flutter 3.50.3 (Dart 3.14), 5 platforms, no web
 - **Backend:** Rust via `flutter_rust_bridge` v2.11.1
 - **Networking:** WSS relay (signaling, text/CRDT/MLS), WebRTC data channels (files) + media.
 - **E2EE:** vodozemac 0.11 (Olm) DMs, OpenMLS 0.9 servers, SFrame (AES-128-GCM) media

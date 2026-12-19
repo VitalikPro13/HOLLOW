@@ -20,6 +20,8 @@ version: 0.15.2+73
 
 environment:
   sdk: ^3.10.4
+  # Android needs 3.50's Gradle plugin (AGP 9); never 3.50.0/3.50.1 (asset and Gradle bugs).
+  flutter: ">=3.50.3"
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions

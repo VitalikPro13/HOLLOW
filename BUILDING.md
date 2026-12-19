@@ -6,7 +6,7 @@ Run every command below from the repository root.
 
 ## Every platform
 
-- Flutter SDK, stable channel. We build with 3.47.9.
+- Flutter SDK, stable channel, 3.50.3 or newer. `pubspec.yaml` refuses anything older.
 - Rust toolchain, stable, through [rustup](https://rustup.rs).
 - flutter_rust_bridge_codegen 2.11.1, only if you change the Rust API.
 
@@ -98,7 +98,7 @@ The binary lands in `build/linux/x64/release/bundle/hollow`. For screen-share au
 
 ## Android
 
-You need the Android SDK with NDK 28.2.13676358, the version Flutter 3.47 asks for. Install it from Android Studio's SDK Manager under SDK Tools, with "Show Package Details" ticked.
+You need the Android SDK with NDK 28.2.13676358, the version Flutter 3.50 asks for. Install it from Android Studio's SDK Manager under SDK Tools, with "Show Package Details" ticked. Gradle needs JDK 17 or newer (Android Studio's bundled one works). The build uses Android Gradle Plugin 9.3 and Gradle 9.5, which the wrapper downloads on the first run.
 
 ### OpenSSL for SQLCipher
 

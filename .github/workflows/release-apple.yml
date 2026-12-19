@@ -64,8 +64,8 @@ concurrency:
 permissions: {}
 
 env:
-  FLUTTER_VERSION: "3.47.9"
-  FLUTTER_COMMIT: c197ca5199e9ee5661e865596c9c07294dfab51c
+  FLUTTER_VERSION: "3.50.3"
+  FLUTTER_COMMIT: 493b58a7f990b9f69491a0116208c713946ece77
   XCODE_APP: /Applications/Xcode_26.6.app
   # cargokit compiles hollow_core with exactly this rustc (rust_builder/cargokit).
   HOLLOW_RUST_TOOLCHAIN: "1.99.1"

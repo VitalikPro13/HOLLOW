@@ -786,9 +786,20 @@ let _ = state.apply_op(&op);
 
 **How:** on every fvp bump, read its `cmake/deps.cmake` for the package name it asks for (Windows asks for `mdk-sdk-windows-x64.7z`, which GitHub releases name `mdk-sdk-windows-x64-vs2026.7z`; `mdk_pin.cmake` fetches the release asset under fvp's name and hands it over through a `file://` URL), take each digest from `gh api repos/wang-bin/mdk-sdk/releases/tags/vX.Y.Z`, and keep the version inside what fvp's podspec/Package.swift asks for on Apple.
 
+### Flutter 3.50.3 upgrade (M1, Dec 19 2026)
+
+**Rule:** Hollow builds with Flutter 3.50.3 / Dart 3.14.3 (CI archive SHA-256, `release-apple.yml` tag + commit `493b58a7`, BUILDING.md, `pubspec.yaml` `flutter: ">=3.50.3"`). The Android side moved to AGP 9.3.1 / Gradle 9.5.0 / KGP 2.4.20 with built-in Kotlin OFF (`rules_platforms` "Android build").
+
+**Why:** 3.50 raises the Android build-tool minimums (AGP 9.1.1, Gradle 9.3.1) and does not edit `android/` for you; 3.50.0/3.50.1 shipped Gradle configuration and asset packaging bugs (fixed in .1/.2), and 3.50.3 fixes the Slider accessibility freeze in dialogs (flutter#190357) and blank Android `toByteData` on Impeller/Vulkan (flutter#196980), both on paths we have (HollowSlider in settings pages, popups and editors; `toByteData` in the two crop dialogs, the showcase stats and the OS call avatar).
+
+**Traps:**
+- Release Android builds verify the Intent extras `route`, `dart_entrypoint`, `cached_engine_id` and a VIEW link's match with the manifest before the EMBEDDER uses them. We use none of them (`flutter_deeplinking_enabled` false; links reach Dart through app_links, which reads the intent itself), so hollow:// links and notification taps are unaffected; prove them on a RELEASE APK, never debug or profile (both skip the check).
+- Gradle 9 has no `Project.exec`, which every cargokit copy calls (the root Gradle file answers it), AGP 9 checks minor compileSdk levels while the third-party cargokit copies cannot parse `android-37.0` (the flag that silences it is re-checked by `build_release.ps1`), and AGP 9's R8 strict full mode drops constructors bodiless keep rules used to keep (pinned off): all in `rules_platforms` "Android build".
+- `flutter analyze` lists every `material.dart`/`cupertino.dart` import as deprecated until the material_ui/cupertino_ui migration (`dart fix --apply --code=migrate_design_widgets`, a separate step). `dart fix --apply` offers only that migration today, so do not run it unscoped.
+
 ### Flutter 3.47.9 upgrade leftovers (0.14, 1e550fdc)
 
-**Rule:** Hollow builds with Flutter 3.47.9 (CI, `release-apple.yml`, BUILDING.md name it). tray_manager 0.7 reads `NATIVEAPI_ENABLE_WINUI3`, `NATIVEAPI_WINAPPSDK_DIR`, `NATIVEAPI_CPPWINRT_EXE` and `NATIVEAPI_WEBVIEW2_DIR` from the build environment and would switch its menus to WinUI 3 and bundle the Windows App SDK bootstrap DLL, so `scripts/build_release.ps1` refuses to build while any is set. Linux builds need `libx11-dev` + `libxi-dev` (nativeapi) instead of AppIndicator; `flatpak/build-flatpak.sh` still carries the AppIndicator module until a flatpak built without it is shown to start and post notifications (ldd over the 0.14 bundle finds no user). A Windows `hollow://` launch whose running copy did not take the link within app_links' 5 s (hung or elevated) waits 1 s and tries once more (`IsLinkLaunch` in `windows/runner/main.cpp`); a link still refused is lost when the Dart PID lock ends the second process.
+**Rule:** tray_manager 0.7 reads `NATIVEAPI_ENABLE_WINUI3`, `NATIVEAPI_WINAPPSDK_DIR`, `NATIVEAPI_CPPWINRT_EXE` and `NATIVEAPI_WEBVIEW2_DIR` from the build environment and would switch its menus to WinUI 3 and bundle the Windows App SDK bootstrap DLL, so `scripts/build_release.ps1` refuses to build while any is set. Linux builds need `libx11-dev` + `libxi-dev` (nativeapi) instead of AppIndicator; `flatpak/build-flatpak.sh` still carries the AppIndicator module until a flatpak built without it is shown to start and post notifications (ldd over the 0.14 bundle finds no user). A Windows `hollow://` launch whose running copy did not take the link within app_links' 5 s (hung or elevated) waits 1 s and tries once more (`IsLinkLaunch` in `windows/runner/main.cpp`); a link still refused is lost when the Dart PID lock ends the second process.
 
 ### record package Linux backend requires parecord
 
