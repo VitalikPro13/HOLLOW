@@ -266,8 +266,9 @@ release pipeline is the `release` skill.
   way exits with its LAST command's status, which was the `If %ERRORLEVEL% equ 253` retry
   check, so every failure exited 0. The script now ends with `exit /b %ERRORLEVEL%` (guard
   `test/toolchain_pins_guard_test.dart`; keep it on any cargokit update). The `.sh` side always
-  failed. `build_release.ps1` still scans the log for cargokit errors. The cargokit copies in
-  super_native_extensions/irondash have the same tail but download prebuilt libraries.
+  failed. `build_release.ps1` still scans the log for cargokit errors. The vendored cargokit
+  copies (`packages/super_native_extensions`, `packages/irondash_engine_context`) end the same
+  way, and the guard checks every `run_build_tool.cmd` under `rust_builder/` and `packages/`.
 - **Release APK signing** (`scripts/android_signing.ps1`; runbook
   the release skill): minSdk is 28 (Android 7 to 8.1 dropped, Dec 11
   2026) and Gradle leaves the release APK UNSIGNED (`signingConfig = null`; debug and profile
@@ -304,10 +305,10 @@ release pipeline is the `release` skill.
   (Flutter's Gradle plugin applies it while built-in Kotlin is off) and sets `jvmTarget` in a
   top-level `kotlin { compilerOptions }`. A move to built-in Kotlin waits for every plugin.
 - Gradle 9 removed `Project.exec`, which every cargokit copy calls to build its Rust (ours in
-  `rust_builder/`, and the ones super_native_extensions and irondash_engine_context ship in the pub
-  cache): "Could not find method exec()" on `cargokitCargoBuild*`. `android/build.gradle.kts` gives
-  every subproject a closure-valued `exec` extra property backed by `ExecOperations`, which answers
-  the call without patching the pub cache. Keep it until all three copies use `ExecOperations`;
+  `rust_builder/`, and the ones super_native_extensions and irondash_engine_context ship, vendored
+  under `packages/` as released): "Could not find method exec()" on `cargokitCargoBuild*`.
+  `android/build.gradle.kts` gives every subproject a closure-valued `exec` extra property backed by
+  `ExecOperations`, which answers the call without patching their cargokit. Keep it until all three copies use `ExecOperations`;
   `test/toolchain_pins_guard_test.dart` pins it and the Flutter/Gradle/AGP/KGP pins. Its scan
   reads every plugin's `android/build.gradle` and what it applies, found through
   `.dart_tool/package_config.json` (pub cache or a vendored `packages/` copy), and fails if it
@@ -315,8 +316,8 @@ release pipeline is the `release` skill.
 - compileSdk stays Flutter's (36) with `android.experimental.disableCompileSdkChecks=true`: AGP 9
   checks MINOR API levels and core-telecom 1.1.0 asks for 36.1 (AGP 8.11 built 0.15 against 36
   unchecked). compileSdk 37 is blocked by cargokit: AGP 9 names it `android-37.0` and the cargokit
-  copies inside super_native_extensions 0.9.1 and irondash_engine_context 0.5.5 (pub cache, not
-  ours) parse the text after `android-` as an int and fail configuration. Drop the flag once those
+  copies inside super_native_extensions 0.9.1 and irondash_engine_context 0.5.5 (vendored as
+  released) parse the text after `android-` as an int and fail configuration. Drop the flag once those
   parse a minor level. The flag silences every AAR compileSdk check (major, minor, extension,
   preview), so `build_release.ps1` runs `scripts/android_compile_sdk_check.ps1` after the APK
   build: `:app:checkReleaseAarMetadata` with the flag OFF, passing only when every complaint is

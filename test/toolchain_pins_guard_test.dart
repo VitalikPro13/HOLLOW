@@ -208,12 +208,34 @@ void main() {
     // A batch file run through CreateProcess (Gradle's exec) exits with its
     // last command's status: cargokit's script ended on an IF, so a Rust
     // compile error exited 0 and Gradle packaged the stale library.
-    final cmd = read('rust_builder/cargokit/run_build_tool.cmd').trimRight();
-    expect(
-      cmd.endsWith('exit /b %ERRORLEVEL%'),
-      isTrue,
-      reason: 'run_build_tool.cmd must end with exit /b %ERRORLEVEL%',
-    );
+    // Every cargokit copy in the repo: ours and the vendored
+    // super_native_extensions and irondash_engine_context ones.
+    final scripts = [
+      for (final dir in ['rust_builder', 'packages'])
+        ...Directory(dir)
+            .listSync(recursive: true, followLinks: false)
+            .whereType<File>()
+            .where((f) => f.uri.pathSegments.last == 'run_build_tool.cmd'),
+    ];
+    final paths = scripts.map((f) => f.path.replaceAll('\\', '/')).toList();
+    for (final want in [
+      'rust_builder/cargokit/',
+      'packages/super_native_extensions/cargokit/',
+      'packages/irondash_engine_context/cargokit/',
+    ]) {
+      expect(
+        paths.any((p) => p.startsWith(want)),
+        isTrue,
+        reason: 'the scan no longer finds ${want}run_build_tool.cmd',
+      );
+    }
+    for (final f in scripts) {
+      expect(
+        f.readAsStringSync().trimRight().endsWith('exit /b %ERRORLEVEL%'),
+        isTrue,
+        reason: '${f.path} must end with exit /b %ERRORLEVEL%',
+      );
+    }
   });
 
   test('CI analyze fails when the analyzer itself fails', () {
