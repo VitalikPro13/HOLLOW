@@ -675,13 +675,14 @@ delivered up to 18 s later, after the person had closed the app, as "Sent you a
 message". Guard `test/ios_push_heartbeat_test.dart`.
 
 ### Build wiring (no manual Build Phases)
-The Rust lib ships as `hollow_core.framework` via CocoaPods. The NSE links it via a
-Podfile `target 'NotificationService'` block declaring ONLY
-`pod 'hollow_core', :path => '.symlinks/plugins/hollow_core/ios'` (NOT
-`flutter_install_all_ios_pods` — Firebase/WebRTC would blow the ~24MB NSE cap).
-`pod install` (needs `LANG/LC_ALL=en_US.UTF-8` over SSH or it crashes) generates
-`Pods-NotificationService.*.xcconfig` with `-framework "hollow_core"`. Bridging
-header set via `SWIFT_OBJC_BRIDGING_HEADER` on all 3 NSE configs.
+The Rust lib ships as `hollow_core.framework`, the `hollow_core` framework target of
+`ios/Runner.xcodeproj` (since the Swift Package Manager move, Dec 2026; no CocoaPods):
+its first phase runs cargokit (`rust_builder/cargokit/build_xcode.sh`) and force-loads
+`libhollow_core.a`. Runner links + embeds it; the NSE target depends on it and LINKS it
+without embedding (runpath `@executable_path/../../Frameworks` finds the app's copy), and
+links nothing else (Firebase/WebRTC would blow the ~24MB NSE cap). One copy of the core
+for app and NSE. Bridging header set via `SWIFT_OBJC_BRIDGING_HEADER` on every NSE
+config. `test/apple_spm_guard_test.dart` pins the wiring.
 
 NSE measured footprint **~3MB vs the 24MB cap** — the whole networking+SQLCipher+
 vodozemac stack fits (phys_footprint counts touched pages + dead-strip).

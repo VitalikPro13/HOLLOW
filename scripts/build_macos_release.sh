@@ -262,6 +262,8 @@ if runs build; then
   bash "$SCRIPT_DIR/build_screen_audio.sh"
 
   echo "==> flutter build macos --release"
+  flutter build macos --config-only --release
+  bash "$SCRIPT_DIR/apple_spm_resolve.sh" macos
   flutter build macos --release
 
   [ -d "$APP" ] || { echo "ERROR: $APP not found" >&2; exit 1; }

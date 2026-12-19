@@ -89,7 +89,13 @@ supply_osv() {
         -L rust/hollow_voice/Cargo.lock \
         -L rust/hollow_dpdf/Cargo.lock \
         -L rust/hollow_art/Cargo.lock \
-        -L rust/hollow_manifest/Cargo.lock
+        -L rust/hollow_manifest/Cargo.lock \
+        -L rust/hollow_core/fuzz/Cargo.lock
+    osv-scanner scan source --config osv-scanner-vendored.toml \
+        -L packages/super_native_extensions/rust/Cargo.lock \
+        -L packages/super_native_extensions/cargokit/build_tool/pubspec.lock \
+        -L packages/irondash_engine_context/android/rust/Cargo.lock \
+        -L packages/irondash_engine_context/cargokit/build_tool/pubspec.lock
 }
 # CI scans every commit; locally the working tree counts too, since it is what
 # the next commit will hold.

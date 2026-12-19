@@ -73,6 +73,7 @@ import 'package:hollow/src/ui/chat/hollow_link_utils.dart';
 import 'package:hollow/src/ui/chat/message_bubble.dart';
 import 'package:hollow/src/ui/chat/channel_message_bubble.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart';
+import 'package:hollow/src/ui/chat/clipboard_paste.dart' show PastedFile;
 import 'package:hollow/src/ui/chat/emote_composer.dart';
 import 'package:hollow/src/ui/chat/emote_image.dart';
 import 'package:hollow/src/core/providers/emote_provider.dart';
@@ -1259,6 +1260,10 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       HollowToast.show(context, pickFailedNotice(failed),
           type: HollowToastType.error);
     }
+    await _stageIncoming(incoming);
+  }
+
+  Future<void> _stageIncoming(List<StagedAttachment> incoming) async {
     if (incoming.isEmpty) return;
     if (!mounted) {
       unawaited(forgetPickedCopies(incoming));
@@ -2159,8 +2164,17 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
         onSend: _handleSend,
         hasStaged: _staged.isNotEmpty,
         autofocus: false,
+        onPasteFiles: _stagePastedFiles,
       ),
     );
+  }
+
+  /// A menu Paste of an image or copied files stages them like a pick.
+  void _stagePastedFiles(List<PastedFile> files) {
+    unawaited(_stageIncoming([
+      for (final f in files)
+        StagedAttachment(path: f.path, name: f.name, sizeBytes: f.size),
+    ]));
   }
 
   String _composerHint() {

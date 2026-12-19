@@ -16,6 +16,8 @@ echo "==> Hollow iOS $VERSION"
 # A Dependabot pub bump once moved the lockfile under an Apple release.
 flutter pub get --enforce-lockfile
 (cd ios && pod install)
+flutter build ios --config-only --release
+bash scripts/apple_spm_resolve.sh ios
 
 flutter build ipa --release
 

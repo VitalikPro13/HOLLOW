@@ -32,9 +32,12 @@ hollow-*-android.apk
 Hollow-*.dmg
 Hollow.app/
 
-# Xcode-generated SwiftPM workspace metadata (machine-specific, empty)
+# Xcode-generated SwiftPM workspace metadata (machine-specific), except the
+# workspace's Package.resolved: the Swift package lock Apple builds resolve
+# from (-onlyUsePackageVersionsFromResolvedFile) and CI diffs.
 macos/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
-macos/Runner.xcworkspace/xcshareddata/swiftpm/
+macos/Runner.xcworkspace/xcshareddata/swiftpm/*
+!macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
 .atom/
 .build/
 .buildlog/
@@ -83,7 +86,8 @@ ios/.symlinks/
 ios/Flutter/Flutter.framework
 ios/Flutter/Flutter.podspec
 ios/Flutter/ephemeral/
-ios/Runner.xcworkspace/xcshareddata/swiftpm/
+ios/Runner.xcworkspace/xcshareddata/swiftpm/*
+!ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
 ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
 ios/Runner.xcodeproj/project.xcworkspace/xcuserdata/
 ios/Runner.xcworkspace/xcuserdata/

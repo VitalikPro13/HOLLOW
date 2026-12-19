@@ -60,7 +60,7 @@ flutter build windows         # release
 
 ## macOS
 
-Install Xcode from the App Store, the command line tools and CocoaPods:
+Install Xcode from the App Store, the command line tools and CocoaPods (CocoaPods only builds the flutter_webrtc fork; every other plugin comes as a Swift package):
 
 ```bash
 xcode-select --install
@@ -141,7 +141,7 @@ Gradle checks the WebRTC library (`io.github.webrtc-sdk:android`) against the SH
 
 ## iOS
 
-iOS builds need a Mac with Xcode and CocoaPods. No OpenSSL is involved, because on Apple platforms SQLCipher uses CommonCrypto.
+iOS builds need a Mac with Xcode and CocoaPods (for the flutter_webrtc fork only). No OpenSSL is involved, because on Apple platforms SQLCipher uses CommonCrypto.
 
 - The Xcode project expects `ios/Runner/GoogleService-Info.plist`, which is gitignored. Add one from your Firebase project (an iOS app with the bundle ID `com.anonlisten.hollow`), or the build stops on the missing file.
 - Copy `ios/Flutter/LocalSigning.xcconfig.example` to `LocalSigning.xcconfig`. Fill in your Team ID only for a real device or TestFlight. The Simulator needs none.
@@ -158,7 +158,18 @@ Then build for the Simulator:
 flutter build ios --simulator --debug
 ```
 
-Device and TestFlight builds go through Xcode. Open `ios/Runner.xcworkspace` and use Product > Archive. The notification service extension links the Rust core through CocoaPods, so there's nothing to wire up by hand. The project targets iOS 15.0, while TestFlight builds need iOS 16.
+Device and TestFlight builds go through Xcode. Open `ios/Runner.xcworkspace` and use Product > Archive. The Rust core is the `hollow_core` framework target in both Xcode projects: its first build phase runs cargokit (`rust_builder/cargokit/build_xcode.sh`), the app embeds the framework and the notification service extension links the same one, so there's nothing to wire up by hand. Unlike Android, a failed Rust build fails the Xcode build. The project targets iOS 15.0, while TestFlight builds need iOS 16.
+
+### Swift packages
+
+Every Flutter plugin on iOS and macOS except the flutter_webrtc fork comes as a Swift package, and they resolve from the committed lock files `ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` and `macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved`. Release builds resolve with `scripts/apple_spm_resolve.sh`, which refuses any version the lock does not name. After a plugin bump that changes Swift packages, update the lock and commit it:
+
+```bash
+flutter build ios --config-only
+xcodebuild -resolvePackageDependencies -workspace ios/Runner.xcworkspace -scheme Runner
+```
+
+(The same with `macos` for the Mac app.) A new plugin that ships only a podspec would bring CocoaPods back for the whole app: pick a version with a `Package.swift`, or vendor it under `packages/` with one.
 
 ### iOS dev variant
 

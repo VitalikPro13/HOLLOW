@@ -6,7 +6,7 @@
 #   bash scripts/build_ios_release.sh upload              VERSION BUILD
 #
 # archive  the App Store archive with code signing OFF (no team, no key, no
-#          account): pub packages, CocoaPods, cargo and Xcode's script phases run
+#          account): pub packages, Swift packages, cargo and Xcode's script phases run
 #          here and never next to a secret. Output build/ios_release/Runner.xcarchive.
 # export   signs that archive's app inside-out with the Apple Distribution identity
 #          and the App Store profiles, swaps in the production Firebase config and
@@ -102,8 +102,10 @@ if [ "$MODE" = archive ]; then
   # Writes Generated.xcconfig (version + build) and runs pod install; the archive
   # below runs the Flutter and cargokit build phases itself.
   flutter build ios --config-only --release --no-codesign --build-name "$VERSION" --build-number "$BUILD"
+  bash "$SCRIPT_DIR/apple_spm_resolve.sh" ios
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
     -destination "generic/platform=iOS" -archivePath "$ARCHIVE" \
+    -onlyUsePackageVersionsFromResolvedFile \
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
     archive
   check_app "$ARCHIVE/Products/Applications/Runner.app"
