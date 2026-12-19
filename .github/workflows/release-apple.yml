@@ -185,11 +185,12 @@ jobs:
         run: bash scripts/apple_ci_rustc_check.sh build/macos/Build/Products/Release/Hollow.app/Contents/Frameworks/hollow_core.framework/Versions/A/hollow_core
 
       # pub get runs --enforce-lockfile, cargo --locked, the Podfile pins
-      # WebRTC-SDK by sha256 and fvp's Swift package pins mdk by checksum: a
-      # lock that moved means the build resolved something the commit did not
-      # name.
+      # WebRTC-SDK by sha256, Swift packages resolve only from Package.resolved
+      # (scripts/apple_spm_resolve.sh) and fvp's Swift package pins mdk by
+      # checksum: a lock that moved means the build resolved something the
+      # commit did not name.
       - name: Locks unchanged
-        run: git diff --exit-code -- pubspec.lock rust/hollow_core/Cargo.lock macos/Podfile.lock
+        run: git diff --exit-code -- pubspec.lock rust/hollow_core/Cargo.lock macos/Podfile.lock macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
       - name: Pack the app
         id: pack
@@ -455,7 +456,7 @@ jobs:
         run: bash scripts/apple_ci_rustc_check.sh build/ios_release/Runner.xcarchive/Products/Applications/Runner.app/Frameworks/hollow_core.framework/hollow_core
 
       - name: Locks unchanged
-        run: git diff --exit-code -- pubspec.lock rust/hollow_core/Cargo.lock ios/Podfile.lock
+        run: git diff --exit-code -- pubspec.lock rust/hollow_core/Cargo.lock ios/Podfile.lock ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
       - name: Pack the archive
         id: pack

@@ -137,16 +137,16 @@ files with the two hashes `macos-release` wrote to the run's summary page.
 | Rust | `HOLLOW_RUST_TOOLCHAIN = 1.99.1`: the job installs exactly it and checks `rustc --version`; cargokit (`rust_builder/cargokit`) builds hollow_core with it (an installed exact version counts as installed, so it is never fetched again); after the build `scripts/apple_ci_rustc_check.sh` requires every `/rustc/<commit>/` path in the built hollow_core to name that rustc's commit |
 | Dart packages | `flutter pub get --enforce-lockfile`, then `git diff --exit-code pubspec.lock` |
 | Crates | `--locked` on release builds (`rust/hollow_core/cargokit.yaml`), then `git diff --exit-code Cargo.lock` |
+| Swift packages (Firebase, flutterfire, file_picker's DK* packages, fvp, every other Swift plugin) | the committed `ios/` and `macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved`: `scripts/apple_spm_resolve.sh` resolves with `-onlyUsePackageVersionsFromResolvedFile` (the iOS archive passes it too), then `git diff --exit-code` on both |
 | mdk, WebRTC-SDK pods | `third_party/apple_pods/*.podspec.json`: tagged release assets with `sha256` (mdk = the v0.36.0 release); `Podfile.lock` must not move |
 | opus, libogg (screen audio helper) | `URL_HASH SHA256` in its CMakeLists |
 | Apple intermediates | Developer ID G2 + Developer ID CA (macOS), WWDR G3 (iOS): sha256 in `scripts/apple_ci_keychain.sh` |
 | DMG layout | `scripts/macos_dmg/layout.sha256`; `make_layout.py`'s two pip packages are pinned by hash in `make_layout.requirements.txt` (offline tool, never CI) |
 | Actions | commit SHAs |
 
-Two plugins (super_native_extensions, irondash) carry their own cargokit, which
-downloads their prebuilt binaries checked against the public key in their
-`cargokit.yaml`, and builds from source with the runner's `stable` only if none fits.
-Nothing is cached between runs. To bump Rust: change `HOLLOW_RUST_TOOLCHAIN` in the
+hollow_core is the apps' own `hollow_core` framework target, whose first phase runs
+cargokit; no other Rust is built on Apple (super_clipboard's native halves are vendored
+without their iOS and macOS plugins). Nothing is cached between runs. To bump Rust: change `HOLLOW_RUST_TOOLCHAIN` in the
 workflow after the new version passed `ci.yml`.
 
 ## Environments, secrets and variables

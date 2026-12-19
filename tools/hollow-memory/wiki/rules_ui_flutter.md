@@ -350,6 +350,32 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   clipboard read that never starts answers null and one that stalls gives up after 15 s
   (`readClipboardFile`). Pasted image bytes go to the data root's temp through `AtRest.write`
   (sealed, emptied at launch), and the paste path never stats a file on the UI thread.
+  iOS and macOS read the pasteboard through `packages/hollow_apple_clipboard` (Swift package;
+  `usesAppleClipboard`, never `SystemClipboard` there) ITEM BY ITEM: several copied photos
+  paste as several files, up to the album cap (past it "You can attach up to 10 files at a
+  time"), each named `clipboard_<ms>[_N]`. `appleImageReads` picks each item's type: iOS never
+  reads a photo as PNG (UIKit's PNG of a 12 MP photo is ~20 MB, a 24 MP one is past the send
+  limit): GIF/WebP as they are, a PNG with no JPEG/HEIC beside it (screenshot) as PNG, a
+  UIImage encoded natively (JPEG 0.9, PNG only when a pixel is not opaque), HEIC converted to
+  JPEG, all drawn upright with no metadata, off the main thread; macOS keeps PNG first and
+  never converts. Past the send limit = `fileTooLargeNotice` (the size, never the bytes,
+  crosses to Dart). iOS Files app copies list File Provider paths our sandbox cannot open:
+  those give way to the image beside them (`unopenedFilesGiveWay`); a paste that stages
+  nothing always says why ("The copied file can't be opened", "The copied image can't be
+  pasted"). Mock-channel tests `test/apple_clipboard_paste_test.dart`; the native side on a
+  Simulator in `integration_test/apple_clipboard_test.dart` (debug-only `debugSet*` methods
+  put photos there as other apps do).
+- Touch composer menu (`ChatComposerRow.onPasteFiles` -> `composerContextMenu`): Flutter's
+  menu offers Paste only for TEXT, so an image alone on the iPhone pasteboard had no Paste
+  (Dec 19). On iOS the menu probes the pasteboard by type only (`AppleClipboard.probe`:
+  `contains(pasteboardTypes:)`/`hasImages`, no paste prompt) and adds or takes over Paste to
+  run the composer paste; Android keeps Flutter's menu. A `HollowTextField` with a
+  `contextMenuBuilder` switches to `materialTextSelectionHandleControls` (full controls draw
+  their own toolbar and ignore the builder). The composer passes `autofillHints: null`:
+  Flutter's default empty list still registers the field with iOS AutoFill, which showed an
+  empty band over the keyboard while the field was empty, word suggestions off.
+  `test/widget/composer_image_paste_test.dart`, `integration_test/apple_clipboard_test.dart`
+  (Simulator only: it writes the pasteboard).
 - AltGr = Ctrl+Alt on Windows: a hand-rolled `isControlPressed` needs
   `&& !isAltPressed` (else AZERTY @/€ are swallowed); `SingleActivator` is immune.
   `feedback_altgr_ctrl_alt_shortcuts`.

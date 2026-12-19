@@ -2,10 +2,14 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, visibleForTesting;
 import 'package:flutter/services.dart' show Clipboard;
+import 'package:hollow/src/core/album_grouping.dart' show kMaxAlbumItems;
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
+import 'package:hollow_apple_clipboard/hollow_apple_clipboard.dart';
 import 'package:super_clipboard/super_clipboard.dart';
 
 /// A file a paste stages: where it is, the name it is sent under, its size.
@@ -21,6 +25,83 @@ const List<SimpleFileFormat> kPasteImageFormats = [
   Formats.bmp,
   Formats.tiff,
 ];
+
+/// iOS and macOS read and write the pasteboard through hollow_apple_clipboard
+/// (a Swift package); super_clipboard's Apple plugin is not built there, so
+/// nothing on Apple may touch [SystemClipboard].
+bool get usesAppleClipboard =>
+    defaultTargetPlatform == TargetPlatform.iOS ||
+    defaultTargetPlatform == TargetPlatform.macOS;
+
+/// The most pixels iOS decodes to encode one pasted image (a 48 MP photo
+/// fits); a bigger one is refused before it is decoded.
+const int kMaxPastePixels = 64 * 1000 * 1000;
+
+/// The types to read one Apple pasteboard item as, best first, of the
+/// [AppleClipboard.readTypes] it holds. iOS never reads a photo as PNG (the
+/// PNG UIKit makes of a 12 MP photo is about 20 MB, and a 24 MP one is past
+/// the send limit): an animation stays itself, a PNG with no photo type beside
+/// it is the source (screenshots, transparency), and otherwise the UIImage is
+/// encoded natively or a HEIC converted to JPEG. macOS keeps its order and
+/// never converts.
+List<String> appleImageReads(List<String> types, {required bool ios}) {
+  final order = ios
+      ? [
+          'com.compuserve.gif',
+          'org.webmproject.webp',
+          if (!types.any(_photoTypes.contains)) 'public.png',
+          AppleClipboard.uiImageType,
+          ...AppleClipboard.heicTypes,
+          'public.jpeg',
+          'public.png',
+          'com.microsoft.bmp',
+          'public.tiff',
+        ]
+      : AppleClipboard.imageTypes;
+  return [
+    for (final t in order.toSet())
+      if (types.contains(t)) t,
+  ];
+}
+
+const _photoTypes = {'public.jpeg', 'public.heic', 'public.heif'};
+
+/// The file extension of an image read in pasteboard [type].
+String extensionForAppleType(String type) => switch (type) {
+      'public.png' => 'png',
+      'com.compuserve.gif' => 'gif',
+      'org.webmproject.webp' => 'webp',
+      'com.microsoft.bmp' => 'bmp',
+      'public.tiff' => 'tiff',
+      _ => 'jpg',
+    };
+
+/// A paste of [count] copied files none of which can be opened, with nothing
+/// else.
+String pasteGoneNotice(int count) => count == 1
+    ? "The copied file can't be opened"
+    : "The copied files can't be opened";
+
+/// A paste of images none of which the clipboard handed over.
+const String kPasteUnreadableNotice = "The copied image can't be pasted";
+
+/// The pasteboard type of a paste format on Apple.
+String appleTypeForPasteFormat(SimpleFileFormat format) => switch (format) {
+      Formats.png => 'public.png',
+      Formats.jpeg => 'public.jpeg',
+      Formats.gif => 'com.compuserve.gif',
+      Formats.webp => 'org.webmproject.webp',
+      Formats.bmp => 'com.microsoft.bmp',
+      Formats.tiff => 'public.tiff',
+      _ => 'public.png',
+    };
+
+/// Thrown by a [ClipboardOffer.readImage] whose image is over the send limit:
+/// the paste stops with the limit's notice instead of trying another format.
+class ClipboardImageTooLarge implements Exception {
+  final int size;
+  const ClipboardImageTooLarge(this.size);
+}
 
 /// What a listed path is on disk, for [planPaste].
 enum PastedPathKind { file, folder, missing }
@@ -49,6 +130,12 @@ final class PasteImage extends PastePlan {
   const PasteImage(this.format);
 }
 
+/// Read every item of [ClipboardOffer.imageItems] that holds an image, each
+/// into its own file, up to the album cap.
+final class PasteImageItems extends PastePlan {
+  const PasteImageItems();
+}
+
 /// No file and no image: the text, if any, is the paste.
 final class PasteNothing extends PastePlan {
   const PasteNothing();
@@ -57,7 +144,8 @@ final class PasteNothing extends PastePlan {
 /// Copied files that are no longer there: nothing is staged, and the text
 /// beside them (their names) is not the paste either.
 final class PasteGone extends PastePlan {
-  const PasteGone();
+  final int count;
+  const PasteGone(this.count);
 }
 
 /// Decides a paste (#142). Copied files (Explorer, ShareX "Copy file to
@@ -65,14 +153,22 @@ final class PasteGone extends PastePlan {
 /// the real file under its own name, of any type. Once any file is listed, the
 /// image bytes and text beside it only describe it and are never the paste
 /// (Finder offers the file's or folder's ICON, Nautilus its path as text).
-/// [kindOf] says what each of [filePaths] is on disk. With no file listed, the
-/// first of [kPasteImageFormats] in [imageFormats] is read.
+/// [kindOf] says what each of [filePaths] is on disk; [unopenedFiles] more were
+/// listed that this app cannot open. With no file listed, the [imageItems]
+/// items holding an image are read, else the first of [kPasteImageFormats] in
+/// [imageFormats]. With [unopenedFilesGiveWay] (iOS, where the Files app lists
+/// files our sandbox cannot open), listed files none of which opens leave the
+/// paste to the images beside them.
 PastePlan planPaste({
   required List<String> filePaths,
   required PastedPathKind Function(String path) kindOf,
   required List<SimpleFileFormat> imageFormats,
+  int unopenedFiles = 0,
+  int imageItems = 0,
+  bool unopenedFilesGiveWay = false,
 }) {
-  if (filePaths.isNotEmpty) {
+  final hasImages = imageItems > 0 || imageFormats.isNotEmpty;
+  if (filePaths.isNotEmpty || unopenedFiles > 0) {
     final files = <({String path, String name})>[];
     var folders = 0;
     for (final path in filePaths) {
@@ -86,8 +182,12 @@ PastePlan planPaste({
       }
     }
     if (files.isNotEmpty) return PasteFiles(files, skippedFolders: folders);
-    return folders > 0 ? const PasteOnlyFolders() : const PasteGone();
+    if (folders > 0) return const PasteOnlyFolders();
+    if (!unopenedFilesGiveWay || !hasImages) {
+      return PasteGone(filePaths.length + unopenedFiles);
+    }
   }
+  if (imageItems > 0) return const PasteImageItems();
   for (final format in kPasteImageFormats) {
     if (imageFormats.contains(format)) return PasteImage(format);
   }
@@ -107,8 +207,12 @@ String? pasteNotice(PastePlan plan) => switch (plan) {
         "Folders can't be sent, so the folder was left out",
       PasteFiles(:final skippedFolders) when skippedFolders > 1 =>
         "Folders can't be sent, so $skippedFolders folders were left out",
+      PasteGone(:final count) => pasteGoneNotice(count),
       _ => null,
     };
+
+/// One image read from one clipboard item: the bytes and their extension.
+typedef PastedImageBytes = ({Uint8List bytes, String ext});
 
 /// One read of the clipboard: the paths of the files it lists, the image
 /// formats it offers, and how to read an image or the text.
@@ -118,11 +222,23 @@ class ClipboardOffer {
   final Future<Uint8List?> Function(SimpleFileFormat format) readImage;
   final Future<String?> Function() readText;
 
+  /// Apple: per clipboard item, the types to read it as, best first (none
+  /// for an item without an image), read by [readItem], which throws
+  /// [ClipboardImageTooLarge] past the send limit.
+  final List<List<String>> imageItems;
+
+  /// Listed files this app cannot open (not in [filePaths]).
+  final int unopenedFiles;
+  final Future<PastedImageBytes?> Function(int item, String type)? readItem;
+
   const ClipboardOffer({
     this.filePaths = const [],
     this.imageFormats = const [],
     required this.readImage,
     required this.readText,
+    this.imageItems = const [],
+    this.readItem,
+    this.unopenedFiles = 0,
   });
 }
 
@@ -185,6 +301,11 @@ Future<void> pasteFromSystemClipboard({
     filePaths: offer.filePaths,
     kindOf: (p) => kinds[p] ?? PastedPathKind.missing,
     imageFormats: offer.imageFormats,
+    unopenedFiles: offer.unopenedFiles,
+    imageItems: offer.readItem == null
+        ? 0
+        : offer.imageItems.where((reads) => reads.isNotEmpty).length,
+    unopenedFilesGiveWay: defaultTargetPlatform == TargetPlatform.iOS,
   );
   final notice = pasteNotice(plan);
   if (notice != null) onNotice?.call(notice);
@@ -200,17 +321,76 @@ Future<void> pasteFromSystemClipboard({
       for (final format
           in kPasteImageFormats.skipWhile((f) => f != plan.format)) {
         if (!offer.imageFormats.contains(format)) continue;
-        final file = await _saveImage(offer, format);
+        final name = _pastedImageName(format);
+        final PastedFile? file;
+        try {
+          file = await _saveImage(offer, format, name);
+        } on ClipboardImageTooLarge {
+          onNotice?.call(fileTooLargeNotice(name));
+          return;
+        }
         if (file != null) {
           onFiles([file]);
           return;
         }
       }
+      onNotice?.call(kPasteUnreadableNotice);
+    case PasteImageItems():
+      await _pasteText(offer, onText);
+      await _pasteImageItems(offer, onFiles, onNotice);
     case PasteNothing():
       await _pasteText(offer, onText);
     case PasteOnlyFolders() || PasteGone():
       return;
   }
+}
+
+Future<void> _pasteImageItems(
+  ClipboardOffer offer,
+  void Function(List<PastedFile> files) onFiles,
+  void Function(String notice)? onNotice,
+) async {
+  final items = [
+    for (final (item, reads) in offer.imageItems.indexed)
+      if (reads.isNotEmpty) (item: item, reads: reads),
+  ];
+  final stamp = DateTime.now().millisecondsSinceEpoch;
+  final files = <PastedFile>[];
+  final tooLarge = <String>[];
+  for (final (n, (:item, :reads)) in items.take(kMaxAlbumItems).indexed) {
+    // Every image of one paste needs its own name in the temp folder.
+    String name(String ext) =>
+        'clipboard_$stamp${n == 0 ? '' : '_${n + 1}'}.$ext';
+    for (final type in reads) {
+      final PastedImageBytes? read;
+      try {
+        read = await offer.readItem!(item, type);
+      } on ClipboardImageTooLarge {
+        // A bigger format of the same image is not tried.
+        tooLarge.add(name(extensionForAppleType(type)));
+        break;
+      } catch (_) {
+        continue;
+      }
+      if (read == null || read.bytes.isEmpty) continue;
+      final file = await _writeImage(name(read.ext), read.bytes);
+      if (file != null) {
+        files.add(file);
+        break;
+      }
+    }
+  }
+  if (items.length > kMaxAlbumItems) {
+    onNotice?.call('You can attach up to $kMaxAlbumItems files at a time');
+  }
+  if (tooLarge.isNotEmpty) {
+    onNotice?.call(tooLarge.length == 1
+        ? fileTooLargeNotice(tooLarge.single)
+        : filesTooLargeNotice(tooLarge.length));
+  } else if (files.isEmpty) {
+    onNotice?.call(kPasteUnreadableNotice);
+  }
+  if (files.isNotEmpty) onFiles(files);
 }
 
 Future<void> _pasteText(
@@ -249,6 +429,7 @@ Future<PastedPathKind> _kindOnDisk(String path) async =>
     };
 
 Future<ClipboardOffer?> _readSystemOffer() async {
+  if (usesAppleClipboard) return _readAppleOffer();
   final clipboard = SystemClipboard.instance;
   if (clipboard == null) return null;
   final reader = await clipboard.read();
@@ -274,12 +455,47 @@ Future<ClipboardOffer?> _readSystemOffer() async {
   );
 }
 
+Future<ClipboardOffer> _readAppleOffer() async {
+  final offer = await AppleClipboard.offer();
+  final ios = defaultTargetPlatform == TargetPlatform.iOS;
+  return ClipboardOffer(
+    filePaths: offer.filePaths,
+    unopenedFiles: offer.unopenedFiles,
+    imageItems: [
+      for (final types in offer.items) appleImageReads(types, ios: ios),
+    ],
+    readImage: (_) async => null,
+    readItem: (item, type) async {
+      final read = await AppleClipboard.read(type,
+              item: item,
+              maxBytes: kMaxFileSendBytes,
+              maxPixels: kMaxPastePixels)
+          .timeout(kClipboardReadTimeout, onTimeout: () => null);
+      return switch (read) {
+        AppleClipboardBytes(:final bytes, :final type) =>
+          (bytes: bytes, ext: extensionForAppleType(type)),
+        AppleClipboardTooLarge(:final size) =>
+          throw ClipboardImageTooLarge(size),
+        null => null,
+      };
+    },
+    readText: () async =>
+        (await Clipboard.getData(Clipboard.kTextPlain))?.text,
+  );
+}
+
+String _pastedImageName(SimpleFileFormat format) =>
+    'clipboard_${DateTime.now().millisecondsSinceEpoch}'
+    '.${extensionForPasteFormat(format)}';
+
 Future<PastedFile?> _saveImage(
-    ClipboardOffer offer, SimpleFileFormat format) async {
+    ClipboardOffer offer, SimpleFileFormat format, String name) async {
   final bytes = await offer.readImage(format);
   if (bytes == null || bytes.isEmpty) return null;
-  final name = 'clipboard_${DateTime.now().millisecondsSinceEpoch}'
-      '.${extensionForPasteFormat(format)}';
+  return _writeImage(name, bytes);
+}
+
+Future<PastedFile?> _writeImage(String name, Uint8List bytes) async {
   try {
     final path = await pastedImageWriter(name, bytes);
     return (path: path, name: name, size: bytes.length);

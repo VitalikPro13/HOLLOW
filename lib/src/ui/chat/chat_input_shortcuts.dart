@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
@@ -12,6 +13,7 @@ import 'package:hollow/src/ui/chat/clipboard_paste.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/ime_keys.dart';
 import 'package:hollow/src/ui/components/snapshot_paste.dart';
+import 'package:hollow_apple_clipboard/hollow_apple_clipboard.dart';
 
 export 'package:hollow/src/ui/chat/clipboard_paste.dart' show PastedFile;
 export 'package:hollow/src/ui/components/ime_keys.dart';
@@ -197,14 +199,124 @@ KeyEventResult _handleFormattingKey(
   return KeyEventResult.ignored;
 }
 
+/// What the pasteboard holds before anyone pastes; tests swap it.
+@visibleForTesting
+Future<({List<String> imageTypes, bool hasFiles})> Function() pasteboardProbe =
+    AppleClipboard.probe;
+
+/// The composer's touch text menu: Flutter's own items, and on iOS a Paste
+/// that takes an image or copied files too. Flutter offers Paste only for
+/// text, so an image alone on the pasteboard left no Paste at all.
+Widget composerContextMenu(
+  BuildContext context,
+  EditableTextState state, {
+  required void Function(List<PastedFile> files) onPasteFiles,
+}) =>
+    _ComposerContextMenu(state: state, onPasteFiles: onPasteFiles);
+
+class _ComposerContextMenu extends StatefulWidget {
+  final EditableTextState state;
+  final void Function(List<PastedFile> files) onPasteFiles;
+
+  const _ComposerContextMenu({required this.state, required this.onPasteFiles});
+
+  @override
+  State<_ComposerContextMenu> createState() => _ComposerContextMenuState();
+}
+
+class _ComposerContextMenuState extends State<_ComposerContextMenu> {
+  static const _kept = {
+    ContextMenuButtonType.cut,
+    ContextMenuButtonType.copy,
+    ContextMenuButtonType.paste,
+    ContextMenuButtonType.selectAll,
+  };
+
+  bool _filesOnBoard = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (defaultTargetPlatform == TargetPlatform.iOS) unawaited(_probe());
+  }
+
+  Future<void> _probe() async {
+    try {
+      final board = await pasteboardProbe();
+      if (!mounted || (board.imageTypes.isEmpty && !board.hasFiles)) return;
+      setState(() => _filesOnBoard = true);
+    } catch (_) {
+      // No probe: Flutter's own menu stays as it is.
+    }
+  }
+
+  void _paste() {
+    final state = widget.state;
+    state.hideToolbar();
+    unawaited(pasteFromSystemClipboard(
+      onFiles: widget.onPasteFiles,
+      onNotice: (text) {
+        if (state.mounted) {
+          HollowToast.show(state.context, text, type: HollowToastType.info);
+        }
+      },
+      onText: (text) {
+        if (state.mounted) {
+          pasteIntoEditable(state, text, SelectionChangedCause.toolbar);
+        }
+      },
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // The four the Material controls offered before (no Look Up, Share or
+    // Live Text, which this toolbar cannot draw).
+    final items = [
+      for (final item in widget.state.contextMenuButtonItems)
+        if (_kept.contains(item.type)) item,
+    ];
+    if (_filesOnBoard) {
+      final at = items.indexWhere((i) => i.type == ContextMenuButtonType.paste);
+      final paste = ContextMenuButtonItem(
+          type: ContextMenuButtonType.paste, onPressed: _paste);
+      if (at >= 0) {
+        items[at] = paste;
+      } else {
+        final selectAll =
+            items.indexWhere((i) => i.type == ContextMenuButtonType.selectAll);
+        items.insert(selectAll >= 0 ? selectAll : items.length, paste);
+      }
+    }
+    if (items.isEmpty) return const SizedBox.shrink();
+    // The Material toolbar every other field shows (HollowTextField).
+    final anchors = widget.state.contextMenuAnchors;
+    return TextSelectionToolbar(
+      anchorAbove: anchors.primaryAnchor,
+      anchorBelow: anchors.secondaryAnchor ?? anchors.primaryAnchor,
+      children: [
+        for (var i = 0; i < items.length; i++)
+          TextSelectionToolbarTextButton(
+            padding: TextSelectionToolbarTextButton.getPadding(i, items.length),
+            onPressed: items[i].onPressed,
+            child: Text(
+                AdaptiveTextSelectionToolbar.getButtonLabel(context, items[i])),
+          ),
+      ],
+    );
+  }
+}
+
 /// Whether this platform has a clipboard that takes image bytes at all, so a
 /// surface can hide the control rather than offer one that always fails.
-bool get canCopyImageToClipboard => SystemClipboard.instance != null;
+bool get canCopyImageToClipboard =>
+    usesAppleClipboard || SystemClipboard.instance != null;
 
 /// Copies image bytes to the system clipboard.
 Future<bool> copyImageToClipboard(String filePath) async {
-  final clipboard = SystemClipboard.instance;
-  if (clipboard == null) return false;
+  final apple = usesAppleClipboard;
+  final clipboard = apple ? null : SystemClipboard.instance;
+  if (!apple && clipboard == null) return false;
 
   if (!File(filePath).existsSync()) return false;
 
@@ -230,9 +342,10 @@ Future<bool> copyImageToClipboard(String filePath) async {
       format = Formats.png;
   }
 
+  if (apple) return AppleClipboard.write(appleTypeForPasteFormat(format), bytes);
   final item = DataWriterItem();
   item.add(format(bytes));
-  await clipboard.write([item]);
+  await clipboard!.write([item]);
   return true;
 }
 

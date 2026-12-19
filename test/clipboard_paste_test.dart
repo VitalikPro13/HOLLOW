@@ -82,7 +82,32 @@ void main() {
   test('copied files that are gone paste nothing, not their preview', () {
     final p = plan(files: [r'C:\shots\missing.png'], images: [Formats.jpeg]);
     expect(p, isA<PasteGone>());
-    expect(pasteNotice(p), isNull);
+    // Review P2-1, Dec 19: a paste that does nothing says so.
+    expect(pasteNotice(p), "The copied file can't be opened");
+    expect(
+        pasteNotice(plan(files: ['/a/missing.png', '/b/missing.txt'])),
+        "The copied files can't be opened");
+  });
+
+  test('iOS: files the sandbox cannot open give way to the image beside them',
+      () {
+    PastePlan ios({int imageItems = 0}) => planPaste(
+        filePaths: ['/private/var/mobile/x/missing.HEIC'],
+        kindOf: kindOf,
+        imageFormats: const [],
+        imageItems: imageItems,
+        unopenedFilesGiveWay: true);
+    expect(ios(imageItems: 1), isA<PasteImageItems>());
+    expect(ios(), isA<PasteGone>());
+    expect(
+        planPaste(
+            filePaths: ['/a/missing.png', '/a/here.png'],
+            kindOf: kindOf,
+            imageFormats: const [],
+            imageItems: 1,
+            unopenedFilesGiveWay: true),
+        isA<PasteFiles>(),
+        reason: 'a file that opens still wins');
   });
 
   test('a clipboard with neither is nothing to paste', () {

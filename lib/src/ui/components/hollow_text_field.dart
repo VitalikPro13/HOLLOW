@@ -80,6 +80,14 @@ class HollowTextField extends StatefulWidget {
   final int? maxLength;
   final bool showCounter;
   final TextInputType? keyboardType;
+
+  /// Replaces Flutter's text menu (the chat composer adds image Paste).
+  final EditableTextContextMenuBuilder? contextMenuBuilder;
+
+  /// Null (the default) keeps the field away from the OS autofill: an empty
+  /// list (TextField's default) still registers it, and iOS then shows an
+  /// empty AutoFill bar over the keyboard while the field is empty.
+  final Iterable<String>? autofillHints;
   final List<TextInputFormatter>? inputFormatters;
 
   /// A control inside the field's trailing edge (the composer's emoji
@@ -114,6 +122,8 @@ class HollowTextField extends StatefulWidget {
     this.maxLength,
     this.showCounter = true,
     this.keyboardType,
+    this.contextMenuBuilder,
+    this.autofillHints,
     this.inputFormatters,
     this.trailing,
     this.quietFocus = false,
@@ -223,6 +233,8 @@ class _HollowTextFieldState extends State<HollowTextField>
       minLines: widget.minLines,
       maxLength: widget.maxLength,
       keyboardType: widget.keyboardType,
+      contextMenuBuilder: widget.contextMenuBuilder ?? _defaultContextMenu,
+      autofillHints: widget.autofillHints,
       inputFormatters: widget.inputFormatters,
       onSubmitted: widget.onSubmitted,
       onChanged: widget.onChanged,
@@ -240,7 +252,10 @@ class _HollowTextFieldState extends State<HollowTextField>
               required isFocused,
               required maxLength}) =>
           null,
-      selectionControls: _selectionControls,
+      // Full controls draw their own toolbar and ignore a menu builder.
+      selectionControls: widget.contextMenuBuilder == null
+          ? _selectionControls
+          : materialTextSelectionHandleControls,
       decoration: InputDecoration(
         hintText: widget.hintText,
         hintStyle: (widget.style ?? HollowTypography.body).copyWith(
@@ -354,3 +369,7 @@ class _FieldVerticalMove extends ContextAction<DirectionalCaretMovementIntent> {
   Object? invoke(DirectionalCaretMovementIntent intent, [BuildContext? context]) =>
       callingAction?.invoke(intent);
 }
+
+/// TextField's own default menu (a null builder would mean no menu at all).
+Widget _defaultContextMenu(BuildContext context, EditableTextState state) =>
+    AdaptiveTextSelectionToolbar.editableText(editableTextState: state);

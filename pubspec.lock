@@ -646,6 +646,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.3.2"
+  hollow_apple_clipboard:
+    dependency: "direct main"
+    description:
+      path: "packages/hollow_apple_clipboard"
+      relative: true
+    source: path
+    version: "1.0.0"
   hollow_core:
     dependency: "direct main"
     description:
@@ -723,12 +730,11 @@ packages:
     source: hosted
     version: "1.0.5"
   irondash_engine_context:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: irondash_engine_context
-      sha256: "2bb0bc13dfda9f5aaef8dde06ecc5feb1379f5bb387d59716d799554f3f305d7"
-      url: "https://pub.dev"
-    source: hosted
+      path: "packages/irondash_engine_context"
+      relative: true
+    source: path
     version: "0.5.5"
   irondash_message_channel:
     dependency: transitive
@@ -826,14 +832,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.0.1"
-  local_notifier:
-    dependency: "direct main"
-    description:
-      name: local_notifier
-      sha256: f6cfc933c6fbc961f4e52b5c880f68e41b2d3cd29aad557cc654fd211093a025
-      url: "https://pub.dev"
-    source: hosted
-    version: "0.1.6"
   logger:
     dependency: transitive
     description:
@@ -1070,10 +1068,10 @@ packages:
     dependency: "direct main"
     description:
       name: proximity_sensor
-      sha256: d7771a9f8b92862a11056624582a58c2a9a46f9d67decd30772e7f79f70be706
+      sha256: "5bdb792932f2a703cad81714daa85ec5d46c35dfad1ece7d1a32fa62e2b07aa8"
       url: "https://pub.dev"
     source: hosted
-    version: "1.3.10"
+    version: "1.4.0"
   pub_semver:
     dependency: transitive
     description:
@@ -1295,12 +1293,11 @@ packages:
     source: hosted
     version: "0.9.1"
   super_native_extensions:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: super_native_extensions
-      sha256: b9611dcb68f1047d6f3ef11af25e4e68a21b1a705bbcc3eb8cb4e9f5c3148569
-      url: "https://pub.dev"
-    source: hosted
+      path: "packages/super_native_extensions"
+      relative: true
+    source: path
     version: "0.9.1"
   sync_http:
     dependency: transitive

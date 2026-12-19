@@ -434,6 +434,18 @@ jobs:
           -L rust/hollow_manifest/Cargo.lock
           -L rust/hollow_core/fuzz/Cargo.lock
 
+      # The locks vendored with super_clipboard's native halves, as released
+      # (Android, Linux and Windows run or build that crate). Their own triage
+      # file, so its ids never mute our locks; a new advisory fails here too.
+      - name: osv-scanner (vendored clipboard crates)
+        if: ${{ !cancelled() }}
+        run: >-
+          osv-scanner scan source --config osv-scanner-vendored.toml
+          -L packages/super_native_extensions/rust/Cargo.lock
+          -L packages/super_native_extensions/cargokit/build_tool/pubspec.lock
+          -L packages/irondash_engine_context/android/rust/Cargo.lock
+          -L packages/irondash_engine_context/cargokit/build_tool/pubspec.lock
+
       # The release binary, checked against the digest its release published.
       - name: gitleaks (whole history)
         if: ${{ !cancelled() }}

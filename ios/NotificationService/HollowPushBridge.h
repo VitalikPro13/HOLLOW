@@ -2,11 +2,9 @@
 //  Bridging header exposing the Rust C-ABI (from libhollow_core.a) to the
 //  Notification Service Extension's Swift code.
 //
-//  Set this file as the NSE target's "Objective-C Bridging Header"
-//  (SWIFT_OBJC_BRIDGING_HEADER) in Build Settings, and make the NSE target link
-//  libhollow_core.a (the same static lib the Runner force-loads — add a "Build
-//  Rust library" script phase or reference the already-built .a, plus
-//  -force_load in OTHER_LDFLAGS for the NSE target).
+//  The NSE's SWIFT_OBJC_BRIDGING_HEADER. The symbols come from
+//  hollow_core.framework (the project's hollow_core target, which the app
+//  embeds and this extension links without embedding).
 //
 //  The symbols are implemented in rust/hollow_core/src/push_enrich.rs.
 

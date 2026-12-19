@@ -120,6 +120,44 @@ release pipeline is the `release` skill.
   Network change = `GNetworkMonitor` (sees a new default route while NetworkManager still
   says connected, works without NM, goes through the portal), not NM `StateChanged`.
 
+## Apple builds: Swift Package Manager only (Dec 2026)
+
+- CocoaPods trunk is read-only since Dec 2, 2026. Flutter falls back to CocoaPods for the
+  WHOLE app when one plugin lacks `<ios|macos|darwin>/<name>/Package.swift`, so every Apple
+  plugin must ship one: a podspec-only plugin gets a version that has it, or a vendored copy
+  under `packages/` with one (or with its Apple entries removed). The build log's "do not
+  support Swift Package Manager" block must stay empty (the flutter_webrtc fork is the last
+  pod until its 1.8.0 rebase).
+- hollow_core is NOT a plugin on Apple (`rust_builder/pubspec.yaml` lists android, linux,
+  windows only): it is the `hollow_core` framework target in both `Runner.xcodeproj`s. Its
+  first phase runs `rust_builder/cargokit/build_xcode.sh` (deletes the old
+  `libhollow_core.a`, runs cargokit, fails without a new one), then the framework
+  force-loads it. A SwiftPM binary target cannot do this: a missing local xcframework fails
+  package resolution, which runs before any build phase or scheme pre-action, so it would
+  link whatever xcframework sat there. Runner links + embeds it (Dart opens
+  `hollow_core.framework/hollow_core`), the iOS NSE links it without embedding. Bundle path
+  and install name are what the pod had, so the load gate, seal, rustc check and fleet paths
+  read the same file. Long term: frb 2.13's native-assets backend (cargokit is retired
+  upstream), once the NSE can take a framework the Flutter assemble phase builds.
+- super_clipboard 0.9.1's native halves (`packages/super_native_extensions`,
+  `packages/irondash_engine_context`) are vendored with their ios/macos entries removed; iOS
+  and macOS paste and "Copy image" use `packages/hollow_apple_clipboard` (Swift package,
+  pasteboard only). Past the file send limit only the size crosses to Dart: iOS reads through
+  the item providers and checks the file's size before loading it, and a native encode checks
+  the pixel count (`kMaxPastePixels`) before it draws or encodes (a HEIC from its header); macOS can only learn the size of an
+  item once NSPasteboard has handed it over whole. Nothing on Apple may touch
+  `SystemClipboard` (`usesAppleClipboard`). Paste rules: rules_ui_flutter "Composer paste".
+  Their crates' locks are scanned by their own osv-scanner step (`osv-scanner-vendored.toml`,
+  as-released advisories listed so a NEW one fails CI).
+- Swift packages resolve ONLY from the committed `Runner.xcworkspace/xcshareddata/swiftpm/
+  Package.resolved` (both apps): plugin manifests name ranges and branches (firebase-ios-sdk
+  `from:`, file_picker's DK* packages at a branch). Release builds run
+  `scripts/apple_spm_resolve.sh` (`-onlyUsePackageVersionsFromResolvedFile`) and
+  `release-apple.yml` diffs both files. A plugin bump that moves them = re-resolve + commit
+  (BUILDING.md "Swift packages"). Guard `test/apple_spm_guard_test.dart`; requirements
+  R-DI-09b. Every `#include? ...Pods...` in a committed xcconfig goes with the Podfile (an old
+  checkout's gitignored `Pods/` would otherwise still be linked).
+
 ## macOS release signing
 
 - The shipped app loads code only from its own bundle and the OS (HOL-SEC-187): the release
