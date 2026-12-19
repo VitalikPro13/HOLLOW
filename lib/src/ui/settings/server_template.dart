@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -251,13 +250,17 @@ Future<void> importServerTemplate(
   ServerInfo server,
 ) async {
   try {
-    final result = await PickedCopies.pickFiles(
-      dialogTitle: 'Import server template',
-      type: FileType.custom,
-      allowedExtensions: ['json'],
-    );
-    if (result == null || result.files.isEmpty) return;
-    final path = result.files.single.path;
+    final pick = await PickedCopies.pickImport(ImportKind.serverTemplate,
+        dialogTitle: 'Import server template');
+    if (pick == null) return;
+    if (pick.wrongKind) {
+      if (context.mounted) {
+        HollowToast.show(context, ImportKind.serverTemplate.wrongFile,
+            type: HollowToastType.error);
+      }
+      return;
+    }
+    final path = pick.path;
     if (path == null) return;
 
     final String contents;

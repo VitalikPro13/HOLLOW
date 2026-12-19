@@ -7,8 +7,11 @@ import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, visibleForTesting;
 import 'package:hollow/src/core/hollow_data_dir.dart';
 import 'package:hollow/src/core/services/at_rest.dart';
+import 'package:hollow/src/core/services/import_kinds.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+
+export 'package:hollow/src/core/services/import_kinds.dart';
 
 /// The copies the file picker makes of what a person picks on a phone: plain
 /// bytes outside the at-rest store, which the plugin never deletes. iOS puts a
@@ -156,6 +159,32 @@ class PickedCopies {
         [for (final f in result.files) await _intoOwnFolder(f, iosTemp.path)]);
     notePicked([for (final f in moved.files) f.path]);
     return moved;
+  }
+
+  /// [pickFiles] for one file of [kind], the one way Hollow asks for a file to
+  /// import: filtered by the kind's endings wherever the platform can. A kind
+  /// whose import does not check the bytes ([ImportKind.refusesByName]) is
+  /// checked by name after the pick too, since Android shows every file for an
+  /// ending it has no MIME type for: a file of another name comes back as
+  /// [ImportPick.wrong] with its copy already deleted. Null = cancelled.
+  static Future<ImportPick?> pickImport(
+    ImportKind kind, {
+    String? dialogTitle,
+    bool withData = false,
+  }) async {
+    final result = await pickFiles(
+      dialogTitle: dialogTitle,
+      type: FileType.custom,
+      allowedExtensions: kind.extensions,
+      withData: withData,
+    );
+    final file = result?.files.firstOrNull;
+    if (file == null) return null;
+    if (kind.refusesByName && !kind.accepts(file.name)) {
+      await forgetPick(result);
+      return const ImportPick.wrong();
+    }
+    return ImportPick.picked(file);
   }
 
   static int _picks = 0;

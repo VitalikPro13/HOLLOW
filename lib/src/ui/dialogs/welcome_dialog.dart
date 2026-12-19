@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/app_relaunch.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -210,17 +209,11 @@ class _WelcomeContentState extends State<_WelcomeContent> {
 
   Future<void> _pickBackup() async {
     if (!_agreed || _restoring) return;
-    // Mobile does not recognise the custom `.hollow` extension, so a
-    // `FileType.custom` filter hides the backup file.
-    final isMobile = Platform.isAndroid || Platform.isIOS;
-    final result = await PickedCopies.pickFiles(
-      dialogTitle: 'Choose a backup',
-      type: isMobile ? FileType.any : FileType.custom,
-      allowedExtensions: isMobile ? null : ['hollow'],
-    );
-    if (result == null || result.files.isEmpty) return;
-    if (!mounted) return unawaited(PickedCopies.forgetPick(result));
-    final picked = result.files.single;
+    final pick = await PickedCopies.pickImport(ImportKind.backup,
+        dialogTitle: 'Choose a backup');
+    if (pick == null) return;
+    if (!mounted) return unawaited(PickedCopies.forget([pick.path]));
+    final picked = pick.file!;
     final path = picked.path;
     if (path == null) return;
     if (path != _backup?.path) _forgetBackup();

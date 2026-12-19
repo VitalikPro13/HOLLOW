@@ -123,7 +123,7 @@ void main() {
         greaterThan(keep));
     final audio =
         File('lib/src/ui/settings/audio_section.dart').readAsStringSync();
-    final kept = audio.indexOf('await PickedCopies.keepRingtone(result.files.single');
+    final kept = audio.indexOf('await PickedCopies.keepRingtone(pick.file!');
     expect(kept, greaterThan(-1));
     expect(audio.indexOf('ringtonePathProvider.notifier).setPath(path)', kept),
         greaterThan(kept));

@@ -5,7 +5,6 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/time_labels.dart';
@@ -228,14 +227,18 @@ class VerifyProofSectionState extends State<VerifyProofSection> {
 
   Future<void> importFile() async {
     try {
-      final result = await PickedCopies.pickFiles(
-        dialogTitle: 'Import proof JSON',
-        type: FileType.custom,
-        allowedExtensions: ['json'],
-        withData: true, // mobile pickers may not expose a filesystem path
-      );
-      if (result == null || result.files.isEmpty) return;
-      final file = result.files.single;
+      final pick = await PickedCopies.pickImport(ImportKind.proof,
+          dialogTitle: 'Import proof JSON',
+          withData: true); // mobile pickers may not expose a filesystem path
+      if (pick == null) return;
+      if (pick.wrongKind) {
+        if (mounted) {
+          HollowToast.show(context, ImportKind.proof.wrongFile,
+              type: HollowToastType.error);
+        }
+        return;
+      }
+      final file = pick.file!;
       final String content;
       try {
         if (file.bytes != null) {
@@ -246,7 +249,7 @@ class VerifyProofSectionState extends State<VerifyProofSection> {
           return;
         }
       } finally {
-        unawaited(PickedCopies.forgetPick(result));
+        unawaited(PickedCopies.forget([file.path]));
       }
       _controller.text = content;
       _verify(content);

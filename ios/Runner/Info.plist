@@ -154,5 +154,99 @@
 	     full screen is what lets the runtime lock hold on iPad. -->
 	<key>UIRequiresFullScreen</key>
 	<true/>
+	<!-- Hollow's own file endings. Without a declared type iOS has none for
+	     them and the import pickers grey such files out. public.data only:
+	     the Files app expands a type that conforms to public.zip-archive on a
+	     tap. Named under each variant's bundle id like every iOS id; with both
+	     apps on a phone either one's type matches the file. Guard:
+	     test/import_kinds_test.dart. -->
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>$(HOLLOW_BUNDLE_ID).backup</string>
+			<key>UTTypeDescription</key>
+			<string>Hollow backup</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>hollow</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>$(HOLLOW_BUNDLE_ID).archive</string>
+			<key>UTTypeDescription</key>
+			<string>Hollow archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>hollow-archive</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>$(HOLLOW_BUNDLE_ID).shards</string>
+			<key>UTTypeDescription</key>
+			<string>Hollow file pieces</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>hollow-shards</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>$(HOLLOW_BUNDLE_ID).hollowpack</string>
+			<key>UTTypeDescription</key>
+			<string>Hollow art pack</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>hollowpack</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>$(HOLLOW_BUNDLE_ID).sticker-pack</string>
+			<key>UTTypeDescription</key>
+			<string>Hollow sticker pack</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>hollow-pack</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
 </dict>
 </plist>

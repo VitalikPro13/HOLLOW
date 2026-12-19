@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart'
@@ -36,20 +34,15 @@ bool looksLikeHollowpack(String path) =>
 /// Ask for a pack, then import it.
 Future<void> pickAndImportHollowpack(
     BuildContext context, WidgetRef ref) async {
-  final mobile = Platform.isAndroid || Platform.isIOS;
-  final result = await PickedCopies.pickFiles(
-    // Custom extensions are unreliable on mobile, where the system picker maps
-    // them through MIME types it does not know, so the name check is the gate.
-    type: mobile ? FileType.any : FileType.custom,
-    allowedExtensions: mobile ? null : ['hollowpack'],
-    dialogTitle: 'Import a .hollowpack',
-  );
-  if (result == null || result.files.isEmpty) return;
-  final path = result.files.first.path;
+  final pick = await PickedCopies.pickImport(ImportKind.hollowpack,
+      dialogTitle: 'Import a .hollowpack');
+  final path = pick?.path;
   if (path == null || path.isEmpty) return;
   try {
     if (!context.mounted) return;
-    await importHollowpackAt(context, ref, path);
+    // A pick may arrive renamed (Android cannot filter by ending): the bytes
+    // decide.
+    await importHollowpackAt(context, ref, path, byName: false);
   } finally {
     unawaited(PickedCopies.forget([path]));
   }
@@ -59,9 +52,10 @@ Future<void> pickAndImportHollowpack(
 Future<void> importHollowpackAt(
   BuildContext context,
   WidgetRef ref,
-  String path,
-) async {
-  if (!looksLikeHollowpack(path)) {
+  String path, {
+  bool byName = true,
+}) async {
+  if (byName && !looksLikeHollowpack(path)) {
     HollowToast.show(context, 'That is not a .hollowpack file',
         type: HollowToastType.error);
     return;

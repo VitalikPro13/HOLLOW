@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -935,14 +934,18 @@ class _AudioVideoSettingsViewState
   }
 
   Future<void> _pickRingtoneFile() async {
-    final result = await PickedCopies.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a'],
-      dialogTitle: 'Select ringtone',
-    );
-    if (result != null && result.files.single.path != null) {
+    final pick = await PickedCopies.pickImport(ImportKind.ringtone,
+        dialogTitle: 'Select ringtone');
+    if (pick != null && pick.wrongKind) {
+      if (mounted) {
+        HollowToast.show(context, ImportKind.ringtone.wrongFile,
+            type: HollowToastType.error);
+      }
+      return;
+    }
+    if (pick != null && pick.path != null) {
       // A phone's pick is the picker's copy, which the next launch would sweep.
-      final path = await PickedCopies.keepRingtone(result.files.single);
+      final path = await PickedCopies.keepRingtone(pick.file!);
       if (path == null) {
         if (mounted) {
           HollowToast.show(context,

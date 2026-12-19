@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
@@ -125,12 +124,9 @@ class _ImportShardsDialogState extends State<_ImportShardsDialog>
   archive_api.ShardImportResultFfi? _result;
 
   Future<void> _pickAndImport() async {
-    final picked = await PickedCopies.pickFiles(
-      dialogTitle: 'Choose a file of pieces',
-      type: FileType.custom,
-      allowedExtensions: ['hollow-shards'],
-    );
-    final path = picked?.files.firstOrNull?.path;
+    final pick = await PickedCopies.pickImport(ImportKind.shards,
+        dialogTitle: 'Choose a file of pieces');
+    final path = pick?.path;
     if (path == null) return;
     if (!mounted) return unawaited(PickedCopies.forget([path]));
 

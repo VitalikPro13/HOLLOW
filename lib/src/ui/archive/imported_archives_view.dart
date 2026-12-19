@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -80,12 +79,9 @@ Future<bool> loadImportedArchive(
 /// removing it from the list deletes it.
 Future<void> pickAndLoadImportedArchive(
     BuildContext context, WidgetRef ref) async {
-  final result = await PickedCopies.pickFiles(
-    type: FileType.custom,
-    allowedExtensions: ['hollow-archive'],
-    dialogTitle: 'Load an archive',
-  );
-  final path = result?.files.firstOrNull?.path;
+  final pick = await PickedCopies.pickImport(ImportKind.archive,
+      dialogTitle: 'Load an archive');
+  final path = pick?.path;
   if (path == null) return;
   final kept = await PickedCopies.keep(path);
   if (!context.mounted || !await loadImportedArchive(context, ref, kept)) {

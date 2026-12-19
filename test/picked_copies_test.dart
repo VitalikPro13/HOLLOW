@@ -346,7 +346,9 @@ void main() {
         expect(allowed, contains(path),
             reason: '$path picks around PickedCopies.pickFiles');
       }
-      if (src.contains('PickedCopies.pickFiles(') && !handsOn.contains(path)) {
+      if ((src.contains('PickedCopies.pickFiles(') ||
+              src.contains('PickedCopies.pickImport(')) &&
+          !handsOn.contains(path)) {
         users.add(path);
         expect(
             RegExp(r'PickedCopies\.(forget|forgetPick|keep)\(|forgetPickedCopies\(')

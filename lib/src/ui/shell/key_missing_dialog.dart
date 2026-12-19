@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/services/app_lock_service.dart';
@@ -292,15 +291,13 @@ class _BackupRestoreDialogState extends State<_BackupRestoreDialog>
   }
 
   Future<void> _pick() async {
-    final result = await PickedCopies.pickFiles(
-      dialogTitle: 'Choose a backup',
-      type: FileType.custom,
-      allowedExtensions: const ['hollow'],
-    );
-    final picked = result?.files.single;
-    if (picked?.path == null) return;
-    if (!mounted) return unawaited(PickedCopies.forgetPick(result));
-    if (picked!.path != _path) unawaited(PickedCopies.forget([_path]));
+    final pick = await PickedCopies.pickImport(ImportKind.backup,
+        dialogTitle: 'Choose a backup');
+    if (pick == null) return;
+    if (!mounted) return unawaited(PickedCopies.forget([pick.path]));
+    final picked = pick.file!;
+    if (picked.path == null) return;
+    if (picked.path != _path) unawaited(PickedCopies.forget([_path]));
     setState(() {
       _path = picked.path;
       _name = picked.name;

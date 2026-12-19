@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -102,14 +101,9 @@ Future<void> saveStickerPackToFile(BuildContext context, String pack) async {
 Future<String?> addStickerPackFromFile(
     BuildContext context, WidgetRef ref) async {
   try {
-    final result = await PickedCopies.pickFiles(
-      type: FileType.custom,
-      // A pack IS a ZIP and often comes back renamed from a mail client, so
-      // both extensions open.
-      allowedExtensions: const [kStickerPackExtension, 'zip'],
-      dialogTitle: 'Add a sticker pack',
-    );
-    final path = result?.files.single.path;
+    final pick = await PickedCopies.pickImport(ImportKind.stickerPack,
+        dialogTitle: 'Add a sticker pack');
+    final path = pick?.path;
     if (path == null) return null;
     final imported = await stickers_api
         .importStickerPack(path: path, intoPack: '')

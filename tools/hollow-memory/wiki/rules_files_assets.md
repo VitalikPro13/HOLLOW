@@ -246,6 +246,23 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   (`copyAtMost`; a provider's SIZE can be missing or wrong), asks for at most the album's room,
   and answers a failed copy as `failed` for the composer to name. A new pick site uses
   `PickedCopies.pickFiles` and forgets or keeps the copy. R-AR-18.
+- Import pickers (Dec 19, y1-imports): every Hollow file a person imports (backup, archive,
+  shards, `.hollowpack`, sticker pack, server template, message proof, ringtone) is asked for
+  through `PickedCopies.pickImport(ImportKind.x)` (`import_kinds.dart`): `FileType.custom` with the
+  kind's endings on EVERY platform. A kind whose import checks the bytes (backup, archive, shards,
+  `.hollowpack`, sticker pack) is NEVER refused by name: on Android a valid file arrives renamed
+  (`x.hollow.zip`, a provider's `unamed`) and the import decides (the `.hollowpack` pick skips
+  `looksLikeHollowpack`, drops keep it). The others (template, proof, ringtone) are checked by name
+  again (`ImportKind.refusesByName`, `accepts`, any case): another name is forgotten and answered
+  `ImportPick.wrong`, shown as `ImportKind.wrongFile`. Never `FileType.any` "for phones": iOS needs a type per ending, so
+  `ios/Runner/Info.plist` EXPORTS one (`UTExportedTypeDeclarations`, `$(HOLLOW_BUNDLE_ID).*`,
+  so each variant names its own, as every iOS id) for each Hollow ending; file_picker drops an ending iOS resolves only to a
+  `dyn.` type, and with none left greys every file out (the .hollow-archive Vitalik could not
+  pick, Dec 18). The types conform to `public.data` only: the Files app expands a
+  `public.zip-archive` type on a tap. Android filters by MIME, which it knows only for common
+  endings (json, zip, audio); for Hollow's own it shows every file. The name check is no security
+  gate: each import still validates the bytes. A new Hollow ending adds an
+  `ImportKind` AND an exported type (guard `test/import_kinds_test.dart`).
 - No Save sheet or dialog opens, and nothing is decrypted, while the app is locked:
   `saveFromPhone`, `saveBytesFromPhone`, `saveFileFromPhone` and `pickSavePathFor` ask, on a
   phone only once it is on screen again (`rules_mobile_push`, App Lock). A new Save calls one of
