@@ -3199,11 +3199,16 @@ org.freedesktop.portal.Desktop=talk
 
         let app_exe = app.join("hollow");
         let old_dir = tmp.join("app.old");
+        let log_path = data.join("updates").join("update.log");
+        // The note is the script's last step: the archive and staging go just before it.
         let done = poll_until(25, || {
-            read(&app_exe) == new_body && new_marker.exists() && !old_dir.exists()
+            read(&app_exe) == new_body
+                && new_marker.exists()
+                && !old_dir.exists()
+                && read(&log_path).contains("updated to v9.9.9")
         });
 
-        let log = read(&data.join("updates").join("update.log"));
+        let log = read(&log_path);
         kill_recorded_pids(&new_pids);
         kill_recorded_pids(&old_pids);
 
@@ -3375,10 +3380,15 @@ org.freedesktop.portal.Desktop=talk
         let c = portable_copy("portable", true);
         run_portable_update(&c);
         let old_dir = c.tmp.join("Hollow.old");
+        let log_path = c.tmp.join("Hollow.update.log");
+        // The note is the script's last step: the archive and staging go just before it.
         let done = poll_until(25, || {
-            read(&c.app.join("hollow")) == c.new_body && c.new_marker.exists() && !old_dir.exists()
+            read(&c.app.join("hollow")) == c.new_body
+                && c.new_marker.exists()
+                && !old_dir.exists()
+                && read(&log_path).contains("updated to v9.9.9")
         });
-        let log = read(&c.tmp.join("Hollow.update.log"));
+        let log = read(&log_path);
         kill_recorded_pids(&c.new_pids);
         kill_recorded_pids(&c.old_pids);
         assert!(done, "the bundle swap did not complete.\nlog:\n{log}");

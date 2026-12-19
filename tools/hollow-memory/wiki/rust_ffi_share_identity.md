@@ -23,6 +23,8 @@ pub struct IdentityInfo {
 
 Primary entry point called during app startup. Delegates to `identity::load_or_create_identity()` in `identity/keys.rs`. Detects identity file format: plaintext protobuf (68 bytes, header `0x08 0x01 0x12 0x40`) or HKEYV1 encrypted (119 bytes, header `HKEYV1`). If encrypted, decrypts via session wrapping key (set by `unlock_identity()`). If no file exists, generates a fresh identity.
 
+One at a time: this load (the look for the key included), `generate_new_identity` and a phrase restore (`restore_with_phrase`, from its key landing through its device or its undo) all hold `keys::identity_landing_lock`, so two loads on an empty root make one identity and a new identity never lands between a restore's key and its device. Lock order: the node lock (`start_node` loads under it) and the store singleton come BEFORE the landing lock, `encryption::key_file_lock` AFTER it. Nothing under it takes the node lock or the store singleton, or calls these three again (a `std` mutex: any of these hangs). So `api::roster::sign_restore` never sends `RosterChanged` (`changed_telling(.., false, ..)`): a running node belongs to the identity from before the restore, and the next start reads the roster and the owed settling (`a_node_start_during_a_phrase_restore_never_hangs_either`).
+
 ### `generate_new_identity() -> Result<IdentityInfo, String>`
 
 Force-generates a fresh identity, replacing any existing one. Same flow as the creation path in `load_or_create_identity()`: 32 bytes entropy, BIP-39 mnemonic, keypair derivation, save to `identity.key` (encrypted if session key active). Always returns the mnemonic. Used for identity reset.
