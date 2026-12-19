@@ -21254,7 +21254,7 @@ async fn pump_forwarder(
             Ok(Some(WsEvent::DirectMessage { room: from_room, from, data })) => {
                 for (to, msg) in ctl.on_direct(&from_room, &from, &data) {
                     if let Some(data) = ctl.wire(room, &to, &msg) {
-                        f_tx.send(WsCommand::SendDirect { room_code: room.to_string(), target_peer: to, data }).unwrap();
+                        f_tx.send(WsCommand::SendDirect { room_code: room.to_string(), target_peer: to, data, quiet: false }).unwrap();
                     }
                 }
             }
@@ -21314,7 +21314,7 @@ async fn a_restarted_forwarder_heals_its_clients_sessions() {
         };
         for (to, msg) in ctl.reply(reply) {
             let data = ctl.wire(&room, &to, &msg).expect("sealed");
-            f_tx.send(WsCommand::SendDirect { room_code: room.clone(), target_peer: to, data }).unwrap();
+            f_tx.send(WsCommand::SendDirect { room_code: room.clone(), target_peer: to, data, quiet: false }).unwrap();
         }
     };
     // Waits for the forwarder's answer, noting an alert that its identity key changed.
