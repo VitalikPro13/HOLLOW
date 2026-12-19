@@ -200,8 +200,11 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
       return;
     }
     // The sender's poster rides the file card; a received video waits for the
-    // tap, which calls back here.
-    if (!widget.isMine && !_opened) return;
+    // tap, which calls back here. In an imported archive "mine" is the
+    // archive's own claim and the bytes are its exporter's, so it waits too.
+    final received = !widget.isMine ||
+        VideoThumbnailService.archiveViewOf(videoPath) != null;
+    if (received && !_opened) return;
 
     _thumbExtractStarted = true;
     final extracted = await VideoThumbnailService.ensureCachedThumb(videoPath);
@@ -560,6 +563,18 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
                     color: HollowColors.onMedia,
                     size: 28,
                   ),
+                ),
+              ),
+            // No poster says which video this is (an imported archive's,
+            // whose card carries none), so its name does.
+            if (thumbPath == null && _posterBytes == null && !isTile)
+              Positioned(
+                left: HollowSpacing.sm,
+                top: HollowSpacing.sm,
+                right: HollowSpacing.sm,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: _Badge(text: widget.attachment.fileName, hollow: hollow),
                 ),
               ),
             if (isDownloading)
@@ -1033,6 +1048,8 @@ class _Badge extends StatelessWidget { // design-ignore: a scrim label over vide
       ),
       child: Text(
         text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: HollowTypography.caption.copyWith(
           color: HollowColors.onMedia,
           fontWeight: FontWeight.w500,

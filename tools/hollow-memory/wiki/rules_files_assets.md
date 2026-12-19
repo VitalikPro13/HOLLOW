@@ -370,7 +370,8 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   a reason).
 - A received file reaches NO decoder before a tap (C-FILES-02): `VideoMessageBubble` cuts
   its own poster only for `isMine` or after the user opens it (the sender's header poster
-  stands in); a voice note's duration comes from its Ogg pages in Dart
+  stands in); a video in an archive view waits for the tap whatever `isMine` says (the archive's
+  claim, its exporter's bytes; review y1-archvideo P2); a voice note's duration comes from its Ogg pages in Dart
   (`AudioProbeService.oggDurationMs`), ffmpeg waits for play. `video_thumb_gate_test`,
   `audio_probe_gate_test`.
 - A video's poster is the first sampled frame that is lit and past any fade-in (one Dart rule,
@@ -478,7 +479,14 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
   file or shard only on that exact device's data channel, never a sibling's.
 - The archive viewer's attachments are content files: each load seals them into
   `data_dir()/temp/archive_view_<random>/` (at_rest, never plain; nothing lands without the key
-  ring), the viewer reads them through `AtRest`/`AttachmentImage`, and they go with their key
+  ring), the viewer reads them through `AtRest`/`AttachmentImage`, its videos and voice notes play
+  through the loopback (`atRestMediaUrl`; `at_rest_server` serves `temp/archive_view_<hex>/<file>`
+  ONLY while a load holds that folder, never the rest of temp/; it once served none of temp/,
+  and through 0.15.2 the plain OS temp copies lay outside the data root, so no archived video
+  played from v0.12.0 to Dec 19; voice notes fell back to the bytes), a video's poster is cached in that same
+  folder (`VideoThumbnailService.thumbCachePathFor`, never files/; `at_rest` refuses any write
+  into a view folder no load holds and never makes one, so a cut ending after close cannot bring
+  it back), and with no poster the card names the file. They go with their key
   rows when `importedArchiveDataProvider` is disposed (`close_archive_view`, which refuses any
   other folder), at a process's first node start (`wipe_temp_dir`; a node restart inside a
   running app spares a folder an open viewer holds, `at_rest::hold_in_temp`, rr3 F8) and in

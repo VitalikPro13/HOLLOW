@@ -145,9 +145,11 @@ class VideoThumbnailService {
   /// Whether thumbnail extraction is available, meaning ffmpeg was found.
   static bool get isAvailable => findFfmpegBinary() != null;
 
-  /// Canonical local thumbnail cache path for a video file, always under
+  /// Canonical local thumbnail cache path for a video file, under
   /// `<data root>/files/` so thumbnails do not leak into the user's documents
-  /// or downloads. Null when [videoPath] is not a recognized video file path.
+  /// or downloads; an imported archive's video keeps its poster in its own
+  /// view folder, which goes when the viewer closes. Null when [videoPath] is
+  /// not a recognized video file path or its archive view has closed.
   ///
   /// Keyed by the whole path, size and modification time: two picks named
   /// `IMG_0001.MOV` in different folders, or a file replaced in place, are
@@ -164,11 +166,23 @@ class VideoThumbnailService {
           .convert(utf8.encode(identity))
           .toString()
           .substring(0, 32);
-      final filesDir = _hollowFilesDir();
-      return p.join(filesDir, '$base.thumb.webp');
+      final view = archiveViewOf(videoPath);
+      if (view != null && !Directory(view).existsSync()) return null;
+      return p.join(view ?? _hollowFilesDir(), '$base.thumb.webp');
     } catch (_) {
       return null;
     }
+  }
+
+  static final RegExp _viewName = RegExp(r'^archive_view_[0-9a-f]{32}$');
+
+  /// The archive viewer's folder `<data root>/temp/archive_view_<32 hex>`
+  /// holding [videoPath] directly (Rust `loader::is_view_name`), else null.
+  static String? archiveViewOf(String videoPath) {
+    final dir = p.normalize(p.absolute(p.dirname(videoPath)));
+    final temp = p.normalize(p.absolute(p.join(hollowDataDir, 'temp')));
+    if (p.dirname(dir) != temp) return null;
+    return _viewName.hasMatch(p.basename(dir)) ? dir : null;
   }
 
   static String _hollowFilesDir() {

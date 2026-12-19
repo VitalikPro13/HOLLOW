@@ -1,0 +1,288 @@
+{
+ "_": [
+  "y1-archvideo (Dec 19): an imported archive's videos show and play. One fresh peer writes a picture and a video to Saved messages, plays the video in the chat, exports the conversation as a Full archive, loads it under Archive > Imported and plays the archived video.",
+  "Fixtures (not in git): .team/archpic.png and .team/archclip.mp4, e.g. ffmpeg -f lavfi -i testsrc=duration=4:size=640x360:rate=30 -f lavfi -i sine=duration=4 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest .team/archclip.mp4. The archive lands at .team/y1av.hollow-archive for y1_archive_video_mobile.",
+  "run (Mac mini): FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Scenario y1_archive_video_desktop -Peers a=<letter> (after -Onboard -Fresh)"
+ ],
+ "peers": [
+  "a"
+ ],
+ "steps": [
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Accept",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Saved messages",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Saved messages",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "attach_file",
+   "path": "${REPO}/.team/archpic.png"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "picture ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "attach_file",
+   "path": "${REPO}/.team/archclip.mp4"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "field",
+   "value": "video ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "enter"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:VideoMessageBubble",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 4000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "y1av-00-saved-sent"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Play archclip.mp4",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "video_state",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "y1av-01-chat-video-plays"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Archive",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Messages",
+   "index": 0,
+   "soft": true
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ArchiveConversationList > text:Saved messages",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "a",
+   "op": "arm_file_pick",
+   "path": "${REPO}/.team/y1av.hollow-archive"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Export conversation",
+   "index": 1
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Export and sign",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "y1av-02-export-dialog-full"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Export and sign",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:Archive exported",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1000
+  },
+  {
+   "peer": "a",
+   "op": "arm_file_pick",
+   "path": "${REPO}/.team/y1av.hollow-archive"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Imported",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Load an archive",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:Direct messages ·",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "contains:Direct messages ·",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:VideoMessageBubble",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "expect_text",
+   "value": "picture ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "y1av-03-imported-viewer"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Play archclip.mp4",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "video_state",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "y1av-04-imported-video-plays"
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "nothing to undo: Saved messages only, no server"
+  }
+ ]
+}

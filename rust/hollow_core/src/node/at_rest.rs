@@ -626,7 +626,15 @@ fn land_sealed(
     fill: impl FnOnce(&Path, &[u8; 16], &FileKey) -> Result<(), String>,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        match archive_view_of(parent) {
+            // A view folder lives only while its load holds it, and only that load makes
+            // it: a poster cut ending after the viewer closed must not bring it back.
+            Some(view) if !is_held_in_temp(&view) => return Err("This archive view is closed".to_string()),
+            Some(_) => {}
+            None => {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
     }
     let (uid, fk) = mint_key()?;
     persist_key(&uid, &fk)?;
@@ -879,8 +887,21 @@ pub(crate) fn release_in_temp(name: &str) {
     temp_holds().lock().unwrap_or_else(|e| e.into_inner()).remove(name);
 }
 
-fn is_held_in_temp(name: &str) -> bool {
+pub(crate) fn is_held_in_temp(name: &str) -> bool {
     temp_holds().lock().unwrap_or_else(|e| e.into_inner()).contains(name)
+}
+
+/// The name of `dir` when it is an archive viewer's folder, `data_dir()/temp/<view>`.
+fn archive_view_of(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?;
+    if !crate::archive::loader::is_view_name(name) {
+        return None;
+    }
+    let temp = dir.parent()?;
+    let ours = crate::identity::data_dir().ok()?.join("temp");
+    let same = temp == ours
+        || matches!((std::fs::canonicalize(temp), std::fs::canonicalize(&ours)), (Ok(a), Ok(b)) if a == b);
+    same.then(|| name.to_string())
 }
 
 /// A new process, as far as the temp wipe can tell: nothing is held.

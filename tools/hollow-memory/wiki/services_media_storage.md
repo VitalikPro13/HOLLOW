@@ -209,7 +209,7 @@ The looping outgoing-call ring: you pressed Call and are waiting for the other s
 
 ## Video playback
 
-There is no progressive-playback server (`video_stream_server.dart` is gone): a video plays only once its file is complete, through the at-rest loopback (`atRestMediaUrl`), except storage-node files (S6, 0.16), which stream through the at-rest loopback's fill route (`~fill/`, `at_rest_server::fill_url`).
+There is no progressive-playback server (`video_stream_server.dart` is gone): a video plays only once its file is complete, through the at-rest loopback (`atRestMediaUrl`; an imported archive's video from its open view folder, `temp/archive_view_<hex>/`, which the loopback serves only while the viewer holds it), except storage-node files (S6, 0.16), which stream through the at-rest loopback's fill route (`~fill/`, `at_rest_server::fill_url`).
 
 ---
 
@@ -228,7 +228,7 @@ Static-only service that cuts a video's poster still (the image that rides the F
 | iOS | AVFoundation (`ios/Runner/VideoPoster.swift`, identical copy) | none |
 | Android | `MediaMetadataRetriever` (`VideoPoster.kt`) | none |
 
-The platform decoder never sees an attachment on disk: it would need a plaintext copy, and none is ever written. `AtRest.isManaged` resolves the path like Rust's `under_data_root` (`..` and links followed on the part that exists, a climbing missing tail refused) and answers managed when it cannot tell. The vault path's temp poster is written with `AtRest.write` and removed with `AtRest.remove`. A received video on a phone keeps the poster its sender shipped. Before t18 phones and macOS sent videos with no poster and no dimensions at all (no ffmpeg found), and Windows posters were black for any video that fades in longer than half a second.
+The platform decoder never sees an attachment on disk: it would need a plaintext copy, and none is ever written. `AtRest.isManaged` resolves the path like Rust's `under_data_root` (`..` and links followed on the part that exists, a climbing missing tail refused) and answers managed when it cannot tell. The vault path's temp poster is written with `AtRest.write` and removed with `AtRest.remove`. A received video on a phone keeps the poster its sender shipped. An imported archive carries no poster, so its videos show none on a phone or a release macOS build; the card then names the file (`VideoMessageBubble`, top-left badge, never on an album tile), and a poster a computer cuts for one is cached in the archive's view folder, so it goes when the viewer closes (`thumbCachePathFor`; a closed view gets none). Before t18 phones and macOS sent videos with no poster and no dimensions at all (no ffmpeg found), and Windows posters were black for any video that fades in longer than half a second.
 
 ### Choosing the frame
 

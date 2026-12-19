@@ -22,18 +22,38 @@ const STREAM_PIECE: usize = 1024 * 1024;
 
 /// The data-root folders whose files are content (HOL-SEC-254). The token rides
 /// every URL a player is handed, so nothing else under the root (identity,
-/// database, logs, profiles.json, temp) is ever served. Of a phone's kept picks
+/// database, logs, profiles.json, temp but an open archive view) is ever served. Of a phone's kept picks
 /// only the ringtone plays; a kept archive (whole conversations) never leaves.
 const CONTENT_FOLDERS: [&str; 5] = ["files", "audio_cache", "vault_cache", "shares", "kept/ringtone"];
 
 /// The content folder `rel` (relative to the data root) lies in, or `None`.
 /// Dot-named temps inside a folder hold that folder's own content in flight, so
 /// they are not refused: refusing them guarded nothing and broke dot-named shares.
-fn content_folder(rel: &Path) -> Option<&'static str> {
+fn content_folder(rel: &Path) -> Option<PathBuf> {
     if !matches!(rel.components().next(), Some(Component::Normal(_))) {
         return None;
     }
-    CONTENT_FOLDERS.into_iter().find(|f| rel.starts_with(f))
+    match CONTENT_FOLDERS.into_iter().find(|f| rel.starts_with(f)) {
+        Some(folder) => Some(PathBuf::from(folder)),
+        None => open_archive_view(rel),
+    }
+}
+
+/// `temp/<view>` for a file directly in an imported archive's view folder while a
+/// viewer load holds it: its attachments are content, sealed there for as long as the
+/// viewer is open. Never the rest of temp/ (plaintext staging), never a closed view.
+fn open_archive_view(rel: &Path) -> Option<PathBuf> {
+    let mut parts = rel.components();
+    let (Some(Component::Normal(temp)), Some(Component::Normal(view)), Some(Component::Normal(_)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let view = view.to_str()?;
+    let open = temp == "temp"
+        && crate::archive::loader::is_view_name(view)
+        && at_rest::is_held_in_temp(view);
+    open.then(|| Path::new("temp").join(view))
 }
 
 fn server_slot() -> &'static Mutex<Option<(u16, String)>> {
@@ -278,7 +298,7 @@ fn resolve(target: &str, token: &str) -> Option<PathBuf> {
     if !full.is_file() {
         return None;
     }
-    (content_folder(resolved) == Some(folder)).then_some(full)
+    (content_folder(resolved).as_ref() == Some(&folder)).then_some(full)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -824,6 +844,115 @@ mod tests {
             junction(&root.join("kept").join("ringtone").join("dir"), &root.join("kept").join("2_0"));
             let s = status_of(port, &format!("/{token}/kept/ringtone/dir/chat.hollow-archive"));
             assert!(s.starts_with("HTTP/1.1 404"), "a junction out of the ringtone folder: {s}");
+        }
+        unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
+    }
+
+    // y1-archvideo: an open archive view plays
+    /// An imported archive's videos and voice notes play from the folder a viewer load
+    /// sealed them into, `temp/archive_view_<32 hex>/`, while that load still holds it.
+    /// Nothing else in temp/ plays, nor a view folder no load holds (closed, or left by a
+    /// killed process), a look-alike name, a nested file, or a link out of the view.
+    #[test]
+    fn y1_only_an_open_archive_view_plays_from_temp() {
+        let _g = crate::node::resolver::test_lock();
+        let dir = crate::test_tmp::tempdir().expect("tempdir");
+        unsafe { std::env::set_var("HOLLOW_DATA_DIR", dir.path()) };
+        at_rest::reset_for_test();
+        let db = dir.path().join("messages.db").to_string_lossy().to_string();
+        at_rest::init(&db, &"7b".repeat(32)).expect("ring");
+        let root = dir.path();
+        let temp = root.join("temp");
+
+        let open = format!("archive_view_{}", "0123456789abcdef".repeat(2));
+        let other = format!("archive_view_{}", "00112233445566778899aabbccddeeff");
+        let shut = format!("archive_view_{}", "fedcba9876543210".repeat(2));
+        // Not a case twin of another name here: a case-blind disk (macOS) would open the same folder.
+        let upper = format!("archive_view_{}", "ABCDEF0123456789".repeat(2));
+        let short = "archive_view_0123456789abcdef".to_string();
+        let staged = "vthumb_ab12".to_string();
+        let held = [&open, &other, &upper, &short, &staged];
+        // A view folder is made by its load and written only while held; `shut` is one a
+        // killed process left behind.
+        for name in held.iter().copied().chain([&shut]) {
+            std::fs::create_dir_all(temp.join(name)).expect("view folder");
+            at_rest::hold_in_temp(name);
+            at_rest::write_all(&temp.join(name).join("clip.mp4"), b"archived video").expect("view file");
+        }
+        at_rest::release_in_temp(&shut);
+        at_rest::write_all(&temp.join(&open).join("sub").join("deep.mp4"), b"nested").expect("nested");
+        at_rest::write_all(&temp.join("clip.mp4"), b"loose in temp").expect("loose");
+        at_rest::write_all(&root.join("logs").join(&open).join("clip.mp4"), b"elsewhere").expect("elsewhere");
+        at_rest::write_all(&root.join("files").join("clip.mp4"), b"content").expect("content");
+        std::fs::write(root.join("profiles.json"), b"{\"secret\":1}").expect("profiles");
+
+        let clip = temp.join(&open).join("clip.mp4");
+        let url = media_url(&clip).expect("an open view's video gets a URL");
+        let rest = url.strip_prefix("http://127.0.0.1:").expect("loopback only");
+        let (port_s, path) = rest.split_once('/').expect("path");
+        let port: u16 = port_s.parse().expect("port");
+        let token = path.split('/').next().expect("token").to_string();
+        let (head, body) = http(port, &format!("GET /{path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+        assert!(head.starts_with("HTTP/1.1 200"), "an open view's video must play: {head}");
+        assert_eq!(body, b"archived video");
+        assert!(media_url(&temp.join(&other).join("clip.mp4")).is_ok(), "a second open view plays too");
+
+        let refused = [
+            temp.join(&shut).join("clip.mp4"),
+            temp.join(&upper).join("clip.mp4"),
+            temp.join(&short).join("clip.mp4"),
+            temp.join(&staged).join("clip.mp4"),
+            temp.join(&open).join("sub").join("deep.mp4"),
+            temp.join("clip.mp4"),
+            temp.join(&open),
+            root.join("logs").join(&open).join("clip.mp4"),
+        ];
+        for p in &refused {
+            assert!(media_url(p).is_err(), "{p:?} got a player URL");
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let s = status_of(port, &format!("/{token}/{rel}"));
+            assert!(s.starts_with("HTTP/1.1 404"), "{rel} must not be served: {s}");
+        }
+        for rel in [
+            format!("temp/{open}/../{shut}/clip.mp4"),
+            format!("temp%2F{open}%2F..%2F{shut}%2Fclip.mp4"),
+            format!("temp/{open}/..%2F..%2Fprofiles.json"),
+            format!("temp/{open}"),
+            "temp".to_string(),
+            format!("TEMP/{open}/clip.mp4"),
+            format!("files/../temp/{open}/clip.mp4"),
+        ] {
+            let s = status_of(port, &format!("/{token}/{rel}"));
+            assert!(s.starts_with("HTTP/1.1 404"), "{rel} must not be served: {s}");
+        }
+
+        #[cfg(unix)]
+        {
+            let out = temp.join(&open).join("link.mp4");
+            std::os::unix::fs::symlink(root.join("profiles.json"), &out).expect("link out");
+            assert!(media_url(&out).is_err(), "a link out of the view got a URL");
+            let s = status_of(port, &format!("/{token}/temp/{open}/link.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a link out of the view must not be served: {s}");
+            let across = temp.join(&open).join("hop.mp4");
+            std::os::unix::fs::symlink(temp.join(&other).join("clip.mp4"), &across).expect("link across");
+            let s = status_of(port, &format!("/{token}/temp/{open}/hop.mp4"));
+            assert!(s.starts_with("HTTP/1.1 404"), "a link into another view must not be served: {s}");
+            let linked = format!("archive_view_{}", "abababababababababababababababab");
+            std::os::unix::fs::symlink(root.join("files"), temp.join(&linked)).expect("linked view");
+            at_rest::hold_in_temp(&linked);
+            let s = status_of(port, &format!("/{token}/temp/{linked}/clip.mp4"));
+            at_rest::release_in_temp(&linked);
+            assert!(s.starts_with("HTTP/1.1 404"), "a view folder linked elsewhere must not be served: {s}");
+        }
+
+        // Closing the view (close_view releases its hold) ends its URLs at once.
+        at_rest::release_in_temp(&open);
+        let s = status_of(port, &format!("/{path}"));
+        assert!(s.starts_with("HTTP/1.1 404"), "a closed view must serve nothing: {s}");
+        assert!(media_url(&clip).is_err(), "a closed view got a player URL");
+
+        for name in held {
+            at_rest::release_in_temp(name);
         }
         unsafe { std::env::remove_var("HOLLOW_DATA_DIR") };
     }

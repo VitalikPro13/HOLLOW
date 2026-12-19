@@ -1,0 +1,118 @@
+{
+ "_": [
+  "y1-archvideo (Dec 19), the phone half: load the Full archive y1_archive_video_desktop exported (.team/y1av.hollow-archive) under Archive > Imported and play its video.",
+  "run (Mac mini): pwsh -NoProfile -File scripts/fleet.ps1 -Scenario y1_archive_video_mobile -Peers a=<letter> (iOS Simulator; FLEET_ANDROID_PEERS=<letter> for an emulator after adb push of the archive, then name the device path)"
+ ],
+ "peers": [
+  "a"
+ ],
+ "steps": [
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Archive",
+   "index": 0,
+   "why": "the Chats header's Archive icon"
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 2000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Imported",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "arm_file_pick",
+   "path": "${REPO}/.team/y1av.hollow-archive"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Load an archive",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:Direct messages ·",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "y1avm-00-imported-list"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "contains:Direct messages ·",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "type:VideoMessageBubble",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 3000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "y1avm-01-imported-viewer"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Play archclip.mp4",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "video_state",
+   "timeout_ms": 15000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "y1avm-02-imported-video-plays"
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "nothing to undo"
+  }
+ ]
+}

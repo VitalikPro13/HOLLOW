@@ -261,7 +261,7 @@ fn parse_file_metadata(file_meta_entries: &BTreeMap<String, Vec<u8>>) -> Vec<Arc
 /// Names a viewer load's folder under `data_dir()/temp`: the prefix and 32 hex digits.
 const VIEW_PREFIX: &str = "archive_view_";
 
-fn is_view_name(name: &str) -> bool {
+pub(crate) fn is_view_name(name: &str) -> bool {
     name.strip_prefix(VIEW_PREFIX)
         .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
@@ -1033,5 +1033,73 @@ mod x1_r4_view_tests {
         let data = crate::api::archive::load_archive(path).expect("a sealed archive opens");
         let dir = data.files_dir.expect("its picture landed");
         close_view(&dir).unwrap();
+    }
+}
+
+// y1-archvideo
+#[cfg(test)]
+mod y1_archvideo_tests {
+    use super::tests::{archive_of, viewer_root};
+    use super::*;
+    use crate::node::at_rest_server::media_url;
+    use std::path::PathBuf;
+
+    /// Vitalik Dec 19: an imported archive showed its pictures but its videos never
+    /// played. A video in an open view gets a player URL; once the view closes it gets none.
+    #[test]
+    fn y1_an_archived_video_plays_while_its_view_is_open() {
+        let (_g, _root) = viewer_root();
+        let video_meta = serde_json::to_vec(&serde_json::json!({
+            "file_id": "cd34", "file_name": "clip.mp4", "file_ext": "mp4", "mime_type": "video/mp4",
+            "size_bytes": 5, "is_image": false, "included": true,
+        }))
+        .unwrap();
+        let zip = archive_of(&[
+            ("files/cd34.mp4".to_string(), b"video".to_vec()),
+            ("files/cd34.meta.json".to_string(), video_meta),
+        ]);
+        let loaded = load_archive(&zip).unwrap();
+        assert!(loaded.file_metadata.iter().any(|f| f.file_id == "cd34" && f.included));
+        let dir = PathBuf::from(loaded.files_dir.expect("the video landed"));
+        let clip = dir.join("cd34.mp4");
+        let url = media_url(&clip);
+        close_view(dir.to_str().unwrap()).unwrap();
+        assert!(url.is_ok(), "an archived video got no player URL: {url:?}");
+        assert!(media_url(&clip).is_err(), "a closed view's video still got a URL");
+    }
+
+    /// Review P2 #1: a poster cut that ends after the viewer closed must not bring the
+    /// view folder back. A view folder takes writes only while a load holds it, and is
+    /// never made by a write; any other temp folder still is.
+    #[test]
+    fn y1_a_closed_archive_view_takes_no_write() {
+        let (_g, root) = viewer_root();
+        let zip = archive_of(&[
+            ("files/ab12.png".to_string(), b"image".to_vec()),
+            ("files/ab12.meta.json".to_string(), super::tests::meta("ab12", "png")),
+        ]);
+        let dir = PathBuf::from(load_archive(&zip).unwrap().files_dir.expect("landed"));
+        let at_rest = crate::node::at_rest::write_all;
+        at_rest(&dir.join("p1.thumb.webp"), b"poster").expect("an open view takes its poster");
+
+        close_view(dir.to_str().unwrap()).unwrap();
+        assert!(at_rest(&dir.join("p2.thumb.webp"), b"late").is_err(), "a closed view took a write");
+        assert!(!dir.exists(), "a late write brought a closed view back");
+
+        let unheld = root.path().join("temp").join(format!("archive_view_{}", "c".repeat(32)));
+        std::fs::create_dir_all(&unheld).unwrap();
+        assert!(at_rest(&unheld.join("x.webp"), b"x").is_err(), "an unheld view took a write");
+
+        // close_view erases before it releases: a write in between finds the name held
+        // and the folder gone, and must not make it again.
+        let erasing = format!("archive_view_{}", "d".repeat(32));
+        crate::node::at_rest::hold_in_temp(&erasing);
+        let gone = root.path().join("temp").join(&erasing);
+        let late = at_rest(&gone.join("x.webp"), b"x");
+        crate::node::at_rest::release_in_temp(&erasing);
+        assert!(late.is_err() && !gone.exists(), "a write made a view folder");
+
+        let staged = root.path().join("temp").join("vthumb_ab12").join("x.webp");
+        at_rest(&staged, b"x").expect("another temp folder is still made by a write");
     }
 }
