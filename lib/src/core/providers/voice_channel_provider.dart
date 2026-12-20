@@ -370,9 +370,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// branches. SOFT: with no branch rung the viewer still gets a direct PC.
   static const int maxDirectShareCopies = 1;
 
-  /// Most member ids a watch names in `relay_with`; more are left out and
-  /// still refused by both ends of a leg.
-  static const int maxRelayWithHint = 64;
+  /// Most forwarder refusals we answer per watched share; past them a refusal
+  /// walks the failure ladder, so a sharer naming forwarder after forwarder
+  /// cannot keep us answering.
+  static const int maxAssignRefusals = 8;
 
   VoiceChannelService? _service;
 
@@ -425,9 +426,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
 
   /// Sharer side: per-watcher route hint, forwarding capability and privacy
   /// flags from their screen_watch. Candidates = fwd_capable && route ==
-  /// 'direct'; relayPrivate viewers only ever route through operator infra;
-  /// relayWith names the members a watcher's leg would keep relay-only, so it
-  /// neither rides nor serves them (null = an older client that said nothing).
+  /// 'direct'; relayPrivate viewers only ever route through operator infra.
   final Map<
           String,
           ({
@@ -436,13 +435,17 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
             bool relayPrivate,
             bool fwdSimulcast,
             bool fwdFeed,
-            Set<String>? relayWith,
           })>
       _watcherRoutes = {};
 
   /// Forwarders that FAILED for a viewer this share session; never re-assigned
   /// to the same viewer, and two failures mean the viewer goes direct.
   final Map<String, Set<String>> _viewerFwdFailures = {};
+
+  /// Peer forwarders each viewer refused this share session (HOL-SEC-237):
+  /// never named to that viewer again. Unlike a failure, a refusal costs no
+  /// rung of the ladder; it is bounded by the watchers and branches we hold.
+  final Map<String, Set<String>> _viewerFwdRefusals = {};
 
   /// Max REMOTE downstream viewers per viewer-peer forwarder (its display is free).
   static const int maxPeerForwarderLegs = 3;
@@ -455,6 +458,10 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// Viewer side: forwarder fallback attempts per origin this watch session.
   /// Ladder = peer forwarder -> VPS forwarder -> direct+TURN, so two attempts.
   final Map<String, int> _fwdFallbackCount = {};
+
+  /// Viewer side: forwarder refusals answered per origin this watch session,
+  /// at most [maxAssignRefusals].
+  final Map<String, int> _assignRefusals = {};
 
   /// Our ROUTABLE device peer id, cached for the self-assignment check.
   String? _myDevicePeerId;
@@ -2358,6 +2365,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       _watcherDisplays.clear();
       _watcherRoutes.clear();
       _viewerFwdFailures.clear();
+      _viewerFwdRefusals.clear();
       // Unregister at every forwarder BEFORE the session ids clear, since the
       // unregister envelopes need the origin.
       await _teardownAllBranches(unregister: true, demote: false);
@@ -2984,10 +2992,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     final relayPrivate = v['relay_private'] as bool? ?? false;
     final fwdSimulcast = v['fwd_simulcast'] as bool? ?? false;
     final fwdFeed = v['fwd_feed'] as bool? ?? false;
-    final relayWithRaw = v['relay_with'];
-    final relayWith = relayWithRaw is List
-        ? relayWithRaw.whereType<String>().take(maxRelayWithHint).toSet()
-        : null;
+    final refused = v['refused'] as String? ?? '';
     debugPrint('[HOLLOW-VC] Screen watch from $peerId: want=$want '
         'viewer=${viewerW}x$viewerH route=$route '
         'fwd_capable=$fwdCapable relay_private=$relayPrivate '
@@ -3008,8 +3013,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         relayPrivate: relayPrivate,
         fwdSimulcast: fwdSimulcast,
         fwdFeed: fwdFeed,
-        relayWith: relayWith,
       );
+      // A refusal takes the viewer off the refused branch first, so the
+      // direct_failed path below records no failure for it.
+      if (refused.isNotEmpty && !await _takeAssignRefusal(peerId, refused)) {
+        return;
+      }
 
       // A relay-routed step-3-capable viewer (non-empty route; old viewers must
       // never receive vc_screen_assign) is served THROUGH a forwarder: one
@@ -3216,21 +3225,41 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// Whether [forwarderPeer] may carry our share, for [viewer] when named. A
   /// forwarder leg has no ICE servers, so each one hands its far end the
   /// address of the near one (HOL-SEC-237): our leg to the forwarder must be
-  /// one our policy connects directly, and neither the forwarder nor the
-  /// viewer said its leg to the other is relay-only. Each end still refuses
-  /// on its own; this only keeps us from picking a leg one of them refuses.
-  /// The VPS forwarder is the relay's own box and is never judged here.
+  /// one our policy connects directly, and [viewer] must not have refused it.
+  /// We never learn who else a viewer keeps relayed: each end refuses on its
+  /// own (the viewer's assign gate, the forwarder's node). The VPS forwarder
+  /// is the relay's own box and is never judged here.
   bool _peerForwarderAllowed(String forwarderPeer, {String? viewer}) {
     if (ref.read(iceConfigProvider.notifier).relayOnlyWith(forwarderPeer)) {
       return false;
     }
     if (viewer == null || viewer == forwarderPeer) return true;
-    final viewerRefuses =
-        _watcherRoutes[viewer]?.relayWith?.contains(forwarderPeer) ?? false;
-    final forwarderRefuses =
-        _watcherRoutes[forwarderPeer]?.relayWith?.contains(viewer) ?? false;
-    return !viewerRefuses && !forwarderRefuses;
+    return !(_viewerFwdRefusals[viewer]?.contains(forwarderPeer) ?? false);
   }
+
+  /// Takes [viewer]'s refusal of the peer forwarder [forwarder]: it is never
+  /// named to that viewer again this share. True when the viewer rode that
+  /// branch and needs a new pick now; a refusal of an assignment we already
+  /// replaced changes nothing else. Only a forwarder we could have named
+  /// counts, so a viewer cannot grow the set past our watchers and branches.
+  Future<bool> _takeAssignRefusal(String viewer, String forwarder) async {
+    if (forwarder == viewer) return false;
+    final named = _fwdBranches[forwarder];
+    if (named == null ? !_watchers.contains(forwarder) : !named.isPeer) {
+      return false;
+    }
+    (_viewerFwdRefusals[viewer] ??= <String>{}).add(forwarder);
+    final current = _branchOf(viewer);
+    if (current == null || current.forwarderId != forwarder) return false;
+    _vcLog('[HOLLOW-VC] Viewer $viewer refused forwarder $forwarder — '
+        'picking again');
+    await _removeViewerFromBranch(current, viewer);
+    return true;
+  }
+
+  @visibleForTesting
+  Set<String> debugFwdRefusalsOf(String viewer) =>
+      Set.unmodifiable(_viewerFwdRefusals[viewer] ?? const <String>{});
 
   /// Static selection for a relay-routed [viewer]: an existing peer branch with
   /// capacity, a promotable candidate, the VPS forwarder, or null (direct+TURN).
@@ -4055,8 +4084,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     if (!isInfra &&
         ref.read(iceConfigProvider.notifier).relayOnlyWith(forwarder)) {
       _vcLog('[HOLLOW-VC] screen_assign names a peer forwarder our leg to it '
-          'would keep relay-only — refusing, walking the ladder');
-      _fallbackToDirect(originPeer);
+          'would keep relay-only — refusing it');
+      _refuseAssignment(originPeer, forwarder);
       return;
     }
     _myDevicePeerId ??= await network_api.getLocalDevicePeerId();
@@ -4310,8 +4339,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// Whether this client may serve as a viewer-peer forwarder: desktop only,
   /// gated on the "Peer media forwarding" toggle and NEVER under "Always relay
   /// calls". The engine's legs carry no ICE servers, so each leg is judged
-  /// alone (HOL-SEC-237): the watch names the members we keep relay-only
-  /// ([_relayWithHint]), we say no capability to a sharer we keep relay-only,
+  /// alone (HOL-SEC-237): we say no capability to a sharer we keep relay-only,
   /// and the node refuses a register or attach from such a peer.
   bool _canForwardShares() {
     if (kIsWeb) return false;
@@ -4320,22 +4348,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
     if (ref.read(alwaysRelayCallsProvider)) return false;
     return ref.read(peerForwardingProvider);
-  }
-
-  /// The members in this room our leg would keep relay-only, at most
-  /// [maxRelayWithHint]: the sharer never routes us through them nor them
-  /// through us. A member who joins later is not named; its forwarder leg is
-  /// still refused by both ends.
-  List<String> _relayWithHint(String sharerPeer) {
-    final sid = state.currentServerId;
-    final cid = state.currentChannelId;
-    if (sid == null || cid == null) return const [];
-    final ice = ref.read(iceConfigProvider.notifier);
-    final me = _myDevicePeerId;
-    return [
-      for (final p in state.participants[sid]?[cid] ?? const <String>{})
-        if (p != sharerPeer && p != me && ice.relayOnlyWith(p)) p,
-    ].take(maxRelayWithHint).toList();
   }
 
   /// Build a want=true screen_watch payload for [sharerPeer], shared by every
@@ -4365,9 +4377,9 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       // Privacy: forced-relay viewers only ever route through OPERATOR
       // infrastructure, so the sharer skips the peer rungs.
       'relay_private': ref.read(alwaysRelayCallsProvider),
-      // Members our leg keeps relay-only: never our forwarder, never ours to
-      // serve (HOL-SEC-237).
-      'relay_with': _relayWithHint(sharerPeer),
+      // Never the members our leg keeps relay-only (HOL-SEC-237): that list
+      // would tell the sharer who we blocked and who is not our friend. We
+      // refuse a forwarder we keep relayed when one is named.
       // The sharer offers a simulcast ingest only to forwarders that said so:
       // an old engine would interleave both layers down one egress stream.
       'fwd_simulcast': canFwd,
@@ -4451,23 +4463,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// "direct_failed" so the sharer descends its ladder. Two attempts per watch
   /// session; after that the 20 s watch timeout gives up with the toast.
   void _fallbackToDirect(String originPeer) {
-    final prev = _screenAssignments.remove(originPeer);
-    if (prev != null) {
-      network_api
-          .forwarderSendSignal(
-            forwarderPeerId: prev.forwarder,
-            signalType: 'fwd_detach',
-            payload: jsonEncode({
-              'origin': {
-                'peer': originPeer,
-                'kind': prev.kind,
-                'stream': prev.stream,
-              },
-            }),
-          )
-          .catchError((_) {});
-      _maybeLeaveFwdRoom(prev.forwarder);
-    }
+    _dropAssignment(originPeer);
     if (!state.watchingScreenShares.contains(originPeer)) return;
     final attempts = _fwdFallbackCount[originPeer] ?? 0;
     if (attempts >= 2) return;
@@ -4497,6 +4493,56 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       stopWatchingScreenShare(originPeer);
       _toast("Couldn't connect to the screen share", HollowToastType.error);
     });
+  }
+
+  /// Tells [originPeer] at once that we will not take [forwarder] for its
+  /// share, so it picks again (HOL-SEC-237). The watch names that forwarder and
+  /// nothing else: never why, never who else we keep relayed. `route` stays
+  /// "direct_failed" so an older sharer walks its ladder as before.
+  void _refuseAssignment(String originPeer, String forwarder) {
+    final answered = _assignRefusals[originPeer] ?? 0;
+    if (answered >= maxAssignRefusals) {
+      _fallbackToDirect(originPeer);
+      return;
+    }
+    _dropAssignment(originPeer);
+    if (!state.isInVoiceChannel) return;
+    _assignRefusals[originPeer] = answered + 1;
+    network_api
+        .voiceChannelSendSignal(
+          serverId: state.currentServerId!,
+          channelId: state.currentChannelId!,
+          peerId: originPeer,
+          signalType: 'screen_watch',
+          payload: jsonEncode({
+            ..._watchPayload(originPeer, route: 'direct_failed'),
+            'refused': forwarder,
+          }),
+        )
+        .catchError((_) {});
+    // A sharer that never picks again still meets the no-show ladder.
+    _armWatchNoShowTimer(originPeer);
+  }
+
+  /// Forgets our forwarder assignment for [originPeer] and detaches from it.
+  void _dropAssignment(String originPeer) {
+    final prev = _screenAssignments.remove(originPeer);
+    if (prev != null) {
+      network_api
+          .forwarderSendSignal(
+            forwarderPeerId: prev.forwarder,
+            signalType: 'fwd_detach',
+            payload: jsonEncode({
+              'origin': {
+                'peer': originPeer,
+                'kind': prev.kind,
+                'stream': prev.stream,
+              },
+            }),
+          )
+          .catchError((_) {});
+      _maybeLeaveFwdRoom(prev.forwarder);
+    }
   }
 
   /// Re-requests per originator for a dead DIRECT incoming leg. Separate from
@@ -4861,6 +4907,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
             originPeer: originPeer, kind: 'screen', active: false)
         .catchError((_) {});
     _fwdFallbackCount.remove(originPeer);
+    _assignRefusals.remove(originPeer);
     _directRerequestCount.remove(originPeer);
   }
 
@@ -4981,6 +5028,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // fwd room is the forwarder's own cleanup signal too.
     _watcherRoutes.clear();
     _viewerFwdFailures.clear();
+    _viewerFwdRefusals.clear();
     // Stop feeding anyone: the far forwarder should learn it now.
     for (final entry in _feedingFor.entries) {
       network_api
@@ -5012,6 +5060,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         _screenAssignments.values.map((a) => a.forwarder).toSet();
     _screenAssignments.clear();
     _fwdFallbackCount.clear();
+    _assignRefusals.clear();
     _directRerequestCount.clear();
     _selfAttachRetried.clear();
     for (final fwd in fwdRooms) {

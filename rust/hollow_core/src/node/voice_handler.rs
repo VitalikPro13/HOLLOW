@@ -1573,6 +1573,12 @@ pub(crate) async fn handle_voice_channel_send_signal(
     }
 }
 
+/// A watch's refused forwarder, kept only when it is shaped like a peer id: it is
+/// peer input on the way in and Dart compares it to its branch ids.
+fn refused_forwarder(id: String) -> String {
+    if crate::crdt::peer_id_shape(&id) { id } else { String::new() }
+}
+
 /// Build the outbound voice-channel signal envelope. Signal types are WHITELISTED:
 /// an unknown type logs and yields `None`, and a known type with an unparseable
 /// payload silently yields `None`.
@@ -1638,6 +1644,7 @@ fn build_vc_signal_envelope(
             relay_private: v["relay_private"].as_bool().unwrap_or(false),
             fwd_simulcast: v["fwd_simulcast"].as_bool().unwrap_or(false),
             fwd_feed: v["fwd_feed"].as_bool().unwrap_or(false),
+            refused: refused_forwarder(jstr(&v, "refused")),
             target: None,
         }),
         "screen_assign" => parsed.and_then(|v| {
@@ -2649,14 +2656,18 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
     relay_private: bool,
     fwd_simulcast: bool,
     fwd_feed: bool,
+    refused: String,
 ) {
     let vc_key = format!("{sid}:{cid}");
     if !is_vc_participant(voice_channel_participants, &vc_key, &sender_peer_id) {
         hollow_log!("[HOLLOW-SECURITY] BLOCKED VC screen watch from non-participant {sender_peer_id} in {cid}");
         return;
     }
-    hollow_log!("[HOLLOW-VC] Screen watch from {sender_peer_id}: want={want} viewer={viewer_width}x{viewer_height} route={route} fwd_capable={fwd_capable} relay_private={relay_private} fwd_simulcast={fwd_simulcast} fwd_feed={fwd_feed}");
-    let payload = serde_json::json!({
+    let refused = refused_forwarder(refused);
+    hollow_log!("[HOLLOW-VC] Screen watch from {sender_peer_id}: want={want} viewer={viewer_width}x{viewer_height} route={route} fwd_capable={fwd_capable} relay_private={relay_private} fwd_simulcast={fwd_simulcast} fwd_feed={fwd_feed} refusal={}", !refused.is_empty());
+    // Only the fields Dart reads, named one by one: whatever else a peer's watch
+    // carried (an old client's `relay_with` list) never reaches the sharer.
+    let mut payload = serde_json::json!({
         "want": want,
         "viewer_width": viewer_width,
         "viewer_height": viewer_height,
@@ -2665,7 +2676,11 @@ pub(crate) async fn handle_envelope_voice_channel_screen_watch(
         "relay_private": relay_private,
         "fwd_simulcast": fwd_simulcast,
         "fwd_feed": fwd_feed,
-    }).to_string();
+    });
+    if !refused.is_empty() {
+        payload["refused"] = serde_json::Value::String(refused);
+    }
+    let payload = payload.to_string();
     let _ = event_tx.send(NetworkEvent::VoiceChannelSignal {
         server_id: sid, channel_id: cid, peer_id: sender_peer_id,
         signal_type: "screen_watch".to_string(), payload,
@@ -2796,6 +2811,73 @@ mod tests {
 
     fn origin(peer: &str) -> Box<StreamOrigin> {
         Box::new(StreamOrigin { peer: peer.into(), kind: "screen".into(), stream: "abcd1234".into() })
+    }
+
+    /// HOL-SEC-237 (Option A): what our own watch hands the node leaves without any
+    /// list of relayed members, and its refusal only when it names a peer.
+    #[test]
+    fn an_outgoing_watch_carries_no_relay_list_and_only_a_peer_shaped_refusal() {
+        let fwd = "12D3KooWFwdFwdFwdFwdFwdFwdFwdFwdFwdFwdFwdFwdFwd";
+        let payload = serde_json::json!({
+            "want": true, "route": "direct_failed",
+            "relay_with": ["12D3KooWAliceAliceAliceAliceAliceAliceAlice"],
+            "refused": fwd,
+        });
+        let env = build_vc_signal_envelope("screen_watch", "s", "c", &payload.to_string()).unwrap();
+        let wire = serde_json::to_value(&env).unwrap();
+        assert!(wire.get("relay_with").is_none(), "{wire}");
+        assert!(!wire.to_string().contains("Alice"), "{wire}");
+        assert_eq!(wire["refused"], fwd);
+
+        let payload = serde_json::json!({"want": true, "route": "direct_failed", "refused": "not a peer"});
+        let env = build_vc_signal_envelope("screen_watch", "s", "c", &payload.to_string()).unwrap();
+        assert!(serde_json::to_value(&env).unwrap().get("refused").is_none());
+    }
+
+    /// Both swarm arms (Olm and MLS) hand the watch's refusal on; no current
+    /// sender puts a targeted watch on MLS, so only this guard sees that arm.
+    #[test]
+    fn both_swarm_arms_pass_a_watchs_refusal_on() {
+        let swarm = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/swarm.rs"),
+        )
+        .expect("read swarm.rs");
+        let arms: Vec<&str> = swarm
+            .split("handle_envelope_voice_channel_screen_watch(")
+            .skip(1)
+            .map(|rest| &rest[..rest.find(").await;").expect("end of call")])
+            .collect();
+        assert_eq!(arms.len(), 2, "the Olm and the MLS arm");
+        for args in arms {
+            assert!(args.trim_end().ends_with("fwd_feed, refused,"), "an arm drops the refusal: {args}");
+        }
+    }
+
+    /// A peer's watch is judged again on receipt: a refusal that names no peer
+    /// never reaches the sharer's Dart, one that does arrives alone.
+    #[tokio::test]
+    async fn a_received_watch_hands_dart_only_a_peer_shaped_refusal() {
+        let participants = HashMap::from([(
+            "srv:vc".to_string(),
+            std::collections::HashSet::from(["viewer-dev".to_string()]),
+        )]);
+        let (tx, mut rx) = mpsc::channel::<NetworkEvent>(8);
+        let fwd = "12D3KooWFwdFwdFwdFwdFwdFwdFwdFwdFwdFwdFwdFwdFwd";
+        let mut heard = Vec::new();
+        for refused in ["not a peer", fwd] {
+            handle_envelope_voice_channel_screen_watch(
+                &participants, &tx, "viewer-dev".into(), "srv".into(), "vc".into(), true,
+                0, 0, "direct_failed".into(), false, false, false, false, refused.into(),
+            ).await;
+            match rx.try_recv() {
+                Ok(NetworkEvent::VoiceChannelSignal { payload, .. }) => {
+                    heard.push(serde_json::from_str::<serde_json::Value>(&payload).unwrap());
+                }
+                _ => panic!("the watch must reach Dart"),
+            }
+        }
+        assert!(heard[0].get("refused").is_none(), "{}", heard[0]);
+        assert_eq!(heard[1]["refused"], fwd);
     }
 
     /// Section 2 item 8c. Both lanes charge the VC bucket through `is_vc_signal`, so
@@ -3224,7 +3306,7 @@ mod tests {
             let (s, i, c) = at();
             handle_envelope_voice_channel_screen_ice(p, &tx, s, i, c, "candidate:1".into(), "0".into(), 0, "sender".into(), None, me).await;
             let (s, i, c) = at();
-            handle_envelope_voice_channel_screen_watch(p, &tx, s, i, c, true, 1280, 720, "direct".into(), false, false, false, false).await;
+            handle_envelope_voice_channel_screen_watch(p, &tx, s, i, c, true, 1280, 720, "direct".into(), false, false, false, false, String::new()).await;
             let (s, i, c) = at();
             handle_envelope_voice_channel_leg_restart(p, &tx, s, i, c).await;
             let (s, i, c) = at();

@@ -661,7 +661,6 @@ void main() {
               'want': true,
               'route': 'direct',
               'fwd_capable': true,
-              'relay_with': const <String>[],
             }),
             'srv',
             'vc');

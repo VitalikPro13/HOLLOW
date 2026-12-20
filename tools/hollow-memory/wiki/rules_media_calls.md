@@ -63,8 +63,13 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   through its checks), never re-decide in Dart. SDPs go through `sdpForLeg` and
   candidates through `candidateForLeg`; never build from `ref.read(iceConfigProvider)`
   (the trusted-peer config). A peer forwarder leg hands its far end our address (no ICE
-  servers): both ends judge it (`relay_with` hint, `_peerForwarderAllowed(f, viewer:)`,
-  the `screen_assign` gate, the node's `fwd_serve_refusal`); friends forward without the
+  servers): both ends judge it (`_peerForwarderAllowed(f, viewer:)`, the `screen_assign`
+  gate, the node's `fwd_serve_refusal`); the viewer's list of members it keeps relayed
+  NEVER leaves the device (it would show the sharer its blocks): it refuses the one
+  forwarder named, at once, in a watch whose `refused` names only that forwarder, and the
+  sharer picks again. A new watch field needs the envelope, the outgoing parse, both swarm
+  arms and the handler's payload, which names its keys one by one (so nothing else a peer
+  adds reaches Dart); a field Dart alone adds silently never arrives; friends forward without the
   toggle. Legs to the RELAY's forwarder strip non-public candidates (`sdpForForwarder`,
   Rust `fwd_envelope_for`); peer-forwarder legs keep LAN hosts (friends on one LAN).
   Rust scrubs our signals again (`node/ice_privacy.rs::outgoing`). The ONLY STUN server
