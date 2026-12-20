@@ -133,6 +133,32 @@ void main() {
         isTrue);
   });
 
+  test('no CocoaPods anywhere in the Apple apps', () {
+    for (final platform in ['ios', 'macos']) {
+      expect(File('$platform/Podfile').existsSync(), isFalse);
+      expect(File('$platform/Podfile.lock').existsSync(), isFalse);
+      expect(_read('$platform/Runner.xcodeproj/project.pbxproj'), isNot(contains('Pods')));
+      expect(_read('$platform/Runner.xcworkspace/contents.xcworkspacedata'),
+          isNot(contains('Pods')));
+    }
+    expect(Directory('third_party/apple_pods').existsSync(), isFalse);
+    // A Pods include left in any xcconfig links whatever a stale, gitignored
+    // Pods/ folder in an old checkout still holds.
+    final configs = [
+      for (final dir in ['ios', 'macos'])
+        for (final f in Directory(dir).listSync(recursive: true, followLinks: false))
+          if (f is File && f.path.endsWith('.xcconfig'))
+            if (!RegExp(r'[/\\](Pods|\.symlinks|ephemeral)[/\\]').hasMatch(f.path)) f,
+    ];
+    expect(configs.length, greaterThanOrEqualTo(12));
+    for (final config in configs) {
+      expect(config.readAsStringSync(), isNot(contains('Pods')), reason: config.path);
+    }
+    for (final script in ['scripts/build_macos_release.sh', 'scripts/build_ios.sh']) {
+      expect(_read(script), isNot(contains('pod install')));
+    }
+  });
+
   test('Swift packages resolve only from the committed lock', () {
     final ignore = _read('.gitignore');
     final resolve = _read('scripts/apple_spm_resolve.sh');

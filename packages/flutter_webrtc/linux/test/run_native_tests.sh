@@ -118,10 +118,10 @@
 #                keeps a bounded number of channels, each sink survives a reader
 #                on another thread, and 20 s of glare teardowns never empty a
 #                pending engine task (the Dec 13 abort). Several processes, since
-#                a corrupted heap shows in some runs only (WebRTC pod, macOS;
+#                a corrupted heap shows in some runs only (WebRTC, macOS;
 #                SOAK_SECONDS, CLASSES_DIR = another copy of
 #                macos/flutter_webrtc/Sources/flutter_webrtc,
-#                WEBRTC_FW = the pod's macOS slice, log-sink-severity-darwin too).
+#                WEBRTC_FW = WebRTC's macOS slice, log-sink-severity-darwin too).
 # No argument runs MODES, or every mode. Extra compiler flags (e.g.
 # -DHOLLOW_OLD_CALLER) ride CXXFLAGS_EXTRA; WRAPPER_DIR, COMMON_DIR, LINUX_DIR
 # and LIBWEBRTC_INCLUDE point at another copy of the sources under test. ASan
@@ -138,13 +138,12 @@ common="${COMMON_DIR:-$plugin/common/cpp}"
 mac_src="$plugin/macos/flutter_webrtc/Sources/flutter_webrtc"
 mac_inc="$mac_src/include/flutter_webrtc"
 ios_inc="$plugin/ios/flutter_webrtc/Sources/flutter_webrtc/include/flutter_webrtc"
-# The macOS slice of WebRTC.xcframework: WEBRTC_FW, else a CocoaPods copy,
-# else the Swift package artifact a macOS build of the app fetched.
+# The macOS slice of WebRTC.xcframework: WEBRTC_FW, else the Swift package
+# artifact a macOS build of the app fetched.
 webrtc_fw() {
   if [ -n "${WEBRTC_FW:-}" ]; then echo "$WEBRTC_FW"; return; fi
   local xc
-  for xc in "$repo"/macos/Pods/WebRTC-SDK/WebRTC.xcframework "$repo"/ios/Pods/WebRTC-SDK/WebRTC.xcframework \
-            $(find "$repo/build/macos" -maxdepth 8 -type d -name WebRTC.xcframework 2>/dev/null); do
+  for xc in $(find "$repo/build/macos" -maxdepth 8 -type d -name WebRTC.xcframework 2>/dev/null); do
     ls -d "$xc"/macos* 2>/dev/null | head -1 && return
   done
 }

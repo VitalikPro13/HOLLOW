@@ -99,7 +99,7 @@ if [ "$MODE" = archive ]; then
   rm -rf "$OUT"
   mkdir -p "$OUT"
   flutter pub get --enforce-lockfile
-  # Writes Generated.xcconfig (version + build) and runs pod install; the archive
+  # Writes Generated.xcconfig (version + build) and the plugin Swift package; the archive
   # below runs the Flutter and cargokit build phases itself.
   flutter build ios --config-only --release --no-codesign --build-name "$VERSION" --build-number "$BUILD"
   bash "$SCRIPT_DIR/apple_spm_resolve.sh" ios

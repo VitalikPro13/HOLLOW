@@ -3,7 +3,7 @@
 # says when to run it and what to do with the result.
 #
 # No job that holds a key runs code we did not write. Every build (pub packages,
-# CocoaPods, cargo build scripts, Xcode script phases, CMake) runs in a job with
+# Swift packages, cargo build scripts, Xcode script phases, CMake) runs in a job with
 # no secret and no environment; a signing job gets the build as a tar whose
 # sha256 the build job published as an output, and runs only Apple's tools and
 # this repository's scripts:
@@ -184,13 +184,13 @@ jobs:
       - name: hollow_core built by the pinned rustc
         run: bash scripts/apple_ci_rustc_check.sh build/macos/Build/Products/Release/Hollow.app/Contents/Frameworks/hollow_core.framework/Versions/A/hollow_core
 
-      # pub get runs --enforce-lockfile, cargo --locked, the Podfile pins
-      # WebRTC-SDK by sha256, Swift packages resolve only from Package.resolved
-      # (scripts/apple_spm_resolve.sh) and fvp's Swift package pins mdk by
-      # checksum: a lock that moved means the build resolved something the
-      # commit did not name.
+      # pub get runs --enforce-lockfile, cargo --locked, Swift packages resolve
+      # only from Package.resolved (scripts/apple_spm_resolve.sh), and the
+      # flutter_webrtc and fvp Swift packages pin WebRTC and mdk by checksum: a
+      # lock that moved means the build resolved something the commit did not
+      # name.
       - name: Locks unchanged
-        run: git diff --exit-code -- pubspec.lock rust/hollow_core/Cargo.lock macos/Podfile.lock macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
+        run: git diff --exit-code -- pubspec.lock rust/hollow_core/Cargo.lock macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
       - name: Pack the app
         id: pack
@@ -456,7 +456,7 @@ jobs:
         run: bash scripts/apple_ci_rustc_check.sh build/ios_release/Runner.xcarchive/Products/Applications/Runner.app/Frameworks/hollow_core.framework/hollow_core
 
       - name: Locks unchanged
-        run: git diff --exit-code -- pubspec.lock rust/hollow_core/Cargo.lock ios/Podfile.lock ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
+        run: git diff --exit-code -- pubspec.lock rust/hollow_core/Cargo.lock ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
       - name: Pack the archive
         id: pack

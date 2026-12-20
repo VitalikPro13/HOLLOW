@@ -126,8 +126,8 @@ release pipeline is the `release` skill.
   WHOLE app when one plugin lacks `<ios|macos|darwin>/<name>/Package.swift`, so every Apple
   plugin must ship one: a podspec-only plugin gets a version that has it, or a vendored copy
   under `packages/` with one (or with its Apple entries removed). The build log's "do not
-  support Swift Package Manager" block must stay empty (the flutter_webrtc fork is the last
-  pod until its 1.8.0 rebase).
+  support Swift Package Manager" block must stay empty, and there is no Podfile: a pod
+  plugin would make Flutter write one back.
 - hollow_core is NOT a plugin on Apple (`rust_builder/pubspec.yaml` lists android, linux,
   windows only): it is the `hollow_core` framework target in both `Runner.xcodeproj`s. Its
   first phase runs `rust_builder/cargokit/build_xcode.sh` (deletes the old

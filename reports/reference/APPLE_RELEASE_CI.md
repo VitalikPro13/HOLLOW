@@ -20,7 +20,7 @@ an environment or an Apple account: that is the dry run that proves the pipeline
 ### The rule the jobs follow
 
 No job that holds a key runs code we did not write. Building runs pub packages,
-CocoaPods podspecs (Ruby), cargo build scripts, Xcode script phases and CMake; any of
+Swift package manifests, cargo build scripts, Xcode script phases and CMake; any of
 them could read a secret the job holds (a hosted runner gives every step passwordless
 sudo, so step-scoped secrets are no wall). So every build runs in a job with no secret
 and no environment, and a signing job runs only Apple's tools (`codesign`, `security`,
@@ -138,7 +138,7 @@ files with the two hashes `macos-release` wrote to the run's summary page.
 | Dart packages | `flutter pub get --enforce-lockfile`, then `git diff --exit-code pubspec.lock` |
 | Crates | `--locked` on release builds (`rust/hollow_core/cargokit.yaml`), then `git diff --exit-code Cargo.lock` |
 | Swift packages (Firebase, flutterfire, file_picker's DK* packages, fvp, every other Swift plugin) | the committed `ios/` and `macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved`: `scripts/apple_spm_resolve.sh` resolves with `-onlyUsePackageVersionsFromResolvedFile` (the iOS archive passes it too), then `git diff --exit-code` on both |
-| mdk, WebRTC-SDK pods | `third_party/apple_pods/*.podspec.json`: tagged release assets with `sha256` (mdk = the v0.36.0 release); `Podfile.lock` must not move |
+| WebRTC, mdk | the `binaryTarget` checksums in the flutter_webrtc fork's and fvp's `Package.swift`, which Swift Package Manager verifies before it unpacks anything |
 | opus, libogg (screen audio helper) | `URL_HASH SHA256` in its CMakeLists |
 | Apple intermediates | Developer ID G2 + Developer ID CA (macOS), WWDR G3 (iOS): sha256 in `scripts/apple_ci_keychain.sh` |
 | DMG layout | `scripts/macos_dmg/layout.sha256`; `make_layout.py`'s two pip packages are pinned by hash in `make_layout.requirements.txt` (offline tool, never CI) |

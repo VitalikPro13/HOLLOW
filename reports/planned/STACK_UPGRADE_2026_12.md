@@ -20,8 +20,9 @@ against the source before the track relies on them.
 - After the merge every release machine moves to Flutter 3.50.3: the PC (Windows + Android), the Linux VM
   (`LINUX_FLUTTER_BIN`) and the M4 Mac mini, which builds and signs every Apple release.
 - Step 3 done on branch m1/spm (Dec 19), merged with step 1 on m1/integ: iOS and macOS take every plugin as a Swift
-  package except the flutter_webrtc fork, the last pod until step 2 lands (then the Podfiles, locks and Pods
-  xcconfig includes go). hollow_core is our own Xcode framework target (a cargokit build phase), super_clipboard's
+  package; since step 2 merged (Dec 20) the flutter_webrtc fork is one too, so neither app has a Podfile, a
+  Podfile.lock, a Pods project or a Pods xcconfig include, and WebRTC comes from the fork's checksum-pinned binary
+  target. hollow_core is our own Xcode framework target (a cargokit build phase), super_clipboard's
   Apple halves are stripped from the vendored super_native_extensions/irondash_engine_context and
   `packages/hollow_apple_clipboard` serves Apple, proximity_sensor is 1.4.0, and both `Package.resolved` files are
   committed and enforced (`scripts/apple_spm_resolve.sh`). CocoaPods trunk is read-only since Dec 2.

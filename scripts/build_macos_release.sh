@@ -252,10 +252,6 @@ if runs build; then
   echo "==> flutter pub get + webcrypto patch"
   flutter pub get --enforce-lockfile
   bash "$SCRIPT_DIR/patch_webcrypto_apple.sh"
-  # Flutter reruns pods only when a Podfile or podspec changes; a file added to a
-  # dev pod (our flutter_webrtc fork) stays out of the Pods project without this.
-  (cd "$ROOT_DIR/macos" && pod install)
-
   # The Xcode "Bundle screen audio capturer" phase only COPIES this binary; when
   # it is missing the release silently ships without screen-share audio.
   echo "==> screen_audio_capturer"
@@ -273,7 +269,7 @@ if runs build; then
     [[ " $archs " == *" x86_64 "* && " $archs " == *" arm64 "* ]] || { echo "ERROR: ${bin#"$REL"/} is not universal ($archs)" >&2; exit 1; }
   done
 
-  # HOL-SEC-187: a pod that loads from outside the bundle fails every build, not only a
+  # HOL-SEC-187: a framework that loads from outside the bundle fails every build, not only a
   # signed release. Gated on a copy: strip voids the ad-hoc signatures this stage hands on.
   echo "==> load gate (strip + check on a copy)"
   ditto "$APP" "$WORK/gate/Hollow.app"
@@ -289,7 +285,7 @@ fi
 
 # --- Stage: sign (inside-out, then notarize + staple the app) ---------------
 if runs sign && [ "$SIGNED" = 1 ]; then
-  # HOL-SEC-187: prebuilt pods carry rpaths into /opt/homebrew/lib, /usr/local/lib and
+  # HOL-SEC-187: prebuilt frameworks (mdk) carry rpaths into /opt/homebrew/lib, /usr/local/lib and
   # their CI's home beside weak loads of libraries we never ship; with those a planted
   # dylib loads into the signed app. Stripped before signing, since the edit voids
   # signatures. The shipped signature keeps library validation on: Release.entitlements

@@ -60,11 +60,10 @@ flutter build windows         # release
 
 ## macOS
 
-Install Xcode from the App Store, the command line tools and CocoaPods (CocoaPods only builds the flutter_webrtc fork; every other plugin comes as a Swift package):
+Install Xcode from the App Store and the command line tools. Every plugin comes as a Swift package, so CocoaPods is not needed:
 
 ```bash
 xcode-select --install
-sudo gem install cocoapods     # or: brew install cocoapods
 ```
 
 Build the screen audio capturer first. The Xcode build only copies it into the app, and without it screen-share audio is off:
@@ -141,7 +140,7 @@ Gradle checks the WebRTC library (`io.github.webrtc-sdk:android`) against the SH
 
 ## iOS
 
-iOS builds need a Mac with Xcode and CocoaPods (for the flutter_webrtc fork only). No OpenSSL is involved, because on Apple platforms SQLCipher uses CommonCrypto.
+iOS builds need a Mac with Xcode. No OpenSSL is involved, because on Apple platforms SQLCipher uses CommonCrypto.
 
 - The Xcode project expects `ios/Runner/GoogleService-Info.plist`, which is gitignored. Add one from your Firebase project (an iOS app with the bundle ID `com.anonlisten.hollow`), or the build stops on the missing file.
 - Copy `ios/Flutter/LocalSigning.xcconfig.example` to `LocalSigning.xcconfig`. Fill in your Team ID only for a real device or TestFlight. The Simulator needs none.
@@ -162,7 +161,7 @@ Device and TestFlight builds go through Xcode. Open `ios/Runner.xcworkspace` and
 
 ### Swift packages
 
-Every Flutter plugin on iOS and macOS except the flutter_webrtc fork comes as a Swift package, and they resolve from the committed lock files `ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` and `macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved`. Release builds resolve with `scripts/apple_spm_resolve.sh`, which refuses any version the lock does not name. After a plugin bump that changes Swift packages, update the lock and commit it:
+Every Flutter plugin on iOS and macOS comes as a Swift package, and they resolve from the committed lock files `ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` and `macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved`. Release builds resolve with `scripts/apple_spm_resolve.sh`, which refuses any version the lock does not name. After a plugin bump that changes Swift packages, update the lock and commit it:
 
 ```bash
 flutter build ios --config-only

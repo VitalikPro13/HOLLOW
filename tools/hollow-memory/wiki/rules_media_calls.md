@@ -814,8 +814,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
     bulk NSDictionary method it does not override is unsafe; objects are released outside its lock,
     since a WebRTC dealloc waits for the signaling thread).
   - Every method call answers Dart, errors too.
-  - Proof: `run_native_tests.sh event-race-darwin` (`CLASSES_DIR` = another copy, `WEBRTC_FW` = the
-    pod without a `pod install`). It counts channels freed inside a callback, which is exact where a
+  - Proof: `run_native_tests.sh event-race-darwin` (`CLASSES_DIR` = another copy, `WEBRTC_FW` = a
+    WebRTC.framework, else the one in build/macos). It counts channels freed inside a callback, which is exact where a
     crash is luck; `DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib <test> open` shows the write.
 
 ## Screen share
