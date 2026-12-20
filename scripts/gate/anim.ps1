@@ -3,7 +3,9 @@
 # frame counter, so a shared screen changes on every captured frame. Ends after
 # $Seconds or with its parent app. Writes its frame count to $Mark every 60
 # frames: the journey's proof that the window ran (a missing helper fails silently).
-param([int]$Seconds = 900, [string]$Mark = '')
+# -Listed shows it in the taskbar, so a window share's picker lists it (a tool
+# window is never offered).
+param([int]$Seconds = 900, [string]$Mark = '', [switch]$Listed)
 # Never hold the peer's out folder (the spawn's cwd): the next onboard deletes it.
 [Environment]::CurrentDirectory = $env:TEMP
 Set-Location $env:TEMP
@@ -18,7 +20,7 @@ $form.StartPosition = 'Manual'
 $form.Location = New-Object System.Drawing.Point(0, 0)
 $form.Size = New-Object System.Drawing.Size(1280, 720)
 $form.TopMost = $true
-$form.ShowInTaskbar = $false
+$form.ShowInTaskbar = [bool]$Listed
 $form.BackColor = [System.Drawing.Color]::Black
 $prop = $form.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic')
 $prop.SetValue($form, $true, $null)
