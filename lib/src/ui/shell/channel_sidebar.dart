@@ -674,16 +674,41 @@ class _AnimatedChannelTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedSize(
+    return _AnimatedHeight(
       duration: HollowDurations.fast,
       curve: HollowCurves.enter,
-      alignment: Alignment.topCenter,
       child: SizedBox(
         height: visible ? null : 0,
         child: visible
             ? child
             : const SizedBox.shrink(),
       ),
+    );
+  }
+}
+
+/// [AnimatedSize] from the top edge, or the bare child under Reduce motion: at a
+/// zero duration AnimatedSize changes size inside its own layout, which debug
+/// builds assert on at every change.
+class _AnimatedHeight extends StatelessWidget {
+  final Duration duration;
+  final Curve curve;
+  final Widget child;
+
+  const _AnimatedHeight({
+    required this.duration,
+    required this.curve,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (duration == Duration.zero) return child;
+    return AnimatedSize(
+      duration: duration,
+      curve: curve,
+      alignment: Alignment.topCenter,
+      child: child,
     );
   }
 }
@@ -1295,6 +1320,9 @@ class _VoiceChannelTileState extends ConsumerState<_VoiceChannelTile> {
 
   Set<String> _prevParticipants = {};
 
+  /// The rows' order as last drawn.
+  List<String> _order = [];
+
   Future<void> _join() async {
     if (!await confirmVoiceRoomSwitch(context, ref,
             serverId: widget.serverId,
@@ -1325,15 +1353,22 @@ class _VoiceChannelTileState extends ConsumerState<_VoiceChannelTile> {
     final participants =
         vcState.getParticipants(widget.serverId, widget.channel.channelId);
 
-    final departed = _prevParticipants.difference(participants);
-    for (final peerId in departed) {
-      if (!_leavingPeers.contains(peerId)) {
-        _leavingPeers.add(peerId);
-      }
-    }
+    // A peer back before their fade-out ended is a participant again: listed
+    // twice, both rows would fade and one would stay a blank gap.
+    _leavingPeers
+      ..addAll(_prevParticipants.difference(participants))
+      ..removeAll(participants);
     _prevParticipants = Set.of(participants);
 
-    final visible = [...participants, ..._leavingPeers];
+    // Rows keep their places: a departing row fades where it stood and a peer
+    // back before it went stays put; only an arrival goes last.
+    final visible = [
+      for (final id in _order)
+        if (participants.contains(id) || _leavingPeers.contains(id)) id,
+    ];
+    final placed = visible.toSet();
+    visible.addAll(participants.where((id) => !placed.contains(id)));
+    _order = visible;
 
     final radius = BorderRadius.circular(hollow.radiusMd);
 
@@ -1407,10 +1442,9 @@ class _VoiceChannelTileState extends ConsumerState<_VoiceChannelTile> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           channelRow,
-          AnimatedSize(
+          _AnimatedHeight(
             duration: HollowDurations.normal,
             curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
             child: Padding(
               padding: const EdgeInsets.only(
                   left: HollowSpacing.sm + 2 + 18 + HollowSpacing.sm),
@@ -1465,15 +1499,12 @@ class _AnimatedParticipantRowState extends State<_AnimatedParticipantRow>
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: HollowDurations.fast,
-    );
+    _controller = AnimationController(vsync: this);
     if (widget.leaving) {
       _controller.value = 1.0;
-      _controller.reverse().then((_) => widget.onLeaveComplete?.call());
+      _fadeOut();
     } else {
-      _controller.forward();
+      _fadeIn();
     }
   }
 
@@ -1481,8 +1512,24 @@ class _AnimatedParticipantRowState extends State<_AnimatedParticipantRow>
   void didUpdateWidget(_AnimatedParticipantRow old) {
     super.didUpdateWidget(old);
     if (widget.leaving && !old.leaving) {
-      _controller.reverse().then((_) => widget.onLeaveComplete?.call());
+      _fadeOut();
+    } else if (!widget.leaving && old.leaving) {
+      // Back before the fade-out ended: fade in from where it stopped. This
+      // cancels the reverse, so its removal callback never fires.
+      _fadeIn();
     }
+  }
+
+  // Durations are read as each fade starts, so a live Reduce motion change
+  // reaches rows already on screen.
+  void _fadeIn() {
+    _controller.duration = HollowDurations.fast;
+    _controller.forward();
+  }
+
+  void _fadeOut() {
+    _controller.duration = HollowDurations.fast;
+    _controller.reverse().then((_) => widget.onLeaveComplete?.call());
   }
 
   @override
