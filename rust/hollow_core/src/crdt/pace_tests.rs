@@ -18,6 +18,11 @@ fn key_text(b: u8) -> String {
 /// An owner's server with invite key 9 in force and a pace of `pace`.
 fn server(pace: u32) -> (ServerState, String) {
     let (mut s, owner) = owned_state("s1", "Paced", 1);
+    // The seat is stamped by the wall clock: left there, it falls inside the windows
+    // read near `NOW` once the wall reaches them, and every pace count is one higher.
+    for span in s.member_record.get_mut(&owner).into_iter().flatten() {
+        span.from_ms = PACE_FROM_MS - DAY;
+    }
     let op = s.create_op(CrdtPayload::JoinKeySet { secret: JoinSecret(hex::encode([9u8; 32])) });
     let _ = s.apply_op(&op);
     let op = s.create_op(CrdtPayload::ServerSettingChanged { key: limits::FRESH_MEMBER_PACE_KEY.into(), value: pace.to_string() });
