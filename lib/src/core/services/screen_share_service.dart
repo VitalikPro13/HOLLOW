@@ -36,6 +36,15 @@ void _log(String msg) {
 /// FRAMERATE instead, prefers VP9 and defaults to 60 fps.
 enum ScreenContentProfile { text, motion }
 
+/// A leg's build lost to a [ScreenShareService.close] that ran while it waited
+/// on the native side; whatever it had made is closed again.
+class ShareLegClosed implements Exception {
+  const ShareLegClosed();
+
+  @override
+  String toString() => 'ShareLegClosed: the leg was closed while it was built';
+}
+
 /// Manages a dedicated RTCPeerConnection for ONE direction of screen sharing.
 ///
 /// One instance per direction, because reusing the voice call's PC produces
@@ -140,6 +149,13 @@ class ScreenShareService {
   ShareAudioCaptureStarter? debugAudioStarter;
   ShareAudioCapture? _debugAudio;
 
+  /// Test seams: stand in for the native peer connection and self-preview a
+  /// leg builds from a shared capture.
+  @visibleForTesting
+  Future<RTCPeerConnection> Function(Map<String, dynamic> config)?
+      debugPeerConnectionFactory;
+  @visibleForTesting
+  RTCVideoRenderer Function()? debugRendererFactory;
 
   ScreenShareService({
     required this.localPeerId,
@@ -755,23 +771,39 @@ class ScreenShareService {
     _ownsScreenStream = false;
     _screenStream = stream;
 
+    // A close() while this waits on the native side wins: whatever the build
+    // made after it would hold the capture's track with nothing to close it.
+    final epoch = _closeEpoch;
+    void ensureOpen() {
+      if (epoch != _closeEpoch) throw const ShareLegClosed();
+    }
+
+    RTCVideoRenderer? renderer;
+    RTCPeerConnection? pc;
+    var published = false;
     try {
-      final screenTrack = _screenStream!.getVideoTracks().first;
+      final screenTrack = stream.getVideoTracks().first;
       _log('[HOLLOW-SCREEN] Using shared screen track: ${screenTrack.id}');
 
-      _localRenderer = RTCVideoRenderer();
-      await _localRenderer!.initialize();
-      _localRenderer!.srcObject = _screenStream;
+      renderer = debugRendererFactory?.call() ?? RTCVideoRenderer();
+      _localRenderer = renderer;
+      await renderer.initialize();
+      ensureOpen();
+      renderer.srcObject = stream;
 
-      _pc = await createPeerConnection(iceServers);
+      pc = await (debugPeerConnectionFactory ?? createPeerConnection)(
+          iceServers);
+      ensureOpen();
+      _pc = pc;
+      published = true;
       _setupCallbacks();
 
       // The cap rides the transceiver init encodings (see createOffer).
-      await _pc!.addTransceiver(
+      await pc.addTransceiver(
         track: screenTrack,
         init: RTCRtpTransceiverInit(
           direction: TransceiverDirection.SendRecv,
-          streams: [_screenStream!],
+          streams: [stream],
           sendEncodings: simulcast
               ? _buildSimulcastSendEncodings(
                   screenTrack, maxWidth, maxHeight, fps)
@@ -781,6 +813,7 @@ class ScreenShareService {
                 ],
         ),
       );
+      ensureOpen();
       _log('[HOLLOW-SCREEN] Added screen video transceiver '
           '(init cap ${maxWidth}x$maxHeight@${fps}fps'
           '${simulcast ? ' + q layer' : ''})');
@@ -791,30 +824,74 @@ class ScreenShareService {
 
       // Second layer: setParameters, degradationPreference and cap re-assert.
       await _applyResolutionCap(maxWidth, maxHeight, fps, profile);
+      ensureOpen();
 
       // macOS Process Tap audio arrives as tracks.
-      final audioTracks = _screenStream!.getAudioTracks();
+      final audioTracks = stream.getAudioTracks();
       if (audioTracks.isNotEmpty) {
         for (final track in audioTracks) {
-          await _pc!.addTrack(track, _screenStream!);
+          await pc.addTrack(track, stream);
+          ensureOpen();
         }
         _log('[HOLLOW-SCREEN] Added ${audioTracks.length} audio track(s)');
       }
 
-      final offer = await _pc!.createOffer();
-      await _pc!.setLocalDescription(offer);
+      final offer = await pc.createOffer();
+      ensureOpen();
+      await pc.setLocalDescription(offer);
+      ensureOpen();
 
       _log('[HOLLOW-SCREEN] Offer created, SDP length=${offer.sdp?.length}');
 
       // No track poller: the caller manages one for the shared stream.
       return sdpForLeg(offer.sdp!, iceServers);
     } catch (e) {
+      if (epoch != _closeEpoch) {
+        _log('[HOLLOW-SCREEN] Leg closed while it was built; releasing what '
+            'the build made');
+        await _releaseLostBuild(pc, renderer, published: published);
+        if (e is ShareLegClosed) rethrow;
+        throw const ShareLegClosed();
+      }
       // Dispose the partially-built PC and renderer, but not the shared
       // stream, before propagating.
       _log('[HOLLOW-SCREEN] createOfferFromStream failed, tearing down: $e');
       await close();
       rethrow;
     }
+  }
+
+  /// Bumped by every [close], before its first await.
+  int _closeEpoch = 0;
+
+  /// Closes what a build lost to [close] made. A connection it [published]
+  /// that is no longer [_pc] was taken by that close, which frees it.
+  Future<void> _releaseLostBuild(
+      RTCPeerConnection? pc, RTCVideoRenderer? renderer,
+      {required bool published}) async {
+    if (renderer != null) {
+      if (identical(_localRenderer, renderer)) _localRenderer = null;
+      // Idempotent: a close that disposed it first leaves nothing to free.
+      try {
+        await renderer.dispose();
+      } catch (e) {
+        _log('[HOLLOW-SCREEN] lost build renderer dispose failed: $e');
+      }
+    }
+    if (pc == null) return;
+    if (identical(_pc, pc)) {
+      _pc = null;
+    } else if (published) {
+      return;
+    }
+    pc.onConnectionState = null;
+    pc.onIceCandidate = null;
+    try {
+      await pc.close();
+    } catch (_) {}
+    try {
+      await pc.dispose();
+    } catch (_) {}
   }
 
   /// Handles the remote peer's SDP answer on our outgoing PC.
@@ -1106,6 +1183,7 @@ class ScreenShareService {
 
   /// Close the PC, stop tracks, dispose renderers. Safe to call multiple times.
   Future<void> close() async {
+    _closeEpoch++;
     _log('[HOLLOW-SCREEN] Closing screen share service');
 
     // Stop the watchdog FIRST: a planned teardown is not a suspected crash.
@@ -1168,8 +1246,14 @@ class ScreenShareService {
   Future<void> _disposeRendererSafely(
       RTCVideoRenderer? renderer, String label) async {
     if (renderer == null) return;
+    // Apart: a renderer still initializing refuses a srcObject, and must
+    // still be disposed.
     try {
       renderer.srcObject = null;
+    } catch (e) {
+      _log('[HOLLOW-SCREEN] $label detach failed (ignored): $e');
+    }
+    try {
       await renderer.dispose();
     } catch (e) {
       _log('[HOLLOW-SCREEN] $label dispose failed (ignored): $e');

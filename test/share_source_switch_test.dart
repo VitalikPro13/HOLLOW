@@ -18,6 +18,7 @@ import 'package:hollow/src/core/providers/webrtc_provider.dart';
 import 'package:hollow/src/core/services/desktop_capture_support.dart';
 import 'package:hollow/src/core/services/frame_cryptor_service.dart';
 import 'package:hollow/src/core/services/screen_share_service.dart';
+import 'package:hollow/src/core/services/share_sframe.dart';
 import 'package:hollow/src/core/services/sound_service.dart';
 import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/core/services/webrtc_service.dart';
@@ -124,6 +125,29 @@ void main() {
 
     expect(await r.vc.switchScreenShareSource('7', windowHwnd: 7), isTrue);
     expect(ingest.closes, 1, reason: 'left sending the stopped capture');
+  });
+
+  test('an ingest offered again from the new source leaves a direct leg to '
+      'the same member sealed', () async {
+    final ingest = _Leg(events)..moveFails = () => false;
+    final r = await sharing(
+        direct: {'f1': _Leg(events)}, ingests: {'f1': ingest});
+    r.vc.debugIngestLegFactory = () => _Leg(events);
+    final fc = r.mesh.frameCryptor!;
+    final factory = fc.factory as FakeFrameCryptorFactory;
+    final toDirect = FakeRtpSender('screen-1');
+    final toOldIngest = FakeRtpSender('screen-1');
+    await fc.enableForSender('screen:f1', toDirect, kind: 'screen_video');
+    await fc.enableForSender(ingestCryptorName('f1'), toOldIngest,
+        kind: 'screen_video');
+    ShareCapture.debugOpen = () async => _Capture('window-7', events);
+
+    expect(await r.vc.switchScreenShareSource('7', windowHwnd: 7), isTrue);
+    expect(ingest.closes, 1);
+    expect(factory.seals(toOldIngest), isFalse,
+        reason: 'the closed ingest keeps no cryptor');
+    expect(factory.seals(toDirect), isTrue,
+        reason: 'the ingest drop took the direct leg\'s cryptor with it');
   });
 
   test('the share audio is captured again for the new source', () async {

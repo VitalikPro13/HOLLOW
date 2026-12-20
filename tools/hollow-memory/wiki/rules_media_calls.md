@@ -270,6 +270,35 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   and empties share maps before closing them. Two racing teardowns double-disposed natives
   and leaked the mesh with its watchdogs still dialing (HOL-SEC-120,
   `test/vc_leave_teardown_test.dart`).
+- A share leg built WHILE its share or call ends must not outlive it (#214): the native
+  capture stops only when no peer connection sender or renderer sink holds its track, so
+  one leg nobody closes keeps the screen or window captured after a leave. The voice
+  room's builders (`_sendScreenShareToPeer`, `_ensureIngestLeg`) take the share session
+  at entry and ask `_legOutlived` there, again right before the map/branch insert (the
+  awaits before it are the old leg's close and the forwarder register), and again with
+  slot identity (`ours()`) after sealing and right before `screen_offer` /
+  `fwd_ingest_offer`; on a lost check they close only their OWN leg (never the slot's
+  newer one). Between the insert and the offer, safety is map membership plus the leg's
+  close epoch: `close()` wins over a build in flight (`ScreenShareService._closeEpoch`,
+  `ShareLegClosed`), the build releases what it made. Teardowns (`stopScreenShare`,
+  `_cleanupAllScreenShares`) and `onEpochChanged` loop over COPIES of the share maps
+  (a build's catch removes its leg mid-loop; a live loop threw and skipped the rest of
+  the stop), and the epoch loop skips a leg gone meanwhile. A new insert or offer in a
+  builder takes the same checks. `test/share_leg_close_race_test.dart`.
+- A voice room share leg is offered only once each of its senders is under OUR cryptor
+  (`_enableSframeOnScreenSharePc(ownsLeg:)`): `enableForSender` is idempotent per name,
+  so a cryptor a closed leg left on another sender (a late enable landing after its drop)
+  silently skipped the next leg's sender, and for an ingest that is one the forwarder
+  reads in clear. The builder takes the slot over (`rebindSender(fresh: true)`) only while
+  its leg still holds the slot (a stale build must never unseal the newer leg), and
+  refuses the leg when a sender stays unsealed. The takeover assumes no OTHER live leg
+  uses the name: a direct leg is `screen:<peer>`, our ingest to a forwarder is
+  `ingest:<fwd>` (`ingestCryptorName`, ingest sites pass `ingest: true` and drop via
+  `_dropIngestSenders`), because a viewer promoted to peer forwarder holds its direct leg
+  AND the new ingest until the self-assign closes the direct one; under one name the
+  ingest build stripped the live direct leg (frozen view, then a re-watch of the branch).
+  The sender name is local only (shared room key, key index in the frame, receivers key
+  on `screen:<originator>`). A new kind of outgoing share leg gets its own name too.
 - Forked `flutter_webrtc` (`packages/flutter_webrtc/`, pubspec `path:`): when iterating
   native C++, delete `build/windows/x64/plugins/flutter_webrtc/` first; test from Release
   with `--release`.
@@ -780,6 +809,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 
 - Screen capture: native (WGC/SCK); desktop share audio = the out-of-process
   `screen_audio_capturer` over `0x03`; SCK audio-only needs an ignored `.screen` output.
+- The capturer and its render children end with Hollow: a stop is 'Q' on stdin, and a
+  stdin whose writer is gone ends them too (render modes read EOF; the Windows pipe loop
+  takes a failed `PeekNamedPipe` with BROKEN_PIPE, NO_DATA or PIPE_NOT_CONNECTED as EOF,
+  `StdinPeerGone`). Before #214 that peek failure was ignored, so a Hollow killed or
+  crashed mid-share left the capture running until reboot (since 0.4). A new helper mode
+  needs the same exit; prove it by killing the helper's parent, never only by a 'Q'.
 - SCK SOUND only through the share-audio capturer's filter (`initWithDisplay:excludingApplications:@[]
   exceptingWindows:@[]`, type 1, the system-wide tap); a filter that EXCEPTS windows
   (`excludingWindows:`) gets the tap but exact zeros for those windows' apps (Dec 3, NEW3). An
@@ -925,7 +960,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   default and fails the test at its end (`FakeRtpSender`/`FakeRtpReceiver` carry tracks; `.trackless`
   makes one without). A voice ROOM share leg (direct or forwarder ingest) carries ONE video sender,
   the screen (simulcast layers are encodings of that one sender), and at most one sender of each
-  other kind: `_enableSframeOnScreenSharePc` names its cryptors `screen:<peer>` + `screen_<kind>`
+  other kind: `_enableSframeOnScreenSharePc` names its cryptors `screen:<peer>` (an ingest
+  `ingest:<fwd>`) + `screen_<kind>`
   and `enableForSender` keeps the first per (name, kind), so a second video sender on that leg
   would leave UNSEALED. Only the DM path names a second sender of a kind `kind#n`. Never add a
   second video transceiver or track to a room share leg (a camera, a second window) without moving

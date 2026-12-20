@@ -590,6 +590,25 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   @visibleForTesting
   ScreenShareService Function()? debugIncomingLegFactory;
 
+  /// Test seam: builds a forwarder ingest leg of our share.
+  @visibleForTesting
+  ScreenShareService Function()? debugIngestLegFactory;
+
+  /// Test seam: re-offers the ingest to [forwarderId]'s branch.
+  @visibleForTesting
+  Future<void> debugReofferIngest(String forwarderId) =>
+      _reofferIngest(_fwdBranches[forwarderId]!);
+
+  /// Test seam: [headId]'s branch has delegated feeding [target].
+  @visibleForTesting
+  void debugFeedTarget(String headId, String target) =>
+      _fwdBranches[headId]!.feedTarget = target;
+
+  /// Test seam: the first SFrame heal step for [peerId].
+  @visibleForTesting
+  Future<void> debugSframeHealReapply(String peerId) =>
+      _sframeHealReapply(peerId);
+
   @visibleForTesting
   ScreenShareService? debugIncomingLeg(String originPeer) =>
       _incomingScreenShares[originPeer];
@@ -1111,7 +1130,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         if (!_outgoingScreenShares.containsKey(peerId) &&
             _outgoingScreenShares.length < maxScreenShareOutgoing) {
           debugPrint('[HOLLOW-VC] Watcher $peerId connected — sending screen share offer');
-          _sendScreenShareToPeer(peerId);
+          unawaited(_sendScreenShareToPeer(peerId).catchError((_) {}));
         }
       }
     };
@@ -2029,7 +2048,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         }
         branch.ingest = null;
         await svc?.close();
-        await _dropShareSenders(branch.forwarderId);
+        await _dropIngestSenders(branch.forwarderId);
         await _ensureIngestLeg(branch);
       }
       if (_screenShareAudio && !_shareSuperseded(session)) {
@@ -2344,11 +2363,15 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       await _teardownAllBranches(unregister: true, demote: false);
       _shareSessionId = null;
       _shareOriginPeer = null;
+      // Taken out of the map before any await: a leg still being built
+      // removes itself when its close lands, which would throw under a live
+      // loop and skip the rest of the stop (#214).
       final sharePeers = _outgoingScreenShares.keys.toList();
-      for (final service in _outgoingScreenShares.values) {
+      final legs = _outgoingScreenShares.values.toList();
+      _outgoingScreenShares.clear();
+      for (final service in legs) {
         try { await service.close(); } catch (_) {}
       }
-      _outgoingScreenShares.clear();
       for (final peerId in sharePeers) {
         await _dropShareSenders(peerId);
       }
@@ -2498,9 +2521,14 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     return {'peer': peer, 'kind': 'screen', 'stream': stream};
   }
 
+  @visibleForTesting
+  Future<void> debugSendScreenShareTo(String peerId) =>
+      _sendScreenShareToPeer(peerId);
+
   /// Send our screen share to [peerId], creating its outgoing service.
   Future<void> _sendScreenShareToPeer(String peerId) async {
-    if (_screenCaptureStream == null) return;
+    final session = _shareSessionId;
+    if (_legOutlived(session)) return;
 
     final iceConfig = ref.read(iceConfigProvider.notifier).forPeer(peerId);
     final localPeerId = ref.read(identityProvider).peerId ?? '';
@@ -2547,6 +2575,11 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       await priorOutgoing.close();
       await _dropShareSenders(peerId);
     }
+    // The share or call may have ended while the old leg closed: its teardown
+    // already emptied the map, so a leg added now would never be closed.
+    if (_legOutlived(session) || _outgoingScreenShares.containsKey(peerId)) {
+      return;
+    }
     _outgoingScreenShares[peerId] = service;
 
     try {
@@ -2566,9 +2599,16 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         await service.replaceCaptureStream(current);
       }
 
+      bool ours() =>
+          !_legOutlived(session) &&
+          identical(_outgoingScreenShares[peerId], service);
       if (service.pc != null && _service?.frameCryptor != null) {
-        await _enableSframeOnScreenSharePc(
-            service.pc!, _service!.frameCryptor!, peerId, isSender: true);
+        if (!await _enableSframeOnScreenSharePc(
+            service.pc!, _service!.frameCryptor!, peerId,
+            isSender: true, ownsLeg: ours)) {
+          if (!ours()) throw const ShareLegClosed();
+          throw StateError('a share sender would leave unsealed');
+        }
       }
 
       final earlyKey = 'outgoing:$peerId';
@@ -2585,6 +2625,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       }
 
       if (!state.isInVoiceChannel) return;
+      // A stop or a newer leg closed this one while it was sealed.
+      if (!ours()) throw const ShareLegClosed();
 
       final origin = _myShareOrigin();
       network_api.voiceChannelSendSignal(
@@ -2599,13 +2641,27 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       );
 
     } catch (e) {
-      // A half-built service left in the map leaks its thread-set.
+      // A half-built service left in the map leaks its thread-set. Only this
+      // call's own leg: a newer one may hold the slot by now.
       debugPrint('[HOLLOW-VC] _sendScreenShareToPeer($peerId) failed: $e');
-      await _outgoingScreenShares.remove(peerId)?.close();
-      await _dropShareSenders(peerId);
+      final ours = identical(_outgoingScreenShares[peerId], service);
+      if (ours) _outgoingScreenShares.remove(peerId);
+      await service.close();
+      if (ours) await _dropShareSenders(peerId);
+      if (e is ShareLegClosed) return;
       rethrow;
     }
   }
+
+  /// Whether a leg built for [session] would outlive its share: the share
+  /// stopped, changed, or the call is ending. A leg added after their
+  /// teardown emptied the maps is never closed, and its peer connection keeps
+  /// the capture running (#214).
+  bool _legOutlived(String? session) =>
+      session == null ||
+      _shareSessionId != session ||
+      _shareEnding ||
+      _screenCaptureStream == null;
 
   /// Handle an incoming screen share offer. Uses the serverId/channelId from
   /// the dispatch, since the signal can arrive before onLocalJoined sets state.
@@ -3447,7 +3503,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           'there (sharer down to one upload copy)');
       fed.ingest = null;
       await ours.close();
-      await _dropShareSenders(forwarderId);
+      await _dropIngestSenders(forwarderId);
     }
   }
 
@@ -3516,16 +3572,6 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       if (direct != null) {
         await direct.close();
         await _dropShareSenders(forwarderPeerId);
-        // CRYPTOR COLLISION: the ingest leg's sender cryptor is keyed
-        // 'screen:<forwarderId>', the SAME (participant, kind) as the direct PC
-        // just closed. enableForSender is idempotent per key, so re-enable NOW,
-        // after the drop, or the branch carries PLAINTEXT until the next epoch.
-        final ingestPc = branch.ingest?.pc;
-        final fc = _service?.frameCryptor;
-        if (ingestPc != null && fc != null) {
-          await _enableSframeOnScreenSharePc(ingestPc, fc, forwarderPeerId,
-              isSender: true);
-        }
       }
     }
     if (selfPromotion) {
@@ -3629,7 +3675,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
   /// Create a branch's single ingest leg (no-op if live).
   Future<void> _ensureIngestLeg(_FwdBranch branch) async {
     if (branch.ingest != null) return;
-    if (_screenCaptureStream == null) return;
+    final session = _shareSessionId;
+    if (_legOutlived(session)) return;
     if (!forwarderMayCarry(_service?.frameCryptor)) {
       _vcLog('[HOLLOW-VC] No ingest leg to ${branch.forwarderId}: '
           'the share has no SFrame key yet');
@@ -3644,12 +3691,19 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         (_watcherRoutes[branch.forwarderId]?.fwdSimulcast ?? false);
     // Never offer an ingest for a stream the forwarder might not hold.
     await _registerStreamAtForwarder(branch);
+    // A branch torn down meanwhile is never closed again (#214).
+    if (_legOutlived(session) ||
+        !identical(_fwdBranches[branch.forwarderId], branch) ||
+        branch.ingest != null) {
+      return;
+    }
     final localPeerId = ref.read(identityProvider).peerId ?? '';
-    final service = ScreenShareService(
-      localPeerId: localPeerId,
-      iceServers: _forwarderLegIceConfig(),
-      forwarderLeg: true,
-    );
+    final service = debugIngestLegFactory?.call() ??
+        ScreenShareService(
+          localPeerId: localPeerId,
+          iceServers: _forwarderLegIceConfig(),
+          forwarderLeg: true,
+        );
     branch.ingest = service;
     // Forwarder dropped the ingest: revert this branch's audience to direct.
     service.onDisconnected = () {
@@ -3673,16 +3727,26 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       if (current != null && !identical(current, offered)) {
         await service.replaceCaptureStream(current);
       }
+      bool ours() =>
+          !_legOutlived(session) &&
+          identical(_fwdBranches[branch.forwarderId], branch) &&
+          identical(branch.ingest, service);
+      // The forwarder ends DTLS: an unsealed ingest hands it the share.
       if (service.pc != null && _service?.frameCryptor != null) {
-        await _enableSframeOnScreenSharePc(
+        if (!await _enableSframeOnScreenSharePc(
             service.pc!, _service!.frameCryptor!, branch.forwarderId,
-            isSender: true);
+            isSender: true, ingest: true, ownsLeg: ours)) {
+          if (!ours()) throw const ShareLegClosed();
+          throw StateError('the ingest sender would leave unsealed');
+        }
       }
       // Forwarder legs ride COMPLETE SDPs (fwd_ice is reserved, unbuilt).
       final fullSdp = await service.gatheredLocalSdp();
       if (fullSdp == null || fullSdp.isEmpty) {
         throw Exception('ingest SDP gathering produced nothing');
       }
+      // A stop or a teardown closed this leg while it was sealed.
+      if (!ours()) throw const ShareLegClosed();
       await network_api.forwarderSendSignal(
         forwarderPeerId: branch.forwarderId,
         signalType: 'fwd_ingest_offer',
@@ -3694,10 +3758,13 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       _vcLog('[HOLLOW-VC] Ingest leg to ${branch.forwarderId} offered '
           '(${capW}x$capH)');
     } catch (e) {
-      _vcLog('[HOLLOW-VC] Ingest leg setup failed: $e');
-      branch.ingest = null;
+      final ours = identical(branch.ingest, service);
+      if (ours) branch.ingest = null;
       await service.close();
-      await _dropShareSenders(branch.forwarderId);
+      if (ours) await _dropIngestSenders(branch.forwarderId);
+      if (e is! ShareLegClosed) {
+        _vcLog('[HOLLOW-VC] Ingest leg setup failed: $e');
+      }
     }
   }
 
@@ -3714,7 +3781,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
           '${capW}x$capH');
       branch.ingest = null;
       await svc.close();
-      await _dropShareSenders(branch.forwarderId);
+      await _dropIngestSenders(branch.forwarderId);
     }
     await _ensureIngestLeg(branch);
   }
@@ -3803,7 +3870,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         debugPrint('[HOLLOW-VC] ingest leg to ${branch.forwarderId} '
             'failed to close: $e');
       }
-      await _dropShareSenders(branch.forwarderId);
+      await _dropIngestSenders(branch.forwarderId);
     }
     final origin = _myShareOrigin();
     if (unregister && origin != null) {
@@ -4638,6 +4705,17 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     }
   }
 
+  /// Drops the cryptors of our ingest leg to [forwarderId]; a direct leg to
+  /// the same member keeps its own.
+  Future<void> _dropIngestSenders(String forwarderId) async {
+    try {
+      await _service?.frameCryptor
+          ?.disableSendersFor(ingestCryptorName(forwarderId));
+    } catch (e) {
+      debugPrint('[HOLLOW-VC] dropIngestSenders($forwarderId) failed: $e');
+    }
+  }
+
   /// Drops only the decryptors of a share leg [peerId] originated to us.
   Future<void> _dropShareReceivers(String peerId) async {
     try {
@@ -5043,13 +5121,18 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     // now (idempotent; rotateKey already re-indexed existing share cryptors).
     final fc = _service?.frameCryptor;
     if (fc != null && fc.isEnabled) {
-      for (final e in _outgoingScreenShares.entries) {
+      // Copies: a leg added or removed during these awaits would throw under
+      // a live loop and skip the rest. A leg gone meanwhile is skipped, so no
+      // cryptor lands on a closed leg after its drop.
+      for (final e in _outgoingScreenShares.entries.toList()) {
+        if (!identical(_outgoingScreenShares[e.key], e.value)) continue;
         if (e.value.pc != null) {
           await _enableSframeOnScreenSharePc(e.value.pc!, fc, e.key,
               isSender: true);
         }
       }
-      for (final e in _incomingScreenShares.entries) {
+      for (final e in _incomingScreenShares.entries.toList()) {
+        if (!identical(_incomingScreenShares[e.key], e.value)) continue;
         if (e.value.pc != null) {
           await _enableSframeOnScreenSharePc(e.value.pc!, fc, e.key,
               isSender: false);
@@ -5058,11 +5141,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       // FORWARDER BRANCH INGEST LEGS TOO: they live outside the two maps above,
       // and an ingest sender that misses a rotation keeps encrypting under the
       // OLD index - every viewer behind that forwarder goes MissingKey/black.
-      for (final b in _fwdBranches.values) {
+      for (final b in _fwdBranches.values.toList()) {
+        if (!identical(_fwdBranches[b.forwarderId], b)) continue;
         final ingestPc = b.ingest?.pc;
         if (ingestPc != null) {
           await _enableSframeOnScreenSharePc(ingestPc, fc, b.forwarderId,
-              isSender: true);
+              isSender: true, ingest: true);
         }
       }
     }
@@ -5264,8 +5348,8 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       await svc.setSframeKey(cached.epoch, Uint8List.fromList(cached.key));
     }
     await svc.rebindReceiversFor(peerId);
-    // Share-PC cryptors live under 'screen:$peerId', which the voice rebind
-    // above cannot reach (setKeyIndexForPeer prefix-matches '$peerId:').
+    // Share-PC cryptors live under 'screen:$peerId' and 'ingest:$peerId',
+    // which the voice rebind above cannot reach (setKeyIndexForPeer prefix-matches '$peerId:').
     final fc = svc.frameCryptor;
     if (fc != null) {
       final incomingPc = _incomingScreenShares[peerId]?.pc;
@@ -5283,7 +5367,7 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
       final ingestPc = _fwdBranches[peerId]?.ingest?.pc;
       if (ingestPc != null) {
         await _enableSframeOnScreenSharePc(ingestPc, fc, peerId,
-            isSender: true);
+            isSender: true, ingest: true);
       }
     }
   }
@@ -5381,24 +5465,48 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
     );
   }
 
-  Future<void> _enableSframeOnScreenSharePc(
+  /// Puts our SFrame cryptors on a share leg's senders, or its receivers.
+  ///
+  /// [ingest] names the senders of our ingest leg to the forwarder [peerId]
+  /// apart from a direct leg to the same member, so neither leg's cryptor is
+  /// ever moved onto the other's sender.
+  ///
+  /// [ownsLeg] marks a leg being BUILT: each of its senders must end up under
+  /// our cryptor, taking its slot over from a cryptor left on another sender
+  /// while the leg is still the one in its slot. False then means a sender
+  /// would leave unsealed and the leg must not be offered.
+  Future<bool> _enableSframeOnScreenSharePc(
       RTCPeerConnection pc, FrameCryptorService frameCryptor,
-      String peerId, {required bool isSender}) async {
+      String peerId, {required bool isSender, bool ingest = false,
+      bool Function()? ownsLeg}) async {
+    assert(isSender || !ingest);
     // No key material (MLS-less server): leave the share PC untransformed on
     // BOTH sides. A keyless sender cryptor silently DROPS every frame, and a
     // one-sided enable was the asymmetry behind issue #27.
     if (!frameCryptor.isEnabled) {
       debugPrint('[HOLLOW-VC] No SFrame key yet — share PC stays untransformed (peer=$peerId)');
-      return;
+      return true;
     }
+    final name = ingest ? ingestCryptorName(peerId) : 'screen:$peerId';
     try {
       if (isSender) {
         final senders = cryptorTargets(await pc.getSenders(),
             (RTCRtpSender s) => s.senderId, (RTCRtpSender s) => s.track);
         for (final sender in senders) {
-          final kind = sender.track?.kind ?? 'video';
-          await frameCryptor.enableForSender(
-              'screen:$peerId', sender, kind: 'screen_$kind');
+          final kind = 'screen_${sender.track?.kind ?? 'video'}';
+          await frameCryptor.enableForSender(name, sender, kind: kind);
+          if (ownsLeg == null || frameCryptor.encrypts(name, sender, kind: kind)) {
+            continue;
+          }
+          // The slot held a cryptor on a sender that is gone: a late enable
+          // of a closed leg landed after its drop (#214).
+          if (!ownsLeg()) return false;
+          await frameCryptor.rebindSender(name, sender,
+              kind: kind, fresh: true);
+          if (!frameCryptor.encrypts(name, sender, kind: kind)) {
+            debugPrint('[HOLLOW-VC] Share leg to $peerId not sealed ($kind)');
+            return false;
+          }
         }
       } else {
         final receivers = cryptorTargets(await pc.getReceivers(),
@@ -5410,10 +5518,12 @@ class VoiceChannelNotifier extends Notifier<VoiceChannelState> {
         }
       }
       // Set key index on newly created cryptors to match the current epoch.
-      await frameCryptor.setKeyIndexForPeer('screen:$peerId', frameCryptor.currentKeyIndex);
+      await frameCryptor.setKeyIndexForPeer(name, frameCryptor.currentKeyIndex);
       debugPrint('[HOLLOW-VC] SFrame enabled on screen share (sender=$isSender, peer=$peerId, keyIndex=${frameCryptor.currentKeyIndex})');
+      return true;
     } catch (e) {
       debugPrint('[HOLLOW-VC] Failed to enable SFrame on screen share: $e');
+      return ownsLeg == null;
     }
   }
 }
