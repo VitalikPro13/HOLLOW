@@ -16,7 +16,7 @@ Distributed, encrypted Discord alternative; no central servers, members host it.
 - `lib/`: `main.dart` entry; `src/core/` models+providers+services, `src/theme/`, `src/ui/`.
 - `rust/hollow_core/src/`: `api/` FFI (frb scans); `node/` swarm.rs + modules; `crypto/` Olm+MLS; `crdt/`; `identity/`; `storage/` SQLCipher.
 - `reports/`: `planned/`|`shipped/`|`reference/` per area; index `reports/README.md`.
-- `relay-uws/` production relay (native TLS). `packages/flutter_webrtc/` FORK 1.5.2, libwebrtc m144 = OUR patched build (Win/Linux; Apple = stock WebRTC-SDK pod), `screen_audio_capturer.exe` = SEPARATE target. `legal/` policy+terms.
+- `relay-uws/` production relay (native TLS). `packages/flutter_webrtc/` FORK 1.8.0, libwebrtc m150 = OUR patched build (Win/Linux; Apple = WebRTC via the fork's Swift package, no CocoaPods), `screen_audio_capturer.exe` = SEPARATE target. `legal/` policy+terms.
 
 ## Build & Run Commands
 ```bash
