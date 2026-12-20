@@ -106,6 +106,13 @@ void FlutterVideoRenderer::SetVideoTrack(scoped_refptr<RTCVideoTrack> track) {
   }
 }
 
+void FlutterVideoRenderer::Dispose() {
+  // RemoveRenderer() takes the track's broadcaster lock, so once this returns
+  // OnFrame() is not running and will not run again.
+  SetVideoTrack(nullptr);
+  event_channel_.reset();
+}
+
 bool FlutterVideoRenderer::CheckMediaStream(std::string mediaId) {
   if (0 == mediaId.size() || 0 == media_stream_id.size()) {
     return false;
@@ -180,15 +187,17 @@ void FlutterVideoRendererManager::VideoRendererDispose(
     std::unique_ptr<MethodResultProxy> result) {
   auto it = renderers_.find(texture_id);
   if (it != renderers_.end()) {
-    it->second->SetVideoTrack(nullptr);
-    it->second->ReleaseFrame();
-    // HOLLOW (#166): the raster thread may still be copying this renderer's
-    // pixels, so the registrar's callback keeps it alive until it cannot be.
-    // Windows runs that callback on the raster thread, so the map is left here
-    // (a second dispose finds nothing) and the last reference goes back to the
-    // platform thread, where the renderer's event channel must be torn down.
+    // HOLLOW (#166): out of the map at once on the platform thread (a second
+    // dispose finds nothing); frame delivery stops and the event channel
+    // closes now, while the texture id is still this renderer's (on Windows
+    // the id is the engine texture's address and can go to a new renderer as
+    // soon as the texture is released). The raster thread may still copy the
+    // pixels, so the registrar's callback keeps the renderer alive until it
+    // cannot, and the last reference goes back to the platform thread.
     scoped_refptr<FlutterVideoRenderer> renderer = it->second;
     renderers_.erase(it);
+    renderer->Dispose();
+    renderer->ReleaseFrame();
     TaskRunner* task_runner = base_->task_runner_;
     base_->textures_->UnregisterTexture(
         texture_id, [renderer = std::move(renderer), task_runner]() mutable {

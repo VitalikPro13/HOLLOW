@@ -50,10 +50,9 @@ flutter_ios_podfile_setup
 target 'Runner' do
   use_frameworks!
 
-  # The trunk spec fetches this binary with no checksum, so it comes from a
-  # tagged release pinned by sha256. mdk arrives through fvp's Swift package,
-  # which pins its tagged release by checksum.
-  pod 'WebRTC-SDK', :podspec => '../third_party/apple_pods/WebRTC-SDK.podspec.json'
+  # WebRTC arrives through flutter_webrtc's Swift package (its binary target
+  # pins the release by checksum), mdk through fvp's. A WebRTC-SDK pod beside
+  # it embeds a second WebRTC.framework and the build fails.
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
   target 'RunnerTests' do
     inherit! :search_paths

@@ -1,0 +1,69 @@
+import("../webrtc.gni")
+
+# Harness for hollow-screencast.patch items 11 and 12: the wrapper's data
+# channel observer lock and media stream track lists, compiled from the
+# wrapper source itself. Exit 0 = PASS.
+race_probe_sources = [
+  "../libwebrtc/src/base/portable.cc",
+  "../libwebrtc/src/rtc_audio_track_impl.cc",
+  "../libwebrtc/src/rtc_data_channel_impl.cc",
+  "../libwebrtc/src/rtc_media_stream_impl.cc",
+  "../libwebrtc/src/rtc_video_frame_impl.cc",
+  "../libwebrtc/src/rtc_video_sink_adapter.cc",
+  "../libwebrtc/src/rtc_video_track_impl.cc",
+  "race_probe.cc",
+]
+race_probe_include_dirs = [
+  "../libwebrtc",
+  "../libwebrtc/include",
+  "../libwebrtc/src",
+]
+race_probe_deps = [
+  "//api:libjingle_peerconnection_api",
+  "//api/video:video_frame",
+  "//common_audio",
+  "//media:rtc_audio_video",
+  "//media:rtc_media_base",
+  "//modules/video_capture:video_capture_module",
+  "//pc:libjingle_peerconnection",
+  "//rtc_base:logging",
+  "//rtc_base:threading",
+  "//third_party/libyuv",
+]
+
+rtc_executable("race_probe") {
+  testonly = true
+  sources = race_probe_sources
+  include_dirs = race_probe_include_dirs
+  defines = [ "USE_LIBYUV" ]
+  deps = race_probe_deps
+  if (is_clang) {
+    # m150 turns the unsafe-buffers plugin on tree-wide; the wrapper target
+    # drops it the same way.
+    suppressed_configs += [ "//build/config/clang:unsafe_buffers" ]
+    cflags = [ "-Wno-deprecated-declarations" ]
+  }
+}
+
+# Linux: the probe's own code and the wrapper files under ThreadSanitizer (the
+# rest of WebRTC stays uninstrumented; pthread locks are intercepted at run
+# time). A race report fails the run.
+if (is_linux) {
+  rtc_executable("race_probe_tsan") {
+    testonly = true
+    sources = race_probe_sources
+    include_dirs = race_probe_include_dirs
+    defines = [ "USE_LIBYUV" ]
+    deps = race_probe_deps
+    cflags = [
+      "-Wno-deprecated-declarations",
+      "-fsanitize=thread",
+    ]
+    ldflags = [ "-fsanitize=thread" ]
+    if (is_clang) {
+      # m150 turns the unsafe-buffers plugin on tree-wide; the wrapper target
+      # drops it the same way.
+      suppressed_configs += [ "//build/config/clang:unsafe_buffers" ]
+    }
+  }
+}

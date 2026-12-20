@@ -1,8 +1,5 @@
 PODS:
   - Flutter (1.0.0)
-  - flutter_webrtc (1.4.0):
-    - Flutter
-    - WebRTC-SDK (= 144.7559.09)
   - hollow_core (0.0.1):
     - Flutter
   - irondash_engine_context (0.0.1):
@@ -11,22 +8,17 @@ PODS:
     - Flutter
   - super_native_extensions (0.0.1):
     - Flutter
-  - WebRTC-SDK (144.7559.09)
 
 DEPENDENCIES:
   - Flutter (from `Flutter`)
-  - flutter_webrtc (from `.symlinks/plugins/flutter_webrtc/ios`)
   - hollow_core (from `.symlinks/plugins/hollow_core/ios`)
   - irondash_engine_context (from `.symlinks/plugins/irondash_engine_context/ios`)
   - proximity_sensor (from `.symlinks/plugins/proximity_sensor/ios`)
   - super_native_extensions (from `.symlinks/plugins/super_native_extensions/ios`)
-  - WebRTC-SDK (from `../third_party/apple_pods/WebRTC-SDK.podspec.json`)
 
 EXTERNAL SOURCES:
   Flutter:
     :path: Flutter
-  flutter_webrtc:
-    :path: ".symlinks/plugins/flutter_webrtc/ios"
   hollow_core:
     :path: ".symlinks/plugins/hollow_core/ios"
   irondash_engine_context:
@@ -35,18 +27,14 @@ EXTERNAL SOURCES:
     :path: ".symlinks/plugins/proximity_sensor/ios"
   super_native_extensions:
     :path: ".symlinks/plugins/super_native_extensions/ios"
-  WebRTC-SDK:
-    :podspec: "../third_party/apple_pods/WebRTC-SDK.podspec.json"
 
 SPEC CHECKSUMS:
   Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
-  flutter_webrtc: 3ee86aa10e0313c38c93fdb215dd86e77014f96a
   hollow_core: 2961c66623031f2236c18450a6f661e5d86e645f
   irondash_engine_context: 8e58ca8e0212ee9d1c7dc6a42121849986c88486
   proximity_sensor: 2aef59f90cf0382935faf58ad0a79e1e860773bd
   super_native_extensions: b763c02dc3a8fd078389f410bf15149179020cb4
-  WebRTC-SDK: 2bdf437ed0754d13d78ee15696e4deb74318697d
 
-PODFILE CHECKSUM: edeadee55edc0bc15e6c72ffa2114426b8e79002
+PODFILE CHECKSUM: d0cd2ad16da1e545ef12a9fd8ecf4f7903c8a3fc
 
 COCOAPODS: 1.17.0

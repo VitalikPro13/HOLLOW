@@ -485,10 +485,14 @@ static int RunDevices(void) {
     lastUid = StringProp(n.unsignedIntValue, kAudioDevicePropertyDeviceUID);
     lastId = n.stringValue;
   }
-  Check(adm.inputDevices.count == 0 && [MacAdmDevices pickInput:lastUid on:adm],
-        @"a pick while the module is down is kept");
+  // The m144 module listed nothing before its first connection; WebRTC-SDK
+  // 150.7871.10 lists the devices at once. Either way the pick is kept.
+  const BOOL listedEarly = adm.inputDevices.count > 0;
+  Check([MacAdmDevices pickInput:lastUid on:adm], @"a pick before any connection is kept");
   RTCPeerConnection *pc = OpenConnection(factory);
-  Check([adm.inputDevice.deviceId isEqualToString:@"default"], @"the module comes up on default");
+  if (!listedEarly) {
+    Check([adm.inputDevice.deviceId isEqualToString:@"default"], @"the module comes up on default");
+  }
   [MacAdmDevices applyPicksOn:adm];
   Check([adm.inputDevice.deviceId isEqualToString:lastId] && !adm.isRecordingInitialized,
         [NSString stringWithFormat:@"the kept pick lands once a connection exists (%@)",

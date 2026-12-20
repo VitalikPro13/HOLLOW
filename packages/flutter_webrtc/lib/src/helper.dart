@@ -5,9 +5,27 @@ import 'package:flutter/foundation.dart';
 import 'package:logger/logger.dart';
 
 import '../flutter_webrtc.dart';
+import 'native/rtc_rtp_sender_impl.dart';
 import 'native_logs_listener.dart';
 
 class Helper {
+  /// Whether the sharer's OS mouse cursor is composited into desktop screen
+  /// capture (native getDisplayMedia on Windows/Linux).
+  ///
+  /// Read when a capture starts, so it applies to the NEXT screen share rather
+  /// than one already running. Defaults to `true` — the existing behaviour —
+  /// so nothing changes unless an app opts out. Set it to `false` to avoid the
+  /// "double cursor" viewers see when the sharer's pointer is drawn on top of
+  /// their own. Web is unaffected: the browser owns cursor handling there.
+  static bool screenCaptureShowCursor = true;
+
+  /// Show/hide the broadcaster's mouse cursor in desktop screen capture.
+  /// Applies to the NEXT screen share started via getDisplayMedia; an already
+  /// running capture is unaffected.
+  static void setScreenCaptureCursor(bool show) {
+    screenCaptureShowCursor = show;
+  }
+
   /// Set Logger object for webrtc;
   ///
   /// Params:
@@ -172,6 +190,31 @@ class Helper {
     return navigator.mediaDevices.getUserMedia(mediaConstraints);
   }
 
+  /// Sets the FEC protection policy of a video [sender]; `null` restores the
+  /// default adaptive protection.
+  ///
+  /// Takes effect only when FEC was negotiated, e.g. FlexFEC after
+  /// `WebRTC.initialize(options: {'enableFlexFec': true})`. Changing it never
+  /// renegotiates. Android, iOS, macOS, Windows and Linux: throws
+  /// [UnsupportedError] on the web, which has no such API.
+  static Future<void> setFecProtection(
+          RTCRtpSender sender, RTCRtpFecProtection? protection) async =>
+      _nativeSender(sender).setFecProtection(protection);
+
+  /// Returns the FEC protection policy of [sender], `null` when none was set.
+  ///
+  /// Same platform support as [setFecProtection].
+  static Future<RTCRtpFecProtection?> getFecProtection(
+          RTCRtpSender sender) async =>
+      _nativeSender(sender).getFecProtection();
+
+  static RTCRtpSenderNative _nativeSender(RTCRtpSender sender) {
+    if (sender is! RTCRtpSenderNative) {
+      throw UnsupportedError('FEC protection needs a native RTCRtpSender');
+    }
+    return sender;
+  }
+
   /// Set the volume for Flutter native
   static Future<void> setVolume(double volume, MediaStreamTrack track) =>
       NativeAudioManagement.setVolume(volume, track);
@@ -278,6 +321,43 @@ class Helper {
   /// Set the microphone mute/unmute for Flutter native
   static Future<void> setMicrophoneMute(bool mute, MediaStreamTrack track) =>
       NativeAudioManagement.setMicrophoneMute(mute, track);
+
+  /// Get how the audio device module mutes microphone input.
+  ///
+  /// iOS/macOS only. On all other platforms this returns
+  /// [MicrophoneMuteMode.unknown] without calling into native code, so it is
+  /// always safe to call from cross-platform code.
+  static Future<MicrophoneMuteMode> getMicrophoneMuteMode() =>
+      NativeAudioManagement.getMicrophoneMuteMode();
+
+  /// Set how the audio device module mutes microphone input.
+  ///
+  /// [MicrophoneMuteMode.voiceProcessing] (the default) plays the platform
+  /// mute sound effect on mute/unmute; use [MicrophoneMuteMode.inputMixer] or
+  /// [MicrophoneMuteMode.restartEngine] for silent muting.
+  ///
+  /// iOS/macOS only. On all other platforms this is a no-op that completes
+  /// normally (including for [MicrophoneMuteMode.unknown]), so it is always
+  /// safe to call from cross-platform code.
+  static Future<void> setMicrophoneMuteMode(MicrophoneMuteMode mode) =>
+      NativeAudioManagement.setMicrophoneMuteMode(mode);
+
+  /// Get whether microphone input is muted at the audio device module level.
+  /// Unrelated to `MediaStreamTrack.enabled`.
+  ///
+  /// Supported on iOS/macOS and Android; on all other platforms this returns
+  /// `false` without calling into native code.
+  static Future<bool> isMicrophoneMuted() =>
+      NativeAudioManagement.isMicrophoneMuted();
+
+  /// Mute or unmute microphone input at the audio device module level,
+  /// honoring the mode set via [setMicrophoneMuteMode] on iOS/macOS.
+  /// Unrelated to `MediaStreamTrack.enabled`.
+  ///
+  /// Supported on iOS/macOS and Android; on all other platforms this is a
+  /// no-op that completes normally.
+  static Future<void> setMicrophoneMuted(bool muted) =>
+      NativeAudioManagement.setMicrophoneMuted(muted);
 
   /// Set the audio configuration to for Android.
   /// Must be set before initiating a WebRTC session and cannot be changed

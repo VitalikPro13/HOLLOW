@@ -7,6 +7,12 @@
 #include "rtc_rtp_parameters.h"
 #include "task_runner.h"
 
+#ifdef _WIN32
+// Worker thread for off-platform-thread track publish
+// (see AddTransceiver / AddTrack).
+#include <thread>
+#endif
+
 namespace flutter_webrtc_plugin {
 
 std::string RTCMediaTypeToString(RTCMediaType type) {
@@ -689,31 +695,62 @@ void FlutterPeerConnection::AddTransceiver(
     std::unique_ptr<MethodResultProxy> result) {
   std::shared_ptr<MethodResultProxy> result_ptr(result.release());
 
+  // Hold a ref to the track (base_ owns one in local_tracks_) so it stays alive
+  // for the possibly-deferred worker below. May be null (the mediaType path).
   scoped_refptr<RTCMediaTrack> track = base_->MediaTrackForId(trackId);
   RTCMediaType type = stringToMediaType(mediaType);
 
-  if (0 < transceiverInit.size()) {
-    auto transceiver =
-        track != nullptr ? pc->AddTransceiver(
-                               track, mapToRtpTransceiverInit(transceiverInit))
-                         : pc->AddTransceiver(
-                               type, mapToRtpTransceiverInit(transceiverInit));
-    if (nullptr != transceiver.get()) {
-      result_ptr->Success(EncodableValue(transceiverToMap(transceiver)));
-      return;
+  // Parse the init on the CALLING thread (cheap, no signaling-thread work) and
+  // capture the refcounted result — so the worker below needs neither the
+  // EncodableMap nor the FlutterPeerConnection instance.
+  const bool has_init = 0 < transceiverInit.size();
+  scoped_refptr<RTCRtpTransceiverInit> init =
+      has_init ? mapToRtpTransceiverInit(transceiverInit)
+               : scoped_refptr<RTCRtpTransceiverInit>();
+
+  // The actual libwebrtc call + result completion. pc->AddTransceiver() is a
+  // proxy that BLOCKS the caller until the signaling thread finishes it.
+  // HOLLOW: the worker holds the connection by reference, so a dispose that
+  // lands while the proxy call blocks never frees it under the worker; a
+  // close that lands first makes the call return null (libwebrtc item 15).
+  scoped_refptr<RTCPeerConnection> pc_ref(pc);
+  auto do_add = [pc = pc_ref, track, type, has_init, init, result_ptr]() {
+    if (has_init) {
+      auto transceiver = track.get() != nullptr
+                             ? pc->AddTransceiver(track.get(), init)
+                             : pc->AddTransceiver(type, init);
+      if (nullptr != transceiver.get()) {
+        result_ptr->Success(EncodableValue(transceiverToMap(transceiver)));
+        return;
+      }
+      result_ptr->Error("AddTransceiver(track | mediaType, init)",
+                        "AddTransceiver error");
+    } else {
+      auto transceiver = track.get() != nullptr ? pc->AddTransceiver(track.get())
+                                                : pc->AddTransceiver(type);
+      if (nullptr != transceiver.get()) {
+        result_ptr->Success(EncodableValue(transceiverToMap(transceiver)));
+        return;
+      }
+      result_ptr->Error("AddTransceiver(track, mediaType)",
+                        "AddTransceiver error");
     }
-    result_ptr->Error("AddTransceiver(track | mediaType, init)",
-                      "AddTransceiver error");
-  } else {
-    auto transceiver =
-        track != nullptr ? pc->AddTransceiver(track) : pc->AddTransceiver(type);
-    if (nullptr != transceiver.get()) {
-      result_ptr->Success(EncodableValue(transceiverToMap(transceiver)));
-      return;
-    }
-    result_ptr->Error("AddTransceiver(track, mediaType)",
-                      "AddTransceiver error");
-  }
+  };
+
+#ifdef _WIN32
+  // the FIRST audio transceiver triggers the cold publish
+  // init (RTP audio sender + Opus encoder + APM allocation), ~600ms, and
+  // pc->AddTransceiver() blocks the caller for the whole time. LiveKit publishes
+  // the mic via addTransceiver (engine.dart), so on Flutter Windows — where the
+  // platform thread IS the UI message loop — first voice join froze the mouse
+  // for ~600ms. Run it on a worker and complete the MethodResult from there
+  // (house style, see CreateOffer). The proxy is thread-safe (it marshals to the
+  // signaling thread regardless of caller), and LiveKit awaits this result
+  // before it negotiates (createOffer/setLocalDescription), so ordering holds.
+  std::thread(std::move(do_add)).detach();
+#else
+  do_add();
+#endif
 }
 
 void FlutterPeerConnection::GetTransceivers(
@@ -852,14 +889,7 @@ scoped_refptr<RTCRtpParameters> FlutterPeerConnection::updateRtpParameters(
       encoding++;
     }
   }
-
-  // CRITICAL: encodings() hands out COPIES of the underlying
-  // webrtc::RtpEncodingParameters (rtc_rtp_parameters_impl.cc wraps each in a
-  // fresh RefCountedObject). Without writing the mutated copies back, every
-  // per-encoding field above (maxBitrate/minBitrate/maxFramerate/
-  // scaleResolutionDownBy/...) is a silent no-op and the sender keeps its old
-  // encodings — only degradationPreference below mutates `parameters`
-  // directly. This was why screen-share resolution caps never applied.
+  // encodings() returns copies, so the changes above must be written back.
   parameters->set_encodings(params);
 
   EncodableValue value =
@@ -904,6 +934,143 @@ void FlutterPeerConnection::RtpSenderSetParameters(
   EncodableMap map;
   map[EncodableValue("result")] = EncodableValue(success);
   result_ptr->Success(EncodableValue(map));
+}
+
+namespace {
+
+// Parses the map RTCRtpFecProtection.toMap() sends. Returns false and sets
+// `error` when a field has the wrong type or the mode is unknown.
+bool FecProtectionFromMap(const EncodableMap& map,
+                          scoped_refptr<RTCRtpFecProtection>& protection,
+                          std::string& error) {
+  const EncodableValue mode_value = findEncodableValue(map, "mode");
+  if (!TypeIs<std::string>(mode_value)) {
+    error = "mode is missing";
+    return false;
+  }
+  const std::string mode = GetValue<std::string>(mode_value);
+  RTCFecProtectionMode rtc_mode;
+  if (mode == "adaptive") {
+    rtc_mode = RTCFecProtectionMode::kAdaptive;
+  } else if (mode == "fixed") {
+    rtc_mode = RTCFecProtectionMode::kFixed;
+  } else if (mode == "minimum") {
+    rtc_mode = RTCFecProtectionMode::kMinimum;
+  } else if (mode == "disabled") {
+    rtc_mode = RTCFecProtectionMode::kDisabled;
+  } else {
+    error = "unknown mode " + mode;
+    return false;
+  }
+
+  protection = RTCRtpFecProtection::Create();
+  protection->set_mode(rtc_mode);
+  if (auto factor = maybeFindDouble(map, "protectionFactor")) {
+    protection->set_protection_factor(*factor);
+  }
+  if (auto factor = maybeFindDouble(map, "keyFrameProtectionFactor")) {
+    protection->set_key_frame_protection_factor(*factor);
+  }
+  const EncodableValue max_fec_frames = findEncodableValue(map, "maxFecFrames");
+  if (TypeIs<int32_t>(max_fec_frames)) {
+    protection->set_max_fec_frames(GetValue<int32_t>(max_fec_frames));
+  } else if (TypeIs<int64_t>(max_fec_frames)) {
+    protection->set_max_fec_frames(
+        static_cast<int>(GetValue<int64_t>(max_fec_frames)));
+  } else if (!max_fec_frames.IsNull()) {
+    error = "maxFecFrames is not an integer";
+    return false;
+  }
+  return true;
+}
+
+EncodableMap FecProtectionToMap(scoped_refptr<RTCRtpFecProtection> protection) {
+  EncodableMap map;
+  switch (protection->mode()) {
+    case RTCFecProtectionMode::kAdaptive:
+      map[EncodableValue("mode")] = EncodableValue("adaptive");
+      break;
+    case RTCFecProtectionMode::kFixed:
+      map[EncodableValue("mode")] = EncodableValue("fixed");
+      break;
+    case RTCFecProtectionMode::kMinimum:
+      map[EncodableValue("mode")] = EncodableValue("minimum");
+      break;
+    case RTCFecProtectionMode::kDisabled:
+      map[EncodableValue("mode")] = EncodableValue("disabled");
+      break;
+  }
+  map[EncodableValue("protectionFactor")] =
+      EncodableValue(protection->protection_factor());
+  if (protection->has_key_frame_protection_factor()) {
+    map[EncodableValue("keyFrameProtectionFactor")] =
+        EncodableValue(protection->key_frame_protection_factor());
+  }
+  if (protection->has_max_fec_frames()) {
+    map[EncodableValue("maxFecFrames")] =
+        EncodableValue(protection->max_fec_frames());
+  }
+  return map;
+}
+
+}  // namespace
+
+void FlutterPeerConnection::RtpSenderSetFecProtection(
+    RTCPeerConnection* pc,
+    std::string rtpSenderId,
+    const EncodableValue& fecProtection,
+    std::unique_ptr<MethodResultProxy> result) {
+  std::shared_ptr<MethodResultProxy> result_ptr(result.release());
+
+  auto sender = base_->GetRtpSenderById(pc, rtpSenderId);
+  if (nullptr == sender.get()) {
+    result_ptr->Error("rtpSenderSetFecProtection", "sender is null");
+    return;
+  }
+
+  scoped_refptr<RTCRtpFecProtection> protection;
+  if (TypeIs<EncodableMap>(fecProtection)) {
+    std::string error;
+    if (!FecProtectionFromMap(GetValue<EncodableMap>(fecProtection), protection,
+                              error)) {
+      result_ptr->Error("rtpSenderSetFecProtection",
+                        "invalid fecProtection: " + error);
+      return;
+    }
+  } else if (!fecProtection.IsNull()) {
+    result_ptr->Error("rtpSenderSetFecProtection",
+                      "invalid fecProtection: not a map");
+    return;
+  }
+
+  auto parameters = sender->parameters();
+  parameters->set_fec_protection(protection);
+  if (!sender->set_parameters(parameters)) {
+    result_ptr->Error("rtpSenderSetFecProtection", "setParameters failed");
+    return;
+  }
+  result_ptr->Success();
+}
+
+void FlutterPeerConnection::RtpSenderGetFecProtection(
+    RTCPeerConnection* pc,
+    std::string rtpSenderId,
+    std::unique_ptr<MethodResultProxy> result) {
+  std::shared_ptr<MethodResultProxy> result_ptr(result.release());
+
+  auto sender = base_->GetRtpSenderById(pc, rtpSenderId);
+  if (nullptr == sender.get()) {
+    result_ptr->Error("rtpSenderGetFecProtection", "sender is null");
+    return;
+  }
+
+  auto protection = sender->parameters()->fec_protection();
+  EncodableMap response;
+  response[EncodableValue("fecProtection")] =
+      protection.get() == nullptr
+          ? EncodableValue()
+          : EncodableValue(FecProtectionToMap(protection));
+  result_ptr->Success(EncodableValue(response));
 }
 
 void FlutterPeerConnection::RtpTransceiverStop(
@@ -1211,23 +1378,41 @@ void FlutterPeerConnection::AddTrack(
     std::vector<std::string> streamIds,
     std::unique_ptr<MethodResultProxy> result) {
   std::shared_ptr<MethodResultProxy> result_ptr(result.release());
-  std::string kind = track->kind().std_string();
-  if (0 == kind.compare("audio")) {
-    auto sender =
-        pc->AddTrack(reinterpret_cast<RTCAudioTrack*>(track.get()), streamIds);
-    if (sender.get() != nullptr) {
-      result_ptr->Success(EncodableValue(rtpSenderToMap(sender)));
-      return;
+
+  // The actual libwebrtc call + result completion. pc->AddTrack() is a proxy
+  // that BLOCKS the caller until the signaling thread finishes it (which, for a
+  // first audio track, includes the cold RTP-sender/encoder/APM init).
+  // HOLLOW: see AddTransceiver; the worker keeps the connection alive.
+  scoped_refptr<RTCPeerConnection> pc_ref(pc);
+  auto do_add = [pc = pc_ref, track, streamIds, result_ptr]() {
+    std::string kind = track->kind().std_string();
+    if (0 == kind.compare("audio")) {
+      auto sender =
+          pc->AddTrack(reinterpret_cast<RTCAudioTrack*>(track.get()), streamIds);
+      if (sender.get() != nullptr) {
+        result_ptr->Success(EncodableValue(rtpSenderToMap(sender)));
+        return;
+      }
+    } else if (0 == kind.compare("video")) {
+      auto sender =
+          pc->AddTrack(reinterpret_cast<RTCVideoTrack*>(track.get()), streamIds);
+      if (sender.get() != nullptr) {
+        result_ptr->Success(EncodableValue(rtpSenderToMap(sender)));
+        return;
+      }
     }
-  } else if (0 == kind.compare("video")) {
-    auto sender =
-        pc->AddTrack(reinterpret_cast<RTCVideoTrack*>(track.get()), streamIds);
-    if (sender.get() != nullptr) {
-      result_ptr->Success(EncodableValue(rtpSenderToMap(sender)));
-      return;
-    }
-  }
-  result->Success();
+    result_ptr->Success();  // was result->Success() — a use-after-release bug
+  };
+
+#ifdef _WIN32
+  // same rationale as AddTransceiver — run the blocking
+  // proxy call off the platform (UI) thread so a track publish can't freeze the
+  // mouse. LiveKit uses addTransceiver for publishing, but keep AddTrack off the
+  // UI thread too for any code path that goes through it.
+  std::thread(std::move(do_add)).detach();
+#else
+  do_add();
+#endif
 }
 
 void FlutterPeerConnection::RemoveTrack(
@@ -1303,6 +1488,13 @@ void FlutterPeerConnectionObserver::OnIceConnectionState(
   event_channel_->Success(EncodableValue(params));
 }
 
+// The ICE username fragment of a candidate, null when it has none.
+static EncodableValue UsernameFragmentValue(
+    scoped_refptr<RTCIceCandidate> candidate) {
+  std::string ufrag = candidate->username_fragment().std_string();
+  return ufrag.empty() ? EncodableValue() : EncodableValue(ufrag);
+}
+
 void FlutterPeerConnectionObserver::OnIceCandidate(
     scoped_refptr<RTCIceCandidate> candidate) {
   EncodableMap params;
@@ -1314,6 +1506,7 @@ void FlutterPeerConnectionObserver::OnIceCandidate(
       EncodableValue(candidate->sdp_mline_index());
   cand[EncodableValue("sdpMid")] =
       EncodableValue(candidate->sdp_mid().std_string());
+  cand[EncodableValue("usernameFragment")] = UsernameFragmentValue(candidate);
   params[EncodableValue("candidate")] = EncodableValue(cand);
   event_channel_->Success(EncodableValue(params));
 }
@@ -1379,6 +1572,8 @@ void FlutterPeerConnectionObserver::OnRemoveStream(
 void FlutterPeerConnectionObserver::OnAddTrack(
     vector<scoped_refptr<RTCMediaStream>> streams,
     scoped_refptr<RTCRtpReceiver> receiver) {
+  // HOLLOW: remote_tracks_ is written only in OnTrack, under remote_mutex_;
+  // upstream #2160's unlocked write here raced the platform thread's lookups.
   auto track = receiver->track();
 
   std::vector<scoped_refptr<RTCMediaStream>> mediaStreams;
@@ -1509,6 +1704,34 @@ void FlutterPeerConnectionObserver::OnDataChannel(
 void FlutterPeerConnectionObserver::OnRenegotiationNeeded() {
   EncodableMap params;
   params[EncodableValue("event")] = "onRenegotiationNeeded";
+  event_channel_->Success(EncodableValue(params));
+}
+
+void FlutterPeerConnectionObserver::OnIceSelectedCandidatePairChanged(
+    scoped_refptr<RTCIceCandidate> local,
+    scoped_refptr<RTCIceCandidate> remote,
+    int64_t last_data_received_ms,
+    const string reason,
+    int64_t estimated_disconnected_time_ms) {
+  // Same shape as the iOS and macOS event.
+  auto candidate_map = [](scoped_refptr<RTCIceCandidate> candidate) {
+    EncodableMap cand;
+    cand[EncodableValue("candidate")] =
+        EncodableValue(candidate->candidate().std_string());
+    cand[EncodableValue("sdpMLineIndex")] =
+        EncodableValue(candidate->sdp_mline_index());
+    cand[EncodableValue("sdpMid")] =
+        EncodableValue(candidate->sdp_mid().std_string());
+    cand[EncodableValue("usernameFragment")] = UsernameFragmentValue(candidate);
+    return cand;
+  };
+  EncodableMap params;
+  params[EncodableValue("event")] = "onSelectedCandidatePairChanged";
+  params[EncodableValue("local")] = EncodableValue(candidate_map(local));
+  params[EncodableValue("remote")] = EncodableValue(candidate_map(remote));
+  params[EncodableValue("reason")] = EncodableValue(reason.std_string());
+  params[EncodableValue("lastDataReceivedMs")] =
+      EncodableValue(last_data_received_ms);
   event_channel_->Success(EncodableValue(params));
 }
 

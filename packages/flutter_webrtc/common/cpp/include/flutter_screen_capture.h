@@ -82,6 +82,9 @@ class FlutterScreenCapture : public MediaListObserver,
   void OnError(scoped_refptr<RTCDesktopCapturer> capturer) override;
 
  private:
+  scoped_refptr<RTCDesktopCapturer> CreateCapturerFor(
+      scoped_refptr<MediaSource> source, const EncodableMap& video_constraints);
+
   // HOLLOW: |thumbnails| = capture a fresh thumbnail of every source. Each is
   // a full-size capture + JPEG on the list's thread, and the next listing's
   // enumeration waits behind them on the platform thread; a picker refreshing

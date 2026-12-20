@@ -9,4 +9,9 @@ rtc_executable("adm_probe") {
     "//api/environment:environment_factory",
     "//rtc_base:logging",
   ]
+  if (is_clang) {
+    # m150 turns the unsafe-buffers plugin on tree-wide; the wrapper target
+    # drops it the same way.
+    suppressed_configs += [ "//build/config/clang:unsafe_buffers" ]
+  }
 }

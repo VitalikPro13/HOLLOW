@@ -1,4 +1,5 @@
 #include "flutter_screen_capture.h"
+#include "flutter_utf8_sanitize.h"
 
 #if defined(_WIN32)
 // Hollow fork native paths kept across the 1.5.2 rebase: the data-channel
@@ -177,7 +178,7 @@ void FlutterScreenCapture::GetDesktopSources(
   for (auto source : sources_) {
     EncodableMap info;
     info[EncodableValue("id")] = EncodableValue(source->id().std_string());
-    info[EncodableValue("name")] = EncodableValue(source->name().std_string());
+    info[EncodableValue("name")] = EncodableValue(SanitizeUtf8ForFlutter(source->name().std_string()));
     info[EncodableValue("type")] =
         EncodableValue(source->type() == kWindow ? "window" : "screen");
     // TODO "thumbnailSize"
@@ -225,7 +226,7 @@ void FlutterScreenCapture::OnMediaSourceAdded(
   EncodableMap info;
   info[EncodableValue("event")] = "desktopSourceAdded";
   info[EncodableValue("id")] = EncodableValue(source->id().std_string());
-  info[EncodableValue("name")] = EncodableValue(source->name().std_string());
+  info[EncodableValue("name")] = EncodableValue(SanitizeUtf8ForFlutter(source->name().std_string()));
   info[EncodableValue("type")] =
       EncodableValue(source->type() == kWindow ? "window" : "screen");
   // TODO "thumbnailSize"
@@ -255,7 +256,7 @@ void FlutterScreenCapture::OnMediaSourceNameChanged(
   EncodableMap info;
   info[EncodableValue("event")] = "desktopSourceNameChanged";
   info[EncodableValue("id")] = EncodableValue(source->id().std_string());
-  info[EncodableValue("name")] = EncodableValue(source->name().std_string());
+  info[EncodableValue("name")] = EncodableValue(SanitizeUtf8ForFlutter(source->name().std_string()));
   base_->event_channel()->Success(EncodableValue(info));
 }
 
@@ -335,6 +336,26 @@ void FlutterScreenCapture::GetDesktopSourceThumbnail(
             << std::endl;
   source->UpdateThumbnail();
   result->Success(EncodableValue(source->thumbnail().std_vector()));
+}
+
+// HOLLOW: the capturer for an enumerated source. Dart's optional
+// `hollowCapture` video constraint picks Windows.Graphics.Capture for windows
+// or screens (Windows 10 1903+, the wrapper falls back where unsupported),
+// whether a window share needs its window in front, and whether to drop the
+// capture border where Windows allows it. Without it: the legacy capturers.
+scoped_refptr<RTCDesktopCapturer> FlutterScreenCapture::CreateCapturerFor(
+    scoped_refptr<MediaSource> source, const EncodableMap& video_constraints) {
+  const EncodableMap hollow = findMap(video_constraints, "hollowCapture");
+  if (hollow.empty()) {
+    return base_->desktop_device_->CreateDesktopCapturer(source);
+  }
+  RTCDesktopCapturerOptions options;
+  options.allow_wgc_window_capturer = findBoolean(hollow, "wgcWindow");
+  options.allow_wgc_screen_capturer = findBoolean(hollow, "wgcScreen");
+  options.focus_window = !findBoolean(hollow, "noFocus");
+  options.wgc_border_required = !findBoolean(hollow, "borderless");
+  return base_->desktop_device_->CreateDesktopCapturerWithOptions(source,
+                                                                  options);
 }
 
 void FlutterScreenCapture::GetDisplayMedia(
@@ -613,7 +634,7 @@ void FlutterScreenCapture::GetDisplayMedia(
             ? base_->desktop_device_->CreateDesktopCapturer(
                   DesktopType::kAnyScreenContent, portal_restore_id,
                   /*show_cursor=*/true)
-            : base_->desktop_device_->CreateDesktopCapturer(source);
+            : CreateCapturerFor(source, video_constraints);
 
     if (!desktop_capturer.get()) {
       result->Error("Bad Arguments", "CreateDesktopCapturer failed!");

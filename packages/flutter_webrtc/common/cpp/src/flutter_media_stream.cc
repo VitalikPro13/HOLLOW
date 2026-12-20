@@ -53,18 +53,6 @@ std::string SanitizeDeviceIdFromVideoBuffers(const char* name, const char* guid)
 }  // namespace
 
 FlutterMediaStream::FlutterMediaStream(FlutterWebRTCBase* base) : base_(base) {
-  base_->audio_device_->OnDeviceChange([&] {
-    EncodableMap info;
-    info[EncodableValue("event")] = "onDeviceChange";
-    base_->event_channel()->Success(EncodableValue(info), false);
-#ifdef _WIN32
-    // Arrives on a COM notification thread; the device list may have
-    // reordered under the index the default speaker is held by.
-    FlutterWebRTCBase* base = base_;
-    base_->task_runner_->EnqueueTask(
-        [base] { base->FollowDefaultPlayoutDevice(); });
-#endif
-  });
 }
 
 void FlutterMediaStream::GetUserMedia(
@@ -433,6 +421,7 @@ void FlutterMediaStream::GetUserVideo(const EncodableMap& constraints,
 
   base_->local_tracks_[track->id().std_string()] = track;
   base_->video_capturers_[track->id().std_string()] = video_capturer;
+  base_->video_sources_[track->id().std_string()] = {source};
 }
 
 void FlutterMediaStream::GetSources(std::unique_ptr<MethodResultProxy> result) {

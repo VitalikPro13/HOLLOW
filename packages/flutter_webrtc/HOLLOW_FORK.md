@@ -1,0 +1,54 @@
+# Hollow's fork of flutter_webrtc
+
+Base: upstream flutter_webrtc **1.8.0** (tag `v1.8.0`, WebRTC 150.7871.10)
+plus Hollow's changes, carried over from our 1.5.2 fork by a three-way merge
+(Dec 19, 2026). The rules our changes keep are in the app's wiki rule book
+`tools/hollow-memory/wiki/rules_media_calls.md` ("WebRTC plumbing", "Audio",
+"Screen share"); the patched desktop libwebrtc is described in
+`third_party/libwebrtc/BUILDING.md`. Apple builds take the stock
+`WebRTC-SDK` 150.7871.10 framework, Android the stock
+`io.github.webrtc-sdk:android` 150.7871.10 AAR.
+
+## Upstream changes not taken, and why
+
+- **#2160** (desktop: resolve remote tracks by id so setVolume reaches them).
+  It adds a `remote_tracks_` map written in `OnAddTrack` on the signaling
+  thread and read on the platform thread with no lock, and it finds a voice
+  by track id, which the far peer chooses (HOL-SEC-190: a peer could aim
+  our volume at another voice). Ours finds a received voice by (connection,
+  receiver) under `remote_mutex_`.
+- **#2194** (lock `base_` around the data channel maps). Our maps belong to
+  the platform thread and have no lock on purpose: freeing a channel waits
+  for the signaling thread, so a callback waiting for that lock deadlocks
+  both. A channel the peer opens is counted, registered and announced by
+  one task posted to the platform thread.
+- **#2226** (Windows: list the host app's own windows, on a worker thread).
+  Hollow leaves its own windows out of the share picker on purpose (a
+  window of Hollow shares silence, and Dart filters them with
+  `DesktopCaptureSupport.isOwnWindow`), and the worker re-orders the
+  listing and capturer teardown our #165/#172 rules rely on.
+- **#2115** (Linux: system audio loopback capture through PulseAudio). Plain
+  system loopback carries the call's voices; Hollow's Linux share audio is
+  the out-of-process capturer that includes one process tree or excludes
+  Hollow's. The capturer is not built and its sources are removed.
+- **#2314** (`FLUTTER_WEBRTC_LIBWEBRTC_DIR`: a libwebrtc built elsewhere).
+  Kept inert: it is honoured only when it names our vendored folder, since
+  another binary under our patched headers is a vtable and layout mismatch
+  (`test/libwebrtc_vendored_guard_test.dart` in the app).
+
+## Upstream changes taken with a change
+
+- **#2145** (Windows: AddTransceiver/AddTrack on a worker thread, so a first
+  audio publish does not freeze the window). The worker now holds the
+  connection by `scoped_refptr`; upstream captured a raw pointer, so a
+  dispose landing while the blocking call ran freed the connection under it.
+  The worker touches no plugin map (only the wrapper connection, the track
+  it was handed and the method result), but it does read the wrapper's
+  native connection, which a close on the platform thread drops: the
+  patched libwebrtc hands it out under a lock and refuses a publish once
+  the connection is closed (`third_party/libwebrtc/BUILDING.md` item 15).
+- Taken by hand into files where ours won the merge: #2143 (sanitized source
+  names), #2152 (host messenger guard), #2190 (renderer first frame), #2242
+  (ScreenCaptureKit pixel size), #2253 (a closed connection refuses addTrack;
+  darwin and Android), #2140 (simulator audio device), #2310 (native error
+  reports), FEC methods and `usernameFragment` (Android).
