@@ -623,6 +623,13 @@ static int RunPacketMode(const Options& opts) {
 // Designed to be spawned by the Flutter app as a child process.
 // =============================================================================
 
+// Whether a failed peek of the stdin pipe means its writer is gone. A console
+// stdin (a manual run) fails the peek too, with another error, and is kept.
+static bool StdinPeerGone(DWORD error) {
+  return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+         error == ERROR_PIPE_NOT_CONNECTED;
+}
+
 // One look at the shared window's audio: drops captures whose process exited
 // or that a newly included ancestor now carries, adds what newly matches.
 // Added before removed: a parent replacing its child's capture overlaps for a
@@ -903,10 +910,17 @@ static int RunPipeMode(const Options& opts) {
       }
     }
 
-    // Non-blocking stdin check: peek for 'Q' or EOF.
+    // Non-blocking stdin check: peek for 'Q' or EOF. A pipe whose writer is
+    // gone (Hollow crashed or was ended) fails the peek with BROKEN_PIPE and
+    // never reads as EOF: without this the capture outlived Hollow for good.
     HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
     DWORD avail = 0;
-    if (PeekNamedPipe(hin, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+    if (!PeekNamedPipe(hin, nullptr, 0, nullptr, &avail, nullptr)) {
+      if (StdinPeerGone(GetLastError())) {
+        fprintf(stderr, "[PIPE] stdin closed\n");
+        break;
+      }
+    } else if (avail > 0) {
       char c = 0;
       DWORD read = 0;
       ReadFile(hin, &c, 1, &read, nullptr);
