@@ -296,10 +296,41 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   until Dec 18, 2026 a closed connection's observer was never freed. Test:
   `run_native_tests.sh data-channels` (the whole real plugin over a fake libwebrtc and engine,
   TSan and ASan, any host with clang and GLib; `COMMON_DIR` = another copy).
-- Desktop libwebrtc (dll+so) is OUR patched build, vendored at `third_party/libwebrtc/`
-  (BUILDING.md). Shares ride `ScreenContentProfile`, NEVER hint 'motion'; encoding caps
+  The wrapper under the plugin holds its own locks for the two places the threads meet
+  (`BUILDING.md` items 11 and 12): a data channel's observer is called under the channel's
+  lock (so `UnregisterObserver` waits out a call in flight), and a stream's track lists change
+  only under `tracks_mutex_` (a peer's renegotiation runs `OnChanged` on the signaling thread
+  while the plugin copies the lists; the m144 wrapper crashed on it, `race_probe stream`).
+  Windows `AddTransceiver`/`AddTrack` run on a detached worker (upstream #2145, a first audio
+  publish blocks ~600 ms): the worker holds the connection by `scoped_refptr` and touches no
+  plugin map, but it reads the wrapper's NATIVE connection, which a close on the platform thread
+  drops: the wrapper hands it out under `native_mutex_` and Close() swaps it out under the same
+  lock, then closes it natively (item 15), so a publish after a close is refused, never a null
+  call (`publish_probe closed`; the item 14 binary crashed there). It answers Dart when the
+  native call returns, so a later Dart call no longer waits for an un-awaited one: EVERY
+  `addTrack`/`addTransceiver` on a connection is awaited, and so is every private helper that
+  awaits one (`test/peer_connection_publish_awaited_test.dart`). A `getSenders()` from another
+  flow does not see a publish still on the worker (before #2145 the platform thread had
+  finished it): today the VC SFrame bind skips that leg and the join path binds after its
+  await; a mic switch during a peer's join could still publish the old track to that peer
+  until a heal (not seen, P2). An un-awaited mic `addTrack` let
+  `createOffer` overtake it on Windows (a recvonly offer, the far end silent in some calls: gate
+  G4, Dec 19) and let the SFrame sender bind before the sender existed; other platforms still
+  run them in order, so only Windows shows it. Upstream changes deliberately NOT taken (#2160, #2194, #2226, #2115,
+  #2314) and why: `packages/flutter_webrtc/HOLLOW_FORK.md`.
+- Desktop libwebrtc (dll+so) is OUR patched build of m150 (core `45da21b2`, wrapper
+  `584149477`), vendored at `third_party/libwebrtc/` (BUILDING.md); `FLUTTER_WEBRTC_LIBWEBRTC_DIR`
+  is inert unless it names that folder (`test/libwebrtc_vendored_guard_test.dart`). Shares ride
+  `ScreenContentProfile`, NEVER hint 'motion'; encoding caps
   ride `addTransceiver` init `sendEncodings` (a pre-negotiation setParameters is DROPPED).
   `project_webrtc_engine_screenshare_research`.
+- Data channels since flutter_webrtc 1.8.0: `send` after `close` THROWS (a rejected Future),
+  so every un-awaited send in `webrtc_service.dart` goes through `_sendQuiet` (`.catchError`;
+  the file-transfer loop stops once the channel is no longer open); our OWN `close()` fires
+  `onDataChannelState(Closed)` at once and `dispose()` closes every tracked channel first, so
+  every close path removes the map entry BEFORE `dc.close()` and a Closed for a channel no
+  longer mapped is ignored as superseded (never "peer dropped"). `addTrack` on a closed
+  connection throws on darwin and Android (#2253). `test/webrtc_dial_glare_test.dart`.
 - The wrapper's `portable::vector`/`string` cross the plugin/libwebrtc boundary, and the two
   sides never share a CRT on Windows (libwebrtc = static release CRT, a debug plugin = the
   debug one): a vector frees its array through the `m_free` pointer the ALLOCATING side
@@ -359,7 +390,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   for it ("Disabling EC since built-in EC will be used instead") and every Windows mic reached the
   chain at 16 kHz mono, nothing above 8 kHz. Now AEC3 runs in the APM at the device rate (capture
   post-processor rate 48000, bufferSize 480, bands 3 on a 48 kHz mic; a 16 kHz webcam stays 16000;
-  a mic off libwebrtc's rate ladder, e.g. 192 or 24 kHz, opens at 48 kHz through the engine's
+  a mic off libwebrtc's rate ladder, e.g. 88.2 or 24 kHz (176.4 and 192 kHz are on it since
+  m150), opens at 48 kHz through the engine's
   AUTOCONVERTPCM, where it used to get no mic at all); the APM's internal rate stays upstream's
   32000, so content ends at 16 kHz. AEC3's reference is the WASAPI LOOPBACK of the endpoint Hollow
   plays to (`HollowLoopbackReference` -> `hollow::LoopbackFrames`, any endpoint rate resampled to
@@ -510,7 +542,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   chain is unavailable, cannot start or stops mid-take: never the raw take played back as
   "processed"; the test's panel says so in place of "Processed is what others hear". Reading,
   framing, clipping and writing the take is ONE plain C header for both ports, `hollow_voice_wav.h`
-  (symlinked into `macos/Classes` and `ios/Classes`). **Trap:** a method added to the C++ plugin alone
+  (linked into both Swift package source folders, `{macos,ios}/flutter_webrtc/Sources/flutter_webrtc/`). **Trap:** a method added to the C++ plugin alone
   is a silent MissingPluginException on the Mac: "Play processed" never worked there in 0.15.1. The
   page shows the test on computers only, so on an iPhone the render exists but nothing calls it.
   Probe: `mic_take {path}` feeds the test a prepared WAV (a macOS peer's microphone is denied).
@@ -617,7 +649,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   every stereo output it keeps converting for the old rate: AirPods whose mic opens flip to
   HFP (24 kHz) and the call plays at half speed, an octave down (`Changing channels not
   supported (mChannelsPerFrame = 2)`, `[PLAY: ...] rate: 24000, rate diff: 50%`).
-  `MacAdmFormatWatch` (`macos/Classes/MacAdmDevices.m`, started with the factory) listens to
+  `MacAdmFormatWatch` (`macos/flutter_webrtc/Sources/flutter_webrtc/MacAdmDevices.m`, started with the factory) listens to
   the device the module plays on (its pick, else the system default) for rate and output
   format changes, waits 300 ms for the burst to settle, and restarts playout
   (stop, init, start) when the format moved. The baseline is re-read ONLY when the watched
@@ -630,7 +662,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   mic changing rate (C920) is not covered yet. (2) It names devices "default" or by decimal
   AudioDeviceID (Dart sends the CoreAudio UID from `MacAudioDevices`), refuses
   `SetRecordingDevice`/`SetPlayoutDevice` while that side is initialized, lists nothing and
-  takes no device until a peer connection exists, and goes back to "default" when the last
+  takes no device until a peer connection exists (m144; WebRTC-SDK 150.7871.10 lists devices at
+  once, `adm-device-darwin` covers both), and goes back to "default" when the last
   one closes. So every pick goes through `MacAdmDevices pickInput/pickOutput` (UID mapping,
   stop/set/init/start of a running side, the pick remembered) and the plugin re-applies it
   after each `createPeerConnection` (`applyPicksLaterOn:`); never the raw `setInputDevice:`. A
@@ -699,8 +732,10 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - Linux calls (#72): the LAST PeerConnection kills libwebrtc's audio device module (Pulse
   never records), so `flutter_webrtc_base.cc` holds an ANCHOR PC for the process
   lifetime, NEVER remove it; the ENGINE fix = `hollow-pulse-reinit.patch`, harness
-  `third_party/libwebrtc/adm_probe/`. libwebrtc logs = stderr from plugin construction
-  (`HOLLOW_WEBRTC_LOG`) + `WebRtcNativeLog`. fvp on Linux = SOFTWARE decoders only
+  `third_party/libwebrtc/adm_probe/`. libwebrtc logs = stderr from the engine's first start
+  (`EnsureWebRTCInitialized`, `HOLLOW_WEBRTC_LOG`) until `WebRtcNativeLog` installs the Dart
+  forwarder, which REPLACES it (the wrapper keeps one sink; `setLogSeverity` answers Dart,
+  `run_native_tests.sh data-channels` case `logsink`). fvp on Linux = SOFTWARE decoders only
   (`registerVideoBackend()`, mdk hw decode segfaults). `project_linux_call_audio_adm_init`,
   `feedback_linux_fvp_hw_decoder_segfault`.
 - Linux audio capture NEVER via `record` (needs `parecord`, absent on PipeWire): the mic
@@ -738,8 +773,10 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   - A data channel must NEVER be freed inside one of its own callbacks. WebRTC (m144
     `pc/sctp_data_channel.cc`, `ObserverAdapter::CachedGetters`) writes a null to the channel's
     adapter as every callback returns, and the adapter dies with the channel's last reference; the
-    field sits where Flutter's pending task keeps its closure. The stock SDK's callback holds the
-    channel strongly even with a nil delegate, so clearing the delegate is not enough: a channel
+    field sits where Flutter's pending task keeps its closure. The m144 SDK's callback held the
+    channel strongly even with a nil delegate (WebRTC-SDK 150.7871.10, #356, registers the native
+    observer only while a delegate is set and holds the channel weakly; the retire path stays and
+    `event-race-darwin` passes on .10), so clearing the delegate is not enough: a channel
     Dart closes stays in `closingDataChannels` until WebRTC says "closed", then one wait for the
     signaling thread, then it goes (`retireDataChannel`). Connection close lets go of the rest only
     AFTER `[close]`: it runs on the signaling thread and ends every channel callback, so it needs no
@@ -818,10 +855,30 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   Stop latency, timer failure); `pace_probe_coarse` = the stepped-clock RED. A 30 fps share
   ENCODES 27-29 of its 30 captured frames (0.15.1's ~32 fps "60" lost 1 too): NOT the encoding's
   `maxFramerate` (a cap of 38 changed nothing, Dec 14); the dropper is still unidentified.
-- A Windows WINDOW share starts only if that capturer can raise the window
-  (`FocusOnSelectedSource`: `BringWindowToTop` + `SetForegroundWindow`), so it needs Hollow to
-  be the foreground process (a click on Share is); otherwise getDisplayMedia throws `desktop
-  capture failed to start!` (the Windows fleet always: `fleet_probe`). A start that throws is
+- Windows window AND screen shares run on Windows.Graphics.Capture (`BUILDING.md` item 13; 0.16): it
+  reads a covered or background window without raising it (`noFocus`), so a window share no
+  longer needs Hollow in front. `noFocus` holds only while WGC captures: the wrapper raises the
+  window whenever it builds any other window capturer (`HOLLOW_SHARE_CAPTURER=legacy`, and
+  Windows before 1903 or a COM failure, where WGC falls back; `capture_probe focus`), and that
+  legacy capturer starts only if it can raise the window (`FocusOnSelectedSource`), i.e. Hollow
+  is the foreground process, else getDisplayMedia throws `desktop capture failed to start!`.
+  A closed shared window ends a WGC share only because the capture loop checks `IsWindow` on
+  the source each turn and fails it `ERROR_PERMANENT`: WGC itself never fails a window that is
+  gone (its item's `Closed` event never reaches the capture thread, even pumped) and keeps
+  handing out the last frame, so the share froze for good (item 13, `capture_probe
+  window-close`, desktop session only: over ssh WGC is unavailable and every `wgc-` probe mode
+  quietly runs the legacy capturer). An unplugged screen on WGC is unproven (P2). SCREEN shares moved off DXGI duplication too (Vitalik, Dec 20: a steady 60 beats idle CPU): measured Dec 20
+  (PC, 1080p panel at 144 Hz, iGPU), DXGI holds 60 fps idle but ~41 under a 1080p60 video
+  (CaptureFrame 20.8 ms median, past the 16.7 ms slot), WGC holds 60 under the same load
+  (9.4 ms) yet costs ~20% more of the sharer's process CPU at idle (145% vs 119% of one core;
+  likely WGC delivering every 144 Hz frame; MinUpdateInterval may trim it)
+  (`DesktopCaptureSupport.wgcWindowShares`/`wgcScreenShares`, the `hollowCapture` video
+  constraint the plugin turns into `RTCDesktopCapturerOptions`; `HOLLOW_SHARE_CAPTURER` =
+  legacy, wgc-window, wgc-screen or wgc overrides both for a measurement). WGC draws Windows'
+  capture border around what is shared; Hollow never asks for borderless (that check can wait
+  5 s on the calling thread). A share's capture thread logs `Hollow capture timing:` every 10 s
+  (late, capture, convert, deliver ms median/p90, item 14): read it before guessing where a
+  share's frame rate goes. A start that throws is
   logged (`Share capture did not open`, `Failed to start screen share`) and reaches the caller,
   which toasts "Couldn't share your screen", voice room AND DM call; never a quiet return.
 - Source listing runs on the PLATFORM thread (= the Flutter UI thread on Windows) and waits
@@ -833,7 +890,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 - The macOS picker offers only real windows: WebRTC keeps any on-screen layer-0 window, so an
   untitled 66x20 helper window Brave put up when a share started listed as a purple "Window"
   that vanished and could not be shared (Dec 4; Electron apps keep one up for good).
-  `MacShareableWindows` (macos/Classes) drops a window that is gone, not at layer 0, under
+  `MacShareableWindows` (`macos/flutter_webrtc/Sources/flutter_webrtc/`) drops a window that is gone, not at layer 0, under
   100x50 points, owned by no app (WindowServer) or by an Apple background agent (Control
   Center, WindowManager, screencaptureui), on BOTH the listing and the `desktopSourceAdded`
   event; third-party menu bar apps keep theirs. Each refusal logs `Share picker leaves out
