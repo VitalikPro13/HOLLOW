@@ -610,9 +610,11 @@ class ScreenShareService {
         'audio': false,
       });
     } else {
+      final capture = DesktopCaptureSupport.captureOptions();
       _screenStream = await navigator.mediaDevices.getDisplayMedia({
         'video': {
           'deviceId': {'exact': sourceId},
+          'hollowCapture': ?capture,
           'mandatory': {
             'frameRate': fps.toDouble(),
             'width': width,
