@@ -30,17 +30,17 @@ library unchanged (`b9e7d1c9…4ac6`); `libwebrtc.so` sha256 `4bfd703f…3f0e` (
 NEW trees beside the m144 ones (`D:\libwebrtc-m150`, `~/libwebrtc-m150`; the m144
 trees stay as the rollback): `libwebrtc.dll` `2d37d461…6fc6`, `libwebrtc.so`
 `9306e63a…d01f`. Rebuilt 2026-12-20 with item 15 and item 13's focus and closed-window rules:
-Windows `libwebrtc.dll` sha256
-`5c9f592940aed3d46e18cc637e84c4ce78b3e446a710143ac770165fe9cbb0af`,
+Rebuilt again 2026-12-20 with item 16: Windows `libwebrtc.dll` sha256
+`5532b1227486a12e7c2716dd804be18b4f99baa4d77ccf99cc72d3422b6b3bf7`,
 `libwebrtc.dll.lib` sha256 (unchanged)
 `9b3f51567245cc1e03370ea9038a9534db7b5ca7addf45b276c01d46b182fb54`.
 Linux `libwebrtc.so` sha256
-`a527fbcbdf22ab11fdaa81c86bd576e135a0feab0e594ae0d0eb50f4f42b3c71` (78 exports:
+`1bf348da556cc06113197c1da24772e9e7e139ff61ab1ca82a9165588a681d98` (78 exports:
 the 65 before plus `RTCFieldTrials`, `RTCRtpFecProtection::Create`,
 `LibWebRTC::InitializeWithFieldTrials` and the sized `operator delete`s; newest
-glibc symbol 2.17; the closed-window rule is Windows-only code, so the `.so`
-was built from the patch before it and is unchanged by it). The patch file's sha256 is
-`3855cec4108672c65faf7bbfb686d1f1ec96b8c7fae8bdf4d9aa646f9c81dcb5`.
+glibc symbol 2.17; built from the whole patch, whose closed-window rule is
+Windows-only code). The patch file's sha256 is
+`28e2b026e4f96e35456b3403b543efe3716e9a9b7c2bc8c4090106da67c11efe`.
 
 ## What the custom build changes
 
@@ -335,6 +335,20 @@ settles (the DMO with AEC3 on top: 17.8).
    is never held across a native call. `OnIceCandidate` (signaling thread)
    only null-checks under the lock: a reference taken there could become the
    last one and destroy the connection inside its own callback.
+16. **A connection's data channel and remote stream members are locked**
+   (`src/rtc_peerconnection_impl.{h,cc}`). `OnDataChannel` (signaling
+   thread, a peer opening a channel) and `CreateDataChannel`/`Close()`
+   (platform thread) all replaced `data_channel_`, and `OnAddStream`/
+   `OnRemoveStream` changed `remote_streams_` while `Close()` and
+   `remote_streams()` read it, with no lock: two threads replacing the
+   reference released the old channel twice, and `CreateDataChannel` answered
+   whatever the member held by then (a peer's channel, or a freed one).
+   Both members now change only under `members_mutex_`; a replaced channel
+   and removed streams are released after the lock (their release calls into
+   the native objects), and `CreateDataChannel` answers the channel it made.
+   It also takes the native connection through `native_pc()` and refuses
+   (null) once `Close()` ran, as item 15's calls do (the plugin answers Dart
+   with an error). Never held across a native call.
 
 The probe in [`capture_probe/`](capture_probe/) proves items 5, 6 and 13
 from the wrapper source itself (no display needed): copy the folder to
@@ -373,6 +387,22 @@ m144 files on the m150 core) `stream` segfaulted and `race_probe_tsan`
 reported 2 data races in `dc-stress` and 6 in `stream`; with items 11 and 12,
 none. `pace_probe` fails its rate checks on the VirtualBox build VM (its own
 sleeps jitter, as noted above) and passes on the PC.
+
+The same probe proves item 16 with the wrapper's real connection code over
+gmock's native connection (`//api:mock_peerconnectioninterface`):
+`race_probe pc-dc 200000` (a peer's channels arrive on one thread while
+another creates its own; each create must answer the channel it made),
+`race_probe pc-streams 3000` (a peer's streams in and out while another
+thread copies `remote_streams()`) and `race_probe pc-closed` (a closed
+connection refuses a channel). On the item 15
+wrapper all three crash on Windows (fail-fast, access violation) and Linux
+(SIGSEGV, abort; `race_probe_tsan` reports races in `CreateDataChannel` and
+`remote_streams()`), 3 of 3 runs each; with item 16 all pass, TSan clean.
+Mutation pass (Dec 20, hollowvm): each of the four locks a peer's thread
+meets, the answer from the member and the closed-connection refusal taken out
+alone is caught (6 of 7). The lock in `Close()` survives by design: the
+native close before it waits out the signaling thread, so no callback runs
+while `Close()` takes the members.
 
 The probe in [`publish_probe/`](publish_probe/) proves item 15 against a
 vendored binary, built like `vector_probe` (below; `publish_probe/publish_probe.cc`,

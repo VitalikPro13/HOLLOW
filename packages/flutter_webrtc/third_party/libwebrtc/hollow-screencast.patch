@@ -1719,10 +1719,80 @@ index 01aab23..1822fc2 100644
    string label_, id_;
  };
 diff --git a/src/rtc_peerconnection_impl.cc b/src/rtc_peerconnection_impl.cc
-index 2c71473..db61397 100644
+index 2c71473..f9e8f50 100644
 --- a/src/rtc_peerconnection_impl.cc
 +++ b/src/rtc_peerconnection_impl.cc
-@@ -365,7 +365,12 @@ void RTCPeerConnectionImpl::AddCandidate(const string mid, int mid_mline_index,
+@@ -269,7 +269,10 @@ void RTCPeerConnectionImpl::OnAddStream(
+ 
+   remote_stream->RegisterRTCPeerConnectionObserver(observer_);
+ 
+-  remote_streams_.push_back(remote_stream);
++  {
++    webrtc::MutexLock lock(&members_mutex_);
++    remote_streams_.push_back(remote_stream);
++  }
+ 
+   if (observer_) {
+     observer_->OnAddStream(remote_stream);
+@@ -280,31 +283,43 @@ void RTCPeerConnectionImpl::OnRemoveStream(
+     webrtc::scoped_refptr<webrtc::MediaStreamInterface> stream) {
+   RTC_LOG(LS_INFO) << __FUNCTION__ << " " << stream->id();
+ 
+-  MediaStreamImpl* recv_stream = nullptr;
+-
+-  for (auto kv : remote_streams_) {
+-    MediaStreamImpl* recv_st = static_cast<MediaStreamImpl*>(kv.get());
+-    if (recv_st->rtc_media_stream() == stream) {
+-      recv_stream = recv_st;
++  // Held past the lock: the observer gets it, and its release may call into
++  // the native stream.
++  scoped_refptr<RTCMediaStream> recv_stream;
++  {
++    webrtc::MutexLock lock(&members_mutex_);
++    for (auto it = remote_streams_.begin(); it != remote_streams_.end(); ++it) {
++      MediaStreamImpl* recv_st = static_cast<MediaStreamImpl*>(it->get());
++      if (recv_st->rtc_media_stream() == stream) {
++        recv_stream = *it;
++        remote_streams_.erase(it);
++        break;
++      }
+     }
+   }
+ 
+-  if (nullptr != recv_stream) {
+-    if (observer_) {
+-      observer_->OnRemoveStream(recv_stream);
+-    }
++  if (recv_stream.get() && observer_) {
++    observer_->OnRemoveStream(recv_stream);
++  }
++}
+ 
+-    remote_streams_.erase(
+-        std::find(remote_streams_.begin(), remote_streams_.end(), recv_stream));
++void RTCPeerConnectionImpl::KeepDataChannel(
++    scoped_refptr<RTCDataChannel> channel) {
++  scoped_refptr<RTCDataChannel> replaced;
++  {
++    webrtc::MutexLock lock(&members_mutex_);
++    replaced = data_channel_;
++    data_channel_ = channel;
+   }
+ }
+ 
+ void RTCPeerConnectionImpl::OnDataChannel(
+     webrtc::scoped_refptr<webrtc::DataChannelInterface> rtc_data_channel) {
+-  data_channel_ = scoped_refptr<RTCDataChannelImpl>(
++  scoped_refptr<RTCDataChannel> channel = scoped_refptr<RTCDataChannelImpl>(
+       new RefCountedObject<RTCDataChannelImpl>(rtc_data_channel));
++  KeepDataChannel(channel);
+ 
+-  if (observer_) observer_->OnDataChannel(data_channel_);
++  if (observer_) observer_->OnDataChannel(channel);
+ }
+ 
+ void RTCPeerConnectionImpl::OnRenegotiationNeeded() {
+@@ -365,7 +380,12 @@ void RTCPeerConnectionImpl::AddCandidate(const string mid, int mid_mline_index,
  
  void RTCPeerConnectionImpl::OnIceCandidate(
      const webrtc::IceCandidateInterface* candidate) {
@@ -1736,7 +1806,7 @@ index 2c71473..db61397 100644
  
  #if 0
      if (candidate->candidate().protocol() != "tcp")
-@@ -480,10 +485,17 @@ bool RTCPeerConnectionImpl::Initialize() {
+@@ -480,10 +500,17 @@ bool RTCPeerConnectionImpl::Initialize() {
      return false;
    }
  
@@ -1754,12 +1824,43 @@ index 2c71473..db61397 100644
  scoped_refptr<RTCDataChannel> RTCPeerConnectionImpl::CreateDataChannel(
      const string label, RTCDataChannelInit* dataChannelDict) {
    webrtc::DataChannelInit init;
-@@ -675,8 +687,17 @@ void RTCPeerConnectionImpl::RestartIce() {
+@@ -495,9 +522,10 @@ scoped_refptr<RTCDataChannel> RTCPeerConnectionImpl::CreateDataChannel(
+   init.protocol = to_std_string(dataChannelDict->protocol);
+   init.reliable = dataChannelDict->reliable;
+ 
++  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native = native_pc();
++  if (!native) return nullptr;
+   webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::DataChannelInterface>>
+-      result = rtc_peerconnection_->CreateDataChannelOrError(
+-          to_std_string(label), &init);
++      result = native->CreateDataChannelOrError(to_std_string(label), &init);
+ 
+   if (!result.ok()) {
+     RTC_LOG(LS_ERROR) << "CreateDataChannel failed: "
+@@ -506,11 +534,14 @@ scoped_refptr<RTCDataChannel> RTCPeerConnectionImpl::CreateDataChannel(
+     return nullptr;
+   }
+ 
+-  data_channel_ = scoped_refptr<RTCDataChannelImpl>(
++  // The local copy is the answer: a peer's channel may replace data_channel_
++  // on the signaling thread at any time.
++  scoped_refptr<RTCDataChannel> channel = scoped_refptr<RTCDataChannelImpl>(
+       new RefCountedObject<RTCDataChannelImpl>(result.MoveValue()));
++  KeepDataChannel(channel);
+ 
+   dataChannelDict->id = init.id;
+-  return data_channel_;
++  return channel;
+ }
+ 
+ void RTCPeerConnectionImpl::SetLocalDescription(const string sdp,
+@@ -675,11 +706,29 @@ void RTCPeerConnectionImpl::RestartIce() {
  
  void RTCPeerConnectionImpl::Close() {
    RTC_LOG(LS_INFO) << __FUNCTION__;
 -  if (rtc_peerconnection_.get()) {
 -    rtc_peerconnection_ = nullptr;
+-    data_channel_ = nullptr;
 +  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native;
 +  {
 +    webrtc::MutexLock lock(&native_mutex_);
@@ -1771,10 +1872,31 @@ index 2c71473..db61397 100644
 +    // calls no observer, as when the release closed it.
 +    native->Close();
 +    native = nullptr;
-     data_channel_ = nullptr;
++    // Taken out under the lock, released after it.
++    scoped_refptr<RTCDataChannel> channel;
++    std::vector<scoped_refptr<RTCMediaStream>> remote;
++    {
++      webrtc::MutexLock lock(&members_mutex_);
++      channel = data_channel_;
++      data_channel_ = nullptr;
++      remote.swap(remote_streams_);
++    }
++    channel = nullptr;
      local_streams_.clear();
-     for (auto stream : remote_streams_) {
-@@ -794,14 +815,16 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+-    for (auto stream : remote_streams_) {
++    for (auto stream : remote) {
+       if (observer_) {
+         observer_->OnRemoveStream(stream);
+       }
+@@ -692,7 +741,6 @@ void RTCPeerConnectionImpl::Close() {
+                                     track);
+          });*/
+     }
+-    remote_streams_.clear();
+   }
+ }
+ 
+@@ -794,14 +842,16 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
  
    webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
        errorOr;
@@ -1793,7 +1915,7 @@ index 2c71473..db61397 100644
          impl->rtc_track(), initImpl->rtp_transceiver_init());
    }
  
-@@ -816,13 +839,15 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+@@ -816,13 +866,15 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
      scoped_refptr<RTCMediaTrack> track) {
    webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
        errorOr;
@@ -1811,7 +1933,7 @@ index 2c71473..db61397 100644
    }
  
    if (errorOr.ok()) {
-@@ -836,10 +861,12 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+@@ -836,10 +888,12 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
      RTCMediaType media_type) {
    webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
        errorOr;
@@ -1826,7 +1948,7 @@ index 2c71473..db61397 100644
    }
    if (errorOr.ok()) {
      return new RefCountedObject<RTCRtpTransceiverImpl>(errorOr.value());
-@@ -854,11 +881,13 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+@@ -854,11 +908,13 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
        static_cast<RTCRtpTransceiverInitImpl*>(init.get());
    webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
        errorOr;
@@ -1842,7 +1964,7 @@ index 2c71473..db61397 100644
          webrtc::MediaType::VIDEO, initImpl->rtp_transceiver_init());
    }
    if (errorOr.ok()) {
-@@ -871,6 +900,8 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+@@ -871,6 +927,8 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
  scoped_refptr<RTCRtpSender> RTCPeerConnectionImpl::AddTrack(
      scoped_refptr<RTCMediaTrack> track, vector<string> streamIds) {
    webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpSenderInterface>> errorOr;
@@ -1851,7 +1973,7 @@ index 2c71473..db61397 100644
  
    std::vector<std::string> stream_ids;
    for (auto id : streamIds.std_vector()) {
-@@ -879,10 +910,10 @@ scoped_refptr<RTCRtpSender> RTCPeerConnectionImpl::AddTrack(
+@@ -879,10 +937,10 @@ scoped_refptr<RTCRtpSender> RTCPeerConnectionImpl::AddTrack(
    std::string kind = to_std_string(track->kind());
    if (0 == kind.compare(webrtc::MediaStreamTrackInterface::kVideoKind)) {
      VideoTrackImpl* impl = static_cast<VideoTrackImpl*>(track.get());
@@ -1865,10 +1987,18 @@ index 2c71473..db61397 100644
  
    if (errorOr.ok()) {
 diff --git a/src/rtc_peerconnection_impl.h b/src/rtc_peerconnection_impl.h
-index 67fb1a9..c477b70 100644
+index 67fb1a9..03d52f1 100644
 --- a/src/rtc_peerconnection_impl.h
 +++ b/src/rtc_peerconnection_impl.h
-@@ -198,6 +198,14 @@ class RTCPeerConnectionImpl : public RTCPeerConnection,
+@@ -108,6 +108,7 @@ class RTCPeerConnectionImpl : public RTCPeerConnection,
+   }
+ 
+   virtual vector<scoped_refptr<RTCMediaStream>> remote_streams() override {
++    webrtc::MutexLock lock(&members_mutex_);
+     return remote_streams_;
+   }
+ 
+@@ -198,6 +199,22 @@ class RTCPeerConnectionImpl : public RTCPeerConnection,
    std::vector<scoped_refptr<RTCMediaStream>> local_streams_;
    std::vector<scoped_refptr<RTCMediaStream>> remote_streams_;
    scoped_refptr<RTCDataChannel> data_channel_;
@@ -1880,6 +2010,14 @@ index 67fb1a9..c477b70 100644
 +  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native_pc() const;
 +  // Guards rtc_peerconnection_ itself, never a call through it.
 +  mutable webrtc::Mutex native_mutex_;
++
++  // Makes `channel` the connection's newest data channel; the one it replaces
++  // is released after the lock (its release calls into the native channel).
++  void KeepDataChannel(scoped_refptr<RTCDataChannel> channel);
++  // Guards data_channel_ and remote_streams_: the signaling thread writes them
++  // on a peer's channel or stream, the platform thread on CreateDataChannel
++  // and Close(). Never held across a native call or a release.
++  mutable webrtc::Mutex members_mutex_;
  };
  
  }  // namespace libwebrtc

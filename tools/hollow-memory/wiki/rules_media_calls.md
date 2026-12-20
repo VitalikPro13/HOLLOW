@@ -296,11 +296,16 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   until Dec 18, 2026 a closed connection's observer was never freed. Test:
   `run_native_tests.sh data-channels` (the whole real plugin over a fake libwebrtc and engine,
   TSan and ASan, any host with clang and GLib; `COMMON_DIR` = another copy).
-  The wrapper under the plugin holds its own locks for the two places the threads meet
-  (`BUILDING.md` items 11 and 12): a data channel's observer is called under the channel's
-  lock (so `UnregisterObserver` waits out a call in flight), and a stream's track lists change
+  The wrapper under the plugin holds its own locks where the threads meet
+  (`BUILDING.md` items 11, 12 and 16): a data channel's observer is called under the channel's
+  lock (so `UnregisterObserver` waits out a call in flight), a stream's track lists change
   only under `tracks_mutex_` (a peer's renegotiation runs `OnChanged` on the signaling thread
-  while the plugin copies the lists; the m144 wrapper crashed on it, `race_probe stream`).
+  while the plugin copies the lists; the m144 wrapper crashed on it, `race_probe stream`), and
+  the connection's `data_channel_`/`remote_streams_` change only under `members_mutex_` (a
+  peer's `OnDataChannel` on the signaling thread vs our `CreateDataChannel` on the platform
+  thread released one channel twice; `race_probe pc-dc`). Anything such a lock replaces is
+  released AFTER the lock: its release calls into the native object, which may wait on the
+  signaling thread that wants the same lock.
   Windows `AddTransceiver`/`AddTrack` run on a detached worker (upstream #2145, a first audio
   publish blocks ~600 ms): the worker holds the connection by `scoped_refptr` and touches no
   plugin map, but it reads the wrapper's NATIVE connection, which a close on the platform thread
