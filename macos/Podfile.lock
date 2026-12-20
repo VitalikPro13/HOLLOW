@@ -1,28 +1,16 @@
 PODS:
-  - flutter_webrtc (1.4.0):
-    - FlutterMacOS
-    - WebRTC-SDK (= 144.7559.09)
   - FlutterMacOS (1.0.0)
-  - WebRTC-SDK (144.7559.09)
 
 DEPENDENCIES:
-  - flutter_webrtc (from `Flutter/ephemeral/.symlinks/plugins/flutter_webrtc/macos`)
   - FlutterMacOS (from `Flutter/ephemeral`)
-  - WebRTC-SDK (from `../third_party/apple_pods/WebRTC-SDK.podspec.json`)
 
 EXTERNAL SOURCES:
-  flutter_webrtc:
-    :path: Flutter/ephemeral/.symlinks/plugins/flutter_webrtc/macos
   FlutterMacOS:
     :path: Flutter/ephemeral
-  WebRTC-SDK:
-    :podspec: "../third_party/apple_pods/WebRTC-SDK.podspec.json"
 
 SPEC CHECKSUMS:
-  flutter_webrtc: fec3dc9284a1f6d21ec2caa91c90bb4c1824eb04
   FlutterMacOS: c232990155153907050900a2e175c7773903ba4e
-  WebRTC-SDK: 2bdf437ed0754d13d78ee15696e4deb74318697d
 
-PODFILE CHECKSUM: 380cbcbc037b9b87cf0fa28d1cc3497237b4ac7d
+PODFILE CHECKSUM: 9141cb383ffc9ff1226530fc50868b0700390603
 
 COCOAPODS: 1.17.0

@@ -227,6 +227,23 @@ static NSString* HollowStringArg(id value) {
   return [value isKindOfClass:[NSString class]] ? (NSString*)value : nil;
 }
 
+// libwebrtc builds a new transceiver's media channel without checking that the
+// connection is still open, and Close() has already freed the Call that channel
+// is given, so adding a track to a closed connection crashes (EXC_BAD_ACCESS in
+// WebRtcVoiceSendChannel; upstream #2253). A closed connection stays registered
+// until peerConnectionDispose, so the call is rejected instead.
+static BOOL FlutterWebRTCRejectClosedPeerConnection(RTCPeerConnection* peerConnection,
+                                                    NSString* method,
+                                                    FlutterResult result) {
+  if (!peerConnection.closedByPlugin) {
+    return NO;
+  }
+  result([FlutterError errorWithCode:[NSString stringWithFormat:@"%@Failed", method]
+                             message:@"Error: peerConnection is closed!"
+                             details:nil]);
+  return YES;
+}
+
 @implementation FlutterWebRTCPlugin {
 #pragma clang diagnostic pop
   FlutterMethodChannel* _methodChannel;
@@ -671,6 +688,11 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
         RTCAudioDeviceModuleType audioDeviceModuleType = (RTCAudioDeviceModuleType)0;  // CoreAudio
 #else
         RTCAudioDeviceModuleType audioDeviceModuleType = RTCAudioDeviceModuleTypeAudioEngine;
+#if TARGET_OS_SIMULATOR
+        // The AudioEngine ADM can expose a zero-rate input on the iOS Simulator
+        // (upstream #2140).
+        audioDeviceModuleType = RTCAudioDeviceModuleTypePlatformDefault;
+#endif
 #endif
         _peerConnectionFactory =
             [[RTCPeerConnectionFactory alloc] initWithAudioDeviceModuleType:audioDeviceModuleType
@@ -1551,6 +1573,7 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
     if (peerConnection) {
       [peerConnection close];
+      peerConnection.closedByPlugin = YES;
       [self.peerConnections removeObjectForKey:peerConnectionId];
 
       // Clean up peerConnection's streams and tracks
@@ -2072,6 +2095,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
                 details:nil]);
       return;
     }
+    if (FlutterWebRTCRejectClosedPeerConnection(peerConnection, call.method, result)) {
+      return;
+    }
 
     RTCMediaStreamTrack* track = [self trackForId:trackId peerConnectionId:nil];
     if (track == nil) {
@@ -2122,6 +2148,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
                 message:[NSString stringWithFormat:@"Error: peerConnection not found!"]
                 details:nil]);
+      return;
+    }
+    if (FlutterWebRTCRejectClosedPeerConnection(peerConnection, call.method, result)) {
       return;
     }
     RTCRtpTransceiver* transceiver = nil;
@@ -3020,6 +3049,10 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     BOOL sframeRequireFrameEncryption = NO;
     BOOL srtpEnableEncryptedRtpHeaderExtensions = NO;
     BOOL srtpEnableAes128Sha1_32CryptoCipher = NO;
+    // Defaults from webrtc::CryptoOptions::Srtp: GCM is offered last unless
+    // preferred, and AES128_CM_SHA1_80 (the mandatory-to-implement cipher) is on.
+    BOOL srtpPreferGcmCryptoSuites = NO;
+    BOOL srtpEnableAes128Sha1_80CryptoCipher = YES;
 
     if (options[@"enableGcmCryptoSuites"] != nil &&
         [options[@"enableGcmCryptoSuites"] isKindOfClass:[NSNumber class]]) {
@@ -3045,11 +3078,25 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
       srtpEnableAes128Sha1_32CryptoCipher = [value boolValue];
     }
 
+    if (options[@"preferGcmCryptoSuites"] != nil &&
+        [options[@"preferGcmCryptoSuites"] isKindOfClass:[NSNumber class]]) {
+      NSNumber* value = options[@"preferGcmCryptoSuites"];
+      srtpPreferGcmCryptoSuites = [value boolValue];
+    }
+
+    if (options[@"enableAes128Sha1_80CryptoCipher"] != nil &&
+        [options[@"enableAes128Sha1_80CryptoCipher"] isKindOfClass:[NSNumber class]]) {
+      NSNumber* value = options[@"enableAes128Sha1_80CryptoCipher"];
+      srtpEnableAes128Sha1_80CryptoCipher = [value boolValue];
+    }
+
     config.cryptoOptions = [[RTCCryptoOptions alloc]
              initWithSrtpEnableGcmCryptoSuites:srtpEnableGcmCryptoSuites
+                     srtpPreferGcmCryptoSuites:srtpPreferGcmCryptoSuites
            srtpEnableAes128Sha1_32CryptoCipher:srtpEnableAes128Sha1_32CryptoCipher
+           srtpEnableAes128Sha1_80CryptoCipher:srtpEnableAes128Sha1_80CryptoCipher
         srtpEnableEncryptedRtpHeaderExtensions:srtpEnableEncryptedRtpHeaderExtensions
-                  sframeRequireFrameEncryption:(BOOL)sframeRequireFrameEncryption];
+                  sframeRequireFrameEncryption:sframeRequireFrameEncryption];
   }
 
   return config;

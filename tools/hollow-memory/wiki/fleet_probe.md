@@ -983,9 +983,11 @@ instances' bus daemon until the fleet stops.
 - **stdio to files, never a pipe.** `-RedirectStandardError` on Start-Process gave each instance
   a pipe owned by the launching pwsh; when it exited, every Rust log line panicked on EPIPE and
   the node died while the window stayed up (memory `feedback_linux_stderr_epipe_panic`, fixed in
-  `hollow_log!` too). `native-stderr.log` is also where libwebrtc's own warnings land
-  (`[WEBRTC-NATIVE]`, `HOLLOW_WEBRTC_LOG=info` widens them), because the probe never runs
-  `main()` and so never installs the Dart forwarder.
+  `hollow_log!` too). libwebrtc's own warnings (`[WEBRTC-NATIVE]`, `HOLLOW_WEBRTC_LOG=info`
+  widens them) land in `hollow_debug.log` as in the real app: the probe starts the Dart
+  forwarder (`WebRtcNativeLog.start()`) itself since Dec 19, 2026, and libwebrtc keeps ONE sink,
+  so `native-stderr.log` holds only what came before it (before, the probe never ran `main()`
+  and those lines were only on stderr, and on Windows nowhere).
 - **No window tiling**; screenshots are painted inside the app as everywhere else.
 - **Yama `ptrace_scope=1`**: `gdb -p` on an instance is refused without sudo. Thread names in
   `/proc/<pid>/task/*/comm` and `pw-dump` did the job instead.

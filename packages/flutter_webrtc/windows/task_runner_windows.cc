@@ -54,6 +54,9 @@
    // Even though it would usually be sufficient to process only a single task
    // whenever we receive the message, if the message queue happens to be full,
    // we might not receive a message for each individual task.
+   //
+   // Hold the lock only to pop, never while a task runs. A task that enqueues
+   // another one would otherwise deadlock on the non-recursive mutex.
    for (;;) {
      TaskClosure task;
      {

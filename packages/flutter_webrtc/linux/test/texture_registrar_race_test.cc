@@ -563,6 +563,16 @@ scoped_refptr<RTCMediaStream> FlutterWebRTCBase::MediaStreamForId(
   auto it = g_streams.find(id);
   return it == g_streams.end() ? nullptr : it->second;
 }
+// 1.8.0's base is polymorphic: its vtable names these, the renderer uses none.
+void FlutterWebRTCBase::EnsureWebRTCInitialized(bool, bool, bool) {}
+bool FlutterWebRTCBase::AddVideoProcessor(const std::string&,
+                                          RTCVideoProcessor*) {
+  return false;
+}
+bool FlutterWebRTCBase::RemoveVideoProcessor(const std::string&,
+                                             RTCVideoProcessor*) {
+  return false;
+}
 }  // namespace flutter_webrtc_plugin
 
 namespace {
@@ -845,8 +855,11 @@ int RunRenderer() {
     if (!uploaded) {
       Fail("the raster thread uploaded nothing");
     }
-    if (torn_down_before_upload) {
-      Fail("the renderer died while the raster thread still read its pixels");
+    // Dispose closes the event channel at once, while the texture id is still
+    // this renderer's (1.8.0); the renderer and its pixels live on until the
+    // engine releases the texture. Under ASan an early free fails the copy above.
+    if (!torn_down_before_upload) {
+      Fail("dispose left the event channel open until the texture's release");
     }
     SpinMainLoop(2500);
     std::thread::id on;

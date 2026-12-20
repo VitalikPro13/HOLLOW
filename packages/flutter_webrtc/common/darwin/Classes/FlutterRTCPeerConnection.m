@@ -119,6 +119,15 @@ static const NSUInteger kHollowMaxDataChannels = 16;
                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+- (BOOL)closedByPlugin {
+  return [objc_getAssociatedObject(self, _cmd) boolValue];
+}
+
+- (void)setClosedByPlugin:(BOOL)closedByPlugin {
+  objc_setAssociatedObject(self, @selector(closedByPlugin), @(closedByPlugin),
+                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 - (NSMutableDictionary<NSString*, RTCDataChannel*>*)dataChannels {
   return objc_getAssociatedObject(self, _cmd);
 }
@@ -656,7 +665,8 @@ static const NSUInteger kHollowMaxDataChannels = 16;
       @"candidate" : @{
         @"candidate" : candidate.sdp,
         @"sdpMLineIndex" : @(candidate.sdpMLineIndex),
-        @"sdpMid" : candidate.sdpMid
+        @"sdpMid" : candidate.sdpMid,
+        @"usernameFragment" : candidate.usernameFragment ?: [NSNull null]
       }
     });
   }
@@ -677,6 +687,7 @@ static const NSUInteger kHollowMaxDataChannels = 16;
   NSString* flutterChannelId = [[NSUUID UUID] UUIDString];
   NSNumber* dataChannelId = [NSNumber numberWithInteger:dataChannel.channelId];
   dataChannel.peerConnectionId = peerConnection.flutterId;
+  dataChannel.eventQueue = nil;
   dataChannel.delegate = self;
   peerConnection.dataChannels[flutterChannelId] = dataChannel;
 
@@ -687,7 +698,6 @@ static const NSUInteger kHollowMaxDataChannels = 16;
 
   dataChannel.eventChannel = eventChannel;
   dataChannel.flutterChannelId = flutterChannelId;
-  dataChannel.eventQueue = nil;
 
   dispatch_async(dispatch_get_main_queue(), ^{
     // setStreamHandler on main thread
@@ -779,12 +789,14 @@ static const NSUInteger kHollowMaxDataChannels = 16;
       @"local" : @{
         @"candidate" : local.sdp,
         @"sdpMLineIndex" : @(local.sdpMLineIndex),
-        @"sdpMid" : local.sdpMid
+        @"sdpMid" : local.sdpMid,
+        @"usernameFragment" : local.usernameFragment ?: [NSNull null]
       },
       @"remote" : @{
         @"candidate" : remote.sdp,
         @"sdpMLineIndex" : @(remote.sdpMLineIndex),
-        @"sdpMid" : remote.sdpMid
+        @"sdpMid" : remote.sdpMid,
+        @"usernameFragment" : remote.usernameFragment ?: [NSNull null]
       },
       @"reason" : reason,
       @"lastDataReceivedMs" : @(lastDataReceivedMs)

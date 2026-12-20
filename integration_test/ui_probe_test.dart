@@ -16,6 +16,7 @@ import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/ui/app.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:hollow/src/core/services/video_backend.dart';
+import 'package:hollow/src/core/services/webrtc_native_log.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'probe/design_gallery.dart';
@@ -104,6 +105,9 @@ void main() {
     }
 
     await RustLib.init();
+    // main() forwards libwebrtc's warnings into hollow_debug.log; so does the
+    // probe, so a fleet log reads like a user's (share capture timing too).
+    WebRtcNativeLog.start();
     // The probe never runs main(), which is where the real app tells Rust and
     // the Dart getter the same data root. On desktop the HOLLOW_DATA_DIR
     // environment variable reaches both by itself; a value that came from

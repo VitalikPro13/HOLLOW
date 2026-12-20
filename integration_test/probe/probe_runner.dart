@@ -1405,11 +1405,12 @@ class ProbeRunner {
     if (ms <= 0) return 'share frames ${jsonEncode(first)}';
     await settle(frames: ms ~/ 100, step: const Duration(milliseconds: 100));
     final second = await read();
+    // No decoder at the first read is a share that started late (a forwarder
+    // leg waits 2.5 s on a dry layer), not a stall, if frames came since.
     final stalled = [
       for (final origin in watched)
-        if (first[origin] == null ||
-            second[origin] == null ||
-            second[origin]! <= first[origin]!)
+        if (second[origin] == null ||
+            second[origin]! <= (first[origin] ?? 0))
           origin,
     ];
     final report = 'share frames before=${jsonEncode(first)} '

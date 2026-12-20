@@ -229,7 +229,7 @@ class VoiceService {
 
       await _initPeerConnection(peerId, callId);
       CallSetupTrace.markCurrent(CallSetupTrace.kPc);
-      _addLocalAudioTracks();
+      await _addLocalAudioTracks();
 
       if (withVideo && _localVideoStream != null) {
         await _addLocalVideoTracks();
@@ -294,7 +294,7 @@ class VoiceService {
 
       await _initPeerConnection(peerId, callId);
       CallSetupTrace.markCurrent(CallSetupTrace.kPc);
-      _addLocalAudioTracks();
+      await _addLocalAudioTracks();
 
       if (withVideo && _localVideoStream != null) {
         await _addLocalVideoTracks();
@@ -2249,10 +2249,11 @@ class VoiceService {
   }
 
   /// Adds pre-captured audio tracks, immediately after _initPeerConnection.
-  void _addLocalAudioTracks() {
+  /// Awaited: Windows publishes on a worker, so the offer must wait for it.
+  Future<void> _addLocalAudioTracks() async {
     if (_localStream == null || _pc == null) return;
     for (final track in _localStream!.getAudioTracks()) {
-      _pc!.addTrack(track, _localStream!);
+      await _pc!.addTrack(track, _localStream!);
     }
   }
 

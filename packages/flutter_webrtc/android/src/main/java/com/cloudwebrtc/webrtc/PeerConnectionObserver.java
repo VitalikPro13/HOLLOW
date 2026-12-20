@@ -113,7 +113,14 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     peerConnection.restartIce();
   }
 
+  // Set by close() (upstream #2253). libwebrtc builds a new transceiver's media
+  // channel without checking that the connection is still open, and close() has
+  // already freed the Call that channel is given, so adding a track to a closed
+  // connection can crash: those calls are refused instead. Main thread only.
+  private boolean closed;
+
   void close() {
+    closed = true;
     peerConnection.close();
     remoteStreams.clear();
     remoteTracks.clear();
@@ -1080,10 +1087,15 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     candidateParams.putInt("sdpMLineIndex", candidate.sdpMLineIndex);
     candidateParams.putString("sdpMid", candidate.sdpMid);
     candidateParams.putString("candidate", candidate.sdp);
+    candidateParams.putString("usernameFragment", candidate.usernameFragment);
     return candidateParams.toMap();
   }
 
   public void addTrack(MediaStreamTrack track, List<String> streamIds, Result result) {
+    if (closed) {
+      resultError("addTrack", "peerConnection is closed", result);
+      return;
+    }
     RtpSender sender = peerConnection.addTrack(track, streamIds);
     result.success(rtpSenderToMap(sender));
   }
@@ -1101,6 +1113,10 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   }
 
   public void addTransceiver(MediaStreamTrack track, Map<String, Object> transceiverInit, Result result) {
+    if (closed) {
+      resultError("addTransceiver", "peerConnection is closed", result);
+      return;
+    }
     RtpTransceiver transceiver;
     if (transceiverInit != null) {
       transceiver = peerConnection.addTransceiver(track, mapToRtpTransceiverInit(transceiverInit));
@@ -1116,6 +1132,10 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   }
 
   public void addTransceiverOfType(String mediaType, Map<String, Object> transceiverInit, Result result) {
+    if (closed) {
+      resultError("addTransceiverOfType", "peerConnection is closed", result);
+      return;
+    }
     RtpTransceiver transceiver;
     if (transceiverInit != null) {
       transceiver = peerConnection.addTransceiver(stringToMediaType(mediaType), mapToRtpTransceiverInit(transceiverInit));
@@ -1314,4 +1334,92 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     return uuid;
   }
 
+
+  /**
+   * An error caught in a WebRTC callback (see SafePeerConnectionObserver):
+   * logged, and sent to Dart, which reports it through FlutterError.
+   */
+  void reportNativeError(String where, Throwable error) {
+    Log.e(TAG, "PeerConnection observer " + where + " failed", error);
+    try {
+      ConstraintsMap params = new ConstraintsMap();
+      params.putString("event", "nativeError");
+      params.putString("where", where);
+      params.putString("error", error.toString());
+      params.putString("stack", Log.getStackTraceString(error));
+      sendEvent(params);
+    } catch (Throwable e) {
+      Log.e(TAG, "PeerConnection observer could not report an error", e);
+    }
+  }
+
+  public void rtpSenderSetFecProtection(String rtpSenderId, @Nullable Map<String, Object> fecProtection, Result result) {
+    RtpSender sender = getRtpSenderById(rtpSenderId);
+    if (sender == null) {
+      resultError("rtpSenderSetFecProtection", "sender is null", result);
+      return;
+    }
+    final RtpParameters parameters = sender.getParameters();
+    try {
+      parameters.fecProtection = fecProtectionFromMap(fecProtection);
+    } catch (IllegalArgumentException | ClassCastException e) {
+      resultError("rtpSenderSetFecProtection", "invalid fecProtection: " + e.getMessage(), result);
+      return;
+    }
+    if (!sender.setParameters(parameters)) {
+      resultError("rtpSenderSetFecProtection", "setParameters failed", result);
+      return;
+    }
+    result.success(null);
+  }
+
+  public void rtpSenderGetFecProtection(String rtpSenderId, Result result) {
+    RtpSender sender = getRtpSenderById(rtpSenderId);
+    if (sender == null) {
+      resultError("rtpSenderGetFecProtection", "sender is null", result);
+      return;
+    }
+    final RtpParameters.FecProtection fecProtection = sender.getParameters().fecProtection;
+    final Map<String, Object> response = new HashMap<>();
+    response.put("fecProtection", fecProtection == null ? null : fecProtectionToMap(fecProtection));
+    result.success(response);
+  }
+
+  @Nullable
+  private static RtpParameters.FecProtection fecProtectionFromMap(@Nullable Map<String, Object> map) {
+    if (map == null) {
+      return null;
+    }
+    final Object modeValue = map.get("mode");
+    if (!(modeValue instanceof String)) {
+      throw new IllegalArgumentException("mode is missing");
+    }
+    final RtpParameters.FecProtectionMode mode =
+            RtpParameters.FecProtectionMode.valueOf(((String) modeValue).toUpperCase(Locale.US));
+    final Number protectionFactor = (Number) map.get("protectionFactor");
+    final RtpParameters.FecProtection fecProtection = new RtpParameters.FecProtection(
+            mode, protectionFactor == null ? 0.0 : protectionFactor.doubleValue());
+    final Number keyFrameProtectionFactor = (Number) map.get("keyFrameProtectionFactor");
+    if (keyFrameProtectionFactor != null) {
+      fecProtection.keyFrameProtectionFactor = keyFrameProtectionFactor.doubleValue();
+    }
+    final Number maxFecFrames = (Number) map.get("maxFecFrames");
+    if (maxFecFrames != null) {
+      fecProtection.maxFecFrames = maxFecFrames.intValue();
+    }
+    return fecProtection;
+  }
+
+  private static Map<String, Object> fecProtectionToMap(RtpParameters.FecProtection fecProtection) {
+    final Map<String, Object> map = new HashMap<>();
+    map.put("mode", fecProtection.mode.name().toLowerCase(Locale.US));
+    map.put("protectionFactor", fecProtection.protectionFactor);
+    if (fecProtection.keyFrameProtectionFactor != null) {
+      map.put("keyFrameProtectionFactor", fecProtection.keyFrameProtectionFactor);
+    }
+    if (fecProtection.maxFecFrames != null) {
+      map.put("maxFecFrames", fecProtection.maxFecFrames);
+    }
+    return map;
+  }
 }

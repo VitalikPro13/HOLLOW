@@ -36,14 +36,15 @@ public class OrientationAwareScreenCapturer implements VideoCapturer, VideoSink 
     private final MediaProjection.Callback mediaProjectionCallback;
     private int width;
     private int height;
-    private int oldWidth;
-    private int oldHeight;
+    private volatile int oldWidth;
+    private volatile int oldHeight;
     private VirtualDisplay virtualDisplay;
     private SurfaceTextureHelper surfaceTextureHelper;
     private CapturerObserver capturerObserver;
     private long numCapturedFrames = 0;
     private MediaProjection mediaProjection;
-    private boolean isDisposed = false;
+    private volatile boolean isDisposed = false;
+    private volatile boolean isStopped = false;
     private MediaProjectionManager mediaProjectionManager;
     private WindowManager windowManager;
     private boolean isPortrait;
@@ -80,10 +81,12 @@ public class OrientationAwareScreenCapturer implements VideoCapturer, VideoSink 
         this.isPortrait = isDeviceOrientationPortrait();
         final int max = Math.max(this.height, this.width);
         final int min = Math.min(this.height, this.width);
-        if (this.isPortrait) {
-            changeCaptureFormat(min, max, 15);
-        } else {
-            changeCaptureFormat(max, min, 15);
+        final int newW = this.isPortrait ? min : max;
+        final int newH = this.isPortrait ? max : min;
+        // Avoid ANR: only enter changeCaptureFormat() (synchronized) when the dimensions actually change.
+        // Previously every frame took the lock, which widened the race window against stopCapture().
+        if (newW != this.oldWidth || newH != this.oldHeight) {
+            changeCaptureFormat(newW, newH, 15);
         }
         capturerObserver.onFrameCaptured(frame);
     }

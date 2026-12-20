@@ -43,7 +43,7 @@ include_directories(
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/flutter/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../common/cpp/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/include"
+  "${LIBWEBRTC_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/svpng"
 )
 
@@ -54,7 +54,7 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/../common/cpp/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/include"
+  "${LIBWEBRTC_DIR}/include"
 )
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter)
 target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::GTK)
@@ -66,8 +66,22 @@ pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse)
 target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::PULSE)
 
 
-target_link_libraries(${PLUGIN_NAME} PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/lib/libwebrtc.so"
+# GCC 14+ (and notably GCC 16) tightened transitive header inclusion, so the
+# bundled libwebrtc headers (e.g. third_party/libwebrtc/include/rtc_types.h)
+# now fail to compile because they use fixed-width integer types such as
+# uint32_t without including <cstdint>. Force-include <cstdint> for every
+# translation unit of this target so those headers build under strict
+# toolchains, instead of editing the downloaded third-party headers in place.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(${PLUGIN_NAME} PRIVATE -include cstdint)
+endif()
+
+# HOLLOW: upstream's PulseAudio loopback capturer (#2115) is NOT built: it
+# answers getDisplayMedia audio with plain system loopback, which carries the
+# call voices; Linux share audio is the out-of-process capturer instead.
+
+target_link_libraries(${PLUGIN_NAME} PRIVATE 
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so"
 )
 
 # dlopen/dlsym — flutter_screen_capture.cc probes for a usable X display before
@@ -77,7 +91,7 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE ${CMAKE_DL_LIBS})
 
 # List of absolute paths to libraries that should be bundled with the plugin
 set(flutter_webrtc_bundled_libraries
-  "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libwebrtc/lib/libwebrtc.so"
+  "${LIBWEBRTC_DIR}/lib/libwebrtc.so"
   PARENT_SCOPE
 )
 

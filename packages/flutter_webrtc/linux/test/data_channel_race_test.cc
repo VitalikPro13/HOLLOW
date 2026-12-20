@@ -16,6 +16,8 @@
 //             channel still on its way to Dart then is closed, not kept
 //   streams   a peer adds streams while the platform thread looks tracks up
 //   track     a track the peer replaces stays alive while a call uses it
+//   logsink   libwebrtc's warnings reach Dart (onLogData) in the app's call
+//             order: the log listener's setLogSeverity, then initialize
 //
 // run_native_tests.sh data-channels builds and runs them under TSan and ASan.
 
@@ -499,6 +501,7 @@ class FakeFactory : public RTCPeerConnectionFactory {
 namespace libwebrtc {
 
 bool LibWebRTC::Initialize() { return true; }
+void LibWebRTC::InitializeWithFieldTrials(vector<string>) {}
 void LibWebRTC::Terminate() {}
 scoped_refptr<RTCPeerConnectionFactory>
 LibWebRTC::CreateRTCPeerConnectionFactory() {
@@ -508,8 +511,14 @@ string Helper::CreateRandomUuid() {
   static std::atomic<int> next{0};
   return ("id" + std::to_string(next++)).c_str();
 }
+// The wrapper keeps ONE sink: each call replaces the one before.
+RTCCallbackLoggerMessageHandler g_log_sink;
+int g_log_sinks_set = 0;
 void LibWebRTCLogging::setLogSink(RTCLoggingSeverity,
-                                  RTCCallbackLoggerMessageHandler) {}
+                                  RTCCallbackLoggerMessageHandler handler) {
+  g_log_sink = handler;
+  g_log_sinks_set++;
+}
 const char* RTCMediaConstraints::kValueTrue = "true";
 const char* RTCMediaConstraints::kValueFalse = "false";
 scoped_refptr<RTCMediaConstraints> RTCMediaConstraints::Create() {
@@ -552,6 +561,9 @@ scoped_refptr<RTCRtpCodecCapability> RTCRtpCodecCapability::Create() {
   return nullptr;
 }
 scoped_refptr<RTCRtpEncodingParameters> RTCRtpEncodingParameters::Create() {
+  return nullptr;
+}
+scoped_refptr<RTCRtpFecProtection> RTCRtpFecProtection::Create() {
   return nullptr;
 }
 scoped_refptr<RTCRtpTransceiverInit> RTCRtpTransceiverInit::Create(
@@ -1074,6 +1086,32 @@ void Track() {
 
 }  // namespace
 
+// WebRtcNativeLog.start() listens and sends setLogSeverity on a raw channel
+// before any other call; the first WebRTC.invokeMethod then sends initialize
+// with the listener's default severity "none".
+void LogSink() {
+  App app;
+  Check(app.engine.Listen("FlutterWebRTC.Event"), "no event channel handler");
+  const auto set = app.Call("setLogSeverity", Map({{"severity", "warning"}}));
+  Check(set.error.empty(), "setLogSeverity failed");
+  app.Call("initialize",
+           Map({{"options", Map({{"logSeverity", "none"}})}}));
+  FakePeerConnection* pc;
+  app.Connect(&pc);
+  Check(g_log_sink != nullptr, "no log sink installed");
+  g_log_sink("probe warning");
+  app.tasks.Pump();
+  bool heard = false;
+  for (const auto& e : app.engine.events["FlutterWebRTC.Event"]) {
+    if (findString(e, "event") == "onLogData" &&
+        findString(e, "data") == "probe warning") {
+      heard = true;
+    }
+  }
+  Check(heard, "a libwebrtc warning never reached Dart (sinks set: " +
+                   std::to_string(g_log_sinks_set) + ")");
+}
+
 int main(int argc, char** argv) {
   const std::string name = argc > 1 ? argv[1] : "";
   alarm(60);  // a deadlock between the two threads dies here
@@ -1096,6 +1134,8 @@ int main(int argc, char** argv) {
     Streams();
   } else if (name == "track") {
     Track();
+  } else if (name == "logsink") {
+    LogSink();
   } else {
     std::fprintf(stderr, "unknown case: %s\n", name.c_str());
     return 2;

@@ -55,6 +55,29 @@
 #include "rtc_base/time_utils.h"
 #include "src/internal/vcm_capturer.h"
 #include "third_party/libyuv/include/libyuv.h"
+// Everything the capturer's source includes, before the access macros below.
+#include "api/sequence_checker.h"
+#include "rtc_base/time_utils.h"
+#if __has_include("src/internal/hollow_frame_pacer.h")
+#include "src/internal/hollow_frame_pacer.h"
+#endif
+#if defined(WEBRTC_WIN)
+#if defined(RTC_ENABLE_WIN_WGC)
+#include <windows.foundation.metadata.h>
+#include <windows.graphics.capture.h>
+#include <windows.security.authorization.appcapabilityaccess.h>
+#include <wrl/client.h>
+#include <wrl/event.h>
+
+#include "modules/desktop_capture/win/wgc_capturer_win.h"
+#include "rtc_base/win/get_activation_factory.h"
+#include "rtc_base/win/hstring.h"
+#endif
+#include <windows.h>
+#include <timeapi.h>
+
+#include "rtc_base/win/scoped_com_initializer.h"
+#endif
 #define private public
 #define protected public
 #include "src/rtc_desktop_capturer_impl.cc"

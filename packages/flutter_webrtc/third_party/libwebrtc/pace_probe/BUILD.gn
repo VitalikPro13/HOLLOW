@@ -18,6 +18,7 @@ rtc_executable("pace_probe") {
   testonly = true
   sources = [
     "../libwebrtc/src/internal/video_capturer.cc",
+    "../libwebrtc/src/rtc_video_frame_impl.cc",
     "pace_probe.cc",
   ]
   include_dirs = [
@@ -45,6 +46,11 @@ rtc_executable("pace_probe") {
   if (is_linux) {
     configs += [ ":gio" ]
   }
+  if (is_clang) {
+    # m150 turns the unsafe-buffers plugin on tree-wide; the wrapper target
+    # drops it the same way.
+    suppressed_configs += [ "//build/config/clang:unsafe_buffers" ]
+  }
 }
 
 # The same probe with the high-resolution timer unavailable (Windows before
@@ -53,6 +59,7 @@ rtc_executable("pace_probe_period") {
   testonly = true
   sources = [
     "../libwebrtc/src/internal/video_capturer.cc",
+    "../libwebrtc/src/rtc_video_frame_impl.cc",
     "pace_probe.cc",
   ]
   include_dirs = [
@@ -81,6 +88,11 @@ rtc_executable("pace_probe_period") {
   if (is_linux) {
     configs += [ ":gio" ]
   }
+  if (is_clang) {
+    # m150 turns the unsafe-buffers plugin on tree-wide; the wrapper target
+    # drops it the same way.
+    suppressed_configs += [ "//build/config/clang:unsafe_buffers" ]
+  }
 }
 
 # The RED for the pacing clock: the same probe with slots read from a clock
@@ -90,6 +102,7 @@ rtc_executable("pace_probe_coarse") {
   testonly = true
   sources = [
     "../libwebrtc/src/internal/video_capturer.cc",
+    "../libwebrtc/src/rtc_video_frame_impl.cc",
     "pace_probe.cc",
   ]
   include_dirs = [
@@ -117,5 +130,10 @@ rtc_executable("pace_probe_coarse") {
   }
   if (is_linux) {
     configs += [ ":gio" ]
+  }
+  if (is_clang) {
+    # m150 turns the unsafe-buffers plugin on tree-wide; the wrapper target
+    # drops it the same way.
+    suppressed_configs += [ "//build/config/clang:unsafe_buffers" ]
   }
 }

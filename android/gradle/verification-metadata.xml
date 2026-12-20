@@ -22,12 +22,12 @@
       </trusted-artifacts>
    </configuration>
    <components>
-      <component group="io.github.webrtc-sdk" name="android" version="144.7559.01">
-         <artifact name="android-144.7559.01.aar">
-            <sha256 value="9e2ba6fd25fd993772d71679183ecd75ea95705962ee506612756d88d93249d8" origin="Maven Central .sha256, matched a fresh download and the Nov 2026 Gradle cache"/>
+      <component group="io.github.webrtc-sdk" name="android" version="150.7871.10">
+         <artifact name="android-150.7871.10.aar">
+            <sha256 value="a7fce0bd117e52e7dcf5f89a8a706ff4b7c03fb54f496fb404a03f87b215e343" origin="Maven Central .sha256, matched a fresh download (Dec 19 2026)"/>
          </artifact>
-         <artifact name="android-144.7559.01.pom">
-            <sha256 value="0d74b5417dc3647652340e64ff3d91174a6bb1cad6089f08e7f1286b6b26fba3" origin="Maven Central .sha256, matched a fresh download"/>
+         <artifact name="android-150.7871.10.pom">
+            <sha256 value="46417019479c9fec0e0fd9729a892c481bcc137bdbe12b1c64c3821d261b9a16" origin="Maven Central .sha256, matched a fresh download"/>
          </artifact>
       </component>
    </components>

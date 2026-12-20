@@ -218,12 +218,38 @@ index 6f42380..d74209a 100644
  
   public:
 diff --git a/include/rtc_desktop_device.h b/include/rtc_desktop_device.h
-index 7d69aae..36af2df 100644
+index f1ed36f..70c46a2 100644
 --- a/include/rtc_desktop_device.h
 +++ b/include/rtc_desktop_device.h
-@@ -18,6 +18,21 @@ class RTCDesktopDevice : public RefCountInterface {
-   virtual scoped_refptr<RTCDesktopMediaList> GetDesktopMediaList(
-       DesktopType type) = 0;
+@@ -23,8 +23,9 @@ struct RTCDesktopCapturerOptions {
+    * Bring a shared window to the front when capture starts. Start() returns
+    * CS_FAILED when the window can't be brought forward (Windows may refuse
+    * to change the foreground window). Turn it off to share a window that
+-   * stays in the background; this needs a capturer that can read covered
+-   * windows, such as Windows.Graphics.Capture.
++   * stays in the background. Off is honoured only while
++   * Windows.Graphics.Capture captures (it reads covered windows); any other
++   * window capturer, WGC's fallback included, raises the window anyway.
+    */
+   bool focus_window = true;
+ 
+@@ -45,6 +46,13 @@ struct RTCDesktopCapturerOptions {
+    * border stays. RTCDesktopCapturer::IsCaptureBorderHidden() tells which.
+    */
+   bool wgc_border_required = true;
++
++  /**
++   * HOLLOW, Windows only: capture SCREENS with Windows.Graphics.Capture where
++   * the system supports it, else the DXGI/GDI screen capturer. Appended last;
++   * header and binary move together.
++   */
++  bool allow_wgc_screen_capturer = false;
+ };
+ 
+ class RTCDesktopDevice : public RefCountInterface {
+@@ -61,6 +69,21 @@ class RTCDesktopDevice : public RefCountInterface {
+       scoped_refptr<MediaSource> source,
+       const RTCDesktopCapturerOptions& options) = 0;
  
 +  // HOLLOW (appended virtual — keep LAST so pre-existing vtable slots stay
 +  // valid against older prebuilt binaries): create a capturer WITHOUT a
@@ -244,19 +270,10 @@ index 7d69aae..36af2df 100644
    virtual ~RTCDesktopDevice() {}
  };
 diff --git a/include/rtc_types.h b/include/rtc_types.h
-index d3123a2..14ab164 100644
+index 409d45f..6b333dc 100644
 --- a/include/rtc_types.h
 +++ b/include/rtc_types.h
-@@ -11,6 +11,8 @@
- #define LIB_WEBRTC_API
- #endif
- 
-+#include <cstdint>
-+
- #include "base/fixed_size_function.h"
- #include "base/portable.h"
- #include "base/refcount.h"
-@@ -107,7 +109,11 @@ struct SdpParseError {
+@@ -112,7 +112,11 @@ struct SdpParseError {
    string description;
  };
  
@@ -270,7 +287,7 @@ index d3123a2..14ab164 100644
  struct RTCAudioOptions {
    RTCAudioOptions() {}
 diff --git a/include/rtc_video_track.h b/include/rtc_video_track.h
-index 46850c5..88b7eb5 100644
+index 46850c5..b77ba9e 100644
 --- a/include/rtc_video_track.h
 +++ b/include/rtc_video_track.h
 @@ -10,12 +10,22 @@ namespace libwebrtc {
@@ -297,7 +314,7 @@ index 46850c5..88b7eb5 100644
    ~RTCVideoTrack() {}
  };
 diff --git a/src/internal/desktop_capturer.h b/src/internal/desktop_capturer.h
-index be024c8..0f232c5 100644
+index be024c8..843e98d 100644
 --- a/src/internal/desktop_capturer.h
 +++ b/src/internal/desktop_capturer.h
 @@ -43,6 +43,14 @@ class ScreenCapturerTrackSource : public webrtc::VideoTrackSource {
@@ -315,24 +332,231 @@ index be024c8..0f232c5 100644
   private:
    webrtc::VideoSourceInterface<webrtc::VideoFrame>* source() override {
      return static_cast<RTCDesktopCapturerImpl*>(capturer_.get());
+diff --git a/src/internal/hollow_frame_pacer.h b/src/internal/hollow_frame_pacer.h
+new file mode 100644
+index 0000000..d9c57aa
+--- /dev/null
++++ b/src/internal/hollow_frame_pacer.h
+@@ -0,0 +1,56 @@
++#ifndef LIB_WEBRTC_HOLLOW_FRAME_PACER_H_
++#define LIB_WEBRTC_HOLLOW_FRAME_PACER_H_
++
++#include <chrono>
++#include <cstdint>
++
++namespace libwebrtc {
++namespace hollow {
++
++// HOLLOW: the pacing clock. Never webrtc::TimeMicros: on Windows that is
++// timeGetTime, which steps in 15.6 ms ticks unless some process holds a finer
++// one, and slots read from it land up to a tick off. steady_clock is QPC there.
++inline int64_t PaceNowUs() {
++  const int64_t t = std::chrono::duration_cast<std::chrono::microseconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++#ifdef HOLLOW_PACE_CLOCK_STEP_US  // pace_probe_coarse: a clock that steps
++  return t - t % HOLLOW_PACE_CLOCK_STEP_US;
++#else
++  return t;
++#endif
++}
++
++// HOLLOW: the share's capture slots, slot k due at start + k * interval. A
++// capture that ends late never bunches the next ones: a slot more than half an
++// interval past is skipped, a later one waits for its due time.
++struct PaceStep {
++  int64_t slot;
++  int64_t due_us;
++};
++
++inline PaceStep NextPaceSlot(int64_t start_us, int64_t interval_us,
++                             int64_t last_slot, int64_t now_us) {
++  int64_t k = last_slot + 1;
++  const int64_t floor_us = now_us - interval_us / 2;
++  if (start_us + k * interval_us < floor_us) {
++    k = (floor_us - start_us + interval_us - 1) / interval_us;
++    if (k <= last_slot) k = last_slot + 1;
++  }
++  return {k, start_us + k * interval_us};
++}
++
++// Advances `*slot` to the next one due and returns the wait until it, on
++// PaceNowUs: the loop reads no other clock.
++inline int64_t NextPaceWaitUs(int64_t start_us, int64_t interval_us,
++                              int64_t* slot) {
++  const int64_t now = PaceNowUs();
++  const PaceStep step = NextPaceSlot(start_us, interval_us, *slot, now);
++  *slot = step.slot;
++  return step.due_us > now ? step.due_us - now : 0;
++}
++
++}  // namespace hollow
++}  // namespace libwebrtc
++
++#endif  // LIB_WEBRTC_HOLLOW_FRAME_PACER_H_
+diff --git a/src/rtc_audio_processing_impl.cc b/src/rtc_audio_processing_impl.cc
+index d0b460e..503057f 100644
+--- a/src/rtc_audio_processing_impl.cc
++++ b/src/rtc_audio_processing_impl.cc
+@@ -1,5 +1,7 @@
+ #include "rtc_audio_processing_impl.h"
+ 
++#include <cstring>
++
+ #include "api/audio/builtin_audio_processing_builder.h"
+ #include "api/environment/environment_factory.h"
+ #include "modules/audio_processing/audio_buffer.h"
+@@ -11,7 +13,9 @@ namespace libwebrtc {
+ 
+ class CustomProcessingAdapter : public webrtc::CustomProcessing {
+  public:
+-  CustomProcessingAdapter() = default;
++  // `capture`: the capture post-processor, whose channel 0 every channel
++  // takes; the render pre-processor keeps the playout's channels.
++  explicit CustomProcessingAdapter(bool capture) : capture_(capture) {}
+   ~CustomProcessingAdapter() override = default;
+ 
+   void SetExternalAudioProcessing(
+@@ -59,6 +63,14 @@ class CustomProcessingAdapter : public webrtc::CustomProcessing {
+     custom_processor_->Process(num_bands, num_frames,
+                                webrtc::kNsFrameSize * num_bands,
+                                audio->channels()[0]);
++    // Hollow: the processor (the voice chain) sees channel 0 only. A stereo
++    // send (stereo Opus from a stereo device) would carry the processed voice
++    // on one side and the unprocessed capture on the other, heard as a
++    // doubled voice, so every channel takes channel 0 as processed.
++    float* const* channels = audio->channels();
++    for (size_t ch = 1; capture_ && ch < audio->num_channels(); ++ch) {
++      std::memcpy(channels[ch], channels[0], num_frames * sizeof(float));
++    }
+   }
+ 
+   std::string ToString() const override { return "ExternalAudioProcessor"; }
+@@ -67,7 +79,8 @@ class CustomProcessingAdapter : public webrtc::CustomProcessing {
+ 
+  private:
+   mutable webrtc::Mutex mutex_;
+-  RTCAudioProcessing::CustomProcessing* custom_processor_;
++  RTCAudioProcessing::CustomProcessing* custom_processor_ = nullptr;
++  const bool capture_;
+   bool bypass_flag_ = false;
+   bool initialized_ = false;
+   int sample_rate_hz_ = 0;
+@@ -75,11 +88,11 @@ class CustomProcessingAdapter : public webrtc::CustomProcessing {
+ };
+ 
+ RTCAudioProcessingImpl::RTCAudioProcessingImpl() {
+-  capture_post_processor_ = new CustomProcessingAdapter();
++  capture_post_processor_ = new CustomProcessingAdapter(/*capture=*/true);
+   std::unique_ptr<webrtc::CustomProcessing> capture_post_processor(
+       capture_post_processor_);
+ 
+-  render_pre_processor_ = new CustomProcessingAdapter();
++  render_pre_processor_ = new CustomProcessingAdapter(/*capture=*/false);
+   std::unique_ptr<webrtc::CustomProcessing> render_pre_processor(
+       render_pre_processor_);
+ 
+diff --git a/src/rtc_data_channel_impl.cc b/src/rtc_data_channel_impl.cc
+index c00e9c5..f8933f6 100644
+--- a/src/rtc_data_channel_impl.cc
++++ b/src/rtc_data_channel_impl.cc
+@@ -25,13 +25,17 @@ void RTCDataChannelImpl::Close() {
+   rtc_data_channel_->Close();
+ }
+ 
++// HOLLOW: every observer read holds the lock across the call (upstream locked
++// a temporary, so nothing was held), and Unregister waits out a call in flight:
++// the caller may free the observer right after it returns. Observers only
++// post or send, so holding it there waits on no other thread.
+ void RTCDataChannelImpl::RegisterObserver(RTCDataChannelObserver* observer) {
+-  webrtc::MutexLock(crit_sect_.get());
++  webrtc::MutexLock lock(crit_sect_.get());
+   observer_ = observer;
+ }
+ 
+ void RTCDataChannelImpl::UnregisterObserver() {
+-  webrtc::MutexLock(crit_sect_.get());
++  webrtc::MutexLock lock(crit_sect_.get());
+   observer_ = nullptr;
+ }
+ 
+@@ -59,19 +63,21 @@ void RTCDataChannelImpl::OnStateChange() {
+     default:
+       break;
+   }
+-  webrtc::MutexLock(crit_sect_.get());
+-  if (observer_) observer_->OnStateChange(state_);
++  webrtc::MutexLock lock(crit_sect_.get());
++  if (observer_) observer_->OnStateChange(state_.load());
+ }
+ 
+ RTCDataChannelState RTCDataChannelImpl::state() { return state_; }
+ 
+ void RTCDataChannelImpl::OnMessage(const webrtc::DataBuffer& buffer) {
++  webrtc::MutexLock lock(crit_sect_.get());
+   if (observer_)
+     observer_->OnMessage(buffer.data.data<char>(), buffer.data.size(),
+                          buffer.binary);
+ }
+ 
+ void RTCDataChannelImpl::OnBufferedAmountChange(uint64_t sent_data_size) {
++  webrtc::MutexLock lock(crit_sect_.get());
+   if (observer_) observer_->OnBufferedAmountChange(sent_data_size);
+ }
+ 
+diff --git a/src/rtc_data_channel_impl.h b/src/rtc_data_channel_impl.h
+index 5a3a78a..f4eac0e 100644
+--- a/src/rtc_data_channel_impl.h
++++ b/src/rtc_data_channel_impl.h
+@@ -1,6 +1,8 @@
+ #ifndef LIB_WEBRTC_RTC_DATA_CHANNEL_IMPL_HXX
+ #define LIB_WEBRTC_RTC_DATA_CHANNEL_IMPL_HXX
+ 
++#include <atomic>
++
+ #include "api/data_channel_interface.h"
+ #include "rtc_base/synchronization/mutex.h"
+ #include "rtc_data_channel.h"
+@@ -48,7 +50,8 @@ class RTCDataChannelImpl : public RTCDataChannel,
+   webrtc::scoped_refptr<webrtc::DataChannelInterface> rtc_data_channel_;
+   RTCDataChannelObserver* observer_ = nullptr;
+   std::unique_ptr<webrtc::Mutex> crit_sect_;
+-  RTCDataChannelState state_;
++  // HOLLOW: written on the signaling thread, read by state() on any thread.
++  std::atomic<RTCDataChannelState> state_{RTCDataChannelConnecting};
+   string label_;
+ };
+ 
 diff --git a/src/rtc_desktop_capturer_impl.cc b/src/rtc_desktop_capturer_impl.cc
-index 9ebf17e..906f94b 100644
+index 84da594..24c489c 100644
 --- a/src/rtc_desktop_capturer_impl.cc
 +++ b/src/rtc_desktop_capturer_impl.cc
-@@ -16,15 +16,122 @@
- 
+@@ -17,14 +17,20 @@
  #include "rtc_desktop_capturer_impl.h"
  
-+#include "src/internal/hollow_frame_pacer.h"
+ #include <algorithm>
++#include <cstdio>
+ #include <memory>
++#include <string>
++#include <vector>
 +
++#include "src/internal/hollow_frame_pacer.h"
+ 
  #include "api/sequence_checker.h"
  #include "rtc_base/checks.h"
-+#include "rtc_base/logging.h"
+ #include "rtc_base/logging.h"
 +#include "rtc_base/time_utils.h"
  #include "third_party/libyuv/include/libyuv.h"
 +
  #ifdef WEBRTC_WIN
 -#include "modules/desktop_capture/win/window_capture_utils.h"
+ #if defined(RTC_ENABLE_WIN_WGC)
+ #include <windows.foundation.metadata.h>
+ #include <windows.graphics.capture.h>
+@@ -38,10 +44,113 @@
+ #include "rtc_base/win/get_activation_factory.h"
+ #include "rtc_base/win/hstring.h"
+ #endif
 +#include <windows.h>
 +#include <timeapi.h>
 +#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -442,8 +666,8 @@ index 9ebf17e..906f94b 100644
 +
  enum { kCaptureDelay = 33, kCaptureMessageId = 1000 };
  
- RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
-@@ -40,33 +147,73 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
+ namespace {
+@@ -161,6 +270,9 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
    thread_->Start();
    options_ = webrtc::DesktopCaptureOptions::CreateDefault();
    options_.set_detect_updated_region(true);
@@ -452,6 +676,9 @@ index 9ebf17e..906f94b 100644
 +#endif
  #ifdef WEBRTC_WIN
    options_.set_allow_directx_capturer(true);
+ #if defined(RTC_ENABLE_WIN_WGC)
+@@ -171,67 +283,120 @@ RTCDesktopCapturerImpl::RTCDesktopCapturerImpl(
+ #endif
  #endif
  #ifdef WEBRTC_LINUX
 -  if (type == kScreen) {
@@ -463,7 +690,56 @@ index 9ebf17e..906f94b 100644
      options_.set_allow_pipewire(true);
    }
  #endif
-   thread_->BlockingCall([this, type, showCursor] {
+   const bool showCursor = options.show_cursor;
+   const bool wants_borderless = !options.wgc_border_required;
++#if defined(WEBRTC_WIN) && defined(RTC_ENABLE_WIN_WGC)
++  if (type == kScreen && options.allow_wgc_screen_capturer) {
++    options_.set_allow_wgc_screen_capturer(true);
++  }
++#endif
+   thread_->BlockingCall([this, type, showCursor, wants_borderless] {
+ #if defined(WEBRTC_WIN) && defined(RTC_ENABLE_WIN_WGC)
+-    if (options_.allow_wgc_window_capturer()) {
+-      // WGC creates WinRT objects and a DispatcherQueue on the thread it
+-      // captures on, which must already be COM initialized.
++    const bool wgc_asked = type == kScreen
++                               ? options_.allow_wgc_screen_capturer()
++                               : options_.allow_wgc_window_capturer();
++    if (wgc_asked) {
++      // WGC creates WinRT objects on the thread it captures on, which must
++      // already be COM initialized.
+       com_initializer_ = std::make_unique<webrtc::ScopedCOMInitializer>(
+           webrtc::ScopedCOMInitializer::kMTA);
+       use_wgc_ = com_initializer_->Succeeded() &&
+-                 webrtc::IsWgcSupported(webrtc::CaptureType::kWindow);
++                 webrtc::IsWgcSupported(type == kScreen
++                                            ? webrtc::CaptureType::kScreen
++                                            : webrtc::CaptureType::kWindow);
+       if (!use_wgc_) {
+         options_.set_allow_wgc_window_capturer(false);
++        options_.set_allow_wgc_screen_capturer(false);
+       }
+       // Ask WGC to drop its border only when Windows allows it, so the
+       // border state is known rather than a request that may silently fail.
+       border_hidden_ =
+           use_wgc_ && wants_borderless && CanCaptureWithoutBorder();
+       options_.set_wgc_require_border(!border_hidden_);
+-      RTC_LOG(LS_INFO) << "RTCDesktopCapturerImpl: window capture with "
+-                       << (use_wgc_ ? "Windows.Graphics.Capture"
+-                                    : "the default capturer")
+-                       << (border_hidden_ ? ", without the capture border"
+-                                          : "");
++      RTC_LOG(LS_WARNING) << "RTCDesktopCapturerImpl: "
++                          << (type == kScreen ? "screen" : "window")
++                          << " capture with "
++                          << (use_wgc_ ? "Windows.Graphics.Capture"
++                                       : "the default capturer")
++                          << (border_hidden_ ? ", without the capture border"
++                                             : "");
+     }
+ #else
+     (void)wants_borderless;
+ #endif
 -    if (type == kScreen) {
 -      if (showCursor) {
 -        capturer_ = std::make_unique<webrtc::DesktopAndCursorComposer>(
@@ -509,16 +785,38 @@ index 9ebf17e..906f94b 100644
 +          std::move(raw_capturer), options_);
      }
    });
++  // Only WGC reads a covered window. Every other window capturer, WGC's
++  // fallback included, streams what is on top, so it raises the window.
++  if (!use_wgc_) {
++    focus_window_ = true;
++  }
  }
  
  RTCDesktopCapturerImpl::~RTCDesktopCapturerImpl() {
+-#ifdef WEBRTC_WIN
+-  if (com_initializer_) {
+-    // Release the capturer's WinRT objects, then COM, on the thread that
+-    // created them.
 +  capture_state_ = CS_STOPPED;
 +  if (!thread_->IsCurrent()) {
 +    WakePacing();
-+    thread_->BlockingCall([this] { EndPacing(); });
+     thread_->BlockingCall([this] {
+-      capture_state_ = CS_STOPPED;
+-      capturer_.reset();
+-      com_initializer_.reset();
++      EndPacing();
++#ifdef WEBRTC_WIN
++      // WGC's WinRT objects, then COM, go on the thread that created them.
++      if (com_initializer_) {
++        capturer_.reset();
++        com_initializer_.reset();
++      }
++#endif
+     });
 +  } else {
 +    EndPacing();
-+  }
+   }
+-#endif
    thread_->Stop();
    capturer_.reset();
 +#ifdef WEBRTC_WIN
@@ -527,7 +825,7 @@ index 9ebf17e..906f94b 100644
  }
  
  RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
-@@ -93,10 +240,11 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
+@@ -258,10 +423,11 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
      return capture_state_;
    }
  
@@ -543,7 +841,7 @@ index 9ebf17e..906f94b 100644
    }
  
    if (source_id_ != -1) {
-@@ -112,24 +260,37 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
+@@ -283,24 +449,37 @@ RTCDesktopCapturerImpl::CaptureState RTCDesktopCapturerImpl::Start(
      }
    }
  
@@ -588,7 +886,7 @@ index 9ebf17e..906f94b 100644
  }
  
  bool RTCDesktopCapturerImpl::IsRunning() {
-@@ -137,6 +298,7 @@ bool RTCDesktopCapturerImpl::IsRunning() {
+@@ -308,6 +487,7 @@ bool RTCDesktopCapturerImpl::IsRunning() {
  }
  
  #ifdef WEBRTC_WIN
@@ -596,7 +894,7 @@ index 9ebf17e..906f94b 100644
  int filterException(int code, PEXCEPTION_POINTERS ex) {
    return EXCEPTION_EXECUTE_HANDLER;
  }
-@@ -147,83 +309,245 @@ void RTCDesktopCapturerImpl::OnCaptureResult(
+@@ -318,117 +498,332 @@ void RTCDesktopCapturerImpl::OnCaptureResult(
      std::unique_ptr<webrtc::DesktopFrame> frame) {
    if (result != result_) {
      if (result == webrtc::DesktopCapturer::Result::ERROR_PERMANENT) {
@@ -635,10 +933,8 @@ index 9ebf17e..906f94b 100644
      return;
    }
  
--  int width = frame->size().width();
--  int height = frame->size().height();
--#ifdef WEBRTC_WIN
--  webrtc::DesktopRect rect_ = webrtc::DesktopRect::MakeWH(width, height);
+-  if (use_wgc_) {
+-    OnWgcFrame(*frame);
 +  // HOLLOW: the frame's OWN size and stride describe its pixels. The old
 +  // code read them from the window's current rect, which no longer matches
 +  // the frame once the window is resized (the diagonal skew of #165), and
@@ -648,8 +944,8 @@ index 9ebf17e..906f94b 100644
 +  const int stride = frame->stride();
 +  if (frame_w <= 0 || frame_h <= 0 ||
 +      stride < frame_w * webrtc::DesktopFrame::kBytesPerPixel) {
-+    return;
-+  }
+     return;
+   }
 +  int src_x = 0;
 +  int src_y = 0;
 +  int src_w = frame_w;
@@ -662,9 +958,7 @@ index 9ebf17e..906f94b 100644
 +    src_h = std::min<int>(h_, frame_h - src_y);
 +  }
 +  const bool real = src_w >= kMinSourceSide && src_h >= kMinSourceSide;
- 
--  if (type_ != kScreen) {
--    webrtc::GetWindowRect(reinterpret_cast<HWND>(source_id_), &rect_);
++
 +  if (canvas_w_ == 0) {
 +    if (region) {
 +      canvas_w_ = w_;
@@ -675,16 +969,12 @@ index 9ebf17e..906f94b 100644
 +    } else {
 +      return;  // nothing to size the share by yet (it started minimized)
 +    }
-   }
++  }
  
--  __try
--#endif
--  {
--    width = w_ > 0 ? w_ : width;
--    height = h_ > 0 ? h_ : height;
--    if (!i420_buffer_ || !i420_buffer_.get() ||
--        i420_buffer_->width() * i420_buffer_->height() != width * height) {
--      i420_buffer_ = webrtc::I420Buffer::Create(width, height);
+-  int width = frame->size().width();
+-  int height = frame->size().height();
+-#ifdef WEBRTC_WIN
+-  webrtc::DesktopRect rect_ = webrtc::DesktopRect::MakeWH(width, height);
 +  webrtc::scoped_refptr<CanvasBuffer> canvas = FreeCanvas();
 +
 +  DrawJob job = {};
@@ -712,12 +1002,19 @@ index 9ebf17e..906f94b 100644
 +  job.stride_u = canvas->StrideU();
 +  job.v = canvas->MutableDataV();
 +  job.stride_v = canvas->StrideV();
-+  if (!DrawGuarded(job)) {
++  const int64_t draw_start_us = hollow::PaceNowUs();
++  const bool drawn = DrawGuarded(job);
++  const int64_t draw_end_us = hollow::PaceNowUs();
++  draw_us_ = draw_end_us - draw_start_us;
++  if (!drawn) {
 +    return;
 +  }
-+
+ 
+-  if (type_ != kScreen) {
+-    webrtc::GetWindowRect(reinterpret_cast<HWND>(source_id_), &rect_);
 +  OnFrame(webrtc::VideoFrame(canvas, 0, webrtc::TimeMillis(),
 +                             webrtc::kVideoRotation_0));
++  deliver_us_ = hollow::PaceNowUs() - draw_end_us;
 +}
 +
 +webrtc::scoped_refptr<RTCDesktopCapturerImpl::CanvasBuffer>
@@ -726,7 +1023,7 @@ index 9ebf17e..906f94b 100644
 +    if (buffer->HasOneRef()) {
 +      return buffer;
 +    }
-+  }
+   }
 +  webrtc::scoped_refptr<CanvasBuffer> buffer(
 +      new CanvasBuffer(canvas_w_, canvas_h_));
 +  if (canvas_pool_.size() < kMaxCanvasBuffers) {
@@ -744,7 +1041,15 @@ index 9ebf17e..906f94b 100644
 +  }
 +  return buffer;
 +}
-+
+ 
+-  __try
+-#endif
+-  {
+-    width = w_ > 0 ? w_ : width;
+-    height = h_ > 0 ? h_ : height;
+-    if (!i420_buffer_ || !i420_buffer_.get() ||
+-        i420_buffer_->width() * i420_buffer_->height() != width * height) {
+-      i420_buffer_ = webrtc::I420Buffer::Create(width, height);
 +void RTCDesktopCapturerImpl::NotifyFromCapture(CaptureEvent event) {
 +  if (!observer_.load()) {
 +    return;
@@ -759,7 +1064,7 @@ index 9ebf17e..906f94b 100644
 +        static_cast<RTCDesktopCapturerImpl*>(self.get())->observer_.load();
 +    if (!observer) {
 +      return;
-+    }
+     }
 +    switch (event) {
 +      case CaptureEvent::kStart:
 +        observer->OnStart(self);
@@ -770,7 +1075,7 @@ index 9ebf17e..906f94b 100644
 +      case CaptureEvent::kError:
 +        observer->OnError(self);
 +        break;
-     }
++    }
 +  });
 +}
  
@@ -790,6 +1095,8 @@ index 9ebf17e..906f94b 100644
 +  pace_interval_us_ = 1000000 / rate;
 +  pace_start_us_ = hollow::PaceNowUs();
 +  pace_slot_ = 0;
++  slot_due_us_ = 0;
++  timing_window_start_us_ = 0;
  #ifdef WEBRTC_WIN
 -                          rect_.width(), rect_.height(),
 -#else
@@ -799,10 +1106,10 @@ index 9ebf17e..906f94b 100644
 +  pace_timer_ = CreateWaitableTimerExW(nullptr, nullptr,
 +                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
 +                                       TIMER_ALL_ACCESS);
-+#endif
-+  if (!pace_timer_) CoarsePacing();
  #endif
 -                          width, height, libyuv::kRotate0, libyuv::FOURCC_ARGB);
++  if (!pace_timer_) CoarsePacing();
++#endif
 +}
  
 -    OnFrame(webrtc::VideoFrame(i420_buffer_, 0, webrtc::TimeMillis(),
@@ -843,6 +1150,91 @@ index 9ebf17e..906f94b 100644
  #endif
  }
  
+-void RTCDesktopCapturerImpl::OnWgcFrame(const webrtc::DesktopFrame& frame) {
+-  // A WGC frame has the window's current size, which can differ from its
+-  // window rectangle, and its rows may be padded (stride > width * 4), so it
+-  // is converted as it is.
+-  const int frame_width = frame.size().width();
+-  const int frame_height = frame.size().height();
+-  const int x = std::min<int>(x_, frame_width);
+-  const int y = std::min<int>(y_, frame_height);
+-  const int width =
+-      w_ > 0 ? std::min<int>(w_, frame_width - x) : frame_width - x;
+-  const int height =
+-      h_ > 0 ? std::min<int>(h_, frame_height - y) : frame_height - y;
+-  if (width <= 0 || height <= 0) {
++namespace {
++
++// Median and 90th percentile of a window's samples, in milliseconds.
++std::string MsQuantiles(std::vector<int64_t>& v) {
++  if (v.empty()) {
++    return "-";
++  }
++  auto at = [&v](size_t q) {
++    const size_t i = std::min(v.size() - 1, v.size() * q / 100);
++    std::nth_element(v.begin(), v.begin() + i, v.end());
++    return v[i] / 1000.0;
++  };
++  char out[48];
++  const double median = at(50);
++  const double p90 = at(90);
++  snprintf(out, sizeof(out), "%.1f/%.1f", median, p90);
++  return out;
++}
++
++}  // namespace
++
++// HOLLOW: where a share's frame time goes, for the frame-rate investigation:
++// how late each capture started past its slot, the capturer itself (screen
++// grab, GPU readback, cursor), our conversion, and the hand-off to the track
++// (adapter, encoder queue). Logged every 10 s while a share runs.
++void RTCDesktopCapturerImpl::NoteCaptureTiming(int64_t late_us,
++                                               int64_t capture_us,
++                                               int64_t draw_us,
++                                               int64_t deliver_us) {
++  const int64_t now_us = hollow::PaceNowUs();
++  if (timing_window_start_us_ == 0) {
++    timing_window_start_us_ = now_us;
++    skipped_slots_ = 0;
++    late_samples_.clear();
++    capture_samples_.clear();
++    draw_samples_.clear();
++    deliver_samples_.clear();
++  }
++  late_samples_.push_back(std::max<int64_t>(late_us, 0));
++  capture_samples_.push_back(std::max<int64_t>(capture_us, 0));
++  draw_samples_.push_back(draw_us);
++  deliver_samples_.push_back(deliver_us);
++  const int64_t span_us = now_us - timing_window_start_us_;
++  if (span_us < 10000000) {
+     return;
+   }
+-  if (!i420_buffer_ || i420_buffer_->width() != width ||
+-      i420_buffer_->height() != height) {
+-    i420_buffer_ = webrtc::I420Buffer::Create(width, height);
+-  }
+-  const uint8_t* src = frame.data() + y * frame.stride() +
+-                       x * webrtc::DesktopFrame::kBytesPerPixel;
+-  libyuv::ARGBToI420(src, frame.stride(), i420_buffer_->MutableDataY(),
+-                     i420_buffer_->StrideY(), i420_buffer_->MutableDataU(),
+-                     i420_buffer_->StrideU(), i420_buffer_->MutableDataV(),
+-                     i420_buffer_->StrideV(), width, height);
+-  OnFrame(webrtc::VideoFrame(i420_buffer_, 0, webrtc::TimeMillis(),
+-                             webrtc::kVideoRotation_0));
++  const size_t frames = capture_samples_.size();
++  char head[96];
++  snprintf(head, sizeof(head), "%zu captures in %.1f s (%.1f/s), %lld slots skipped",
++           frames, span_us / 1e6, frames * 1e6 / span_us,
++           static_cast<long long>(skipped_slots_));
++  RTC_LOG(LS_WARNING) << "Hollow capture timing: " << head
++                      << "; ms median/p90 late " << MsQuantiles(late_samples_)
++                      << ", capture " << MsQuantiles(capture_samples_)
++                      << ", convert " << MsQuantiles(draw_samples_)
++                      << ", deliver " << MsQuantiles(deliver_samples_)
++                      << (use_wgc_ ? " (WGC)" : "");
++  timing_window_start_us_ = 0;
+ }
+ 
  void RTCDesktopCapturerImpl::CaptureFrame() {
    RTC_DCHECK_RUN_ON(thread_.get());
 -  if (capture_state_ == CS_RUNNING) {
@@ -854,9 +1246,29 @@ index 9ebf17e..906f94b 100644
 +    EndPacing();
 +    return;
 +  }
++  const int64_t begin_us = hollow::PaceNowUs();
++  draw_us_ = 0;
++  deliver_us_ = 0;
++#if defined(WEBRTC_WIN) && defined(RTC_ENABLE_WIN_WGC)
++  if (use_wgc_ && type_ == kWindow &&
++      !::IsWindow(reinterpret_cast<HWND>(source_id_))) {
++    // WGC never fails a window that is gone (its Closed event does not reach
++    // this thread): it keeps handing out the last frame, so the share froze
++    // for good. End it as the legacy window capturer does.
++    OnCaptureResult(webrtc::DesktopCapturer::Result::ERROR_PERMANENT, nullptr);
++    EndPacing();
++    return;
+   }
++#endif
 +  capturer_->CaptureFrame();
++  const int64_t took_us = hollow::PaceNowUs() - begin_us;
++  NoteCaptureTiming(slot_due_us_ > 0 ? begin_us - slot_due_us_ : 0,
++                    took_us - draw_us_ - deliver_us_, draw_us_, deliver_us_);
++  const int64_t last_slot = pace_slot_;
 +  const int64_t wait_us =
 +      hollow::NextPaceWaitUs(pace_start_us_, pace_interval_us_, &pace_slot_);
++  skipped_slots_ += pace_slot_ - last_slot - 1;
++  slot_due_us_ = pace_start_us_ + pace_slot_ * pace_interval_us_;
 +#ifdef WEBRTC_WIN
 +  if (pace_timer_) {
 +    // Waits here, at most one interval, then runs the next slot at once. Stop
@@ -878,7 +1290,7 @@ index 9ebf17e..906f94b 100644
 +    RTC_LOG(LS_WARNING) << "RTCDesktopCapturerImpl: pacing timer failed ("
 +                        << error << "), coarse waits from now";
 +    CoarsePacing();
-   }
++  }
 +#endif
 +  thread_->PostDelayedHighPrecisionTask([this]() { CaptureFrame(); },
 +                                        webrtc::TimeDelta::Micros(wait_us));
@@ -886,15 +1298,18 @@ index 9ebf17e..906f94b 100644
  
  }  // namespace libwebrtc
 diff --git a/src/rtc_desktop_capturer_impl.h b/src/rtc_desktop_capturer_impl.h
-index 4343754..fe375a8 100644
+index 43827c9..b60b7eb 100644
 --- a/src/rtc_desktop_capturer_impl.h
 +++ b/src/rtc_desktop_capturer_impl.h
-@@ -25,10 +25,14 @@
+@@ -26,6 +26,7 @@
  #include "modules/desktop_capture/desktop_capture_options.h"
  #include "modules/desktop_capture/desktop_capturer.h"
  #include "modules/desktop_capture/desktop_frame.h"
 +#include "rtc_base/ref_counted_object.h"
  #include "rtc_base/thread.h"
+ #ifdef WEBRTC_WIN
+ #include "rtc_base/win/scoped_com_initializer.h"
+@@ -33,6 +34,9 @@
  #include "src/internal/vcm_capturer.h"
  #include "src/internal/video_capturer.h"
  
@@ -904,7 +1319,7 @@ index 4343754..fe375a8 100644
  namespace libwebrtc {
  
  class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
-@@ -64,16 +68,55 @@ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
+@@ -75,18 +79,59 @@ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
        std::unique_ptr<webrtc::DesktopFrame> frame) override;
  
   private:
@@ -913,6 +1328,8 @@ index 4343754..fe375a8 100644
 +  enum class CaptureEvent { kStart, kPaused, kError };
 +
    void CaptureFrame();
+-  // Converts a frame from the Windows.Graphics.Capture capturer.
+-  void OnWgcFrame(const webrtc::DesktopFrame& frame);
 +  // HOLLOW: the capture loop's pacing (absolute slots; on Windows a
 +  // high-resolution wait at every rate), held exactly while a capture runs.
 +  void BeginPacing(uint32_t fps);
@@ -927,6 +1344,10 @@ index 4343754..fe375a8 100644
 +  // HOLLOW: a canvas no queued frame still holds; a one-off buffer when every
 +  // pooled one is held, so one stalled encoder never stops the share.
 +  webrtc::scoped_refptr<CanvasBuffer> FreeCanvas();
++  // HOLLOW: one capture's timing into the current window; logs and resets the
++  // window every 10 s while a share runs.
++  void NoteCaptureTiming(int64_t late_us, int64_t capture_us, int64_t draw_us,
++                         int64_t deliver_us);
    webrtc::DesktopCaptureOptions options_;
    std::unique_ptr<webrtc::DesktopCapturer> capturer_;
    std::unique_ptr<webrtc::Thread> thread_;
@@ -964,11 +1385,31 @@ index 4343754..fe375a8 100644
    webrtc::DesktopCapturer::Result result_ =
        webrtc::DesktopCapturer::Result::SUCCESS;
    webrtc::Thread* signaling_thread_ = nullptr;
+@@ -99,6 +144,19 @@ class RTCDesktopCapturerImpl : public RTCDesktopCapturer,
+   // Whether capturer_ captures with Windows.Graphics.Capture. Set on thread_
+   // in the constructor.
+   bool use_wgc_ = false;
++  // HOLLOW: capture timing split (capture thread only). `draw_us_` and
++  // `deliver_us_` are the conversion and the hand-off to the track inside the
++  // current CaptureFrame, `slot_due_us_` the slot it ran for, the vectors one
++  // 10 s window of samples in microseconds.
++  int64_t draw_us_ = 0;
++  int64_t deliver_us_ = 0;
++  int64_t slot_due_us_ = 0;
++  int64_t timing_window_start_us_ = 0;
++  int64_t skipped_slots_ = 0;
++  std::vector<int64_t> late_samples_;
++  std::vector<int64_t> capture_samples_;
++  std::vector<int64_t> draw_samples_;
++  std::vector<int64_t> deliver_samples_;
+   // Whether the WGC capture border is off. Set on thread_ in the constructor.
+   bool border_hidden_ = false;
+ #ifdef WEBRTC_WIN
 diff --git a/src/rtc_desktop_device_impl.cc b/src/rtc_desktop_device_impl.cc
-index 2c512dc..2c38594 100644
+index a5dda5f..55e2d67 100644
 --- a/src/rtc_desktop_device_impl.cc
 +++ b/src/rtc_desktop_device_impl.cc
-@@ -29,4 +29,19 @@ scoped_refptr<RTCDesktopMediaList> RTCDesktopDeviceImpl::GetDesktopMediaList(
+@@ -39,4 +39,19 @@ scoped_refptr<RTCDesktopMediaList> RTCDesktopDeviceImpl::GetDesktopMediaList(
    return desktop_media_lists_[type];
  }
  
@@ -989,12 +1430,12 @@ index 2c512dc..2c38594 100644
 +
  }  // namespace libwebrtc
 diff --git a/src/rtc_desktop_device_impl.h b/src/rtc_desktop_device_impl.h
-index f37a84a..64158dc 100644
+index 93430ac..b719417 100644
 --- a/src/rtc_desktop_device_impl.h
 +++ b/src/rtc_desktop_device_impl.h
-@@ -25,6 +25,9 @@ class RTCDesktopDeviceImpl : public RTCDesktopDevice {
-   scoped_refptr<RTCDesktopMediaList> GetDesktopMediaList(
-       DesktopType type) override;
+@@ -29,6 +29,9 @@ class RTCDesktopDeviceImpl : public RTCDesktopDevice {
+       scoped_refptr<MediaSource> source,
+       const RTCDesktopCapturerOptions& options) override;
  
 +  scoped_refptr<RTCDesktopCapturer> CreateDesktopCapturer(
 +      DesktopType type, int64_t source_id, bool show_cursor) override;
@@ -1003,7 +1444,7 @@ index f37a84a..64158dc 100644
    webrtc::Thread* signaling_thread_ = nullptr;
    std::map<DesktopType, scoped_refptr<RTCDesktopMediaListImpl>>
 diff --git a/src/rtc_desktop_media_list_impl.cc b/src/rtc_desktop_media_list_impl.cc
-index a777bcb..4f2eb5f 100644
+index a777bcb..9cbec5c 100644
 --- a/src/rtc_desktop_media_list_impl.cc
 +++ b/src/rtc_desktop_media_list_impl.cc
 @@ -18,6 +18,7 @@
@@ -1068,7 +1509,7 @@ index a777bcb..4f2eb5f 100644
  
  #ifdef WEBRTC_WIN
 diff --git a/src/rtc_media_stream_impl.cc b/src/rtc_media_stream_impl.cc
-index 95ba8e7..2de727e 100644
+index 95ba8e7..faa2bdc 100644
 --- a/src/rtc_media_stream_impl.cc
 +++ b/src/rtc_media_stream_impl.cc
 @@ -8,6 +8,38 @@
@@ -1110,54 +1551,478 @@ index 95ba8e7..2de727e 100644
  MediaStreamImpl::MediaStreamImpl(
      webrtc::scoped_refptr<webrtc::MediaStreamInterface> rtc_media_stream)
      : rtc_media_stream_(rtc_media_stream) {
-@@ -38,7 +70,7 @@ MediaStreamImpl::~MediaStreamImpl() {
+@@ -38,7 +70,8 @@ MediaStreamImpl::~MediaStreamImpl() {
  bool MediaStreamImpl::AddTrack(scoped_refptr<RTCAudioTrack> track) {
    AudioTrackImpl* track_impl = static_cast<AudioTrackImpl*>(track.get());
    if (rtc_media_stream_->AddTrack(track_impl->rtc_track())) {
 -    audio_tracks_.push_back(track);
++    webrtc::MutexLock lock(&tracks_mutex_);
 +    ListOnce<AudioTrackImpl>(audio_tracks_, track);
      return true;
    }
    return false;
-@@ -47,7 +79,7 @@ bool MediaStreamImpl::AddTrack(scoped_refptr<RTCAudioTrack> track) {
+@@ -47,7 +80,8 @@ bool MediaStreamImpl::AddTrack(scoped_refptr<RTCAudioTrack> track) {
  bool MediaStreamImpl::AddTrack(scoped_refptr<RTCVideoTrack> track) {
    VideoTrackImpl* track_impl = static_cast<VideoTrackImpl*>(track.get());
    if (rtc_media_stream_->AddTrack(track_impl->rtc_track())) {
 -    video_tracks_.push_back(track);
++    webrtc::MutexLock lock(&tracks_mutex_);
 +    ListOnce<VideoTrackImpl>(video_tracks_, track);
      return true;
    }
    return false;
-@@ -114,8 +146,11 @@ scoped_refptr<RTCVideoTrack> MediaStreamImpl::FindVideoTrack(
+@@ -56,6 +90,7 @@ bool MediaStreamImpl::AddTrack(scoped_refptr<RTCVideoTrack> track) {
+ bool MediaStreamImpl::RemoveTrack(scoped_refptr<RTCAudioTrack> track) {
+   AudioTrackImpl* track_impl = static_cast<AudioTrackImpl*>(track.get());
+   if (rtc_media_stream_->RemoveTrack(track_impl->rtc_track())) {
++    webrtc::MutexLock lock(&tracks_mutex_);
+     auto it = std::find(audio_tracks_.begin(), audio_tracks_.end(), track);
+     if (it != audio_tracks_.end()) audio_tracks_.erase(it);
+     return true;
+@@ -66,6 +101,7 @@ bool MediaStreamImpl::RemoveTrack(scoped_refptr<RTCAudioTrack> track) {
+ bool MediaStreamImpl::RemoveTrack(scoped_refptr<RTCVideoTrack> track) {
+   VideoTrackImpl* track_impl = static_cast<VideoTrackImpl*>(track.get());
+   if (rtc_media_stream_->RemoveTrack(track_impl->rtc_track())) {
++    webrtc::MutexLock lock(&tracks_mutex_);
+     auto it = std::find(video_tracks_.begin(), video_tracks_.end(), track);
+     if (it != video_tracks_.end()) video_tracks_.erase(it);
+ 
+@@ -75,14 +111,17 @@ bool MediaStreamImpl::RemoveTrack(scoped_refptr<RTCVideoTrack> track) {
+ }
+ 
+ vector<scoped_refptr<RTCAudioTrack>> MediaStreamImpl::audio_tracks() {
++  webrtc::MutexLock lock(&tracks_mutex_);
+   return audio_tracks_;
+ }
+ 
+ vector<scoped_refptr<RTCVideoTrack>> MediaStreamImpl::video_tracks() {
++  webrtc::MutexLock lock(&tracks_mutex_);
+   return video_tracks_;
+ }
+ 
+ vector<scoped_refptr<RTCMediaTrack>> MediaStreamImpl::tracks() {
++  webrtc::MutexLock lock(&tracks_mutex_);
+   std::vector<scoped_refptr<RTCMediaTrack>> tracks;
+   for (auto track : audio_tracks_) {
+     tracks.push_back(track);
+@@ -95,6 +134,7 @@ vector<scoped_refptr<RTCMediaTrack>> MediaStreamImpl::tracks() {
+ 
+ scoped_refptr<RTCAudioTrack> MediaStreamImpl::FindAudioTrack(
+     const string track_id) {
++  webrtc::MutexLock lock(&tracks_mutex_);
+   for (auto track : audio_tracks_) {
+     if (track->id().std_string() == track_id.std_string()) return track;
+   }
+@@ -104,6 +144,7 @@ scoped_refptr<RTCAudioTrack> MediaStreamImpl::FindAudioTrack(
+ 
+ scoped_refptr<RTCVideoTrack> MediaStreamImpl::FindVideoTrack(
+     const string track_id) {
++  webrtc::MutexLock lock(&tracks_mutex_);
+   for (auto track : video_tracks_) {
+     if (track->id().std_string() == track_id.std_string()) return track;
+   }
+@@ -111,52 +152,35 @@ scoped_refptr<RTCVideoTrack> MediaStreamImpl::FindVideoTrack(
+   return scoped_refptr<RTCVideoTrack>();
+ }
+ 
++// HOLLOW: runs on the signaling thread for a remote stream while the plugin
++// reads the lists on its own thread, so the lists change only under
++// `tracks_mutex_`; the wrappers a change drops are released after it.
  void MediaStreamImpl::OnChanged() {
++  const auto native_audio = rtc_media_stream_->GetAudioTracks();
++  const auto native_video = rtc_media_stream_->GetVideoTracks();
    std::vector<scoped_refptr<RTCAudioTrack>> audio_tracks;
-   for (auto track : rtc_media_stream_->GetAudioTracks()) {
+-  for (auto track : rtc_media_stream_->GetAudioTracks()) {
 -    scoped_refptr<AudioTrackImpl> audio_track = scoped_refptr<AudioTrackImpl>(
 -        new RefCountedObject<AudioTrackImpl>(track));
-+    scoped_refptr<RTCAudioTrack> audio_track =
-+        ListedFor<AudioTrackImpl>(audio_tracks_, track.get());
-+    if (!audio_track) {
-+      audio_track = new RefCountedObject<AudioTrackImpl>(track);
-+    }
-     audio_tracks.push_back(audio_track);
-   }
- 
-@@ -123,8 +158,11 @@ void MediaStreamImpl::OnChanged() {
- 
+-    audio_tracks.push_back(audio_track);
+-  }
+-
+-  audio_tracks_ = audio_tracks;
+-
    std::vector<scoped_refptr<RTCVideoTrack>> video_tracks;
-   for (auto track : rtc_media_stream_->GetVideoTracks()) {
+-  for (auto track : rtc_media_stream_->GetVideoTracks()) {
 -    scoped_refptr<VideoTrackImpl> video_track = scoped_refptr<VideoTrackImpl>(
 -        new RefCountedObject<VideoTrackImpl>(track));
-+    scoped_refptr<RTCVideoTrack> video_track =
-+        ListedFor<VideoTrackImpl>(video_tracks_, track.get());
-+    if (!video_track) {
-+      video_track = new RefCountedObject<VideoTrackImpl>(track);
-+    }
-     video_tracks.push_back(video_track);
+-    video_tracks.push_back(video_track);
+-  }
+-
+-  std::vector<scoped_refptr<RTCVideoTrack>> removed_video_tracks;
+-
+-  for (auto track : video_tracks_) {
+-    if (std::find(video_tracks.begin(), video_tracks.end(), track) ==
+-        video_tracks.end()) {
+-      removed_video_tracks.push_back(track);
++  {
++    webrtc::MutexLock lock(&tracks_mutex_);
++    for (auto track : native_audio) {
++      scoped_refptr<RTCAudioTrack> audio_track =
++          ListedFor<AudioTrackImpl>(audio_tracks_, track.get());
++      if (!audio_track) {
++        audio_track = new RefCountedObject<AudioTrackImpl>(track);
++      }
++      audio_tracks.push_back(audio_track);
+     }
+-  }
+-
+-  for (auto track : removed_video_tracks) {
+-    /*  if (observer_) {
+-        observer_->OnRemoveTrack([&](OnRTCMediaStream on) { on(this); }, track);
+-      }*/
+-  }
+-
+-  std::vector<scoped_refptr<RTCVideoTrack>> new_video_tracks;
+-  for (auto track : video_tracks) {
+-    if (std::find(video_tracks_.begin(), video_tracks_.end(), track) ==
+-        video_tracks_.end()) {
+-      new_video_tracks.push_back(track);
++    for (auto track : native_video) {
++      scoped_refptr<RTCVideoTrack> video_track =
++          ListedFor<VideoTrackImpl>(video_tracks_, track.get());
++      if (!video_track) {
++        video_track = new RefCountedObject<VideoTrackImpl>(track);
++      }
++      video_tracks.push_back(video_track);
+     }
++    audio_tracks_.swap(audio_tracks);
++    video_tracks_.swap(video_tracks);
+   }
+-
+-  // for (auto track : new_video_tracks) {
+-  //  if (observer_)
+-  //    observer_->OnAddTrack([&](OnRTCMediaStream on) { on(this); }, track);
+-  //}
+-
+-  video_tracks_ = video_tracks;
+ }
+ 
+ }  // namespace libwebrtc
+diff --git a/src/rtc_media_stream_impl.h b/src/rtc_media_stream_impl.h
+index 01aab23..1822fc2 100644
+--- a/src/rtc_media_stream_impl.h
++++ b/src/rtc_media_stream_impl.h
+@@ -3,6 +3,7 @@
+ 
+ #include "api/media_stream_interface.h"
+ #include "api/peer_connection_interface.h"
++#include "rtc_base/synchronization/mutex.h"
+ 
+ #include "rtc_media_stream.h"
+ #include "rtc_peerconnection.h"
+@@ -229,6 +230,8 @@ class MediaStreamImpl : public RTCMediaStream,
+   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> rtc_peerconnection_;
+   std::vector<scoped_refptr<RTCAudioTrack>> audio_tracks_;
+   std::vector<scoped_refptr<RTCVideoTrack>> video_tracks_;
++  // HOLLOW: guards both lists; never held across a native stream call.
++  mutable webrtc::Mutex tracks_mutex_;
+   RTCPeerConnectionObserver* observer_ = nullptr;
+   string label_, id_;
+ };
+diff --git a/src/rtc_peerconnection_impl.cc b/src/rtc_peerconnection_impl.cc
+index 2c71473..f9e8f50 100644
+--- a/src/rtc_peerconnection_impl.cc
++++ b/src/rtc_peerconnection_impl.cc
+@@ -269,7 +269,10 @@ void RTCPeerConnectionImpl::OnAddStream(
+ 
+   remote_stream->RegisterRTCPeerConnectionObserver(observer_);
+ 
+-  remote_streams_.push_back(remote_stream);
++  {
++    webrtc::MutexLock lock(&members_mutex_);
++    remote_streams_.push_back(remote_stream);
++  }
+ 
+   if (observer_) {
+     observer_->OnAddStream(remote_stream);
+@@ -280,31 +283,43 @@ void RTCPeerConnectionImpl::OnRemoveStream(
+     webrtc::scoped_refptr<webrtc::MediaStreamInterface> stream) {
+   RTC_LOG(LS_INFO) << __FUNCTION__ << " " << stream->id();
+ 
+-  MediaStreamImpl* recv_stream = nullptr;
+-
+-  for (auto kv : remote_streams_) {
+-    MediaStreamImpl* recv_st = static_cast<MediaStreamImpl*>(kv.get());
+-    if (recv_st->rtc_media_stream() == stream) {
+-      recv_stream = recv_st;
++  // Held past the lock: the observer gets it, and its release may call into
++  // the native stream.
++  scoped_refptr<RTCMediaStream> recv_stream;
++  {
++    webrtc::MutexLock lock(&members_mutex_);
++    for (auto it = remote_streams_.begin(); it != remote_streams_.end(); ++it) {
++      MediaStreamImpl* recv_st = static_cast<MediaStreamImpl*>(it->get());
++      if (recv_st->rtc_media_stream() == stream) {
++        recv_stream = *it;
++        remote_streams_.erase(it);
++        break;
++      }
+     }
    }
  
+-  if (nullptr != recv_stream) {
+-    if (observer_) {
+-      observer_->OnRemoveStream(recv_stream);
+-    }
++  if (recv_stream.get() && observer_) {
++    observer_->OnRemoveStream(recv_stream);
++  }
++}
+ 
+-    remote_streams_.erase(
+-        std::find(remote_streams_.begin(), remote_streams_.end(), recv_stream));
++void RTCPeerConnectionImpl::KeepDataChannel(
++    scoped_refptr<RTCDataChannel> channel) {
++  scoped_refptr<RTCDataChannel> replaced;
++  {
++    webrtc::MutexLock lock(&members_mutex_);
++    replaced = data_channel_;
++    data_channel_ = channel;
+   }
+ }
+ 
+ void RTCPeerConnectionImpl::OnDataChannel(
+     webrtc::scoped_refptr<webrtc::DataChannelInterface> rtc_data_channel) {
+-  data_channel_ = scoped_refptr<RTCDataChannelImpl>(
++  scoped_refptr<RTCDataChannel> channel = scoped_refptr<RTCDataChannelImpl>(
+       new RefCountedObject<RTCDataChannelImpl>(rtc_data_channel));
++  KeepDataChannel(channel);
+ 
+-  if (observer_) observer_->OnDataChannel(data_channel_);
++  if (observer_) observer_->OnDataChannel(channel);
+ }
+ 
+ void RTCPeerConnectionImpl::OnRenegotiationNeeded() {
+@@ -365,7 +380,12 @@ void RTCPeerConnectionImpl::AddCandidate(const string mid, int mid_mline_index,
+ 
+ void RTCPeerConnectionImpl::OnIceCandidate(
+     const webrtc::IceCandidateInterface* candidate) {
+-  if (!rtc_peerconnection_) return;
++  {
++    // A null check only: a reference taken here on the signaling thread could
++    // become the last one and destroy the connection inside its own callback.
++    webrtc::MutexLock lock(&native_mutex_);
++    if (!rtc_peerconnection_) return;
++  }
+ 
+ #if 0
+     if (candidate->candidate().protocol() != "tcp")
+@@ -480,10 +500,17 @@ bool RTCPeerConnectionImpl::Initialize() {
+     return false;
+   }
+ 
++  webrtc::MutexLock lock(&native_mutex_);
+   rtc_peerconnection_ = result.MoveValue();
+   return true;
+ }
+ 
++webrtc::scoped_refptr<webrtc::PeerConnectionInterface>
++RTCPeerConnectionImpl::native_pc() const {
++  webrtc::MutexLock lock(&native_mutex_);
++  return rtc_peerconnection_;
++}
++
+ scoped_refptr<RTCDataChannel> RTCPeerConnectionImpl::CreateDataChannel(
+     const string label, RTCDataChannelInit* dataChannelDict) {
+   webrtc::DataChannelInit init;
+@@ -495,9 +522,10 @@ scoped_refptr<RTCDataChannel> RTCPeerConnectionImpl::CreateDataChannel(
+   init.protocol = to_std_string(dataChannelDict->protocol);
+   init.reliable = dataChannelDict->reliable;
+ 
++  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native = native_pc();
++  if (!native) return nullptr;
+   webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::DataChannelInterface>>
+-      result = rtc_peerconnection_->CreateDataChannelOrError(
+-          to_std_string(label), &init);
++      result = native->CreateDataChannelOrError(to_std_string(label), &init);
+ 
+   if (!result.ok()) {
+     RTC_LOG(LS_ERROR) << "CreateDataChannel failed: "
+@@ -506,11 +534,14 @@ scoped_refptr<RTCDataChannel> RTCPeerConnectionImpl::CreateDataChannel(
+     return nullptr;
+   }
+ 
+-  data_channel_ = scoped_refptr<RTCDataChannelImpl>(
++  // The local copy is the answer: a peer's channel may replace data_channel_
++  // on the signaling thread at any time.
++  scoped_refptr<RTCDataChannel> channel = scoped_refptr<RTCDataChannelImpl>(
+       new RefCountedObject<RTCDataChannelImpl>(result.MoveValue()));
++  KeepDataChannel(channel);
+ 
+   dataChannelDict->id = init.id;
+-  return data_channel_;
++  return channel;
+ }
+ 
+ void RTCPeerConnectionImpl::SetLocalDescription(const string sdp,
+@@ -675,11 +706,29 @@ void RTCPeerConnectionImpl::RestartIce() {
+ 
+ void RTCPeerConnectionImpl::Close() {
+   RTC_LOG(LS_INFO) << __FUNCTION__;
+-  if (rtc_peerconnection_.get()) {
+-    rtc_peerconnection_ = nullptr;
+-    data_channel_ = nullptr;
++  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native;
++  {
++    webrtc::MutexLock lock(&native_mutex_);
++    native = std::move(rtc_peerconnection_);
++  }
++  if (native.get()) {
++    // A publish worker may still hold a reference: close the connection now
++    // rather than at its last release. After Close() the native connection
++    // calls no observer, as when the release closed it.
++    native->Close();
++    native = nullptr;
++    // Taken out under the lock, released after it.
++    scoped_refptr<RTCDataChannel> channel;
++    std::vector<scoped_refptr<RTCMediaStream>> remote;
++    {
++      webrtc::MutexLock lock(&members_mutex_);
++      channel = data_channel_;
++      data_channel_ = nullptr;
++      remote.swap(remote_streams_);
++    }
++    channel = nullptr;
+     local_streams_.clear();
+-    for (auto stream : remote_streams_) {
++    for (auto stream : remote) {
+       if (observer_) {
+         observer_->OnRemoveStream(stream);
+       }
+@@ -692,7 +741,6 @@ void RTCPeerConnectionImpl::Close() {
+                                     track);
+          });*/
+     }
+-    remote_streams_.clear();
+   }
+ }
+ 
+@@ -794,14 +842,16 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+ 
+   webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
+       errorOr;
++  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native = native_pc();
++  if (!native) return scoped_refptr<RTCRtpTransceiver>();
+   std::string kind = to_std_string(track->kind());
+   if (0 == kind.compare(webrtc::MediaStreamTrackInterface::kVideoKind)) {
+     VideoTrackImpl* impl = static_cast<VideoTrackImpl*>(track.get());
+-    errorOr = rtc_peerconnection_->AddTransceiver(
++    errorOr = native->AddTransceiver(
+         impl->rtc_track(), initImpl->rtp_transceiver_init());
+   } else if (0 == kind.compare(webrtc::MediaStreamTrackInterface::kAudioKind)) {
+     AudioTrackImpl* impl = static_cast<AudioTrackImpl*>(track.get());
+-    errorOr = rtc_peerconnection_->AddTransceiver(
++    errorOr = native->AddTransceiver(
+         impl->rtc_track(), initImpl->rtp_transceiver_init());
+   }
+ 
+@@ -816,13 +866,15 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+     scoped_refptr<RTCMediaTrack> track) {
+   webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
+       errorOr;
++  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native = native_pc();
++  if (!native) return scoped_refptr<RTCRtpTransceiver>();
+   std::string kind = to_std_string(track->kind());
+   if (0 == kind.compare(webrtc::MediaStreamTrackInterface::kVideoKind)) {
+     VideoTrackImpl* impl = static_cast<VideoTrackImpl*>(track.get());
+-    errorOr = rtc_peerconnection_->AddTransceiver(impl->rtc_track());
++    errorOr = native->AddTransceiver(impl->rtc_track());
+   } else if (0 == kind.compare(webrtc::MediaStreamTrackInterface::kAudioKind)) {
+     AudioTrackImpl* impl = static_cast<AudioTrackImpl*>(track.get());
+-    errorOr = rtc_peerconnection_->AddTransceiver(impl->rtc_track());
++    errorOr = native->AddTransceiver(impl->rtc_track());
+   }
+ 
+   if (errorOr.ok()) {
+@@ -836,10 +888,12 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+     RTCMediaType media_type) {
+   webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
+       errorOr;
++  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native = native_pc();
++  if (!native) return scoped_refptr<RTCRtpTransceiver>();
+   if (media_type == RTCMediaType::AUDIO) {
+-    errorOr = rtc_peerconnection_->AddTransceiver(webrtc::MediaType::AUDIO);
++    errorOr = native->AddTransceiver(webrtc::MediaType::AUDIO);
+   } else if (media_type == RTCMediaType::VIDEO) {
+-    errorOr = rtc_peerconnection_->AddTransceiver(webrtc::MediaType::VIDEO);
++    errorOr = native->AddTransceiver(webrtc::MediaType::VIDEO);
+   }
+   if (errorOr.ok()) {
+     return new RefCountedObject<RTCRtpTransceiverImpl>(errorOr.value());
+@@ -854,11 +908,13 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+       static_cast<RTCRtpTransceiverInitImpl*>(init.get());
+   webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
+       errorOr;
++  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native = native_pc();
++  if (!native) return scoped_refptr<RTCRtpTransceiver>();
+   if (media_type == RTCMediaType::AUDIO) {
+-    errorOr = rtc_peerconnection_->AddTransceiver(
++    errorOr = native->AddTransceiver(
+         webrtc::MediaType::AUDIO, initImpl->rtp_transceiver_init());
+   } else if (media_type == RTCMediaType::VIDEO) {
+-    errorOr = rtc_peerconnection_->AddTransceiver(
++    errorOr = native->AddTransceiver(
+         webrtc::MediaType::VIDEO, initImpl->rtp_transceiver_init());
+   }
+   if (errorOr.ok()) {
+@@ -871,6 +927,8 @@ scoped_refptr<RTCRtpTransceiver> RTCPeerConnectionImpl::AddTransceiver(
+ scoped_refptr<RTCRtpSender> RTCPeerConnectionImpl::AddTrack(
+     scoped_refptr<RTCMediaTrack> track, vector<string> streamIds) {
+   webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpSenderInterface>> errorOr;
++  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native = native_pc();
++  if (!native) return scoped_refptr<RTCRtpSender>();
+ 
+   std::vector<std::string> stream_ids;
+   for (auto id : streamIds.std_vector()) {
+@@ -879,10 +937,10 @@ scoped_refptr<RTCRtpSender> RTCPeerConnectionImpl::AddTrack(
+   std::string kind = to_std_string(track->kind());
+   if (0 == kind.compare(webrtc::MediaStreamTrackInterface::kVideoKind)) {
+     VideoTrackImpl* impl = static_cast<VideoTrackImpl*>(track.get());
+-    errorOr = rtc_peerconnection_->AddTrack(impl->rtc_track(), stream_ids);
++    errorOr = native->AddTrack(impl->rtc_track(), stream_ids);
+   } else if (0 == kind.compare(webrtc::MediaStreamTrackInterface::kAudioKind)) {
+     AudioTrackImpl* impl = static_cast<AudioTrackImpl*>(track.get());
+-    errorOr = rtc_peerconnection_->AddTrack(impl->rtc_track(), stream_ids);
++    errorOr = native->AddTrack(impl->rtc_track(), stream_ids);
+   }
+ 
+   if (errorOr.ok()) {
+diff --git a/src/rtc_peerconnection_impl.h b/src/rtc_peerconnection_impl.h
+index 67fb1a9..03d52f1 100644
+--- a/src/rtc_peerconnection_impl.h
++++ b/src/rtc_peerconnection_impl.h
+@@ -108,6 +108,7 @@ class RTCPeerConnectionImpl : public RTCPeerConnection,
+   }
+ 
+   virtual vector<scoped_refptr<RTCMediaStream>> remote_streams() override {
++    webrtc::MutexLock lock(&members_mutex_);
+     return remote_streams_;
+   }
+ 
+@@ -198,6 +199,22 @@ class RTCPeerConnectionImpl : public RTCPeerConnection,
+   std::vector<scoped_refptr<RTCMediaStream>> local_streams_;
+   std::vector<scoped_refptr<RTCMediaStream>> remote_streams_;
+   scoped_refptr<RTCDataChannel> data_channel_;
++
++ private:
++  // The native connection as of now; null once Close() ran. The plugin's
++  // publish worker (Windows) calls AddTrack/AddTransceiver off the platform
++  // thread, while Close() runs on it.
++  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> native_pc() const;
++  // Guards rtc_peerconnection_ itself, never a call through it.
++  mutable webrtc::Mutex native_mutex_;
++
++  // Makes `channel` the connection's newest data channel; the one it replaces
++  // is released after the lock (its release calls into the native channel).
++  void KeepDataChannel(scoped_refptr<RTCDataChannel> channel);
++  // Guards data_channel_ and remote_streams_: the signaling thread writes them
++  // on a peer's channel or stream, the platform thread on CreateDataChannel
++  // and Close(). Never held across a native call or a release.
++  mutable webrtc::Mutex members_mutex_;
+ };
+ 
+ }  // namespace libwebrtc
 diff --git a/src/rtc_video_track_impl.cc b/src/rtc_video_track_impl.cc
-index 0c3d78b..94c418a 100644
+index 0c3d78b..2cb3f78 100644
 --- a/src/rtc_video_track_impl.cc
 +++ b/src/rtc_video_track_impl.cc
 @@ -28,4 +28,24 @@ void VideoTrackImpl::RemoveRenderer(
@@ -1186,7 +2051,7 @@ index 0c3d78b..94c418a 100644
 +
  }  // namespace libwebrtc
 diff --git a/src/rtc_video_track_impl.h b/src/rtc_video_track_impl.h
-index 4b083e7..0325a7e 100644
+index 4b083e7..f34457d 100644
 --- a/src/rtc_video_track_impl.h
 +++ b/src/rtc_video_track_impl.h
 @@ -42,6 +42,8 @@ class VideoTrackImpl : public RTCVideoTrack {
@@ -1198,126 +2063,3 @@ index 4b083e7..0325a7e 100644
   private:
    webrtc::scoped_refptr<webrtc::VideoTrackInterface> rtc_track_;
    scoped_refptr<RTCVideoSourceImpl> video_source_;
-diff --git a/src/rtc_audio_processing_impl.cc b/src/rtc_audio_processing_impl.cc
---- a/src/rtc_audio_processing_impl.cc
-+++ b/src/rtc_audio_processing_impl.cc
-@@ -1,5 +1,7 @@
- #include "rtc_audio_processing_impl.h"
- 
-+#include <cstring>
-+
- #include "api/audio/builtin_audio_processing_builder.h"
- #include "api/environment/environment_factory.h"
- #include "modules/audio_processing/audio_buffer.h"
-@@ -11,7 +13,9 @@
- 
- class CustomProcessingAdapter : public webrtc::CustomProcessing {
-  public:
--  CustomProcessingAdapter() = default;
-+  // `capture`: the capture post-processor, whose channel 0 every channel
-+  // takes; the render pre-processor keeps the playout's channels.
-+  explicit CustomProcessingAdapter(bool capture) : capture_(capture) {}
-   ~CustomProcessingAdapter() override = default;
- 
-   void SetExternalAudioProcessing(
-@@ -59,6 +63,14 @@
-     custom_processor_->Process(num_bands, num_frames,
-                                webrtc::kNsFrameSize * num_bands,
-                                audio->channels()[0]);
-+    // Hollow: the processor (the voice chain) sees channel 0 only. A stereo
-+    // send (stereo Opus from a stereo device) would carry the processed voice
-+    // on one side and the unprocessed capture on the other, heard as a
-+    // doubled voice, so every channel takes channel 0 as processed.
-+    float* const* channels = audio->channels();
-+    for (size_t ch = 1; capture_ && ch < audio->num_channels(); ++ch) {
-+      std::memcpy(channels[ch], channels[0], num_frames * sizeof(float));
-+    }
-   }
- 
-   std::string ToString() const override { return "ExternalAudioProcessor"; }
-@@ -67,7 +79,8 @@
- 
-  private:
-   mutable webrtc::Mutex mutex_;
--  RTCAudioProcessing::CustomProcessing* custom_processor_;
-+  RTCAudioProcessing::CustomProcessing* custom_processor_ = nullptr;
-+  const bool capture_;
-   bool bypass_flag_ = false;
-   bool initialized_ = false;
-   int sample_rate_hz_ = 0;
-@@ -75,11 +88,11 @@
- };
- 
- RTCAudioProcessingImpl::RTCAudioProcessingImpl() {
--  capture_post_processor_ = new CustomProcessingAdapter();
-+  capture_post_processor_ = new CustomProcessingAdapter(/*capture=*/true);
-   std::unique_ptr<webrtc::CustomProcessing> capture_post_processor(
-       capture_post_processor_);
- 
--  render_pre_processor_ = new CustomProcessingAdapter();
-+  render_pre_processor_ = new CustomProcessingAdapter(/*capture=*/false);
-   std::unique_ptr<webrtc::CustomProcessing> render_pre_processor(
-       render_pre_processor_);
- 
-diff --git a/src/internal/hollow_frame_pacer.h b/src/internal/hollow_frame_pacer.h
-new file mode 100644
-index 0000000..d9c57aa
---- /dev/null
-+++ b/src/internal/hollow_frame_pacer.h
-@@ -0,0 +1,56 @@
-+#ifndef LIB_WEBRTC_HOLLOW_FRAME_PACER_H_
-+#define LIB_WEBRTC_HOLLOW_FRAME_PACER_H_
-+
-+#include <chrono>
-+#include <cstdint>
-+
-+namespace libwebrtc {
-+namespace hollow {
-+
-+// HOLLOW: the pacing clock. Never webrtc::TimeMicros: on Windows that is
-+// timeGetTime, which steps in 15.6 ms ticks unless some process holds a finer
-+// one, and slots read from it land up to a tick off. steady_clock is QPC there.
-+inline int64_t PaceNowUs() {
-+  const int64_t t = std::chrono::duration_cast<std::chrono::microseconds>(
-+                        std::chrono::steady_clock::now().time_since_epoch())
-+                        .count();
-+#ifdef HOLLOW_PACE_CLOCK_STEP_US  // pace_probe_coarse: a clock that steps
-+  return t - t % HOLLOW_PACE_CLOCK_STEP_US;
-+#else
-+  return t;
-+#endif
-+}
-+
-+// HOLLOW: the share's capture slots, slot k due at start + k * interval. A
-+// capture that ends late never bunches the next ones: a slot more than half an
-+// interval past is skipped, a later one waits for its due time.
-+struct PaceStep {
-+  int64_t slot;
-+  int64_t due_us;
-+};
-+
-+inline PaceStep NextPaceSlot(int64_t start_us, int64_t interval_us,
-+                             int64_t last_slot, int64_t now_us) {
-+  int64_t k = last_slot + 1;
-+  const int64_t floor_us = now_us - interval_us / 2;
-+  if (start_us + k * interval_us < floor_us) {
-+    k = (floor_us - start_us + interval_us - 1) / interval_us;
-+    if (k <= last_slot) k = last_slot + 1;
-+  }
-+  return {k, start_us + k * interval_us};
-+}
-+
-+// Advances `*slot` to the next one due and returns the wait until it, on
-+// PaceNowUs: the loop reads no other clock.
-+inline int64_t NextPaceWaitUs(int64_t start_us, int64_t interval_us,
-+                              int64_t* slot) {
-+  const int64_t now = PaceNowUs();
-+  const PaceStep step = NextPaceSlot(start_us, interval_us, *slot, now);
-+  *slot = step.slot;
-+  return step.due_us > now ? step.due_us - now : 0;
-+}
-+
-+}  // namespace hollow
-+}  // namespace libwebrtc
-+
-+#endif  // LIB_WEBRTC_HOLLOW_FRAME_PACER_H_

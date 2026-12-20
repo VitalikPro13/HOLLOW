@@ -596,7 +596,7 @@ class VoiceChannelService {
     final pc = await _createPeerConnection(peerId);
     try {
       if (!await _awaitLocalAudio(peerId, pc)) return;
-      _addLocalAudioTracks(pc);
+      await _addLocalAudioTracks(pc);
 
       await _enableSframeSender(peerId, pc);
 
@@ -682,7 +682,7 @@ class VoiceChannelService {
     final pc = await _createPeerConnection(peerId);
     try {
       if (!await _awaitLocalAudio(peerId, pc)) return;
-      _addLocalAudioTracks(pc);
+      await _addLocalAudioTracks(pc);
 
       await _enableSframeSender(peerId, pc);
 
@@ -3548,10 +3548,12 @@ class VoiceChannelService {
     }
   }
 
-  void _addLocalAudioTracks(RTCPeerConnection pc) {
+  /// Awaited: Windows publishes on a worker, so the offer and the SFrame
+  /// sender bind must wait for it.
+  Future<void> _addLocalAudioTracks(RTCPeerConnection pc) async {
     if (_localAudioStream == null) return;
     for (final track in _localAudioStream!.getAudioTracks()) {
-      pc.addTrack(track, _localAudioStream!);
+      await pc.addTrack(track, _localAudioStream!);
     }
   }
 

@@ -33,9 +33,8 @@ class DesktopCaptureSupport {
 
   /// Source types worth enumerating. Empty under the portal picker, where
   /// enumeration itself pops a prompt.
-  static List<SourceType> get sourceTypes => usePortalPicker
-      ? const []
-      : const [SourceType.Screen, SourceType.Window];
+  static List<SourceType> get sourceTypes =>
+      usePortalPicker ? const [] : const [SourceType.Screen, SourceType.Window];
 
   // Reusing the SAME portal generation restores the previous pick without a
   // prompt; bumping it forces a fresh one. RAM-only by design: the native
@@ -48,6 +47,45 @@ class DesktopCaptureSupport {
 
   /// The deviceId sentinel `getDisplayMedia` understands.
   static String get portalSourceId => 'wayland-portal:$_portalGeneration';
+
+  /// Windows share capturer: Windows.Graphics.Capture for window shares (a
+  /// covered or background window keeps streaming, so the window is not
+  /// raised and Windows draws its capture border; where WGC is unavailable
+  /// the legacy capturer takes over and raises it) and for screen shares.
+  /// Both held 60 fps on WGC idle and under load (m1-webrtc 5d), where DXGI
+  /// screen capture drops to ~41 while a video plays; WGC's extra idle CPU is
+  /// the accepted price of a steady 60 (Vitalik, Dec 20).
+  /// `HOLLOW_SHARE_CAPTURER` (legacy, wgc-window, wgc-screen, wgc) overrides
+  /// both, for measurements.
+  static const bool wgcWindowShares = true;
+  static const bool wgcScreenShares = true;
+
+  /// The `hollowCapture` video constraint the desktop plugin reads; null =
+  /// the legacy capturers (and everywhere but Windows).
+  static Map<String, Object>? captureOptions({
+    @visibleForTesting bool? isWindows,
+    @visibleForTesting Map<String, String>? environment,
+  }) {
+    if (!(isWindows ?? Platform.isWindows)) return null;
+    var window = wgcWindowShares;
+    var screen = wgcScreenShares;
+    switch ((environment ?? Platform.environment)['HOLLOW_SHARE_CAPTURER']) {
+      case 'legacy':
+        window = false;
+        screen = false;
+      case 'wgc-window':
+        window = true;
+        screen = false;
+      case 'wgc-screen':
+        window = false;
+        screen = true;
+      case 'wgc':
+        window = true;
+        screen = true;
+    }
+    if (!window && !screen) return null;
+    return {'wgcWindow': window, 'wgcScreen': screen, 'noFocus': window};
+  }
 
   /// Whether [sourceId] is a portal-first sentinel. Such a share must NEVER
   /// re-enumerate sources first: enumeration pops a portal dialog of its own.
@@ -89,10 +127,10 @@ class DesktopCaptureSupport {
   static bool _lookedUp = false;
 
   static int _windowPidOf(int id) => switch (defaultTargetPlatform) {
-        TargetPlatform.windows => _win32WindowPid(id),
-        TargetPlatform.linux => (debugX11WindowPid ?? X11WindowOwner.pidOf)(id),
-        _ => 0,
-      };
+    TargetPlatform.windows => _win32WindowPid(id),
+    TargetPlatform.linux => (debugX11WindowPid ?? X11WindowOwner.pidOf)(id),
+    _ => 0,
+  };
 
   static int _win32WindowPid(int hwnd) {
     if (!Platform.isWindows) return 0;
@@ -100,8 +138,10 @@ class DesktopCaptureSupport {
       _lookedUp = true;
       try {
         _getWindowThreadProcessId = DynamicLibrary.open('user32.dll')
-            .lookupFunction<Uint32 Function(IntPtr, Pointer<Uint32>),
-                int Function(int, Pointer<Uint32>)>('GetWindowThreadProcessId');
+            .lookupFunction<
+              Uint32 Function(IntPtr, Pointer<Uint32>),
+              int Function(int, Pointer<Uint32>)
+            >('GetWindowThreadProcessId');
       } catch (_) {}
     }
     final fn = _getWindowThreadProcessId;
@@ -166,9 +206,11 @@ class ShareCapture {
       final getDisplayAudio =
           shareAudio && !Platform.isWindows && !Platform.isLinux;
 
+      final capture = DesktopCaptureSupport.captureOptions();
       final stream = await navigator.mediaDevices.getDisplayMedia({
         'video': {
           'deviceId': {'exact': sourceId},
+          'hollowCapture': ?capture,
           'mandatory': {
             'frameRate': fps.toDouble(),
             'width': width,

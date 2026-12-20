@@ -305,7 +305,6 @@
 				33CC10EB2044A3C60003C045 /* Resources */,
 				33CC110E2044A8840003C045 /* Bundle Framework */,
 				3399D490228B24CF009A79C7 /* ShellScript */,
-				F918632E3D5921EFA9919572 /* [CP] Embed Pods Frameworks */,
 				AD405CA9D100B0000000ACE1 /* Bundle screen audio capturer */,
 			);
 			buildRules = (
@@ -539,23 +538,6 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "# Copy the out-of-process screen-share audio binary into the app bundle.\n# Built by scripts/build_screen_audio.sh BEFORE 'flutter build macos'.\nset -e\nSRC=\"$SRCROOT/../packages/flutter_webrtc/test_apps/screen_audio_test/build/screen_audio_test\"\nDEST_DIR=\"$BUILT_PRODUCTS_DIR/$PRODUCT_NAME.app/Contents/Resources\"\nDEST=\"$DEST_DIR/screen_audio_capturer\"\nif [ -f \"$SRC\" ]; then\n  mkdir -p \"$DEST_DIR\"\n  cp \"$SRC\" \"$DEST\"\n  chmod +x \"$DEST\"\n  # Ad-hoc sign so a debug/run build launches it; the release pipeline\n  # (scripts/build_macos_release.sh) re-signs it with Developer ID.\n  codesign --force --sign - \"$DEST\" 2>/dev/null || true\n  echo \"Bundled screen_audio_capturer -> $DEST\"\nelse\n  echo \"warning: screen_audio_test not built; run scripts/build_screen_audio.sh before 'flutter build macos'. Screen-share audio receive will be unavailable.\"\nfi\n";
-		};
-		F918632E3D5921EFA9919572 /* [CP] Embed Pods Frameworks */ = {
-			isa = PBXShellScriptBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputFileListPaths = (
-				"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-frameworks-${CONFIGURATION}-input-files.xcfilelist",
-			);
-			name = "[CP] Embed Pods Frameworks";
-			outputFileListPaths = (
-				"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-frameworks-${CONFIGURATION}-output-files.xcfilelist",
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "\"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-frameworks.sh\"\n";
-			showEnvVarsInLog = 0;
 		};
 /* End PBXShellScriptBuildPhase section */
 
