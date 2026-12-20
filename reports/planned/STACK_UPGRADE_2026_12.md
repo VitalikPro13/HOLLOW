@@ -19,10 +19,12 @@ against the source before the track relies on them.
   CI's analyze step lets exactly that message through.
 - After the merge every release machine moves to Flutter 3.50.3: the PC (Windows + Android), the Linux VM
   (`LINUX_FLUTTER_BIN`) and the M4 Mac mini, which builds and signs every Apple release.
-- Swift Package Manager is already ON (default since Flutter 3.44), but our iOS build falls back to CocoaPods because
-  five plugins have no Package.swift (checked in our own Dec 19 `flutter build ios` log): **flutter_webrtc (our fork),
-  hollow_core (cargokit), irondash_engine_context + super_native_extensions (super_clipboard), proximity_sensor**.
-  CocoaPods trunk is read-only since Dec 2, so pods we depend on get no more updates.
+- Step 3 done on branch m1/spm (Dec 19), merged with step 1 on m1/integ: iOS and macOS take every plugin as a Swift
+  package except the flutter_webrtc fork, the last pod until step 2 lands (then the Podfiles, locks and Pods
+  xcconfig includes go). hollow_core is our own Xcode framework target (a cargokit build phase), super_clipboard's
+  Apple halves are stripped from the vendored super_native_extensions/irondash_engine_context and
+  `packages/hollow_apple_clipboard` serves Apple, proximity_sensor is 1.4.0, and both `Package.resolved` files are
+  committed and enforced (`scripts/apple_spm_resolve.sh`). CocoaPods trunk is read-only since Dec 2.
 
 ## Flutter 3.50 (latest stable 3.50.3, Dart 3.14.3; 3.50.0 on Nov 11)
 Take **3.50.3 or later, never 3.50.0/3.50.1** (gen-l10n, Gradle config and asset packaging bugs fixed in .1/.2).
@@ -83,3 +85,5 @@ Until every one of these has a Package.swift, Flutter keeps falling back to Coco
 3. SPM: hollow_core Package.swift, then proximity_sensor and super_* (or keep them on CocoaPods for one round); the
    build log must list no plugins.
 4. Later, separate: material_ui/cupertino_ui migration (353 files, mechanical).
+5. Later: hollow_core through frb 2.13's native-assets backend (native_toolchain_rust; cargokit is retired upstream),
+   once the iOS NSE can link a framework built in Flutter's assemble phase (today it links at build time).
