@@ -1354,12 +1354,24 @@ pub fn press_vault_card(file_id: String) -> Result<VaultCardPress, String> {
     if cmd_tx.try_send(crate::node::NodeCommand::VaultCardPressed { file_id, reply: Some(reply) }).is_err() {
         return Ok(VaultCardPress::NotVaulted);
     }
-    let press = super::network::get_runtime().block_on(tokio::time::timeout(PRESS_ANSWER_WAIT, answer));
-    Ok(match press {
-        Ok(Ok(crate::node::VaultCardPress::Linked(content_id))) => VaultCardPress::Linked { content_id },
-        Ok(Ok(crate::node::VaultCardPress::Pulling(content_id))) => VaultCardPress::Pulling { content_id },
-        _ => VaultCardPress::NotVaulted,
+    Ok(match wait_press_answer(answer, PRESS_ANSWER_WAIT) {
+        Some(crate::node::VaultCardPress::Linked(content_id)) => VaultCardPress::Linked { content_id },
+        Some(crate::node::VaultCardPress::Pulling(content_id)) => VaultCardPress::Pulling { content_id },
+        Some(crate::node::VaultCardPress::NotVaulted) | None => VaultCardPress::NotVaulted,
     })
+}
+
+/// The node's answer to a press, or None once `wait` passes or the node drops it. Called
+/// from FFI threads outside any runtime: the timer must be built INSIDE `block_on`
+/// (a `timeout` made outside panics with "there is no reactor running").
+fn wait_press_answer(
+    answer: tokio::sync::oneshot::Receiver<crate::node::VaultCardPress>,
+    wait: std::time::Duration,
+) -> Option<crate::node::VaultCardPress> {
+    super::network::get_runtime()
+        .block_on(async move { tokio::time::timeout(wait, answer).await })
+        .ok()
+        .and_then(Result::ok)
 }
 
 /// Get all files attached to a message.
@@ -6884,5 +6896,27 @@ mod boot_gate_tests {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
         assert!(!boot_gates_pending_at(dir.path()));
+    }
+}
+
+#[cfg(test)]
+mod press_wait_tests {
+    use super::*;
+
+    #[test]
+    fn a_press_waiting_outside_the_runtime_times_out_instead_of_panicking() {
+        let (_reply, answer) = tokio::sync::oneshot::channel::<crate::node::VaultCardPress>();
+        let waited = std::thread::spawn(move || wait_press_answer(answer, std::time::Duration::from_millis(50)))
+            .join()
+            .expect("the wait panicked");
+        assert!(waited.is_none());
+    }
+
+    #[test]
+    fn a_press_answer_reaches_the_caller() {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        reply.send(crate::node::VaultCardPress::Pulling("c1".into())).unwrap();
+        let got = std::thread::spawn(move || wait_press_answer(answer, std::time::Duration::from_secs(5))).join().unwrap();
+        assert!(matches!(got, Some(crate::node::VaultCardPress::Pulling(c)) if c == "c1"));
     }
 }
