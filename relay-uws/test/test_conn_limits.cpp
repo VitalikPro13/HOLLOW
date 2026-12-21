@@ -34,7 +34,7 @@ int main() {
     auto d = parse({});
     check("defaults", d.limits.v4.cap == 512 && d.limits.v6.cap == 128 && d.limits.v4.rate_per_min == 120 &&
                           d.limits.v6.rate_per_min == 30 && d.limits.login_per_block == 256 &&
-                          d.limits.login_total == 10'000 && d.limits.breaker_enforce && !d.limits.old_clients_admit &&
+                          d.limits.login_total == 10'000 && d.limits.breaker_enforce && d.limits.client_floor == 15 &&
                           d.notes.empty());
     check("the burst is the open cap", d.limits.v4.burst() == 512 && d.limits.v6.burst() == 128);
     check("the connected budget is a quarter of RAM", d.limits.connected == (8ull << 30) / 4 / conn_limits::SOCKET_BYTES);
@@ -60,16 +60,32 @@ int main() {
     check("a v6 /48 pool's floor takes the v6 rate and burst", v6_floor.first == 60 && v6_floor.second == 128);
     check("a v4 block's floor takes the v4 rate and burst", v4_floor.first == 120 && v4_floor.second == 1000);
     check("the start line names the mode", conn_limits::describe(s.limits).find("shadow") != std::string::npos);
-    printf("apps before 0.14\n");
-    check("refused by default", conn_limits::describe(d.limits).find("apps before 0.14 refused") != std::string::npos);
+    printf("client floor\n");
+    check("apps before 0.15 refused by default",
+          conn_limits::describe(d.limits).find("apps before 0.15 refused") != std::string::npos);
     auto a = parse({{"OLD_CLIENTS", "admit"}});
-    check("admit lets them in, and the start line says so",
-          a.limits.old_clients_admit && a.notes.empty() &&
-              conn_limits::describe(a.limits).find("apps before 0.14 admitted") != std::string::npos);
-    check("refuse is the default written out", !parse({{"OLD_CLIENTS", "refuse"}}).limits.old_clients_admit &&
+    check("OLD_CLIENTS=admit lets every app in, and the start line says so",
+          a.limits.client_floor == 0 && a.notes.empty() &&
+              conn_limits::describe(a.limits).find("apps of every version admitted") != std::string::npos);
+    check("refuse is the default written out", parse({{"OLD_CLIENTS", "refuse"}}).limits.client_floor == 15 &&
                                                    parse({{"OLD_CLIENTS", "refuse"}}).notes.empty());
     auto o = parse({{"OLD_CLIENTS", "yes"}});
-    check("anything else refuses, loudly", !o.limits.old_clients_admit && o.notes.size() == 1);
+    check("anything else refuses, loudly", o.limits.client_floor == 15 && o.notes.size() == 1);
+    auto f = parse({{"CLIENT_FLOOR", "0.16"}});
+    check("CLIENT_FLOOR names the oldest app admitted",
+          f.limits.client_floor == 16 && f.notes.empty() &&
+              conn_limits::describe(f.limits).find("apps before 0.16 refused") != std::string::npos);
+    check("0.14 is the lowest floor, taken as written",
+          parse({{"CLIENT_FLOOR", "0.14"}}).limits.client_floor == 14 && parse({{"CLIENT_FLOOR", "0.14"}}).notes.empty());
+    auto low = parse({{"CLIENT_FLOOR", "0.12"}});
+    check("a floor below 0.14 is held there, loudly", low.limits.client_floor == 14 && low.notes.size() == 1);
+    auto zero = parse({{"CLIENT_FLOOR", "0.0"}});
+    check("0.0 is no way to admit every app", zero.limits.client_floor == 14 && zero.notes.size() == 1);
+    auto junk = parse({{"CLIENT_FLOOR", "15"}});
+    check("a floor that is no version keeps the default, loudly", junk.limits.client_floor == 15 && junk.notes.size() == 1);
+    auto both = parse({{"CLIENT_FLOOR", "0.15"}, {"OLD_CLIENTS", "admit"}});
+    check("CLIENT_FLOOR wins over OLD_CLIENTS=admit, loudly", both.limits.client_floor == 15 && both.notes.size() == 1);
+    check("a newer major version reads", parse({{"CLIENT_FLOOR", "1.2"}}).limits.client_floor == 1002);
     if (failures) {
         printf("%d FAILED\n", failures);
         return 1;

@@ -171,6 +171,26 @@ void main() {
     });
   }
 
+  // e16-a9 review 3: a relay above this build's version asks for an update, not a retry.
+  testWidgets('client_outdated: the shell dialog asks for an update',
+      (tester) async {
+    await tester.pumpWidget(ProviderScope(
+      overrides: hollowTestOverrides(),
+      child: MaterialApp(
+        theme: HollowThemeData.dark(),
+        home: const Scaffold(body: RelayDeniedDialog(kind: kRelayOutdatedKind)),
+      ),
+    ));
+    await tester.pump();
+    expect(find.text(kRelayOutdatedTitle), findsOneWidget);
+    expect(find.textContaining('This relay needs a newer version of Hollow'),
+        findsOneWidget);
+    expect(find.textContaining(kOutdatedStopsText), findsOneWidget);
+    expect(find.text('Check for updates'), findsOneWidget);
+    expect(find.text('Try again'), findsNothing);
+    expect(find.text('Relay settings'), findsOneWidget);
+  });
+
   testWidgets('a refused login waits behind the app lock and shows once it lifts',
       (tester) async {
     late ProviderContainer c;

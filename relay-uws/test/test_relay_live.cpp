@@ -20,6 +20,7 @@
 #include "presence_batch.h"
 #include "presence_view.h"
 #include "join_lock.h"
+#include "kill_order.h"
 #include "json.hpp"
 #include "ring_auth.h"
 #include "roster.h"
@@ -7004,6 +7005,7 @@ static void test_denylist() {
 #include "live_sib_mute.inc"
 #include "live_push_default.inc"
 #include "live_old_clients.inc"
+#include "live_client_floor.inc"
 #include "live_people.inc"
 #include "live_license.inc"
 
@@ -7319,9 +7321,16 @@ int main(int argc, char** argv) {
         if (failures) printf("%d FAILED\n", failures);
         return failures ? 1 : 0;
     }
-    // =refuse: apps before 0.14 against a relay that refuses them (OLD_CLIENTS unset).
+    // =refuse: apps before 0.14 against a relay that refuses them (CLIENT_FLOOR=0.14).
     if (only && std::string(only) == "refuse") {
         test_old_clients_refused();
+        SSL_CTX_free(g_ctx);
+        if (failures) printf("%d FAILED\n", failures);
+        return failures ? 1 : 0;
+    }
+    // =floor: apps naming their version against the default client floor.
+    if (only && std::string(only) == "floor") {
+        test_client_floor();
         SSL_CTX_free(g_ctx);
         if (failures) printf("%d FAILED\n", failures);
         return failures ? 1 : 0;

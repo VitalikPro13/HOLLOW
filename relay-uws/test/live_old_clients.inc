@@ -1,6 +1,6 @@
 // Apps before 0.14 (old_clients.h), included by test_relay_live.cpp before main: the refuse
-// variant runs a relay with the default OLD_CLIENTS and the forwarder BRK_FORWARDER_SEED
-// names; every other variant admits old apps, as its cases join the way they did. The
+// variant runs a relay with CLIENT_FLOOR=0.14 (these apps name no version) and the forwarder
+// BRK_FORWARDER_SEED names; every other variant admits old apps, as its cases join the way they did. The
 // restart case (old_clients_restart) runs under fdstore_restart.py, an admitting relay
 // handing its sessions to a refusing one.
 
@@ -58,12 +58,13 @@ static bool heard_of(Peer& viewer, const std::string& room, const std::string& p
 }
 
 static void test_old_clients_refused() {
-    printf("apps before 0.14 are refused (OLD_CLIENTS unset)\n");
+    printf("apps before 0.14 are refused (CLIENT_FLOOR=0.14)\n");
     const std::string room = room_name("old-room");
 
     // A 0.14 app: a session, and joins that say pv:2.
     Ident a_id;
     auto a = login3(a_id, "new", 0);
+    check("floor_014_announced: a relay holding 0.14 tells it so", a->answer.value("client_floor", "") == "0.14");
     auto ma = join(*a, room, {{"pv", 2}});
     check("old_clients_pv2_join_works: a 0.14 app joins with pv:2", a->ok && ma.has_value() && !a->ws.closed());
 
@@ -163,6 +164,9 @@ static void test_old_clients_admitted() {
     const std::string room = room_name("old-admit");
     auto v2 = login_v2_any(Ident());
     check("old_clients_admit_login: a full v2 login passes", v2->ok);
+    check("floor_admit_untold: a relay admitting every app tells no floor", !v2->answer.contains("client_floor"));
+    auto v3 = login3(Ident(), "new", 0);
+    check("nor on a session", v3->ok && !v3->answer.contains("client_floor"));
     auto m = join(*v2, room);
     check("old_clients_admit_join: a join without pv passes", m.has_value() && sync(*v2) && !v2->ws.closed());
 }
