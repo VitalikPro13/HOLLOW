@@ -12,7 +12,6 @@
 // is never an old app's. A session back from a restart resumes only if the presence
 // version it fixed before is 2, which a 0.13 session's never is.
 //
-//
 // Since 0.16 an app names its version in every auth frame (`app`, client_version.h), and the
 // relay's client floor (CLIENT_FLOOR, conn_limits.h) is the oldest it admits: one value
 // decides every refusal here and what `auth_ok` and `resumed` tell apps (`client_floor`), so
@@ -72,6 +71,11 @@ inline bool login_is_old(bool admit, bool full, bool asks_session, std::string_v
                          std::string_view forwarder) {
     return !admit && full && !asks_session && (forwarder.empty() || peer != forwarder);
 }
+
+// Whether such a login (`old`) is refused: not while a phrase-signed destroy order waits for
+// the device, as at the floor (floor_refuses). It is marked either way and closed at its first
+// join without pv:2, so it gains nothing a v3 login of the same key does not have.
+inline bool old_login_refused(bool old, bool proven_kill_waiting) { return old && !proven_kill_waiting; }
 
 struct Join {
     bool fetch = false;

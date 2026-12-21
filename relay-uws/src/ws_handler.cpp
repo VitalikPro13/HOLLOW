@@ -660,13 +660,19 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
         return false;
     }
 
+    // A device its own identity ordered destroyed (kill_list.h's proven slot) is let past
+    // both refusals below: only a login hands it the order (send_kill_signals).
+    const bool proven_kill = state.kill_list.find_proven(peer_id) != nullptr;
+
     // An app before 0.12.1 logs in full without a session (old_clients.h). It is told at
     // the login, where its retries back off; past the login they would start over. Its
-    // device is marked, so the push fetch socket of a 0.12.0 phone is turned away too.
-    if (old_clients::login_is_old(old_clients::admits_every_app(state.limits.client_floor), !guest && !fetch,
-                                  frame->version == 3, peer_id,
-                                  config.forwarder_peer_id)) {
-        state.old_clients.mark(breaker_hash(state, 'o', peer_id), socket_share(state, data));
+    // device is marked, let in or not, so the push fetch socket of a 0.12.0 phone is turned
+    // away too.
+    const bool old_login =
+        old_clients::login_is_old(old_clients::admits_every_app(state.limits.client_floor), !guest && !fetch,
+                                  frame->version == 3, peer_id, config.forwarder_peer_id);
+    if (old_login) state.old_clients.mark(breaker_hash(state, 'o', peer_id), socket_share(state, data));
+    if (old_clients::old_login_refused(old_login, proven_kill)) {
         close_once(ws, 1008, "client_outdated", R"({"type":"auth_failed","error":"client_outdated"})");
         return false;
     }
@@ -674,7 +680,7 @@ static bool handle_auth(SSLWebSocket* ws, PerSocketData* data,
     // An app older than the relay's client floor, a resume included, is told at the login
     // too, before it takes a seat or a session. Its fetch socket names its version itself.
     if (old_clients::floor_refuses(state.limits.client_floor, guest, peer_id, config.forwarder_peer_id, frame->app,
-                                   state.kill_list.find_proven(peer_id) != nullptr)) {
+                                   proven_kill)) {
         close_once(ws, 1008, "client_outdated",
                    old_clients::floor_refusal(state.limits.client_floor, frame->app_named));
         return false;
