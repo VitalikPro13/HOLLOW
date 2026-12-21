@@ -1010,7 +1010,14 @@ Authentication protocol (first message after WebSocket open):
    phone's push fetch socket is refused at its join), then
    `{"type":"auth_failed","error":"client_outdated"}`, close `1008 client_outdated` via
    `close_once`. Refused AT the login so 0.12.0 (which resets its backoff on every successful
-   login) climbs its 1 to 30 s ladder instead of looping.
+   login) climbs its 1 to 30 s ladder instead of looping. (0.16) A device the kill list holds a
+   PROVEN destroy order for is marked but let in (`old_clients::old_login_refused`, the floor's
+   `floor_refuses` below asks the same): kill signals go out only with an accepted login
+   (`send_kill_signals`, ahead of any join refusal, whose close never drops them). Its first
+   join without `pv:2` closes it as any old app's. An opaque deposit buys no login. Known cost: a
+   0.12.0 app that turns its proven order away loops about once a second while the order waits
+   (each accepted login resets its backoff, and its ack is queued behind the join that closes
+   it); only its own phrase holder can cause that, and the per-address connection rate bounds it.
    (0.16) Then the client floor: `old_clients::login_below_floor` on the frame's `app` mark
    (none = 0.14); guests and the configured forwarder pass. Below it: close `1008
    client_outdated` with `auth_failed client_outdated` + `client_floor` for a marked app, or
@@ -1121,7 +1128,8 @@ room. `refuses_old_client`, ahead of `handle_join` in the `join` dispatch:
   is held for it. 0.13 reads the hint as a breaker pause (capped at 24 h, `MAX_BREAKER_WAIT`)
   and tries again about once a day; 0.12.1/0.12.2 read it as a drain (capped at 30 s) and so
   try again about every 30 s for as long as they run; 0.12.0 is refused at the login and
-  climbs its 1 to 30 s backoff. An app restart tries at once and is refused again.
+  climbs its 1 to 30 s backoff (let in only while a proven destroy order waits for it). An app
+  restart tries at once and is refused again.
 - a fetch join without it: closed `1008 client_outdated` only for a marked device, else passes
   (a fetch socket alone shows no version). A 0.15 fetch join says `pv:2` and clears the mark.
   Trap: a phone marked while on 0.13 that auto-updates to 0.14 keeps its mark until its full

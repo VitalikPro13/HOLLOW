@@ -129,6 +129,11 @@ int main() {
     check("with no forwarder configured nobody does", old_clients::login_is_old(false, true, false, fwd, ""));
     check("fetch and guest logins never ask for one", !old_clients::login_is_old(false, false, false, app, fwd));
     check("admitted, nothing is old", !old_clients::login_is_old(true, true, false, app, fwd));
+    check("an old app's login is refused", old_clients::old_login_refused(true, false));
+    check("but let in to hear a phrase-signed destroy order that waits for it",
+          !old_clients::old_login_refused(true, true));
+    check("no other login is refused here",
+          !old_clients::old_login_refused(false, false) && !old_clients::old_login_refused(false, true));
 
     printf("joins\n");
     check("a full join without pv:2 is an old app's", old_clients::join_is_old(false, {false, false, false, server, app}, false));
