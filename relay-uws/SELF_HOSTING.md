@@ -526,7 +526,8 @@ nano .env
 | `SESSION_GRACE_SECS` | Optional, 30 to 600. Empty means 120. See [Dropped connections](#dropped-connections). |
 | `HOLLOW_CONN_RATE_EXEMPT` | Optional, best left empty. See [Connection limits](#connection-limits). |
 | `CONN_LIMIT_IPV4` and the other limits | Optional, best left empty. See [Connection limits](#connection-limits). |
-| `OLD_CLIENTS` | Optional, best left empty. `admit` lets apps older than 0.14 in. See [Apps older than 0.14](#apps-older-than-014). |
+| `CLIENT_FLOOR` | Optional, best left empty. The oldest app version the relay lets in, like `0.16`. Empty means 0.15. See [Old app versions](#old-app-versions). |
+| `OLD_CLIENTS` | Optional, best left empty. `admit` lets apps of every version in. See [Old app versions](#old-app-versions). |
 | `PUBLIC_STATS` | Optional. `off` hides the online count and the traffic figures. See [Public stats](#public-stats). |
 | `HOLLOW_CAKE`, `HOLLOW_CAKE_MBIT` | `on` and the bandwidth of the host's CAKE queue, which the stats page shows. See [Fair share of the upload](#fair-share-of-the-upload). |
 | `HOLLOW_SEND_BUDGET_BYTES` | Optional, best left empty. See [Send budget](#send-budget). |
@@ -1453,7 +1454,8 @@ setting means the default.
 | `LOGIN_WINDOW_TOTAL` | 10,000 | 256 to 1,000,000 | Logins in progress on the whole relay |
 | `CONNECTED_LIMIT` | Set from memory | 1,024 to 4,194,304 | Connections on the whole relay |
 | `BREAKER_MODE` | `enforce` | `enforce` or `shadow` | See [Circuit breaker](#circuit-breaker) |
-| `OLD_CLIENTS` | `refuse` | `refuse` or `admit` | See [Apps older than 0.14](#apps-older-than-014) |
+| `CLIENT_FLOOR` | `0.15` | `0.14` or newer | See [Old app versions](#old-app-versions) |
+| `OLD_CLIENTS` | `refuse` | `refuse` or `admit` | See [Old app versions](#old-app-versions) |
 
 When too many logins are in progress, the relay first closes the ones that have
 not moved for five seconds, from the address with the most of them. A burst of
@@ -1475,25 +1477,37 @@ Every other limit still applies to them. The relay skips local, broadcast and
 multicast addresses on the list, such as 127.0.0.1 or ::1, since no outside
 machine connects from them.
 
-### Apps older than 0.14
+### Old app versions
 
-The relay turns away Hollow apps older than 0.14. They miss changes that 0.14 and newer
-apps rely on, so a relay that let them in would leave their users with conversations that
-half work. An old app gets no connection. An app from 0.13 tries again about once a day,
-and an app from 0.12 about every 30 seconds for as long as it runs, and each try is turned
-away the same way. Its user needs to update the app. Apps from 0.14 on are not affected,
-and neither is the public channel viewer on the website.
+The relay turns away Hollow apps older than 0.15. They miss changes that newer apps rely
+on, so a relay that let them in would leave their users with conversations that half work.
+Since 0.15.1 an app tells the relay its version when it logs in, and the relay tells the app
+the oldest version it lets in. An app that names no version counts as 0.14, because 0.14 and
+0.15.0 look the same to the relay. So by default 0.15.0 is turned away too, and 0.15.1 and
+newer get in.
+
+An app that is turned away gets no connection. Apps from 0.13 to 0.15.0 try again about
+once a day, and an app from 0.12 about every 30 seconds for as long as it runs. Its user
+needs to update the app. The media forwarder is not judged by version, and neither is a
+device that a destroy order signed with its owner's recovery phrase is waiting for: it gets
+in so the order can reach it.
 
 A phone that was turned away while it ran 0.13 and then updated itself to 0.14 may get no
 notifications until its user opens the app once.
 
-If you must let old apps in for a while, set `OLD_CLIENTS=admit` in `.env` (Docker) or in
-`/etc/hollow-relay/relay.env` (systemd) and restart the relay. Remove the line, or set
-`OLD_CLIENTS=refuse`, to turn them away again. An old app that was turned away earlier
-tries again within a day, or as soon as it is restarted. `hollow-relay --check-limits`
-and the host checks say which way the relay is set. The relay also needs the media
-forwarder's id (`FORWARDER_PEER_ID`, see [the media forwarder](#the-media-forwarder))
-to let the forwarder in while it refuses old apps.
+To pick the oldest version yourself, set `CLIENT_FLOOR` in `.env` (Docker) or in
+`/etc/hollow-relay/relay.env` (systemd) and restart the relay. `CLIENT_FLOOR=0.16` turns
+away everything older than 0.16. `CLIENT_FLOOR=0.14` lets 0.14 and 0.15.0 in again. The
+relay can't go lower than 0.14 this way, since it can't tell older apps apart closely
+enough. Apps put files on a storage node only through a relay set to 0.15 or newer, because
+a 0.14 app drops such a message whole.
+
+If you must let apps of every version in for a while, leave `CLIENT_FLOOR` empty and set
+`OLD_CLIENTS=admit`. When both are set, `CLIENT_FLOOR` counts. An app that was turned away
+earlier tries again within a day, or as soon as it is restarted. `hollow-relay
+--check-limits` and the host checks say which apps the relay lets in. The relay also needs
+the media forwarder's id (`FORWARDER_PEER_ID`, see [the media
+forwarder](#the-media-forwarder)) to let the forwarder in while it turns old apps away.
 
 ### Send budget
 
@@ -1574,11 +1588,17 @@ relay sees the file is gone and deletes `reports.json.bak` as well.
 
 Notes for people who already run a relay, newest first.
 
+### 0.16
+
+- The relay turns away Hollow apps older than 0.15.1 as soon as it is updated, 0.15.0
+  included. Update your own apps first. `CLIENT_FLOOR=0.14` lets 0.14 and 0.15.0 in again.
+  See [Old app versions](#old-app-versions).
+
 ### 0.15
 
 - The relay turns away Hollow apps older than 0.14 as soon as it is updated. Apps from
-  0.14 on keep working. `OLD_CLIENTS=admit` lets old apps in. See [Apps older than
-  0.14](#apps-older-than-014).
+  0.14 on keep working. `OLD_CLIENTS=admit` lets old apps in. See [Old app
+  versions](#old-app-versions).
 - On the first start after the update, apps do not pick up the connections they had
   before it. Each one logs in again once, on its own, and calls going on at that moment
   stall briefly, so update at a quiet time.

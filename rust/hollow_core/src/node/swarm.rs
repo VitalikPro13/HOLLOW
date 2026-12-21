@@ -803,6 +803,8 @@ async fn run_event_loop(
     let _store_pool = crate::storage::store_pool::enable(&db_path, &db_passphrase);
     // Refusals counted by an earlier node in this process were judged against its store.
     social::forget_waiting_for_room();
+    // A restart may dial another relay: its floor is unknown until its login says it.
+    super::blob_send::note_relay_floor(&device_peer_id, None);
     // Storage-node partials nobody resumes go at boot and daily (S6). Harness nodes share a
     // process and a files/ folder, so tests run the sweep themselves.
     #[cfg(not(test))]
@@ -4209,6 +4211,7 @@ async fn run_event_loop(
                         turn_book.on_session();
                         super::roster_reach::on_session_down(&device_peer_id, true);
                         super::roster_book::on_session_lost(&device_peer_id);
+                        super::blob_send::note_relay_floor(&device_peer_id, None);
                         pending_nickname_resolve = None;
                         nick_hold.on_disconnected();
                         let _ = event_tx.send(NetworkEvent::RelayDisconnected).await;
@@ -5502,6 +5505,9 @@ async fn run_event_loop(
                     }
                     WsEvent::TopicCatchupDone { room, channel } => {
                         join_hold.ring_ended(&room, &channel);
+                    }
+                    WsEvent::RelayFloor { floor } => {
+                        super::blob_send::note_relay_floor(&device_peer_id, super::blob_send::told_floor(floor));
                     }
                     WsEvent::RelayRosterCheck { answers } => {
                         super::roster_check::set_relay(answers, &local_peer_str);

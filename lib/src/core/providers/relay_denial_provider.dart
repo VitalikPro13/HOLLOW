@@ -81,9 +81,22 @@ const String kForeignRelayTermsTail =
     " is not run by Hollow. Its operator sets its own rules, so these Terms cover only Hollow's official relay, and we can't review or reverse what this relay blocks.";
 
 /// The shell's message for a refused login, by the relay's code.
-String relayLoginDenialText(String kind) => kind == 'network_denied'
-    ? 'This relay does not accept connections from your network.'
-    : 'This relay does not accept this account.';
+String relayLoginDenialText(String kind) => switch (kind) {
+      'network_denied' =>
+        'This relay does not accept connections from your network.',
+      kRelayOutdatedKind => 'This relay needs a newer version of Hollow.',
+      _ => 'This relay does not accept this account.',
+    };
+
+/// The relay's code for a build older than the oldest it lets in.
+const String kRelayOutdatedKind = 'client_outdated';
+
+/// The refused-login dialog's title when the relay needs a newer Hollow.
+const String kRelayOutdatedTitle = 'Update Hollow to connect';
+
+/// What stops while the relay needs a newer Hollow.
+const String kOutdatedStopsText =
+    'Nothing is sent or received through this relay until you update.';
 
 /// Ask the relay again about everything it refused. Never switches relays.
 Future<void> retryRelayDenials() =>

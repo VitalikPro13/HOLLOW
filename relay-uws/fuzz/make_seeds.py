@@ -50,6 +50,9 @@ def auth_frames():
         if case["mode"] != "full":
             frame[case["mode"]] = True
         yield dumps(frame)
+    # The app's version mark (0.15.1+): shaped, misshapen and of the wrong type.
+    for app in [case["text"] for case in load("client_floor_vectors.json")["apps"]] + [16, None]:
+        yield dumps(dict(base, v=3, nonce=NONCE, domain="relay.example.com", session="new", in_h=0, app=app))
 
 
 def binary_frames():

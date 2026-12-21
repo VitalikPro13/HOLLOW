@@ -66,7 +66,7 @@ Gates and tests: `security_write_gates.md` section 101. Traps:
 - v4 only behind `blob_send::sends_allowed(device)` (the relay's stated floor on THIS session); a seal and the file id come from ONE pass (`seal_for_send`).
 - A node-only card (`blob_ref::node_only`) takes bytes only from a node: every new peer-bytes path asks it. Node-only is a RECORDED mark (`files.node_only`, set where a ref landed the card), never "over the limit": a card over the limit that came without a ref stays pullable from its holder. Only an UNASKED header takes the node exemption; an asked holder's answer is held to the send limit (MR-1).
 - Our own post's placement job goes to the placer only after its DM row is written; the placer re-checks `bound_blob` first.
-- The relay floor (`blob_send::note_relay_floor`) is written only by the main node's session: the push fetch logs in as the same device.
+- The relay floor (`blob_send::note_relay_floor`) is written only by the main node's loop, from `WsEvent::RelayFloor` (the relay's `client_floor` at login and resume, e16-a9): the push fetch logs in as the same device. `SessionLost` and the loop's start clear it; never read a floor through `ws_client::relay_domain()` (a node-loop task-local the staging FFI cannot see).
 
 ## Storage node fills (0.16, track S6)
 
