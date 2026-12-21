@@ -81,7 +81,8 @@ fn make_auth_message(nonce: &str) -> String {
         "nonce": nonce,
         "domain": RELAY_DOMAIN,
         "session": "new",
-        "in_h": 0
+        "in_h": 0,
+        "app": "0.16.0"
     })
     .to_string()
 }

@@ -76,7 +76,7 @@ async def connect(ident):
     ts = int(time.time())
     # A full login asks for a session, as every app since 0.12.1 does: a 0.15 relay refuses one without.
     msg = f"hollow-ws-auth3\n{DOMAIN}\n{nonce}\n{ident.peer}\n{ts}\nfull\n\nnew\n0"
-    await ws.send(json.dumps({"type": "auth", "v": 3, "peer_id": ident.peer, "public_key": ident.pub_b64,
+    await ws.send(json.dumps({"type": "auth", "app": "0.16.0", "v": 3, "peer_id": ident.peer, "public_key": ident.pub_b64,
                               "timestamp": ts, "nonce": nonce, "domain": DOMAIN, "signature": ident.sign(msg),
                               "session": "new", "in_h": 0}))
     r = json.loads(await ws.recv())
