@@ -1841,11 +1841,20 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     // this route.
     if (ref.read(selectedServerProvider) != widget.serverId) return;
     if (next.containsKey(widget.channelId)) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_routeDeactivated && Navigator.of(context).canPop()) {
-        Navigator.of(context).pop();
-      }
-    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _closeHidden());
+  }
+
+  /// Leaves the stack wherever this route sits in it: the label that opened the
+  /// channel may be switched off on a page above it, which stays.
+  void _closeHidden() {
+    if (!mounted || _routeDeactivated) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive || route.isFirst) return;
+    if (route.isCurrent) {
+      Navigator.of(context).pop();
+    } else {
+      Navigator.of(context).removeRoute(route);
+    }
   }
 
   /// Whether this channel grants us Permission.readMessages.

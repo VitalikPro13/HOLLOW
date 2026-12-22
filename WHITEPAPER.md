@@ -999,8 +999,8 @@ Hollow implements a **two-layer role system**:
 
 **Labels** (unlimited) come in two kinds, distinguished by a per-label `access` flag:
 
-- **Cosmetic labels**: decorative tags with a name and color, assigned to members for display. They never affect permissions, and any member may add or remove them on themselves.
-- **Access labels**: labels that may be referenced by a channel's access gate (§11.4). Because holding one confers channel access, access labels are never self-assignable: assignment requires the `MANAGE_ROLES` permission, and this is enforced identically at the authoring node and at every ingesting node through one shared predicate, so the two gates cannot diverge. A label-update operation carries its access flag as an optional field where *absent means preserve*: a client predating the flag can recolor or rename a label but can never silently demote an access label back to self-service.
+- **Cosmetic labels**: tags with a name and color that any member may add to or remove from themselves. They grant nothing on their own. A channel's label gate (§11.4) may name one, and the channel is then opt-in: every member can pick the label and join, or drop it and leave.
+- **Access labels**: labels staff hand out, for channels that stay closed until staff let someone in. They are never self-assignable: assignment requires the `MANAGE_ROLES` permission, and this is enforced identically at the authoring node and at every ingesting node through one shared predicate, so the two gates cannot diverge. A label-update operation carries its access flag as an optional field where *absent means preserve*: a client predating the flag can recolor or rename a label but can never silently demote an access label back to self-service.
 
 ### 11.2 Permission Bits
 
@@ -1036,7 +1036,7 @@ Each channel has two independent access control settings, stored as CRDT values:
 - `Everyone`: all server members
 - `ModeratorPlus`: Moderator rank and above
 - `AdminPlus`: Admin rank and above
-- **Label gate**: a set of access-label identifiers; when non-empty it replaces the tier ladder: the channel is visible to holders of *any* listed label, plus Admins and the Owner implicitly. Only a label that still exists counts. A deleted label's identifier stays in the gate until an admin changes it, and it admits nobody, so a gate left with no labels admits Admins and the Owner only. The identifier cannot be assigned again unless a label is created under it anew, and that label brings back none of the old assignments
+- **Label gate**: a set of label identifiers, of either kind (§11.1); when non-empty it replaces the tier ladder: the channel is visible to holders of *any* listed label, plus Admins and the Owner implicitly. Only a label that still exists counts. A deleted label's identifier stays in the gate until an admin changes it, and it admits nobody, so a gate left with no labels admits Admins and the Owner only. The identifier cannot be assigned again unless a label is created under it anew, and that label brings back none of the old assignments
 
 **Posting** (who can post in the channel):
 - `Everyone`: anyone with `SEND_MESSAGES` permission

@@ -804,8 +804,9 @@ class InviteResetFfi {
           startsAtMs == other.startsAtMs;
 }
 
-/// Label info for FFI (Dart-visible). `access` labels gate channels and are
-/// assigned only by MANAGE_ROLES holders (never self-service).
+/// Label info for FFI (Dart-visible). A label of either kind can gate a channel:
+/// `access` ones are assigned only by MANAGE_ROLES holders, the rest by any member
+/// to itself.
 class LabelFfi {
   final String labelId;
   final String name;

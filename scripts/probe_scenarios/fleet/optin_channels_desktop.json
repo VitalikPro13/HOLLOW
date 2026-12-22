@@ -1,0 +1,973 @@
+{
+ "_": [
+  "Opt-in channels (#137) on two computers: a owns, b is a plain member. a puts a cosmetic label on #games",
+  "and an access one on #staff-room; b joins #games from its Profile page, reads its history and a live post,",
+  "leaves it with the channel open, joins again; a turns the access label cosmetic (named and confirmed) and",
+  "clears the gate. A throwaway server, deleted at the end.",
+  "",
+  "run: FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Scenario optin_channels_desktop -Peers a=windows:u,b=windows:v -AllowProduction"
+ ],
+ "peers": [
+  "a",
+  "b"
+ ],
+ "steps": [
+  {
+   "peer": "all",
+   "op": "wait_for",
+   "provider": "connection",
+   "equals": "connected",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "all",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "a",
+   "op": "seed_server",
+   "name": "optin-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "open_server",
+   "name": "optin-${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Server settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Channels",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:New channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > hint:general",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > hint:general",
+   "value": "games"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:games",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:New channel",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > hint:general",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "dialog > hint:general",
+   "value": "staff-room"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:staff-room",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Labels",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:New label",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:VIP, Artist, Night owl",
+   "value": "Games"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Cosmetic",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 300
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "01-new-label"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:More for Games",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:New label",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "a",
+   "op": "enter_text",
+   "target": "hint:VIP, Artist, Night owl",
+   "value": "Crew"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Access",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 300
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Create",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:More for Crew",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Channels",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "contains:games",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ChannelAccessPicker",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Labels…",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Games",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Games",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 400
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:Anyone can pick Games and get in.",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "02-gate"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Apply",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Anyone can join by picking a label",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "03-channel-row"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "contains:games",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "contains:staff-room",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ChannelAccessPicker",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Labels…",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Crew",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Crew",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 400
+  },
+  {
+   "peer": "a",
+   "op": "expect_no_text",
+   "target": "contains:Anyone in the server can pick",
+   "why": "staff hand Crew out"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Apply",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "contains:staff-room",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 600
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Labels",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:opens #games",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "04-labels"
+  },
+  {
+   "peer": "a",
+   "op": "seed_channel",
+   "server": "optin-${RUN}",
+   "channel": "games",
+   "text": "before you joined ${RUN}"
+  },
+  {
+   "peer": "a",
+   "op": "seed_channel",
+   "server": "optin-${RUN}",
+   "channel": "staff-room",
+   "text": "staff only ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "seed_join",
+   "invite": "${INVITE}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "server:optin-${RUN}",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "b",
+   "op": "open_server",
+   "name": "optin-${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 6000
+  },
+  {
+   "peer": "b",
+   "op": "expect_no_text",
+   "target": "channel:games",
+   "why": "not picked yet"
+  },
+  {
+   "peer": "b",
+   "op": "expect_no_text",
+   "target": "channel:staff-room",
+   "why": "staff only"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Server settings",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Opt-in channels",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Opens #games",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "expect_no_text",
+   "target": "contains:staff-room",
+   "why": "an access label names no channel"
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "06-profile-off"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:HollowToggle",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "07-profile-on"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:games",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "games"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:before you joined ${RUN}",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "a",
+   "op": "seed_channel",
+   "server": "optin-${RUN}",
+   "channel": "games",
+   "text": "live one ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:live one ${RUN}",
+   "timeout_ms": 90000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "08-joined"
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "switched off with the channel open: closing the settings lands in #general"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Server settings",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Opt-in channels",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:HollowToggle",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 2500
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "09-profile-off-again"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "channel:games",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "text:live one ${RUN}",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:general",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "10-left"
+  },
+  {
+   "peer": "a",
+   "op": "seed_channel",
+   "server": "optin-${RUN}",
+   "channel": "games",
+   "text": "after you left ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 8000
+  },
+  {
+   "peer": "b",
+   "op": "expect_no_text",
+   "target": "text:after you left ${RUN}",
+   "why": "it left the channel"
+  },
+  {
+   "peer": "b",
+   "op": "log",
+   "message": "on again right away: how long until a new post is read"
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Server settings",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Opt-in channels",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "type:HollowToggle",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "channel:games",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "open_channel",
+   "name": "games"
+  },
+  {
+   "peer": "a",
+   "op": "seed_channel",
+   "server": "optin-${RUN}",
+   "channel": "games",
+   "text": "welcome back ${RUN}"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:welcome back ${RUN}",
+   "timeout_ms": 120000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "11-rejoined"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "the flip that opened a staff channel in silence: it names #staff-room and waits"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:More for Crew",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Edit",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 700
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Cosmetic",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 300
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Save",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:Let anyone into #staff-room",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "05-flip"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Make it cosmetic",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:Cosmetic · opens #staff-room",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "b",
+   "op": "tap",
+   "target": "semantics:Server settings",
+   "index": 0
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "target": "text:Opens #staff-room",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "12-crew-opt-in"
+  },
+  {
+   "peer": "b",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "log",
+   "message": "the last label off the gate: admins and the owner, not everyone"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Channels",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1200
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "contains:games",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "type:ChannelAccessPicker",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "menu > text:Labels…",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "dialog > text:Games",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Games",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 400
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "contains:With no label, only admins and the owner can see it",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "13-cleared"
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "dialog > text:Apply",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "gone": "dialog",
+   "timeout_ms": 30000
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "text:Admin+",
+   "timeout_ms": 20000
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "14-cleared-row"
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "channel:games",
+   "timeout_ms": 60000
+  },
+  {
+   "peer": "b",
+   "op": "wait",
+   "ms": 800
+  },
+  {
+   "peer": "b",
+   "op": "shot",
+   "name": "15-closed-to-b"
+  }
+ ],
+ "cleanup": [
+  {
+   "peer": "a",
+   "op": "key",
+   "value": "escape"
+  },
+  {
+   "peer": "a",
+   "op": "seed_delete_server",
+   "name": "optin-${RUN}",
+   "soft": true
+  },
+  {
+   "peer": "b",
+   "op": "wait_for",
+   "gone": "server:optin-${RUN}",
+   "timeout_ms": 90000,
+   "soft": true
+  }
+ ]
+}

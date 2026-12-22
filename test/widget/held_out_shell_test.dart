@@ -13,6 +13,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/models/strip_item.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -20,6 +21,7 @@ import 'package:hollow/src/core/providers/connection_status_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
 import 'package:hollow/src/core/providers/server_banner_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
+import 'package:hollow/src/core/providers/server_settings_provider.dart';
 import 'package:hollow/src/core/providers/server_strip_layout_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/rust/api/identity.dart';
@@ -217,5 +219,70 @@ void main() {
         if (mode == LayoutMode.dock) await leaveDock(tester);
       });
     }
+  }
+  // Opt-in channels (#137): the switch that closes a channel sits in the
+  // server's settings, over the very channel it closes.
+  for (final mode in [LayoutMode.classic, LayoutMode.dock]) {
+    testWidgets(
+        '${mode.name}: closing the settings leaves a channel closed to us '
+        'meanwhile', (tester) async {
+      _heldOut = false;
+      _restoring = false;
+      await pumpShell(tester, mode);
+      final c =
+          ProviderScope.containerOf(tester.element(find.byType(HollowShell)));
+      void sees(bool see) => c.read(channelListProvider.notifier).setChannels({
+            for (final e in testChannels.entries)
+              e.key: e.key == kChannelId1
+                  ? e.value.copyWith(meCanSee: see)
+                  : e.value,
+          });
+
+      openServerSettings(c.read, kServerId1);
+      await tester.pump();
+      sees(false);
+      await tester.pump();
+      expect(c.read(selectedChannelProvider), kChannelId1,
+          reason: 'nothing moves under the open settings');
+      closeServerSettings(c.read);
+      await tester.pump();
+      await tester.pump();
+      expect(c.read(selectedChannelProvider), kChannelId2);
+      expect(c.read(lastChannelPerServerProvider)[kServerId1], kChannelId2);
+
+      // One still open to us stays.
+      openServerSettings(c.read, kServerId1);
+      await tester.pump();
+      closeServerSettings(c.read);
+      await tester.pump();
+      await tester.pump();
+      expect(c.read(selectedChannelProvider), kChannelId2);
+      if (mode == LayoutMode.dock) await leaveDock(tester);
+    });
+
+    testWidgets(
+        '${mode.name}: a server switch that closes the settings keeps its own '
+        'channel', (tester) async {
+      _heldOut = false;
+      _restoring = false;
+      await pumpShell(tester, mode);
+      final c =
+          ProviderScope.containerOf(tester.element(find.byType(HollowShell)));
+      openServerSettings(c.read, kServerId1);
+      await tester.pump();
+      // Whatever order a switch writes in, nothing looks before it is done.
+      c.read(selectedChannelProvider.notifier).state = 'club-general';
+      c.read(serverSettingsOpenProvider.notifier).state = false;
+      c.read(selectedServerProvider.notifier).state = kServerId2;
+      c.read(channelListProvider.notifier).setChannels(const {
+        'club-lobby': ChannelInfo(channelId: 'club-lobby', name: 'lobby'),
+        'club-general': ChannelInfo(channelId: 'club-general', name: 'general'),
+      });
+      await tester.pump();
+      await tester.pump();
+      expect(c.read(selectedChannelProvider), 'club-general');
+      expect(c.read(lastChannelPerServerProvider)[kServerId1], isNull);
+      if (mode == LayoutMode.dock) await leaveDock(tester);
+    });
   }
 }

@@ -176,7 +176,7 @@ Signature: `fn set_twitch_username(server_id: String, peer_id: String, twitch_us
 
 ## Labels (crdt.rs) -- Command Dispatch
 
-All label mutations send NodeCommands. Labels are cosmetic OR access-bearing roles (issue #32; separate from power roles).
+All label mutations send NodeCommands. Labels are cosmetic (self-picked) or access (staff-given), and either kind can gate a channel (issues #32, #137; separate from power roles).
 
 ### crdt.rs:create_label()
 Signature: `fn create_label(server_id: String, name: String, color: String, access: bool) -> Result<(), String>`. Sends `NodeCommand::CreateLabel`. The label_id is generated server-side.

@@ -91616,3 +91616,310 @@ async fn rwa_a_screen_watch_carries_one_refused_forwarder_and_no_relay_list() {
 
     drop((o, j, relay, global_tmp));
 }
+
+// c-optin
+
+/// A trio with one channel gated by the label `name`: (owner, V, M, server, channel, label).
+/// "optin #1" is posted once the gate stands, before anyone but the owner may read it.
+async fn optin_world(relay: &MockRelay, tags: [(u8, u8); 3], name: &str, access: bool) -> (TestNode, TestNode, TestNode, String, String, String) {
+    let (o, v, m, sid) = fanout_trio(relay, tags).await;
+    let cid = crate::node::new_channel_id(&sid);
+    o.cmd_tx
+        .send(NodeCommand::CreateChannel { server_id: sid.clone(), channel_id: cid.clone(), name: "games".into(), category: None, channel_type: "text".into() })
+        .await
+        .unwrap();
+    o.cmd_tx.send(NodeCommand::CreateLabel { server_id: sid.clone(), name: name.into(), color: "#22c55e".into(), access }).await.unwrap();
+    let mut label = None;
+    let made = wait_until(20, async || {
+        label = o.live_server_state(&sid).await.filter(|s| s.channels.contains_key(&cid)).and_then(|s| s.labels.values().find(|l| l.name == name).map(|l| l.label_id.clone()));
+        label.is_some()
+    })
+    .await;
+    assert!(made, "the owner holds the channel and the label");
+    let label = label.unwrap();
+    o.cmd_tx.send(NodeCommand::SetChannelVisibilityLabels { server_id: sid.clone(), channel_id: cid.clone(), labels: vec![label.clone()] }).await.unwrap();
+    for n in [&o, &v, &m] {
+        assert!(
+            wait_until(20, async || n.live_server_state(&sid).await.is_some_and(|s| s.channels.get(&cid).is_some_and(|c| c.visibility_labels == [label.clone()]))).await,
+            "{} holds the gate",
+            n.device_id,
+        );
+    }
+    let sub = crate::crypto::subgroup_id(&sid, &cid);
+    expect_mls_leaf(&o, &sub, &o.device_id, 20).await;
+    for n in [&v, &m] {
+        assert!(!optin_sees(n, &sid, &cid).await, "nobody has the label yet");
+    }
+    optin_post(&o, &sid, &cid, "optin #1").await;
+    (o, v, m, sid, cid, label)
+}
+
+/// Whether `n`'s own live state lets it see the channel.
+async fn optin_sees(n: &TestNode, sid: &str, cid: &str) -> bool {
+    n.live_server_state(sid).await.is_some_and(|s| s.can_see_channel(&n.master_id, cid))
+}
+
+/// Whether every node of `at` holds (or not) `who`'s assignment of `label`.
+async fn optin_worn(at: &[&TestNode], sid: &str, who: &TestNode, label: &str, worn: bool, secs: u64) -> bool {
+    for n in at {
+        let settled = wait_until(secs, async || {
+            n.live_server_state(sid)
+                .await
+                .is_some_and(|s| s.label_assignments.get(&who.master_id).is_some_and(|l| l.iter().any(|id| id == label)) == worn)
+        })
+        .await;
+        if !settled {
+            return false;
+        }
+    }
+    true
+}
+
+async fn optin_toggle(n: &TestNode, sid: &str, label: &str, on: bool) {
+    let (server_id, label_id, peer_id) = (sid.to_string(), label.to_string(), n.master_id.clone());
+    let cmd = if on { NodeCommand::AssignLabel { server_id, label_id, peer_id } } else { NodeCommand::UnassignLabel { server_id, label_id, peer_id } };
+    n.cmd_tx.send(cmd).await.unwrap();
+}
+
+async fn optin_post(n: &TestNode, sid: &str, cid: &str, text: &str) {
+    let mid = text.replace([' ', '#'], "-");
+    n.cmd_tx
+        .send(NodeCommand::SendChannelMessage { server_id: sid.into(), channel_id: cid.into(), text: text.into(), message_id: mid, reply_to_mid: None, link_preview: None })
+        .await
+        .unwrap();
+}
+
+async fn optin_gets(n: &mut TestNode, text: &str, secs: u64) -> bool {
+    wait_event(n, std::time::Duration::from_secs(secs), |ev| matches!(ev, NetworkEvent::ChannelMessageReceived { text: t, .. } if t == text)).await
+}
+
+/// Asks for the channel's history as opening it does, until `text` is on disk.
+async fn optin_history(n: &TestNode, sid: &str, cid: &str, text: &str, tries: usize) -> bool {
+    for _ in 0..tries {
+        n.cmd_tx.send(NodeCommand::RequestChannelSync { server_id: sid.into(), channel_id: cid.into() }).await.unwrap();
+        sleep_ms(2000).await; // the rows are only on disk, which a poll would starve
+        if n.channel_messages(sid, cid).iter().any(|r| r.text == text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// #137: a cosmetic label on a channel's gate makes the channel opt-in. A member who
+/// picks the label itself sees the channel, takes a leaf of its subgroup, reads new
+/// posts and gets the history; one who drops it loses the leaf and what follows. A
+/// member who never picked it gets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn optin_a_self_picked_cosmetic_label_opens_the_channel_until_it_is_dropped() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut v, mut m, sid, cid, label) = optin_world(&relay, [(61, 62), (63, 64), (65, 66)], "Games", false).await;
+    let sub = crate::crypto::subgroup_id(&sid, &cid);
+    assert!(!optin_gets(&mut v, "optin #1", 3).await, "V reads nothing before it picks the label");
+
+    optin_toggle(&v, &sid, &label, true).await;
+    assert!(optin_worn(&[&o, &v, &m], &sid, &v, &label, true, 20).await, "V's own pick lands on everyone");
+    assert!(optin_sees(&v, &sid, &cid).await, "V sees the channel");
+    assert!(!optin_sees(&m, &sid, &cid).await, "M did not pick it");
+    expect_mls_leaf(&o, &sub, &v.device_id, 30).await;
+    expect_mls_leaf(&v, &sub, &v.device_id, 30).await;
+    drain_events(&mut v);
+    drain_events(&mut m);
+    optin_post(&o, &sid, &cid, "optin #2").await;
+    assert!(optin_gets(&mut v, "optin #2", 10).await, "V reads new posts");
+    assert!(!optin_gets(&mut m, "optin #2", 3).await, "M reads none");
+    assert!(optin_history(&v, &sid, &cid, "optin #1", 8).await, "V gets the post from before its pick");
+    assert!(!optin_history(&m, &sid, &cid, "optin #1", 2).await, "M is served no history");
+
+    optin_toggle(&v, &sid, &label, false).await;
+    assert!(optin_worn(&[&o, &v, &m], &sid, &v, &label, false, 20).await, "V's drop lands on everyone");
+    assert!(!optin_sees(&v, &sid, &cid).await, "V no longer sees the channel");
+    expect_no_mls_leaf(&o, &sub, &v.device_id, 30).await;
+    drain_events(&mut v);
+    optin_post(&o, &sid, &cid, "optin #3").await;
+    assert!(!optin_gets(&mut v, "optin #3", 4).await, "V cannot read what follows");
+    assert!(!optin_history(&v, &sid, &cid, "optin #3", 2).await, "nor is it served");
+    drop((o, v, m, global_tmp));
+}
+
+/// #137: one member picks the label while another is offline; the second picks it with
+/// no connection and joins once it is back, and each learns of the other's pick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn optin_a_label_picked_offline_opens_the_channel_on_the_way_back() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, v, mut m, sid, cid, label) = optin_world(&relay, [(67, 68), (69, 70), (71, 72)], "Games", false).await;
+    let sub = crate::crypto::subgroup_id(&sid, &cid);
+
+    relay.set_online(&m.device_id, false);
+    optin_toggle(&v, &sid, &label, true).await;
+    expect_mls_leaf(&o, &sub, &v.device_id, 30).await;
+    optin_toggle(&m, &sid, &label, true).await;
+    assert!(optin_worn(&[&m], &sid, &m, &label, true, 10).await, "M's pick holds on its own device");
+    sleep_ms(1500).await; // absence: nothing of an offline pick reaches the owner
+    assert!(optin_worn(&[&o], &sid, &m, &label, false, 1).await, "the owner has not heard of it");
+
+    relay.set_online(&m.device_id, true);
+    assert!(optin_worn(&[&o, &v], &sid, &m, &label, true, 60).await, "M's pick lands once it is back");
+    assert!(optin_worn(&[&m], &sid, &v, &label, true, 60).await, "M learns of V's");
+    // M's KeyPackage can overtake its own pick: the owner refuses it, and M mints another
+    // only once its ask timed out (`MLS_BOOTSTRAP_TIMEOUT`, 60 s).
+    expect_mls_leaf(&o, &sub, &m.device_id, 120).await;
+    expect_mls_leaf(&m, &sub, &m.device_id, 30).await;
+    drain_events(&mut m);
+    optin_post(&v, &sid, &cid, "optin #2").await;
+    assert!(optin_gets(&mut m, "optin #2", 15).await, "M reads V's post");
+    assert!(optin_history(&m, &sid, &cid, "optin #1", 8).await, "M gets the history");
+    drop((o, v, m, global_tmp));
+}
+
+/// Turning a gating label from Access to Cosmetic opens its channels to everyone: a
+/// member staff never gave it to picks it and reads a staff channel with its history.
+/// The rule is the node's; the label editor must name the channels before it saves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn optin_an_access_label_made_cosmetic_opens_its_channels_to_any_member() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut v, m, sid, cid, label) = optin_world(&relay, [(73, 74), (75, 76), (77, 78)], "Staff", true).await;
+    optin_toggle(&v, &sid, &label, true).await;
+    assert!(
+        wait_event(&mut v, std::time::Duration::from_secs(5), |ev| matches!(ev, NetworkEvent::Error { message } if message.contains("cannot manage labels"))).await,
+        "an access label is never self-picked",
+    );
+    // The author's own gate, which the fold's would hide if it opened: both refuse alone.
+    let may_pick = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.can_self_toggle_label(&n.master_id, &n.master_id, &label));
+    assert!(!may_pick(&v).await);
+    assert!(!optin_sees(&v, &sid, &cid).await);
+
+    o.cmd_tx
+        .send(NodeCommand::UpdateLabel { server_id: sid.clone(), label_id: label.clone(), name: "Staff".into(), color: "#22c55e".into(), access: false })
+        .await
+        .unwrap();
+    assert!(
+        wait_until(20, async || v.live_server_state(&sid).await.is_some_and(|s| s.labels.get(&label).is_some_and(|l| !l.access))).await,
+        "V hears the label is cosmetic now",
+    );
+    assert!(may_pick(&v).await);
+    optin_toggle(&v, &sid, &label, true).await;
+    assert!(optin_worn(&[&o], &sid, &v, &label, true, 20).await, "the owner takes V's own pick");
+    assert!(optin_sees(&v, &sid, &cid).await, "the staff channel opens to V");
+    expect_mls_leaf(&v, &crate::crypto::subgroup_id(&sid, &cid), &v.device_id, 30).await;
+    assert!(optin_history(&v, &sid, &cid, "optin #1", 8).await, "and its history with it");
+
+    // The other way round: who wears it when it turns Access keeps it and the channel.
+    o.cmd_tx
+        .send(NodeCommand::UpdateLabel { server_id: sid.clone(), label_id: label.clone(), name: "Staff".into(), color: "#22c55e".into(), access: true })
+        .await
+        .unwrap();
+    for n in [&v, &m] {
+        assert!(
+            wait_until(20, async || n.live_server_state(&sid).await.is_some_and(|s| s.labels.get(&label).is_some_and(|l| l.access))).await,
+            "{} hears the label is an access one again",
+            n.device_id,
+        );
+    }
+    assert!(optin_worn(&[&o, &v], &sid, &v, &label, true, 5).await && optin_sees(&v, &sid, &cid).await, "V keeps what it picked");
+    optin_toggle(&m, &sid, &label, true).await;
+    sleep_ms(2000).await; // absence
+    assert!(!optin_sees(&m, &sid, &cid).await, "M can no longer pick it");
+    drop((o, v, m, global_tmp));
+}
+
+/// Taking every label off a gate leaves the channel to admins and the owner, on both
+/// gates, until a role is picked: by the Admin+ tier the app writes, which clears the
+/// labels, and by a bare clear, which leaves the stamp the labels were set with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn optin_a_cleared_gate_stays_with_admins_until_a_role_is_picked() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, v, m, sid, cid, label) = optin_world(&relay, [(79, 80), (81, 82), (83, 84)], "Games", false).await;
+    optin_toggle(&v, &sid, &label, true).await;
+    assert!(optin_worn(&[&o, &v, &m], &sid, &v, &label, true, 20).await);
+    let sets = |vis: bool, labels: Vec<String>| {
+        let (server_id, channel_id) = (sid.clone(), cid.clone());
+        if vis { NodeCommand::SetChannelVisibilityLabels { server_id, channel_id, labels } } else { NodeCommand::SetChannelPostingLabels { server_id, channel_id, labels } }
+    };
+    let posts = async |n: &TestNode| n.live_server_state(&sid).await.is_some_and(|s| s.can_post_in_channel(&n.master_id, &cid));
+    assert!(posts(&v).await, "anyone may post before the posting gate");
+    let tier = |vis: bool, tier: &str| {
+        let (server_id, channel_id, tier) = (sid.clone(), cid.clone(), tier.to_string());
+        if vis { NodeCommand::SetChannelVisibility { server_id, channel_id, visibility: tier } } else { NodeCommand::SetChannelPosting { server_id, channel_id, posting: tier } }
+    };
+    for (how, clears) in [("the app's tier", [tier(true, "admin"), tier(false, "admin")]), ("a bare clear", [sets(true, vec![]), sets(false, vec![])])] {
+        for vis in [true, false] {
+            o.cmd_tx.send(sets(vis, vec![label.clone()])).await.unwrap();
+        }
+        assert!(wait_until(20, async || optin_sees(&v, &sid, &cid).await && posts(&v).await && !posts(&m).await).await, "{how}: both gates ask for the label");
+        for clear in clears {
+            o.cmd_tx.send(clear).await.unwrap();
+        }
+        for n in [&v, &m] {
+            assert!(
+                wait_until(20, async || n.live_server_state(&sid).await.is_some_and(|s| s.channels.get(&cid).is_some_and(|c| c.visibility_labels.is_empty() && c.posting_labels.is_empty()))).await,
+                "{how}: {} holds the cleared gates",
+                n.device_id,
+            );
+            assert!(!optin_sees(n, &sid, &cid).await && !posts(n).await, "{how}: a cleared gate is admins and the owner only");
+        }
+    }
+    for vis in [true, false] {
+        o.cmd_tx.send(tier(vis, "everyone")).await.unwrap();
+    }
+    assert!(wait_until(20, async || optin_sees(&m, &sid, &cid).await && posts(&m).await).await, "Everyone opens it again");
+    drop((o, v, m, global_tmp));
+}
+
+/// What a member flipping its own label costs the server, printed: ops kept, epochs of
+/// the channel's subgroup. A burst settles on the last flip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other test
+async fn optin_a_burst_of_flips_settles_on_the_last_one() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, v, m, sid, cid, label) = optin_world(&relay, [(85, 86), (87, 88), (89, 90)], "Games", false).await;
+    let sub = crate::crypto::subgroup_id(&sid, &cid);
+    let cost = async || {
+        let log = o.live_server_state(&sid).await.map_or(0, |s| s.op_log.len());
+        let bytes: usize = o.live_server_state(&sid).await.map_or(0, |s| s.op_log.iter().map(|op| serde_json::to_string(op).map_or(0, |j| j.len())).sum());
+        let sent = [&o, &v].iter().flat_map(|n| relay.recorded_frames(&n.device_id)).fold((0, 0), |(n, b), f| (n + 1, b + f.len()));
+        (log, bytes, o.mls_epoch(&sub).await.unwrap_or(0), sent.0, sent.1)
+    };
+    relay.set_recording(&o.device_id, true);
+    relay.set_recording(&v.device_id, true);
+    for (what, flips, gap_ms) in [("burst", 101u64, 0u64), ("one a second", 21, 1000), ("one in five seconds", 9, 5000)] {
+        let before = cost().await;
+        let start = tokio::time::Instant::now();
+        for i in 0..flips {
+            optin_toggle(&v, &sid, &label, i % 2 == 0).await;
+            if gap_ms > 0 {
+                sleep_ms(gap_ms).await; // the pace under test
+            }
+        }
+        assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, true, 60).await, "{what}: every node settles on the last flip");
+        expect_mls_leaf(&v, &sub, &v.device_id, 60).await;
+        assert!(md_mls2_level(&o, &v, &sub, 30).await, "{what}: the owner and V hold one copy of the subgroup");
+        let after = cost().await;
+        println!(
+            "[c-optin] {what}: {flips} flips in {:?}: +{} ops, +{} log bytes, +{} epochs, +{} frames and +{} bytes from O and V",
+            start.elapsed(), after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3, after.4 - before.4,
+        );
+        optin_toggle(&v, &sid, &label, false).await;
+        assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, false, 60).await);
+        expect_no_mls_leaf(&o, &sub, &v.device_id, 60).await;
+    }
+    drop((o, v, m, global_tmp));
+}

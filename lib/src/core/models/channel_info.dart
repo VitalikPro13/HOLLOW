@@ -17,7 +17,8 @@ class ChannelInfo {
   final bool mediaOnly;
 
   /// Label gate for visibility (label ids; non-empty = only holders of any
-  /// listed access label, plus Admin+/Owner, see the channel).
+  /// listed label, plus Admin+/Owner, see the channel). A cosmetic label among
+  /// them makes the channel opt-in, since members pick those themselves.
   final List<String> visibilityLabels;
 
   /// Label gate for posting; same semantics as [visibilityLabels].

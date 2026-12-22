@@ -252,10 +252,20 @@ class _ForeignLoaderState extends ConsumerState<_ForeignLoader> {
   @override
   void initState() {
     super.initState();
+    _load();
+  }
+
+  void _load() {
     ref.read(channelListProvider.notifier).loadForServer(widget.serverId);
     ref.read(channelLayoutProvider.notifier).loadForServer(widget.serverId);
   }
 
   @override
-  Widget build(BuildContext context) => widget.child;
+  Widget build(BuildContext context) {
+    // The event provider reloads the selected server's list only, never this
+    // copy. Every change to a server puts a new entry in the server list.
+    ref.listen(serverListProvider.select((s) => s[widget.serverId]),
+        (_, _) => _load());
+    return widget.child;
+  }
 }

@@ -173,7 +173,7 @@
 | 98 | Kick members | `members_tab.dart` | Done | Settings button | Confirmation dialog, permission-gated |
 | 99 | Ban/unban members | `members_tab.dart` | Done | Settings section | Collapsible banned section with unban |
 | 100 | Create/edit roles | `roles_tab.dart` | Done | Settings tab | MobileRolesRoute: 3 role cards, 6 permission toggles each |
-| 101 | Labels (cosmetic) | `labels_tab.dart` | Done | Settings tab | MobileLabelsRoute: self-assign + manage (create, delete, assign members) |
+| 101 | Labels (cosmetic, access) and opt-in channels | `labels_page.dart`, `profile_page.dart` | Done | Server settings: Labels, Profile | Same pages at touch density: manage under Labels, pick your own and join opt-in channels under Profile |
 | 102 | Server nickname | `overview_tab.dart` | Done | Text input, max 32 chars | Already in MobileServerSettingsRoute |
 
 ## 13. Invitations & Twitch

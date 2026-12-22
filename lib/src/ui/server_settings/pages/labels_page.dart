@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/friendly_error.dart';
+import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
@@ -29,7 +30,12 @@ import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
-/// The server's labels, for staff to make and hand out. Wearing a label is on
+/// How many members have the label.
+int _holders(String labelId, List<crdt_api.MemberFfi> members) => members
+    .where((m) => m.labels.any((l) => l.labelId == labelId))
+    .length;
+
+/// The server's labels, for staff to make and hand out. Picking your own is on
 /// the You group's Profile page.
 class LabelsPage extends ConsumerWidget {
   final String serverId;
@@ -38,21 +44,17 @@ class LabelsPage extends ConsumerWidget {
   /// "Access · opens #patreon-lounge · 3 members".
   String _subtitle(crdt_api.LabelFfi label, Map<String, ChannelInfo> channels,
       List<crdt_api.MemberFfi> members) {
-    final count = members
-        .where((m) => m.labels.any((l) => l.labelId == label.labelId))
-        .length;
-    final people = '$count ${count == 1 ? 'member' : 'members'}';
-    if (!label.access) return 'Cosmetic · $people';
-    final opens = [
-      for (final ch in channels.values)
-        if (ch.visibilityLabels.contains(label.labelId)) '#${ch.name}',
-    ];
-    final where = switch (opens.length) {
-      0 => 'no channels yet',
-      1 => 'opens ${opens.first}',
-      _ => 'opens ${opens.length} channels',
-    };
-    return 'Access · $where · $people';
+    final count = _holders(label.labelId, members);
+    String some(List<ChannelInfo> list) =>
+        list.length == 1 ? '#${list.single.name}' : '${list.length} channels';
+    final opens = LabelChannels.of(label.labelId, channels.values);
+    return [
+      label.access ? 'Access' : 'Cosmetic',
+      if (opens.see.isNotEmpty) 'opens ${some(opens.see)}',
+      if (opens.post.isNotEmpty) 'posting in ${some(opens.post)}',
+      if (label.access && opens.isEmpty) 'no channels yet',
+      '$count ${count == 1 ? 'member' : 'members'}',
+    ].join(' · ');
   }
 
   @override
@@ -75,8 +77,8 @@ class LabelsPage extends ConsumerWidget {
 
     return SettingsPage(
       title: 'Labels',
-      intro: 'An access label opens restricted channels, and only staff hand '
-          'it out. Anyone can wear the others.',
+      intro: 'A label can open channels. Staff hand out access labels, and '
+          'anyone can pick a cosmetic one.',
       children: [
         SettingsSection(
           title: 'Labels',
@@ -165,7 +167,7 @@ class LabelsPage extends ConsumerWidget {
             style: HollowTypography.bodySmall
                 .copyWith(color: hollow.textSecondary),
             children: [
-              const TextSpan(text: 'Wearing labels yourself lives in '),
+              const TextSpan(text: 'Pick your own labels in '),
               WidgetSpan(
                 alignment: PlaceholderAlignment.baseline,
                 baseline: TextBaseline.alphabetic,
@@ -186,10 +188,18 @@ class LabelsPage extends ConsumerWidget {
   Future<void> _delete(
       BuildContext context, WidgetRef ref, crdt_api.LabelFfi label) async {
     final writes = ref.read(labelWritesProvider(serverId).notifier);
+    final opens =
+        LabelChannels.of(label.labelId, ref.read(channelListProvider).values);
+    final loses = [
+      if (opens.see.isNotEmpty) 'their way into ${nameChannels(opens.see)}',
+      if (opens.post.isNotEmpty)
+        'the right to post in ${nameChannels(opens.post)}',
+    ].join(' and ');
+    final channels = loses.isEmpty ? '' : ', and with it $loses';
     final ok = await showHollowConfirm(
       context: context,
       title: 'Delete ${label.name}?',
-      message: "Everyone wearing it loses it. This can't be undone.",
+      message: "Everyone who has it loses it$channels. This can't be undone.",
       confirmLabel: 'Delete label',
       destructive: true,
       onConfirm: () =>
@@ -252,6 +262,10 @@ class LabelWritesNotifier extends AutoDisposeFamilyNotifier<LabelWrites, String>
         ],
       );
 
+  /// Forgets our edit of a label the store shows otherwise.
+  void forget(String labelId) => state = LabelWrites(
+      byId: {...state.byId}..remove(labelId), created: state.created);
+
   /// Forgets every write [stored] already shows.
   void prune(List<crdt_api.LabelFfi> stored) {
     final byId = {
@@ -297,8 +311,8 @@ const _presetColorNames = [
   'Red', 'Orange', 'Yellow', 'Green', 'Cyan', 'Blue', 'Violet', 'Pink', 'Grey',
 ];
 
-/// Makes a label, or edits [existing]. Access labels gate channels and only
-/// staff can hand them out.
+/// Makes a label, or edits [existing]. Either kind can gate channels: staff hand
+/// out an access label, anyone picks a cosmetic one.
 void showLabelEditDialog(BuildContext context,
     {required String serverId, crdt_api.LabelFfi? existing}) {
   showHollowDialog(
@@ -322,7 +336,12 @@ class _LabelEditDialogState extends ConsumerState<_LabelEditDialog>
   late Color _color = widget.existing != null
       ? parseLabelColor(widget.existing!.color)
       : kLabelPresetColors.first;
-  late bool _access = widget.existing?.access ?? false;
+
+  /// The kind this dialog shows the label as having, and the one the person
+  /// picked here: a kind nobody touched is never written over a newer one.
+  late bool _kind = widget.existing?.access ?? false;
+  bool? _pickedKind;
+  bool get _access => _pickedKind ?? _kind;
 
   @override
   void dispose() {
@@ -337,6 +356,15 @@ class _LabelEditDialogState extends ConsumerState<_LabelEditDialog>
         '#${_color.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}';
     final writes = ref.read(labelWritesProvider(widget.serverId).notifier);
     final existing = widget.existing;
+    if (existing != null) {
+      if (!await _asShown(existing.labelId)) return;
+      if (_kind &&
+          !_access &&
+          !await _confirmOpening(existing.labelId, name)) {
+        return;
+      }
+      if (!mounted) return;
+    }
     final saved = await runDialogAction(() async {
       if (!FoldText.nameFits(name)) {
         throw FriendlyException(foldTooLong('That name'));
@@ -367,9 +395,116 @@ class _LabelEditDialogState extends ConsumerState<_LabelEditDialog>
     if (mounted) Navigator.of(context).pop();
   }
 
+  /// Whether the label still is what this dialog shows. Other staff may have
+  /// deleted it or changed its kind since it opened: then nothing saves, and the
+  /// dialog says so and shows the new kind.
+  Future<bool> _asShown(String labelId) async {
+    var kind = _kind;
+    final read = await runDialogAction(() async {
+      final live =
+          (await ref.refresh(serverLabelsProvider(widget.serverId).future))
+              .where((l) => l.labelId == labelId)
+              .firstOrNull;
+      if (live == null) throw const FriendlyException('This label was deleted.');
+      kind = live.access;
+    }, fallback: "Couldn't check the label. Try again.");
+    if (!read || !mounted) return false;
+    final same = kind == _kind;
+    setState(() {
+      actionRunning = false;
+      _kind = kind;
+      if (!same) {
+        actionError = 'This is ${kind ? 'an access' : 'a cosmetic'} label now. '
+            'Check the kind and save again.';
+      }
+    });
+    if (!same) {
+      ref.read(labelWritesProvider(widget.serverId).notifier).forget(labelId);
+    }
+    return same;
+  }
+
+  /// Turning a label cosmetic opens its channels, history included, to anyone
+  /// who picks it, so the person says yes to the channels by name. False also
+  /// when they cannot be read: nothing opens unnamed.
+  Future<bool> _confirmOpening(String labelId, String name) async {
+    var opens = const LabelChannels();
+    final read = await runDialogAction(
+      () async => opens = LabelChannels.of(
+          labelId,
+          (await ref.refresh(serverChannelsProvider(widget.serverId).future))
+              .values),
+      fallback: "Couldn't check which channels it opens. Try again.",
+    );
+    if (!read || !mounted) return false;
+    setState(() => actionRunning = false);
+    if (opens.isEmpty) return true;
+    final see = nameChannels(opens.see);
+    final post = nameChannels(opens.post);
+    // The title keeps to a line or two; the message is where a long list is read.
+    const most = 20;
+    return showHollowConfirm(
+      context: context,
+      title: see.isEmpty
+          ? 'Let anyone who can see $post post there?'
+          : 'Let anyone into $see?',
+      message: 'Once $name is cosmetic, anyone in the server can pick it on '
+          'their Profile page and ${[
+        if (see.isNotEmpty)
+          'get into ${nameChannels(opens.see, most: most)}, older messages '
+              'included',
+        if (post.isNotEmpty)
+          'post in ${nameChannels(opens.post, most: most)} if they can see '
+              '${opens.post.length == 1 ? 'it' : 'them'}',
+      ].join(', and ')}.',
+      confirmLabel: 'Make it cosmetic',
+    );
+  }
+
+  /// What the chosen kind means for this label, naming the channels it opens.
+  String _kindText(LabelChannels opens, int holders) {
+    final where = opens.isEmpty
+        ? null
+        : 'it ${[
+            if (opens.see.isNotEmpty) 'opens ${nameChannels(opens.see)}',
+            if (opens.post.isNotEmpty)
+              'lets people post in ${nameChannels(opens.post)}',
+          ].join(' and ')}';
+    if (!_access) {
+      return where == null
+          ? 'Anyone can pick it on their Profile page. Put it on a channel and '
+              'anyone can join that channel.'
+          : 'Anyone can pick it on their Profile page, and $where.';
+    }
+    final kept = widget.existing != null && !_kind && holders > 0
+        ? holders == 1
+            ? ' The 1 member who has it now keeps it.'
+            : ' The $holders members who have it now keep it.'
+        : '';
+    return where == null
+        ? 'Only staff hand it out. Use it for channels not everyone should '
+            'get into.$kept'
+        : 'Only staff hand it out, and $where.$kept';
+  }
+
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
+    final id = widget.existing?.labelId;
+    // By server id: a dialog sits outside the settings page's own scope, where
+    // `channelListProvider` is the selected server's.
+    final opens = id == null
+        ? const LabelChannels()
+        : LabelChannels.of(
+            id,
+            ref.watch(serverChannelsProvider(widget.serverId)).valueOrNull?.values ??
+                const []);
+    final holders = id == null
+        ? 0
+        : _holders(
+            id,
+            ref.watch(serverMembersProvider(widget.serverId)).valueOrNull ??
+                const []);
     return HollowDialog(
       title: widget.existing == null ? 'New label' : 'Edit label',
       width: 420,
@@ -441,16 +576,14 @@ class _LabelEditDialogState extends ConsumerState<_LabelEditDialog>
                     icon: icon,
                     label: text,
                     selected: _access == access,
-                    onTap: () => setState(() => _access = access),
+                    onTap: () => setState(() => _pickedKind = access),
                   ),
                 ),
             ],
           ),
           const SizedBox(height: HollowSpacing.sm),
           Text(
-            _access
-                ? 'It can open restricted channels, and only staff hand it out.'
-                : "Anyone here can wear it on their profile. It doesn't open any channels.",
+            _kindText(opens, holders),
             style:
                 HollowTypography.bodySmall.copyWith(color: hollow.textSecondary),
           ),
