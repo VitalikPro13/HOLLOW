@@ -75,7 +75,7 @@ class WallpaperBackdrop extends ConsumerWidget {
                   ? ColoredBox(
                       key: dimKey,
                       color: hollow.opaqueBackground.withValues(
-                          alpha: HollowTheme.wallpaperDim(bg.panelOpacity)),
+                          alpha: hollow.wallpaperDim(bg.panelOpacity)),
                     )
                   : const SizedBox.shrink(),
             ),

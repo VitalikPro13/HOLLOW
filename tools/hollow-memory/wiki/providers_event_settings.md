@@ -442,12 +442,42 @@ The event provider triggers cascading invalidations for several key providers:
 
 ---
 
-## Theme Provider
+## Themes: the one in use, Dark and Light, custom ones (#156)
 
-File: `lib/src/core/providers/theme_provider.dart`
-Provider: `themeModeProvider` -- `StateProvider<ThemeMode>`, default `ThemeMode.dark`
+- `themeInUseProvider` (`custom_themes_provider.dart`) -> `ThemeInUse` (key, `dark`, `data`, `hollow`,
+  `isFixed`) is THE theme on screen; `app.dart` draws `data`. Anything outside a widget that wants the
+  app's accent or brightness reads it, `accentHueInUseProvider` (null for a grey accent) or
+  `mediaThemeProvider` (Dark's surfaces with the accent in use, a custom theme's lifted to 3:1 on them:
+  the crop screen, the stream overlay).
+  Never `themeModeProvider` or `accentHueProvider`: those two describe Dark and Light only.
+- `themeModeProvider` (`theme_provider.dart`, setting `theme_mode`) is Dark or Light. Under a custom
+  theme it holds the side that theme is on, saved with it, so an older build opening the same data and
+  this one once the theme is gone both land on a sane theme.
+- `customThemesProvider` holds the person's own themes (`custom_themes`, a JSON list of
+  `{id, name, c: RRGGBB-RRGGBB-RRGGBB-RRGGBB}`) and the key in use (`active_theme`: '' = Dark or Light,
+  `b:<key>` a built-in, `u:<id>` their own). Local to the device, at most `kMaxSavedThemes` (24). A
+  damaged entry is skipped alone, and one this build cannot read (a newer Hollow's) is written back
+  untouched; a list that could not be read is never written over; a failed save puts the old theme back
+  on screen and in the store and throws (the tiles toast it). Writes go list, key, mode: a save cut
+  short by a crash then never opens on the other of Dark and Light. All three load in `HollowShell._bootstrap`.
+- `AccentHueNotifier.show` moves the hue on screen while the bar is dragged; only `setHue` (the drag's
+  end) writes.
 
-Simple state provider. Controls whether the app uses dark or light mode. No persistence yet (TODO comment: persist in Phase 3 via SQLCipher). The actual theme data comes from `HollowTheme.dark()` / `HollowTheme.light()` plus hue variants.
+### From four picks to a theme (`lib/src/theme/custom_theme.dart`)
+
+`deriveTheme(ThemePicks)` is the ONLY way colours become a custom theme: background, panels, text,
+accent in; a full `HollowTheme` plus notes ("Darkened so text stays readable") out. It moves lightness
+in OKLab (`oklab.dart`) and keeps hue. A background under luminance 0.22 makes a dark theme; all five
+surfaces then sit on one side of mid grey, body text clears 7:1, the other text tiers, `accentText`
+(on accent-muted fills too), error, success and warning 4.5:1, ink on the accent and its hover 4.5:1,
+the focus ring and series colours 3:1. `test/custom_theme_test.dart` holds this over thousands of
+seeded picks and pins the eight built-ins to the approved mock-up; `test/theme_pin_test.dart` pins
+every colour of Dark and Light to the bit (`HOLLOW_THEME_PIN=write` rewrites it on purpose). Traps the
+tests found: stepping an already rounded colour by 0.01 never leaves black, and
+`Contrast.ensureContrast` picked white for a grey between 0.18 and 0.5, where only black reads.
+
+A theme shared as text (`lib/src/core/theme_code.dart`) is one line, `Name HT1-RRGGBB-RRGGBB-RRGGBB-RRGGBB`.
+It comes from another person: wiki `security_write_gates` "Text a person pastes".
 
 ---
 

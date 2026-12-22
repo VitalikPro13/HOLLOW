@@ -10,9 +10,11 @@ final _mediaThemes = <int, HollowTheme>{};
 /// Colours for anything drawn over live video. A scrim over a picture is dark
 /// in both app themes, so names and warnings there are measured against the
 /// dark ladder: a light theme's dark name colours vanish on it.
-HollowTheme callMediaTheme(HollowTheme hollow) =>
-    _mediaThemes[hollow.accent.toARGB32()] ??= HollowTheme.dark()
-        .copyWithAccent(hollow.accent, hollow.accentHover, hollow.accentMuted);
+HollowTheme callMediaTheme(HollowTheme hollow) {
+  // One entry per accent, and a colour drag is an accent per frame.
+  if (_mediaThemes.length >= 32) _mediaThemes.clear();
+  return _mediaThemes[hollow.accent.toARGB32()] ??= hollow.overMedia;
+}
 
 /// A person's name paint in a call. [field] is their shown name colour
 /// (`shownNameColorProvider`). Yours is the accent unless you chose a colour.

@@ -235,7 +235,9 @@ The smiley inside the composer (`_openExpressions`) opens the shared `Expression
 
 - Like the desktop popover: an emoji goes into the text, closes the sheet and raises the keyboard; a GIF or sticker sends (issue #36) and closes; sharing a pack closes first. Closed with no pick, the keyboard returns only if it was up before.
 - The sheet pads by the keyboard inset, so the panel's own search keeps its results above the keyboard.
-- The route's `Scaffold` keeps `resizeToAvoidBottomInset: false` + `SafeArea(bottom: false)`; `MobileKeyboardSpacer` makes room for the keyboard.
+- The route's `Scaffold` keeps `resizeToAvoidBottomInset: false`, and `_UnderStatusBar` is its `SafeArea(bottom: false)`
+  with the status-bar strip painted in the header's `surface` (#156: in the canvas's colour it was a band above the
+  header in any theme whose panels differ). Over a wallpaper the strip stays clear. The page and its swipe preview share it; `MobileKeyboardSpacer` makes room for the keyboard.
 - Tests: `test/widget/mobile_chat_route_touch_test.dart` (tall sheet, keyboard away, DM search, bottom strip colour), `test/widget/mobile_keyboard_panel_test.dart` (the spacer).
 
 ---

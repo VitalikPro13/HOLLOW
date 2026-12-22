@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/models/overlay_look.dart';
-import 'package:hollow/src/core/providers/accent_color_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
@@ -376,8 +376,6 @@ class OverlayPublisher {
   late final _snapLane = _Lane(_flushSnapshot);
   late final _liveLane = _Lane(_flushLive);
 
-  final Map<double, HollowTheme> _themes = {};
-
   bool get attached => _subs.isNotEmpty;
 
   /// The last snapshot sent; null while the server is off.
@@ -407,7 +405,7 @@ class OverlayPublisher {
       }),
       _c.listen<OverlayLayout>(overlayLayoutProvider, snap),
       _c.listen(profileProvider, snap),
-      _c.listen<double>(accentHueProvider, snap),
+      _c.listen<HollowTheme>(mediaThemeProvider, snap),
       _c.listen<int>(overlayFieldRevisionProvider, snap),
       _c.listen<String?>(identityProvider.select((s) => s.peerId), snap),
       _c.listen<int>(overlayOpenStreamsProvider, live),
@@ -485,8 +483,7 @@ class OverlayPublisher {
   OverlaySnapshot _buildSnapshot() {
     final me = _c.read(identityProvider).peerId ?? '';
     final profiles = _c.read(profileProvider);
-    final hue = _c.read(accentHueProvider);
-    final theme = _themes[hue] ??= HollowTheme.darkWithHue(hue);
+    final theme = _c.read(mediaThemeProvider);
     final own = _c.read(overlayOwnProvider).valueOrNull;
     return buildOverlaySnapshot(
       me: me,

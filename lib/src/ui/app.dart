@@ -3,16 +3,14 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:hollow/src/core/providers/accent_color_provider.dart';
 import 'package:hollow/src/core/providers/app_lock_provider.dart';
 import 'package:hollow/src/core/providers/annotation_mode_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/display_scale_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
-import 'package:hollow/src/core/providers/theme_provider.dart';
 import 'package:hollow/src/core/providers/window_chrome_provider.dart';
 import 'package:hollow/src/core/services/os_call_service.dart';
 import 'package:hollow/src/core/services/window_fullscreen.dart';
-import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/hollow_scroll_behavior.dart';
 import 'package:hollow/src/ui/components/snapshot_paste.dart';
 import 'package:hollow/src/ui/components/ui_scale.dart';
@@ -32,12 +30,8 @@ class HollowApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final themeMode = ref.watch(themeModeProvider);
-    final hue = ref.watch(accentHueProvider);
-    final isCustomHue = (hue - defaultAccentHue).abs() > 1;
-    final themeData = themeMode == ThemeMode.dark
-        ? HollowThemeData.dark(accentHue: isCustomHue ? hue : null)
-        : HollowThemeData.light(accentHue: isCustomHue ? hue : null);
+    final themeData =
+        ref.watch(themeInUseProvider.select((theme) => theme.data));
     // A wallpaper's see-through theme is applied by `WallpaperBackdrop`, only
     // to the pages the picture sits behind.
 

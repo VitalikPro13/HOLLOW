@@ -131,7 +131,8 @@ picture (#144 review, `wallpaper_shell_test`). With a wallpaper set it paints, b
 1. `Image.memory(bg.imageBytes!)`: full-bleed, `BoxFit.cover`, on black
 2. ONE dim, the opaque canvas colour at `HollowTheme.wallpaperDim(darken)` (Appearance > Darken
    0.4 to 1.0 maps to 0.62 to 0.92, every step changes it; at its lowest primary text clears
-   4.5:1 over a pure white picture, at full the muted tiers do too)
+   4.5:1 over a pure white picture, at full the muted tiers do too; a custom theme whose canvas is
+   nearer mid grey starts and ends denser, worked out by `wallpaperDim` itself)
 3. The scaffold, under a `Theme` whose `HollowTheme` is `overWallpaper(darken)`
 
 See "Theme over a wallpaper" below for why the dim lives here and not in the theme.

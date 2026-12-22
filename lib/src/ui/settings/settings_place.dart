@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/audio_route_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/profile_draft_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/shell_tab.dart';
@@ -158,8 +159,9 @@ class _Rail extends StatelessWidget {
 
 /// What a settings search for `query` finds on a build in `mode`.
 /// [earpiece] = this device has one, so phone-only rows exist (#154).
+/// [fixedTheme] = Dark or Light is in use, so their accent row exists (#156).
 List<SettingsSearchEntry> settingsSearchHits(String query, AgeGateMode mode,
-        {bool earpiece = false}) =>
+        {bool earpiece = false, bool fixedTheme = true}) =>
     [
       for (final c in SettingsCategory.values)
         if (c.label.toLowerCase().contains(query.toLowerCase()))
@@ -168,7 +170,8 @@ List<SettingsSearchEntry> settingsSearchHits(String query, AgeGateMode mode,
         if (e.matches(query) &&
             e.label != e.category.label &&
             (!e.ageGateSetting || mode != AgeGateMode.phoneRemote) &&
-            (!e.phoneOnly || earpiece))
+            (!e.phoneOnly || earpiece) &&
+            (!e.fixedThemeOnly || fixedTheme))
           e,
     ];
 
@@ -182,7 +185,9 @@ class _SearchResults extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final hollow = HollowTheme.of(context);
     final hits = settingsSearchHits(query, ref.watch(ageGateModeProvider),
-        earpiece: ref.watch(hasEarpieceProvider).valueOrNull ?? false);
+        earpiece: ref.watch(hasEarpieceProvider).valueOrNull ?? false,
+        fixedTheme:
+            ref.watch(themeInUseProvider.select((theme) => theme.isFixed)));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

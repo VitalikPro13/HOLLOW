@@ -68,6 +68,7 @@ import 'package:hollow/src/core/providers/channel_on_screen_provider.dart';
 import 'package:hollow/src/core/providers/recording_provider.dart';
 import 'package:hollow/src/core/providers/selected_peer_provider.dart';
 import 'package:hollow/src/core/providers/accent_color_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/background_provider.dart';
 import 'package:hollow/src/core/providers/theme_provider.dart';
 import 'package:hollow/src/core/reduce_motion.dart';
@@ -1507,6 +1508,7 @@ class _HollowShellState extends ConsumerState<HollowShell>
     // wrong theme on a fully local render.
     await ref.read(themeModeProvider.notifier).load();
     await ref.read(accentHueProvider.notifier).load();
+    await ref.read(customThemesProvider.notifier).load();
     // Dock vs Classic shell (#58): read from a provider's build() this races the
     // store open, and Classic never survives a restart.
     await ref.read(layoutModeProvider.notifier).load();

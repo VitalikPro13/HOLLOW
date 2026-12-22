@@ -12,12 +12,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as webrtc_helper;
+import 'package:hollow/src/core/providers/custom_themes_provider.dart'
+    show customThemesProvider;
 import 'package:hollow/src/core/providers/channel_provider.dart'
     show selectedChannelProvider;
 import 'package:hollow/src/core/providers/server_provider.dart'
     show selectedServerProvider;
-import 'package:hollow/src/core/providers/theme_provider.dart'
-    show themeModeProvider;
 import 'package:hollow/src/core/services/attachment_export.dart'
     show exportAttachmentTo;
 import 'package:hollow/src/core/providers/display_scale_provider.dart';
@@ -436,16 +436,18 @@ class ProbeRunner {
         'quit',
       }.contains(op);
 
-  /// Flips light / dark in place, so both themes are shot on the same app
-  /// state: `{"op":"theme","value":"light"}`.
+  /// Puts a theme in use, so several are shot on the same app state:
+  /// `{"op":"theme","value":"light"}`, `dark`, or a built-in's key (`b:plum`).
   Future<String> _theme(Map<String, dynamic> step) async {
     final c = container;
     if (c == null) throw _ProbeFailure('theme needs the provider container');
-    final light = step['value'] == 'light';
-    c.read(themeModeProvider.notifier).state =
-        light ? ThemeMode.light : ThemeMode.dark;
+    final value = step['value'] as String? ?? 'dark';
+    final themes = c.read(customThemesProvider.notifier);
+    await (value.startsWith('b:')
+        ? themes.use(value)
+        : themes.useFixed(value == 'light' ? ThemeMode.light : ThemeMode.dark));
     await settle(frames: step['frames'] as int? ?? 20);
-    return 'theme ${light ? 'light' : 'dark'}';
+    return 'theme $value';
   }
 
   /// Memory census for leak soaks (#176): process RSS plus the Dart heap from

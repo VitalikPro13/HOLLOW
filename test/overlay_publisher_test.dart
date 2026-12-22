@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/overlay_look.dart';
 import 'package:hollow/src/core/providers/call_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/overlay_runtime_provider.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
@@ -16,6 +17,7 @@ import 'package:hollow/src/core/services/overlay_publisher.dart';
 import 'package:hollow/src/rust/api/overlay.dart' hide overlayImageBytes;
 import 'package:hollow/src/rust/frb_generated.dart';
 
+import 'helpers/custom_themes.dart';
 import 'helpers/fake_overlay_api.dart';
 
 const _me = 'meMaster';
@@ -305,6 +307,7 @@ void main() {
       final c = ProviderContainer(overrides: [
         overlayRoomProvider.overrideWith((ref) => ref.watch(roomState)),
         identityProvider.overrideWith(_Identity.new),
+        customThemesProvider.overrideWith(FakeCustomThemes.new),
       ]);
       addTearDown(c.dispose);
       return c;
@@ -359,6 +362,22 @@ void main() {
       c.read(overlayLayoutProvider.notifier).update(OverlayLayout(gap: 39));
       await wait(tester, 200);
       expect(snaps, hasLength(n));
+    });
+
+    testWidgets('your colour on stream follows a change of theme',
+        (tester) async {
+      final c = container(tester);
+      final p = OverlayPublisher(c)..start();
+      addTearDown(p.dispose);
+      c.read(overlayServerRunningProvider.notifier).state = true;
+      await wait(tester, 200);
+      final before = _people(snaps.last.$2).first['colour'];
+      await c.read(customThemesProvider.notifier).use('b:plum');
+      await wait(tester, 200);
+      final after = _people(snaps.last.$2).first['colour'];
+      expect(after, isNot(before));
+      expect(after,
+          overlayHexColour(c.read(mediaThemeProvider).accentText));
     });
 
     testWidgets('a nickname only we see never reaches the stream',
