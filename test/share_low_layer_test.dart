@@ -112,6 +112,17 @@ void main() {
     expect(active(r.video, 'f'), isTrue);
   });
 
+  test('60 fps raises the full layer\'s bitrate and leaves q alone', () async {
+    final r = ingest(answered: true);
+    await r.leg.updateResolutionCap(1280, 720);
+    int? max(String rid) => r.video.parameters.encodings!
+        .firstWhere((e) => e.rid == rid)
+        .maxBitrate;
+    expect(max('f'), 4500 * 1000);
+    expect(max('q'), 800 * 1000,
+        reason: 'libwebrtc fills q first, so a dearer q pauses f sooner');
+  });
+
   test('a single-layer leg is never touched', () async {
     final r = ingest(simulcast: false, answered: true);
     await r.leg.setLowLayerWanted(false);

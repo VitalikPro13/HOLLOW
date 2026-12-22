@@ -39,6 +39,31 @@ void main() {
     });
   });
 
+  group('bitrate cap', () {
+    int cap(int w, int h, int fps) =>
+        ScreenShareService.maxBitrateKbpsFor(w, h, fps);
+
+    test('30 fps and below keep the size tier', () {
+      expect(cap(1920, 1080, 30), 6000);
+      expect(cap(1920, 1080, 15), 6000);
+      expect(cap(1920, 1080, 5), 6000);
+      expect(cap(1280, 720, 30), 3000);
+    });
+
+    test('60 fps gets half as much again, on every size', () {
+      expect(cap(854, 480, 60), 2250);
+      expect(cap(1280, 720, 60), 4500);
+      expect(cap(1920, 1080, 60), 9000);
+      expect(cap(1080, 1920, 60), 9000);
+      expect(cap(2560, 1440, 60), 13500);
+      expect(cap(3840, 2160, 60), 22500);
+    });
+
+    test('a rate above 60 gets no more than 60', () {
+      expect(cap(1920, 1080, 120), 9000);
+    });
+  });
+
   // A phone's capture turns with the phone: its cap box fits the long side
   // whichever way it is held, so a game played sideways is not squeezed into
   // the portrait box (2400x1080 used to leave at 1080x486).

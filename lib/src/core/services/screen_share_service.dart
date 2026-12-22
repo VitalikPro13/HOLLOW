@@ -313,7 +313,8 @@ class ScreenShareService {
           final low = _simulcast && encoding.rid == 'q';
           final tw = low && maxWidth ~/ 2 >= 2 ? maxWidth ~/ 2 : maxWidth;
           final th = low && maxHeight ~/ 2 >= 2 ? maxHeight ~/ 2 : maxHeight;
-          _configureVideoEncoding(encoding, capW, capH, tw, th, fps);
+          _configureVideoEncoding(encoding, capW, capH, tw, th, fps,
+              lowLayer: low);
           if (low) encoding.active = _lowLayerActive;
         }
         final ok = await sender.setParameters(params);
@@ -402,7 +403,8 @@ class ScreenShareService {
       ..numTemporalLayers = null
       ..rid = rid;
     final (capW, capH) = _captureSizeOf(track, maxWidth, maxHeight);
-    _configureVideoEncoding(encoding, capW, capH, maxWidth, maxHeight, fps);
+    _configureVideoEncoding(encoding, capW, capH, maxWidth, maxHeight, fps,
+        lowLayer: rid == 'q');
     return encoding;
   }
 
@@ -422,15 +424,19 @@ class ScreenShareService {
   }
 
   /// Configures one encoding: downscale to the cap, pin the framerate, set
-  /// the bitrate tier for the target size.
+  /// the bitrate tier for the target size and rate.
+  ///
+  /// [lowLayer] keeps the 30 fps tier at any rate: libwebrtc fills a simulcast
+  /// leg's low layer first, so a dearer one pauses the full layer sooner.
   void _configureVideoEncoding(
     RTCRtpEncoding encoding,
     int captureWidth,
     int captureHeight,
     int maxWidth,
     int maxHeight,
-    int fps,
-  ) {
+    int fps, {
+    required bool lowLayer,
+  }) {
     final scale =
         scaleDownFor(captureWidth, captureHeight, maxWidth, maxHeight,
             anyOrientation: _captureRotates);
@@ -442,7 +448,8 @@ class ScreenShareService {
 
     encoding.maxFramerate = fps;
 
-    final maxBitrateKbps = _maxBitrateKbpsFor(maxWidth, maxHeight);
+    final maxBitrateKbps =
+        maxBitrateKbpsFor(maxWidth, maxHeight, lowLayer ? 30 : fps);
     encoding.maxBitrate = maxBitrateKbps * 1000; // bps
     // Floor the allocation too: after congestion the bandwidth estimator
     // ramps back slowly, and with no floor the encoder sits at a starvation
@@ -454,8 +461,15 @@ class ScreenShareService {
   }
 
   /// Bitrate tiers, higher than camera because screen content has sharp
-  /// edges and text that compress poorly.
-  int _maxBitrateKbpsFor(int maxWidth, int maxHeight) {
+  /// edges and text that compress poorly. The tiers are for 30 fps; 60 gets
+  /// half as much again, since neighbouring frames share most of their bits.
+  @visibleForTesting
+  static int maxBitrateKbpsFor(int maxWidth, int maxHeight, int fps) {
+    final base = _maxBitrateKbpsAt30(maxWidth, maxHeight);
+    return base + base * (fps.clamp(30, 60) - 30) ~/ 60;
+  }
+
+  static int _maxBitrateKbpsAt30(int maxWidth, int maxHeight) {
     final pixels = maxWidth * maxHeight;
     if (pixels <= 640 * 360) {
       return 800;
