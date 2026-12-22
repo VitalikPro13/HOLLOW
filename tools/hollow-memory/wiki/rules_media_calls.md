@@ -933,6 +933,8 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   the left layer coming back (2 frames) before the new keyframe cancels it and its gate
   penalty, and a viewer's PLI mid-switch asks every layer (m1-fps).
   Wiki `rust_voice_handler` engine layer selection, `services_voice_webrtc` capping.
+- A phone's share cap fits long side to long side (`scaleDownFor(anyOrientation:)`): the
+  capture turns with the phone; a box applied as given squeezed a sideways phone to 45%.
 - A watched share leg that is connected and fed but shows nothing is BLIND (`ShareBlindLeg`,
   `share_blind_leg.dart`): bytes on the pairs beyond its audio while the video receiver counts no
   packet, or frames that arrive and never decode, as a RATE within one 8 s window (a window short of

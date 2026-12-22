@@ -359,14 +359,34 @@ class ScreenShareService {
   }
 
   /// `scaleResolutionDownBy` that fits a capture inside the cap box.
+  ///
+  /// [anyOrientation] fits long side to long side: a phone's capture turns
+  /// with the phone, and the scale then stays right through a rotation.
   @visibleForTesting
   static double scaleDownFor(
-      int captureWidth, int captureHeight, int maxWidth, int maxHeight) {
+      int captureWidth, int captureHeight, int maxWidth, int maxHeight,
+      {bool anyOrientation = false}) {
+    if (anyOrientation) {
+      final (cl, cs) = captureWidth >= captureHeight
+          ? (captureWidth, captureHeight)
+          : (captureHeight, captureWidth);
+      final (ml, ms) =
+          maxWidth >= maxHeight ? (maxWidth, maxHeight) : (maxHeight, maxWidth);
+      return scaleDownFor(cl, cs, ml, ms);
+    }
     if (captureWidth <= maxWidth && captureHeight <= maxHeight) return 1.0;
     final scaleW = captureWidth / maxWidth;
     final scaleH = captureHeight / maxHeight;
     return scaleW > scaleH ? scaleW : scaleH;
   }
+
+  /// Test seam for [_captureRotates].
+  @visibleForTesting
+  static bool? debugCaptureRotates;
+
+  /// A phone shares its own screen, which turns with the phone.
+  static bool get _captureRotates =>
+      debugCaptureRotates ?? (Platform.isAndroid || Platform.isIOS);
 
   /// Builds the send encoding handed to addTransceiver. Encodings supplied
   /// at transceiver-init time are the path libwebrtc reliably folds into the
@@ -412,7 +432,8 @@ class ScreenShareService {
     int fps,
   ) {
     final scale =
-        scaleDownFor(captureWidth, captureHeight, maxWidth, maxHeight);
+        scaleDownFor(captureWidth, captureHeight, maxWidth, maxHeight,
+            anyOrientation: _captureRotates);
     encoding.scaleResolutionDownBy = scale;
     if (scale != 1.0) {
       _log('[HOLLOW-SCREEN] Set scaleResolutionDownBy=$scale '

@@ -39,6 +39,36 @@ void main() {
     });
   });
 
+  // A phone's capture turns with the phone: its cap box fits the long side
+  // whichever way it is held, so a game played sideways is not squeezed into
+  // the portrait box (2400x1080 used to leave at 1080x486).
+  group('a capture that rotates', () {
+    test('fills the long side held sideways', () {
+      expect(
+          ScreenShareService.scaleDownFor(2400, 1080, 1080, 1920,
+              anyOrientation: true),
+          1.25);
+    });
+
+    test('keeps one scale through a rotation', () {
+      expect(
+          ScreenShareService.scaleDownFor(1080, 2400, 1080, 1920,
+              anyOrientation: true),
+          1.25);
+    });
+
+    test('never scales up', () {
+      expect(
+          ScreenShareService.scaleDownFor(1280, 590, 1080, 1920,
+              anyOrientation: true),
+          1.0);
+    });
+
+    test('a desktop capture keeps the box as given', () {
+      expect(ScreenShareService.scaleDownFor(1080, 1920, 1920, 1080), 1.7777777777777777);
+    });
+  });
+
   group('share send stats line', () {
     StatsReport r(String type, Map<String, dynamic> v) =>
         StatsReport('$type-${v['rid'] ?? ''}', type, 0, v);

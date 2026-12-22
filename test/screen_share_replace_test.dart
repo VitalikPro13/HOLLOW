@@ -50,6 +50,19 @@ void main() {
           reason: '3840x2160 under a 1920x1080 cap');
     });
 
+    test('a phone held sideways sends its long side at the cap', () async {
+      ScreenShareService.debugCaptureRotates = true;
+      addTearDown(() => ScreenShareService.debugCaptureRotates = null);
+      final video = _Sender(_Track('screen-1', 'video', 1080, 2400), true);
+      final leg = ScreenShareService(localPeerId: 'me', iceServers: const {})
+        ..debugAdoptOutgoingPc(_Pc([video]),
+            maxWidth: 1080, maxHeight: 1920, fps: 30);
+      final turned = _Capture([_Track('screen-2', 'video', 2400, 1080)]);
+      expect(await leg.replaceCaptureStream(turned), isTrue);
+      expect(video.parameters.encodings!.single.scaleResolutionDownBy, 1.25,
+          reason: '2400x1080 leaves at 1920x864, not squeezed to 1080x486');
+    });
+
     test('a connected sender refusing the cap asks for a new offer',
         () async {
       final r = built(accepts: false, connected: true);
