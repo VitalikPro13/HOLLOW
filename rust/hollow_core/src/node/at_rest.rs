@@ -397,8 +397,8 @@ pub fn read_range(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
-/// A content file opened once and read anywhere through that one handle, one
-/// chunk in memory at a time: a pass that plans from a file and then streams
+/// A content file opened once and read anywhere through that one handle, at most
+/// [`CHUNKS_HELD`] chunks in memory: a pass that plans from a file and then streams
 /// it reads the same file both times, whatever replaces the path meanwhile.
 pub struct Reader {
     file: File,

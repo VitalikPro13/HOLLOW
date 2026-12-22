@@ -4121,7 +4121,7 @@ pub fn convert_image_format(
     target_format: String,
 ) -> Result<Vec<u8>, String> {
     let p = std::path::Path::new(&source_path);
-    let data = crate::node::at_rest::read_all(p)?;
+    let data = crate::node::image_gate::file_bytes(p)?.ok_or(crate::node::image_gate::SAVE_UNSAFE)?;
     crate::node::media_budget::note_view(p);
     // A peer's bytes: the image gate's verdict, slots and death marks, never a bare decode.
     crate::node::image_gate::save_as(&data, &target_format)

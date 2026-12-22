@@ -1117,6 +1117,77 @@ void main() {
       expect(methods(), ['pick', 'write', 'drop']);
     });
 
+    // A file from a storage node can be gigabytes, a picture too.
+    testWidgets('android: a large WebP is copied a piece at a time as it is',
+        (tester) async {
+      final big = File('${temp.path}/big.webp');
+      big.openSync(mode: FileMode.write)
+        ..truncateSync(40 * 1024 * 1024)
+        ..closeSync();
+      var whole = 0;
+      AtRest.debugRead = (_) async {
+        whole++;
+        return Uint8List(40);
+      };
+      await phone(tester, TargetPlatform.android, () async {
+        await save(
+            tester,
+            FileAttachment(
+              fileId: 'big',
+              fileName: 'scan.png',
+              fileExt: 'webp',
+              mimeType: 'image/webp',
+              sizeBytes: 40 * 1024 * 1024,
+              isImage: true,
+              totalChunks: 0,
+              isComplete: true,
+              diskPath: big.path,
+            ));
+        await until(tester, () => methods().contains('finish'));
+      });
+      expect(whole, 0);
+      expect(api.converted, isEmpty);
+      expect(calls.first.arguments, {'name': 'scan.webp'});
+      expect(written(), api.plain.length);
+    });
+
+    // The media budget may run while the sheet is open, and the bytes are read
+    // only after it (merge review of the storage epic, finding 3).
+    group('the file being saved is held', () {
+      late List<(String, bool)> holds;
+      setUp(() {
+        holds = [];
+        AtRest.debugHold = (path, held) {
+          holds.add((path, held));
+          calls.add(MethodCall(held ? 'hold' : 'let go'));
+        };
+      });
+      tearDown(() => AtRest.debugHold = null);
+
+      for (final (how, answered, fails, steps) in [
+        ('to its last byte', true, null,
+            ['hold', 'pick', 'write', 'write', 'write', 'finish', 'let go']),
+        ('until the sheet is cancelled', false, null,
+            ['hold', 'pick', 'let go']),
+        ('until a write fails', true, 'write',
+            ['hold', 'pick', 'write', 'drop', 'let go']),
+        ('until the sheet fails', true, 'pick', ['hold', 'pick', 'let go']),
+      ]) {
+        testWidgets('android: $how', (tester) async {
+          if (!answered) answer = null;
+          failing = fails;
+          await phone(tester, TargetPlatform.android, () async {
+            await save(tester, pdf);
+            await until(tester, () => methods().contains('let go'));
+            await aWhile(tester);
+          });
+          expect(methods(), steps);
+          expect(holds.toSet(),
+              {('/hollow/files/f1.pdf', true), ('/hollow/files/f1.pdf', false)});
+        });
+      }
+    });
+
     testWidgets('iOS: a lock that rose while the copy was decrypted opens no sheet',
         (tester) async {
       api.exporting = Completer<void>();

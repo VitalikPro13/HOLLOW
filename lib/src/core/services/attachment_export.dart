@@ -173,13 +173,28 @@ Timer Function(Duration after, void Function() callback) debugPreparingTimer =
 /// before. [onPreparing] runs once a conversion has taken [kPreparingAfter].
 ///
 /// Only a stored WebP bound for the Files sheet goes through memory, because
-/// it may have to change format. Anything else, a video above all, is copied a
-/// piece at a time.
+/// it may have to change format. Anything else, a video above all or a WebP
+/// over the send limit, is copied a piece at a time as it is.
 Future<PhoneSave> saveFromPhone(
   ProviderContainer container,
   FileAttachment attachment, {
   void Function()? onPreparing,
 }) async {
+  // The media budget may run while a sheet is open, and Android reads the file
+  // only once the person has chosen a folder.
+  final letGo = AtRest.keep(attachment.diskPath!);
+  try {
+    return await _saveFromPhone(container, attachment, onPreparing);
+  } finally {
+    letGo();
+  }
+}
+
+Future<PhoneSave> _saveFromPhone(
+  ProviderContainer container,
+  FileAttachment attachment,
+  void Function()? onPreparing,
+) async {
   if (await _coveredByLock(container)) return PhoneSave.nothing;
   final video = _photosVideo(attachment);
   var access = _Photos.unknown;
@@ -195,17 +210,19 @@ Future<PhoneSave> saveFromPhone(
     access = tried.access;
   }
   final refusal = access.refusal;
-  if (attachment.isImage && attachment.fileExt.toLowerCase() == 'webp') {
+  final path = attachment.diskPath!;
+  final webp =
+      attachment.isImage && attachment.fileExt.toLowerCase() == 'webp';
+  if (webp && AtRest.fitsRead(path)) {
     final copy = await phoneSaveCopy(attachment);
     return _savePhoneFile(container, copy.name,
         piece: _pieceOf(copy.bytes),
         export: (dest) => File(dest).writeAsBytes(copy.bytes),
         notPhotos: refusal);
   }
-  final path = attachment.diskPath!;
   return _savePhoneFile(
     container,
-    attachment.fileName,
+    webp ? _named(_baseName(attachment.fileName), 'webp') : attachment.fileName,
     piece: (offset) => AtRest.readRange(path, offset, _pieceBytes),
     export: (dest) => AtRest.exportTo(path, dest),
     photosVideo: video == true && access == _Photos.allowed,
