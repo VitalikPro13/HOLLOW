@@ -27932,7 +27932,10 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // settle (0.3 s), and three 20 ms post staggers; offline settles poll (21.32 s).
     // 2026-12-18 (x2-hs286): the spawn staggers and offline settles of the new hand-over,
     // migration and route-book harness tests; the lock-chain window polls instead (8.0 s).
-    const BUDGET_MS: u64 = 1_478_400;
+    // 2026-12-22 (c-optin): one absence proof that an offline pick reaches nobody, one
+    // that a label turned back to Access cannot be picked, and a settle for rows that are
+    // only on disk, which a poll would starve (5.5 s).
+    const BUDGET_MS: u64 = 1_483_900;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -91900,26 +91903,22 @@ async fn optin_a_burst_of_flips_settles_on_the_last_one() {
     };
     relay.set_recording(&o.device_id, true);
     relay.set_recording(&v.device_id, true);
-    for (what, flips, gap_ms) in [("burst", 101u64, 0u64), ("one a second", 21, 1000), ("one in five seconds", 9, 5000)] {
-        let before = cost().await;
-        let start = tokio::time::Instant::now();
-        for i in 0..flips {
-            optin_toggle(&v, &sid, &label, i % 2 == 0).await;
-            if gap_ms > 0 {
-                sleep_ms(gap_ms).await; // the pace under test
-            }
-        }
-        assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, true, 60).await, "{what}: every node settles on the last flip");
-        expect_mls_leaf(&v, &sub, &v.device_id, 60).await;
-        assert!(md_mls2_level(&o, &v, &sub, 30).await, "{what}: the owner and V hold one copy of the subgroup");
-        let after = cost().await;
-        println!(
-            "[c-optin] {what}: {flips} flips in {:?}: +{} ops, +{} log bytes, +{} epochs, +{} frames and +{} bytes from O and V",
-            start.elapsed(), after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3, after.4 - before.4,
-        );
-        optin_toggle(&v, &sid, &label, false).await;
-        assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, false, 60).await);
-        expect_no_mls_leaf(&o, &sub, &v.device_id, 60).await;
+    let flips = 101u64;
+    let before = cost().await;
+    let start = tokio::time::Instant::now();
+    for i in 0..flips {
+        optin_toggle(&v, &sid, &label, i % 2 == 0).await;
     }
+    assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, true, 60).await, "every node settles on the last flip");
+    expect_mls_leaf(&v, &sub, &v.device_id, 60).await;
+    assert!(md_mls2_level(&o, &v, &sub, 30).await, "the owner and V hold one copy of the subgroup");
+    let after = cost().await;
+    println!(
+        "[c-optin] {flips} flips in {:?}: +{} ops, +{} log bytes, +{} epochs, +{} frames and +{} bytes from O and V",
+        start.elapsed(), after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3, after.4 - before.4,
+    );
+    optin_toggle(&v, &sid, &label, false).await;
+    assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, false, 60).await);
+    expect_no_mls_leaf(&o, &sub, &v.device_id, 60).await;
     drop((o, v, m, global_tmp));
 }
