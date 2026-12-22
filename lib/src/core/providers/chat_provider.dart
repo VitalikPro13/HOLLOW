@@ -3,8 +3,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/providers/deleted_messages_provider.dart';
+import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/service_providers.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 
@@ -177,6 +179,11 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
 
   /// Delete (hide) a message we sent.
   Future<void> deleteMessage(String peerId, String messageId) async {
+    if (ref.read(fileTransferProvider.notifier).isNotSent(messageId)) {
+      // There is no post to delete anywhere, only this card.
+      await _dropUnsent(peerId, messageId);
+      return;
+    }
     await network_api.deleteDmMessage(
       peerId: peerId,
       messageId: messageId,
@@ -512,6 +519,42 @@ class ChatNotifier extends Notifier<Map<String, List<ChatMessage>>> {
           diskPath: localPath,
         ),
       ),
+    );
+  }
+
+  Future<void> _dropUnsent(String peerId, String messageId) async {
+    applyDelete(peerId, messageId, 0);
+    ref.read(fileTransferProvider.notifier).forgetSend(messageId);
+    await PickedCopies.largeSendOver(messageId);
+  }
+
+  /// Sends the large file whose send [messageId] failed again: the same file,
+  /// caption and album under a fresh id, since the first one may already be
+  /// bound to rows Rust still clears. Its card stands at the end of the chat,
+  /// where the post will be, and the failed one goes.
+  Future<void> resendFile(String messageId) async {
+    final transfers = ref.read(fileTransferProvider.notifier);
+    final peerId = transfers.sendPeerOf(messageId);
+    if (peerId == null || !transfers.isNotSent(messageId)) return;
+    final failed = state[peerId]
+        ?.where((m) => m.messageId == messageId)
+        .firstOrNull;
+    final file = failed?.fileAttachment;
+    final path = file?.diskPath;
+    if (failed == null || file == null || path == null) return;
+    final again = ref.read(networkServiceProvider).mintDmMessageId(peerId);
+    PickedCopies.largeSendAgain(messageId, again);
+    addFileMessage(peerId, again, file.fileName, file.sizeBytes, file.fileExt,
+        file.isImage, path,
+        text: failed.text, albumId: failed.albumId);
+    await _dropUnsent(peerId, messageId);
+    await transfers.sendFile(
+      peerId: peerId,
+      filePath: path,
+      messageId: again,
+      messageText: failed.text,
+      album: failed.albumId,
+      viaNode: true,
     );
   }
 

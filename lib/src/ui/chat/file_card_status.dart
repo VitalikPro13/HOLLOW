@@ -340,6 +340,16 @@ String fileBarActionLabel(FileBarAction action,
 // Our own post on its way to our storage node (S7). Only this device's rows
 // reach here: the device that sent a post is the one that uploads it.
 
+/// Our large send before its post exists: Hollow still reads and seals the file.
+const String kOwnSendPreparing = 'Preparing to send. Keep Hollow open.';
+/// A large send that ended without a post, for a reason with no words of its own.
+const String kOwnSendFailed = "This file wasn't sent.";
+
+/// The same for one file of an album, which has to say which.
+String ownSendFailedCaption(String fileName) => '"$fileName" wasn\'t sent.';
+
+/// On that file's own tile.
+const String kOwnSendFailedMark = 'Not sent';
 const String kOwnPlacementCopying = 'Copying to your storage node';
 const String kOwnPlacementCopyingNodeOnly =
     "Copying to your storage node. Keep Hollow open until it's done.";
@@ -362,6 +372,10 @@ String ownPlacementUnansweredCaption(String name) =>
 String ownPlacementDeclinedCaption(String name) =>
     "$name doesn't use your storage node, so they can't get this file";
 
+/// A node-only post on our node whose friend has no offer from us to accept.
+String ownPlacementNotOfferedCaption(String name) =>
+    "You don't offer $name your storage node, so they can't get this file";
+
 /// What the line under our own post offers.
 enum OwnPlacementAction {
   none,
@@ -381,11 +395,15 @@ class OwnPlacementStatus {
   /// The quiet, settled state (placed): drawn in the faded tier.
   final bool settled;
 
+  /// Nothing was sent: drawn in the error colour.
+  final bool failed;
+
   const OwnPlacementStatus({
     required this.caption,
     this.action = OwnPlacementAction.none,
     this.progress,
     this.settled = false,
+    this.failed = false,
   });
 
   @override
@@ -394,11 +412,12 @@ class OwnPlacementStatus {
       other.caption == caption &&
       other.action == action &&
       other.progress == progress &&
-      other.settled == settled;
+      other.settled == settled &&
+      other.failed == failed;
 
   @override
   int get hashCode =>
-      Object.hash(caption, action, progress, settled);
+      Object.hash(caption, action, progress, settled, failed);
 
   @override
   String toString() =>
@@ -418,6 +437,7 @@ OwnPlacementStatus? ownPlacementStatus({
   required bool nodeOnly,
   bool friendDeclined = false,
   bool friendUnanswered = false,
+  bool friendOffered = true,
   required String Function() friendName,
 }) {
   // A node-only post whose friend turned our node down reaches nobody,
@@ -448,7 +468,9 @@ OwnPlacementStatus? ownPlacementStatus({
     case 'placed':
       if (nodeOnly && friendUnanswered) {
         return OwnPlacementStatus(
-            caption: ownPlacementUnansweredCaption(friendName()));
+            caption: friendOffered
+                ? ownPlacementUnansweredCaption(friendName())
+                : ownPlacementNotOfferedCaption(friendName()));
       }
       return const OwnPlacementStatus(
           caption: kOwnPlacementPlaced, settled: true);
@@ -472,6 +494,10 @@ OwnPlacementStatus? ownPlacementStatus({
   }
   return null;
 }
+
+/// Whether sending the same file again can end otherwise: a photo too large to
+/// clean stays too large.
+bool sendAgainCanWork(String error) => error != 'storage_node:too_big_to_clean';
 
 /// The toast for a send our large path refused, by Rust's `FileFailed` code;
 /// null for any other error. [friendName] names the DM's other side.

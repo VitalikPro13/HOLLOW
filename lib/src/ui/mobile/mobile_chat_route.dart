@@ -271,6 +271,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   }
 
   void _initDmOpen() {
+    PickedCopies.chatOpened(widget.peerId!);
     // Clear the stacked push lines so the next message starts a fresh stack.
     clearNotificationLines(widget.peerId!);
     // Takes the group summary with it when this was the last one; a bare
@@ -411,6 +412,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
   @override
   void dispose() {
     unawaited(forgetPickedCopies(_staged));
+    if (widget.isDm) unawaited(PickedCopies.chatClosed(widget.peerId!));
     _pager?.dispose();
     _dmPager?.dispose();
     _chats?.paneClosed(widget.serverId!, widget.channelId!, reader: _reader);

@@ -23,6 +23,21 @@ const kVaultFetchFailed =
 
 bool _saving = false;
 
+/// The file whose Save has been at work for a while: its card shows it.
+final savingFileProvider = StateProvider<String?>((_) => null);
+
+/// What that Save said it is doing.
+String? _busyWith;
+
+/// The toast is no place for minutes of work, since it sits over the composer:
+/// a file's own card goes on showing it. A picture has no such card, and is
+/// converted within its minute.
+void _sayBusy(OverlayState overlay, String message) =>
+    _toast(overlay, message, HollowToastType.info,
+        duration: message == kPreparingPicture
+            ? const Duration(minutes: 1)
+            : const Duration(seconds: 6));
+
 /// Saves a copy of a file Hollow holds to a place the person picks. False when
 /// none of it is here to save.
 ///
@@ -65,24 +80,27 @@ Future<bool> saveAttachment(
   }
   final path = file.diskPath;
   if (path == null) return false;
-  if (_saving) return true;
+  if (_saving) {
+    if (_busyWith case final doing?) _sayBusy(overlay, doing);
+    return true;
+  }
   _saving = true;
+  final shown = container.read(savingFileProvider.notifier);
+  void onBusy(String? doing) {
+    _busyWith = doing;
+    if (shown.mounted) shown.state = doing == null ? null : file.fileId;
+    doing == null ? HollowToast.dismissCurrent() : _sayBusy(overlay, doing);
+  }
+
   try {
     if (isMobileMediaPlatform) {
-      var preparing = false;
-      final saved = await saveFromPhone(container, file, onPreparing: () {
-        preparing = true;
-        _toast(overlay, kPreparingPicture, HollowToastType.info,
-            duration: const Duration(minutes: 1));
-      });
+      final saved = await saveFromPhone(container, file, onBusy: onBusy);
       final message = phoneSaveMessage(saved);
       final refused = saved.notPhotos != null || saved.busy;
       if (message != null) {
         _toast(overlay, message,
             refused ? HollowToastType.info : HollowToastType.success,
             duration: refused ? const Duration(seconds: 6) : null);
-      } else if (preparing) {
-        HollowToast.dismissCurrent();
       }
       return true;
     }
@@ -97,15 +115,17 @@ Future<bool> saveAttachment(
     final targetExt = savePath.contains('.')
         ? savePath.split('.').last.toLowerCase()
         : file.fileExt;
-    if (file.isImage && targetExt != 'webp' && file.fileExt == 'webp') {
-      final converted = await network_api.convertImageFormat(
-        sourcePath: path,
-        targetFormat: targetExt,
-      );
-      await File(savePath).writeAsBytes(converted);
-    } else {
-      await exportAttachmentTo(path, savePath);
-    }
+    await sayingWhenSlow(kSavingFile, onBusy, () async {
+      if (file.isImage && targetExt != 'webp' && file.fileExt == 'webp') {
+        final converted = await network_api.convertImageFormat(
+          sourcePath: path,
+          targetFormat: targetExt,
+        );
+        await File(savePath).writeAsBytes(converted);
+      } else {
+        await exportAttachmentTo(path, savePath);
+      }
+    });
     downloads.recordSavedFile(
       savedPath: savePath,
       isImage: file.isImage,

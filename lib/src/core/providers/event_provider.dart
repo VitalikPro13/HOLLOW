@@ -52,7 +52,7 @@ import 'package:hollow/src/core/providers/storage_placement_provider.dart';
 import 'package:hollow/src/core/services/keep_alive_controller.dart';
 import 'package:hollow/src/core/services/picked_copies.dart';
 import 'package:hollow/src/ui/chat/file_card_status.dart'
-    show storageNodeSendFailureToast;
+    show kOwnSendFailed, storageNodeSendFailureToast;
 import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/storage_provider.dart';
@@ -230,6 +230,18 @@ void _openJoinedServer(ProviderRead read, String serverId) {
     }
   }).catchError((_) {});
 }
+
+/// Card states a real try at a friend's storage node ends in: what it found
+/// also moves the node line in that friend's profile, with no event of its own.
+const _heardFromFriendNode = {
+  FileAvailabilityState.node,
+  FileAvailabilityState.nodePending,
+  FileAvailabilityState.nodeGone,
+  FileAvailabilityState.nodeWaiting,
+  FileAvailabilityState.nodeUnreachable,
+  FileAvailabilityState.nodeHome,
+  FileAvailabilityState.nodeChanged,
+};
 
 /// Listens to the Rust event stream and dispatches to the right providers.
 class EventStreamNotifier extends Notifier<bool> {
@@ -1492,18 +1504,19 @@ class EventStreamNotifier extends Notifier<bool> {
           // WebRTC receive flips it into a spinner while the push is discarded.
           ref.read(fileTransferProvider.notifier).markDeclined(fileId);
         } else {
-          ref.read(fileTransferProvider.notifier).onFileFailed(fileId, error);
+          final transfers = ref.read(fileTransferProvider.notifier);
+          transfers.onFileFailed(fileId, error);
+          final peer = transfers.sendPeerOf(fileId);
           // Named by its message id only when it is our own send that failed.
-          unawaited(PickedCopies.largeSendOver(fileId));
+          unawaited(PickedCopies.largeSendFailed(fileId, peer));
           KeepAliveController.instance.onLargeSendFailed(fileId);
           // Our large path refused a send (S7): it was not sent, so say why.
-          final toast = storageNodeSendFailureToast(error, () {
-            final peer =
-                ref.read(fileTransferProvider.notifier).sendPeerOf(fileId);
-            return peer == null
-                ? 'Your friend'
-                : displayNameFor(ref.read(profileProvider), peer);
-          });
+          final toast = storageNodeSendFailureToast(
+                  error,
+                  () => peer == null
+                      ? 'Your friend'
+                      : displayNameFor(ref.read(profileProvider), peer)) ??
+              (transfers.isNotSent(fileId) ? kOwnSendFailed : null);
           if (toast != null) {
             showEventToast(toast,
                 kind: 'storage_node_send', type: HollowToastType.error);
@@ -1523,7 +1536,13 @@ class EventStreamNotifier extends Notifier<bool> {
               nodeOnly: nodeOnly,
             );
         if (nodeOnly) {
-          if (PickedCopies.hasLargeSends) unawaited(_forgetLargePick(fileId));
+          if (PickedCopies.hasLargeSends ||
+              ref
+                  .read(fileTransferProvider.notifier)
+                  .preparingSends
+                  .isNotEmpty) {
+            unawaited(_largeSendStored(fileId));
+          }
           final name = ref.read(fileTransferProvider)[fileId]?.fileName;
           KeepAliveController.instance.onNodeOnlyPlacement(
               fileId: fileId,
@@ -1536,6 +1555,11 @@ class EventStreamNotifier extends Notifier<bool> {
       case NetworkEvent_LargePass(
             :final messageId, :final name, :final sent, :final total,
             :final done):
+        if (!done) {
+          ref
+              .read(fileTransferProvider.notifier)
+              .onSendPrepared(messageId, sent, total);
+        }
         KeepAliveController.instance.onLargePassEvent(
             messageId: messageId,
             name: name,
@@ -1551,6 +1575,9 @@ class EventStreamNotifier extends Notifier<bool> {
         ref
             .read(fileTransferProvider.notifier)
             .onFileAvailability(fileId, state, peerId);
+        if (_heardFromFriendNode.contains(state)) {
+          ref.read(storageNodeRevisionProvider.notifier).state++;
+        }
         if (state == FileAvailabilityState.expired) {
           // Rust stamped expired_at on our own row; reload so the message re-renders
           // from the DB as the expired card rather than a caption a rebuild could lose.
@@ -2230,21 +2257,62 @@ class EventStreamNotifier extends Notifier<bool> {
     });
   }
 
+  /// The node started again inside this app. A large send the last one was
+  /// preparing died with it and nothing reports that, so each one either has
+  /// its post by now or was not sent. Nothing is claimed about a chat that
+  /// cannot be read.
+  Future<void> settleInterruptedSends() async {
+    final transfers = ref.read(fileTransferProvider.notifier);
+    var lost = false;
+    for (final mid in transfers.preparingSends) {
+      final peer = transfers.sendPeerOf(mid);
+      if (peer == null ||
+          !await ref.read(chatProvider.notifier).loadHistory(peer)) {
+        continue;
+      }
+      // The stored card has the file's own id, the one before it the post's.
+      final stored = (ref.read(chatProvider)[peer] ?? const []).any((m) =>
+          m.messageId == mid &&
+          m.fileAttachment != null &&
+          m.fileAttachment!.fileId != mid);
+      if (stored) {
+        transfers.forgetSend(mid);
+        await PickedCopies.largeSendOver(mid);
+      } else {
+        transfers.onFileFailed(mid, 'the node stopped');
+        KeepAliveController.instance.onLargeSendFailed(mid);
+        await PickedCopies.largeSendFailed(mid, peer);
+        lost = true;
+      }
+    }
+    if (lost) {
+      showEventToast(kOwnSendFailed,
+          kind: 'storage_node_send', type: HollowToastType.error);
+    }
+  }
+
   /// A post our storage node carries is stored and on its way there: once the
-  /// chat shows that stored copy, the picker's plain one behind it goes.
-  Future<void> _forgetLargePick(String fileId) async {
+  /// chat shows it, it is no longer being prepared and the picker's plain copy
+  /// behind it goes. A reload on `FileCompleted` can still miss the post, whose
+  /// row is written after that event.
+  Future<void> _largeSendStored(String fileId) async {
     try {
       final info = await storage_api.getFileMetadata(fileId: fileId);
       final mid = info?.messageId;
-      if (info == null || mid == null || !PickedCopies.readsForLargeSend(mid)) {
+      final transfers = ref.read(fileTransferProvider.notifier);
+      if (info == null ||
+          mid == null ||
+          !(PickedCopies.readsForLargeSend(mid) ||
+              transfers.isPreparing(mid))) {
         return;
       }
       if (!await ref.read(chatProvider.notifier).loadHistory(info.contextId)) {
         return;
       }
+      transfers.forgetSend(mid);
       await PickedCopies.largeSendOver(mid);
     } catch (e) {
-      debugPrint('[HOLLOW] Failed to let a sent pick go: $e');
+      debugPrint('[HOLLOW] Failed to settle a stored large send: $e');
     }
   }
 

@@ -36,7 +36,6 @@ import 'package:hollow/src/core/providers/event_provider.dart';
 import 'package:hollow/src/core/providers/link_preview_settings_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
-import 'package:hollow/src/core/providers/download_manager_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
@@ -92,7 +91,6 @@ import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 import 'package:hollow/src/ui/chat/dm_profile_panel.dart';
 import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/expression_picker.dart';
-import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/core/services/picked_copies.dart';
@@ -702,56 +700,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     }
   }
 
-  Future<void> _saveFile(FileAttachment attachment) async {
-    if (_isPicking) return;
-    _isPicking = true;
-    try {
-      final isImage = attachment.isImage;
-      final savePath = await pickSavePathFor(
-        ProviderScope.containerOf(context, listen: false),
-        saveAsDefaultName(attachment),
-        allowedExtensions: saveAsExtensions(attachment),
-      );
-      if (savePath == null || attachment.diskPath == null) return;
-
-      await _writeSavedFile(savePath, attachment);
-
-      ref.read(downloadManagerStateProvider.notifier).recordSavedFile(
-            savedPath: savePath,
-            isImage: isImage,
-            isVideo: attachment.videoThumb != null,
-          );
-
-      if (mounted) {
-        HollowToast.show(context, exportedCopyMessage(savePath),
-            type: HollowToastType.success);
-      }
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
-      }
-    } finally {
-      _isPicking = false;
-    }
-  }
-
-  /// Writes the attachment to [savePath], converting a stored WebP image when
-  /// the chosen extension asks for another format.
-  Future<void> _writeSavedFile(String savePath, FileAttachment attachment) async {
-    final targetExt = savePath.contains('.')
-        ? savePath.split('.').last.toLowerCase()
-        : attachment.fileExt;
-
-    if (attachment.isImage && targetExt != 'webp' && attachment.fileExt == 'webp') {
-      final converted = await network_api.convertImageFormat(
-        sourcePath: attachment.diskPath!,
-        targetFormat: targetExt,
-      );
-      await File(savePath).writeAsBytes(converted);
-    } else {
-      await exportAttachmentTo(attachment.diskPath!, savePath);
-    }
-  }
+  Future<void> _saveFile(FileAttachment attachment) =>
+      saveAttachment(context, ref, attachment);
 
   Future<void> _requestFileFromPeer(FileAttachment attachment, String senderId) async {
     if (senderId.isEmpty) {

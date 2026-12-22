@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 
 /// One of OUR posts on its way to our storage node, as this device sees it.
@@ -14,7 +16,8 @@ class OwnPlacement {
   final BigInt total;
   final bool nodeOnly;
 
-  /// Known only from a store read; events leave the last read's value.
+  /// Known only from a store read: events leave the last read's value, and
+  /// [OwnPlacementsNotifier.friendsAnswered] reads it again.
   final bool friendDeclined;
 
   /// A node-only post whose friend has not answered our offer yet (store read too).
@@ -40,6 +43,18 @@ class OwnPlacement {
         nodeOnly: f.nodeOnly,
         friendDeclined: f.friendDeclined,
         friendUnanswered: f.friendUnanswered,
+      );
+
+  /// This row with the friend's answer as [read] has it.
+  OwnPlacement answeredAs(OwnPlacement read) => OwnPlacement(
+        fileId: fileId,
+        state: state,
+        why: why,
+        sent: sent,
+        total: total,
+        nodeOnly: nodeOnly,
+        friendDeclined: read.friendDeclined,
+        friendUnanswered: read.friendUnanswered,
       );
 
   @override
@@ -92,20 +107,40 @@ class OwnPlacementsNotifier extends StateNotifier<Map<String, OwnPlacement>> {
   /// Reads [fileIds] again now, after a Try again or a lost event.
   void reread(List<String> fileIds) => _read(fileIds);
 
+  /// A friend's answer to our offer may have moved: every node-only post is
+  /// read again for it. Only the answer is taken, since the stored upload runs
+  /// behind the events.
+  void friendsAnswered() => _readAnswers([
+        for (final p in state.values)
+          if (p.nodeOnly) p.fileId,
+      ]);
+
+  void _readAnswers(List<String> ids) {
+    if (!mounted || ids.isEmpty) return;
+    final next = Map<String, OwnPlacement>.from(state);
+    for (final read in _rowsOf(ids)) {
+      final now = next[read.fileId]?.answeredAs(read);
+      if (now != null) next[read.fileId] = now;
+    }
+    if (!mapEquals(next, state)) state = next;
+  }
+
   void _read(List<String> ids) {
-    List<node_api.PlacementFfi> rows;
+    final rows = _rowsOf(ids);
+    if (rows.isEmpty || !mounted) return;
+    state = {...state, for (final r in rows) r.fileId: r};
+  }
+
+  List<OwnPlacement> _rowsOf(List<String> ids) {
     try {
-      rows = node_api.storageNodePlacements(fileIds: ids);
+      return [
+        for (final r in node_api.storageNodePlacements(fileIds: ids))
+          OwnPlacement.fromFfi(r),
+      ];
     } catch (_) {
       // No store (locked, wiped, tests): the card shows nothing extra.
-      return;
+      return const [];
     }
-    if (rows.isEmpty || !mounted) return;
-    final next = Map<String, OwnPlacement>.from(state);
-    for (final r in rows) {
-      next[r.fileId] = OwnPlacement.fromFfi(r);
-    }
-    state = next;
   }
 
   /// A `FilePlacement` event: replaces the row, keeping what only a read knows.
@@ -129,11 +164,18 @@ class OwnPlacementsNotifier extends StateNotifier<Map<String, OwnPlacement>> {
       friendUnanswered: prev?.friendUnanswered ?? false,
     );
     if (prev == row) return;
-    _asked.add(fileId);
     this.state = {...this.state, fileId: row};
+    if (_asked.add(fileId) && nodeOnly) {
+      scheduleMicrotask(() => _readAnswers([fileId]));
+    }
   }
 }
 
 final ownPlacementsProvider =
     StateNotifierProvider<OwnPlacementsNotifier, Map<String, OwnPlacement>>(
-        (ref) => OwnPlacementsNotifier());
+        (ref) {
+  final placements = OwnPlacementsNotifier();
+  ref.listen(
+      storageNodeRevisionProvider, (_, _) => placements.friendsAnswered());
+  return placements;
+});

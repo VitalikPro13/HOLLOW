@@ -1730,8 +1730,9 @@ void main() {
 
   // Each of these once had a Save of its own, and a vaulted video left
   // through it as its preview picture.
-  test('channel and archive surfaces save only through saveAttachment', () {
+  test('chat and archive surfaces save only through saveAttachment', () {
     for (final path in [
+      'lib/src/ui/chat/chat_pane.dart',
       'lib/src/ui/chat/channel_chat_pane.dart',
       'lib/src/ui/mobile/mobile_chat_route.dart',
       'lib/src/ui/mobile/mobile_archive_viewer_route.dart',

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data' show Uint8List;
 import 'dart:ui' show ImageFilter;
 
+import 'package:hollow/src/core/byte_size_format.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,6 +17,7 @@ import 'package:hollow/src/rust/api/storage.dart' as storage_api;
 import 'package:hollow/src/rust/api/storage.dart'
     show VaultCardPress, VaultCardPress_Linked, VaultCardPress_NotVaulted, VaultCardPress_Pulling;
 import 'package:hollow/src/ui/chat/own_placement_line.dart';
+import 'package:hollow/src/ui/components/hollow_badge.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
@@ -78,7 +80,31 @@ class FileAttachmentWidget extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final hollow = HollowTheme.of(context);
     final body = _buildBody(context, ref);
+    if (isMine && tileSize != null) {
+      final notSent = ref.watch(fileTransferProvider
+          .select((t) => t[attachment.fileId]?.notSent ?? false));
+      return Stack(
+        children: [
+          body,
+          if (notSent)
+            Positioned(
+              left: HollowSpacing.sm,
+              top: HollowSpacing.sm,
+              // The badge's own wash is too thin over a picture.
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: hollow.overlay,
+                  borderRadius: BorderRadius.circular(hollow.radiusXs),
+                ),
+                child: const HollowBadge(kOwnSendFailedMark,
+                    kind: HollowBadgeKind.error),
+              ),
+            ),
+        ],
+      );
+    }
     // Our own post says where its storage node copy stands; an album cell has
     // no room for a line of its own.
     if (!isMine || tileSize != null || attachment.isExpired) return body;
@@ -174,13 +200,17 @@ class FileAttachmentWidget extends ConsumerWidget {
     }
 
     if (attachment.isImage) {
-      return _buildImagePreview(context, hollow, isComplete, diskPath, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, transfer?.error);
+      return _buildImagePreview(context, hollow, isComplete, diskPath, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload,
+          // A large send says it under the picture, which stays.
+          transfer?.notSent == true ? null : transfer?.error);
     }
     final onSave = isComplete && diskPath != null
         ? () => unawaited(saveAttachment(context, ref, attachment,
             sourcePath: diskPath))
         : null;
-    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, onSave);
+    return _buildFileCard(hollow, isComplete, isDownloading, progress, bytesReceived, vaultPhase, status, onDownload, onSave,
+        saving: ref.watch(
+            savingFileProvider.select((id) => id == attachment.fileId)));
   }
 
   /// True for a vault video, or for a direct P2P video by extension.
@@ -526,7 +556,7 @@ class FileAttachmentWidget extends ConsumerWidget {
             Text(
               vaultPhase ??
                   (progress > 0
-                      ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
+                      ? formatByteProgress(bytesReceived, attachment.sizeBytes)
                       : 'Downloading...'),
               style: HollowTypography.micro.copyWith(color: hollow.textSecondary),
             ),
@@ -557,15 +587,7 @@ class FileAttachmentWidget extends ConsumerWidget {
     );
   }
 
-  String _formatSize(int bytes) {
-    final b = bytes.toDouble();
-    if (b < 1024) return '${b.toInt()} B';
-    if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
-    if (b < 1024 * 1024 * 1024) return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
-    return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
-  }
-
-  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, VoidCallback onDownload, VoidCallback? onSave) {
+  Widget _buildFileCard(HollowTheme hollow, bool isComplete, bool isDownloading, double progress, int bytesReceived, String? vaultPhase, FileCardStatus status, VoidCallback onDownload, VoidCallback? onSave, {required bool saving}) {
     final idle = !isComplete && !isDownloading && vaultPhase == null;
     final showDownload = idle && status.control == FileCardControl.download;
     // Same footprint, a spinner and no tap target, so a second press cannot
@@ -633,7 +655,7 @@ class FileAttachmentWidget extends ConsumerWidget {
                               : vaultPhase != null
                               ? '$vaultPhase  ${attachment.formattedSize}'
                               : isDownloading && progress > 0
-                                  ? '${_formatSize(bytesReceived)} / ${attachment.formattedSize}'
+                                  ? formatByteProgress(bytesReceived, attachment.sizeBytes)
                                   : isDownloading
                                       ? 'Downloading... ${attachment.formattedSize}'
                                       // The name column ellipsizes, so a long
@@ -651,7 +673,7 @@ class FileAttachmentWidget extends ConsumerWidget {
                 if (showDownload)
                   action(LucideIcons.download,
                       'Download ${attachment.fileName}', onDownload)
-                else if (showBusy)
+                else if (showBusy || saving)
                   Padding(
                     padding: EdgeInsets.all(HollowSpacing.xs + reach),
                     child: const HollowSpinner(),

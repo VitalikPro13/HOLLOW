@@ -108,14 +108,56 @@ class PickedCopies {
 
   static bool get hasLargeSends => _largeSends.isNotEmpty;
 
+  /// Picks whose large send failed, by message id, each with its chat: held
+  /// for Try again as a staged pick is, so no longer than that chat is open.
+  static final _failedSends = <String, ({String path, String peer})>{};
+
+  /// How many phone chats with each peer are open.
+  static final _openChats = <String, int>{};
+
+  static void chatOpened(String peer) =>
+      _openChats.update(peer, (n) => n + 1, ifAbsent: () => 1);
+
+  /// The last open chat with [peer] closed: the picks its failed sends held go.
+  static Future<void> chatClosed(String peer) async {
+    final left = (_openChats[peer] ?? 1) - 1;
+    if (left > 0) {
+      _openChats[peer] = left;
+      return;
+    }
+    _openChats.remove(peer);
+    final gone = [
+      for (final MapEntry(:key, :value) in _failedSends.entries)
+        if (value.peer == peer) key,
+    ];
+    await forget([for (final id in gone) _failedSends.remove(id)?.path]);
+  }
+
+  /// The send of [messageId] to [peer] failed: its pick waits for Try again
+  /// while that chat is open, and goes now otherwise.
+  static Future<void> largeSendFailed(String messageId, String? peer) async {
+    final path = _largeSends.remove(messageId);
+    if (path == null) return;
+    if (peer == null || !_openChats.containsKey(peer)) return forget([path]);
+    _failedSends[messageId] = (path: path, peer: peer);
+  }
+
+  /// The failed send [messageId] goes out again as [again], from the same pick.
+  static void largeSendAgain(String messageId, String again) {
+    final held = _failedSends.remove(messageId);
+    if (held != null) _largeSends[again] = held.path;
+  }
+
   /// Whether the post [messageId] was sent from a pick still kept for it.
   static bool readsForLargeSend(String messageId) =>
       _largeSends.containsKey(messageId);
 
   /// Deletes the pick behind [messageId], if one is kept for it: the post's own
-  /// copy is stored and the chat shows that one, or the send failed for good.
-  static Future<void> largeSendOver(String messageId) =>
-      forget([_largeSends.remove(messageId)]);
+  /// copy is stored and the chat shows that one, or its failed card was deleted.
+  static Future<void> largeSendOver(String messageId) => forget([
+        _largeSends.remove(messageId),
+        _failedSends.remove(messageId)?.path,
+      ]);
 
   /// A new run, as far as [sweep] can tell: nothing was picked yet.
   @visibleForTesting

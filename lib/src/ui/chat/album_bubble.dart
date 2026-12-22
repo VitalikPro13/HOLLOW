@@ -14,6 +14,7 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
+import 'package:hollow/src/ui/chat/own_placement_line.dart';
 import 'package:hollow/src/ui/chat/sticker_pack_card.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
@@ -138,6 +139,16 @@ class AlbumBubble extends StatelessWidget {
             builder: (context, constraints) => _mosaic(
                 media, math.min(_maxWidth, constraints.maxWidth)),
           ),
+        // The mosaic's cells have no room for a line of their own.
+        if (media.length > 1) ...[
+          PreparingSendLine(messageIds: [
+            for (final m in media)
+              if (m.isMine) m.attachment.fileId,
+          ]),
+          for (final m in media)
+            if (m.isMine)
+              UnsentFileLine(attachment: m.attachment, inAlbum: true),
+        ],
         for (final f in files)
           Padding(
             padding: EdgeInsets.only(

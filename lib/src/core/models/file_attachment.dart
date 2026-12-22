@@ -1,4 +1,5 @@
 import '../../rust/api/network.dart' as network_api;
+import '../byte_size_format.dart';
 
 /// File attachment metadata for messages.
 class FileAttachment {
@@ -53,13 +54,7 @@ class FileAttachment {
   double get progress =>
       totalChunks > 0 ? chunksReceived / totalChunks : 0;
 
-  String get formattedSize {
-    if (sizeBytes < 1024) return '$sizeBytes B';
-    if (sizeBytes < 1024 * 1024) {
-      return '${(sizeBytes / 1024).toStringAsFixed(1)} KB';
-    }
-    return '${(sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-  }
+  String get formattedSize => formatByteSize(sizeBytes);
 
   FileAttachment copyWith({
     int? chunksReceived,

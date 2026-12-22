@@ -40,13 +40,34 @@ const _kRefresh = Duration(seconds: 30);
 class _StorageNodeSettingsPageState
     extends ConsumerState<StorageNodeSettingsPage> {
   Timer? _refresh;
+  bool _looking = false;
 
   @override
   void initState() {
     super.initState();
     _refresh = Timer.periodic(_kRefresh, (_) {
-      if (mounted) ref.read(storageNodeRevisionProvider.notifier).state++;
+      if (!mounted) return;
+      ref.read(storageNodeRevisionProvider.notifier).state++;
+      _lookIfUnseen();
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _lookIfUnseen());
+  }
+
+  /// Only one device of ours looks at the node by itself, so on every other
+  /// one its state is unknown until someone looks: the open page does, once,
+  /// and again with its refresh while no answer came. Quiet on a failure,
+  /// since nobody pressed anything.
+  Future<void> _lookIfUnseen() async {
+    if (!mounted || _looking) return;
+    if (ref.read(ownNodeViewProvider)?.health != OwnNodeHealth.checking) return;
+    _looking = true;
+    try {
+      await ref.read(nodeActionsProvider).test();
+    } catch (_) {
+      // Rust notes what the look found, or the next one tries again.
+    } finally {
+      _looking = false;
+    }
   }
 
   @override
@@ -58,6 +79,10 @@ class _StorageNodeSettingsPageState
   @override
   Widget build(BuildContext context) {
     final now = widget.now;
+    // A node another device of ours just connected, seen by nobody here.
+    ref.listen(ownNodeViewProvider.select((n) => n?.nodeId), (_, id) {
+      if (id != null) _lookIfUnseen();
+    });
     final node = ref.watch(ownNodeViewProvider);
     final failed = ref.watch(ownNodeReadFailedProvider);
     final touch = SettingsDensity.touchOf(context);

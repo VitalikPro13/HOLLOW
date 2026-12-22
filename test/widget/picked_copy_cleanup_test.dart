@@ -75,6 +75,10 @@ class _Api implements RustLibApi {
       const [];
 
   @override
+  Future<void> crateApiNetworkDeleteDmMessage(
+      {required String peerId, required String messageId}) async {}
+
+  @override
   String crateApiNetworkMintDmMessageId({required String peerId}) =>
       'm${sent.length}-${DateTime.now().microsecondsSinceEpoch}';
 
@@ -327,28 +331,103 @@ void main() {
     });
   });
 
-  testWidgets('a pick whose send through the node failed goes too',
+  /// A pick sent through the node whose send then failed, its chat still open.
+  Future<GlobalKey<NavigatorState>> failedSend(WidgetTester tester) async {
+    api.route = 'node';
+    final nav =
+        await open(tester, [pick('trip.mov', size: kMaxFileSendBytes + 1)]);
+    // The bytes on disk say it is a large file too.
+    File('${picked.path}/trip.mov').openSync(mode: FileMode.append)
+      ..truncateSync(kMaxFileSendBytes + 1)
+      ..closeSync();
+    await tester.tap(find.bySemanticsLabel('Send message'));
+    await settleIo(tester);
+    final events = ProviderScope.containerOf(nav.currentContext!)
+        .read(eventStreamProvider.notifier);
+    events.debugDispatch(const NetworkEvent.fileFailed(
+        fileId: 'another', error: 'storage_node:no_space'));
+    await settleIo(tester);
+    expect(left(), ['trip.mov']);
+    events.debugDispatch(NetworkEvent.fileFailed(
+        fileId: api.sentMid!, error: 'storage_node:no_space'));
+    await settleIo(tester);
+    return nav;
+  }
+
+  testWidgets('a pick whose send failed waits for Try again, and goes with the '
+      'chat', (tester) async {
+    await asIos(tester, () async {
+      final nav = await failedSend(tester);
+      expect(left(), ['trip.mov'], reason: 'Try again reads it');
+      expect(find.text('Try again'), findsOneWidget);
+      nav.currentState!.pop();
+      await settleIo(tester);
+      await tester.pump(const Duration(seconds: 1));
+      await settleIo(tester);
+      expect(left(), isEmpty, reason: 'as a staged pick does');
+    });
+  });
+
+  testWidgets('a pick whose failed send is deleted goes at once',
+      (tester) async {
+    await asIos(tester, () async {
+      final nav = await failedSend(tester);
+      final c = ProviderScope.containerOf(nav.currentContext!);
+      await tester.runAsync(() => c
+          .read(chatProvider.notifier)
+          .deleteMessage(kFriendPeerId1, api.sentMid!));
+      await settleIo(tester);
+      expect(left(), isEmpty);
+    });
+  });
+
+  testWidgets('a pick sent again goes once that post is stored',
+      (tester) async {
+    await asIos(tester, () async {
+      final nav = await failedSend(tester);
+      final first = api.sentMid;
+      await tester.tap(find.text('Try again'));
+      await settleIo(tester);
+      expect(api.sent, hasLength(2));
+      expect(api.sentMid, isNot(first));
+      expect(left(), ['trip.mov']);
+      final events = ProviderScope.containerOf(nav.currentContext!)
+          .read(eventStreamProvider.notifier);
+      for (final state in ['queued', 'placed']) {
+        events.debugDispatch(NetworkEvent.filePlacement(
+            fileId: 'landed',
+            state: state,
+            sent: BigInt.zero,
+            total: BigInt.one,
+            nodeOnly: true));
+        await settleIo(tester);
+      }
+      expect(left(), isEmpty);
+    });
+  });
+
+  testWidgets('a send that fails after its chat closed leaves no copy',
       (tester) async {
     await asIos(tester, () async {
       api.route = 'node';
       final nav = await open(
           tester, [pick('trip.mov', size: kMaxFileSendBytes + 1)]);
+      final c = ProviderScope.containerOf(nav.currentContext!);
       await tester.tap(find.bySemanticsLabel('Send message'));
       await settleIo(tester);
-      final events = ProviderScope.containerOf(nav.currentContext!)
-          .read(eventStreamProvider.notifier);
-      events.debugDispatch(const NetworkEvent.fileFailed(
-          fileId: 'another', error: 'storage_node:no_space'));
+      nav.currentState!.pop();
       await settleIo(tester);
-      expect(left(), ['trip.mov']);
-      events.debugDispatch(NetworkEvent.fileFailed(
-          fileId: api.sentMid!, error: 'storage_node:no_space'));
+      await tester.pump(const Duration(seconds: 1));
       await settleIo(tester);
-      expect(left(), isEmpty, reason: 'nothing reads it after a failed pass');
+      expect(left(), ['trip.mov'], reason: 'the pass is still reading it');
+      c.read(eventStreamProvider.notifier).debugDispatch(
+          NetworkEvent.fileFailed(
+              fileId: api.sentMid!, error: 'storage_node:no_space'));
+      await settleIo(tester);
+      expect(left(), isEmpty);
     });
   });
 
-  // Review R2-4: a pick that failed to copy vanished without a word.
   testWidgets('Android: a pick that could not be copied says so',
       (tester) async {
     await androidPicks(tester, [

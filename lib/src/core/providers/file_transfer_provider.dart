@@ -134,6 +134,17 @@ class FileTransferState {
   /// plain Download button. Cleared the moment real bytes move.
   final FileAvailabilityState? availability;
 
+  /// Our own send through our storage node, still being read and sealed: how
+  /// far that is, 0 to 1. Its post does not exist yet, so this row is keyed by
+  /// the message id; the stored file's own row never has it.
+  final double? preparing;
+
+  /// Our own large send through our storage node, keyed as [preparing] is.
+  final bool viaNode;
+
+  /// That send ended without a post, for [error]: nobody has or will get it.
+  bool get notSent => viaNode && error != null;
+
   const FileTransferState({
     required this.fileId,
     required this.fileName,
@@ -153,6 +164,8 @@ class FileTransferState {
     this.videoThumb,
     this.declined = false,
     this.availability,
+    this.preparing,
+    this.viaNode = false,
   });
 
   double get progress => totalChunks > 0 ? chunksReceived / totalChunks : 0;
@@ -172,6 +185,7 @@ class FileTransferState {
     bool? declined,
     FileAvailabilityState? availability,
     bool clearAvailability = false,
+    double? preparing,
   }) {
     return FileTransferState(
       fileId: fileId,
@@ -194,6 +208,8 @@ class FileTransferState {
       availability: clearAvailability
           ? null
           : (availability ?? this.availability),
+      preparing: preparing ?? this.preparing,
+      viaNode: viaNode,
     );
   }
 }
@@ -252,6 +268,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       throw FriendlyException(fileTooLargeNotice(fileName));
     }
 
+    final large =
+        viaNode && peerId != null && (size == null || fileTooLargeToSend(size));
     final updated = Map<String, FileTransferState>.from(state);
     updated[messageId] = FileTransferState(
       fileId: messageId,
@@ -259,6 +277,8 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       sizeBytes: 0,
       totalChunks: 0,
       isSending: true,
+      preparing: large ? 0 : null,
+      viaNode: large,
     );
     state = updated;
 
@@ -365,6 +385,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         totalChunks: 0,
         isSending: true,
         error: e.toString(),
+        viaNode: large,
       );
       state = err;
       return false;
@@ -549,6 +570,35 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     state = updated;
   }
 
+  /// Rust read more of the large file the send [messageId] prepares.
+  void onSendPrepared(String messageId, BigInt sent, BigInt total) {
+    final current = state[messageId];
+    if (current?.preparing == null || total <= BigInt.zero) return;
+    state = {
+      ...state,
+      messageId:
+          current!.copyWith(preparing: (sent / total).clamp(0.0, 1.0)),
+    };
+  }
+
+  /// The message ids of our large sends still being prepared.
+  List<String> get preparingSends => [
+        for (final t in state.values)
+          if (t.preparing != null) t.fileId,
+      ];
+
+  bool isPreparing(String messageId) => state[messageId]?.preparing != null;
+
+  /// Whether [messageId] is a large send of ours that ended without a post.
+  bool isNotSent(String messageId) => state[messageId]?.notSent ?? false;
+
+  /// The large send [messageId] is over for this card: its post is stored and
+  /// has a card of its own, or it is sent again or deleted.
+  void forgetSend(String messageId) {
+    if (state[messageId]?.viaNode != true) return;
+    state = Map<String, FileTransferState>.from(state)..remove(messageId);
+  }
+
   /// Mark a file declined by the auto-download gate (issue #41): the bubble
   /// keeps its manual Download button while the unwanted push transits and is
   /// discarded. Keeps header metadata if an entry already exists.
@@ -723,6 +773,7 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
       chunksReceived: current?.chunksReceived ?? 0,
       isSending: current?.isSending ?? false,
       error: error,
+      viaNode: current?.viaNode ?? false,
     );
     state = updated;
   }

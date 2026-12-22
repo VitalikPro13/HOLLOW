@@ -131,6 +131,22 @@ final _notOfferedUnderProvider =
   return ref.watch(nodeSharingProvider);
 });
 
+/// Whether our node is offered to [master], or is about to be: the choice of
+/// who may use it speaks before the offers and withdrawals it causes go out.
+final nodeOfferedToProvider = Provider.family<bool, String>((ref, master) {
+  final sharing = ref.watch(nodeSharingProvider);
+  final chosen = switch (sharing.mode) {
+    'all' => !sharing.leftOut.contains(master),
+    'picked' => sharing.picks.contains(master),
+    _ => false,
+  };
+  if (!chosen) return false;
+  if (ref.watch(nodeLinkViewProvider(master))?.weOffer ?? true) return true;
+  return ref.watch(ownNodeViewProvider) != null &&
+      ref.watch(friendsProvider)[master]?.status == 'accepted' &&
+      !ref.watch(peerBlockedProvider(master));
+});
+
 /// The choice keeps this friend out and an Offer would let them in
 /// ([nodeCanOfferTo]): their profile and a refused large file offer it.
 final nodeOfferableProvider = Provider.family<bool, String>((ref, master) {
