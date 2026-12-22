@@ -1,0 +1,51 @@
+{
+ "_": [
+  "After custom_themes_desktop, the same peer started again on its data (-ReuseData): the theme in",
+  "use and the added one survive a restart (#156).",
+  "run: FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Scenario custom_themes_restart -Peers a=s -ReuseData"
+ ],
+ "peers": [
+  "a"
+ ],
+ "steps": [
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 4000
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "semantics:Settings",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait",
+   "ms": 1500
+  },
+  {
+   "peer": "a",
+   "op": "tap",
+   "target": "text:Appearance",
+   "index": 0
+  },
+  {
+   "peer": "a",
+   "op": "wait_for",
+   "target": "semantics:Ugly theme",
+   "timeout_ms": 10000
+  },
+  {
+   "peer": "a",
+   "op": "expect_no_text",
+   "value": "Accent color"
+  },
+  {
+   "peer": "a",
+   "op": "shot",
+   "name": "d-restart"
+  }
+ ],
+ "cleanup": []
+}

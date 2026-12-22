@@ -2005,3 +2005,16 @@ set copies aside until a rebuild proves a manifest. Junk planted here before ANY
 the content came still makes a card's candidate pull fail when the junk sits at an index the
 rebuild needs (a candidate pins nothing to set it aside by), and the candidate is dropped;
 listed for a follow-up (stage the needed indices for a candidate too).
+
+## 101. Text a person pastes: theme codes (track c-themes, #156)
+
+No wire path: a theme reaches a device only when its person pastes a line into Appearance > Add from a
+code. The line still comes from somebody else, so it is read like hostile input.
+
+| Input | Site | Gate |
+|---|---|---|
+| The pasted line | `parseThemeCode` (`lib/src/core/theme_code.dart`) | 400 characters at most (field and parser); exactly one code standing alone between spaces, ASCII only, `HT1-` and four groups of six hex digits; two codes, a code inside a link or a word, and any other shape are refused; `HT2-` and up says it needs a newer Hollow. Nothing is opened, fetched or followed. `test/theme_code_test.dart` |
+| The name before it | `cleanThemeName`, for every name (pasted, typed, read back) | Control, bidi, zero-width, private and blank-drawing characters go; a joiner (ZWJ, ZWNJ) stays only between two kept code points and U+FE0F only after an emoji; stacked marks stop at three, a joiner between them included; a name of marks alone is no name; spaces collapse; 24 characters AND 64 code points, cut between characters (one character can hold any number of skin tones or voicing marks); drawn as plain `Text` |
+| The line we share | `themeShareLine` | Code-like text (`HT1-`) is taken out of the name until none is left (one pass turns `HTHT1-1-` into a code), so our own line always reads back as ONE code, inside the 400 characters |
+| The four colours | `deriveTheme` | The app stays readable for ANY four colours; shown in a sample before Add. `test/custom_theme_test.dart` |
+| The saved list | `CustomThemesNotifier.decodeSaved` | Entries this build cannot read are skipped one by one and never shown, 24 themes at most. One with a valid, unused id is kept raw for a newer Hollow and written back with every save: 24 of them, 1024 characters each. `test/custom_themes_provider_test.dart` |

@@ -1628,8 +1628,7 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
       body: EmoteScope(
         serverId: widget.serverId,
         peerHint: widget.peerId,
-        child: SafeArea(
-          bottom: false,
+        child: _UnderStatusBar(
           child: Column(
             children: [
               _buildHeader(),
@@ -3440,8 +3439,7 @@ class _MobileChannelPagePreviewState
               backgroundColor:
                   bg.hasBackground ? Colors.transparent : hollow.background,
               resizeToAvoidBottomInset: false,
-              body: SafeArea(
-                bottom: false,
+              body: _UnderStatusBar(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -3479,6 +3477,38 @@ class _MobileChannelPagePreviewState
           }),
         ),
       ),
+    );
+  }
+}
+
+/// A chat page below the status bar, whose strip wears the header's colour: in
+/// the canvas's it is a band over a header of another one (#156). Over a
+/// wallpaper it stays clear, as the page is.
+class _UnderStatusBar extends ConsumerWidget {
+  final Widget child;
+
+  const _UnderStatusBar({required this.child});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final wallpaper =
+        ref.watch(backgroundProvider.select((bg) => bg.hasBackground));
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          height: MediaQuery.paddingOf(context).top,
+          child: ColoredBox(
+            color: wallpaper
+                ? Colors.transparent
+                : HollowTheme.of(context).surface,
+          ),
+        ),
+        SafeArea(bottom: false, child: child),
+      ],
     );
   }
 }

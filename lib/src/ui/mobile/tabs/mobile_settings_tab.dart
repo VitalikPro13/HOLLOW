@@ -312,7 +312,8 @@ class MobileSettingsSubPage extends StatelessWidget {
               child: Row(
                 children: [
                   HollowPressable(
-                    onTap: () => Navigator.pop(context),
+                    // maybePop, so a page with unsaved edits gets to ask.
+                    onTap: () => Navigator.maybePop(context),
                     semanticLabel: 'Back',
                     borderRadius: BorderRadius.circular(hollow.radiusMd),
                     padding: const EdgeInsets.all(HollowSpacing.sm),

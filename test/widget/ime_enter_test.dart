@@ -54,6 +54,8 @@ void main() {
       'annotation/annotation_overlay.dart': 'drawing canvas',
       'chat/expression_preview.dart': 'a kept preview holds focus, no field',
       'components/hollow_chip_tabs.dart': 'its own focus node, a tab row',
+      'components/hollow_color_picker.dart':
+          'the square and the bar, beside the hex field and never over it',
       'components/hollow_focus_ring.dart': 'buttons and pressables',
       'components/hollow_tab_bar.dart': 'its own focus node, a tab row',
       'components/ime_keys.dart': 'the rule itself',

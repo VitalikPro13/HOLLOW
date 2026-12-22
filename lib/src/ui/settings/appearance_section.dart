@@ -7,12 +7,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/accent_color_provider.dart';
 import 'package:hollow/src/core/providers/background_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/layout_prefs_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/sidebar_items_provider.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
-import 'package:hollow/src/core/providers/theme_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -25,6 +25,7 @@ import 'package:hollow/src/ui/dialogs/image_crop_dialog.dart';
 import 'package:hollow/src/ui/mobile/mobile_image_crop_route.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
+import 'package:hollow/src/ui/settings/themes/theme_tiles.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/ui/shell/sidebar_places.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -36,7 +37,8 @@ class AppearanceSettingsView extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isDark = ref.watch(themeModeProvider) == ThemeMode.dark;
+    final fixedTheme =
+        ref.watch(themeInUseProvider.select((theme) => theme.isFixed));
     final layoutMode = ref.watch(layoutModeProvider);
     final isDesktop = Platform.isWindows || Platform.isLinux || Platform.isMacOS;
     final tray = ref.watch(minimizeToTrayProvider).valueOrNull ?? true;
@@ -48,16 +50,9 @@ class AppearanceSettingsView extends ConsumerWidget {
         SettingsSection(
           title: 'Theme',
           children: [
-            SettingsChoiceRow<ThemeMode>(
-              title: 'Theme',
-              value: isDark ? ThemeMode.dark : ThemeMode.light,
-              options: const [
-                (ThemeMode.dark, 'Dark'),
-                (ThemeMode.light, 'Light'),
-              ],
-              onChanged: (m) => ref.read(themeModeProvider.notifier).setMode(m),
-            ),
-            const _AccentColorPicker(),
+            const ThemeTiles(),
+            // Every other theme brings its own accent.
+            if (fixedTheme) const _AccentColorPicker(),
             const _BackgroundImageRow(),
             if (hasBackground) const _DarkenRow(),
             const AmbientBackgroundToggle(),
@@ -280,6 +275,8 @@ class _AccentColorPicker extends ConsumerWidget {
           trackHeight: 12,
           thumbRadius: 8,
           onChanged: (value) =>
+              ref.read(accentHueProvider.notifier).show(value),
+          onChangeEnd: (value) =>
               ref.read(accentHueProvider.notifier).setHue(value),
         ),
         const SizedBox(height: HollowSpacing.sm),

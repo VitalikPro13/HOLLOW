@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
+import 'package:hollow/src/theme/contrast.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
@@ -120,7 +121,10 @@ class _ProfileFriendActionState extends ConsumerState<ProfileFriendAction> {
 Color profileRoleColor(String role, HollowTheme hollow) {
   return switch (role) {
     'owner' => hollow.warning,
-    'admin' => const Color(0xFFA78BFA), // design-ignore: role mark colour
+    // Only a pale custom theme with deeper menus moves it.
+    'admin' => Contrast.ensureContrast(
+        const Color(0xFFA78BFA), hollow.overlay, // design-ignore: role mark colour
+        targetRatio: 2),
     'moderator' =>
       Color.lerp(hollow.warning, hollow.error, 0.5) ?? hollow.warning,
     _ => hollow.textSecondary,

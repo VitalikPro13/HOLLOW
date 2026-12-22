@@ -6,7 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
-import 'package:hollow/src/core/providers/accent_color_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/avatar_frame_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -129,7 +129,9 @@ class _AvatarFramePickerDialogState
 
   @override
   Widget build(BuildContext context) {
-    final accentHue = ref.watch(accentHueProvider).round() % 360;
+    // A frame is a hue, so a grey accent has none to offer.
+    final inUse = ref.watch(accentHueInUseProvider);
+    final accentHue = inUse == null ? null : inUse.round() % 360;
 
     final upload = HollowButton.ghost(
       onPressed: _busy ? null : _upload,
@@ -193,7 +195,8 @@ class _AvatarFramePickerDialogState
                 ),
               // Your own accent first when it is not already a built-in, so
               // the frame can match the app you are looking at.
-              if (!kBuiltinFrames.any((f) => f.hue == accentHue))
+              if (accentHue != null &&
+                  !kBuiltinFrames.any((f) => f.hue == accentHue))
                 _FrameChoice(
                   id: 'b:$accentHue',
                   peerId: widget.peerId,

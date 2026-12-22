@@ -1,4 +1,4 @@
-import 'dart:math' show min;
+import 'dart:math' show max, min;
 
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/providers/accent_color_provider.dart';
@@ -230,11 +230,29 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
 
   /// The one dim laid over a wallpaper for Appearance's Darken (0.4 to 1.0).
   /// Every step of the slider changes it. At its lowest, primary text still
-  /// clears 4.5:1 over a pure white picture; at full, the muted tiers do too
-  /// (#144).
-  static double wallpaperDim(double darken) {
+  /// clears 4.5:1 over a pure white or black picture; at full, the muted tiers
+  /// do too (#144). Dark and Light run 0.62 to 0.92; a custom theme with a
+  /// canvas nearer mid grey starts and ends denser (#156).
+  double wallpaperDim(double darken) {
     final t = ((darken - 0.4) / 0.6).clamp(0.0, 1.0);
-    return 0.62 + t * (0.92 - 0.62);
+    final low = _dimReading(textPrimary, 0.62);
+    final high = [textSecondary, textTertiary]
+        .map((c) => _dimReading(c, max(0.92, low)))
+        .reduce(max);
+    return low + t * (high - low);
+  }
+
+  /// The thinnest dim from [from] up that keeps [ink] at 4.5:1 whatever the
+  /// picture under it.
+  double _dimReading(Color ink, double from) {
+    for (var dim = from; dim < 1; dim += 0.01) {
+      final canvas = background.withValues(alpha: dim);
+      if (const [HollowColors.onMedia, HollowColors.mediaBlack].every((p) =>
+          Contrast.ratio(ink, Color.alphaBlend(canvas, p)) >= 4.5)) {
+        return dim;
+      }
+    }
+    return 1;
   }
 
   /// This theme over a wallpaper that already wears [wallpaperDim].
@@ -250,6 +268,26 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       surface: surface.withValues(alpha: (base * 0.85).clamp(0.4, 0.92)),
       elevated: elevated.withValues(alpha: (base * 0.95).clamp(0.5, 0.95)),
     );
+  }
+
+  /// A dark-family theme: [background] under mid grey, as every ladder is
+  /// wholly on one side of it.
+  bool get isDark => Contrast.relativeLuminance(background) < 0.5;
+
+  /// This theme's accent on Dark's own surfaces: for anything drawn over a
+  /// picture or a video, which is dark in every theme.
+  HollowTheme get overMedia =>
+      HollowTheme.dark().copyWithAccent(accent, accentHover, accentMuted);
+
+  /// This theme with an accent fill that clears 3:1 on each of its surfaces.
+  HollowTheme get withAccentStandingOut {
+    final surfaces = [background, surface, elevated, overlay, hover];
+    Color lift(Color c) =>
+        Contrast.ensureContrastOnAll(c, surfaces, targetRatio: 3.0);
+    final lifted = lift(accent);
+    if (lifted == accent) return this;
+    return copyWithAccent(
+        lifted, lift(accentHover), lifted.withValues(alpha: accentMuted.a));
   }
 
   /// The background at full opacity, for bars that must stay opaque.

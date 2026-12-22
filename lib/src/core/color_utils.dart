@@ -1,6 +1,7 @@
 import 'dart:ui' show Color, Rect, Shader;
 
-import 'package:flutter/foundation.dart' show immutable, listEquals;
+import 'package:flutter/foundation.dart'
+    show immutable, listEquals, visibleForTesting;
 import 'package:flutter/painting.dart' show HSLColor, LinearGradient; // design-ignore: the gradient a person chose for their name, content not decoration
 
 import '../theme/contrast.dart';
@@ -8,6 +9,25 @@ import '../theme/hollow_theme.dart';
 
 final _avatarColorCache = <String, Color>{};
 final _nameColorCache = <String, Color>{};
+
+/// Most entries a cache keyed on a theme's colours holds. Every step of a
+/// colour drag is a theme of its own, so without a cap one drag fills them for
+/// good.
+@visibleForTesting
+const int kThemedCacheCap = 4096;
+
+@visibleForTesting
+List<int> themedCacheSizes() =>
+    [_nameColorCache.length, _hashedPaintCache.length, _chosenCache.length];
+
+V _remember<V>(Map<String, V> cache, String key, V value) {
+  if (cache.length >= kThemedCacheCap) cache.clear();
+  return cache[key] = value;
+}
+
+/// The surfaces a readable colour was worked out against, as a cache key.
+String _surfaceKey(HollowTheme hollow) =>
+    [for (final s in _surfaces(hollow)) s.toARGB32()].join('|');
 
 Color colorFromId(String id) {
   return _avatarColorCache[id] ??= _compute(id, 0.5, 0.45);
@@ -25,8 +45,10 @@ const double kNameAccentBand = 35;
 Color nameColorFor(String identity, HollowTheme hollow) {
   final accentHue = HSLColor.fromColor(hollow.accent).hue;
   final dark = Contrast.relativeLuminance(hollow.background) < 0.5;
-  final key = '$identity|${hollow.accent.toARGB32()}|$dark';
-  return _nameColorCache[key] ??= _nameColor(identity, hollow, accentHue, dark);
+  final key = '$identity|${hollow.accent.toARGB32()}|${_surfaceKey(hollow)}';
+  return _nameColorCache[key] ??
+      _remember(_nameColorCache, key,
+          _nameColor(identity, hollow, accentHue, dark));
 }
 
 /// How a person's name is painted: one colour, or a gradient across the name
@@ -105,10 +127,10 @@ NamePaint namePaintFor(String identity, HollowTheme hollow,
     final chosen = _chosenPaint(hollow, field);
     if (chosen != null) return chosen;
   }
-  final key = '$identity|${hollow.accent.toARGB32()}|'
-      '${hollow.background.toARGB32()}';
-  return _hashedPaintCache[key] ??=
-      NamePaint([nameColorFor(identity, hollow)]);
+  final key = '$identity|${hollow.accent.toARGB32()}|${_surfaceKey(hollow)}';
+  return _hashedPaintCache[key] ??
+      _remember(_hashedPaintCache, key,
+          NamePaint([nameColorFor(identity, hollow)]));
 }
 
 /// The chosen paint only, or null when [field] holds no colour: for surfaces
@@ -122,9 +144,13 @@ NamePaint? _chosenPaint(HollowTheme hollow, String field) {
       '${hollow.surface.toARGB32()}|${hollow.elevated.toARGB32()}';
   if (_chosenCache.containsKey(key)) return _chosenCache[key];
   final picked = nameColorStops(field);
-  if (picked == null) return _chosenCache[key] = null;
-  return _chosenCache[key] =
-      NamePaint([for (final stop in picked) _readableChosen(stop, hollow)]);
+  return _remember(
+      _chosenCache,
+      key,
+      picked == null
+          ? null
+          : NamePaint(
+              [for (final stop in picked) _readableChosen(stop, hollow)]));
 }
 
 /// The contrast a chosen name colour clears on [chosenNameSurfaces], selected
@@ -179,13 +205,13 @@ List<Color> selectedNameSurfaces(HollowTheme hollow) => [
       for (final s in _surfaces(hollow)) Color.alphaBlend(hollow.accentMuted, s)
     ];
 
-final _selectedCache = <(NamePaint, int, int), NamePaint>{};
+final _selectedCache = <(NamePaint, int, String), NamePaint>{};
 
 /// [paint] for a name on a selected row or chip, lifted until it clears
 /// [kChosenNameContrast] on [selectedNameSurfaces] too. Only there: a red
 /// clearing a teal-tinted fill turns pink, and everywhere else it stays red.
 NamePaint namePaintOnSelected(NamePaint paint, HollowTheme hollow) {
-  final key = (paint, hollow.accentMuted.toARGB32(), hollow.background.toARGB32());
+  final key = (paint, hollow.accentMuted.toARGB32(), _surfaceKey(hollow));
   final hit = _selectedCache[key];
   if (hit != null) return hit;
   final fills = selectedNameSurfaces(hollow);

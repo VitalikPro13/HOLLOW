@@ -60,6 +60,8 @@ abstract final class HollowColors {
   static const warningLight = Color(0xFF92600A); // 5.38:1 on white
 
   static const borderLight = Color(0x14000000); // ~8% black
+  // A custom light theme's surfaces are tinted, and 8% sinks into them.
+  static const borderTinted = Color(0x17000000); // ~9% black
 
   // Categorical series (a storage bar's kinds): blue, orange, aqua, then a
   // neutral for "the rest". The three hues stay apart under every colour
