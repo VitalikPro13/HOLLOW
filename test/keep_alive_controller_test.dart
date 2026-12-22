@@ -3,6 +3,7 @@
 // a time; a binding that throws never reaches the event handler. Fix round:
 // a wipe latches, a hold Rust no longer backs (or silent too long) ends, and a
 // Task Manager stop never re-holds what it stopped.
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/services/keep_alive_controller.dart';
 
@@ -87,8 +88,205 @@ void main() {
     pass(0, 0);
     pass(50, 200);
     pass(0, 0, done: true);
+    k.onLargeSendFailed('m1');
     expect(log.calls, ['start film.mkv 0', 'update film.mkv 25', 'stop']);
     expect(k.runningCount, 0);
+  });
+
+  // Android refuses a new hold asked for in the background, so letting go
+  // between two steps of one send freezes the app until it is opened again.
+  group('no gap between the steps of a send', () {
+    late Map<String, String> truth;
+    late List<String> queued;
+    setUp(() {
+      truth = {};
+      queued = [];
+      k.placementTruth = truthOf(truth);
+      k.queuedFiles = () => {for (final id in queued) id: '$id.zip'};
+    });
+
+    void pass(String mid, int percent, {bool done = false}) =>
+        k.onLargePassEvent(
+            messageId: mid,
+            name: '$mid.mkv',
+            sent: BigInt.from(percent),
+            total: BigInt.from(done ? 0 : 100),
+            done: done);
+
+    test('a finished pass holds until its upload runs, with no second start',
+        () {
+      pass('m1', 97);
+      pass('m1', 0, done: true);
+      expect(log.calls, ['start m1.mkv 97'],
+          reason: 'no stop, no "done", no jump back');
+      truth['f1'] = 'queued'; // the row is written before the file is stored
+      k.onFileStored('f1');
+      expect(log.calls, ['start m1.mkv 97']);
+      k.onNodeOnlyPlacement(
+          fileId: 'f1',
+          fileName: 'file', // all a fresh send of ours is called by then
+          state: 'uploading',
+          sent: BigInt.from(3),
+          total: BigInt.from(100));
+      expect(log.calls, ['start m1.mkv 97', 'update m1.mkv 3']);
+      truth['f1'] = 'placed';
+      placement('f1', 'placed', 100, 100);
+      expect(log.calls.last, 'stop');
+      expect(k.runningCount, 0);
+    });
+
+    test('nothing after the pass: it lets go after the grace', () {
+      fakeAsync((async) {
+        pass('m1', 97);
+        pass('m1', 0, done: true);
+        async.elapse(
+            KeepAliveController.handoverGrace - const Duration(seconds: 1));
+        expect(log.calls, ['start m1.mkv 97']);
+        async.elapse(const Duration(seconds: 2));
+        expect(log.calls, ['start m1.mkv 97', 'stop']);
+        expect(k.runningCount, 0);
+      });
+    });
+
+    test('a queued upload that starts long after the grace is still held', () {
+      fakeAsync((async) {
+        pass('m1', 97);
+        pass('m1', 0, done: true);
+        truth['f1'] = 'queued';
+        k.onFileStored('f1');
+        async.elapse(KeepAliveController.handoverGrace * 4);
+        placement('f1', 'uploading', 1, 100);
+        expect(log.calls.where((c) => c == 'stop'), isEmpty);
+        expect(log.calls.where((c) => c.startsWith('start')), hasLength(1));
+      });
+    });
+
+    test('a node that does not answer ends the hold at once', () {
+      pass('m1', 97);
+      pass('m1', 0, done: true);
+      truth['f1'] = 'queued';
+      k.onFileStored('f1');
+      placement('f1', 'waiting', 0, 100);
+      expect(log.calls, ['start m1.mkv 97', 'stop']);
+    });
+
+    test('a failed send lets go at once, before and after its pass ended', () {
+      pass('m1', 40);
+      k.onLargeSendFailed('m1');
+      expect(log.calls, ['start m1.mkv 40', 'stop']);
+      pass('m2', 97);
+      pass('m2', 0, done: true);
+      k.onLargeSendFailed('m2');
+      expect(log.calls.last, 'stop');
+      expect(k.runningCount, 0);
+    });
+
+    test('a file that is not on its way to our node takes no hold over', () {
+      pass('m1', 97);
+      pass('m1', 0, done: true);
+      k.onFileStored('a-download');
+      expect(k.runningCount, 1);
+      k.onLargeSendFailed('m1');
+      expect(log.calls.last, 'stop', reason: 'the pass is still its own hold');
+    });
+
+    test('the person\'s stop and the wipe end the grace', () {
+      fakeAsync((async) {
+        pass('m1', 97);
+        pass('m1', 0, done: true);
+        k.onStoppedByUser();
+        expect(k.runningCount, 0);
+        truth['f1'] = 'queued';
+        k.onFileStored('f1');
+        async.elapse(KeepAliveController.handoverGrace * 2);
+        expect(log.calls, ['start m1.mkv 97']);
+
+        pass('m2', 50);
+        pass('m2', 0, done: true);
+        k.stopAll();
+        k.onFileStored('f1');
+        async.elapse(KeepAliveController.handoverGrace * 2);
+        expect(log.calls, ['start m1.mkv 97', 'start m2.mkv 50', 'wipe']);
+      });
+    });
+
+    test('App Lock can still re-post a hold in its grace', () {
+      pass('m1', 97);
+      pass('m1', 0, done: true);
+      k.refresh();
+      expect(log.calls, ['start m1.mkv 97', 'update m1.mkv 97']);
+    });
+
+    test('the last unsent post is reported once, with how it ended', () {
+      final settled = <bool>[];
+      k.onPostsSettled = settled.add;
+      pass('m1', 97);
+      pass('m2', 10);
+      expect(k.hasUnsentPost, isTrue);
+      pass('m1', 0, done: true);
+      truth['f1'] = 'queued';
+      k.onFileStored('f1');
+      expect(settled, isEmpty, reason: 'm2 is still unsent');
+      pass('m2', 0, done: true);
+      expect(k.hasUnsentPost, isTrue, reason: 'prepared, not sent yet');
+      truth['f2'] = 'queued';
+      k.onFileStored('f2');
+      expect(settled, [true]);
+      expect(k.hasUnsentPost, isFalse, reason: 'the upload is no post');
+      placement('f1', 'placed', 100, 100);
+      expect(settled, [true]);
+
+      pass('m3', 10);
+      k.onLargeSendFailed('m3');
+      pass('m4', 10);
+      k.onStoppedByUser();
+      expect(settled, [true, false, false]);
+      pass('m5', 10);
+      k.stopAll();
+      expect(settled, [true, false, false],
+          reason: "a wipe closes no socket: the destroy's receipt goes first");
+      expect(k.hasUnsentPost, isFalse);
+    });
+
+    test('two passes in a row: each upload keeps its own name', () {
+      pass('m1', 97);
+      pass('m1', 0, done: true);
+      pass('m2', 10);
+      truth['f1'] = 'queued';
+      k.onFileStored('f1');
+      placement('f1', 'uploading', 5, 100);
+      expect(log.views.last.name, 'm1.mkv');
+      pass('m2', 0, done: true);
+      truth['f2'] = 'queued';
+      k.onFileStored('f2');
+      truth['f1'] = 'placed';
+      placement('f1', 'placed', 100, 100);
+      expect(k.runningCount, 1, reason: 'the second one is next');
+      expect(log.views.last.name, 'm2.mkv');
+      expect(log.calls.where((c) => c == 'stop'), isEmpty);
+    });
+
+    test('one upload ends and another is queued: the hold goes on to it', () {
+      truth['a'] = 'uploading';
+      placement('a', 'uploading', 60, 100);
+      queued.addAll(['a', 'c', 'b']); // what the cards last read
+      truth.addAll({'a': 'placed', 'b': 'queued', 'c': 'failed'});
+      placement('a', 'placed', 100, 100);
+      expect(log.calls, ['start a.zip 60', 'update b.zip 0']);
+      truth['b'] = 'placed';
+      placement('b', 'placed', 100, 100);
+      expect(log.calls.last, 'stop');
+    });
+
+    test('an upload the node put off does not hold for the ones behind it',
+        () {
+      truth['a'] = 'uploading';
+      placement('a', 'uploading', 60, 100);
+      queued.add('b');
+      truth['b'] = 'queued';
+      placement('a', 'waiting', 60, 100);
+      expect(log.calls, ['start a.zip 60', 'stop']);
+    });
   });
 
   test('a waiting or failed upload ends its hold; unknown ends are ignored',
