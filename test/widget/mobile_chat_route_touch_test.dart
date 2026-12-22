@@ -2,16 +2,22 @@
 // keyboard away, the expression picker is a tall sheet, a DM can be searched,
 // and the composer's bar runs down to the screen's bottom edge.
 import 'dart:async';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/providers/background_provider.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
+import 'package:hollow/src/theme/custom_theme.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/expression_picker.dart';
 import 'package:hollow/src/ui/components/hollow_sheet.dart';
+import 'package:hollow/src/ui/components/wallpaper_backdrop.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 
@@ -27,17 +33,21 @@ class _PendingApi implements RustLibApi {
 
 class _QuietTray extends FlutterLocalNotificationsPlatform {}
 
-Future<void> _openDm(WidgetTester tester) async {
+Future<void> _openDm(
+  WidgetTester tester, {
+  ThemeData? theme,
+  List<Override> extra = const [],
+}) async {
   tester.view.physicalSize = const Size(400, 800);
   tester.view.devicePixelRatio = 1.0;
   tester.view.padding = const FakeViewPadding(top: 40, bottom: 34);
   addTearDown(tester.view.reset);
   final nav = GlobalKey<NavigatorState>();
   await tester.pumpWidget(ProviderScope(
-    overrides: hollowTestOverrides(),
+    overrides: hollowTestOverrides(extra: extra),
     child: MaterialApp(
       navigatorKey: nav,
-      theme: HollowThemeData.dark(),
+      theme: theme ?? HollowThemeData.dark(),
       home: const Scaffold(body: Text('home')),
     ),
   ));
@@ -120,4 +130,121 @@ void main() {
     expect(covers, isTrue);
     await _drain(tester);
   });
+
+  group('the strip under the status bar', () {
+    final sand = kBuiltInThemes.firstWhere((t) => t.key == 'sand').picks;
+
+    /// The screen's colours at the strip, the header and the bottom edge.
+    Future<(Color, Color, Color)> look(WidgetTester tester) async {
+      final view = tester.renderObject(find.byType(MaterialApp)) as RenderBox;
+      RenderObject boundary = view;
+      while (boundary.parent != null) {
+        boundary = boundary.parent!;
+      }
+      final image = (await tester.runAsync(() =>
+          (boundary.debugLayer! as OffsetLayer).toImage(Offset.zero & view.size)))!;
+      final bytes = (await tester.runAsync(() => image.toByteData()))!;
+      Color at(int x, int y) {
+        final o = (y * image.width + x) * 4;
+        return Color.fromARGB(bytes.getUint8(o + 3), bytes.getUint8(o),
+            bytes.getUint8(o + 1), bytes.getUint8(o + 2));
+      }
+
+      final colours = (at(200, 12), at(200, 44), at(3, 797));
+      image.dispose();
+      return colours;
+    }
+
+    Future<void> openPreview(WidgetTester tester, ThemeData theme,
+        List<Override> extra) async {
+      tester.view.physicalSize = const Size(400, 800);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.padding = const FakeViewPadding(top: 40, bottom: 34);
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(ProviderScope(
+        overrides: hollowTestOverrides(extra: extra),
+        child: MaterialApp(
+          theme: theme,
+          home: const MobileChannelPagePreview(
+              serverId: 's1', channelId: 'c1', channelName: 'general'),
+        ),
+      ));
+      await _settle(tester);
+    }
+
+    for (final (page, open) in [
+      (
+        'the page',
+        (WidgetTester t, ThemeData theme, List<Override> extra) =>
+            _openDm(t, theme: theme, extra: extra)
+      ),
+      ('its preview behind a swipe', openPreview),
+    ]) {
+      for (final (name, theme) in [
+        ('Dark', HollowThemeData.dark()),
+        ('Light', HollowThemeData.light()),
+        (
+          'Sand',
+          HollowThemeData.of(deriveTheme(sand).theme, Brightness.light)
+        ),
+      ]) {
+        testWidgets('wears the header\'s colour, $page in $name',
+            (tester) async {
+          await open(tester, theme, const []);
+          final hollow = theme.extension<HollowTheme>()!;
+          final (strip, header, bottom) = await look(tester);
+          expect(header, hollow.surface);
+          expect(strip, hollow.surface);
+          expect(bottom, hollow.surface, reason: 'the composer, as before');
+          await _drain(tester);
+        });
+      }
+
+      testWidgets('shows the wallpaper under its dim, $page', (tester) async {
+        final picture =
+            (await tester.runAsync(() => _solid(const Color(0xFF40C080))))!;
+        final theme =
+            HollowThemeData.of(deriveTheme(sand).theme, Brightness.light);
+        await open(tester, theme,
+            [backgroundProvider.overrideWith(() => _Wallpaper(picture))]);
+        await tester.runAsync(() => precacheImage(MemoryImage(picture),
+            tester.element(find.byKey(WallpaperBackdrop.dimKey).last)));
+        await _settle(tester);
+        final dim = tester
+            .widget<ColoredBox>(find.byKey(WallpaperBackdrop.dimKey).last)
+            .color;
+        final (strip, header, _) = await look(tester);
+        final canvas = Color.alphaBlend(dim, const Color(0xFF40C080));
+        for (final (a, b) in [
+          (strip.r, canvas.r),
+          (strip.g, canvas.g),
+          (strip.b, canvas.b),
+        ]) {
+          expect(a, closeTo(b, 2 / 255));
+        }
+        expect(header, isNot(strip));
+        await _drain(tester);
+      });
+    }
+  });
+}
+
+/// A one-colour picture as PNG bytes.
+Future<Uint8List> _solid(Color colour) async {
+  final recorder = ui.PictureRecorder();
+  Canvas(recorder)
+      .drawRect(const Rect.fromLTWH(0, 0, 8, 8), Paint()..color = colour);
+  final image = await recorder.endRecording().toImage(8, 8);
+  final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+  image.dispose();
+  return bytes!.buffer.asUint8List();
+}
+
+class _Wallpaper extends BackgroundNotifier {
+  _Wallpaper(this.picture);
+  final Uint8List picture;
+
+  @override
+  BackgroundState build() =>
+      BackgroundState(imageBytes: picture, panelOpacity: 0.7);
 }
