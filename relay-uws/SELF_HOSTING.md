@@ -1429,8 +1429,10 @@ store files on it.
 
 ### Install it
 
-Build it with a current stable Rust (from rustup), on the node or any machine of
-the same kind. It needs nothing else from the repository:
+Build it on the node or on another machine of the same kind. You need a current
+stable Rust (from rustup), a C compiler and a full copy of this repository, because
+the node shares some of its code with the app. The submodules can stay empty. In the
+repository's folder:
 
 ```bash
 cargo build --release --manifest-path rust/hollow_blobd/Cargo.toml
@@ -1493,12 +1495,12 @@ shows whether the node is working, how full it is, and **Test connection**.
 
 ### Limits
 
-`BLOBD_QUOTA_GB` is the disk the node may fill. When it is full the oldest copies
-make room for new ones, so a file that was only ever on the node can be lost
-that way. `BLOBD_MAX_FILE_MB` is the largest file it takes (500 by default,
-never less than 34, or `none`). The app reads both from the node and refuses a
-file that would not fit before sending anything. The daily budgets cap what each
-device and the whole node may upload in a day.
+`BLOBD_QUOTA_GB` is the disk the node may fill. When it is full, the oldest copies
+make room for new ones. A file over 34 MB comes only from the node, so if your friend
+hasn't downloaded it by then, you have to send it again. `BLOBD_MAX_FILE_MB` is the
+largest file it takes (500 by default, never less than 34, or `none`). The app reads
+both from the node and refuses a file that would not fit before sending anything. The
+daily budgets cap what each device and the whole node may upload in a day.
 
 ### Keep it, move it, remove it
 
@@ -1528,8 +1530,9 @@ then `sudo systemctl disable --now hollow-blobd` and delete
 | 5349 | TCP and UDP | Calls through TURN over TLS | Only with TURN |
 | 49152 to 65535 | UDP | Call media through TURN | Only with TURN |
 | 40000 to 40199 | UDP | Screen shares through the forwarder | Only with the forwarder |
+| 8443 (or the port you chose) | TCP | Your devices and the friends who use your node | Only with a [storage node](#a-storage-node), which the setup does not install |
 
-The setup opens exactly these and finds the port your SSH server really listens
+The setup opens all of these but the storage node's, and finds the port your SSH server really listens
 on, so the firewall never shuts you out. If your provider or your router has its
 own firewall in front of the server, open them there too.
 

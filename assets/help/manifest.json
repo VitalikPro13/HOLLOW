@@ -105,7 +105,7 @@
             {
               "text": "A recovery pool fixes that by letting the ex-members combine the shards they each still have. You start a pool for the dead server, share its invite link so other former members can join, and everyone contributes the pieces they're holding. From the combined set, the pool reconstructs as many files as it can. You don't need every piece back, just enough of them."
             },
-			{
+            {
               "text": "The shards stay encrypted the whole time. When you create/join a pool, the dashboard shows the progress and which files have been recovered as members join and contribute. After a successful combination, every peer gets the full set of restored files. You can find the recovery pool in Archive ==> Vault Files."
             }
           ]
@@ -124,7 +124,7 @@
             {
               "text": "Here's a quick map of the app so the rest of these guides make sense."
             },
-			{
+            {
               "text": "Let's start with what you always see on the screen. The top bar is the Friends strip, which also holds this Help panel. It lists all your friends or the ones you add as favourites (see 2.2). The bottom Server strip lists your little profile preview and the Home button on the left, server icons you're part of in the center that you can group into a folder if needed, and the \"+\" button to create/join server with additional panels such as Archive, Downloads, and Settings."
             },
             {
@@ -145,7 +145,7 @@
             {
               "text": "The Add Friend tab is the right place to send friend requests. Simply paste the peer ID or their temporary nickname, press Send Request button and wait until they accept it. Note: you need to be online in order for the other friend to accept your request because there is no server to hold the request for you."
             },
-			{
+            {
               "text": "Peer IDs are long and definitely nobody wants to write them by hand. For that, you can use the temporary nickname that allows you to grab a nickname that stores in RAM of the relay, so anybody can easily send you a friend request. If you quit the app or the relay restarts, the nickname gets released and anybody can claim it."
             }
           ]
@@ -196,10 +196,10 @@
             {
               "text": "Security tab lets you set an App Lock to protect your identity or enable the device protection (same but against someone copying your identity), security phrase, identity backup and a signature verification tool."
             },
-			{
+            {
               "text": "Updates shows the current app version and whether there is a new update. It gets checked on every app launch, so you'll see a little update icon below the news block on Home tab."
             },
-			{
+            {
               "text": "About tab just shows the stuff like developer contact info, social pages and legal docs (privacy policy, terms of use and open-source licenses)."
             }
           ]
@@ -221,7 +221,7 @@
             {
               "text": "To start a call in Direct Messages, select your friend, and if they're online, simply press the Call button from the right side of a top header. When they pick up, you can talk with each other or use additional controls: mute/deaf/camera toggles, screen share button and a recorder (records your entire screen with audio)."
             },
-			{
+            {
               "text": "To use Voice Channels, select a server and from the channel panel on the left, simply click on the available VC you'd like to join. The controls are almost the same as in DMs but without the recorder."
             },
             {
@@ -239,7 +239,7 @@
             {
               "text": "As said in 3.1, press the Screen Share button from the control panel of a call (right side of top header in a Direct Messages with a friend or a Voice Channel in a channel list on the left in a server). Select what you want to share (screen or a specific window), the resolution with frame rate of it, and the audio sharing."
             },
-			      {
+            {
               "text": "Then, click Share and you will see the preview of your own screen. The other peer will see it and hear the audio if you enabled it."
             },
             {
@@ -258,7 +258,7 @@
               "text": "Drag a file into the chat, or use the attach button, to send it. Images show inline. Other files arrive as attachments the other person can download."
             },
             {
-              "text": "Files transfer peer-to-peer and encrypted, the same as your messages. Hollow sends files up to 34 MB. In a direct message a larger file can go through your own storage node (see Your own storage node)."
+              "text": "Files transfer peer-to-peer and encrypted, the same as your messages. Hollow sends files up to 34 MB. In a direct message a larger file can go through your own storage node (see 5.6)."
             }
           ]
         }
@@ -282,7 +282,7 @@
             {
               "text": "Notifications is where you can change the notifications for all channels or specific ones. The Danger tab lets you leave the server (or delete it if you're the owner)."
             },
-			{
+            {
               "text": "For a deeper dive into the other settings, check the next lessons from this module."
             }
           ]
@@ -294,7 +294,7 @@
             {
               "text": "Channels are the rooms inside your server, and categories are the groups you sort them into. Select the Channels tab from Server Settings."
             },
-			{
+            {
               "text": "Break allows you to add a simple divider between the categories and channels. Category is like a folder that can hold your channels (useful for organizing). Channel itself (either text or voice) is the heart of your server. You can create multiple channels, sort them however you like and easily change their name or delete them."
             },
             {
@@ -409,7 +409,7 @@
             {
               "text": "That means you're not locked to the default relay. You can point Hollow at a different one, including the one you run yourself, by changing the relay domain in the app. Since the relay only ever sees encrypted noise, this is about who carries your sealed envelopes, not about who can read them."
             },
-			{
+            {
               "text": "Note: self-hosted relays are isolated from the official network, so if someone is on custom relay and someone is on official one, you can't communicate. Federation is not supported by design because someone can add logging or manipulate the relay in a bad way, potentially causing damage or disrupting the service to everybody."
             },
             {
@@ -431,10 +431,37 @@
               "text": "If the node later answers with a different key, Hollow stops using it and says so. Reinstalled it yourself? Compare the new fingerprint with what hollow-blobd node-key prints, then trust the new key. If you didn't, someone else may be answering at that address, so leave it."
             },
             {
+              "text": "Settings, Storage node also shows whether the node answers, how full it is and the largest file it takes. Test connection checks it right away. On a phone you can read the same page, but connecting, changing and removing a node is done on a computer."
+            },
+            {
+              "text": "An address that only works in your home network is fine for your own devices while they are at home. Friends can't reach it, and Hollow warns you when it sees such an address."
+            },
+            {
               "text": "In Settings, Security, Privacy you choose which friends may use your node: nobody, all friends or the friends you pick. Each of them gets an offer in your conversation and decides. With all friends you can still leave someone out, there or in their profile. Offers from friends work the same way, and Hollow can ask you each time, accept them all or turn them all down. Whoever runs a node sees the IP address of anyone who downloads from it."
             },
             {
               "text": "A friend's profile shows whether the node link between you works. Hollow learns that only from real downloads and from what your friend's app reports, and never checks a friend's node in the background."
+            }
+          ]
+        },
+        {
+          "id": "5.6",
+          "title": "Sending large files",
+          "sections": [
+            {
+              "text": "Hollow sends files up to 34 MB. With your own storage node connected (see 5.5) you can send larger ones in direct messages and in Saved messages, up to the limit set on the node computer. Server channels stay at 34 MB."
+            },
+            {
+              "text": "Attach the file as usual. If it can't go, Hollow tells you why before anything is sent. A large file reaches a friend only through your node, so they have to accept your offer to use it first."
+            },
+            {
+              "text": "Under the file you can see how much of it has been copied to your node. Keep Hollow open until the copy is done, because nobody can download the file before that. If you quit in the middle, Hollow asks first, and the copy continues from where it stopped the next time you open the app. Android keeps copying in the background and shows a notification. An iPhone copies only while Hollow is open."
+            },
+            {
+              "text": "A call slows the copy down so that you can still hear each other. It speeds up again when the call ends."
+            },
+            {
+              "text": "Whoever gets the file taps it to download it, and can start watching a video before all of it has arrived. A full node drops its oldest copies. A large file that nobody downloaded in time has to be sent again."
             }
           ]
         }

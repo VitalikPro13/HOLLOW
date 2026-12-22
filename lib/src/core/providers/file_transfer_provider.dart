@@ -618,8 +618,17 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
   /// nothing is the broken promise this feature exists to end.
   Future<void> stopWaitingForFile(String fileId) async {
     await network_api.cancelFileRequest(fileId: fileId);
+    // A node's download hears of the cancel only at its next window, so what it
+    // still reports must not bring the progress back.
+    if (_fillsFromNode(state[fileId])) return markDeclined(fileId);
     clearAvailability(fileId);
   }
+
+  /// A storage node is filling this file right now (Rust says so once, when the
+  /// download starts).
+  static bool _fillsFromNode(FileTransferState? t) =>
+      t?.availability?.state == FileAvailabilityState.node ||
+      t?.availability?.state == FileAvailabilityState.ownNode;
 
   /// Clear the declined flag — called by every manual-download entry point so
   /// the real transfer's progress renders again.
@@ -636,6 +645,9 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
     final current = state[fileId];
     // Declined by the gate: the arriving bytes are discarded, never surfaced (#41).
     if (current?.declined == true || current?.isComplete == true) return;
+    // Bytes are moving, so whatever the card was explaining is over. Only a
+    // node's download keeps its state: a video can be played while it runs.
+    final fromNode = _fillsFromNode(current);
     if (current == null) {
       // WebRTC race: progress arrived before FileHeader, so make a minimal entry.
       updated[fileId] = FileTransferState(
@@ -652,13 +664,12 @@ class FileTransferNotifier extends Notifier<Map<String, FileTransferState>> {
         totalChunks: totalChunks,
         chunksReceived: chunksReceived,
         isDownloading: true, // Active progress → actively downloading.
-        clearAvailability: true,
+        clearAvailability: !fromNode,
       );
     } else {
-      // Bytes are moving: whatever the card was explaining is over.
       updated[fileId] = current.copyWith(
         chunksReceived: chunksReceived,
-        clearAvailability: true,
+        clearAvailability: !fromNode,
       );
     }
     state = updated;

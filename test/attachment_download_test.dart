@@ -31,6 +31,7 @@ import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/media/fullscreen_media_chrome.dart';
 
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'helpers/test_app.dart';
 
 /// Getting a received file OUT of Hollow (#206): the Download press that ends
@@ -42,6 +43,12 @@ class _Api implements RustLibApi {
   final asked = <String>[];
   final vault = <String>[];
   final exported = <(String, String)>[];
+
+  final cancelled = <String>[];
+
+  @override
+  Future<void> crateApiNetworkCancelFileRequest({required String fileId}) async =>
+      cancelled.add(fileId);
 
   @override
   String crateApiStorageSafeSaveName({required String raw}) => raw;
@@ -221,6 +228,7 @@ void main() {
       ..pressAnswer = null
       ..cached = '';
     api.asked.clear();
+    api.cancelled.clear();
     api.tapped = 0;
     api.pressed.clear();
     api.exporting = null;
@@ -278,6 +286,34 @@ void main() {
   // The toast's own timers.
   Future<void> drain(WidgetTester tester) =>
       tester.pump(const Duration(seconds: 5)).then((_) => settle(tester));
+
+  // Left as downloading, the card keeps its progress for good and Download
+  // only answers that the file is already downloading.
+  testWidgets('stopping a node download gives the plain Download back',
+      (tester) async {
+    final c = await pump(tester);
+    final n = c.read(fileTransferProvider.notifier);
+    n.onFileAvailability('f1', FileAvailabilityState.ownNode, 'me');
+    n.onFileProgress('f1', 2, 6);
+    await tester.pump();
+    expect(find.byIcon(LucideIcons.download), findsNothing);
+
+    await n.stopWaitingForFile('f1');
+    // The download hears of the cancel at its next window.
+    n.onFileProgress('f1', 3, 6);
+    await tester.pump();
+    expect(api.cancelled, ['f1']);
+    expect(find.byIcon(LucideIcons.download), findsOneWidget);
+
+    await tester.tap(find.byIcon(LucideIcons.download));
+    await tester.pump();
+    await tester.pump();
+    expect(api.asked, ['friend']);
+    n.onFileAvailability('f1', FileAvailabilityState.ownNode, 'me');
+    n.onFileProgress('f1', 3, 6);
+    expect(c.read(fileTransferProvider)['f1']!.isDownloading, isTrue,
+        reason: 'the new download shows its progress again');
+  });
 
   testWidgets('a file that landed offers Save on its card', (tester) async {
     final handle = tester.ensureSemantics();
