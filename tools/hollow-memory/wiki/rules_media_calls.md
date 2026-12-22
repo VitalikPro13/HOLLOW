@@ -822,6 +822,29 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
 
 - Screen capture: native (WGC/SCK); desktop share audio = the out-of-process
   `screen_audio_capturer` over `0x03`; SCK audio-only needs an ignored `.screen` output.
+- Share audio as a real track (Windows + Linux, native half, Dec 2026; the share services do not
+  use it yet): `ShareAudioTrack` (`share_audio_track.dart`) over `FlutterShareAudio`. ONE track per
+  share session, added by Dart with `addTransceiver(SendOnly, streams: [capture])`, never put in a
+  capture stream; a source change is `setSource(null)`, then the redirect, then `setSource(new)`:
+  the null answer means the old helper process is gone and no frame of it follows. Its table is its
+  own: a capture's OnStop or a stream's dispose never touches it. Legs close first, `dispose()`
+  last; under a sender it answers false and the track stays, silent. Never `stop()` the track.
+  Helpers start and stop on the class's worker (a wedged one takes 2 s), never the platform thread.
+- The helper behind it is a `HelperPipe`: bare s16 48 kHz stereo from `--mode pipe --out pcm`. Every
+  native child process on Windows is made by `SpawnHelper` (`windows/hollow_spawn.h`, a handle list):
+  a plain `bInheritHandles=TRUE` hands it every open pipe end, and another helper's end of file
+  never comes. On Linux it is forked from the reader thread, which lives as long as the helper
+  (`PR_SET_PDEATHSIG` fires when the forking THREAD ends), and its exit is read off a pidfd: Dart's
+  process code reaps any child of ours, so our `waitpid` can find nothing. `run_native_tests.sh
+  share-audio`, `windows/test/helper_pipe_test.cmd`.
+- `createPeerConnection(config, {..., 'hollowShare': true})` marks a share connection (either
+  direction, Windows and Linux): each received audio track is at volume 0 before Dart hears of it,
+  again whenever it comes back, until Dart raises that receiver. Passing constraints replaces the
+  plugin's defaults, so pass those too.
+- `createOffer()` without constraints ASKS TO RECEIVE audio and video: it adds a `recvonly` audio
+  section beside a send-only one, for good (the transceiver stays), and even a video-only share leg
+  offers one, which the far end can answer with sound that the engine plays. A send-only leg offers
+  with `{'mandatory': {}, 'optional': []}`.
 - SCK SOUND only through the share-audio capturer's filter (`initWithDisplay:excludingApplications:@[]
   exceptingWindows:@[]`, type 1, the system-wide tap); a filter that EXCEPTS windows
   (`excludingWindows:`) gets the tap but exact zeros for those windows' apps (Dec 3, NEW3). An

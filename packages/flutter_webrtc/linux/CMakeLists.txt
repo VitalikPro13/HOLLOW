@@ -25,12 +25,14 @@ add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_frame_capturer.cc"
   "../common/cpp/src/flutter_video_renderer.cc"
   "../common/cpp/src/flutter_screen_capture.cc"
+  "../common/cpp/src/flutter_share_audio.cc"
+  "../common/cpp/src/hollow_helper_pipe.cc"
   "../common/cpp/src/flutter_webrtc.cc"
   "../common/cpp/src/flutter_webrtc_base.cc"
   "../common/cpp/src/flutter_capture_gain_processor.cc"
   "../common/cpp/src/hollow_voice_binding.cc"
   "../common/cpp/src/flutter_common.cc"
-  "loopback_capturer_factory.cc"
+  "hollow_helper_pipe_posix.cc"
   "hollow_pulse_devices.cc"
   "flutter_webrtc_plugin.cc"
   "flutter/core_implementations.cc"
@@ -75,10 +77,6 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::PULSE)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(${PLUGIN_NAME} PRIVATE -include cstdint)
 endif()
-
-# HOLLOW: upstream's PulseAudio loopback capturer (#2115) is NOT built: it
-# answers getDisplayMedia audio with plain system loopback, which carries the
-# call voices; Linux share audio is the out-of-process capturer instead.
 
 target_link_libraries(${PLUGIN_NAME} PRIVATE 
   "${LIBWEBRTC_DIR}/lib/libwebrtc.so"

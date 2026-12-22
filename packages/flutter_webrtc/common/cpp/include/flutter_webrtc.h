@@ -9,6 +9,7 @@
 #include "flutter_media_stream.h"
 #include "flutter_peerconnection.h"
 #include "flutter_screen_capture.h"
+#include "flutter_share_audio.h"
 #include "flutter_video_renderer.h"
 
 #include "libwebrtc.h"
@@ -32,6 +33,7 @@ class FlutterWebRTC : public FlutterWebRTCBase,
                       public FlutterMediaStream,
                       public FlutterPeerConnection,
                       public FlutterScreenCapture,
+                      public FlutterShareAudio,
                       public FlutterDataChannel,
                       public FlutterFrameCryptor,
                       public FlutterDataPacketCryptor {

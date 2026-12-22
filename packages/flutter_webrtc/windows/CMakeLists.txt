@@ -45,13 +45,15 @@ add_library(${PLUGIN_NAME} SHARED
   "../common/cpp/src/flutter_frame_capturer.cc"
   "../common/cpp/src/flutter_video_renderer.cc"
   "../common/cpp/src/flutter_screen_capture.cc"
+  "../common/cpp/src/flutter_share_audio.cc"
+  "../common/cpp/src/hollow_helper_pipe.cc"
   "../common/cpp/src/flutter_webrtc.cc"
   "../common/cpp/src/flutter_webrtc_base.cc"
   "../common/cpp/src/flutter_capture_gain_processor.cc"
   "../common/cpp/src/hollow_voice_binding.cc"
   "../common/cpp/src/flutter_voice_redirect.cc"
-  "application_loopback_capturer.cc"
-  "loopback_capturer_factory.cc"
+  "hollow_helper_pipe_win.cc"
+  "hollow_spawn.cc"
   "flutter_webrtc_plugin.cc"
   "task_runner_windows.cc"
   "wasapi_loopback_capturer.cc"
@@ -98,7 +100,7 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE
   dxgi.lib
   windowsapp.lib
   RuntimeObject.lib
-  # Added with upstream 1.5.2's application loopback capturer (#2060).
+  # WASAPI capture and playout.
   avrt.lib
   ksuser.lib
   mmdevapi.lib

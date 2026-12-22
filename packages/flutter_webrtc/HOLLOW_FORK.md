@@ -27,14 +27,25 @@ plus Hollow's changes, carried over from our 1.5.2 fork by a three-way merge
   window of Hollow shares silence, and Dart filters them with
   `DesktopCaptureSupport.isOwnWindow`), and the worker re-orders the
   listing and capturer teardown our #165/#172 rules rely on.
-- **#2115** (Linux: system audio loopback capture through PulseAudio). Plain
-  system loopback carries the call's voices; Hollow's Linux share audio is
-  the out-of-process capturer that includes one process tree or excludes
-  Hollow's. The capturer is not built and its sources are removed.
+- **#2060 and #2115** (getDisplayMedia audio through system loopback: Windows
+  WASAPI, Linux PulseAudio). Plain system loopback carries the call's voices,
+  and the one capturer behind it is stopped from two threads without a lock
+  (an abort on a source change). Hollow's share audio is the out-of-process
+  capturer that includes one process tree or excludes Hollow's. A desktop
+  capture has no audio track whatever the constraints ask; the sources are
+  removed.
 - **#2314** (`FLUTTER_WEBRTC_LIBWEBRTC_DIR`: a libwebrtc built elsewhere).
   Kept inert: it is honoured only when it names our vendored folder, since
   another binary under our patched headers is a vtable and layout mismatch
   (`test/libwebrtc_vendored_guard_test.dart` in the app).
+
+## Ours: a share's sound as a track (Windows, Linux)
+
+`createShareAudioTrack`, `setShareAudioSource` and `disposeShareAudioTrack`
+(`flutter_share_audio.cc`, Dart `ShareAudioTrack`) give a screen share one local
+audio track fed by a capture helper process (`HelperPipe`). No capture's stop
+and no stream's dispose touches it. `createPeerConnection` reads a `hollowShare` constraint: the
+audio such a connection receives starts at volume 0.
 
 ## Upstream changes taken with a change
 

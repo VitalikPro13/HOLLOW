@@ -90,6 +90,7 @@ FlutterWebRTC::FlutterWebRTC(FlutterWebRTCPlugin* plugin)
       FlutterMediaStream::FlutterMediaStream(this),
       FlutterPeerConnection::FlutterPeerConnection(this),
       FlutterScreenCapture::FlutterScreenCapture(this),
+      FlutterShareAudio::FlutterShareAudio(this),
       FlutterDataChannel::FlutterDataChannel(this),
       FlutterFrameCryptor::FlutterFrameCryptor(this),
       FlutterDataPacketCryptor::FlutterDataPacketCryptor(this) {}
@@ -118,6 +119,9 @@ void FlutterWebRTC::HandleMethodCall(
     EnsureWebRTCInitialized(findBoolean(options, "enableWARP"),
                             findBoolean(options, "zeroPlayoutDelay"),
                             findBoolean(options, "enableFlexFec"));
+    // Dart sends this once, before anything else: tracks still here belong to
+    // an isolate a hot restart ended.
+    DisposeAllShareAudioTracks();
     result->Success();
     return;
   }
@@ -155,6 +159,22 @@ void FlutterWebRTC::HandleMethodCall(
     const EncodableMap constraints = findMap(params, "constraints");
 
     GetDisplayMedia(constraints, std::move(result));
+  } else if (method_call.method_name().compare("createShareAudioTrack") == 0 ||
+             method_call.method_name().compare("setShareAudioSource") == 0 ||
+             method_call.method_name().compare("disposeShareAudioTrack") == 0) {
+    if (!method_call.arguments()) {
+      result->Error("Bad Arguments", "Null constraints arguments received");
+      return;
+    }
+    const EncodableMap params =
+        GetValue<EncodableMap>(*method_call.arguments());
+    if (method_call.method_name().compare("createShareAudioTrack") == 0) {
+      CreateShareAudioTrack(params, std::move(result));
+    } else if (method_call.method_name().compare("setShareAudioSource") == 0) {
+      SetShareAudioSource(params, std::move(result));
+    } else {
+      DisposeShareAudioTrack(findString(params, "trackId"), std::move(result));
+    }
   } else if (method_call.method_name().compare("getDesktopSources") == 0) {
     // types: ["screen", "window"]
     if (!method_call.arguments()) {
@@ -602,6 +622,10 @@ void FlutterWebRTC::HandleMethodCall(
     const EncodableMap params =
         GetValue<EncodableMap>(*method_call.arguments());
     const std::string track_id = findString(params, "trackId");
+    if (OwnsShareAudioTrack(track_id)) {
+      DisposeShareAudioTrack(track_id, std::move(result));
+      return;
+    }
     ForgetDesktopCaptureTrack(track_id);
     MediaStreamTrackDispose(track_id, std::move(result));
   } else if (method_call.method_name().compare("restartIce") == 0) {

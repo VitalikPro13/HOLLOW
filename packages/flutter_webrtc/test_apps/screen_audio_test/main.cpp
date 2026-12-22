@@ -94,7 +94,19 @@ struct Options {
   int queue_cap = 50;            // packet queue capacity (matches plugin)
   int bitrate = 0;               // Opus bitrate override for encode mode (0 = default 128k)
   bool levels = false;           // pipe mode: log the captured level each second
+  bool pcm = false;              // pipe mode: raw PCM on stdout, no Opus framing
 };
+
+// `--out pcm`: the format the plugin's HelperPipe reads, bare samples.
+constexpr int kPcmRate = 48000;
+constexpr size_t kPcmChannels = 2;
+
+static void WritePcm(std::mutex& stdout_mutex, const int16_t* pcm,
+                     size_t frames) {
+  std::lock_guard<std::mutex> lock(stdout_mutex);
+  fwrite(pcm, sizeof(int16_t), frames * kPcmChannels, stdout);
+  fflush(stdout);
+}
 
 static void PrintUsage() {
   fprintf(stderr,
@@ -142,6 +154,9 @@ static void PrintUsage() {
     "  --output <basename>     Output file basename (default: captured_audio)\n"
     "  --queue-cap <n>         Packet queue capacity (default: 50)\n"
     "  --bitrate <bps>         Opus bitrate for encode mode (default: 128000)\n"
+    "  --out opus|pcm          Pipe mode output (default: opus). pcm = the bare\n"
+    "                          16-bit 48 kHz stereo samples, no framing (the\n"
+    "                          app's native share-audio track)\n"
     "  --levels                Pipe mode: log the captured RMS level (dBFS) each\n"
     "                          second to stderr (probes, never the app)\n"
     "  --help                  Show this help\n"
@@ -185,6 +200,13 @@ static Options ParseArgs(int argc, char* argv[]) {
       opts.queue_cap = atoi(argv[++i]);
     } else if (arg == "--bitrate" && i + 1 < argc) {
       opts.bitrate = atoi(argv[++i]);
+    } else if (arg == "--out" && i + 1 < argc) {
+      const std::string out = argv[++i];
+      if (out != "opus" && out != "pcm") {
+        fprintf(stderr, "Unknown --out: %s\n", out.c_str());
+        exit(1);
+      }
+      opts.pcm = out == "pcm";
     } else if (arg == "--levels") {
       opts.levels = true;
     } else {
@@ -617,6 +639,8 @@ static int RunPacketMode(const Options& opts) {
 // Writes Opus packets to stdout (binary framed):
 //   [uint16_le: payload_len][uint32_le: seq][...opus_bytes...]
 //
+// With --out pcm it writes the captured samples bare instead (HelperPipe).
+//
 // Control: reads single-byte commands from stdin:
 //   'Q' or EOF → stop
 //
@@ -694,6 +718,7 @@ static int RunPipeMode(const Options& opts) {
   uint64_t total_frames = 0;
   uint32_t packets_sent = 0;
   bool first_frame = true;
+  bool pcm_refused = false;
   double level_sum = 0.0;
   uint64_t level_samples = 0;
   uint32_t level_second = 0;
@@ -722,6 +747,20 @@ static int RunPipeMode(const Options& opts) {
         level_sum = 0.0;
         level_samples = 0;
       }
+    }
+
+    if (opts.pcm) {
+      if (sample_rate != kPcmRate || channels != kPcmChannels) {
+        if (!pcm_refused) {
+          fprintf(stderr, "[PIPE] %dHz %zuch cannot go out as pcm; silent\n",
+                  sample_rate, channels);
+        }
+        pcm_refused = true;
+        return;
+      }
+      WritePcm(stdout_mutex, pcm, frames);
+      total_frames += frames;
+      return;
     }
 
     int encoded = encoder.Encode(pcm, static_cast<int>(frames), encode_buffer);
@@ -980,6 +1019,12 @@ static int RunPipeModeLinux(const Options& opts) {
   // each callback encodes straight through with no re-blocking.
   auto frame_callback = [&](const int16_t* pcm, size_t frames) {
     if (!active.load()) return;
+
+    if (opts.pcm) {
+      WritePcm(stdout_mutex, pcm, frames);
+      total_frames += frames;
+      return;
+    }
 
     int encoded = encoder.Encode(pcm, static_cast<int>(frames), encode_buffer);
     if (encoded <= 0) return;

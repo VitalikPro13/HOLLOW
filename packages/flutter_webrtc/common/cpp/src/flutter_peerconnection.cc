@@ -419,10 +419,11 @@ void FlutterPeerConnection::CreateRTCPeerConnection(
 
   std::string event_channel = "FlutterWebRTC/peerConnectionEvent" + uuid;
 
+  // HOLLOW: `hollowShare` marks a screen-share connection, either direction.
   std::unique_ptr<FlutterPeerConnectionObserver> observer(
-      new FlutterPeerConnectionObserver(base_, pc, base_->messenger_,
-                                        base_->task_runner_,
-                                        event_channel, uuid));
+      new FlutterPeerConnectionObserver(
+          base_, pc, base_->messenger_, base_->task_runner_, event_channel,
+          uuid, findBoolean(constraintsMap, "hollowShare")));
 
   base_->peerconnection_observers_[uuid] = std::move(observer);
 
@@ -1437,11 +1438,13 @@ FlutterPeerConnectionObserver::FlutterPeerConnectionObserver(
     BinaryMessenger* messenger,
     TaskRunner* task_runner,
     const std::string& channel_name,
-    std::string& peerConnectionId)
+    std::string& peerConnectionId,
+    bool mute_received_audio)
     : event_channel_(EventChannelProxy::Create(messenger, task_runner, channel_name)),
       peerconnection_(peerconnection),
       base_(base),
-      id_(peerConnectionId) {
+      id_(peerConnectionId),
+      mute_received_audio_(mute_received_audio) {
   peerconnection->RegisterRTCPeerConnectionObserver(this);
 }
 
@@ -1605,6 +1608,12 @@ void FlutterPeerConnectionObserver::OnTrack(
     scoped_refptr<RTCRtpTransceiver> transceiver) {
   auto receiver = transceiver->receiver();
   auto track = receiver->track();
+  // HOLLOW: the engine plays whatever audio a peer sends on any connection. On
+  // a share's it stays silent until Dart, having judged the leg, raises it
+  // (R-ME-19); WebRTC reports a track here before anywhere else.
+  if (mute_received_audio_ && track && track->kind().std_string() == "audio") {
+    static_cast<RTCAudioTrack*>(track.get())->SetVolume(0.0);
+  }
   if (track) {
     // Unified Plan permits tracks without a stream. Volume and renderer
     // lookups must still resolve the track sent in this event.
