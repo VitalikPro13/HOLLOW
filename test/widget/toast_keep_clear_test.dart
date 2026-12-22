@@ -76,7 +76,6 @@ class _Source extends CallStageSource {
         onLayout: null,
         fullscreen: fullscreen,
         onFullscreen: onFullscreen,
-        watching: false,
         leaveLabel: 'Leave the call',
         onLeave: () {},
       );

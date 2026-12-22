@@ -115,6 +115,7 @@ class CallShare {
 
   CallSourceId get source => CallSourceId.screen(owner);
   bool get isOffer => !watched;
+  String get title => isMine ? 'Your screen' : "$name's screen";
 }
 
 /// Everything the stage lays out, built by an adapter from the DM call or the
@@ -160,6 +161,16 @@ class CallStageData {
         for (final s in shares)
           if (s.watched) s
       ];
+
+  /// The shares of others we watch, the one the layout centres on first.
+  List<CallShare> get watchedShares {
+    bool centred(CallShare s) => s.source == layoutFocus;
+    final watched = liveShares.where((s) => !s.isMine);
+    return [
+      ...watched.where(centred),
+      ...watched.where((s) => !centred(s)),
+    ];
+  }
 
   CallShare? shareFor(CallSourceId id) {
     if (id.kind != CallSourceKind.screen) return null;

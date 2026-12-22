@@ -1,0 +1,275 @@
+{
+  "_": [
+    "Issue #216 on a DM call: a shares Screen 1, b watches and stops from the call bar. Fresh Windows peers.",
+    "run: as issue216_stop_watching, -Peers a=windows:<x>,b=windows:<y>"
+  ],
+  "peers": [
+    "a",
+    "b"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "from": "provider",
+      "key": "peerId",
+      "as": "PEER_A"
+    },
+    {
+      "peer": "b",
+      "op": "capture",
+      "from": "provider",
+      "key": "peerId",
+      "as": "PEER_B"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > text:Add friend",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Paste an ID, or type a nickname",
+      "value": "${PEER_A}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Send request",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Needs Attention",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Accept",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:probe-a",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:_FriendsManager > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "gone": "type:_FriendsManager",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:probe-a"
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "field",
+      "value": "route check ${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "key",
+      "value": "enter"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:probe-b",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:probe-b"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:route check ${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Start voice call",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Accept",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Accept",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "active",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "log",
+      "message": "leg 1: a shares Screen 1, b watches"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Share",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Watch",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Watch",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:ShareTile",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 5000,
+      "why": "Frames decrypt and the cryptor reports its state."
+    },
+    {
+      "peer": "b",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "sw216-dm-01-watching"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "type:CallStageBar > semantics:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "provider": "dmShareSeal",
+      "matches": "in=- ",
+      "timeout_ms": 15000,
+      "why": "The watched leg closed."
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "text:Watch",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "b",
+      "op": "expect_count",
+      "target": "type:CallStageBar > semantics:Stop watching",
+      "value": 0
+    },
+    {
+      "peer": "b",
+      "op": "hover_at",
+      "x": 5,
+      "y": 400
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "sw216-dm-02-stopped"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 1500
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Leave the call",
+      "index": 0
+    },
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "callStatus",
+      "equals": "idle",
+      "timeout_ms": 20000
+    }
+  ]
+}

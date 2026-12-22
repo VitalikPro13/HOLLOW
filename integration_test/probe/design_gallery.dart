@@ -750,7 +750,6 @@ class _CallsSample extends StatelessWidget {
           onLayout: () {},
           fullscreen: false,
           onFullscreen: () {},
-          watching: false,
           leaveLabel: 'Leave the room',
           onLeave: () {},
         );

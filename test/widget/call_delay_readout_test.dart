@@ -84,7 +84,6 @@ CallBarModel _bar(CallRouteSubject route) => CallBarModel(
       onLayout: null,
       fullscreen: false,
       onFullscreen: null,
-      watching: false,
       leaveLabel: 'Leave the call',
       onLeave: () {},
       route: route,
