@@ -21,13 +21,16 @@ const kNodeTokenLabel = 'Setup token';
 const kNodeTokenHint = 'Printed by hollow-blobd setup-token';
 const kNodeSetupNote =
     'Run hollow-blobd setup-token on the node. It prints the token and the '
-    "node's fingerprint, which Hollow asks you to compare next.";
+    "node's fingerprint, which Hollow asks you to compare next. If you set "
+    'this node up before, run hollow-blobd node-key instead. It prints the '
+    'fingerprint, and you need no token.';
 const kNodeSetupLine =
     "Set up hollow-blobd on the node's computer first, then connect to it here.";
 const kNodeSetupInfo =
     'Run hollow-blobd setup-token on the node. It prints a setup token and the '
     "node's fingerprint. You type the token here and compare the fingerprint "
-    'before Hollow trusts the node.';
+    'before Hollow trusts the node. A node you set up before needs no token. '
+    'Run hollow-blobd node-key there to see its fingerprint.';
 const kNodeConnect = 'Connect';
 const kNodeConnectTitle = 'Connect a storage node';
 const kNodeChangeTitle = 'Change the node address';

@@ -70,7 +70,6 @@ CallBarModel _bar({DateTime? startedAt, CallRouteSubject? route}) =>
       onLayout: null,
       fullscreen: false,
       onFullscreen: null,
-      watching: false,
       leaveLabel: 'Leave the call',
       onLeave: () {},
       route: route,

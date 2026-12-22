@@ -1510,10 +1510,13 @@ and copy the folder to move the node. A node with a new key is a new node: every
 app that trusted the old key stops using the address and asks its owner to
 compare the new fingerprint.
 
-To hand a node to another person, or to claim it again after you lost all your
-devices, stop it, run `hollow-blobd release-owner` the same way as the setup
-token command above, start it, and print a new setup token. To remove it,
-choose **Remove this node** in the app first, so friends who use it are told,
+If you lose all your devices and restore from your recovery phrase, connect the
+node again in **Settings**, then **Storage node**, on a computer. It needs no
+setup token. Run `hollow-blobd node-key` the same way as the setup token command
+above to see the fingerprint you compare.
+
+To hand a node to another person, stop it, run `hollow-blobd release-owner` the
+same way, start it, and print a new setup token. To remove it, choose **Remove this node** in the app first, so friends who use it are told,
 then `sudo systemctl disable --now hollow-blobd` and delete
 `/var/lib/hollow-blobd`.
 

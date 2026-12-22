@@ -143,13 +143,15 @@ impl std::fmt::Debug for Plan {
     }
 }
 
-/// The partial's tag: unguessable from the blob id (it takes the key), fixed by the ref.
+/// The partial's tag: unguessable from the blob id (it takes the key), fixed by the ref and
+/// another for every other key or nonce prefix, so it also says which ref a fill failed with.
 pub(crate) fn part_tag(r: &BlobRef) -> String {
     let mut h = Sha256::new();
     h.update(b"hollow-blob-part1");
     if let (Ok(id), Ok(key)) = (BlobId::parse(&r.id), BlobKey::parse(&r.key)) {
         h.update(id.as_bytes());
         h.update(key.hex().as_bytes());
+        h.update(r.nonce.as_bytes());
     }
     hex::encode(&h.finalize()[..8])
 }
@@ -939,8 +941,9 @@ async fn failed(ctx: &FillCtx, p: &Plan, fail: ReadFailure) -> Outcome {
     let o = verdict(&fail);
     match o {
         Outcome::Ref => {
-            let (c, fid, part) = (ctx.clone(), p.fid.clone(), p.partial.clone());
-            blocking(move || strip(&c, &fid, &part, "the node's index or chunk failed the ref")).await;
+            let c = ctx.clone();
+            let (fid, tag, part) = (p.fid.clone(), p.tag.clone(), p.partial.clone());
+            return blocking(move || strip(&c, &fid, &tag, &part, "the node's index or chunk failed the ref")).await.unwrap_or(o);
         }
         Outcome::Unreachable | Outcome::Changed => mark_down(&p.target, &p.author, BACKOFF[0]),
         Outcome::HomeNetwork => tell_owner(ctx, p, false),
@@ -959,12 +962,16 @@ fn tell_owner(ctx: &FillCtx, p: &Plan, ok: bool) {
     let _ = ctx.cmd_tx.try_send(NodeCommand::NodeHealth(Box::new(send)));
 }
 
-fn strip(ctx: &FillCtx, fid: &str, partial: &Path, why: &str) {
-    if let Some(s) = lease(ctx) {
-        super::blob_ref::strip_blob(&s, fid, why);
-    }
+/// Strip the ref this fill failed with and drop its partial. Only a ref stripped for good ends
+/// the ask as broken: after a friend's lent one the card waits for our own devices' ref.
+fn strip(ctx: &FillCtx, fid: &str, tag: &str, partial: &Path, why: &str) -> Outcome {
+    let done = lease(ctx).map(|s| super::blob_ref::strip_blob(&s, fid, tag, why));
     unlink_partial(partial);
     super::blob_stream::revoke_file(fid);
+    match done {
+        None | Some(super::blob_ref::Stripped::Dead) => Outcome::Ref,
+        Some(super::blob_ref::Stripped::Lent | super::blob_ref::Stripped::Replaced) => Outcome::NoPlan(NoPlan::NoRef),
+    }
 }
 
 /// Mark a node down for a later backoff step (the ask table knows the step).
@@ -1029,8 +1036,7 @@ fn complete_locked(ctx: &FillCtx, p: &Plan) -> Result<PathBuf, Outcome> {
         });
         drop(s);
         if bytes_differ {
-            strip(ctx, &p.fid, &p.partial, "the node bytes are not the file the message names");
-            return Err(Outcome::Ref);
+            return Err(strip(ctx, &p.fid, &p.tag, &p.partial, "the node bytes are not the file the message names"));
         }
         let fid = &p.fid;
         hollow_log!("[HOLLOW-SECURITY] A node fill of {fid} hashed right but its card refused it ({why}); nothing stripped");
@@ -1051,6 +1057,8 @@ fn complete_locked(ctx: &FillCtx, p: &Plan) -> Result<PathBuf, Outcome> {
         super::blob_stream::revoke_file(&p.fid);
         return Err(Outcome::Stopped);
     }
+    // These bytes hash to the file id, so a ref a friend lent us is as good as our own now.
+    let _ = s.prove_lent_blob(&p.fid);
     Ok(final_path)
 }
 

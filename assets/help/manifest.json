@@ -425,7 +425,7 @@
               "text": "A storage node is a computer you run, at home or rented, with hollow-blobd on it. It keeps copies of the files you send in direct messages, so your other devices and the friends you choose can get them while your phone or computer is off. It also lets you send direct message files larger than 34 MB."
             },
             {
-              "text": "To connect one, open Settings, then Storage node, on a computer. First run hollow-blobd setup-token on the node computer. It prints a setup token and the node's fingerprint. Hollow reads the fingerprint from the node itself and shows it to you. Connect only if the two match."
+              "text": "To connect one, open Settings, then Storage node, on a computer. First run hollow-blobd setup-token on the node computer. It prints a setup token and the node's fingerprint. Hollow reads the fingerprint from the node itself and shows it to you. Connect only if the two match. After restoring from your recovery phrase you connect the same node again without a token. Run hollow-blobd node-key there to see its fingerprint."
             },
             {
               "text": "If the node later answers with a different key, Hollow stops using it and says so. Reinstalled it yourself? Compare the new fingerprint with what hollow-blobd node-key prints, then trust the new key. If you didn't, someone else may be answering at that address, so leave it."

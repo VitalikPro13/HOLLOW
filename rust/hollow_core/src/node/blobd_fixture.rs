@@ -88,6 +88,13 @@ impl Blobd {
         super::storage_nodes::claim(&self.client(), device, &self.endpoint(), &token, roster).await.expect("claim")
     }
 
+    /// The roster of the identity that holds the node, as it saved it.
+    pub(crate) fn owner_roster(&self) -> Option<Roster> {
+        use super::hbp_auth::{RosterAuthority, WriteAuthority};
+        let saved = self.node.store.lock().unwrap().kv_get("authority").ok().flatten();
+        RosterAuthority::new(self.node.node_pub, saved.as_deref()).roster().cloned()
+    }
+
     /// Blobs the node holds whole.
     pub(crate) fn blob_count(&self) -> usize {
         fn walk(p: &std::path::Path) -> usize {

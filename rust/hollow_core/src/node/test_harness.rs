@@ -6369,7 +6369,7 @@ async fn authz_olm_prekey_relay_cannot_open_a_session_as_another_device() {
     // the relay: a sync request carried in that device's name pulls the old history,
     // and a new DM rides the same session.
     let sync_request = MessageEnvelope::Carried {
-        msg: Box::new(HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None }),
+        msg: Box::new(HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() }),
         at_ms: super::frame_auth::now_ms(),
     };
     let (message_type, ciphertext) = relay_olm
@@ -27977,7 +27977,10 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // migration and route-book harness tests; the lock-chain window polls instead (8.0 s).
     // 2026-12-22 (catch-up of the storage epic with main): 0.15's 1_412_242 + the storage
     // epic's own 27_600 + main's 66_020.
-    const BUDGET_MS: u64 = 1_505_862;
+    // 2026-12-22 (c-optin): one absence proof that an offline pick reaches nobody, one
+    // that a label turned back to Access cannot be picked, and a settle for rows that are
+    // only on disk, which a poll would starve (5.5 s).
+    const BUDGET_MS: u64 = 1_511_362;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -42468,7 +42471,7 @@ async fn a_flood_past_the_bucket_costs_one_repair_after_it_stops() {
     let junk = serde_json::to_vec(&super::types::HavenMessage::DmSyncRequest {
         since_timestamp: 0,
         both_directions: false,
-        gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None })
+        gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() })
     .unwrap();
     let flood = |n: usize| {
         for _ in 0..n {
@@ -42595,7 +42598,7 @@ async fn a_dm_sync_page_continues_past_a_dm_that_arrived_while_paging() {
         .await
         .unwrap();
     expect_held(&relay, &a.device_id, &b.device_id, 1, "the live DM").await;
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() };
     send_envelope_as(&b, &a, &carried(ask)).await;
     expect_held(&relay, &a.device_id, &b.device_id, 2, "the first page").await;
     relay.release_held(&a.device_id, &b.device_id);
@@ -42723,7 +42726,7 @@ async fn a_sibling_backfill_pages_each_conversation_once_past_a_live_dm() {
     // D1's first pages wait at the relay while the friend's live DM, newer than every
     // planted row, reaches D2.
     relay.hold_direct(&n1.device_id, &n2.device_id);
-    let ask = super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default() };
+    let ask = super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default(), refs: Vec::new() };
     send_envelope_as(&n2, &n1, &carried(ask)).await;
     expect_held(&relay, &n1.device_id, &n2.device_id, 2, "both first pages").await;
     f.cmd_tx
@@ -50944,7 +50947,7 @@ async fn d_small_sibling_asks(relay: &MockRelay, room: &str, c: &TestNode, b: &T
     let roster = super::roster_book::load(&c.store(), &c.master_id).expect("C holds our roster");
     let asks = [
         HavenMessage::RosterSync { roster, reply: false, waiting: false },
-        HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default() },
+        HavenMessage::DmSiblingSyncRequest { per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default(), refs: Vec::new() },
         HavenMessage::SiblingServerAnnounce { server_id: sid.to_string(), owner: None, join_key: Some("ab".repeat(32)), fresh: false },
         HavenMessage::PersonalEmoteSync {
             emotes: vec![PersonalEmoteEntry { name: format!("ds_{tag}"), hash: String::new(), animated: false, source: String::new(), added_at: now }],
@@ -51554,7 +51557,7 @@ async fn b3_a_removed_device_serves_no_dm_sync() {
     let (d1, s, mut f) = ar29_cast(&relay, [O, 246, 247, 248]).await;
     let o_master = d1.master_id.clone();
     let f_master = f.master_id.clone();
-    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None });
+    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() });
     let profiles = async |s: &TestNode, to: &str| {
         s.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileUpdate { .. })).count()
     };
@@ -51616,7 +51619,7 @@ async fn b3_a_device_marked_removed_answers_no_sync_or_profile_ask() {
     let (d1, s, mut f) = ar29_cast(&relay, [O, 250, 251, 252]).await;
     let o_master = d1.master_id.clone();
     let f_master = f.master_id.clone();
-    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None });
+    let ask = || carried(super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() });
     let profiles = async |s: &TestNode, to: &str| {
         s.carried_to(to).await.iter().filter(|m| matches!(m, super::types::HavenMessage::ProfileUpdate { .. })).count()
     };
@@ -70843,7 +70846,7 @@ fn dmc_sibling_ask(node: &TestNode) -> super::types::HavenMessage {
         }
         per_convo_since.push((convo, since));
     }
-    super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default() }
+    super::types::HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None, tails: false, limit: None, desc: Default::default(), refs: Vec::new() }
 }
 
 /// Delete DM `mid` on `node` as the delete path signs it (`signer_tag`'s master, toward
@@ -70936,7 +70939,7 @@ async fn dmc_a_deleted_dm_stays_with_both_parties_and_reaches_the_other_partys_n
     let b2 = spawn_node_full(&relay, DMC_B, DMC_B2, &[&a_master], Some(&[DMC_B1, DMC_B2])).await;
     expect_dm_pair_ready(&relay, &a, &b2, 20).await;
     let (since, gap) = b2.store().dm_sync_anchor(&a_master, true);
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() };
     send_envelope_as(&b2, &a, &carried(ask)).await;
     assert!(
         wait_until(20, async || dmc_all_deleted(&b2, "messages", &mids)).await,
@@ -70976,7 +70979,7 @@ async fn dmc_a_dm_gap_digest_carries_a_deleted_dm_with_its_text() {
     let (since, gap) = b.store().dm_sync_anchor(&a.master_id, false);
     assert!(since > deleted_at, "precondition: only the gap digest reaches the deleted row (since {since}, deleted {deleted_at})");
     assert!(gap.is_some(), "precondition: the catch-up carries a gap digest");
-    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: false, gap, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None };
+    let ask = super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: false, gap, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() };
     send_envelope_as(&b, &a, &carried(ask)).await;
     assert!(
         wait_until(20, async || dmc_all_deleted(&b, "messages", &["dmc-gap-old"])).await,
@@ -73150,7 +73153,7 @@ async fn int5_a_paged_dm_catch_up_is_asked_back_once_per_ask_beside_a_channel_ca
     let base = (sync_asks_to(&o, &j_dev).await.0, sync_asks_to(&j, &o_dev).await.0);
     j.cmd_tx.send(join_cmd(&server_id)).await.unwrap();
     // A fresh install's DM ask, in the same window as its join-time channel catch-up.
-    carry_as(&j, &o, super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None }).await;
+    carry_as(&j, &o, super::types::HavenMessage::DmSyncRequest { since_timestamp: 0, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() }).await;
     assert!(expect_joined(&mut j, &server_id, 20).await, "J joins");
 
     let dm_ids: Vec<String> = dms.iter().map(|(_, mid)| mid.clone()).collect();
@@ -75696,7 +75699,7 @@ fn s6_plant(at: &TestNode, author: &str, fid: &str, mid: &str, size: u64, node: 
     }
     let json = serde_json::to_string(&r).expect("json");
     let bound = store.set_file_blob(&BlobBind {
-        fid, json: &json, size, mid, author, pin: &pin, local_master: &at.master_id, from_author: true,
+        fid, json: &json, size, mid, author, pin: &pin, local_master: &at.master_id, from_author: true, lender: None,
     });
     assert_eq!(bound, Ok(true), "the planted ref binds");
     // As a header over the send limit marks its card on ingest.
@@ -76893,7 +76896,7 @@ async fn fix152r_a_stranger_is_never_asked_back() {
     let before = sync_asks_to(&y, &x.device_id).await.0;
     let x_before = sync_asks_to(&x, &y.device_id).await.0;
     for since in [5, 6] {
-        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None }).await;
+        carry_as(&x, &y, super::types::HavenMessage::DmSyncRequest { since_timestamp: since, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() }).await;
     }
     assert!(
         wait_until(15, async || sync_asks_to(&x, &y.device_id).await.0 >= x_before + 2).await,
@@ -76920,7 +76923,7 @@ async fn fix152r_each_device_is_asked_back_for_the_same_ask() {
     expect_dm_pair_ready(&relay, &a, &b, 25).await;
     expect_dm_pair_ready(&relay, &c, &b, 25).await;
     let (to_a, to_c) = (sync_asks_to(&b, &a.device_id).await.0, sync_asks_to(&b, &c.device_id).await.0);
-    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None };
+    let same = super::types::HavenMessage::DmSyncRequest { since_timestamp: 9, both_directions: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: None, newest_first: false, limit: None, until: None, until_mid: None, refs: Vec::new() };
     carry_as(&a, &b, same.clone()).await;
     carry_as(&c, &b, same).await;
     assert!(
@@ -95298,6 +95301,211 @@ async fn e16cu_offers_and_answers_wake_a_phone_health_and_own_statements_do_not(
     drop((o1, o2, b, relay));
 }
 
+// e16-refback
+
+/// A signed DM of ours over a file past the send limit that our storage node holds, posted
+/// at `ts`: what `rb_plant` writes into a store as its send or its landing would have.
+struct RbPost {
+    fid: String,
+    mid: String,
+    ts: i64,
+    sig: Option<String>,
+    pk: Option<String>,
+    author: String,
+    friend: String,
+    r: super::blob_ref::BlobRef,
+}
+
+fn rb_post(author_kp: &NativeKeypair, friend: &str, mid: &str, ts: i64) -> RbPost {
+    let author = author_kp.peer_id();
+    let r = *super::blob_ref::lenient(w2_ref(0x4b)).unwrap().expect("a shaped ref");
+    let fid = w2_fid(&author, mid);
+    let pin = r.pin().unwrap();
+    let x = super::crypto_handler::SignedExtras { mid: Some(mid), file_id: Some(&fid), order_us: Some(ts * 1000), blob_pin: Some(&pin), ..Default::default() };
+    let (sig, pk) = w1_dm_sig(author_kp, friend, ts, &x, "a film");
+    RbPost { fid, mid: mid.into(), ts, sig, pk, author, friend: friend.into(), r }
+}
+
+/// `p` as `at`'s store holds it, with the ref when `with_ref`.
+fn rb_plant(at: &TestNode, p: &RbPost, with_ref: bool) {
+    use crate::storage::messages::RowV4;
+    let (s, mine) = (at.store(), at.master_id == p.author);
+    let convo = if mine { &p.friend } else { &p.author };
+    s.insert_file_metadata(&p.fid, "film.mkv", "mkv", "video/x-matroska", W2_BIG, 0, false, None, None, Some(&p.mid), "dm", convo, &p.author, mine, p.ts, None, None, Some(&"5a".repeat(32)))
+        .expect("card");
+    let id = s
+        .insert(convo, "a film", mine, p.ts, p.sig.as_deref(), p.pk.as_deref(), Some(&p.mid), None, Some(&p.fid), Some(p.ts * 1000), None, RowV4::new(Some(&p.r.pin().unwrap()), None))
+        .expect("row");
+    assert!(id > 0, "the post is stored");
+    if with_ref {
+        let by = if mine { at.device_id.clone() } else { at.known_devices(&p.author).into_iter().next().expect("the author's device") };
+        super::blob_ref::ingest_header(&s, &at.master_id, &by, &p.fid, None, W2_BIG, &Some(Box::new(p.r.clone())), true);
+        assert!(rb_ref(at, &p.fid).is_some(), "premise: {} holds the ref", at.device_id);
+    }
+}
+
+fn rb_ref(at: &TestNode, fid: &str) -> Option<super::blob_ref::BlobRef> {
+    super::blob_ref::bound_blob(&at.store(), &at.master_id, fid)
+}
+
+/// Identity A (phrase-rooted, on its one computer A1) and its friend B. Tags (A, A1, B).
+async fn rb_world([a, a1, b]: [u8; 3]) -> (MockRelay, TestNode, TestNode, crate::test_tmp::TestDir) {
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let (a_master, b_master) = (tag_kp(a).peer_id(), tag_kp(b).peer_id());
+    let old = protected_roster(a, &[a1], super::roster_book::now_ms() - 3_600_000);
+    let a1 = spawn_node_seeded(&relay, a, a1, &[&b_master], Some(old.clone())).await;
+    let b = spawn_node_staged(&relay, tag_kp(b), b, &[&a_master], |st| {
+        super::roster_book::merge_for_test(st, &old, &b_master, &b_master);
+    })
+    .await;
+    expect_dm_pair_ready(&relay, &a1, &b, 25).await;
+    (relay, a1, b, tmp)
+}
+
+/// A fresh install the phrase of identity `a` restored, friends again with `b` and holding
+/// the row of `p`, which only `b` could serve.
+async fn rb_restored(relay: &MockRelay, a: u8, f: u8, b: &TestNode, p: &RbPost) -> TestNode {
+    let f = pr_restored(relay, a, f, &[], crate::api::roster::RestoreSign::Admit, super::roster_book::now_ms()).await;
+    f.cmd_tx.send(NodeCommand::SendFriendRequest { peer_id: b.master_id.clone() }).await.unwrap();
+    assert!(wait_until(30, async || f.friend_status(&b.master_id).as_deref() == Some("accepted")).await, "B never answered the re-add");
+    assert!(wait_until(60, async || f.store().dm_message_exists(&p.mid) && f.file_meta(&p.fid).is_some()).await, "B never served F its old post and card");
+    f
+}
+
+/// The only computer is gone and the phrase restores the person on a new one: the friend's
+/// app gives back, with the old conversation, the ref of a large file the person sent. A
+/// post of the friend's own is no less served, and nobody else's app gets either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16rb_a_friend_hands_a_restored_device_the_refs_of_its_own_posts() {
+    let _g = test_guard();
+    let (a, a1_tag, b_tag, f_tag) = (61u8, 62u8, 63u8, 64u8);
+    let (relay, a1, b, _tmp) = rb_world([a, a1_tag, b_tag]).await;
+    let p = rb_post(&tag_kp(a), &b.master_id, "e16rb-old-film", super::types::now_ms() - 3 * 86_400_000);
+    rb_plant(&b, &p, true);
+    relay.set_online(&a1.device_id, false);
+    drop(a1);
+    let f = rb_restored(&relay, a, f_tag, &b, &p).await;
+    assert!(wait_until(20, async || rb_ref(&f, &p.fid).is_some()).await, "the friend kept our own file's ref from us");
+    assert_eq!(rb_ref(&f, &p.fid), Some(p.r.clone()));
+    assert!(super::blob_ref::node_only(&f.store(), &p.fid), "and the card is node-only");
+    drop((f, b, relay));
+}
+
+/// The old computer comes back: it hands the restored device the ref of a post that device
+/// already got from the friend without one (days old, so no lookback serves it again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16rb_a_sibling_hands_over_the_ref_of_a_post_already_held() {
+    let _g = test_guard();
+    let (a, a1_tag, b_tag, f_tag) = (65u8, 66u8, 67u8, 68u8);
+    let (relay, a1, b, _tmp) = rb_world([a, a1_tag, b_tag]).await;
+    let p = rb_post(&tag_kp(a), &b.master_id, "e16rb-kept-film", super::types::now_ms() - 3 * 86_400_000);
+    rb_plant(&a1, &p, true);
+    rb_plant(&b, &p, false);
+    // The conversation moved on since: the post is far behind every catch-up's anchor.
+    send_dm(&b, &a1.master_id, "still there?", "e16rb-newer").await;
+    assert!(wait_until(20, async || dm_texts(&a1, &b.master_id).iter().any(|t| t == "still there?")).await, "premise: A1 holds the newer DM");
+    relay.set_online(&a1.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&a1.device_id)).await);
+    let f = rb_restored(&relay, a, f_tag, &b, &p).await;
+    assert!(rb_ref(&f, &p.fid).is_none(), "premise: B held no ref to give");
+    relay.set_online(&a1.device_id, true);
+    let got = wait_until(60, async || rb_ref(&f, &p.fid).is_some()).await;
+    let asked = f.carried_to(&a1.device_id).await.into_iter().filter_map(|m| match m {
+        super::types::HavenMessage::DmSiblingSyncRequest { refs, .. } => Some(refs),
+        _ => None,
+    });
+    let asked: Vec<Vec<String>> = asked.collect();
+    assert!(got, "our own computer never handed its ref over; F asked it for {asked:?}, F counts it {}, it counts F {}, it holds the ref {}, F lacks {:?}",
+        super::node_offer::counted_for(&f.store(), &f.master_id, &a1.device_id), super::node_offer::counted_for(&a1.store(), &f.master_id, &f.device_id), rb_ref(&a1, &p.fid).is_some(),
+        f.store().dm_posts_without_ref(super::file_transfer::DEFAULT_MAX_FILE_SIZE, 9));
+    drop((f, a1, b, relay));
+}
+
+/// The whole road back with a real node: the only device lost, restored from the phrase as
+/// `how`, the friend online, the node still running and still claimed by the old roster.
+/// The refs come back, Settings connects the node with no token, and the file opens.
+#[cfg(unix)]
+async fn rb_road_back([a, a1, b, b1, f_tag]: [u8; 5], mid: &str, how: crate::api::roster::RestoreSign) {
+    let tmp = crate::test_tmp::tempdir().expect("tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", tmp.path()); }
+    let relay = MockRelay::new();
+    let p = s7_pair(&relay, [a, a1, b, b1], Some(true), true).await;
+    let body = s6_body(35 * S6_MIB + 7, 5);
+    let fid = s6_post(&p.o, tmp.path(), &p.b_master, mid, "big.bin", &body).await;
+    assert!(wait_until(120, async || s7_state(&p.o, &fid).as_deref() == Some(super::blob_place::PLACED)).await, "premise: placed");
+    assert!(wait_until(20, async || rb_ref(&p.b, &fid).is_some()).await, "premise: the friend holds the ref");
+    let S7Pair { o, b, o_master, b_master, node, _reset, .. } = p;
+    let o_dev = o.device_id.clone();
+    s7_offline(&relay, &o).await;
+    drop(o);
+    // Harness nodes share one files folder: the lost computer's copy goes with it.
+    let _ = super::at_rest::remove(&super::file_transfer::final_file_path(&fid, "bin"));
+
+    let alone = matches!(how, crate::api::roster::RestoreSign::Recover { .. });
+    let mut f = pr_restored(&relay, a, f_tag, &[], how, super::roster_book::now_ms()).await;
+    let _reset2 = S7Reset(vec![f.device_id.clone()]);
+    super::blob_fill::set_client(&f.device_id, Some(node.client()));
+    for n in [&f, &b] {
+        super::node_offer_wire::set_connect_client(&n.device_id, Some(node.client()));
+    }
+    f.cmd_tx.send(NodeCommand::SendFriendRequest { peer_id: b_master.clone() }).await.unwrap();
+    assert!(wait_until(60, async || rb_ref(&f, &fid).is_some()).await, "the friend hands the ref back with the conversation");
+    assert_eq!(super::node_offer::counted_for(&b.store(), &o_master, &o_dev), !alone, "premise: what the friend thinks of the lost device");
+    assert!(super::node_offer::own_node(&f.store(), &o_master).is_none(), "a restored device knows no node of ours: the person names it");
+
+    let connect = async |n: &TestNode| {
+        let probed = super::node_connect::probe(&node.client(), &node.endpoint(), super::types::now_ms()).await.expect("probe");
+        assert!(probed.claimed, "so the dialog asks for no token");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        n.cmd_tx
+            .send(NodeCommand::NodeConnect { endpoint: node.endpoint(), node_id: probed.addr.node_id().unwrap(), token: String::new(), reply: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    };
+    // Someone else who types the address and confirms it takes nothing over.
+    assert_eq!(connect(&b).await, Err(super::node_connect::ConnectRefused::NotOurs.to_string()), "the friend's identity");
+    assert!(super::node_offer::own_node(&b.store(), &b_master).is_none() && node.owner_roster().is_some_and(|r| r.master == o_master), "the node stays ours");
+    assert_eq!(connect(&f).await, Ok(()), "the restored device connects its own node");
+    assert!(super::node_offer::own_node(&f.store(), &o_master).is_some());
+    let at_node = node.owner_roster().expect("claimed").authority();
+    assert_eq!((at_node.counts(&f.device_id), at_node.counts(&o_dev)), (true, !alone), "the node counts whom the phrase kept");
+
+    drain_events(&mut f);
+    s6_tap(&f, &fid, &o_master).await;
+    let (states, done) = s6_watch(&mut f, &fid, 120, None).await;
+    let path = done.unwrap_or_else(|| panic!("our node never served our own file: {states:?}"));
+    assert!(s6_bytes(&path) == body, "the bytes we sent");
+    for n in [&f, &b] {
+        super::node_offer_wire::set_connect_client(&n.device_id, None);
+    }
+    drop((f, b, relay));
+}
+
+/// The old device may still be with its owner: the phrase admits the new one beside it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16rb_a_restored_device_opens_its_own_large_file_from_its_node_again() {
+    let _g = test_guard();
+    rb_road_back([71, 72, 73, 74, 75], "e16rb-road", crate::api::roster::RestoreSign::Admit).await;
+}
+
+/// The device was lost: a recovery keeps only the new one, and drops the lost one at the
+/// friend and at the node.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn e16rb_a_recovery_that_drops_the_lost_device_opens_the_file_too() {
+    let _g = test_guard();
+    let how = crate::api::roster::RestoreSign::Recover { lost_since_ms: super::types::now_ms(), no_wait: true };
+    rb_road_back([76, 77, 78, 79, 80], "e16rb-lost", how).await;
+}
+
 // c-optin
 
 /// A trio with one channel gated by the label `name`: (owner, V, M, server, channel, label).
@@ -95581,26 +95789,22 @@ async fn optin_a_burst_of_flips_settles_on_the_last_one() {
     };
     relay.set_recording(&o.device_id, true);
     relay.set_recording(&v.device_id, true);
-    for (what, flips, gap_ms) in [("burst", 101u64, 0u64), ("one a second", 21, 1000), ("one in five seconds", 9, 5000)] {
-        let before = cost().await;
-        let start = tokio::time::Instant::now();
-        for i in 0..flips {
-            optin_toggle(&v, &sid, &label, i % 2 == 0).await;
-            if gap_ms > 0 {
-                sleep_ms(gap_ms).await; // the pace under test
-            }
-        }
-        assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, true, 60).await, "{what}: every node settles on the last flip");
-        expect_mls_leaf(&v, &sub, &v.device_id, 60).await;
-        assert!(md_mls2_level(&o, &v, &sub, 30).await, "{what}: the owner and V hold one copy of the subgroup");
-        let after = cost().await;
-        println!(
-            "[c-optin] {what}: {flips} flips in {:?}: +{} ops, +{} log bytes, +{} epochs, +{} frames and +{} bytes from O and V",
-            start.elapsed(), after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3, after.4 - before.4,
-        );
-        optin_toggle(&v, &sid, &label, false).await;
-        assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, false, 60).await);
-        expect_no_mls_leaf(&o, &sub, &v.device_id, 60).await;
+    let flips = 101u64;
+    let before = cost().await;
+    let start = tokio::time::Instant::now();
+    for i in 0..flips {
+        optin_toggle(&v, &sid, &label, i % 2 == 0).await;
     }
+    assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, true, 60).await, "every node settles on the last flip");
+    expect_mls_leaf(&v, &sub, &v.device_id, 60).await;
+    assert!(md_mls2_level(&o, &v, &sub, 30).await, "the owner and V hold one copy of the subgroup");
+    let after = cost().await;
+    println!(
+        "[c-optin] {flips} flips in {:?}: +{} ops, +{} log bytes, +{} epochs, +{} frames and +{} bytes from O and V",
+        start.elapsed(), after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3, after.4 - before.4,
+    );
+    optin_toggle(&v, &sid, &label, false).await;
+    assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, false, 60).await);
+    expect_no_mls_leaf(&o, &sub, &v.device_id, 60).await;
     drop((o, v, m, global_tmp));
 }

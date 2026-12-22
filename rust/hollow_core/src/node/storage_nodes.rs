@@ -471,26 +471,58 @@ pub(crate) async fn claim(
     Ok(node)
 }
 
+/// What a claimed node answers this device's read of its roster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Serves {
+    /// It serves our own roster to this device: our identity's node.
+    Us,
+    /// It says our identity holds it and its roster does not count this device.
+    NotThisDevice,
+    /// Another identity's, or no reason we act on.
+    NotUs,
+}
+
 /// Whether `node` already serves `master`'s roster to this device's pass: the node judged
-/// the request by the roster it holds, so a yes means it is our identity's node.
-pub(crate) async fn serves_us(t: &dyn NodeTransport, device: &NativeKeypair, master: &str, node: &NodeAddr) -> Result<bool, String> {
+/// the request by the roster it holds, so a yes means it is our identity's node. The pass
+/// names our identity only as its scope's hash, which another identity's node refuses first.
+pub(crate) async fn serves_us(t: &dyn NodeTransport, device: &NativeKeypair, master: &str, node: &NodeAddr) -> Result<Serves, String> {
     let reply = admin_request(t, device, &hbp_auth::personal_scope(master), node, "GET", "/admin/roster", Vec::new()).await?;
+    let not_counted = || serde_json::from_slice::<serde_json::Value>(&reply.body).is_ok_and(|v| v["error"] == "not_counted");
     match reply.status {
         200 if reply.body.len() <= MAX_ROSTER_BYTES => {
-            Ok(serde_json::from_slice::<Roster>(&reply.body).is_ok_and(|r| r.master == master))
+            let ours = serde_json::from_slice::<Roster>(&reply.body).is_ok_and(|r| r.master == master);
+            Ok(if ours { Serves::Us } else { Serves::NotUs })
         }
+        403 if not_counted() => Ok(Serves::NotThisDevice),
+        401 | 403 => Ok(Serves::NotUs),
+        _ => Err(refused(&reply)),
+    }
+}
+
+/// Show a claimed node of ours the statements that make this device counted, and no others,
+/// for `node_connect::connect` alone: `false` when the node refuses them, or when the roster
+/// we hold does not count this device (nothing is sent then).
+pub(crate) async fn show_device(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, roster: &Roster) -> Result<bool, String> {
+    let Some(shown) = roster.placing_subset(&device.peer_id()) else { return Ok(false) };
+    let reply = post_roster(t, device, node, &shown).await?;
+    match reply.status {
+        200 => Ok(true),
         401 | 403 => Ok(false),
         _ => Err(refused(&reply)),
     }
 }
 
-/// Push our roster to one node; the node's digest after its merge.
-pub(crate) async fn push_roster(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, roster: &Roster) -> Result<String, String> {
+async fn post_roster(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, roster: &Roster) -> Result<NodeReply, String> {
     let body = serde_json::to_vec(roster).map_err(|e| e.to_string())?;
     if body.len() > MAX_ROSTER_BYTES {
         return Err("Our roster is over the size a node takes".into());
     }
-    let reply = admin_request(t, device, &hbp_auth::personal_scope(&roster.master), node, "POST", "/admin/roster", body).await?;
+    admin_request(t, device, &hbp_auth::personal_scope(&roster.master), node, "POST", "/admin/roster", body).await
+}
+
+/// Push our roster to one node; the node's digest after its merge.
+pub(crate) async fn push_roster(t: &dyn NodeTransport, device: &NativeKeypair, node: &NodeAddr, roster: &Roster) -> Result<String, String> {
+    let reply = post_roster(t, device, node, roster).await?;
     if reply.status != 200 {
         return Err(refused(&reply));
     }

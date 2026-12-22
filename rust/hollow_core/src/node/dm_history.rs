@@ -616,6 +616,7 @@ pub(crate) fn friend_desc_ask(since: i64, cursor: Option<&(i64, String)>, limit:
         limit: Some(limit),
         until: cursor.map(|c| c.0),
         until_mid: cursor.map(|c| c.1.clone()),
+        refs: Vec::new(),
     }
 }
 
@@ -637,6 +638,7 @@ pub(crate) fn sibling_fill_ask(held: &[String], convo: &str, since: i64, cursor:
         tails: false,
         limit: Some(FILL_LIMIT),
         desc: HashMap::from([(convo.to_string(), DescCursor { since, until: Some(RowCursor { ts: cursor.0, mid: cursor.1.clone() }) })]),
+        refs: Vec::new(),
     }
 }
 

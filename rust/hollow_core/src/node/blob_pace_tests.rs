@@ -167,3 +167,91 @@ fn s9_a_voice_calls_low_estimate_is_not_the_uplink() {
     t.note_call(true);
     assert_eq!(t.cap(t0), Some(UNKNOWN_CAPACITY / 4.0), "an old call's estimate is gone");
 }
+
+/// Five minutes of a call sending `out` kbit/s and an upload at its cap on an uplink of
+/// `line` kbit/s, a sample every two seconds: how many samples lost packets to the upload,
+/// and its average kbit/s. The line drops what is over it.
+fn call_on(t: &mut Throttle, line: f64, out: u64) -> (usize, f64) {
+    let mut now = Instant::now();
+    t.note_call(true);
+    t.note_sent(0, now);
+    let (mut over, mut up_sum) = (0, 0.0);
+    for _ in 0..150 {
+        let up = t.cap(now).unwrap() / KBIT;
+        now += Duration::from_secs(2);
+        t.note_sent((up * KBIT * 2.0) as u64, now);
+        let total = up + out as f64;
+        let lost = ((total - line) / total).max(0.0);
+        over += usize::from(lost > 0.02);
+        up_sum += up;
+        t.note_load(load(out, Some(300), Some(lost), Some(if lost > 0.0 { 400 } else { 40 })), now);
+    }
+    (over, up_sum / 150.0)
+}
+
+/// A line slower than we think, guessed or measured on another network, is found the first
+/// time the upload overruns it and stays found: the call is not broken every few seconds.
+#[test]
+fn s9_a_thin_line_is_found_and_stays_found() {
+    for line in [2_000.0, 1_500.0, 1_000.0, 700.0] {
+        let (over, up) = call_on(&mut Throttle::default(), line, 40);
+        assert!(over <= 5, "{line} kbit/s: {over} of 150 samples lose packets to our own upload");
+        assert!(up > line * 0.5, "{line} kbit/s: the upload is left {up:.0} kbit/s");
+    }
+    // 16 MiB parts to a node at home at 100 MB/s, then a call on a phone's 5 Mbit/s.
+    let mut t = Throttle::default();
+    t.note_body(16 * 1024 * 1024, Duration::from_secs_f64(16.0 * 1024.0 * 1024.0 / 100_000_000.0));
+    let (over, up) = call_on(&mut t, 5_000.0, 300);
+    assert!(over <= 5, "{over} of 150 samples lose packets on the slower network");
+    assert!(up > 2_500.0, "the upload is left {up:.0} kbit/s");
+    // A video call takes more than half of the line: what it sends is the line's too.
+    let mut video = Throttle::default();
+    video.note_body(8 * 1024 * 1024, Duration::from_secs_f64(8.0 * 1024.0 * 1024.0 / (2_000.0 * KBIT)));
+    let (over, up) = call_on(&mut video, 1_500.0, 800);
+    assert!(over <= 5 && up > 300.0, "{over} of 150 samples lose packets, the upload is left {up:.0} kbit/s");
+    // The next call starts from what was measured, not from what the last one found.
+    t.note_call(false);
+    t.note_call(true);
+    assert_eq!(t.cap(Instant::now()), Some(100_000_000.0 / 4.0));
+}
+
+/// Trouble says nothing about our line while nothing of ours is going out, and one blip on
+/// a fast line is won back within the call.
+#[test]
+fn s9_trouble_that_is_not_ours_costs_little() {
+    let fast = || {
+        let mut t = Throttle::default();
+        t.note_body(8 * 1024 * 1024, Duration::from_secs_f64(8.0 * 1024.0 * 1024.0 / (20_000.0 * KBIT)));
+        t.note_call(true);
+        t
+    };
+    let (clean, bad) = (load(40, Some(300), Some(0.0), Some(40)), load(40, Some(300), Some(0.2), Some(40)));
+    let mut now = Instant::now();
+    let mut t = fast();
+    t.note_load(clean, now);
+    let room = t.cap(now).unwrap();
+    for l in [bad, bad, bad].into_iter().chain([clean; 20]) {
+        now += Duration::from_secs(2);
+        t.note_load(l, now);
+    }
+    assert!((t.cap(now).unwrap() - room).abs() < 1.0, "no upload was going: the line is as fast as before");
+
+    let mut t = fast();
+    let mut run = |t: &mut Throttle, l: CallLoad| {
+        let up = t.cap(now).unwrap();
+        now += Duration::from_secs(2);
+        t.note_sent((up * 2.0) as u64, now);
+        t.note_load(l, now);
+        t.cap(now).unwrap()
+    };
+    run(&mut t, clean);
+    // It lasts: only the first sample shows the line, the next show what we slowed to.
+    for _ in 0..3 {
+        run(&mut t, bad);
+    }
+    let after = (0..15).map(|_| run(&mut t, clean)).last().unwrap();
+    assert!(after < room * 0.8, "what got through is believed: {after:.0} of {room:.0}");
+    assert!(after > room * 0.5, "and nothing less: {after:.0} of {room:.0}");
+    let later = (0..120).map(|_| run(&mut t, clean)).last().unwrap();
+    assert!((later - room).abs() < 1.0, "won back: {later:.0} of {room:.0}");
+}

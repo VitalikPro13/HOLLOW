@@ -84,7 +84,7 @@ class _Source extends CallStageSource {
         onLayout: () {},
         fullscreen: fullscreen,
         onFullscreen: onFullscreen,
-        watching: true,
+        watched: data.watchedShares,
         leaveLabel: 'Leave the room',
         onLeave: () {},
       );

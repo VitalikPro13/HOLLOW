@@ -1579,6 +1579,7 @@ pub(crate) fn sibling_next_page_request_from(held: &[String], convo: &str, since
     HavenMessage::DmSiblingSyncRequest {
         per_convo_since, gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(), gap_after: HashMap::new(), ask: None,
         tails: false, limit: None, desc: HashMap::new(),
+        refs: Vec::new(),
     }
 }
 
@@ -9808,9 +9809,9 @@ mod t1 {
         // Every DM page (since, gap, change; friend and sibling) is packed by `dm_sync_items_for`
         // for the asking device, so a card carries its blob ref only where `serve_for` admits it.
         let dm = include_str!("dm_sync.rs");
-        // Six: the four of 0.15 and the two newest-first pages (0.15.1), packed by
-        // `dm_history::desc_page`.
-        assert_eq!(dm.matches("MessageEnvelope::DmSyncBatch {").count() + dm.matches("MessageEnvelope::DmSiblingSyncBatch {").count(), 6, "a DM page built outside the packers");
+        // Seven: the four of 0.15, the two newest-first pages (0.15.1), packed by
+        // `dm_history::desc_page`, and a sibling's storage-node ref page (0.16).
+        assert_eq!(dm.matches("MessageEnvelope::DmSyncBatch {").count() + dm.matches("MessageEnvelope::DmSiblingSyncBatch {").count(), 7, "a DM page built outside the packers");
         assert!(dm.matches("super::sync_handler::dm_sync_items_for(store, ").count() >= 3, "a DM page skips the wire cut");
         assert!(!dm.contains("super::sync_handler::dm_sync_items(store, "), "a DM page packed without its asker");
         // Every packer names the asking device, so `serve_for` judges each page's refs for it.
