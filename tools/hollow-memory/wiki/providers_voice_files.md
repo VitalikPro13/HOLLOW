@@ -419,7 +419,7 @@ Master dispatcher `handleCallSignal(peerId, signalType, payload)` routes by `sig
 | `screen_answer` | `_handleScreenAnswer` | incoming |
 | `screen_ice` | `_handleScreenIce` | incoming |
 
-Until the call is accepted (and once it is being ended) only the types in `_beforeAccept` pass: invite, invite_busy, answered_elsewhere, accept, reject, end, busy, audio_state. Everything else, unknown types included, is dropped, since it could open the microphone or feed media (R-ME-21).
+Until the call is accepted (and once it is being ended) only the types in `_beforeAccept` pass: invite, invite_busy, answered_elsewhere, accept, reject, end, busy, audio_state. Everything else, unknown types included, is dropped, since it could open the microphone or feed media (R-ME-21). `reject`, `busy`, `end` and `answered_elsewhere` all close the media before the state goes idle (`_endWithMedia`), and `_cleanup` drops the recording marks of the call's peer: their `recording_stop` comes behind their `end` and is not heard any more.
 
 ### Signal Handlers Detail
 

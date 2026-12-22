@@ -297,6 +297,53 @@ void main() {
       expect(_Api.signals, isNot(contains('sdp_offer')));
     });
 
+    // Neither word ends a call that was picked up, but a peer may send it.
+    for (final word in ['reject', 'busy']) {
+      test('by a $word closes the microphone', () async {
+        final r = rig(live);
+        r.voice.micOpen = true;
+        await r.call.handleCallSignal('peer', word, 'c1');
+        await settle();
+        expect(r.c.read(callProvider).status, CallStatus.idle);
+        expect(r.voice.micOpen, isFalse);
+      });
+    }
+
+    test('as a newer one was accepted leaves that one a clean service',
+        () async {
+      final r = rig(accepted);
+      r.voice.tracksOwner = true;
+      final gate = r.voice.buildGate = Completer<void>();
+      final late = r.call.handleCallSignal('peer', 'sdp_offer', offer());
+      await settle();
+      await r.call.handleCallSignal('peer', 'end', 'c1');
+      await r.call.handleCallSignal('peer', 'invite', '{"call_id":"c2"}');
+      await r.call.acceptCall();
+      gate.complete();
+      await late;
+      r.voice.buildGate = null;
+      _Api.signals.clear();
+      await r.call.handleCallSignal('peer', 'sdp_offer', offer('c2'));
+      expect(r.voice.calls.last, 'handleOffer c2');
+      expect(_Api.signals, ['sdp_answer']);
+    });
+
+    test('takes the mark of a peer that recorded it with it', () async {
+      final r = rig(live);
+      final recorders = r.c.read(recordingProvider.notifier);
+      recorders.onRemoteRecordingStart('someone-else');
+      await r.call.handleCallSignal('peer', 'recording_start', 'c1');
+      expect(r.c.read(recordingProvider).remoteRecorders,
+          {'peer', 'someone-else'});
+      final gate = r.voice.endGate = Completer<void>();
+      final ending = r.call.handleCallSignal('peer', 'end', 'c1');
+      await settle();
+      await r.call.handleCallSignal('peer', 'recording_stop', 'c1');
+      gate.complete();
+      await ending;
+      expect(r.c.read(recordingProvider).remoteRecorders, {'someone-else'});
+    });
+
     test('never closes the media of the call that followed it', () async {
       final r = rig(accepted);
       final gate = r.voice.buildGate = Completer<void>();
@@ -332,10 +379,17 @@ class _Voice extends VoiceService {
   final calls = <String>[];
   bool micOpen = false;
   bool active = false;
+
+  /// Holds media the way the real service does, named by its call.
+  bool tracksOwner = false;
+  String? owner;
   Completer<void>? buildGate;
 
   @override
-  bool get hasActiveCall => active;
+  bool get hasActiveCall => active || owner != null;
+
+  @override
+  String? get activeCallId => owner;
 
   @override
   Future<String?> handleRenegotiationOffer(String sdp) async {
@@ -349,6 +403,7 @@ class _Voice extends VoiceService {
     calls.add('$what $callId');
     await buildGate?.future;
     micOpen = true;
+    if (tracksOwner) owner = callId;
     return 'v=0';
   }
 
@@ -378,6 +433,7 @@ class _Voice extends VoiceService {
     calls.add('endCall');
     await endGate?.future;
     micOpen = false;
+    owner = null;
   }
 }
 

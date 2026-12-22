@@ -32,6 +32,15 @@ void _log(String msg) {
   network_api.logFromDart(message: msg);
 }
 
+/// This media build was replaced by a newer one, or its call ended: what it
+/// made is freed and it has no answer to give.
+class MediaSuperseded implements Exception {
+  const MediaSuperseded();
+
+  @override
+  String toString() => 'MediaSuperseded: a newer build or an end took over';
+}
+
 /// Manages a dedicated voice/video RTCPeerConnection for 1:1 calls.
 ///
 /// Separate from [WebRtcService], which owns data-channel file transfers:
@@ -194,6 +203,31 @@ class VoiceService {
   int opusBitrate = 96000;     // default: 96 kbps (voice)
   bool opusStereo = false;     // default: mono
 
+  /// Counts [createOffer], [handleOffer] and [endCall], each of which owns the
+  /// media from its start on. A step that waited (an unanswered microphone
+  /// prompt can outlast a hang-up and a redial) compares it before it keeps or
+  /// touches anything: the newer owner's teardown ran before it had landed.
+  int _build = 0;
+
+  void _checkBuild(int build) {
+    if (build != _build) throw const MediaSuperseded();
+  }
+
+  /// getUserMedia for [build]; a capture that lands too late is freed here,
+  /// since nothing else knows of it.
+  Future<MediaStream> _capture(
+      int build, Map<String, dynamic> constraints) async {
+    final stream = await navigator.mediaDevices.getUserMedia(constraints);
+    if (build == _build) return stream;
+    _log('[HOLLOW-VOICE] Freeing a capture its call did not wait for');
+    try {
+      await _stopTracksAndDispose(stream);
+    } catch (e) {
+      _log('[HOLLOW-VOICE] late capture dispose failed (ignored): $e');
+    }
+    throw const MediaSuperseded();
+  }
+
   // SDP: offer / answer / ICE
 
   /// Creates the initial SDP offer for a DM call. Audio is always captured,
@@ -214,34 +248,42 @@ class VoiceService {
     // Tear down any prior session's media BEFORE capturing new media: capture
     // overwrites the stream fields, so a re-entrant call would orphan the
     // previous streams and their mic/V4L2 capturers.
+    final build = ++_build;
     await _teardownMedia(keepCandidatesForCallId: callId);
+    _checkBuild(build);
 
     _activePeerId = peerId;
     _activeCallId = callId;
 
     try {
-      await _captureLocalAudio();
+      await _captureLocalAudio(build);
+      _checkBuild(build);
       CallSetupTrace.markCurrent(CallSetupTrace.kGumAudio);
       if (withVideo) {
-        await _captureLocalVideo();
+        await _captureLocalVideo(build);
+        _checkBuild(build);
         CallSetupTrace.markCurrent(CallSetupTrace.kGumVideo);
       }
 
-      await _initPeerConnection(peerId, callId);
+      await _initPeerConnection(build, peerId, callId);
       CallSetupTrace.markCurrent(CallSetupTrace.kPc);
       await _addLocalAudioTracks();
+      _checkBuild(build);
 
       if (withVideo && _localVideoStream != null) {
         await _addLocalVideoTracks();
+        _checkBuild(build);
         _isVideoEnabled = true;
-        await _initLocalRenderer();
+        await _initLocalRenderer(build);
       }
 
       final offer = await _pc!.createOffer();
+      _checkBuild(build);
       final mungedOffer = _mungeOpusParams(offer.sdp!);
       CallSetupTrace.markCurrent(CallSetupTrace.kSdp);
       await _pc!.setLocalDescription(
           RTCSessionDescription(mungedOffer, offer.type));
+      _checkBuild(build);
       // Gathering starts here, not at createPeerConnection.
       CallSetupTrace.markCurrent(CallSetupTrace.kSld);
 
@@ -252,6 +294,7 @@ class VoiceService {
       // A throw mid-setup leaves a partially-built PC and capturers
       // stranded. Tear them down before propagating, or their thread-sets
       // leak.
+      if (build != _build) throw const MediaSuperseded();
       _log('[HOLLOW-VOICE] createOffer failed, tearing down: $e');
       await endCall();
       rethrow;
@@ -277,7 +320,9 @@ class VoiceService {
     // Tear down any prior session's media BEFORE capturing new media (see
     // createOffer), or a second inbound offer during the capture window
     // orphans the first session.
+    final build = ++_build;
     await _teardownMedia(keepCandidatesForCallId: callId);
+    _checkBuild(build);
 
     _activePeerId = peerId;
     _activeCallId = callId;
@@ -285,21 +330,25 @@ class VoiceService {
     _dumpSdp('OFFER-IN', sdp);
 
     try {
-      await _captureLocalAudio();
+      await _captureLocalAudio(build);
+      _checkBuild(build);
       CallSetupTrace.markCurrent(CallSetupTrace.kGumAudio);
       if (withVideo) {
-        await _captureLocalVideo();
+        await _captureLocalVideo(build);
+        _checkBuild(build);
         CallSetupTrace.markCurrent(CallSetupTrace.kGumVideo);
       }
 
-      await _initPeerConnection(peerId, callId);
+      await _initPeerConnection(build, peerId, callId);
       CallSetupTrace.markCurrent(CallSetupTrace.kPc);
       await _addLocalAudioTracks();
+      _checkBuild(build);
 
       if (withVideo && _localVideoStream != null) {
         await _addLocalVideoTracks();
+        _checkBuild(build);
         _isVideoEnabled = true;
-        await _initLocalRenderer();
+        await _initLocalRenderer(build);
       }
 
       // Record the BASELINE ICE credentials even though this is not a
@@ -309,14 +358,18 @@ class VoiceService {
       // recovery: silent in one direction, undecryptable in the other.
       _noteRemoteIceCredentials(sdp);
       await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+      _checkBuild(build);
       _remoteDescriptionSet = true;
       await _flushPendingCandidates();
+      _checkBuild(build);
 
       final answer = await _pc!.createAnswer();
+      _checkBuild(build);
       final mungedAnswer = _mungeOpusParams(answer.sdp!);
       CallSetupTrace.markCurrent(CallSetupTrace.kSdp);
       await _pc!.setLocalDescription(
           RTCSessionDescription(mungedAnswer, answer.type));
+      _checkBuild(build);
       // Gathering starts here, not at createPeerConnection.
       CallSetupTrace.markCurrent(CallSetupTrace.kSld);
 
@@ -326,6 +379,7 @@ class VoiceService {
     } catch (e) {
       // setRemoteDescription on an unsupported-codec SDP is a classic throw
       // point; dispose the partial PC and capturers before propagating.
+      if (build != _build) throw const MediaSuperseded();
       _log('[HOLLOW-VOICE] handleOffer failed, tearing down: $e');
       await endCall();
       rethrow;
@@ -509,6 +563,7 @@ class VoiceService {
     // Capture the id once: a later null on the native side breaks logging.
     final trackId = track.id;
     if (trackId == null) return false;
+    final build = _build;
 
     _log('[HOLLOW-VOICE] _checkRemoteVideoTrack: found video track '
         '$trackId without renderer — creating manually');
@@ -541,6 +596,10 @@ class VoiceService {
 
     final newRenderer = RTCVideoRenderer();
     await newRenderer.initialize();
+    if (build != _build) {
+      await _disposeStaleRemoteMedia(newRenderer, newStream, true);
+      return false;
+    }
     newRenderer.srcObject = newStream;
 
     _remoteRenderer = newRenderer;
@@ -753,6 +812,7 @@ class VoiceService {
 
   Future<bool> _toggleVideoInner() async {
     if (_pc == null) return false;
+    final build = _build;
 
     // LINUX: the prebuilt V4L2 capturer's StopCapture() does NOT join its
     // CaptureThread, so any close-then-reopen of /dev/video* races the
@@ -762,12 +822,12 @@ class VoiceService {
     // endCall where nothing reopens. The tradeoff is a camera LED that may
     // stay lit while "off"; Windows and macOS keep addTrack/removeTrack.
     if (Platform.isLinux) {
-      return await _toggleVideoLinux();
+      return await _toggleVideoLinux(build);
     }
 
     if (_isVideoEnabled) {
       await _disableVideoDesktop();
-    } else if (!await _enableVideoDesktop()) {
+    } else if (!await _enableVideoDesktop(build)) {
       return false;
     }
     return _isVideoEnabled;
@@ -816,7 +876,7 @@ class VoiceService {
 
   /// Desktop video-enable branch of [toggleVideo]. False when capture fails
   /// or no camera is available.
-  Future<bool> _enableVideoDesktop() async {
+  Future<bool> _enableVideoDesktop(int build) async {
     // addTrack a brand new sender: a fresh transceiver with a fresh ssrc, so
     // the remote gets a new onTrack event and builds a new renderer.
     _log('[HOLLOW-VOICE] Capturing camera for video enable');
@@ -827,8 +887,7 @@ class VoiceService {
         await _stopTracksAndDispose(_localVideoStream!);
         _localVideoStream = null;
       }
-      _localVideoStream =
-          await navigator.mediaDevices.getUserMedia(constraints);
+      _localVideoStream = await _capture(build, constraints);
       _capturedCameraDeviceId = preferredCameraDeviceId;
       final videoTracks = _localVideoStream!.getVideoTracks();
       if (videoTracks.isEmpty) {
@@ -856,8 +915,9 @@ class VoiceService {
       // setParameters is dropped natively, so the sampler re-asserts it.
       await applyVideoRung(_videoRung);
 
+      _checkBuild(build);
       _isVideoEnabled = true;
-      await _initLocalRenderer();
+      await _initLocalRenderer(build);
       _log('[HOLLOW-VOICE] Video enabled, camera active');
       _scheduleVideoStatsProbes('send');
       return true;
@@ -871,7 +931,7 @@ class VoiceService {
   /// the libwebrtc CaptureThread into an abort. The camera opens ONCE on the
   /// first enable and is paused via `enabled` thereafter; the device is
   /// released only at endCall.
-  Future<bool> _toggleVideoLinux() async {
+  Future<bool> _toggleVideoLinux(int build) async {
     if (_isVideoEnabled) {
       // Pause frames WITHOUT stopping the track or closing the device; keep
       // the sender and the m-line in place.
@@ -897,7 +957,7 @@ class VoiceService {
           track.enabled = true;
           _isVideoEnabled = true;
           // Make sure the local preview is showing again.
-          await _initLocalRenderer();
+          await _initLocalRenderer(build);
           _log('[HOLLOW-VOICE] Video resumed (Linux: reused open device)');
           _scheduleVideoStatsProbes('send');
           return true;
@@ -910,8 +970,7 @@ class VoiceService {
       // First enable of the call: open the device ONCE.
       final constraints = _videoCaptureConstraints(preferredCameraDeviceId,
           useFacingFallback: false);
-      _localVideoStream =
-          await navigator.mediaDevices.getUserMedia(constraints);
+      _localVideoStream = await _capture(build, constraints);
       _capturedCameraDeviceId = preferredCameraDeviceId;
       final videoTracks = _localVideoStream!.getVideoTracks();
       if (videoTracks.isEmpty) {
@@ -928,8 +987,9 @@ class VoiceService {
         await _constrainCameraCodecs(videoTrack.id!);
       }
       await applyVideoRung(_videoRung);
+      _checkBuild(build);
       _isVideoEnabled = true;
-      await _initLocalRenderer();
+      await _initLocalRenderer(build);
       _log('[HOLLOW-VOICE] Video enabled, camera active');
       _scheduleVideoStatsProbes('send');
       return true;
@@ -1200,12 +1260,12 @@ class VoiceService {
   /// Body of [setCameraDevice], run under [_videoToggleLock].
   Future<bool> _switchCameraDeviceLocked(String? deviceId) async {
     if (_pc == null || !_isVideoEnabled) return false;
+    final build = _build;
 
     // Capture the NEW camera first — on failure keep the old one.
     MediaStream newStream;
     try {
-      newStream = await navigator.mediaDevices
-          .getUserMedia(_videoCaptureConstraints(deviceId));
+      newStream = await _capture(build, _videoCaptureConstraints(deviceId));
     } catch (e) {
       _log('[HOLLOW-VOICE] Camera switch: getUserMedia failed: $e');
       return false;
@@ -1218,18 +1278,29 @@ class VoiceService {
     final newTrack = videoTracks.first;
 
     if (!await _swapVideoSender(newTrack, newStream)) return false;
+    if (build != _build) {
+      try {
+        await _stopTracksAndDispose(newStream);
+      } catch (_) {}
+      return false;
+    }
 
     final oldStream = _localVideoStream;
     _localVideoStream = newStream;
     _capturedCameraDeviceId = deviceId;
 
-    await _initLocalRenderer();
+    try {
+      await _initLocalRenderer(build);
+    } on MediaSuperseded {
+      // The new camera went with its call; the old one is still ours to free.
+    }
 
     if (oldStream != null) {
       try {
         await _stopTracksAndDispose(oldStream);
       } catch (_) {}
     }
+    if (build != _build) return false;
     _log('[HOLLOW-VOICE] Camera switched live to ${deviceId ?? "default"}');
     return true;
   }
@@ -1442,10 +1513,17 @@ class VoiceService {
   /// [keepCandidatesForCallId] survives the teardown: the peer may already
   /// have trickled candidates for the call being set up.
   Future<void> _teardownMedia({String? keepCandidatesForCallId}) async {
-    await _teardownLocalStreams();
-    await _teardownRenderersAndRemoteStream();
-    await _teardownPeerConnection();
-    await _teardownFrameCryptor();
+    final build = _build;
+    for (final step in [
+      _teardownLocalStreams,
+      _teardownRenderersAndRemoteStream,
+      _teardownPeerConnection,
+      _teardownFrameCryptor,
+    ]) {
+      await step();
+      // What is left is the newer build's, or already in its teardown.
+      if (build != _build) return;
+    }
 
     _discardPendingCandidates('teardown',
         keepCallId: keepCandidatesForCallId);
@@ -1454,24 +1532,19 @@ class VoiceService {
   }
 
   /// Stops and disposes the local mic and camera streams, each individually
-  /// guarded so one failure cannot strand the other.
+  /// guarded so one failure cannot strand the other. Both leave their fields
+  /// before the first await: a newer build may fill them meanwhile.
   Future<void> _teardownLocalStreams() async {
-    if (_localStream != null) {
+    final audio = _localStream;
+    final video = _localVideoStream;
+    _localStream = null;
+    _localVideoStream = null;
+    for (final stream in [?audio, ?video]) {
       try {
-        await _stopTracksAndDispose(_localStream!);
+        await _stopTracksAndDispose(stream);
       } catch (e) {
-        _log('[HOLLOW-VOICE] local audio dispose failed (ignored): $e');
+        _log('[HOLLOW-VOICE] local stream dispose failed (ignored): $e');
       }
-      _localStream = null;
-    }
-
-    if (_localVideoStream != null) {
-      try {
-        await _stopTracksAndDispose(_localVideoStream!);
-      } catch (e) {
-        _log('[HOLLOW-VOICE] local video dispose failed (ignored): $e');
-      }
-      _localVideoStream = null;
     }
   }
 
@@ -1518,7 +1591,10 @@ class VoiceService {
   Future<void> _teardownPeerConnection() async {
     final pc = _pc;
     _pc = null;
-    if (pc == null) return;
+    if (pc != null) await _closePeerConnection(pc);
+  }
+
+  Future<void> _closePeerConnection(RTCPeerConnection pc) async {
     try {
       await pc.close();
     } catch (e) {
@@ -1552,7 +1628,9 @@ class VoiceService {
     _tearingDown = true;
     stopVad();
 
+    final build = ++_build;
     await _teardownMedia();
+    if (build != _build) return;
 
     _activePeerId = null;
     _activeCallId = null;
@@ -1927,7 +2005,8 @@ class VoiceService {
 
   // Private: peer connection
 
-  Future<void> _initPeerConnection(String peerId, String callId) async {
+  Future<void> _initPeerConnection(
+      int build, String peerId, String callId) async {
     _tearingDown = false;
     _remoteIceUfrag = null;
     _lastSframeHeal = null;
@@ -1944,6 +2023,10 @@ class VoiceService {
     _logIceServerConfig(config);
 
     final pc = await createPeerConnection(config);
+    if (build != _build) {
+      await _closePeerConnection(pc);
+      throw const MediaSuperseded();
+    }
     _pc = pc;
 
     pc.onIceCandidate =
@@ -2088,7 +2171,7 @@ class VoiceService {
   /// Captures microphone audio into [_localStream], BEFORE the peer
   /// connection exists so getUserMedia latency (100-500 ms on Windows) does
   /// not eat into the ICE gathering window.
-  Future<void> _captureLocalAudio() async {
+  Future<void> _captureLocalAudio(int build) async {
     // Send the chain's settings (the first send creates the chain in the
     // background, while getUserMedia runs) and decide the WebRTC-NS fallback
     // BEFORE building constraints: a device whose chain already failed keeps
@@ -2128,9 +2211,11 @@ class VoiceService {
     if (!(isCallLive?.call() ?? true)) {
       overlayMic.release(OverlayMicHold.dmCall);
     }
+    // Never open the microphone for a call that is already gone.
+    _checkBuild(build);
 
     try {
-      _localStream = await navigator.mediaDevices.getUserMedia(constraints);
+      _localStream = await _capture(build, constraints);
       _capturedAudioInputDeviceId = preferredAudioInputDeviceId;
       final audioTracks = _localStream!.getAudioTracks();
       _log('[HOLLOW-VOICE] Got local audio, '
@@ -2262,13 +2347,13 @@ class VoiceService {
   /// Captures camera video into [_localVideoStream] BEFORE the peer
   /// connection, the same pre-capture pattern as audio. Initial call setup
   /// only; a mid-call enable goes through [toggleVideo].
-  Future<void> _captureLocalVideo() async {
+  Future<void> _captureLocalVideo(int build) async {
     _log('[HOLLOW-VOICE] Capturing camera (front=$_useFrontCamera, '
         'preferred=${preferredCameraDeviceId ?? "default"})');
     final constraints = _videoCaptureConstraints(preferredCameraDeviceId);
 
     try {
-      _localVideoStream = await navigator.mediaDevices.getUserMedia(constraints);
+      _localVideoStream = await _capture(build, constraints);
       _capturedCameraDeviceId = preferredCameraDeviceId;
       final videoTracks = _localVideoStream!.getVideoTracks();
       if (videoTracks.isEmpty) {
@@ -2305,6 +2390,7 @@ class VoiceService {
     final oldRenderer = _remoteRenderer;
     final oldStream = _remoteStream;
     final oldWasSynthetic = _remoteStreamIsSynthetic;
+    final build = _build;
 
     try {
       // Prefer the event-provided stream (libwebrtc owns it, we must NOT
@@ -2328,6 +2414,10 @@ class VoiceService {
 
       final newRenderer = RTCVideoRenderer();
       await newRenderer.initialize();
+      if (build != _build) {
+        await _disposeStaleRemoteMedia(newRenderer, newStream, newIsSynthetic);
+        return;
+      }
       newRenderer.srcObject = newStream;
       _log('[HOLLOW-VOICE] Remote video renderer initialized, '
           'track=${event.track.id}, stream=${newStream.id}');
@@ -2404,14 +2494,21 @@ class VoiceService {
     }
   }
 
-  Future<void> _initLocalRenderer() async {
-    if (_localRenderer != null) {
-      _localRenderer!.srcObject = null;
-      await _localRenderer!.dispose();
+  Future<void> _initLocalRenderer(int build) async {
+    final old = _localRenderer;
+    _localRenderer = null;
+    if (old != null) {
+      old.srcObject = null;
+      await old.dispose();
     }
-    _localRenderer = RTCVideoRenderer();
-    await _localRenderer!.initialize();
-    _localRenderer!.srcObject = _localVideoStream;
+    final renderer = RTCVideoRenderer();
+    await renderer.initialize();
+    if (build != _build) {
+      await renderer.dispose();
+      throw const MediaSuperseded();
+    }
+    _localRenderer = renderer;
+    renderer.srcObject = _localVideoStream;
     _log('[HOLLOW-VOICE] Local video renderer initialized');
   }
 
