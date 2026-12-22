@@ -6965,7 +6965,7 @@ impl MessageStore {
                  DELETE FROM app_settings WHERE key >= 'restore_witness_rec:' AND key < 'restore_witness_rec;';
                  DELETE FROM app_settings WHERE key = 'welcome_restore';
                  DELETE FROM app_settings WHERE key = 'own_phrase_statement';
-                 DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
+                 DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install', 'nsfw_channels_show');
                  DELETE FROM app_settings WHERE key >= 'age_consent:' AND key < 'age_consent;';
                  DELETE FROM image_verdicts;
                  DELETE FROM channel_history_known;
@@ -7011,7 +7011,7 @@ impl MessageStore {
                  DELETE FROM app_settings WHERE key >= 'restore_witness_rec:' AND key < 'restore_witness_rec;';
                  DELETE FROM app_settings WHERE key = 'welcome_restore';
                  DELETE FROM app_settings WHERE key = 'own_phrase_statement';
-                 DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install');
+                 DELETE FROM app_settings WHERE key IN ('age_gate_phones', 'age_gate_local', 'age_gate_asked', 'age_gate_store_install', 'nsfw_channels_show');
                  DELETE FROM app_settings WHERE key >= 'age_consent:' AND key < 'age_consent;';
                  DELETE FROM image_verdicts;",
             )
@@ -10818,6 +10818,12 @@ impl MessageStore {
         Ok(Some(mid))
     }
 
+    /// Run `body`'s setting reads and writes as one write no other connection cuts in
+    /// between, kept whole or not at all.
+    pub(crate) fn in_one_write<T>(&self, body: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        in_write_tx(&self.conn, |_| body())
+    }
+
     /// Load a setting by key. Returns None if not set.
     pub fn load_setting(&self, key: &str) -> Result<Option<String>, String> {
         let mut stmt = self
@@ -12363,6 +12369,21 @@ mod tests {
         store.scrub_device_secrets().unwrap();
         for key in keys {
             assert_eq!(store.load_setting(key).unwrap(), None, "a copy carried {key}");
+        }
+    }
+
+    /// "Show NSFW channels" is this device's own (#137): a linked or restored copy, and a
+    /// new device a phrase restore makes beside this database, start with it off.
+    #[test]
+    fn nsfwch_a_copy_or_a_new_device_starts_with_nsfw_channels_hidden() {
+        let key = crate::node::age_gate::SHOW_CHANNELS_KEY;
+        for copy in [true, false] {
+            let store = mem_store();
+            store.save_setting(key, "true").unwrap();
+            store.save_setting("kept", "x").unwrap();
+            if copy { store.scrub_device_secrets() } else { store.forget_device_secrets() }.unwrap();
+            assert_eq!(store.load_setting(key).unwrap(), None, "the switch stayed on (a copy: {copy})");
+            assert_eq!(store.load_setting("kept").unwrap().as_deref(), Some("x"));
         }
     }
 

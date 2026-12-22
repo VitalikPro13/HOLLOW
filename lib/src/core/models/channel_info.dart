@@ -27,7 +27,8 @@ class ChannelInfo {
   /// Whether the LOCAL user can see / post in this channel, computed by Rust
   /// with the full predicate (tier ladder + label gates + unexpired grants +
   /// SEND_MESSAGES). Dart must never re-implement that ladder. Defaults to true
-  /// for optimistically-constructed instances.
+  /// for optimistically-constructed instances. Both are false for a channel this
+  /// device hides as NSFW, which [nsfwHidden] tells from one without access.
   final bool meCanSee;
   final bool meCanPost;
 
@@ -38,6 +39,11 @@ class ChannelInfo {
   /// A voice channel's own text chat setting: 'server' (follow it), 'on' or
   /// 'off'. Only for the settings control; visibility reads [chatOpen].
   final String voiceChat;
+
+  /// Marked NSFW (#137), and hidden on this device for it though the person has
+  /// access: what a count of hidden channels may count.
+  final bool nsfw;
+  final bool nsfwHidden;
 
   /// Whether only some members may see it. Mirrors Rust `ChannelInfo::restricted`.
   bool get restricted =>
@@ -63,6 +69,8 @@ class ChannelInfo {
     this.meCanPost = true,
     this.chatOpen = true,
     this.voiceChat = 'server',
+    this.nsfw = false,
+    this.nsfwHidden = false,
   });
 
   ChannelInfo copyWith({
@@ -80,6 +88,8 @@ class ChannelInfo {
     bool? meCanPost,
     bool? chatOpen,
     String? voiceChat,
+    bool? nsfw,
+    bool? nsfwHidden,
   }) {
     return ChannelInfo(
       channelId: channelId ?? this.channelId,
@@ -96,6 +106,8 @@ class ChannelInfo {
       meCanPost: meCanPost ?? this.meCanPost,
       chatOpen: chatOpen ?? this.chatOpen,
       voiceChat: voiceChat ?? this.voiceChat,
+      nsfw: nsfw ?? this.nsfw,
+      nsfwHidden: nsfwHidden ?? this.nsfwHidden,
     );
   }
 }

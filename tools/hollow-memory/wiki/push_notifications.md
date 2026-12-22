@@ -305,7 +305,18 @@ db_passphrase) -> Vec<FetchedDm>`.
   one we do not hold, the NSE shows a neutral banner for a hidden server
   (`hollow_push_server_hidden`), and asks `hollow_push_server_age_restricted` so a wake
   whose posts could not be read names nothing (no server ids in userInfo) when the
-  server is flagged 18+ or not yet known not to be. A denied login (`account_denied`,
+  server is flagged 18+ or not yet known not to be.
+- **A channel this device hides as NSFW (#137, 0.15.3):** the wake fetches and stores as
+  always (members host each other's history, and the switch must not open on a hole), then
+  `try_process_channel_msg` reports the post as nothing new, a mention too.
+  `channel_notification_level` takes the stored server state and answers "nothing" for a
+  hidden channel, which also covers a post it could not open but whose frame names the
+  channel; the stored `notif:` choice is never touched, so nothing reaches the relay's
+  filters. A switch that will not read is not "hidden": the post comes back as the nameless
+  unread entry. `push_channel_meta_in` gives no channel name. One wake covers the server, so
+  another channel's post still banners from it. The iPhone extension needed no Swift change
+  (its nothing-new branch), Android no Kotlin change. Wiki `security_write_gates` §111.
+- A denied login (`account_denied`,
   `network_denied`) is a quiet empty fetch.
 
 ## FFI surface — api/network.rs

@@ -10,6 +10,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use super::hlc::{lane_of, HlcTimestamp, LANES};
+use super::limits::nsfw_key_channel;
 use super::members::MemberEvent;
 use super::operations::{CrdtOp, CrdtPayload, OpRef};
 use super::server_state::ServerState;
@@ -167,6 +168,7 @@ pub fn payload_kind(p: &CrdtPayload) -> PayloadKind {
         | P::ChannelSlowModeChanged { .. }
         | P::ChannelMediaOnlyChanged { .. }
         | P::ChannelVoiceChatChanged { .. }
+        | P::ChannelNsfwChanged { .. }
         | P::EmojiAdded { .. }
         | P::EmojiRemoved { .. }
         | P::StickerAdded { .. }
@@ -350,7 +352,7 @@ impl Judge<'_> {
                 }
             }
             K::Setting(k) => {
-                if AUTO_SETTINGS.contains(&k.as_str()) {
+                if AUTO_SETTINGS.contains(&k.as_str()) || nsfw_key_channel(k).is_some() {
                     auto()
                 } else {
                     RefoldClass::Review
@@ -385,7 +387,10 @@ impl Judge<'_> {
         let chan = |c: &str| r.channels.get(c).or_else(|| base.channels.get(c)).cloned();
         Some(match key {
             K::Name => P::ServerRenamed { new_name: r.name.read().clone() },
-            K::Setting(k) => P::ServerSettingChanged { key: k.clone(), value: r.settings.get(k).map(|x| x.read().clone()).unwrap_or_default() },
+            K::Setting(k) => match nsfw_key_channel(k) {
+                Some(c) => P::ChannelNsfwChanged { channel_id: c.to_string(), nsfw: r.is_channel_nsfw(c) },
+                None => P::ServerSettingChanged { key: k.clone(), value: r.settings.get(k).map(|x| x.read().clone()).unwrap_or_default() },
+            },
             K::Nickname(m) => P::NicknameChanged { peer_id: m.clone(), nickname: r.nicknames.get(m).map(|x| x.read().clone()).unwrap_or_default() },
             K::Twitch(m) => P::TwitchUsernameChanged { peer_id: m.clone(), twitch_username: r.twitch_usernames.get(m).map(|x| x.read().clone()).unwrap_or_default() },
             K::Pledge(m) => P::StoragePledgeChanged { peer_id: m.clone(), pledge_bytes: r.storage_pledges.get(m).map_or(0, |x| *x.read()) },

@@ -1618,6 +1618,7 @@ impl ServerState {
                     self.pinned_post_author.remove(channel_id);
                     self.stamps.pins.remove(channel_id);
                     self.stamps.pin_floor.remove(channel_id);
+                    self.settings.remove(&super::limits::nsfw_key(channel_id));
                     // Its grants go as lifted registers, never deleted entries: a late
                     // grant older than the removal must still find one (HOL-SEC-260).
                     if !self.folds_as_014() {
@@ -1709,6 +1710,14 @@ impl ServerState {
             CrdtPayload::ChannelVoiceChatChanged { channel_id, mode } => {
                 if self.channel_field(channel_id, at, |c| &mut c.voice) {
                     self.channel_mut(channel_id).voice_chat = *mode;
+                }
+            }
+
+            CrdtPayload::ChannelNsfwChanged { channel_id, nsfw } => {
+                let made_after = self.stamps.channels.get(channel_id).and_then(|c| c.created.as_ref()).is_some_and(|c| c > at);
+                if self.channels.contains_key(channel_id) && !made_after {
+                    let priority = self.author_priority(&op.author);
+                    merge_into(&mut self.settings, &super::limits::nsfw_key(channel_id), nsfw.to_string(), at, priority);
                 }
             }
 
@@ -2305,9 +2314,18 @@ impl ServerState {
             let value = r.read();
             setting_bound(key).is_none_or(|max| value.len() <= max) && limits::setting_shape_fits(key, value)
         });
+        // A mark stands only on a channel the state holds, made no later than the mark.
+        let (channels, stamps) = (&self.channels, &self.stamps.channels);
+        self.settings.retain(|key, r| {
+            limits::nsfw_key_channel(key).is_none_or(|c| {
+                channels.contains_key(c)
+                    && matches!(r.read().as_str(), "true" | "false")
+                    && stamps.get(c).and_then(|s| s.created.as_ref()).is_none_or(|made| made <= r.hlc())
+            })
+        });
         // Unknown keys share one budget, kept in key order so every replica keeps the same.
         let mut unknown: Vec<(String, usize)> =
-            self.settings.iter().filter(|(k, _)| setting_bound(k).is_none()).map(|(k, r)| (k.clone(), k.len() + r.read().len())).collect();
+            self.settings.iter().filter(|(k, _)| setting_bound(k).is_none() && limits::nsfw_key_channel(k).is_none()).map(|(k, r)| (k.clone(), k.len() + r.read().len())).collect();
         unknown.sort();
         let mut left = MAX_UNKNOWN_SETTING_BYTES;
         for (key, bytes) in unknown {
@@ -2542,6 +2560,18 @@ impl ServerState {
             .get("is_nsfw")
             .map(|reg| reg.read() == "true")
             .unwrap_or(false)
+    }
+
+    /// Whether `channel_id` is marked NSFW (#137): hidden on every device until its person
+    /// asks to see such channels (`node::age_gate::channel_hidden`). It changes nobody's
+    /// access: what we serve and who holds keys never ask it.
+    pub fn is_channel_nsfw(&self, channel_id: &str) -> bool {
+        self.settings.get(&super::limits::nsfw_key(channel_id)).is_some_and(|reg| reg.read() == "true")
+    }
+
+    /// Whether any channel is marked NSFW.
+    pub fn has_nsfw_channel(&self) -> bool {
+        self.channels.keys().any(|c| self.is_channel_nsfw(c))
     }
 
     /// Owner-configured max member count. `None` = unlimited (default).
@@ -2932,7 +2962,8 @@ impl ServerState {
             CrdtPayload::ChannelVisibilityChanged { channel_id, .. }
             | CrdtPayload::ChannelPostingChanged { channel_id, .. }
             | CrdtPayload::ChannelSlowModeChanged { channel_id, .. }
-            | CrdtPayload::ChannelMediaOnlyChanged { channel_id, .. } => {
+            | CrdtPayload::ChannelMediaOnlyChanged { channel_id, .. }
+            | CrdtPayload::ChannelNsfwChanged { channel_id, .. } => {
                 has(Permission::MANAGE_CHANNELS) && self.channels.contains_key(channel_id)
             }
             CrdtPayload::RoleChanged { peer_id, role: new_role, .. } => {
@@ -7013,3 +7044,6 @@ mod table_014_tests;
 #[cfg(test)]
 #[path = "app_bound_tests.rs"]
 mod app_bound_tests;
+#[cfg(test)]
+#[path = "nsfw_tests.rs"]
+mod nsfw_tests;

@@ -27935,7 +27935,9 @@ fn harness_fixed_sleep_budget_does_not_grow() {
     // 2026-12-22 (c-optin): one absence proof that an offline pick reaches nobody, one
     // that a label turned back to Access cannot be picked, and a settle for rows that are
     // only on disk, which a poll would starve (5.5 s).
-    const BUDGET_MS: u64 = 1_483_900;
+    // 2026-12-22 (c-nsfw): one absence proof over the 2 s ticks, that the relay learns
+    // nothing new from a mark, sleeps twice (5.0 s).
+    const BUDGET_MS: u64 = 1_488_900;
 
     let src = include_str!("test_harness.rs");
     // Built from pieces so this scan does not count its own source text.
@@ -91921,4 +91923,255 @@ async fn optin_a_burst_of_flips_settles_on_the_last_one() {
     assert!(optin_worn(&[&v, &o, &m], &sid, &v, &label, false, 60).await);
     expect_no_mls_leaf(&o, &sub, &v.device_id, 60).await;
     drop((o, v, m, global_tmp));
+}
+
+// c-nsfw
+
+/// Whether `node`'s running loop holds `cid` as marked NSFW.
+async fn nsfwch_marked(node: &TestNode, sid: &str, cid: &str) -> bool {
+    node.live_server_state(sid).await.is_some_and(|s| s.is_channel_nsfw(cid))
+}
+
+async fn nsfwch_set(node: &TestNode, sid: &str, cid: &str, nsfw: bool) {
+    node.cmd_tx.send(NodeCommand::SetChannelNsfw { server_id: sid.into(), channel_id: cid.into(), nsfw }).await.unwrap();
+}
+
+/// #137: a mark reaches members live and a returning one from a member that hides the
+/// channel itself, and that member goes on receiving, keeping and serving its posts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_mark_reaches_everyone_and_the_channel_is_still_kept_and_served() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, x, sid) = three_member_server(&relay, 91, 92, 97).await;
+    let cid = general_channel_of(&sid);
+    relay.set_online(&x.device_id, false);
+    drain_events(&mut m);
+    nsfwch_set(&o, &sid, &cid, true).await;
+    assert!(
+        wait_event(&mut m, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::ServerUpdated { server_id } if *server_id == sid)).await,
+        "M's app is told to read the server again",
+    );
+    assert!(wait_until(10, async || nsfwch_marked(&m, &sid, &cid).await).await, "the mark reached M");
+    let state = m.live_server_state(&sid).await.unwrap();
+    assert!(super::age_gate::channel_hidden(&m.store(), super::age_gate::Platform::Desktop, &state, &cid), "precondition: M hides it");
+
+    post_in(&o, &sid, &cid, "written while hidden").await;
+    let has = async |n: &TestNode| n.channel_messages(&sid, &cid).iter().any(|r| r.text == "written while hidden");
+    assert!(wait_until(15, async || has(&m).await).await, "a device that hides a channel keeps its posts");
+
+    // Only M, which hides the channel, is there when X comes back.
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&x.device_id, true);
+    assert!(wait_until(40, async || nsfwch_marked(&x, &sid, &cid).await).await, "the mark came with the catch-up");
+    assert!(wait_until(40, async || has(&x).await).await, "a device that hides a channel serves its history");
+    relay.set_online(&o.device_id, true);
+    nsfwch_set(&o, &sid, &cid, false).await;
+    for n in [&m, &x] {
+        assert!(wait_until(40, async || !nsfwch_marked(n, &sid, &cid).await).await, "the mark lifted on {}", n.device_id);
+    }
+    drop((o, m, x));
+}
+
+/// A plain member marks nothing: refused where it asks, and nobody hears of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_plain_member_marks_nothing() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut m, x, sid) = three_member_server(&relay, 98, 99, 101).await;
+    let cid = general_channel_of(&sid);
+    drain_events(&mut m);
+    nsfwch_set(&m, &sid, &cid, true).await;
+    assert!(
+        wait_event(&mut m, std::time::Duration::from_secs(10), |ev| matches!(ev, NetworkEvent::Error { message } if message.contains("Permission denied"))).await,
+        "M is told no",
+    );
+    // M's next post follows whatever the ask sent, so nothing needs waiting out.
+    post_in(&m, &sid, &cid, "after the refusal").await;
+    for n in [&o, &x] {
+        assert!(wait_until(15, async || n.channel_messages(&sid, &cid).iter().any(|r| r.text == "after the refusal")).await);
+    }
+    for n in [&o, &m, &x] {
+        assert!(!nsfwch_marked(n, &sid, &cid).await, "{} took a member's mark", n.device_id);
+    }
+    drop((o, m, x));
+}
+
+/// A server that holds a marked channel is never settled by its owner's word: a locked
+/// phone lists it only once its catch-up ended, the mark in hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_phone_joining_waits_for_its_catch_up() {
+    use super::age_gate::{channel_hidden, hidden, is_settled, Platform};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, mut j, sid) = joinfix_pair(&relay, 102, 103).await;
+    let cid = general_channel_of(&sid);
+    // A server that was 18+ once and moved to marked channels holds a "false" register.
+    o.cmd_tx.send(NodeCommand::UpdateServerSetting { server_id: sid.clone(), key: "is_nsfw".into(), value: "false".into() }).await.unwrap();
+    nsfwch_set(&o, &sid, &cid, true).await;
+    assert!(wait_until(10, async || nsfwch_marked(&o, &sid, &cid).await).await);
+    drain_events(&mut j);
+    j.cmd_tx.send(joinfix_join(&sid, false)).await.unwrap();
+    assert!(
+        wait_event(&mut j, std::time::Duration::from_secs(15), |ev| matches!(ev, NetworkEvent::ServerJoined { server_id, .. } if *server_id == sid)).await,
+        "the join completes",
+    );
+    // Read at the event, as the control `joinfix_the_owners_answer_settles_a_clean_server_with_the_join` does.
+    assert!(!is_settled(&j.store(), &sid), "the owner's word settled a server with a marked channel");
+    let state = j.server_state(&sid).expect("held");
+    assert!(state.settings.contains_key("is_nsfw") && !state.is_nsfw(), "precondition: the answer brought the register");
+    assert!(hidden(&j.store(), Platform::Ios, &sid, &state), "a locked phone lists it before it knows the marks");
+    assert!(wait_until(40, async || is_settled(&j.store(), &sid)).await, "the catch-up settles it");
+    let state = j.live_server_state(&sid).await.expect("held");
+    assert!(!hidden(&j.store(), Platform::Ios, &sid, &state), "the server itself is no 18+ server");
+    assert!(channel_hidden(&j.store(), Platform::Ios, &state, &cid), "its marked channel stays hidden");
+    drop((o, j));
+}
+
+/// A computer says no and then yes again while the phone is away: back online the phone
+/// allows 18+, and its "Show NSFW channels" switch is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_an_off_a_closed_phone_missed_turns_its_switch_off() {
+    use super::age_gate::{allowed_here, set_show_channels, shows_channels, Platform};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (b, mut c) = sibling_pair(&relay, 113, 114, 115).await;
+    ag_author(&b, true).await;
+    assert!(wait_until(15, async || ag_held(&c).is_some_and(|e| e.allow)).await, "precondition: the phone hears ON");
+    set_show_channels(&c.store(), Platform::Ios, true).unwrap();
+    assert!(shows_channels(&c.store(), Platform::Ios), "precondition: the switch is on");
+
+    relay.set_online(&c.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&c.device_id)).await);
+    ag_author(&b, false).await;
+    ag_author(&b, true).await;
+    let last = ag_held(&b).expect("held").at;
+    let carried = async || b.carried_to(&c.device_id).await.iter().any(|m| {
+        matches!(m, super::types::HavenMessage::AgeGateSync { entry } if entry.at == last)
+    });
+    assert!(wait_until(10, carried).await, "precondition: the last choice was carried");
+    expect_relay_drained(&relay, &b, "nsfwch-off-on").await;
+    relay.set_online(&b.device_id, false);
+    assert!(wait_until(10, async || !relay.online_devices().contains(&b.device_id)).await);
+
+    let _phone = ag_phone();
+    drain_events(&mut c);
+    relay.set_online(&c.device_id, true);
+    assert!(
+        wait_event(&mut c, std::time::Duration::from_secs(20), |ev| matches!(ev, NetworkEvent::AgeGateChanged { .. })).await,
+        "the phone's app is told to read the gate again",
+    );
+    assert!(wait_until(20, async || ag_held(&c).is_some_and(|e| e.at == last)).await, "held {:?}", ag_held(&c));
+    assert!(allowed_here(&c.store(), Platform::Ios));
+    assert!(!shows_channels(&c.store(), Platform::Ios), "18+ allowed again showed the NSFW channels by itself");
+    drop((b, c));
+}
+
+/// The relay reads nothing new when a channel is marked: the same kinds of frames as any
+/// channel setting, the word nowhere, and no push filter from the devices that now hide it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_the_relay_learns_nothing_new() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, x, sid) = three_member_server(&relay, 104, 105, 106).await;
+    let cid = general_channel_of(&sid);
+    let _phones = ag_phone();
+    m.cmd_tx.send(NodeCommand::SetPushPrefs { prefs_json: "{}".into() }).await.unwrap();
+    assert!(wait_until(10, async || ag_prefs_sent(&relay, &m, 0) > 0).await, "precondition: M's app gave its filters");
+    let kinds = |t: &Wiretap| -> std::collections::BTreeSet<String> { t.frames.iter().map(TapFrame::kind).collect() };
+
+    relay.start_wiretap();
+    o.cmd_tx.send(NodeCommand::SetChannelMediaOnly { server_id: sid.clone(), channel_id: cid.clone(), media_only: true }).await.unwrap();
+    assert!(wait_until(10, async || m.channel_media_only(&sid, &cid) == Some(true) && x.channel_media_only(&sid, &cid) == Some(true)).await);
+    sleep_ms(2500).await; // BUDGET: 2500, whatever a setting sets off on the 2 s ticks after it
+    let usual = kinds(&relay.wiretap());
+
+    relay.start_wiretap();
+    let mark = relay.log_mark();
+    nsfwch_set(&o, &sid, &cid, true).await;
+    assert!(wait_until(10, async || nsfwch_marked(&m, &sid, &cid).await && nsfwch_marked(&x, &sid, &cid).await).await);
+    sleep_ms(2500).await; // BUDGET: 2500, absence proof over the same ticks: no new kind of frame, no filter
+    let tap = relay.wiretap();
+    assert!(!tap.frames.is_empty(), "precondition: the tap saw the mark go by");
+    assert!(tap.readable("nsfw").is_empty() && tap.readable("Nsfw").is_empty(), "{:?}", tap.readable("nsfw"));
+    assert_eq!(tap.lane_leaks(), Vec::<String>::new());
+    let new: Vec<String> = kinds(&tap).difference(&usual).cloned().collect();
+    assert!(new.is_empty(), "a mark sends kinds of frames no other channel setting sends: {new:?}");
+    for n in [&o, &m, &x] {
+        assert_eq!(ag_prefs_sent(&relay, n, mark), 0, "{} told the relay a filter moved", n.device_id);
+    }
+    drop((o, m, x));
+}
+
+/// A member whose older build kept the mark unread, as 0.15.2 does: its first start on a
+/// build with a newer version folds it in with nobody online.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_mark_an_older_build_kept_folds_in_at_the_update() {
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let (o, m, x, sid) = three_member_server(&relay, 107, 108, 109).await;
+    let cid = general_channel_of(&sid);
+    nsfwch_set(&o, &sid, &cid, true).await;
+    assert!(wait_until(10, async || nsfwch_marked(&m, &sid, &cid).await).await);
+    let is_mark = |op: &crate::crdt::operations::CrdtOp| matches!(op.payload, crate::crdt::operations::CrdtPayload::ChannelNsfwChanged { .. });
+    assert!(wait_until(10, async || m.store().load_ops_for_server(&sid, None).unwrap().iter().any(is_mark)).await);
+    relay.set_online(&o.device_id, false);
+    relay.set_online(&x.device_id, false);
+    let m = restart_node_with(&relay, m, 108, 108, |db, pass| {
+        let store = crate::storage::MessageStore::open(db, pass).unwrap();
+        let op = store.load_ops_for_server(&sid, None).unwrap().into_iter().find(is_mark).unwrap();
+        let older = "0.0.1".to_string();
+        let kept = vec![super::crdt_resync::Kept {
+            author: op.author.clone(), hlc: op.hlc.clone(), build: older.clone(), raw: serde_json::to_string(&op).unwrap(),
+        }];
+        let lacks = super::crdt_resync::Mark { lacks: Some(older), ..Default::default() };
+        drop(store);
+        b1_forget_op(db, pass, &sid, is_mark, |s| {
+            s.settings.remove(&crate::crdt::limits::nsfw_key(&cid));
+        });
+        let store = crate::storage::MessageStore::open(db, pass).unwrap();
+        store.save_server_blob(&sid, super::crdt_resync::KEPT_KEY, &serde_json::to_string(&kept).unwrap()).unwrap();
+        store.save_server_blob(&sid, super::crdt_resync::MARK_KEY, &serde_json::to_string(&lacks).unwrap()).unwrap();
+    })
+    .await;
+    assert!(nsfwch_marked(&m, &sid, &cid).await, "the kept mark folded in at start");
+    assert!(b1_kept(&m, &sid).is_empty(), "the kept row is gone");
+    drop((o, x, m));
+}
+
+/// Older history is not fetched for a channel this device hides, and is once it shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // serializes harness tests; see other tests
+async fn nsfwch_a_hidden_channel_fetches_no_older_history() {
+    use super::history_peek::{PeekDir, PeekEnd};
+    let _g = test_guard();
+    let global_tmp = crate::test_tmp::tempdir().expect("global tmp");
+    unsafe { std::env::set_var("HOLLOW_DATA_DIR", global_tmp.path()); }
+    let relay = MockRelay::new();
+    let mut t = e15_t5::t5_setup(&relay, (110, 111, 112), 30).await;
+    nsfwch_set(&t.o, &t.sid, &t.cid, true).await;
+    assert!(wait_until(10, async || nsfwch_marked(&t.m, &t.sid, &t.cid).await).await);
+    let page = e15_t5::t5_peek(&mut t, 1, PeekDir::Older, None).await;
+    assert!(page.rows.is_empty() && matches!(page.end, PeekEnd::Unavailable), "a hidden channel's older posts came");
+    t.m.store().save_setting(super::age_gate::SHOW_CHANNELS_KEY, "true").unwrap();
+    let page = e15_t5::t5_peek(&mut t, 2, PeekDir::Older, None).await;
+    assert!(!page.rows.is_empty(), "control: shown, its older posts come");
+    drop(t);
 }

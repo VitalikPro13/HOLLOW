@@ -63,6 +63,8 @@ class ChannelListNotifier extends Notifier<Map<String, ChannelInfo>> {
         meCanPost: ch.meCanPost,
         chatOpen: ch.chatOpen,
         voiceChat: ch.voiceChat,
+        nsfw: ch.nsfw,
+        nsfwHidden: ch.nsfwHidden,
       );
     }
     return map;

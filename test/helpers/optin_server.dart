@@ -83,6 +83,8 @@ class OptinServer implements RustLibApi {
       meCanPost: true,
       chatOpen: true,
       voiceChat: 'server',
+      nsfw: false,
+      nsfwHidden: false,
     );
   }
 
@@ -127,6 +129,8 @@ class OptinServer implements RustLibApi {
                   meCanPost: _passes(c.posting, c.postingLabels),
                   chatOpen: c.chatOpen,
                   voiceChat: c.voiceChat,
+                  nsfw: c.nsfw,
+                  nsfwHidden: c.nsfwHidden,
                 ),
             ];
 

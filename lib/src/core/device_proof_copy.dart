@@ -149,7 +149,7 @@ String _roleNoun(String role, RefoldNames n) =>
         '$theLabel was deleted',
         'Undoing brings it back. When it controls access, nobody has it until '
             'you give it again.'),
-    dp.RefoldItemKind.other => t(
+    dp.RefoldItemKind.channelNsfw || dp.RefoldItemKind.other => t(
         'The lost device made another change',
         'Undoing puts it back as it was.',
         item.opens ? 'More people can then see, post or join.' : null),

@@ -40,7 +40,8 @@ pub struct PendingJoinFfi {
 /// `me_can_see` / `me_can_post` are computed HERE with the full Rust predicate (tier
 /// ladder, label gates, unexpired grants, SEND_MESSAGES bit) so Dart never
 /// re-implements the access ladder. Mute is NOT folded into `me_can_post`: it stays
-/// a separate signal.
+/// a separate signal. Both are false for a channel this device hides as NSFW: a surface
+/// that must list such a channel (a manager's page) asks `me_can_see || nsfw_hidden`.
 pub struct ChannelFfi {
     pub channel_id: String,
     pub name: String,
@@ -58,6 +59,11 @@ pub struct ChannelFfi {
     pub chat_open: bool,
     /// A voice channel's own setting: "server" (follow it), "on" or "off".
     pub voice_chat: String,
+    /// Marked NSFW by who manages the server's channels.
+    pub nsfw: bool,
+    /// Marked, hidden on this device, and one we have access to otherwise: what "2 NSFW
+    /// channels hidden" may count, so a channel we may not see is never given away.
+    pub nsfw_hidden: bool,
 }
 
 /// A temporary channel access grant for FFI (Dart-visible). `permanent` =
@@ -264,7 +270,8 @@ fn joined_servers_in(
         Some(_) => store.load_pending_joins()?.into_iter().map(|r| r.server_id).collect(),
         None => Default::default(),
     };
-    let gate_open = crate::node::age_gate::allowed_here(store, crate::node::age_gate::Platform::current());
+    let platform = crate::node::age_gate::Platform::current();
+    let gate_open = crate::node::age_gate::allowed_here(store, platform);
     let mut result = Vec::new();
     for (server_id, state_json) in servers {
         if let Ok(mut state) =
@@ -289,7 +296,7 @@ fn joined_servers_in(
                 server_id,
                 name: state.name().to_string(),
                 member_count: state.members.len() as u32,
-                channel_count: state.channels.len() as u32,
+                channel_count: (state.channels.len() - crate::node::age_gate::hidden_channels(store, platform, &state).len()) as u32,
                 is_nsfw: state.is_nsfw(),
                 held_out: listing == OwnListing::HeldOut,
                 restoring: listing == OwnListing::Restoring,
@@ -380,14 +387,15 @@ pub fn get_server_channels(server_id: String) -> Result<Vec<ChannelFfi>, String>
     // HOL-SEC-286: an owner's notice that the settling dropped us takes the composer away.
     let me = crate::identity::load_existing_identity().ok().flatten().map(|id| id.keypair.peer_id());
     let told = me.as_deref().is_some_and(|m| crate::node::settled_out::stored_marks(store, &server_id, &state, m).settled_out);
+    let hidden = crate::node::age_gate::hidden_channels(store, crate::node::age_gate::Platform::current(), &state);
     drop(store_guard);
-    Ok(channels_from_state(&state, told))
+    Ok(channels_from_state(&state, told, &hidden))
 }
 
 /// Live in-memory `ServerState` clone from the running event loop, or `None`
 /// when the node is down, the server is unknown, or the reply doesn't arrive
 /// within 3s (a wedged loop must degrade to the DB read, not hang the UI).
-fn live_server_state(server_id: &str) -> Option<crate::crdt::server_state::ServerState> {
+pub(super) fn live_server_state(server_id: &str) -> Option<crate::crdt::server_state::ServerState> {
     let node = get_node();
     let cmd_tx = {
         let guard = node.lock().ok()?;
@@ -414,18 +422,19 @@ fn live_server_state(server_id: &str) -> Option<crate::crdt::server_state::Serve
 
 /// Shared `ServerState` → `Vec<ChannelFfi>` mapping for the live and
 /// DB-snapshot paths of [`get_server_channels`].
-fn channels_from_state(state: &crate::crdt::server_state::ServerState, told_out: bool) -> Vec<ChannelFfi> {
+fn channels_from_state(state: &crate::crdt::server_state::ServerState, told_out: bool, hidden: &[String]) -> Vec<ChannelFfi> {
     // Local master for the me_can_see/me_can_post computation; no identity fails closed.
     let me = crate::identity::load_existing_identity()
         .ok()
         .flatten()
         .map(|id| id.keypair.peer_id());
-    channels_for(state, me, told_out)
+    channels_for(state, me, told_out, hidden)
 }
 
 /// [`channels_from_state`] for the master `me`; `told_out` = an owner's notice says the
-/// restore dropped us (HOL-SEC-286), so we post nowhere.
-fn channels_for(state: &crate::crdt::server_state::ServerState, me: Option<String>, told_out: bool) -> Vec<ChannelFfi> {
+/// restore dropped us (HOL-SEC-286), so we post nowhere; `hidden` = the channels this device
+/// hides as NSFW (`age_gate::hidden_channels`).
+fn channels_for(state: &crate::crdt::server_state::ServerState, me: Option<String>, told_out: bool, hidden: &[String]) -> Vec<ChannelFfi> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -447,6 +456,8 @@ fn channels_for(state: &crate::crdt::server_state::ServerState, me: Option<Strin
             let posting_labels = live(&ch.posting_labels);
             let dead_vis_gate = visibility_labels.is_empty() && !ch.visibility_labels.is_empty();
             let dead_post_gate = posting_labels.is_empty() && !ch.posting_labels.is_empty();
+            let hidden_here = hidden.contains(&ch.channel_id);
+            let has_access = me.as_deref().is_some_and(|m| state.can_see_channel_at(m, &ch.channel_id, now_ms));
             ChannelFfi {
                 channel_id: ch.channel_id.clone(),
                 name: ch.name.clone(),
@@ -471,10 +482,9 @@ fn channels_for(state: &crate::crdt::server_state::ServerState, me: Option<Strin
                 media_only: ch.media_only,
                 visibility_labels,
                 posting_labels,
-                me_can_see: me.as_deref()
-                    .map(|m| state.can_see_channel_at(m, &ch.channel_id, now_ms))
-                    .unwrap_or(false),
+                me_can_see: has_access && !hidden_here,
                 me_can_post: !told_out
+                    && !hidden_here
                     && me.as_deref()
                         .map(|m| state.can_post_in_channel_at(m, &ch.channel_id, now_ms))
                         .unwrap_or(false)
@@ -486,6 +496,8 @@ fn channels_for(state: &crate::crdt::server_state::ServerState, me: Option<Strin
                     VoiceChat::Off => "off",
                 }
                 .to_string(),
+                nsfw: state.is_channel_nsfw(&ch.channel_id),
+                nsfw_hidden: has_access && hidden_here,
             }
         })
         .collect()
@@ -1613,6 +1625,13 @@ pub fn set_channel_media_only(server_id: String, channel_id: String, media_only:
     Ok(())
 }
 
+/// Mark a channel NSFW, or lift the mark (#137): every member's devices hide it until
+/// that person turns on "Show NSFW channels" there. MANAGE_CHANNELS, as media-only.
+#[frb]
+pub fn set_channel_nsfw(server_id: String, channel_id: String, nsfw: bool) -> Result<(), String> {
+    super::network::send_node_command(node::NodeCommand::SetChannelNsfw { server_id, channel_id, nsfw })
+}
+
 /// Set a voice channel's text chat (#107): `mode` is "server" (follow the
 /// server's setting), "on" or "off".
 #[frb]
@@ -2068,7 +2087,7 @@ mod tests {
             ch.posting = ChannelPosting::Everyone;
             ch.posting_labels = vec!["gone".into()];
         }
-        let ffi = channels_from_state(&st, false);
+        let ffi = channels_from_state(&st, false, &[]);
         let ch = ffi.iter().find(|c| c.channel_id == ch_id).unwrap();
         assert_eq!(ch.visibility_labels, vec!["live".to_string()], "only the label that exists counts");
         assert_eq!(ch.visibility, "admin");
@@ -2092,7 +2111,7 @@ mod tests {
             ch.visibility_labels = vec!["gone".into()];
             ch.posting = ChannelPosting::Everyone;
         }
-        let ffi = channels_from_state(&st, false);
+        let ffi = channels_from_state(&st, false, &[]);
         let ch = ffi.iter().find(|c| c.channel_id == ch_id).unwrap();
         assert!(ch.visibility_labels.is_empty());
         assert_eq!(ch.visibility, "admin", "a dead visibility gate is Admin+ only, never Everyone");
@@ -2105,8 +2124,52 @@ mod tests {
     fn a_notice_that_we_were_dropped_posts_nowhere() {
         let owner = "12D3KooWOwnerOwnerOwnerOwnerOwnerOwnerOwnerOwnerOwn".to_string();
         let st = crate::crdt::server_state::ServerState::new("a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0".into(), "s".into(), owner.clone());
-        assert!(channels_for(&st, Some(owner.clone()), false).iter().any(|c| c.me_can_post), "precondition: the owner posts");
-        assert!(channels_for(&st, Some(owner), true).iter().all(|c| !c.me_can_post), "told we were dropped, we still post");
+        assert!(channels_for(&st, Some(owner.clone()), false, &[]).iter().any(|c| c.me_can_post), "precondition: the owner posts");
+        assert!(channels_for(&st, Some(owner), true, &[]).iter().all(|c| !c.me_can_post), "told we were dropped, we still post");
+    }
+
+    /// #137: a channel this device hides is neither seen nor posted in, and says so only to
+    /// somebody with access to it. `hidden` is the device's verdict, never the mark alone.
+    #[test]
+    fn nsfwch_a_hidden_channel_is_not_seen_and_only_counted_with_access() {
+        use crate::crdt::server_state::{ChannelVisibility, MemberInfo, ServerState};
+        let mut st = ServerState::new("a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0".into(), "s".into(), "owner".into());
+        st.members.insert("me".into(), MemberInfo { peer_id: "me".into(), display_name: "me".into() });
+        let base = st.channels.values().next().unwrap().clone();
+        for (c, visibility) in [("adult", ChannelVisibility::Everyone), ("staff", ChannelVisibility::AdminPlus)] {
+            st.channels.insert(c.into(), crate::crdt::server_state::ChannelInfo { channel_id: c.into(), visibility, ..base.clone() });
+            let mark = crate::crdt::admin_lww::AdminLwwReg::new("true".into(), crate::crdt::hlc::HlcTimestamp::zero(""), 0);
+            st.settings.insert(crate::crdt::limits::nsfw_key(c), mark);
+        }
+        let flags = |hidden: &[String], id: &str| {
+            let c = channels_for(&st, Some("me".into()), false, hidden).into_iter().find(|c| c.channel_id == id).unwrap();
+            (c.me_can_see, c.me_can_post, c.nsfw, c.nsfw_hidden)
+        };
+        let all = ["adult".to_string(), "staff".to_string()];
+        assert_eq!(flags(&all, "adult"), (false, false, true, true));
+        assert_eq!(flags(&all, "staff"), (false, false, true, false), "a hidden count gave away a channel we may not see");
+        assert_eq!(flags(&all, &base.channel_id), (true, true, false, false), "control");
+        assert_eq!(flags(&[], "adult"), (true, true, true, false), "shown here: seen, and still marked");
+    }
+
+    /// The invite card of a joined server counts only the channels this device shows.
+    #[test]
+    fn nsfwch_the_card_counts_no_hidden_channel() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = crate::storage::MessageStore::open(tmp.path().join("srv.db").to_str().unwrap(), &"ab".repeat(32)).unwrap();
+        let (mut st, me) = crate::crdt::testkeys::owned_state("srv", "S", 1);
+        for payload in [
+            crate::crdt::operations::CrdtPayload::ChannelAdded { channel_id: "adult".into(), name: "adult".into(), category: None, channel_type: "text".into() },
+            crate::crdt::operations::CrdtPayload::ChannelNsfwChanged { channel_id: "adult".into(), nsfw: true },
+        ] {
+            let op = st.create_op(payload);
+            st.apply_op(&op).unwrap();
+        }
+        store.save_server_state("srv", &serde_json::to_string(&st).unwrap()).unwrap();
+        let count = || joined_servers_in(&store, Some(me.clone()), None).unwrap()[0].channel_count;
+        assert_eq!(count(), 1);
+        store.save_setting(crate::node::age_gate::SHOW_CHANNELS_KEY, "true").unwrap();
+        assert_eq!(count(), 2);
     }
 
     /// A phone with the gate closed lists no age-restricted server and none it has not

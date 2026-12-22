@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `with_store`
+// These functions are ignored because they are not marked as `pub`: `channel_hidden_here`, `hidden_in`, `with_store`
 
 Future<AgeGateFfi> ageGateStatus() =>
     RustLib.instance.api.crateApiAgeGateAgeGateStatus();
@@ -29,6 +29,17 @@ Future<void> setAgeGateStoreInstall({required bool storeInstall}) => RustLib
 /// The one-time offer after an 18+ join was shown on this computer.
 Future<void> markAgeGateAsked() =>
     RustLib.instance.api.crateApiAgeGateMarkAgeGateAsked();
+
+/// This device's "Show NSFW channels" switch; refused where 18+ is not allowed. Nobody
+/// else hears of it, our other devices included.
+Future<void> setShowNsfwChannels({required bool on_}) =>
+    RustLib.instance.api.crateApiAgeGateSetShowNsfwChannels(on_: on_);
+
+/// Every channel this device hides as NSFW, as `server:channel`, of one server or of all
+/// we hold. It names channels we have no access to as well: for what must stay silent,
+/// never for a count shown to the person (`ChannelFfi.nsfw_hidden`).
+Future<List<String>> nsfwHiddenChannels({String? serverId}) =>
+    RustLib.instance.api.crateApiAgeGateNsfwHiddenChannels(serverId: serverId);
 
 /// Every joined server this device hides (empty on a computer or an open gate).
 Future<List<String>> ageHiddenServers() =>
@@ -56,12 +67,17 @@ class AgeGateFfi {
   /// This computer already offered the choice after an 18+ join.
   final bool asked;
 
+  /// Whether this device shows channels marked NSFW: its own switch, never on while
+  /// `allowed_here` is false.
+  final bool showNsfwChannels;
+
   const AgeGateFfi({
     required this.platform,
     required this.phonesAllow,
     required this.localAllow,
     required this.allowedHere,
     required this.asked,
+    required this.showNsfwChannels,
   });
 
   @override
@@ -70,7 +86,8 @@ class AgeGateFfi {
       phonesAllow.hashCode ^
       localAllow.hashCode ^
       allowedHere.hashCode ^
-      asked.hashCode;
+      asked.hashCode ^
+      showNsfwChannels.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -81,5 +98,6 @@ class AgeGateFfi {
           phonesAllow == other.phonesAllow &&
           localAllow == other.localAllow &&
           allowedHere == other.allowedHere &&
-          asked == other.asked;
+          asked == other.asked &&
+          showNsfwChannels == other.showNsfwChannels;
 }

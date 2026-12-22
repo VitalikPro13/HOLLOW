@@ -28,7 +28,8 @@ class _Api implements RustLibApi {
       phonesAllow: false,
       localAllow: false,
       allowedHere: false,
-      asked: false);
+      asked: false,
+      showNsfwChannels: false);
 
   @override
   Future<List<ServerFfi>> crateApiCrdtGetJoinedServers() async => servers;
@@ -263,7 +264,8 @@ void main() {
           phonesAllow: false,
           localAllow: true,
           allowedHere: true,
-          asked: false);
+          asked: false,
+          showNsfwChannels: false);
       final c = ProviderContainer(overrides: [
         ageGateModeProvider.overrideWithValue(AgeGateMode.phoneLocal),
       ]);

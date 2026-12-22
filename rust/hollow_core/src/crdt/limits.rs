@@ -45,6 +45,21 @@ pub(crate) const MAX_LAYOUT_ITEMS: usize = MAX_CHANNELS + 200;
 /// wrote), keys and values together.
 pub(crate) const MAX_UNKNOWN_SETTING_BYTES: usize = 4096;
 
+/// The registers of the channels' NSFW marks (`nsfw:<channel_id>` = `true` or `false`),
+/// written by `ChannelNsfwChanged` alone. They live in the settings because a 0.15.2 owner
+/// device drops a `ChannelInfo` field it does not know from the checkpoints it writes, for
+/// everyone, while it keeps an unknown setting ([`MAX_UNKNOWN_SETTING_BYTES`]).
+const NSFW_PREFIX: &str = "nsfw:";
+
+pub(crate) fn nsfw_key(channel_id: &str) -> String {
+    format!("{NSFW_PREFIX}{channel_id}")
+}
+
+/// The channel whose NSFW mark `key` holds.
+pub(crate) fn nsfw_key_channel(key: &str) -> Option<&str> {
+    key.strip_prefix(NSFW_PREFIX)
+}
+
 /// The still server icon's key, whose value is the one large setting.
 pub(crate) const SERVER_AVATAR_KEY: &str = "server_avatar";
 

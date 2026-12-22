@@ -161,6 +161,9 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   whatever its writer chose. Peer text and names enter a banner only through `BannerText.line`;
   a channel name inside the subtitle's sentence only through `BannerText.word` (one word, no
   `#` or `,`), or a name can read as a mention.
+- A channel hidden as NSFW is judged ONLY by Rust's `age_gate::channel_hidden` (§111); a
+  notifier reads its result and never writes "nothing" into the stored `notif:` levels for
+  it, or `_syncPushPrefsToRelay` tells the relay which channel is NSFW.
 - Push tap -> chat: all 3 entry points (onMessageOpenedApp / getInitialMessage /
   local-notif payload + launch); `plugin.show()` MUST set `payload: sender`; cold-start
   taps are buffered. `feedback_push_tap_navigation`.

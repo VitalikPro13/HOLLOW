@@ -79,6 +79,8 @@ Signature: `fn invite_link(server_id: String) -> Option<InviteLinkFfi>` (async i
 ### Age gate (`api/age_gate.rs`, 0.14, bef48c7d + 5965e6b9)
 `age_gate_status()`, `age_hidden_servers()` (every joined server this device hides; empty on a computer or an open gate), `server_age_hidden(server_id) -> Option<bool>` (push-isolate safe, opens the store itself; `None` while locked), `mark_age_gate_asked()`, `set_age_gate_for_phones(allow)` (a computer only; rides carried `AgeGateSync` to every own device), `set_age_gate_on_this_phone(allow)` (sideloaded Android only), `set_age_gate_store_install(bool)` (an Android build says at start whether a store installed it). Wiki `security_write_gates` §68, §71.
 
+NSFW channels (#137, 0.15.3, §111): `AgeGateFfi.show_nsfw_channels` (this device's switch, never on while `allowed_here` is false), `set_show_nsfw_channels(on)` (refused where 18+ is not allowed; Dart re-reads by itself, no event), `nsfw_hidden_channels(server_id: Option<String>) -> Vec<String>` (`server:channel` keys, channels without access included: for silence, never for a count), `crdt.rs:set_channel_nsfw(server_id, channel_id, nsfw)`. `ChannelFfi.nsfw` = marked; `nsfw_hidden` = hidden here and accessible; `me_can_see` / `me_can_post` are false for a hidden channel, so what lists every channel to a manager asks `me_can_see || nsfw_hidden`. `voice_channel_join` errs for a hidden channel. `RefoldItemKind::ChannelNsfw` = a lost device's mark waiting for review.
+
 ## Channel CRUD (crdt.rs)
 
 ### crdt.rs:create_channel()

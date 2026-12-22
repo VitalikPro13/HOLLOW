@@ -209,7 +209,8 @@ void main() {
     _api.gateReads.clear();
     _api.hiddenReads.clear();
     AgeGateFfi gate(bool allowed) => AgeGateFfi(
-        platform: 'ios', phonesAllow: allowed, localAllow: false, allowedHere: allowed, asked: false);
+        platform: 'ios', phonesAllow: allowed, localAllow: false, allowedHere: allowed, asked: false,
+        showNsfwChannels: false);
     final notifier = c.read(ageGateProvider.notifier);
     final older = notifier.load();
     await pumpEventQueue();
@@ -472,7 +473,8 @@ void main() {
     ChannelFfi channel(String id, {required bool seen}) => ChannelFfi(
         channelId: id, name: id, category: '', channelType: 'text', visibility: 'everyone',
         posting: 'everyone', slowMode: 0, mediaOnly: false, visibilityLabels: const [],
-        postingLabels: const [], meCanSee: seen, meCanPost: seen, chatOpen: true, voiceChat: '');
+        postingLabels: const [], meCanSee: seen, meCanPost: seen, chatOpen: true, voiceChat: '',
+        nsfw: false, nsfwHidden: false);
     _api.channels = [channel('open', seen: true), channel('layoffs', seen: false)];
     addTearDown(() {
       debugPushTapsOnHost = false;

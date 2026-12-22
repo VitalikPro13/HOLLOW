@@ -2593,6 +2593,15 @@ async fn run_event_loop(
                         ).await { continue; }
                     }
 
+                    NodeCommand::SetChannelNsfw { server_id, channel_id, nsfw } => {
+                        if sync_handler::handle_set_channel_nsfw(
+                            &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
+                            &ws_room_peers, &mut gossip_overlays, &local_peer_str,
+                            server_id, channel_id, nsfw,
+                            &crypto_store, &crdt_store,
+                        ).await { continue; }
+                    }
+
                     NodeCommand::SetChannelVoiceChat { server_id, channel_id, mode } => {
                         if sync_handler::handle_set_channel_voice_chat(
                             &mut server_states, &mut mls, &event_tx, &ws_cmd_tx,
@@ -9016,6 +9025,9 @@ async fn apply_remote_crdt_op_inner(
                 CrdtPayload::PinnedPostAuthor { .. } => {
                     let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
                 }
+                CrdtPayload::ChannelNsfwChanged { .. } => {
+                    let _ = event_tx.send(NetworkEvent::ServerUpdated { server_id: server_id.clone() }).await;
+                }
                 // Refused by `op_allowed` since public channels went; never applied.
                 CrdtPayload::ChannelPublicChanged { .. } => {
                     let _ = event_tx.send(NetworkEvent::ServerUpdated {
@@ -9470,7 +9482,9 @@ fn peek_start(
     let Ok(store) = crate::storage::MessageStore::lease(db_path, db_passphrase) else {
         return Some(super::history_peek::told(&cmd, PeekEnd::Unavailable));
     };
-    let hidden = super::age_gate::server_hidden_in(&store, super::age_gate::Platform::current(), &cmd.sid);
+    let platform = super::age_gate::Platform::current();
+    let hidden = super::age_gate::server_hidden_in(&store, platform, &cmd.sid)
+        || server_states.get(&cmd.sid).is_some_and(|s| super::age_gate::channel_hidden(&store, platform, s, &cmd.cid));
     let room = super::history_peek::Room { ws_room_peers, local_master: local_peer_str, own_device: device_peer_id };
     let out = super::history_peek::start(channel_asks, &store, server_states.get(&cmd.sid), &room, hidden, cmd, std::time::Instant::now());
     drop(store);
