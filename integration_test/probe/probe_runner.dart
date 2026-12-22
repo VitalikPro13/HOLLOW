@@ -63,9 +63,11 @@ import 'package:vm_service/vm_service_io.dart' as vm;
 import 'package:hollow/src/ui/shop/hollowpack_import.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import 'probe_app_quit.dart';
 import 'probe_dump.dart';
 import 'probe_env.dart';
 import 'probe_session_ops.dart';
+import 'probe_setenv.dart';
 import 'probe_targets.dart';
 
 /// Executes probe steps. A step is a JSON object, so the same runner serves a
@@ -1082,6 +1084,12 @@ class ProbeRunner {
 
       case 'log':
         return '${step['message'] ?? ''}';
+
+      case 'setenv':
+        return probeSetEnv(step);
+
+      case 'app_quit':
+        return probeAppQuit();
 
       case 'quit':
         _session.dispose();

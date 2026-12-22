@@ -10,6 +10,10 @@ You never have to run a relay. The official one at `relay.anonlisten.com` is
 free, open to everyone, and stays that way. People run their own for a network
 nobody else is on.
 
+To keep copies of your files on a computer of your own, see
+[A storage node](#a-storage-node). It works with any relay, the official one
+included.
+
 ## What a relay is
 
 Every Hollow app connects to one relay. The relay passes encrypted traffic
@@ -1394,6 +1398,121 @@ new address in `PUBLIC_IP` in `.env` and run `docker compose up -d`.
 login you confirmed, and the summary says which step didn't happen. Run
 `sudo hollow-relay-setup` and choose **Turn SSH password logins off** to try
 again.
+
+## A storage node
+
+A storage node keeps copies of the files you send in direct messages and Saved
+messages. Your other devices fetch them from it while the device that sent them
+is off, and so do the friends you offer it to. It is also the only way to send a
+direct message file larger than 34 MB. It is a separate program, `hollow-blobd`,
+and it does not need a relay of your own. It can run on the relay's server, a
+rented server, a NAS or a computer at home that stays on.
+
+The node stores only encrypted pieces. It never holds a key, so it cannot open a
+file, and it does not learn names, exact sizes or who the files are for. It does
+see the addresses of the devices that upload to it or download from it, roughly
+how large each file is, and when. Each node belongs to one person: the first app
+that connects with its setup token owns it, and only that person's devices can
+store files on it.
+
+### What it needs
+
+- Linux or another Unix (it does not run on Windows), with disk for the files.
+  Your upload speed is every downloader's speed from the node.
+- A name with a TLS certificate that apps trust, and a port the apps can reach.
+  The certificate your relay already has works when the node runs beside it.
+- For friends, the name must point only at public addresses. A friend's app
+  refuses a node whose name points into a home or office network, so a DuckDNS
+  name that holds your LAN address works for your own devices only. Your own
+  devices may also reach it over your LAN or Tailscale.
+
+### Install it
+
+Build it with a current stable Rust (from rustup), on the node or any machine of
+the same kind. It needs nothing else from the repository:
+
+```bash
+cargo build --release --manifest-path rust/hollow_blobd/Cargo.toml
+# the program is rust/hollow_blobd/target/release/hollow-blobd
+```
+
+Every setting lives in one file. Copy
+[`deploy/hollow-blobd.env.example`](deploy/hollow-blobd.env.example) to
+`blobd.env` and set at least the address, the certificate and the space it may
+use. Then install the program, the settings and the service
+([`deploy/hollow-blobd.service`](deploy/hollow-blobd.service)), which runs the
+node under its own account and in its own sandbox:
+
+```bash
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin hollow-blobd
+sudo install -m 0755 hollow-blobd /usr/local/bin/hollow-blobd
+sudo install -d -m 0750 -g hollow-blobd /etc/hollow-blobd
+sudo install -m 0640 -g hollow-blobd blobd.env /etc/hollow-blobd/blobd.env
+sudo install -m 0640 -g hollow-blobd /etc/hollow-relay/fullchain.pem /etc/hollow-relay/privkey.pem /etc/hollow-blobd/
+sudo cp relay-uws/deploy/hollow-blobd.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now hollow-blobd
+sudo ufw allow 8443/tcp
+```
+
+The fourth `install` line copies the relay's certificate. Without a relay on the
+same server, point `BLOBD_TLS_CERT` and `BLOBD_TLS_KEY` at your own pair. When
+certbot renews, copy the new pair to `/etc/hollow-blobd/` again, for example in
+the deploy hook that already copies it for the relay. The node picks up a
+changed pair by itself, with no restart.
+
+An unknown or mistyped setting stops the node from starting, so it never runs on
+a default you did not mean. `sudo journalctl -u hollow-blobd` says which one.
+Behind a reverse proxy that handles TLS, set `BLOBD_TLS=off`. The node then
+listens on `127.0.0.1:8090` and the proxy sends it the requests unchanged, with
+no path in front of them.
+
+### Connect your app
+
+On the node, print the one-time setup token and the node's fingerprint:
+
+```bash
+sudo -u hollow-blobd sh -c 'set -a; . /etc/hollow-blobd/blobd.env; exec /usr/local/bin/hollow-blobd setup-token'
+```
+
+In Hollow on a computer, open **Settings**, then **Storage node**, and choose
+**Connect**. Type the address from `BLOBD_PUBLIC_URL` and the setup token. The app
+reads the fingerprint from the node itself. Choose **They match** only if it is
+the one the command printed. Your other devices, phones included, start using
+the node on their own.
+
+To offer it to friends, open **Settings**, then **Security**, and under
+**Who may use my storage node** choose all friends or the ones you pick. Each of
+them sees an offer in your conversation and decides.
+
+### Check it
+
+`curl https://storage.example.org:8443/status` answers with the node's key, its
+space and its file size limit. In the app, **Settings**, then **Storage node**,
+shows whether the node is working, how full it is, and **Test connection**.
+
+### Limits
+
+`BLOBD_QUOTA_GB` is the disk the node may fill. When it is full the oldest copies
+make room for new ones, so a file that was only ever on the node can be lost
+that way. `BLOBD_MAX_FILE_MB` is the largest file it takes (500 by default,
+never less than 34, or `none`). The app reads both from the node and refuses a
+file that would not fit before sending anything. The daily budgets cap what each
+device and the whole node may upload in a day.
+
+### Keep it, move it, remove it
+
+The node's identity is its key, `/var/lib/hollow-blobd/node.key`. Back it up
+with the rest of `/var/lib/hollow-blobd`, which holds the files and their index,
+and copy the folder to move the node. A node with a new key is a new node: every
+app that trusted the old key stops using the address and asks its owner to
+compare the new fingerprint.
+
+To hand a node to another person, or to claim it again after you lost all your
+devices, stop it, run `hollow-blobd release-owner` the same way as the setup
+token command above, start it, and print a new setup token. To remove it,
+choose **Remove this node** in the app first, so friends who use it are told,
+then `sudo systemctl disable --now hollow-blobd` and delete
+`/var/lib/hollow-blobd`.
 
 ## Reference
 
