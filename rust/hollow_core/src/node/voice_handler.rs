@@ -246,6 +246,13 @@ async fn call_send_signal(
     db_passphrase: &str,
 ) {
     let Some(msg) = build_call_signal(&signal_type, payload.clone()) else { return; };
+    match &msg {
+        HavenMessage::CallAccept { call_id, .. } => call_book.note_answer(call_id, true),
+        HavenMessage::CallEnd { call_id } | HavenMessage::CallReject { call_id } | HavenMessage::CallBusy { call_id } => {
+            call_book.note_answer(call_id, false);
+        }
+        _ => {}
+    }
     let targets = call_targets(call_book, ws_room_peers, &peer_id, &msg);
     if targets.is_empty() {
         hollow_log!("[HOLLOW-CALL] {signal_type} for {peer_id} not sent: nobody has taken the call yet");
@@ -892,6 +899,12 @@ fn call_signal_admitted(
         }
         HavenMessage::CallAnsweredElsewhere { .. } => forget_if_ours(book, &call_id, peer_str),
         HavenMessage::CallInvite { .. } => true,
+        // A caller's media signals wait for our accept; its mute badge may come
+        // while we still ring. The call screen refuses them too (HOL-SEC-312).
+        _ if book.not_accepted(&call_id) && !matches!(signal, HavenMessage::CallAudioState { .. }) => {
+            hollow_log!("[HOLLOW-SECURITY] Dropped {} from {peer_str} call={call_id}: we are not in that call", signal.wire_kind());
+            false
+        }
         _ => {
             let ok = book.is_call_device(&call_id, peer_str);
             if !ok {
