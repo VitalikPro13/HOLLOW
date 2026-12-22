@@ -62,6 +62,11 @@ class _StorageNodeSettingsPageState
     final failed = ref.watch(ownNodeReadFailedProvider);
     final touch = SettingsDensity.touchOf(context);
     final clock = now ?? DateTime.now();
+    // Our own devices on that network reach it, so with nobody else let in
+    // there is nothing to warn about.
+    final homeWarning = node != null &&
+        node.homeNetwork &&
+        ref.watch(nodeSharingProvider).mode != 'none';
     return SettingsPage(
       title: kNodePageTitle,
       intro: kNodeIntro,
@@ -92,7 +97,8 @@ class _StorageNodeSettingsPageState
             children: [
               SettingsRow(
                 title: kNodeNotConnected,
-                subtitle: kNodeSetupNote,
+                subtitle: kNodeSetupLine,
+                info: kNodeSetupInfo,
                 trailing: HollowButton.outline(
                   compact: true,
                   onPressed: () => showNodeConnectDialog(context),
@@ -108,7 +114,19 @@ class _StorageNodeSettingsPageState
               _StatusRow(node: node, now: clock),
               SettingsRow(
                 title: kNodeAddress,
-                subtitleWidget: _Mono(node.endpoint),
+                info: homeWarning ? kNodeHomeInfo : null,
+                subtitleWidget: homeWarning
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _Mono(node.endpoint),
+                          const SizedBox(height: HollowSpacing.xs),
+                          const NodeStatusLine(
+                              kNodeHomeWarning, NodeTone.problem),
+                        ],
+                      )
+                    : _Mono(node.endpoint),
                 trailing: touch
                     ? null
                     : HollowButton.ghost(

@@ -178,7 +178,8 @@ Future<void> _postInRandom(WidgetTester tester, String mid, String text,
           timestamp: DateTime.now().millisecondsSinceEpoch,
           messageId: mid,
           replyToMid: '',
-          replyToOwn: false,
+          // Stands in for Rust's verdict: every mention here opens its post.
+          mentionsMe: text.startsWith('@'),
           duplicate: false,
           isOwn: false));
   await _settle(tester);
@@ -258,7 +259,7 @@ void main() {
             timestamp: DateTime.now().millisecondsSinceEpoch,
             messageId: 'g1',
             replyToMid: '',
-            replyToOwn: false,
+            mentionsMe: true,
             duplicate: false,
             isOwn: false));
     await _settle(tester);

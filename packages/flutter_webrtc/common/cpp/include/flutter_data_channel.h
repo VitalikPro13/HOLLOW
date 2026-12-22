@@ -9,9 +9,8 @@ namespace flutter_webrtc_plugin {
 class FlutterRTCDataChannelObserver : public RTCDataChannelObserver {
  public:
   FlutterRTCDataChannelObserver(scoped_refptr<RTCDataChannel> data_channel,
-                                BinaryMessenger* messenger,
-                                TaskRunner* task_runner,
-                                const std::string& channel_name);
+                                std::unique_ptr<EventChannelProxy> event_channel,
+                                const std::string& peer_connection_id);
   virtual ~FlutterRTCDataChannelObserver();
 
   virtual void OnStateChange(RTCDataChannelState state) override;
@@ -20,9 +19,14 @@ class FlutterRTCDataChannelObserver : public RTCDataChannelObserver {
 
   scoped_refptr<RTCDataChannel> data_channel() { return data_channel_; }
 
+  EventChannelProxy* event_channel() { return event_channel_.get(); }
+
+  const std::string& peer_connection_id() const { return peer_connection_id_; }
+
  private:
   std::unique_ptr<EventChannelProxy> event_channel_;
   scoped_refptr<RTCDataChannel> data_channel_;
+  const std::string peer_connection_id_;
 };
 
 class FlutterDataChannel {
@@ -47,7 +51,7 @@ class FlutterDataChannel {
                         const std::string& data_channel_uuid,
                         std::unique_ptr<MethodResultProxy>);
 
-  RTCDataChannel* DataChannelForId(const std::string& id);
+  scoped_refptr<RTCDataChannel> DataChannelForId(const std::string& id);
 
  private:
   FlutterWebRTCBase* base_;

@@ -152,7 +152,7 @@ pub(crate) fn broadcast_cost(rooms: &impl RoomSizes, room: &str) -> Cost {
     Cost::w(1 + reach(rooms, room))
 }
 
-/// A direct (0x02, 0x04, 0x08, `direct`) through `room`.
+/// A direct (0x02, 0x04, 0x08, 0x0B, `direct`) through `room`.
 pub(crate) fn direct_cost(rooms: &impl RoomSizes, room: &str) -> Cost {
     Cost::w(direct_w(room, rooms))
 }
@@ -169,7 +169,7 @@ fn binary_cost(b: &[u8], rooms: &impl RoomSizes) -> Cost {
     match b.first() {
         Some(0x03 | 0x0A) => fields(b, 1).map_or(Cost::w(1), |f| Cost::w(1 + reach(rooms, f[0]))),
         Some(0x07) => fields(b, 2).map_or(Cost::w(1), |f| Cost::w(1 + reach(rooms, f[0]))),
-        Some(0x02 | 0x04 | 0x08) => fields(b, 2).map_or(Cost::w(3), |f| Cost::w(direct_w(f[0], rooms))),
+        Some(0x02 | 0x04 | 0x08 | 0x0B) => fields(b, 2).map_or(Cost::w(3), |f| Cost::w(direct_w(f[0], rooms))),
         Some(0x09) => Cost::w(1),
         _ => Cost::w(1),
     }
@@ -213,7 +213,7 @@ fn mute_siblings_w(sigs: i64, servers: i64) -> i64 {
 pub(crate) fn target(frame: &Frame) -> Option<String> {
     match frame {
         Frame::Binary(b) => match b.first() {
-            Some(0x04 | 0x08 | 0x09) => fields(b, 2).map(|f| f[1].to_string()),
+            Some(0x04 | 0x08 | 0x09 | 0x0B) => fields(b, 2).map(|f| f[1].to_string()),
             _ => None,
         },
         Frame::Text(t) => {
@@ -228,7 +228,7 @@ pub(crate) fn target(frame: &Frame) -> Option<String> {
 pub(crate) fn device_of(frame: &Frame) -> Option<String> {
     match frame {
         Frame::Binary(b) => match b.first() {
-            Some(0x02 | 0x04 | 0x08 | 0x09) => fields(b, 2).map(|f| f[1].to_string()),
+            Some(0x02 | 0x04 | 0x08 | 0x09 | 0x0B) => fields(b, 2).map(|f| f[1].to_string()),
             _ => None,
         },
         Frame::Text(_) => target(frame),
@@ -239,7 +239,7 @@ pub(crate) fn device_of(frame: &Frame) -> Option<String> {
 pub(crate) fn room_of(frame: &Frame) -> Option<String> {
     match frame {
         Frame::Binary(b) => match b.first() {
-            Some(0x02 | 0x03 | 0x04 | 0x07 | 0x08 | 0x09 | 0x0A) => fields(b, 1).map(|f| f[0].to_string()),
+            Some(0x02 | 0x03 | 0x04 | 0x07 | 0x08 | 0x09 | 0x0A | 0x0B) => fields(b, 1).map(|f| f[0].to_string()),
             _ => None,
         },
         Frame::Text(t) => {

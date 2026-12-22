@@ -4,9 +4,10 @@
 //! on BOTH UDP send and recv (a bounced ICE check's ICMP error surfaces on a later
 //! call and otherwise kills a Windows leg right after "ICE Connected");
 //! `Event::MediaAdded` fires only for REMOTELY-added media, so an egress leg holds
-//! its own video line by the `Mid` from `add_media()`; packets pass through with
-//! seq/timestamp UNTOUCHED and `.nackable(true)`, so str0m's own RTX cache serves
-//! egress NACKs; and PT translation is by full codec spec, never codec name.
+//! its own video line by the `Mid` from `add_media()`; packets pass through with the
+//! timestamp and the seq's low 16 bits untouched but the ingest's ROLLOVERS dropped
+//! (a viewer's SRTP starts at ROC 0, #202), and `.nackable(true)`, so str0m's own RTX
+//! cache serves egress NACKs; and PT translation is by full codec spec, never codec name.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -588,10 +589,12 @@ async fn pump(
                         (out, ingest_spec.is_some_and(|s| s.codec == Codec::Vp8))
                     });
                     let Some(egress_pt) = mapped else { continue };
-                    // Simulcast layer selection + rewrite. A rid-less source passes
-                    // through byte-identically: seq/ts untouched, no descriptor patch.
+                    // Simulcast layer selection + rewrite. A rid-less source passes through
+                    // with ts, payload and the seq's low 16 bits untouched; the seq loses the
+                    // ingest's rollovers (see simulcast.rs).
                     let verdict = select.on_packet(
                         rid,
+                        *pkt.header.ssrc,
                         *pkt.seq_no,
                         pkt.header.timestamp,
                         &pkt.payload,
@@ -765,4 +768,156 @@ mod tests {
         panic!("the leg never formed: client {}, forwarder {}", connected.0, connected.1);
     }
 
+
+    /// One str0m end of a loopback test (the sharer or the viewer), stepped by hand.
+    struct LoopPeer {
+        rtc: Rtc,
+        sock: UdpSocket,
+        addr: SocketAddr,
+        connected: bool,
+        rtp_in: usize,
+    }
+
+    impl LoopPeer {
+        async fn new() -> Self {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = sock.local_addr().unwrap();
+            let mut rtc = Rtc::builder().set_rtp_mode(true).build(Instant::now());
+            rtc.add_local_candidate(Candidate::host(addr, "udp").unwrap());
+            Self { rtc, sock, addr, connected: false, rtp_in: 0 }
+        }
+
+        async fn step(&mut self) {
+            loop {
+                match self.rtc.poll_output().unwrap() {
+                    Output::Transmit(t) => {
+                        let _ = self.sock.send_to(&t.contents, t.destination).await;
+                    }
+                    Output::Timeout(_) => break,
+                    Output::Event(Event::Connected) => self.connected = true,
+                    Output::Event(Event::RtpPacket(_)) => self.rtp_in += 1,
+                    Output::Event(_) => {}
+                }
+            }
+            let mut buf = [0u8; 2000];
+            while let Ok((n, from)) = self.sock.try_recv_from(&mut buf) {
+                let r = str0m::net::Receive::new(str0m::net::Protocol::Udp, from, self.addr, &buf[..n])
+                    .unwrap();
+                self.rtc.handle_input(Input::Receive(Instant::now(), r)).unwrap();
+            }
+            self.rtc.handle_input(Input::Timeout(Instant::now())).unwrap();
+        }
+    }
+
+    async fn leg_socket() -> (UdpSocket, Advertise) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host = sock.local_addr().unwrap();
+        (sock, Advertise { host, stun: None })
+    }
+
+    /// #202 through the real pumps: a share runs long enough for its 16-bit seq to
+    /// wrap at the forwarder's ingest, then a viewer attaches. Its egress leg must
+    /// still authenticate at the viewer, whose SRTP starts at rollover 0 (libwebrtc
+    /// logged `Failed to unprotect SRTP packet, err=7` on every packet, a black share).
+    #[tokio::test]
+    async fn a_viewer_attaching_after_the_share_wrapped_decrypts_its_leg() {
+        let (fanout_tx, _) = tokio::sync::broadcast::channel::<super::super::stream::FanPkt>(512);
+        let (kf_tx, _kf_rx) = mpsc::unbounded_channel();
+        let wiring = Arc::new(StreamWiring {
+            fanout_tx,
+            kf_tx,
+            ingest_params: std::sync::Mutex::new(Vec::new()),
+        });
+        let counters = Arc::new(StreamCounters::default());
+        let key = (String::new(), String::new(), String::new());
+        let (ended_tx, _ended_rx) = mpsc::unbounded_channel();
+
+        // Sharer -> ingest leg.
+        let (in_sock, in_adv) = leg_socket().await;
+        let (in_cmd, in_rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_ingest_leg(
+            in_sock, in_adv, in_rx, wiring.clone(), counters.clone(),
+            Arc::new(AtomicBool::new(false)),
+            LegEnded { stream: key.clone(), viewer: None }, ended_tx.clone(),
+        ));
+        let mut sharer = LoopPeer::new().await;
+        let mut api = sharer.rtc.sdp_api();
+        let mid = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, pending) = api.apply().unwrap();
+        let (tx, rx) = oneshot::channel();
+        in_cmd.send(LegCmd::AcceptOffer(offer.to_sdp_string(), tx)).unwrap();
+        let answer = SdpAnswer::from_sdp_string(&rx.await.unwrap().unwrap()).unwrap();
+        sharer.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+        let pt = sharer
+            .rtc
+            .codec_config()
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == Codec::Vp8)
+            .map(|p| p.pt())
+            .unwrap();
+
+        let mut next_seq: u64 = 65_000;
+        let send = |sharer: &mut LoopPeer, next_seq: &mut u64, n: u64| {
+            let mut api = sharer.rtc.direct_api();
+            let tx = api.stream_tx_by_mid(mid, None).expect("sharer StreamTx");
+            for _ in 0..n {
+                let payload: Arc<[u8]> = Arc::from(vec![0x90u8, 0, 1, 2, 3, 4, 5, 6].as_slice());
+                tx.write_rtp(
+                    RtpWrite::new(pt, (*next_seq).into(), (*next_seq as u32) * 3000, Instant::now(), payload)
+                        .nackable(true),
+                );
+                *next_seq += 1;
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !sharer.connected {
+            assert!(Instant::now() < deadline, "the ingest leg never connected");
+            sharer.step().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Past the 16-bit wrap at the ingest (65_000 + 1_000 > 65_535).
+        while next_seq < 66_000 {
+            assert!(Instant::now() < deadline, "the ingest never took the share");
+            send(&mut sharer, &mut next_seq, 20);
+            sharer.step().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        while counters.ingest_pkts.load(Ordering::Relaxed) < 900 {
+            assert!(Instant::now() < deadline, "the ingest decrypted too little to test");
+            sharer.step().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Only now does the viewer attach.
+        let (out_sock, out_adv) = leg_socket().await;
+        let (out_cmd, out_rx) = mpsc::unbounded_channel();
+        let (offer_tx, offer_rx) = oneshot::channel();
+        tokio::spawn(run_egress_leg(
+            out_sock, out_adv, out_rx, wiring.clone(), counters.clone(),
+            Arc::new(AtomicBool::new(false)), false, offer_tx,
+            LegEnded { stream: key, viewer: Some("viewer".into()) }, ended_tx,
+        ));
+        let mut viewer = LoopPeer::new().await;
+        let offer = SdpOffer::from_sdp_string(&offer_rx.await.unwrap().unwrap()).unwrap();
+        let answer = viewer.rtc.sdp_api().accept_offer(offer).unwrap();
+        out_cmd.send(LegCmd::AcceptAnswer(answer.to_sdp_string())).unwrap();
+
+        let mut sent_after_connect = 0u64;
+        while viewer.rtp_in < 100 {
+            assert!(
+                Instant::now() < deadline,
+                "the viewer authenticated {} packet(s) of {sent_after_connect} sent after it connected",
+                viewer.rtp_in
+            );
+            send(&mut sharer, &mut next_seq, 4);
+            if viewer.connected {
+                sent_after_connect += 4;
+            }
+            sharer.step().await;
+            viewer.step().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
 }

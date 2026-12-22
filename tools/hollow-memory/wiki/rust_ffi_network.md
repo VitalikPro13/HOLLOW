@@ -400,7 +400,7 @@ Sends `NodeCommand::RequestFile`. Requests specific file chunks from a peer.
 
 `network.rs:convert_image_format(source_path, target_format)` -> `Result<Vec<u8>, String>`
 
-Synchronous. Reads the source file, converts from WebP to the target format (PNG/JPEG) via `crate::node::image_convert::convert_from_webp()`. Used for "Save As" functionality.
+Runs on the FRB pool. Reads the source file through `at_rest::read_all` and converts it through `crate::node::image_gate::save_as()` (the check's verdict, an image slot, death marks, 30 s; an animation stays animated as APNG or GIF, #195). Desktop Save as of a WebP picture in another format (chat panes, archive) and the phone's still-picture PNG; a phone saves a moving WebP as its stored bytes.
 
 ### get_files_dir()
 

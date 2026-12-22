@@ -71,14 +71,15 @@ struct RestoredShares {
 static snapshot::Data capture(const RelayState& st, Clock::time_point now) {
     snapshot::Data d;
     for (const auto& [target, q] : st.offline_buffer) {
-        if (q.empty()) continue;
         snapshot::DmQueue sq;
         sq.target = target;
         for (const auto& m : q) {
+            // Live-only, and the codec has no field to keep it quiet across the restart.
+            if (m.quiet) continue;
             sq.frames.push_back({m.room, m.frame, m.sender, age_secs(m.at, now),
                                  m.is_image, m.is_channel, m.seq, m.share});
         }
-        d.dm.push_back(std::move(sq));
+        if (!sq.frames.empty()) d.dm.push_back(std::move(sq));
     }
     for (const auto& [peer, retention] : st.offline_optin) d.optin.push_back({peer, retention});
     for (const auto& [key, tb] : st.topic_buffers) {

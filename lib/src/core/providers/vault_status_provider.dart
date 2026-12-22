@@ -1,4 +1,19 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/providers/file_transfer_provider.dart';
+
+/// Rust's `vault_ops::UPLOAD_LOST`: a channel restricted while its file was on the
+/// way to the vault, so nobody else holds the file its card shows.
+const kVaultUploadLost = "Members can't open this file";
+
+/// What the sender reads then, naming the file where its transfer is known.
+String vaultUploadLostText(
+    Iterable<FileTransferState> transfers, String contentId) {
+  for (final t in transfers) {
+    if (t.contentId != contentId) continue;
+    return 'Members can\'t open "${t.videoThumb?.name ?? t.fileName}". Send it again.';
+  }
+  return "Members can't open the file you sent. Send it again.";
+}
 
 /// Vault health status for a server.
 enum VaultHealth { healthy, degraded, critical }

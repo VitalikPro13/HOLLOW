@@ -6,6 +6,9 @@ import 'package:flutter/painting.dart' show HSLColor;
 /// WCAG 2.x contrast utilities, used to keep foreground colours legible on
 /// their background and by the test that guards the palette from regressions.
 abstract final class Contrast {
+  static const _white = Color(0xFFFFFFFF);
+  static const _black = Color(0xFF000000);
+
   /// Relative luminance per WCAG 2.x (sRGB → linearized).
   static double relativeLuminance(Color c) {
     // Color channels (c.r/g/b) are already 0..1 in modern dart:ui.
@@ -38,8 +41,9 @@ abstract final class Contrast {
     if (ratio(foreground, background) >= targetRatio) return foreground;
 
     final hsl = HSLColor.fromColor(foreground);
-    final bgLum = relativeLuminance(background);
-    final goUp = bgLum < 0.5;
+    // Toward whichever end can reach further: a mid grey under 0.5 still takes
+    // black far better than white.
+    final goUp = ratio(_white, background) >= ratio(_black, background);
 
     var best = foreground;
     // Binary-search the lightness for the minimal change that clears target.

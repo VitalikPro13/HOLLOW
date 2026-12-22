@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -6,12 +7,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/accent_color_provider.dart';
 import 'package:hollow/src/core/providers/background_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/layout_prefs_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
 import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/sidebar_items_provider.dart';
 import 'package:hollow/src/core/providers/split_view_provider.dart';
-import 'package:hollow/src/core/providers/theme_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -24,9 +25,11 @@ import 'package:hollow/src/ui/dialogs/image_crop_dialog.dart';
 import 'package:hollow/src/ui/mobile/mobile_image_crop_route.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
+import 'package:hollow/src/ui/settings/themes/theme_tiles.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/ui/shell/sidebar_places.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// Settings > Appearance. Everything saves on change.
 class AppearanceSettingsView extends ConsumerWidget {
@@ -34,7 +37,8 @@ class AppearanceSettingsView extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isDark = ref.watch(themeModeProvider) == ThemeMode.dark;
+    final fixedTheme =
+        ref.watch(themeInUseProvider.select((theme) => theme.isFixed));
     final layoutMode = ref.watch(layoutModeProvider);
     final isDesktop = Platform.isWindows || Platform.isLinux || Platform.isMacOS;
     final tray = ref.watch(minimizeToTrayProvider).valueOrNull ?? true;
@@ -46,16 +50,9 @@ class AppearanceSettingsView extends ConsumerWidget {
         SettingsSection(
           title: 'Theme',
           children: [
-            SettingsChoiceRow<ThemeMode>(
-              title: 'Theme',
-              value: isDark ? ThemeMode.dark : ThemeMode.light,
-              options: const [
-                (ThemeMode.dark, 'Dark'),
-                (ThemeMode.light, 'Light'),
-              ],
-              onChanged: (m) => ref.read(themeModeProvider.notifier).setMode(m),
-            ),
-            const _AccentColorPicker(),
+            const ThemeTiles(),
+            // Every other theme brings its own accent.
+            if (fixedTheme) const _AccentColorPicker(),
             const _BackgroundImageRow(),
             if (hasBackground) const _DarkenRow(),
             const AmbientBackgroundToggle(),
@@ -138,8 +135,8 @@ class SidebarItemsSection extends ConsumerWidget {
         shopAvailable: ref.watch(shopAvailableProvider));
     return SettingsSection(
       title: 'Places',
-      subtitle: 'Choose which places show beside your servers. Home always '
-          'shows, and a hidden place still opens from the Home menu.',
+      subtitle: 'Home always shows. A hidden place still opens from the Home '
+          'menu.',
       children: [
         for (final item in items)
           SettingsSwitchRow(
@@ -166,10 +163,12 @@ class _BackgroundImageRowState extends ConsumerState<_BackgroundImageRow> {
   Future<void> _pick() async {
     setState(() => _picking = true);
     try {
-      final result = await FilePicker.platform.pickFiles(type: FileType.image);
+      final result = await PickedCopies.pickFiles(type: FileType.image);
       final file = result?.files.singleOrNull;
       if (file == null) return;
-      final raw = await file.xFile.readAsBytes();
+      final raw = await file.xFile
+          .readAsBytes()
+          .whenComplete(() => unawaited(PickedCopies.forgetPick(result)));
       if (!mounted) return;
       // A phone's background stands upright and crops on a full-screen route.
       final phone = Platform.isAndroid || Platform.isIOS;
@@ -276,6 +275,8 @@ class _AccentColorPicker extends ConsumerWidget {
           trackHeight: 12,
           thumbRadius: 8,
           onChanged: (value) =>
+              ref.read(accentHueProvider.notifier).show(value),
+          onChangeEnd: (value) =>
               ref.read(accentHueProvider.notifier).setHue(value),
         ),
         const SizedBox(height: HollowSpacing.sm),

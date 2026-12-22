@@ -34,6 +34,8 @@ abstract final class HollowColors {
   // text red is too light for white ink, so fills take a deeper step.
   static const errorFill = Color(0xFFDC2626); // white 4.83:1
   static const success = Color(0xFF10B981);
+  // Calmer than success (sage, about half its saturation), same hue family.
+  static const successSoft = Color(0xFF7FC8A0);
   static const warning = Color(0xFFFBBF24);
 
   static const accentMutedLight = Color(0x1A00BFA6); // ~10% teal on white
@@ -54,9 +56,12 @@ abstract final class HollowColors {
   static const errorLight = Color(0xFFB91C1C);   // 6.47:1 on white
   static const errorFillLight = Color(0xFFB91C1C);
   static const successLight = Color(0xFF047857); // 5.48:1 on white
+  static const successSoftLight = Color(0xFF37694E); // 5.4:1 on the lightest
   static const warningLight = Color(0xFF92600A); // 5.38:1 on white
 
   static const borderLight = Color(0x14000000); // ~8% black
+  // A custom light theme's surfaces are tinted, and 8% sinks into them.
+  static const borderTinted = Color(0x17000000); // ~9% black
 
   // Categorical series (a storage bar's kinds): blue, orange, aqua, then a
   // neutral for "the rest". The three hues stay apart under every colour

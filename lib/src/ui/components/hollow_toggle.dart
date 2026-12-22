@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:hollow/src/theme/contrast.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/ui/animations/hollow_curves.dart';
 import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
@@ -95,6 +96,14 @@ class _HollowToggleState extends State<HollowToggle>
 
     void toggle() => widget.onChanged!(!widget.value);
 
+    // White on every accent Dark and Light can have; a custom theme may pick
+    // one so pale that a white knob would vanish on it.
+    final hollow = HollowTheme.of(context);
+    const white = Colors.white; // design-ignore: the switch knob is white on every fill it shows on
+    final knob = widget.value && Contrast.ratio(white, hollow.accent) < 1.6
+        ? hollow.textOnAccent
+        : white;
+
     Widget visual = HollowFocusRing(
       enabled: !isDisabled,
       borderRadius: BorderRadius.circular(_height / 2),
@@ -122,10 +131,10 @@ class _HollowToggleState extends State<HollowToggle>
                       child: Container(
                         width: 16,
                         height: 16,
-                        decoration: const BoxDecoration(
-                          color: Colors.white, // design-ignore: the switch knob stays white on every fill
+                        decoration: BoxDecoration(
+                          color: knob,
                           shape: BoxShape.circle,
-                          boxShadow: [_thumbShadow],
+                          boxShadow: const [_thumbShadow],
                         ),
                       ),
                     ),

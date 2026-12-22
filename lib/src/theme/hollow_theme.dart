@@ -1,4 +1,4 @@
-import 'dart:math' show min;
+import 'dart:math' show max, min;
 
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/providers/accent_color_provider.dart';
@@ -43,6 +43,9 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
   final Color error;
   final Color errorFill;
   final Color success;
+  /// A calmer green for "good, not ideal" (the call delay meter's 150 to
+  /// 300 ms band): green, never read as a warning.
+  final Color successSoft;
   final Color warning;
   /// Series colours for a chart or a split bar, in fixed order: never cycled,
   /// never the accent, and never beside a value without its label.
@@ -74,6 +77,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
     required this.error,
     required this.errorFill,
     required this.success,
+    required this.successSoft,
     required this.warning,
     required this.categorical,
     required this.radiusXs,
@@ -95,6 +99,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
         error: HollowColors.error,
         errorFill: HollowColors.errorFill,
         success: HollowColors.success,
+        successSoft: HollowColors.successSoft,
         warning: HollowColors.warning,
         categorical: HollowColors.categorical,
       );
@@ -115,6 +120,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
         error: HollowColors.errorLight,
         errorFill: HollowColors.errorFillLight,
         success: HollowColors.successLight,
+        successSoft: HollowColors.successSoftLight,
         warning: HollowColors.warningLight,
         categorical: HollowColors.categoricalLight,
       );
@@ -150,6 +156,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
     required Color error,
     required Color errorFill,
     required Color success,
+    required Color successSoft,
     required Color warning,
     required List<Color> categorical,
   }) {
@@ -178,6 +185,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       error: legible(error),
       errorFill: errorFill,
       success: success,
+      successSoft: legible(successSoft),
       warning: warning,
       categorical: [for (final c in categorical) legible(c, 3.0)],
       radiusXs: HollowRadius.xs,
@@ -222,11 +230,29 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
 
   /// The one dim laid over a wallpaper for Appearance's Darken (0.4 to 1.0).
   /// Every step of the slider changes it. At its lowest, primary text still
-  /// clears 4.5:1 over a pure white picture; at full, the muted tiers do too
-  /// (#144).
-  static double wallpaperDim(double darken) {
+  /// clears 4.5:1 over a pure white or black picture; at full, the muted tiers
+  /// do too (#144). Dark and Light run 0.62 to 0.92; a custom theme with a
+  /// canvas nearer mid grey starts and ends denser (#156).
+  double wallpaperDim(double darken) {
     final t = ((darken - 0.4) / 0.6).clamp(0.0, 1.0);
-    return 0.62 + t * (0.92 - 0.62);
+    final low = _dimReading(textPrimary, 0.62);
+    final high = [textSecondary, textTertiary]
+        .map((c) => _dimReading(c, max(0.92, low)))
+        .reduce(max);
+    return low + t * (high - low);
+  }
+
+  /// The thinnest dim from [from] up that keeps [ink] at 4.5:1 whatever the
+  /// picture under it.
+  double _dimReading(Color ink, double from) {
+    for (var dim = from; dim < 1; dim += 0.01) {
+      final canvas = background.withValues(alpha: dim);
+      if (const [HollowColors.onMedia, HollowColors.mediaBlack].every((p) =>
+          Contrast.ratio(ink, Color.alphaBlend(canvas, p)) >= 4.5)) {
+        return dim;
+      }
+    }
+    return 1;
   }
 
   /// This theme over a wallpaper that already wears [wallpaperDim].
@@ -242,6 +268,26 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       surface: surface.withValues(alpha: (base * 0.85).clamp(0.4, 0.92)),
       elevated: elevated.withValues(alpha: (base * 0.95).clamp(0.5, 0.95)),
     );
+  }
+
+  /// A dark-family theme: [background] under mid grey, as every ladder is
+  /// wholly on one side of it.
+  bool get isDark => Contrast.relativeLuminance(background) < 0.5;
+
+  /// This theme's accent on Dark's own surfaces: for anything drawn over a
+  /// picture or a video, which is dark in every theme.
+  HollowTheme get overMedia =>
+      HollowTheme.dark().copyWithAccent(accent, accentHover, accentMuted);
+
+  /// This theme with an accent fill that clears 3:1 on each of its surfaces.
+  HollowTheme get withAccentStandingOut {
+    final surfaces = [background, surface, elevated, overlay, hover];
+    Color lift(Color c) =>
+        Contrast.ensureContrastOnAll(c, surfaces, targetRatio: 3.0);
+    final lifted = lift(accent);
+    if (lifted == accent) return this;
+    return copyWithAccent(
+        lifted, lift(accentHover), lifted.withValues(alpha: accentMuted.a));
   }
 
   /// The background at full opacity, for bars that must stay opaque.
@@ -294,6 +340,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
     Color? error,
     Color? errorFill,
     Color? success,
+    Color? successSoft,
     Color? warning,
     List<Color>? categorical,
     double? radiusXs,
@@ -322,6 +369,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       error: error ?? this.error,
       errorFill: errorFill ?? this.errorFill,
       success: success ?? this.success,
+      successSoft: successSoft ?? this.successSoft,
       warning: warning ?? this.warning,
       categorical: categorical ?? this.categorical,
       radiusXs: radiusXs ?? this.radiusXs,
@@ -355,6 +403,7 @@ class HollowTheme extends ThemeExtension<HollowTheme> {
       error: Color.lerp(error, other.error, t)!,
       errorFill: Color.lerp(errorFill, other.errorFill, t)!,
       success: Color.lerp(success, other.success, t)!,
+      successSoft: Color.lerp(successSoft, other.successSoft, t)!,
       warning: Color.lerp(warning, other.warning, t)!,
       categorical: [
         for (var i = 0; i < categorical.length; i++)

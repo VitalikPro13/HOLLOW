@@ -208,6 +208,7 @@ pub(crate) fn send_request(ws_cmd_tx: &WsCmdTx, server_id: &str, our_device: &st
         room_code: server_id.to_string(),
         target_peer: target.to_string(),
         data,
+        quiet: false,
     });
     went_out(pending)
 }
@@ -345,6 +346,7 @@ impl Answer<'_> {
             room_code: self.server_id.to_string(),
             target_peer: self.joiner_device.to_string(),
             data,
+            quiet: false,
         });
     }
 

@@ -252,6 +252,9 @@ if runs build; then
   echo "==> flutter pub get + webcrypto patch"
   flutter pub get --enforce-lockfile
   bash "$SCRIPT_DIR/patch_webcrypto_apple.sh"
+  # Flutter reruns pods only when a Podfile or podspec changes; a file added to a
+  # dev pod (our flutter_webrtc fork) stays out of the Pods project without this.
+  (cd "$ROOT_DIR/macos" && pod install)
 
   # The Xcode "Bundle screen audio capturer" phase only COPIES this binary; when
   # it is missing the release silently ships without screen-share audio.

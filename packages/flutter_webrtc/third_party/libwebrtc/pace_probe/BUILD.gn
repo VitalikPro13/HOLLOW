@@ -1,0 +1,121 @@
+import("../webrtc.gni")
+if (is_linux) {
+  import("//build/config/linux/pkg_config.gni")
+
+  # The desktop capture headers reach the portal's GIO types on Linux.
+  pkg_config("gio") {
+    packages = [
+      "gio-2.0",
+      "gio-unix-2.0",
+    ]
+  }
+}
+
+# Harness for hollow-screencast.patch item 10 (#201): the share capture loop's
+# pacing, compiled from libwebrtc/src/rtc_desktop_capturer_impl.cc itself with
+# a fake capturer. Windows and Linux. Exit 0 = PASS.
+rtc_executable("pace_probe") {
+  testonly = true
+  sources = [
+    "../libwebrtc/src/internal/video_capturer.cc",
+    "pace_probe.cc",
+  ]
+  include_dirs = [
+    "../libwebrtc",
+    "../libwebrtc/include",
+  ]
+  defines = [
+    "USE_LIBYUV",
+    "RTC_DESKTOP_DEVICE",
+  ]
+  deps = [
+    "//api/video:video_frame",
+    "//media:rtc_media_base",
+    "//media:video_adapter",
+    "//media:video_broadcaster",
+    "//modules/desktop_capture",
+    "//rtc_base:logging",
+    "//rtc_base:threading",
+    "//rtc_base:timeutils",
+    "//third_party/libyuv",
+  ]
+  if (is_win) {
+    libs = [ "winmm.lib" ]
+  }
+  if (is_linux) {
+    configs += [ ":gio" ]
+  }
+}
+
+# The same probe with the high-resolution timer unavailable (Windows before
+# 10 1803): the paired timeBeginPeriod fallback.
+rtc_executable("pace_probe_period") {
+  testonly = true
+  sources = [
+    "../libwebrtc/src/internal/video_capturer.cc",
+    "pace_probe.cc",
+  ]
+  include_dirs = [
+    "../libwebrtc",
+    "../libwebrtc/include",
+  ]
+  defines = [
+    "USE_LIBYUV",
+    "RTC_DESKTOP_DEVICE",
+    "HOLLOW_PACE_FORCE_PERIOD",
+  ]
+  deps = [
+    "//api/video:video_frame",
+    "//media:rtc_media_base",
+    "//media:video_adapter",
+    "//media:video_broadcaster",
+    "//modules/desktop_capture",
+    "//rtc_base:logging",
+    "//rtc_base:threading",
+    "//rtc_base:timeutils",
+    "//third_party/libyuv",
+  ]
+  if (is_win) {
+    libs = [ "winmm.lib" ]
+  }
+  if (is_linux) {
+    configs += [ ":gio" ]
+  }
+}
+
+# The RED for the pacing clock: the same probe with slots read from a clock
+# that steps every 15.625 ms, as timeGetTime does on a quiet Windows machine.
+# Expected to FAIL the clock and steadiness checks.
+rtc_executable("pace_probe_coarse") {
+  testonly = true
+  sources = [
+    "../libwebrtc/src/internal/video_capturer.cc",
+    "pace_probe.cc",
+  ]
+  include_dirs = [
+    "../libwebrtc",
+    "../libwebrtc/include",
+  ]
+  defines = [
+    "USE_LIBYUV",
+    "RTC_DESKTOP_DEVICE",
+    "HOLLOW_PACE_CLOCK_STEP_US=15625",
+  ]
+  deps = [
+    "//api/video:video_frame",
+    "//media:rtc_media_base",
+    "//media:video_adapter",
+    "//media:video_broadcaster",
+    "//modules/desktop_capture",
+    "//rtc_base:logging",
+    "//rtc_base:threading",
+    "//rtc_base:timeutils",
+    "//third_party/libyuv",
+  ]
+  if (is_win) {
+    libs = [ "winmm.lib" ]
+  }
+  if (is_linux) {
+    configs += [ ":gio" ]
+  }
+}

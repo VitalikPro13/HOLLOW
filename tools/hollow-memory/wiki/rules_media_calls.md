@@ -63,8 +63,13 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   through its checks), never re-decide in Dart. SDPs go through `sdpForLeg` and
   candidates through `candidateForLeg`; never build from `ref.read(iceConfigProvider)`
   (the trusted-peer config). A peer forwarder leg hands its far end our address (no ICE
-  servers): both ends judge it (`relay_with` hint, `_peerForwarderAllowed(f, viewer:)`,
-  the `screen_assign` gate, the node's `fwd_serve_refusal`); friends forward without the
+  servers): both ends judge it (`_peerForwarderAllowed(f, viewer:)`, the `screen_assign`
+  gate, the node's `fwd_serve_refusal`); the viewer's list of members it keeps relayed
+  NEVER leaves the device (it would show the sharer its blocks): it refuses the one
+  forwarder named, at once, in a watch whose `refused` names only that forwarder, and the
+  sharer picks again. A new watch field needs the envelope, the outgoing parse, both swarm
+  arms and the handler's payload, which names its keys one by one (so nothing else a peer
+  adds reaches Dart); a field Dart alone adds silently never arrives; friends forward without the
   toggle. Legs to the RELAY's forwarder strip non-public candidates (`sdpForForwarder`,
   Rust `fwd_envelope_for`); peer-forwarder legs keep LAN hosts (friends on one LAN).
   Rust scrubs our signals again (`node/ice_privacy.rs::outgoing`). The ONLY STUN server
@@ -248,6 +253,12 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `a=ice-ufrag` (`candidateFitsRemoteSdp`; no ufrag = kept), so an old session's late candidate
   never reaches the new leg. Wiping there left a relay-only leg with no remote relay candidate.
   `test/vc_pending_ice_test.dart`, `feedback_pending_ice_queue_call_keyed`.
+- Every local description of a voice leg (DM call, voice room, meeting) goes through `_mungeOpusParams`,
+  renegotiation offers and answers too: the FAR end's Opus encoder follows OUR description's `stereo=1`
+  and bitrate, and libwebrtc writes its default fmtp into every offer and answer it makes. The 1:1
+  re-offer and its answer skipped it until 0.15.2, so a Music or Hi-Fi call came out bit-identical in
+  both ears for good after a mid-call noise suppression switch, device switch or camera toggle. A new
+  `setLocalDescription` on a voice leg munges first (`test/voice_reneg_opus_stereo_test.dart`).
 - Renegotiation glare: never drop an inbound `sdp_offer`; queue while busy + retry
   (`_queueRenegOffer`); camera auto-enable STAGGERED (polite 300ms / other 1500ms); a new
   reneg trigger must handle both sides at once. `feedback_renegotiation_glare`.
@@ -264,9 +275,61 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   and empties share maps before closing them. Two racing teardowns double-disposed natives
   and leaked the mesh with its watchdogs still dialing (HOL-SEC-120,
   `test/vc_leave_teardown_test.dart`).
+- A share leg built WHILE its share or call ends must not outlive it (#214): the native
+  capture stops only when no peer connection sender or renderer sink holds its track, so
+  one leg nobody closes keeps the screen or window captured after a leave. The voice
+  room's builders (`_sendScreenShareToPeer`, `_ensureIngestLeg`) take the share session
+  at entry and ask `_legOutlived` there, again right before the map/branch insert (the
+  awaits before it are the old leg's close and the forwarder register), and again with
+  slot identity (`ours()`) after sealing and right before `screen_offer` /
+  `fwd_ingest_offer`; on a lost check they close only their OWN leg (never the slot's
+  newer one). Between the insert and the offer, safety is map membership plus the leg's
+  close epoch: `close()` wins over a build in flight (`ScreenShareService._closeEpoch`,
+  `ShareLegClosed`), the build releases what it made. Teardowns (`stopScreenShare`,
+  `_cleanupAllScreenShares`) and `onEpochChanged` loop over COPIES of the share maps
+  (a build's catch removes its leg mid-loop; a live loop threw and skipped the rest of
+  the stop), and the epoch loop skips a leg gone meanwhile. A new insert or offer in a
+  builder takes the same checks. `test/share_leg_close_race_test.dart`.
+- A voice room share leg is offered only once each of its senders is under OUR cryptor
+  (`_enableSframeOnScreenSharePc(ownsLeg:)`): `enableForSender` is idempotent per name,
+  so a cryptor a closed leg left on another sender (a late enable landing after its drop)
+  silently skipped the next leg's sender, and for an ingest that is one the forwarder
+  reads in clear. The builder takes the slot over (`rebindSender(fresh: true)`) only while
+  its leg still holds the slot (a stale build must never unseal the newer leg), and
+  refuses the leg when a sender stays unsealed. The takeover assumes no OTHER live leg
+  uses the name: a direct leg is `screen:<peer>`, our ingest to a forwarder is
+  `ingest:<fwd>` (`ingestCryptorName`, ingest sites pass `ingest: true` and drop via
+  `_dropIngestSenders`), because a viewer promoted to peer forwarder holds its direct leg
+  AND the new ingest until the self-assign closes the direct one; under one name the
+  ingest build stripped the live direct leg (frozen view, then a re-watch of the branch).
+  The sender name is local only (shared room key, key index in the frame, receivers key
+  on `screen:<originator>`). A new kind of outgoing share leg gets its own name too.
 - Forked `flutter_webrtc` (`packages/flutter_webrtc/`, pubspec `path:`): when iterating
   native C++, delete `build/windows/x64/plugins/flutter_webrtc/` first; test from Release
   with `--release`.
+- Windows and Linux fork threads (`common/cpp`): every Dart call runs on the PLATFORM thread,
+  every `RTCPeerConnectionObserver`/`RTCDataChannelObserver` callback on WebRTC's SIGNALING
+  thread. `FlutterWebRTCBase`'s maps (connections, channels, tracks, key providers, frame
+  cryptors) belong to the platform thread and have NO lock: a callback that must change one
+  posts to `task_runner_`. Do not lock them instead: freeing a channel waits for the signaling
+  thread, so a callback waiting for that lock deadlocks both. Only a connection's
+  `remote_streams_`/`remote_tracks_` are shared, under `remote_mutex_`, and the platform side
+  never calls into libwebrtc or frees an entry holding it. `EventChannelProxy::Create`, `Register`
+  and the destructor are platform thread only: neither engine locks its handler table
+  (`IncomingMessageDispatcher::callbacks_`, `fl_binary_messenger`'s hash table); sending and
+  replying are safe from any thread. A channel the PEER opens is observed at once on the
+  signaling thread (`CreateUnregistered` queues its events, nothing is lost), then counted,
+  registered, mapped and ANNOUNCED (`didOpenDataChannel`) by one task on the platform thread
+  (`AddRemoteDataChannel`), so Dart never listens to a missing handler and never hears of a
+  channel the connection refused: one already holding `kMaxDataChannelsPerConnection` (16, ours
+  included) or already disposed closes it unannounced. `peerConnectionDispose` frees the channels
+  Dart never closed (Dart keeps only the last) AND, in the usual close-then-dispose order, the
+  connection's observer (event channel, the closed connection, its streams and tracks; its
+  destructor deregisters from the wrapper). Hold looked-up tracks and channels in a
+  `scoped_refptr`, never a raw pointer. Until 0.15.2 the channel map was changed on both threads;
+  until Dec 18, 2026 a closed connection's observer was never freed. Test:
+  `run_native_tests.sh data-channels` (the whole real plugin over a fake libwebrtc and engine,
+  TSan and ASan, any host with clang and GLib; `COMMON_DIR` = another copy).
 - Desktop libwebrtc (dll+so) is OUR patched build, vendored at `third_party/libwebrtc/`
   (BUILDING.md). Shares ride `ScreenContentProfile`, NEVER hint 'motion'; encoding caps
   ride `addTransceiver` init `sendEncodings` (a pre-negotiation setParameters is DROPPED).
@@ -284,6 +347,10 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   vector_probe under `/MDd` on the PC against the rebuilt DLL: a caller-side `delete[]` of a
   DLL array survives every other check (Linux has one glibc heap, `/MD` a shared UCRT heap)
   and only the debug CRT aborts on it (`_CrtIsValidHeapPointer`).
+- The remote-camera safety nets (`_checkRemoteVideoTrack`, 1:1 and room) adopt only the video
+  section the peer sends on (`videoReceiverInUse`), never every listed receiver: desktop native
+  knows a remote track only between `onTrack` and `onRemoveTrack`, so an idle section's track
+  fails `MediaStreamAddTrack() track is null` (`test/video_receiver_in_use_test.dart`).
 - A wrapper `RTCMediaStream` lists each track ONCE, as the object the caller added
   (`BUILDING.md` item 8): the native `AddTrack` runs `OnChanged` before it returns, and
   `OnChanged` keeps the wrapper already listed for a native track. Plugin code may compare
@@ -304,10 +371,47 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   signalling (follows the call's route), media otherwise. A new audioplayers player on Android that calls
   `setAudioContext` (or `AudioPlayer.global.setAudioContext`) brings the bug back.
   `test/sound_service_native_test.dart`, wiki `services_media_storage` (SoundService).
-- Mic gain/loudness: WebRTC APM AGC is DISABLED, NEVER re-enable it. Voice Enhancement
-  owns loudness (`setCaptureGain`/`setVoiceEnhance`; `setVolume()` = NO-OP); NEVER a
-  per-sample leveler or a bypass of iOS VPIO. Chain/servo/3 ports + g++ harness:
-  `project_voice_agc_loudness_rvox`.
+- Mic gain/loudness: WebRTC APM AGC is DISABLED, NEVER re-enable it, and never bypass iOS
+  VPIO. The voice chain owns loudness (call audio chain v2, `reports/planned/CALL_AUDIO_CHAIN_V2.md`):
+  noise suppression, high-pass, EQ, de-esser, leveler, upward compressor, compressor and limiter are
+  ONE Rust implementation (`rust/hollow_voice`, C ABI `hollow_core/src/voice_ffi.rs`, Android JNI
+  `VoiceBridge`), run once per 10 ms capture frame by the capture post-processor of every port
+  (`flutter_capture_gain_processor.{h,cc}` + `hollow_voice_binding.cc` for Windows/Linux,
+  `common/darwin/Classes/CaptureGainProcessor.{h,m}` for macOS/iOS,
+  `android/.../audio/CaptureGainProcessor.java` + `VoiceApi`/`VoiceBridge`). The ports keep ONLY glue:
+  the settings hand-off, the handle's lifetime, the #160 gate, the level readouts, the record tap and
+  offline render (desktop), the sentinels. Settings are ONE versioned JSON (`setVoiceChain {json}`,
+  `VoiceChainSettings.toNativeJson()`), sent at every capture start (the first send creates the handle
+  on a background thread; frames pass through untouched until it exists) and on every change;
+  `setVolume()` = NO-OP on local tracks. The samples cross the ABI in int16 scale (+/-32768). The
+  binding is resolved at runtime (Windows GetModuleHandle/LoadLibrary, Linux `dlopen("libhollow_core.so")`
+  because Dart's open is RTLD_LOCAL, darwin `dlsym(RTLD_DEFAULT)`, Android `System.loadLibrary`), behind
+  an ABI version handshake (1): a mismatch or a missing symbol = no chain, frames untouched, never broken
+  audio. Renaming `VoiceBridge` or a native method silently unbinds Android. `project_voice_agc_loudness_rvox`.
+- Windows capture path (V2-H1, 0.15.1): our libwebrtc never creates Microsoft's Voice Capture
+  DMO (`hollow-win-capture.patch`, `BUILDING.md`). With the DMO, `WebRtcVoiceEngine` dropped AEC3
+  for it ("Disabling EC since built-in EC will be used instead") and every Windows mic reached the
+  chain at 16 kHz mono, nothing above 8 kHz. Now AEC3 runs in the APM at the device rate (capture
+  post-processor rate 48000, bufferSize 480, bands 3 on a 48 kHz mic; a 16 kHz webcam stays 16000;
+  a mic off libwebrtc's rate ladder, e.g. 192 or 24 kHz, opens at 48 kHz through the engine's
+  AUTOCONVERTPCM, where it used to get no mic at all); the APM's internal rate stays upstream's
+  32000, so content ends at 16 kHz. AEC3's reference is the WASAPI LOOPBACK of the endpoint Hollow
+  plays to (`HollowLoopbackReference` -> `hollow::LoopbackFrames`, any endpoint rate resampled to
+  10 ms 48 kHz frames in the playout mix's layout -> `hollow_loopback_reverse.h` ->
+  `AudioTransportImpl`; log "Hollow loopback reference: 44100 Hz, 2 ch -> 48000 Hz, 2 ch,
+  evented"). The transport skips its own mix ONLY while the APM takes the loopback frames: any
+  refusal hands the reference back at once (the first build fed 44.1 kHz frames the APM refused and
+  cancelled nothing on 44.1 kHz speakers). Other apps, the entire-screen share's voice render child
+  and received share audio on the SAME endpoint are cancelled as the DMO did (real speakers ~43 dB
+  median; AEC3 on its own mix left them at 0.3 dB). Sound on ANOTHER endpoint (render child or share
+  renderer on the console default while Hollow plays to a different device) is covered by neither.
+  On a zero-latency virtual output that loops into the mic digitally the loopback arrives no earlier
+  than the echo (VB-cable rig: first gaps uncancelled, DMO+AEC3 did better). Proof: native
+  `loopback_probe` (converter + hook contract), fleet `v2h1_win_share_speaker` (real speakers,
+  quiet room, analyze.py marks CLEAN/NOISY/NO_ECHO), `v2h1_win_capture` (cable), `v2h1_win_f2`
+  (off-ladder mic), `v2h1_win_duck` (#118: a loopback stream does not duck; only a playout stream
+  on the comms ROLE does). Never let the reverse stream change format between the two references
+  (re-initializes the whole APM) or interleave them (breaks the delay estimate).
 - The manual input threshold (#160, 0.15) is a gate in the capture post-processor, all three
   ports alike (`flutter_capture_gain_processor.{h,cc}` for Windows and Linux,
   `common/darwin/Classes/CaptureGainProcessor.{h,m}` for macOS and iOS,
@@ -315,7 +419,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `flutter_webrtc.cc`, `FlutterWebRTCPlugin.m`, `MethodCallHandlerImpl.java`). It judges the capture
   AS IT REACHES the processor (after the platform's echo canceller and WebRTC's pre-processing:
   APM/AEC on desktop, VPIO + its AGC on iOS, the VOICE_COMMUNICATION source on Android; before the
-  denoiser and the chain) in 2.5 ms blocks of the first band, opening from the first block over the
+  voice chain) in 2.5 ms blocks of the first band, opening from the first block over the
   line (an onset late in a frame is never lost), and scales the PROCESSED frame after the chain, one
   ramp per band segment (never one ramp run across concatenated bands): 5 ms open ramp, 400 ms hold
   (40 frames), 25 ms close fade. A stream's first frame starts closed; a gate switched ON mid-stream
@@ -328,7 +432,7 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   `inputThresholdEnabledProvider`/`inputThresholdDbProvider` (a change waits for the stored value's
   load, else the late load writes the old value back into the switch AND the gate), held for the
   process by `InputGate`,
-  sent again at every capture start (`InputGate.reapply()` beside `setVoiceEnhance`; Android makes
+  sent again at every capture start (`InputGate.reapply()` beside `setVoiceChain`; Android makes
   its processor only with the factory). Share audio never passes this processor; the mic test's
   offline render gates with the current setting (`audio_section.dart` passes `inputGate`, guarded
   by `input_threshold_settings_test`). Never add an adaptive stage to it
@@ -347,15 +451,118 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   bar (the recorder would take the audio session and focus from other apps): outside a call it
   says the level shows during a call (`input_threshold_rows.dart`,
   `test/widget/input_threshold_test.dart`, `test/overlay_mic_test.dart`).
-- AI noise suppression is LIVE: RNNoise default (DFN3 = desktop selector), ABI v3; WebRTC
-  NS auto-disabled; its VAD gates upward boost; `frames>0` or the test didn't happen;
-  capture buffers ALWAYS fullband mono. `project_dfn3_noise_suppression`,
-  `project_voice_enhance_chain`.
-- An engine swap FREES the old engine only through the port's retire path (#176): the audio
-  thread brackets every handle use with its seq counter, the swapper frees after an even read
-  past the swap, under the lock that also guards parameter staging. Never free a handle any
-  other way, never read it outside the bracket. Each leaked DFN3 engine was 12-17 MB.
-  `run_native_tests.sh dfn-swap` (TSan + ASan) and `dfn-swap-darwin`.
+- The capture post-chain is ONE Rust crate since 0.15.1 (`rust/hollow_voice`, design
+  `reports/planned/CALL_AUDIO_CHAIN_V2.md` section 3): sanitize, trim, noise suppression
+  (DPDFNet-2 via `hollow_dpdf` by default, RNNoise light engine, automatic = RNNoise on a
+  device with 4 or fewer logical CPU threads (fallback 4 `few_cores`; the HARDWARE count,
+  Linux/Android from sysfs `present`, never the thread's cpuset; checked before every timing
+  verdict so no re-time undoes it, and such a device never re-times; tests pin the count with
+  `Voice::set_cpu_threads`, CI runners have 4), at <= 16 kHz input or when DPDFNet cannot keep real time; an engine CHOSEN by name is never
+  judged on time, only a failure moves it; "cannot keep real time" = two 5 s windows in a
+  row with median > 5 ms AND p99 > 8 ms of the 10 ms frame, retried after a backoff, or a
+  calibration whose fast frames take > 5 ms, re-timed in the background so app-start load
+  never sticks; a paced capture thread runs ~5x slower than back-to-back calibration on an
+  idle Mac (clock scaling), so never judge live frames against the calibration), high-pass, EQ, de-esser, leveler, upward
+  compressor (OBS floor), compressor, true-peak limiter, tanh safety. The ports keep only glue
+  and the #160 gate; DFN3 is gone. Settings = ONE seam-1 JSON (`settings.rs`, every field
+  `#[serde(default)]`, clamped never refused, `tests/settings_vectors.json` read by Rust AND
+  Dart); C ABI `voice_ffi.rs` (ABI 1, int16-scale floats, any supported rate on any handle,
+  JNI class `VoiceBridge`). Traps: `process` allocates nothing after its first frame on a
+  thread (RNNoise's thread-local FFT plan), so never `Box`/`Vec`, a lazily grown buffer or
+  thread-local scratch (DPDFNet's fp16 GEMM had one) or reset RNNoise on the audio thread
+  (`tests/no_alloc.rs`, incl. DPDFNet first running mid-stream); a non-finite DPDFNet output resets its state (NaN poisons it
+  for good); settings ride a triple buffer and every change ramps or crossfades over one
+  frame (no zipper, `settings_changes_never_step_the_output`); the leveler learns only on
+  speech (RNNoise's voice probability, for DPDFNet a probe RNNoise on the suppressed
+  signal) and never while muted or held; it starts warm (the meter is the mean of the speech
+  heard so far, the first 2 s of speech move 4x faster, again after `reset`) and holds inside a
+  2 dB dead band with hysteresis (starts moving past 2 dB, keeps moving until within 0.5 dB;
+  a changed target or limit settles without the band, never by clearing the warm count,
+  which would re-seed the meter from one frame); riding every phrase cost the most on the
+  eval set. A power-domain meter beat a dB-domain one in the warm window (the dB mean
+  over-boosts, then steps down up to 3.4 dB when the window ends). The upward compressor
+  boosts ONLY speech frames, so pauses, breaths and knocks are never lifted
+  (`upward_never_lifts_non_speech_in_the_chain`, `upward_lifts_quiet_speech_in_the_chain`);
+  RNNoise's voice probability is reported one frame late, with the audio it describes
+  (its output is one frame behind its input). Default values (Dec 13, send level chosen by
+  Vitalik, about -21 LUFS out): leveler -18 dBFS speech at 2 dB/s, upward -29 dB, compressor
+  -12 dB 2.5:1 release 120 ms, makeup 0 (limiter active on about 0.5% of frames), EQ and
+  de-esser OFF (blind test Dec 13: Studio's +6 dB shelf boomed on plosives and its top fed the
+  de-esser, whose fixed ratio detector gives an ordinary "s" the full cut, so speech lisped).
+  Their defaults when turned on: the "Gentle" curve (Studio at about half gain) and de-esser
+  0.15 (3 dB most cut); Broadcast runs both. Natural = Default without the upward stage (it
+  levels; the old level-free Natural was too quiet). Loud keep (`ns.keep_loud`, `ns.rs`
+  `LoudKeep`, "Keep laughter" in Customize, off in every preset): both engines cut a laugh's
+  breathy bursts 20-50 dB; a frame 20-35 dB over the noise floor (5th quietest counted frame of
+  1.5 s; digitally silent frames never count) within 1 s of a SPEECH frame gets up to
+  `keep_loud` of the delay-aligned original back. Trap: the speech that opens it is judged on
+  the engine output BEFORE the strength and keep mix and needs a pitch and a kept frame
+  (output within 4 dB of input) besides the probe: the gate's own share or leaked noise
+  refreshing the hang, or RNNoise's own probability (it calls loud broadband noise speech and
+  then keeps some), made loud noise with no speech come back. keep_loud 0 changes no sample. Rust
+  defaults, the vector file and Dart's Default preset move together; JSON null makeup or
+  floor = automatic, a non-finite number takes the field's default. DPDFNet's 50 ms is inherent (window framing plus
+  the model's 40 ms look-ahead, measured: 2400 samples either way). WebRTC NS stays on only
+  while ours is off or failed; `frames>0` or the test didn't happen.
+  `project_dfn3_noise_suppression` (history), `project_voice_enhance_chain`.
+- Noise suppression = DPDFNet-2 (Rust port, default) or RNNoise inside the chain (DFN3 is GONE). WebRTC's
+  own NS is on exactly while the chain's is off or cannot run: `_wantWebrtcNs = !voiceChain.ns.on ||
+  _nsFallbackOn` in both services. It FAILS CLOSED: the fallback latches when getCaptureLevel has no
+  `voice` map, the state is `failed`/`unavailable`/`bypassed`, the last frame answered rc 3 or 4, the
+  chain runs with engine `off`, or it reads `ready` while capture flows (`seen` >= 100) and Rust counted
+  no frame (`VoiceChainNative.noiseSuppressionDown`). A capture start WAITS for a chain still being
+  created (`VoiceChainNative.settledLevel`, bounded by `readyBound` 1.5 s; the first create in a
+  process measured 63 ms on the PC, 260-500 ms on a busy M4, 0.9-1.2 s on the Android emulator, later
+  ones about 1 ms) and a chain still loading past the bound opens the mic WITH WebRTC NS: no call
+  starts with raw input (`raw` in the `voice` map counts frames that left with no handle). Never warm
+  the engine at app start: the prepared model costs about 53 MB of RAM for people who never call.
+  It is judged at capture start and by
+  `VoiceChainWatch` for the call's or session's whole life (4 s, every 2 s while loading, every 15 s
+  after): a single check at 4 s missed a create still loading, a late failure and a mid-call panic.
+  Only a flip of that rule re-captures the mic (it is a getUserMedia constraint); every other setting
+  is live. `frames>0` in the log (the reconcile logs `Voice chain: state=... frames=...` on the first
+  reading and on every change) or the test didn't happen. The chain runs on ONE channel (channel 0, the
+  only one the adapter hands over) and its output is what EVERY channel of the track carries: a 48 kHz
+  capture runs it on the APM's fullband buffer, which keeps the stream's channel count, and a stereo send
+  (Music or Hi-Fi call quality = stereo Opus, with a device opened in stereo: every Windows mic since
+  0.15.1, a stereo Pulse source) sent channel 1 unprocessed, a doubled voice 50 ms apart with DPDFNet
+  (#205). Desktop copies channel 0 over the others in the wrapper's capture adapter (`BUILDING.md` item 9,
+  `capture_channels_probe`), darwin in `CaptureGainProcessor.m`; never run the chain per channel (twice
+  the CPU for a mono voice). Each frame runs at its OWN 10 ms rate (`samples * 100`; the announced stream rate can disagree); a
+  size naming no rate (or an Android non-direct buffer) passes untouched but is REPORTED (rc 4,
+  `skipped`), never silent. `getCaptureLevel` = `levelDb` (pre-chain), `vad`, `gateOpen`, `inputDb`,
+  `voice` {state, engine, fallback, frames, rc, skipped, seen, raw, and only with a live handle nsMs, vad,
+  inputDb, outputDb, levelerDb, upwardDb, compGrDb, limiterGrDb, deessGrDb, delayMs: a missing delayMs
+  = unknown}, plus rate, bufferSize and the sentinels. Settings are kept for the next create only once
+  Rust took them (a refused JSON changes nothing), and a failed create is retried only by a capture
+  start, never by the level poll (a rate-move create included). Mute and share-audio hold reach Rust
+  (`set_muted`/`set_hold`: the leveler never learns from non-call audio). A Rust panic (rc 3) leaves
+  that handle alone for good (state `bypassed`, WebRTC NS); the latch is keyed to THAT handle (a swap
+  racing the panicking frame must not mark its successor). The offline mic-test render
+  (`hollowRenderVoiceWav`: `RenderVoiceWavOffline` in the C++ port, `+[CaptureGainProcessor
+  renderVoiceWav:...]` in the darwin one since 0.15.2, none on Android) fails with a reason when the
+  chain is unavailable, cannot start or stops mid-take: never the raw take played back as
+  "processed"; the test's panel says so in place of "Processed is what others hear". Reading,
+  framing, clipping and writing the take is ONE plain C header for both ports, `hollow_voice_wav.h`
+  (symlinked into `macos/Classes` and `ios/Classes`). **Trap:** a method added to the C++ plugin alone
+  is a silent MissingPluginException on the Mac: "Play processed" never worked there in 0.15.1. The
+  page shows the test on computers only, so on an iPhone the render exists but nothing calls it.
+  Probe: `mic_take {path}` feeds the test a prepared WAV (a macOS peer's microphone is denied).
+- A voice handle the port replaces (the live capture rate moved, so one is made at the new rate) is
+  FREED only through the port's retire path (#176): the audio thread brackets every handle use with its
+  seq counter, the swapper frees after an even read past the swap, after a barrier on the lock that
+  every platform-thread call into the handle (settings, mute, hold, stats) holds. Never free a handle
+  any other way, never call into it outside the bracket or the lock. A create that races a settings,
+  mute or hold change hands the newest to the new handle after publishing it. The C++ plugin deletes
+  the processor only once `CreateRunning()` (live create THREADS, each one's decrement its last touch)
+  reads false: a flag cleared under the create lock let the delete free that lock under the thread.
+  Android binds `VoiceBridge` only when all nine natives resolve at load (`VoiceBridge.probe`), never an
+  UnsatisfiedLinkError on the audio thread. `run_native_tests.sh voice-glue` (+ `voice-glue-darwin`),
+  `voice-swap` (TSan + ASan), `voice-swap-darwin`, `voice-abi` (the real binding vs a passthrough stub
+  with the real contract, wrong ABI, missing symbol), `voice-abi-real` (`HOLLOW_CORE_LIB=<real lib>`),
+  `input-gate(-darwin)`; a mode that cannot run here prints SKIPPED, never a pass
+  (`HOLLOW_NATIVE_REQUIRE_ALL=1` fails it); Android `CaptureGainProcessorGlueTest`,
+  `CaptureGainProcessorVoiceTest`, `CaptureGainProcessorInputGateTest`.
 - Mic re-captures (noise suppression flip, device switch, AI-NS fallback) run ONE AT A TIME
   (`_micSwapLock`, both services): interleaved, each found the old sender and a leg kept two
   live mic senders, heard twice by the peer. The lock frees after `micSwapBound` (20 s) whatever
@@ -554,14 +761,65 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   newer one joins the queue (`draining`), else it reaches Dart first. Both task runners run a
   task WITHOUT their queue lock (a task that waits on a thread posting a task deadlocked the
   platform thread); on Linux a task posted from inside a task runs after it.
-  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (21 modes: 10 registrar modes under
-  TSan + ASan, any host with GLib, plus `ice-servers`, `share-pick`, `share-target-linux`, `dfn-swap`, `dfn-swap-darwin`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin` and `share-windows-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
+  `packages/flutter_webrtc/linux/test/run_native_tests.sh` (26 modes: 10 registrar modes under
+  TSan + ASan, any host with GLib, plus `ice-servers`, `data-channels`, `share-pick`, `share-target-linux`, `voice-swap`, `voice-swap-darwin`, `voice-abi`, `voice-abi-real`, `rec-audio-darwin`, `rec-call-tap-darwin`, `adm-rate-darwin`, `adm-device-darwin`, `gum-source-darwin`, `share-windows-darwin`, `broadcast-parser-darwin`, `broadcast-math-darwin`, `broadcast-socket-darwin`, `broadcast-log-darwin`, `log-sink-severity-darwin` and `event-race-darwin` (macOS), clang++ unless CXX says otherwise) compiles the real renderer manager, event channel, Linux registrar and task
   runner against a fake engine, incl. a Windows-style registrar (`winrenderer`).
+- The DARWIN plugin (Mac + iPhone) shares each connection's state between WebRTC's SIGNALING
+  thread (every delegate callback) and the MAIN thread (every Dart call). Until 0.15.2 nothing
+  guarded it and the heap corrupted: the Dec 13 Mac abort in Flutter's `EmbedderTaskRunner::PostTask`
+  (a pending task found with an empty closure) matches a glare teardown. Crash reports of this kind
+  name innocent code (Flutter, libdispatch, WebRTC). Rules:
+  - A data channel must NEVER be freed inside one of its own callbacks. WebRTC (m144
+    `pc/sctp_data_channel.cc`, `ObserverAdapter::CachedGetters`) writes a null to the channel's
+    adapter as every callback returns, and the adapter dies with the channel's last reference; the
+    field sits where Flutter's pending task keeps its closure. The stock SDK's callback holds the
+    channel strongly even with a nil delegate, so clearing the delegate is not enough: a channel
+    Dart closes stays in `closingDataChannels` until WebRTC says "closed", then one wait for the
+    signaling thread, then it goes (`retireDataChannel`). Connection close lets go of the rest only
+    AFTER `[close]`: it runs on the signaling thread and ends every channel callback, so it needs no
+    further wait. Main thread only.
+  - Bounds: closing channels hold their stream ids (1024 at most); a connection already holding 16
+    (`kHollowMaxDataChannels`, ours included) refuses its peer's next one, since each is kept until
+    the connection closes and a peer can open and close them without end. Hollow uses one. Every
+    port keeps the same 16 and Dart never hears of a refused channel: Android
+    (`PeerConnectionObserver.MAX_DATA_CHANNELS`, checked and mapped under the map's lock in
+    `onDataChannel`, the refused one closed and disposed with no observer ever registered;
+    `DataChannelCapTest`), Windows and Linux (`kMaxDataChannelsPerConnection`, below).
+  - Android lets go of a connection's channels at `PeerConnectionObserver.dispose()` ONLY, after
+    `peerConnection.close()` (no callback runs after it): per channel the handler, then
+    `unregisterObserver()`, then `dispose()` (`DataChannelObserver.release`; unregister first, so
+    no callback holds the last reference). `dataChannelClose` only removes the handler (Dart has
+    cancelled) and keeps the channel, since WebRTC still calls it while it closes. Every
+    `DataChannelObserver` event hops to the main thread before it touches the sink or queue, like
+    darwin's `sendEvent`. Until Dec 18, 2026 none of this was freed and the queue was written on
+    the signaling thread. `DataChannelReleaseTest`, `DataChannelEventThreadTest`.
+  - `peerConnectionClose` keeps the event channels of the connection and of every channel Dart
+    did not close; `peerConnectionDispose` (after Dart's cancel) removes their handlers. A handler
+    left registered holds its connection and all it holds until the app quits, and removing it at
+    close would make Dart's later cancel a MissingPluginException.
+  - A data channel's event sink and queue are touched on the main thread ONLY (`sendEvent` hops,
+    `listen` hands the queue over in place, never posted, or a newer event overtakes it). Every sink
+    or callback block another thread reads is ATOMIC and set through its property, never its ivar
+    (peer connection, frame cryptor, plugin, share audio, platform view, ScreenCaptureKit capturers,
+    audio sink); the video renderer reads its own on the main thread.
+  - `dataChannels`, `remoteTracks`, `remoteStreams`, `localTracks` are `HollowLockedDictionary` (a
+    bulk NSDictionary method it does not override is unsafe; objects are released outside its lock,
+    since a WebRTC dealloc waits for the signaling thread).
+  - Every method call answers Dart, errors too.
+  - Proof: `run_native_tests.sh event-race-darwin` (`CLASSES_DIR` = another copy, `WEBRTC_FW` = the
+    pod without a `pod install`). It counts channels freed inside a callback, which is exact where a
+    crash is luck; `DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib <test> open` shows the write.
 
 ## Screen share
 
 - Screen capture: native (WGC/SCK); desktop share audio = the out-of-process
   `screen_audio_capturer` over `0x03`; SCK audio-only needs an ignored `.screen` output.
+- The capturer and its render children end with Hollow: a stop is 'Q' on stdin, and a
+  stdin whose writer is gone ends them too (render modes read EOF; the Windows pipe loop
+  takes a failed `PeekNamedPipe` with BROKEN_PIPE, NO_DATA or PIPE_NOT_CONNECTED as EOF,
+  `StdinPeerGone`). Before #214 that peek failure was ignored, so a Hollow killed or
+  crashed mid-share left the capture running until reboot (since 0.4). A new helper mode
+  needs the same exit; prove it by killing the helper's parent, never only by a 'Q'.
 - SCK SOUND only through the share-audio capturer's filter (`initWithDisplay:excludingApplications:@[]
   exceptingWindows:@[]`, type 1, the system-wide tap); a filter that EXCEPTS windows
   (`excludingWindows:`) gets the tap but exact zeros for those windows' apps (Dec 3, NEW3). An
@@ -588,6 +846,18 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   size and `stride()`, never a window rect, and leaves at the share's ONE output size (first
   real frame), letterboxed (#165, `BUILDING.md` item 5). A change there means a DLL rebuild on
   the PC's warm tree and a `.so` rebuild on the VM; the patch file moves with both.
+- That capturer's loop paces by absolute slots (#201, `BUILDING.md` item 10): "capture, then wait
+  1000/fps ms" ran at the process's TIMER RESOLUTION (a 60 fps share about 32 fps at Windows'
+  15.6 ms, near 55 once anything held 1 ms, a 30 fps share about 21), so the rate swung with other
+  software. Slots are read from `hollow::PaceNowUs` (steady_clock = QPC), NEVER
+  `webrtc::TimeMicros` (timeGetTime on Windows: whole ticks, 15.6 ms on a quiet machine, gap sd
+  ~6 ms at 60 fps). Windows waits on a high-resolution waitable timer at EVERY rate, held only
+  while the capture runs, woken by Stop and the destructor; `timeBeginPeriod(1)` (above 30 fps)
+  only where that timer cannot be made or fails mid-share, one release per take on every end;
+  never a fixed-delay re-post again. `pace_probe` (fake capturer, both resolutions, clock grain,
+  Stop latency, timer failure); `pace_probe_coarse` = the stepped-clock RED. A 30 fps share
+  ENCODES 27-29 of its 30 captured frames (0.15.1's ~32 fps "60" lost 1 too): NOT the encoding's
+  `maxFramerate` (a cap of 38 changed nothing, Dec 14); the dropper is still unidentified.
 - A Windows WINDOW share starts only if that capturer can raise the window
   (`FocusOnSelectedSource`: `BringWindowToTop` + `SetForegroundWindow`), so it needs Hollow to
   be the foreground process (a click on Share is); otherwise getDisplayMedia throws `desktop
@@ -615,6 +885,26 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   paused/failed/resumed report is POSTED with a reference, and `Stop()` ends the loop and
   waits out a capture in flight before it returns (every owner calls it first). Proven by
   `third_party/libwebrtc/capture_probe` (`freeze`, `inflight`, `canvas`, RED on the old code).
+- A share leg's fast failover (`suspect-fast`) judges inbound activity on EVERY candidate pair
+  of the leg, never one picked pair: a Windows peer with several adapters holds several
+  succeeded, nominated relay pairs, and judging one that carried nothing declared every healthy
+  relayed leg dead 3 s after connect (in a room that re-watched the share, a visible blink).
+  Only a counter that rose counts; a pair dropping out of the reading is no sign of life.
+  `test/share_leg_liveness_test.dart`, wiki `services_voice_webrtc` "Share leg liveness".
+- A forwarder egress leg's RTP sequence is the LEG's own: it starts in rollover 0 and never
+  jumps (`forwarder/simulcast.rs` `LayerSelect`, #202). Never hand str0m the ingest's extended
+  seq as is: a viewer's SRTP starts at ROC 0, so every leg attached after the share's seq wrapped
+  fails authentication on every packet, forever, while its transport looks healthy. A forwarder
+  fix reaches the relay's forwarder only by its own deploy (the embedded one rides the app).
+- A watched share leg that is connected and fed but shows nothing is BLIND (`ShareBlindLeg`,
+  `share_blind_leg.dart`): bytes on the pairs beyond its audio while the video receiver counts no
+  packet, or frames that arrive and never decode, as a RATE within one 8 s window (a window short of
+  its count starts over: a still share's RTCP must never add up to blind). Once per leg, `onBlind`:
+  a VC forwarder leg walks the ladder (`_fallbackToDirect`, its own `onDisconnected` cleared first:
+  the detach is not a second failure; the leg is marked so no no-show timer takes its renderer for
+  the share, `_showsShare`), a direct leg or a spent ladder re-watches (`_rewatchShare`, 3 per share),
+  a DM leg uses the call's 3 re-watches. The liveness watchdog can never see this: packets arrive.
+  `test/share_blind_leg_test.dart`, `vc_share_stop_keeps_watch_test.dart` "#202".
 - A capture that fails for good (shared window closed) ends the share through the ONE existing
   path: wrapper `OnError` -> plugin `desktopCaptureEnded` -> track `muted` -> the 2 s share
   pollers -> `stopScreenShare()`. Never a second stop path. Wiki `services_voice_webrtc`.
@@ -625,6 +915,67 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   their first await, `_shareEnding` refuses watches and empties the audience, a token mutes any
   capture its share no longer owns. Never dial a general data channel to the relay's forwarder
   (Rust's J1 refuses it). #135, `test/vc_forwarder_share_audio_test.dart`.
+- Two people can share to each other at once, so every share rule is per DIRECTION (#194). A
+  peer's `screen_state{enabled:false}` ends only OUR watch of THEIR share (`_endWatchOfShare`),
+  never our leg to them, their place in `_watchers` or on our forwarder branch (they may still
+  watch or forward ours; taking them off the branch froze our share for a relayed watcher); the whole-peer `_cleanupPeerScreenShare` is for a peer that LEFT. Share cryptors are
+  `screen:<peer>` in BOTH directions, so a closing leg drops only its own side
+  (`_dropShareSenders`/`_dropShareReceivers`, `FrameCryptorService.disableSendersFor`/
+  `disableReceiversFor`), never `disableForPeer`: that froze the share we still watched when we
+  stopped ours. The drop of an incoming leg is QUEUED before its first await (`_releaseWatch`), so
+  a re-watch landing during the close keeps its decryptor. A 0.15.0 member still drops both ways:
+  every share SDP we send names `s=hollow-share-sframe1` (`share_sframe.dart`, offers and answers,
+  meant for DM shares too), `_shareMarks` remembers who did not, and a leg such a member left
+  keyless is rebuilt after `oldPeerDropSettle` (its handlers run un-awaited): its share stopping or
+  our unwatch = `_reofferAfterOldDrop` (direct leg re-offered; on a branch, taken off as 0.15.0
+  does); its unwatch of ours or our share ending = `_rewatchShare` (unwatch, settle, watch; focus
+  kept; 3 per share). Share cryptors NEVER run the MLS heal ladder (`_onShareCryptorState`): a
+  decryptor failing past `shareDecryptGrace` (4 s) re-watches its share. A share ending runs the
+  same release as an unwatch (forwarder detach, assignment, early ICE), minus the `screen_watch`.
+  `test/vc_share_stop_keeps_watch_test.dart`.
+- A DM call's share legs are sealed on EVERY leg (R-ME-01; before, only the first leg of a call
+  and none after a media rebuild: `enableFor*` kept the first `screen:<peer>` cryptor). They use
+  their OWN cryptor service (`CallNotifier._shareCryptor`, never the voice session's, which a
+  rebuild disposes) and a cryptor name PER LEG (`screen:<peer>/<n>`), dropped after that leg
+  closes; never name a share cryptor per peer again, and never bind one through
+  `_service.frameCryptor`. A share offer's session name says what its leg seals
+  (`markShareSeals`, `s=hollow-share-sframe1 seals=...`; the node forwards only `call_id` and
+  `sdp`, so never put it in a JSON key) and the viewer opens exactly that; answers carry the plain
+  mark. A 0.15.0 peer seals and opens only its first leg of each kind per voice session, so
+  toward it a leg is sealed or opened only while its holdings say it will (`_oldViewerHolds`
+  from its answers, late ones too; `_oldSharerHolds` from every offer, watched or not), its legs
+  after that run DTLS-only at both ends (never one end sealed). A rebuild beside a peer KNOWN to
+  be 0.15.0 drops the live share cryptors and offers or watches the shares again once the call
+  reconnects; while its mark is still unknown the seals stay (never drop on null), and an
+  unmarked answer arriving after our own `media_restart` adds no holdings until our next offer,
+  an unmarked offer none until our next `screen_watch` (both died with that peer's voice session),
+  and neither past the peer's answer to our rebuild offer: it sent that only after our
+  `media_restart`, so what follows was sealed by its rebuilt session (an answer naming the `o=`
+  session of its connection before the rebuild is a late one and ends nothing,
+  `_notePeerVoiceSdp`). Left open, an offer it sealed on a re-share went unrecorded and its next
+  leg froze until the 4 s re-watch.
+  The share cryptor service is tied to its call id (`_shareCryptorsEnded` set before `_cleanup`'s
+  first await). Windows libwebrtc lists a TRACKLESS sender beside the screen's on a DM share
+  leg, and native `frameCryptorFromRtpSender`/`FromRtpReceiver` read `track()->kind()`: a
+  cryptor on a trackless one CRASHES the app (null deref). Only senders/receivers with a track
+  get one (`cryptorTargets` in `frame_cryptor_service.dart`: with a track, one per native id; a
+  second of a kind gets `kind#n`); a trackless sender sends nothing. The VC share path
+  (`_enableSframeOnScreenSharePc`: direct legs, forwarder ingest, epoch and heal re-enables) filters
+  the same way; a new share cryptor path does too. `FakeFrameCryptorFactory.nativeTrackRule` is ON by
+  default and fails the test at its end (`FakeRtpSender`/`FakeRtpReceiver` carry tracks; `.trackless`
+  makes one without). A voice ROOM share leg (direct or forwarder ingest) carries ONE video sender,
+  the screen (simulcast layers are encodings of that one sender), and at most one sender of each
+  other kind: `_enableSframeOnScreenSharePc` names its cryptors `screen:<peer>` (an ingest
+  `ingest:<fwd>`) + `screen_<kind>`
+  and `enableForSender` keeps the first per (name, kind), so a second video sender on that leg
+  would leave UNSEALED. Only the DM path names a second sender of a kind `kind#n`. Never add a
+  second video transceiver or track to a room share leg (a camera, a second window) without moving
+  the room path to per-sender names first. A DM
+  share answer names its offer's `o=` session id (`markShareAnswer`); one naming another leg is
+  dropped. The fleet probe reads `dmShareSeal` (`CallNotifier.shareSealProbe`). A leg that must
+  be sealed or opened and cannot be is not offered or answered. A
+  watched decryptor failing past 4 s re-watches (3 per share). `test/dm_share_sframe_test.dart`
+  (two ends plus a 0.15.0 model; its wire forwards share descriptions as the node does).
 - A live share changes source without ending (#172, `switchScreenShareSource` in both
   providers, "Change what you share" beside Stop sharing): a new capture opens with the share's
   own settings, the share's stream field moves FIRST (track pollers, new legs and
@@ -726,6 +1077,31 @@ the signal whitelist's four touches, the stream overlay consent detail, share ba
   realtime Rust crates REQUIRE `[profile.dev.package.*] opt-level=3` (else fake
   "jitter"); iOS: NEVER add message types to the `rtc_SSFD` socket.
   `project_mobile_screen_share_send`.
+- iPhone share video (a17, a17-share2): the extension paces by presentation time to 30 fps (never an
+  "every Nth frame" rule: ReplayKit sends only on screen change), long edge at most 1280,
+  JPEG q0.85; NO video work on ReplayKit's delivery queue (it may carry app audio too): decide
+  there, prepare on `prepareQueue`, write on `writeQueue` (one in flight, one waiting = busy),
+  NEVER a socket write without `hasSpaceAvailable` (a write into a full socket waits for the
+  app and freezes the queue; video and audio alike);
+  a refused frame held and sent on the trailing edge (`FrameGate`; a still screen's last
+  frame must arrive). Frames carry `Hollow-Capture-Us` and the app stamps them with it.
+  `BroadcastSocketConnection` opens its streams ONLY on its network thread after scheduling
+  them (opened elsewhere, `.openCompleted` was lost and that socket never wrote:
+  `broadcast-socket-darwin`). A broadcast ended outside Hollow ends the share
+  (`onEnded` -> `desktopCaptureEnded`, as on desktop). Video socket buffers about one frame (128 KB), the AUDIO socket
+  at the default (never share a buffer size between them); the app parses with
+  `HollowBroadcastFrameParser.h` (never CFHTTPMessage: it wedges once a read holds two
+  frames) and decodes on the CPU (ImageIO), never CoreImage/Metal: the app is BACKGROUNDED
+  for most of a share and iOS refuses background GPU work. A cap whose capture size is
+  unknown assumes the cap's orientation (`captureSizeFrom`). Diagnose from the exported
+  debug logs: the extension's own `push_diag/broadcast.log` (watchdog `stats` every 5 s,
+  lifecycle), `broadcast in:` / `broadcast audio in:` (reader, every 5 s) and `Send stats:`
+  (encoder, every 10 s). The darwin native log sink sets its severity BEFORE `start:`, and
+  `initialize` never applies a missing or "none" severity (Dart sends "none" before the
+  first call; it silenced every native line), `log-sink-severity-darwin`, R-ME-16. Wiki
+  `services_voice_webrtc` (Sender MOBILE). Extension and NSE log files: only the THROWING
+  FileHandle calls (`seekToEnd`, `write(contentsOf:)`); the legacy ones abort the process on a
+  full disk (`broadcast-log-darwin`).
 - A share start awaits the capture picker (Android consent, the iOS broadcast sheet, the Wayland
   portal) while the app stays usable: what it opens stays in locals until its last await and is
   closed when a leave, kick, stop or hang-up took its session meanwhile; a join into another room

@@ -1,0 +1,534 @@
+{
+  "_": [
+    "Regression gate G2: the G1 share (a in a voice room, b watching from the start through the relay",
+    "forwarder). After the \"late\" hold (default 120 s) c joins the room and watches (the late viewer); after",
+    "the \"both\" hold b stops watching and watches again (the returning viewer). Judged: seconds from each",
+    "watch request to the first decoded frame, and what each then decodes. a, b, c are fresh, not friends.",
+    "A TEMPLATE: __GATE_DIR__ and gate_hold are filled in by scripts/gate/lib/gate_lib.ps1 New-GateScenario."
+  ],
+  "peers": [
+    "a",
+    "b",
+    "c"
+  ],
+  "steps": [
+    {
+      "peer": "all",
+      "op": "wait_for",
+      "provider": "connection",
+      "equals": "connected",
+      "timeout_ms": 120000
+    },
+    {
+      "peer": "a",
+      "op": "spawn",
+      "exe": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "__GATE_DIR__\\anim.ps1",
+        "-Seconds",
+        "1200",
+        "-Mark",
+        "__GATE_DIR__\\anim_frames.txt"
+      ],
+      "why": "A motion window on Screen 1 so every captured frame differs; it closes with its parent app."
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "hint:My Awesome Server",
+      "value": "gate2-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "server:gate2-${RUN}",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "open_server",
+      "name": "gate2-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "channel:general",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Create channel",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "dialog > text:Create channel",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Voice",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "enter_text",
+      "target": "dialog > type:TextField",
+      "value": "stage-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Create",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "channel:stage-${RUN}",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "right_click",
+      "target": "server:gate2-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "menu > text:Invite people"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:HollowCopyField",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "a",
+      "op": "capture",
+      "target": "type:HollowCopyField",
+      "as": "INVITE"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > semantics:Close",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "dialog",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "b",
+      "op": "enter_text",
+      "target": "hint:Invite link",
+      "value": "${INVITE}"
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Join",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "server:gate2-${RUN}",
+      "timeout_ms": 90000
+    },
+    {
+      "peer": "b",
+      "op": "open_server",
+      "name": "gate2-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "channel:stage-${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Create a server"
+    },
+    {
+      "peer": "c",
+      "op": "enter_text",
+      "target": "hint:Invite link",
+      "value": "${INVITE}"
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "text:Join",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "server:gate2-${RUN}",
+      "timeout_ms": 90000
+    },
+    {
+      "peer": "c",
+      "op": "open_server",
+      "name": "gate2-${RUN}"
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "channel:stage-${RUN}",
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "open_channel",
+      "name": "stage-${RUN}",
+      "why": "The first open joins the voice room (wiki fleet_probe trap 11)."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "b",
+      "op": "open_channel",
+      "name": "stage-${RUN}",
+      "why": "The first open joins the voice room (wiki fleet_probe trap 11)."
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:_VoiceParticipantRow",
+      "count": 2,
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:_VoiceParticipantRow",
+      "count": 2,
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 6000,
+      "why": "Voice legs connect."
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Share your screen",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "timeout_ms": 15000
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Screen 1",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "type:ScreenShareDialog > text:Share",
+      "index": 0,
+      "why": "The dialog default: 1080p, 60 fps."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "type:ScreenShareDialog",
+      "timeout_ms": 10000
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "target": "semantics:Stop sharing",
+      "timeout_ms": 20000
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-a's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Watch probe-a's screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:RTCVideoView",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The share plays for the first viewer."
+    },
+    {
+      "peer": "a",
+      "op": "gate_hold",
+      "name": "late",
+      "seconds": 120,
+      "why": "G2 share runs before the late viewer"
+    },
+    {
+      "peer": "c",
+      "op": "open_channel",
+      "name": "stage-${RUN}",
+      "why": "The first open joins the voice room (wiki fleet_probe trap 11)."
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "semantics:Leave the room",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "c",
+      "op": "open_channel",
+      "name": "stage-${RUN}"
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "type:_VoiceParticipantRow",
+      "count": 3,
+      "timeout_ms": 60000
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-a's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Watch probe-a's screen",
+      "index": 0
+    },
+    {
+      "peer": "c",
+      "op": "wait_for",
+      "target": "type:RTCVideoView",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "gate_hold",
+      "name": "both",
+      "seconds": 45,
+      "why": "G2 both viewers watch"
+    },
+    {
+      "peer": "c",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The late viewer decodes."
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "text:Stop watching",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait",
+      "ms": 3000,
+      "why": "The old leg closes before the new watch."
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "semantics:Watch probe-a's screen",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Watch probe-a's screen",
+      "index": 0
+    },
+    {
+      "peer": "b",
+      "op": "wait_for",
+      "target": "type:RTCVideoView",
+      "timeout_ms": 30000
+    },
+    {
+      "peer": "a",
+      "op": "gate_hold",
+      "name": "after",
+      "seconds": 45,
+      "why": "G2 after the re-watch"
+    },
+    {
+      "peer": "b",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The returning viewer decodes."
+    },
+    {
+      "peer": "c",
+      "op": "share_frames",
+      "advancing_ms": 4000,
+      "why": "The late viewer still decodes."
+    },
+    {
+      "peer": "b",
+      "op": "shot",
+      "name": "g2_rewatch_b"
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 3000
+    }
+  ],
+  "cleanup": [
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Stop sharing",
+      "index": 0,
+      "soft": true,
+      "ifPresent": true
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "semantics:Leave the room",
+      "index": 0,
+      "soft": true,
+      "ifPresent": true
+    },
+    {
+      "peer": "b",
+      "op": "tap",
+      "target": "semantics:Leave the room",
+      "index": 0,
+      "soft": true,
+      "ifPresent": true
+    },
+    {
+      "peer": "c",
+      "op": "tap",
+      "target": "semantics:Leave the room",
+      "index": 0,
+      "soft": true,
+      "ifPresent": true
+    },
+    {
+      "peer": "a",
+      "op": "right_click",
+      "target": "server:gate2-${RUN}",
+      "soft": true
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "menu > text:Server settings",
+      "soft": true
+    },
+    {
+      "peer": "a",
+      "op": "wait",
+      "ms": 400
+    },
+    {
+      "peer": "a",
+      "op": "reveal",
+      "target": "text:Delete server",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "text:Delete server",
+      "index": 0,
+      "soft": true
+    },
+    {
+      "peer": "a",
+      "op": "tap",
+      "target": "dialog > text:Delete server",
+      "index": 0,
+      "soft": true,
+      "why": "Index 0 inside the dialog is its button; the bare text index 0 is the title."
+    },
+    {
+      "peer": "a",
+      "op": "wait_for",
+      "gone": "server:gate2-${RUN}",
+      "timeout_ms": 30000,
+      "soft": true
+    }
+  ]
+}

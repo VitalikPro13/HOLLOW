@@ -14,17 +14,18 @@ import org.junit.Test;
  * #160: the manual input threshold in the Android capture processor, the
  * same checks as the C++ port's input_gate_test.cc. A gated processor is
  * compared with an ungated twin fed the same frames: the gate sits after the
- * chain and never feeds back into it.
+ * chain and never feeds back into it. Each check runs without a voice handle
+ * (frames pass through) and with a fake stateful one standing in for
+ * hollow_core's Rust chain.
  */
 public class CaptureGainProcessorInputGateTest {
     private static final int RATE = 48000;
     private static final int FRAME = RATE / 100;
 
-    private static CaptureGainProcessor make(boolean enhance) {
-        CaptureGainProcessor p = new CaptureGainProcessor();
-        p.setGain(1f);
-        p.setEnhance(enhance);
-        p.setEnhanceDynamic(enhance);
+    private static CaptureGainProcessor make(boolean chain) {
+        FakeVoiceApi api = new FakeVoiceApi();
+        CaptureGainProcessor p = new CaptureGainProcessor(api);
+        if (chain) p.publishVoiceHandle(api.add(RATE), RATE);
         p.initialize(RATE, 1);
         return p;
     }
@@ -63,10 +64,10 @@ public class CaptureGainProcessorInputGateTest {
 
     @Test
     public void offLeavesTheAudioBitForBit() {
-        for (boolean enhance : new boolean[] {false, true}) {
-            CaptureGainProcessor plain = make(enhance);
-            CaptureGainProcessor off = make(enhance);
-            CaptureGainProcessor wasOn = make(enhance);
+        for (boolean chain : new boolean[] {false, true}) {
+            CaptureGainProcessor plain = make(chain);
+            CaptureGainProcessor off = make(chain);
+            CaptureGainProcessor wasOn = make(chain);
             off.setInputGate(false, -40f);
             wasOn.setInputGate(true, -40f);
             for (int n = 0; n < 200; n++) {
@@ -89,8 +90,8 @@ public class CaptureGainProcessorInputGateTest {
 
     @Test
     public void underTheLineIsSilence() {
-        for (boolean enhance : new boolean[] {false, true}) {
-            CaptureGainProcessor p = make(enhance);
+        for (boolean chain : new boolean[] {false, true}) {
+            CaptureGainProcessor p = make(chain);
             p.setInputGate(true, -40f);
             for (int n = 0; n < 100; n++) {
                 assertTrue("a frame under the threshold left with sound",
@@ -105,7 +106,7 @@ public class CaptureGainProcessorInputGateTest {
                     allZero(run(p, tone(-60f, 100))));
 
             // Switched off while shut: the readouts say off at once.
-            CaptureGainProcessor shut = make(enhance);
+            CaptureGainProcessor shut = make(chain);
             shut.setInputGate(true, -40f);
             for (int n = 0; n < 20; n++) {
                 run(shut, tone(-60f, n));
@@ -121,9 +122,9 @@ public class CaptureGainProcessorInputGateTest {
 
     @Test
     public void aWordPassesWhole() {
-        for (boolean enhance : new boolean[] {false, true}) {
-            CaptureGainProcessor gated = make(enhance);
-            CaptureGainProcessor plain = make(enhance);
+        for (boolean chain : new boolean[] {false, true}) {
+            CaptureGainProcessor gated = make(chain);
+            CaptureGainProcessor plain = make(chain);
             gated.setInputGate(true, -40f);
             int quietBefore = 20, loud = 30, quietAfter = 100;
             int holdFrames = 400 / 10;
@@ -168,9 +169,9 @@ public class CaptureGainProcessorInputGateTest {
 
     @Test
     public void aLateOnsetOpensWhereItStarts() {
-        for (boolean enhance : new boolean[] {false, true}) {
-            CaptureGainProcessor gated = make(enhance);
-            CaptureGainProcessor plain = make(enhance);
+        for (boolean chain : new boolean[] {false, true}) {
+            CaptureGainProcessor gated = make(chain);
+            CaptureGainProcessor plain = make(chain);
             gated.setInputGate(true, -30f);
             for (int n = 0; n < 20; n++) {
                 float[] in = tone(-60f, n);
@@ -201,9 +202,9 @@ public class CaptureGainProcessorInputGateTest {
 
     @Test
     public void switchingOffWhileShutRampsBack() {
-        for (boolean enhance : new boolean[] {false, true}) {
-            CaptureGainProcessor gated = make(enhance);
-            CaptureGainProcessor plain = make(enhance);
+        for (boolean chain : new boolean[] {false, true}) {
+            CaptureGainProcessor gated = make(chain);
+            CaptureGainProcessor plain = make(chain);
             gated.setInputGate(true, -40f);
             for (int n = 0; n < 20; n++) {
                 float[] in = tone(-60f, n);
@@ -233,9 +234,9 @@ public class CaptureGainProcessorInputGateTest {
 
     @Test
     public void switchingOnMidStreamFades() {
-        for (boolean enhance : new boolean[] {false, true}) {
-            CaptureGainProcessor gated = make(enhance);
-            CaptureGainProcessor plain = make(enhance);
+        for (boolean chain : new boolean[] {false, true}) {
+            CaptureGainProcessor gated = make(chain);
+            CaptureGainProcessor plain = make(chain);
             for (int n = 0; n < 20; n++) {
                 float[] in = tone(-20f, n);
                 run(gated, in.clone());
@@ -258,9 +259,9 @@ public class CaptureGainProcessorInputGateTest {
     @Test
     public void bandsShareTheRamp() {
         final int bands = 3, band = FRAME / bands;
-        for (boolean enhance : new boolean[] {false, true}) {
-            CaptureGainProcessor gated = make(enhance);
-            CaptureGainProcessor plain = make(enhance);
+        for (boolean chain : new boolean[] {false, true}) {
+            CaptureGainProcessor gated = make(chain);
+            CaptureGainProcessor plain = make(chain);
             gated.setInputGate(true, -40f);
             for (int n = 0; n < 21; n++) {
                 float[] t = tone(n < 20 ? -60f : -20f, n);
@@ -289,5 +290,15 @@ public class CaptureGainProcessorInputGateTest {
         run(p, tone(-20f, 0));
         Thread.sleep(45);
         run(p, tone(-20f, 1));
+    }
+
+    @Test
+    public void noHandleIsPassthrough() {
+        CaptureGainProcessor p = make(false);
+        for (int n = 0; n < 50; n++) {
+            float[] in = tone((n / 5) % 2 == 0 ? -20f : -55f, n);
+            assertArrayEquals("a frame without a voice handle was changed",
+                    in, run(p, in.clone()), 0f);
+        }
     }
 }

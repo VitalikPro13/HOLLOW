@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/rendering.dart';
@@ -9,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/models/file_attachment.dart';
 import 'package:hollow/src/core/models/storage_node_view.dart';
@@ -20,12 +22,17 @@ import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
+import 'package:hollow/src/core/services/app_lock_service.dart';
+import 'package:hollow/src/rust/api/identity.dart' as identity_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
+import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/chat/chat_pane.dart';
 import 'package:hollow/src/ui/chat/message_text_parser.dart' show debugTouchFormOverride;
+import 'package:hollow/src/ui/components/hollow_info_button.dart';
+import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/mobile/mobile_chat_route.dart';
 import 'package:hollow/src/ui/mobile/mobile_page_route.dart';
 import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart';
@@ -60,8 +67,71 @@ class _Api implements RustLibApi {
   @override
   Future<void> crateApiNetworkLogFromDart({required String message}) async {}
 
+  /// Every large file is refused: that friend was never offered our node.
+  @override
+  Future<List<node_api.SendRouteFfi>> crateApiStorageNodeStorageNodeSendRoutes(
+          {required String peerId,
+          required List<node_api.SendRouteAsk> files}) async =>
+      [
+        for (final _ in files)
+          const node_api.SendRouteFfi(
+              own: true, friend: 'refused', why: 'not_offered'),
+      ];
+
+  /// Whether the App lock rows of Security land; they stay loading otherwise.
+  static bool lockLands = false;
+
+  @override
+  Future<identity_api.ProtectionStatus>
+      crateApiIdentityGetIdentityProtectionStatus() => lockLands
+          ? Future.value(const identity_api.ProtectionStatus(
+              isEncrypted: true,
+              hasPassword: true,
+              hasOsKeychain: false,
+              osKeychainAvailable: true))
+          : Completer<Never>().future;
+
+  @override
+  Future<bool> crateApiIdentityKeychainDefaultEligible() async => true;
+
   @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
+}
+
+class _NoSecrets implements AppLockStore {
+  @override
+  Future<String?> read(String key) async => null;
+  @override
+  Future<void> write(String key, String value) async {}
+  @override
+  Future<void> delete(String key) async {}
+  @override
+  Future<Map<String, String>> readAll() async => const {};
+}
+
+/// Picks one file too big to send without a storage node.
+class _BigFilePicker extends FilePicker {
+  @override
+  Future<FilePickerResult?> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    bool allowCompression = false,
+    int compressionQuality = 0,
+    bool allowMultiple = false,
+    bool withData = false,
+    bool withReadStream = false,
+    bool lockParentWindow = false,
+    bool readSequential = false,
+  }) async =>
+      FilePickerResult([
+        PlatformFile(
+            name: 'trailer_cut_v4.zip',
+            path: '/tmp/trailer_cut_v4.zip',
+            size: 860 * 1024 * 1024),
+      ]);
 }
 
 class _QuietTray extends FlutterLocalNotificationsPlatform {}
@@ -197,12 +267,15 @@ FileTransferState _avail(String id, String state, {String peer = _maya}) =>
       availability: FileAvailabilityState(state: state, peerId: peer),
     );
 
+/// The state the second card shows (S9 shoots the home network one there).
+String _secondState = FileAvailabilityState.nodeWaiting;
+
 /// S6's node states, as Rust names them.
 class _Transfers extends FileTransferNotifier {
   @override
   Map<String, FileTransferState> build() => {
         'f-friend': _avail('f-friend', FileAvailabilityState.node),
-        'f-wait': _avail('f-wait', FileAvailabilityState.nodeWaiting),
+        'f-wait': _avail('f-wait', _secondState),
         'f-gone': _avail('f-gone', FileAvailabilityState.nodeGone),
         'f-own': _avail('f-own', FileAvailabilityState.ownNode,
             peer: kLocalPeerId),
@@ -237,7 +310,7 @@ class _Actions extends NodeActions {
   Future<void> connect(String endpoint, String nodeId, String token) async {}
 }
 
-OwnNodeView _own(OwnNodeHealth health) => OwnNodeView(
+OwnNodeView _own(OwnNodeHealth health, {bool home = false}) => OwnNodeView(
       endpoint: 'https://node.vitalii.example',
       nodeId: _nodeId,
       fingerprint: _fp(_nodeId),
@@ -252,6 +325,7 @@ OwnNodeView _own(OwnNodeHealth health) => OwnNodeView(
       quotaBytes: 500 * 1024 * 1024 * 1024,
       maxFileBytes: 4 * 1024 * 1024 * 1024,
       friendsUsing: const [_maya, _jonas],
+      homeNetwork: home,
     );
 
 const _healthy = NodeLinkView(
@@ -331,6 +405,10 @@ List<Override> _nodeOverrides({
       nodeActionsProvider
           .overrideWithValue(_Actions(unreachable: unreachable)),
     ]);
+
+/// The "i" of the setting named [title].
+Finder _infoOf(String title) => find.byWidgetPredicate(
+    (w) => w is HollowInfoButton && w.setting == title);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -580,6 +658,10 @@ void main() {
           light: light);
       await toPrivacy(t);
       await capture(t, 'privacy_desktop_${theme(light)}');
+      await t.tap(_infoOf(kNodeWhoTitle));
+      await settle(t);
+      expect(find.text(kNodeWhoInfo), findsOneWidget);
+      await capture(t, 'privacy_desktop_info_${theme(light)}');
       await finish(t);
     }, variant: _desktop);
 
@@ -594,6 +676,10 @@ void main() {
                   mode: 'all', leftOut: [_jonas], offerDefault: 'always')));
       await toPrivacy(t);
       await capture(t, 'privacy_phone_${theme(light)}');
+      await t.tap(_infoOf(kNodeOffersTitle));
+      await settle(t);
+      expect(find.text(kNodeOffersInfo), findsOneWidget);
+      await capture(t, 'privacy_phone_info_${theme(light)}');
       await finish(t);
     }, variant: _phone);
   }
@@ -674,21 +760,31 @@ void main() {
   Future<void> dmDesktop(WidgetTester t,
       {required List<Override> overrides,
       bool light = false,
-      bool panel = true}) async {
+      bool panel = true,
+      Size size = desk}) async {
     final c = await pump(t,
-        size: desk,
+        size: size,
         light: light,
-        home: const Scaffold(body: ChatPane(peerId: _mayaDevice)),
+        // Settings covers the chat, as in the shell.
+        home: Scaffold(
+          body: Consumer(
+            builder: (_, ref, _) => ref.watch(settingsTabOpenProvider)
+                ? const SettingsPlace()
+                : const ChatPane(peerId: _mayaDevice),
+          ),
+        ),
         overrides: overrides);
     c.read(dmProfilePanelProvider.notifier).state = panel;
     await settle(t);
   }
 
   Future<GlobalKey<NavigatorState>> dmPhone(WidgetTester t,
-      {required List<Override> overrides, bool light = false}) async {
+      {required List<Override> overrides,
+      bool light = false,
+      Size size = phone}) async {
     final nav = GlobalKey<NavigatorState>();
     await pump(t,
-        size: phone,
+        size: size,
         light: light,
         nav: nav,
         home: const Scaffold(body: SizedBox()),
@@ -835,6 +931,204 @@ void main() {
     testWidgets('files phone, ${theme(light)}', (t) async {
       await dmPhone(t, light: light, overrides: _nodeOverrides(files: true));
       await capture(t, 'files_phone_${theme(light)}');
+      await finish(t);
+    }, variant: _phone);
+  }
+
+  // -- S9 BUG B: a node whose address leads into the owner's home network --
+
+  const homeLink = NodeLinkView(
+    theyOffer: true,
+    weAccepted: true,
+    theirOwnerOk: true,
+    weReachTheirs: false,
+    theirNodeHome: true,
+    theirHost: 'files.maya.example',
+  );
+
+  for (final light in [false, true]) {
+    testWidgets('s9 home card and link desktop, ${theme(light)}', (t) async {
+      _secondState = FileAvailabilityState.nodeHome;
+      addTearDown(() => _secondState = FileAvailabilityState.nodeWaiting);
+      await dmDesktop(t,
+          light: light,
+          overrides: _nodeOverrides(files: true, link: homeLink));
+      await capture(t, 's9_home_card_desktop_${theme(light)}');
+      await finish(t);
+    }, variant: _desktop);
+
+    testWidgets('s9 home card phone, ${theme(light)}', (t) async {
+      _secondState = FileAvailabilityState.nodeHome;
+      addTearDown(() => _secondState = FileAvailabilityState.nodeWaiting);
+      await dmPhone(t,
+          light: light, overrides: _nodeOverrides(files: true, link: homeLink));
+      await capture(t, 's9_home_card_phone_${theme(light)}');
+      await t.tap(find.bySemanticsLabel(RegExp('^Profile of Maya')));
+      await settle(t);
+      await capture(t, 's9_home_link_phone_${theme(light)}');
+      await finish(t);
+    }, variant: _phone);
+
+    testWidgets('s9 home warning settings desktop, ${theme(light)}', (t) async {
+      await desktopSettings(t, SettingsCategory.storageNode,
+          overrides: _nodeOverrides(
+              own: _own(OwnNodeHealth.ok, home: true),
+              sharing: const NodeSharingView(mode: 'all')),
+          light: light);
+      await capture(t, 's9_home_settings_desktop_${theme(light)}');
+      await finish(t);
+    }, variant: _desktop);
+
+    testWidgets('s9 home warning settings phone, ${theme(light)}', (t) async {
+      await pump(t,
+          size: phone,
+          light: light,
+          home: phonePage(SettingsCategory.storageNode),
+          overrides: _nodeOverrides(
+              own: _own(OwnNodeHealth.ok, home: true),
+              sharing: const NodeSharingView(mode: 'all')));
+      await capture(t, 's9_home_settings_phone_${theme(light)}');
+      await finish(t);
+    }, variant: _phone);
+  }
+
+  testWidgets('s9 home settings phone, 320 wide', (t) async {
+    await pump(t,
+        size: const Size(320, 700),
+        home: phonePage(SettingsCategory.storageNode),
+        overrides: _nodeOverrides(
+              own: _own(OwnNodeHealth.ok, home: true),
+              sharing: const NodeSharingView(mode: 'all')));
+    await capture(t, 's9_home_settings_phone320_dark');
+    await finish(t);
+  }, variant: _phone);
+
+  // -- S9 FINDING C: Offer for a friend our node is not offered to --
+
+  final leftOut = _nodeOverrides(
+      own: _own(OwnNodeHealth.ok),
+      sharing: const NodeSharingView(mode: 'all', leftOut: [_maya]),
+      link: const NodeLinkView(ourHost: 'node.vitalii.example'));
+
+  void toast(WidgetTester t) => HollowToast.show(
+        t.element(find.byType(Scaffold).first),
+        largeFileRefusedNotice(
+            fileName: 'trailer_cut_v4.zip', why: 'not_offered', friendName: 'Maya'),
+        duration: const Duration(seconds: 30),
+        actionLabel: kNodeOfferAction,
+        onAction: () {},
+      );
+
+  // Nobody may use our node: the toast points to the setting and opens it, and
+  // the profile says nothing. The toast comes from the real composer, so both
+  // composers are shown to say it.
+  Future<void> attachBigFile(WidgetTester t, {bool phone = false}) async {
+    FilePicker.platform = _BigFilePicker();
+    await t.tap(find.bySemanticsLabel('Attach a file').first);
+    await settle(t);
+    if (phone) {
+      await t.tap(find.text('File'));
+      await settle(t);
+    }
+    expect(find.textContaining('use your storage node in Security'),
+        findsOneWidget);
+    expect(find.text(kNodeOfferAction), findsNothing);
+    expect(find.text(kNodeOpenSettings), findsOneWidget);
+  }
+
+  /// Security with its App lock rows landed: [toast] presses the toast's
+  /// button; without it the page opens as from anywhere else, at its top.
+  Future<void> landInSecurity(WidgetTester t,
+      {required bool toast, GlobalKey<NavigatorState>? nav}) async {
+    _Api.lockLands = true;
+    // Fresh per test: its first read stays in that test's clock.
+    AppLockService.debugReplace(
+        store: _NoSecrets(),
+        profileId: (_) => 'p',
+        opensIdentity: (_) async => false);
+    addTearDown(() => _Api.lockLands = false);
+    if (toast) {
+      await t.tap(find.text(kNodeOpenSettings));
+    } else if (nav != null) {
+      openMobileSettingsPage(
+          nav.currentContext!, SettingsCategory.security);
+    } else {
+      openSettings(live!.read, category: SettingsCategory.security);
+    }
+    await settle(t);
+  }
+
+  final nobody = _nodeOverrides(
+      own: _own(OwnNodeHealth.ok),
+      link: const NodeLinkView(ourHost: 'node.vitalii.example'));
+
+  for (final light in [false, true]) {
+    testWidgets('s9 nobody desktop, ${theme(light)}', (t) async {
+      const size = Size(1280, 720);
+      await dmDesktop(t, light: light, overrides: nobody);
+      expect(find.text(kNodeYourNode), findsNothing);
+      await capture(t, 's9_nobody_profile_desktop_${theme(light)}');
+      await attachBigFile(t);
+      await capture(t, 's9_nobody_toast_desktop_${theme(light)}');
+      t.view.physicalSize = size;
+      await landInSecurity(t, toast: true);
+      await capture(t, 's9_nobody_landing_desktop_${theme(light)}');
+      await finish(t);
+      await dmDesktop(t, light: light, size: size, overrides: nobody);
+      await landInSecurity(t, toast: false);
+      await capture(t, 'before_s9_nobody_landing_desktop_${theme(light)}');
+      await finish(t);
+    }, variant: _desktop);
+
+    for (final (size, name) in const [
+      (Size(390, 844), 'phone'),
+      (Size(320, 568), 'phone320'),
+    ]) {
+      testWidgets('s9 nobody $name, ${theme(light)}', (t) async {
+        await dmPhone(t, light: light, size: size, overrides: nobody);
+        await attachBigFile(t, phone: true);
+        await capture(t, 's9_nobody_toast_${name}_${theme(light)}');
+        await landInSecurity(t, toast: true);
+        await capture(t, 's9_nobody_landing_${name}_${theme(light)}');
+        await finish(t);
+        final nav =
+            await dmPhone(t, light: light, size: size, overrides: nobody);
+        await landInSecurity(t, toast: false, nav: nav);
+        await capture(t, 'before_s9_nobody_landing_${name}_${theme(light)}');
+        await finish(t);
+      }, variant: _phone);
+    }
+
+    testWidgets('s9 nobody profile phone, ${theme(light)}', (t) async {
+      await dmPhone(t, light: light, overrides: nobody);
+      await t.tap(find.bySemanticsLabel(RegExp('^Profile of Maya')));
+      await settle(t);
+      expect(find.text(kNodeYourNode), findsNothing);
+      await capture(t, 's9_nobody_profile_phone_${theme(light)}');
+      await finish(t);
+    }, variant: _phone);
+  }
+
+  for (final light in [false, true]) {
+    testWidgets('s9 offer row and toast desktop, ${theme(light)}', (t) async {
+      await dmDesktop(t, light: light, overrides: leftOut);
+      await capture(t, 's9_offer_row_desktop_${theme(light)}');
+      toast(t);
+      await settle(t);
+      await capture(t, 's9_offer_toast_desktop_${theme(light)}');
+      HollowToast.dismissCurrent();
+      await finish(t);
+    }, variant: _desktop);
+
+    testWidgets('s9 offer row and toast phone, ${theme(light)}', (t) async {
+      await dmPhone(t, light: light, overrides: leftOut);
+      toast(t);
+      await settle(t);
+      await capture(t, 's9_offer_toast_phone_${theme(light)}');
+      HollowToast.dismissCurrent();
+      await t.tap(find.bySemanticsLabel(RegExp('^Profile of Maya')));
+      await settle(t);
+      await capture(t, 's9_offer_row_phone_${theme(light)}');
       await finish(t);
     }, variant: _phone);
   }

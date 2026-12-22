@@ -418,7 +418,7 @@ mod tests {
             WsCommand::Subscribe { room_code: S.into(), topics: vec![] },
             WsCommand::TopicCatchup { room_code: S.into(), channel_id: "c".into(), max_age_secs: 0, end: true },
             WsCommand::SendToRoom { room_code: S.into(), data: b"x".to_vec() },
-            WsCommand::SendDirect { room_code: dm.clone(), target_peer: "p".into(), data: crdt.clone() },
+            WsCommand::SendDirect { room_code: dm.clone(), target_peer: "p".into(), data: crdt.clone(), quiet: false },
             WsCommand::SendToRoom { room_code: dm.clone(), data: sub },
             WsCommand::LockPut { server: S.into(), owner: String::new(), links: vec![] },
             WsCommand::LockGet { locks: vec![(S.into(), String::new())] },
@@ -427,7 +427,7 @@ mod tests {
             let label = format!("{cmd:?}").chars().take(60).collect::<String>();
             assert!(d.pass(cmd).is_none(), "{label}");
         }
-        assert!(d.pass(WsCommand::SendDirect { room_code: dm.clone(), target_peer: "p".into(), data: other }).is_some());
+        assert!(d.pass(WsCommand::SendDirect { room_code: dm.clone(), target_peer: "p".into(), data: other, quiet: false }).is_some());
         assert!(d.pass(WsCommand::SendToRoom { room_code: dm, data: b"opaque".to_vec() }).is_some());
         assert!(d.pass(WsCommand::LeaveRoom { room_code: S.into() }).is_some());
         let mixed = d.pass(WsCommand::LockGet { locks: vec![(S.into(), String::new()), ("f".repeat(40), String::new())] });
@@ -447,7 +447,7 @@ mod tests {
         assert!(d.pass(carry).is_none());
         let crdt = MessageEnvelope::CrdtOp { sid: S.into(), op_json: String::new() };
         let plaintext = serde_json::to_string(&crdt).unwrap();
-        let frame = Box::new(WsCommand::SendDirect { room_code: "dm:1".into(), target_peer: "p".into(), data: b"olm".to_vec() });
+        let frame = Box::new(WsCommand::SendDirect { room_code: "dm:1".into(), target_peer: "p".into(), data: b"olm".to_vec(), quiet: false });
         let olm = WsCommand::AfterSave { saved: crate::crypto::SessionSaved::failed(), frame, device: "p".into(), plaintext };
         assert!(d.pass(olm).is_none());
     }
@@ -499,7 +499,7 @@ mod tests {
         let (_, answer) = carries.recv().await.expect("the carry reaches the node");
         d.deny(S, Instant::now());
         let data = serde_json::to_vec(&HavenMessage::CrdtOpBroadcast { server_id: S.into(), op_json: "{}".into() }).unwrap();
-        answer.send(vec![WsCommand::SendDirect { room_code: "dm:1".into(), target_peer: "d".into(), data }]).unwrap();
+        answer.send(vec![WsCommand::SendDirect { room_code: "dm:1".into(), target_peer: "d".into(), data, quiet: false }]).unwrap();
         sealer.send(WsCommand::GetTurnCredentials).unwrap();
         assert!(matches!(wire.recv().await, Some(WsCommand::GetTurnCredentials)), "the carried frame was written");
     }

@@ -23,6 +23,7 @@ import 'package:hollow/src/ui/archive/shared/archive_sender_filter.dart';
 import 'package:hollow/src/ui/archive/shared/archive_toolbar.dart';
 import 'package:hollow/src/ui/archive/shared/archive_verification_banner.dart';
 import 'package:hollow/src/ui/archive/shared/imported_archive_prep.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_icon_button.dart';
@@ -203,7 +204,8 @@ class _MobileImportedArchiveViewerRouteState
               : MediaViewerScope(
                   // Read-only: an archived file can be saved and nothing else.
                   actions: MediaViewerActions(
-                      onSaveAs: (a) => saveArchivedAttachmentMobile(context, a)),
+                      onSaveAs: (a) => saveAttachment(context, ref, a,
+                          serverId: data.serverId)),
                   child: isDm
                       ? _dmList(prep, data, localPeerId)
                       : _channelList(prep),
@@ -318,7 +320,10 @@ class _MobileImportedArchiveViewerRouteState
             }
           : null,
       onDownload: attachment?.diskPath != null
-          ? () => saveArchivedAttachmentMobile(context, attachment!)
+          ? () => saveAttachment(context, ref, attachment!,
+              serverId: proofMsgType == 'dm'
+                  ? null
+                  : proofContext.split(':').first)
           : null,
       onInfo: messageId == null
           ? null

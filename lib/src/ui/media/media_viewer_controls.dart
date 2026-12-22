@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart'
     show PointerScrollEvent, PointerSignalEvent;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:video_player/video_player.dart';
 
@@ -36,6 +37,9 @@ class MediaControlSpec {
   /// Destructive intent, for the menu row's tint.
   final bool danger;
 
+  /// Rarely needed on a phone, whose one toolbar keeps it behind More.
+  final bool secondary;
+
   const MediaControlSpec({
     required this.icon,
     required this.label,
@@ -43,14 +47,28 @@ class MediaControlSpec {
     this.busy = false,
     this.active = false,
     this.danger = false,
+    this.secondary = false,
   });
 }
+
+/// The smallest box a finger gets on a phone, whatever the glyph draws.
+const double kMediaTouchTarget = 44;
+
+/// The width one touch [MediaControlButton] takes in a bar, its
+/// [HollowSpacing.xxs] gutters included.
+const double kMediaTouchControlSlot = kMediaTouchTarget + HollowSpacing.xxs * 2;
+
+/// What a [MediaControlBar] adds around its row: padding and hairline.
+const double kMediaControlBarChrome = HollowSpacing.xs * 2 + 2;
 
 /// One icon control of the viewer.
 class MediaControlButton extends StatelessWidget {
   final MediaControlSpec spec;
 
-  const MediaControlButton({super.key, required this.spec});
+  /// A phone's [kMediaTouchTarget] box around the same glyph.
+  final bool touch;
+
+  const MediaControlButton({super.key, required this.spec, this.touch = false});
 
   @override
   Widget build(BuildContext context) {
@@ -60,19 +78,23 @@ class MediaControlButton extends StatelessWidget {
         : spec.active
             ? hollow.accentText
             : HollowColors.onMedia;
+    // The spinner keeps the icon's box so the control row never shifts.
+    final glyph = spec.busy
+        ? SizedBox.square(
+            dimension: _controlIconSize,
+            child: Center(child: HollowSpinner(color: color)),
+          )
+        : Icon(spec.icon, size: _controlIconSize, color: color);
     return HollowPressable(
       onTap: spec.busy ? null : spec.onTap,
       disabled: spec.onTap == null,
       semanticLabel: spec.label,
       borderRadius: BorderRadius.circular(hollow.radiusMd),
-      padding: const EdgeInsets.all(HollowSpacing.sm),
-      // The spinner keeps the icon's box so the control row never shifts.
-      child: spec.busy
+      padding: touch ? EdgeInsets.zero : const EdgeInsets.all(HollowSpacing.sm),
+      child: touch
           ? SizedBox.square(
-              dimension: _controlIconSize,
-              child: Center(child: HollowSpinner(color: color)),
-            )
-          : Icon(spec.icon, size: _controlIconSize, color: color),
+              dimension: kMediaTouchTarget, child: Center(child: glyph))
+          : glyph,
     );
   }
 }
@@ -117,6 +139,9 @@ class MediaCounterLabel extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: HollowSpacing.sm),
         child: Text(
           text,
+          maxLines: 1,
+          softWrap: false,
+          overflow: TextOverflow.ellipsis,
           style: HollowTypography.bodySmall.copyWith(
             color: HollowColors.onMedia,
             decoration: TextDecoration.none,
@@ -168,26 +193,35 @@ class MediaChevron extends StatelessWidget {
   final bool forward;
   final VoidCallback? onTap;
 
-  const MediaChevron({super.key, required this.forward, this.onTap});
+  /// A phone's [kMediaTouchTarget] width.
+  final bool touch;
+
+  const MediaChevron(
+      {super.key, required this.forward, this.onTap, this.touch = false});
 
   @override
   Widget build(BuildContext context) {
-    if (onTap == null) return const SizedBox(width: _kChevronSlot);
+    if (onTap == null) {
+      return SizedBox(width: touch ? kMediaTouchTarget : _kChevronSlot);
+    }
     final hollow = HollowTheme.of(context);
+    final icon = Icon(
+      forward ? LucideIcons.chevronRight : LucideIcons.chevronLeft,
+      size: 22,
+      color: HollowColors.onMedia,
+    );
     return HollowPressable(
       onTap: onTap,
       semanticLabel: forward ? 'Next item' : 'Previous item',
       borderRadius: BorderRadius.circular(hollow.radiusMd),
       backgroundColor: HollowColors.mediaBlack.withValues(alpha: 0.45),
-      padding: const EdgeInsets.symmetric(
-        horizontal: HollowSpacing.xs,
-        vertical: HollowSpacing.md,
-      ),
-      child: Icon(
-        forward ? LucideIcons.chevronRight : LucideIcons.chevronLeft,
-        size: 22,
-        color: HollowColors.onMedia,
-      ),
+      padding: touch
+          ? const EdgeInsets.symmetric(vertical: HollowSpacing.md)
+          : const EdgeInsets.symmetric(
+              horizontal: HollowSpacing.xs,
+              vertical: HollowSpacing.md,
+            ),
+      child: touch ? SizedBox(width: kMediaTouchTarget, child: icon) : icon,
     );
   }
 }
@@ -252,7 +286,17 @@ class _MediaVideoControlsState extends State<MediaVideoControls> {
   }
 
   void _onTick() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    // A page pauses its player while the viewer rebuilds for a page change,
+    // and a rebuild cannot be asked for in the middle of one.
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+      return;
+    }
+    setState(() {});
   }
 
   void _togglePlay() {

@@ -92,7 +92,7 @@ void main() {
   // offline render carries the gate as set (REVIEW_GATE M3). The render
   // writes into the data root, so the call site is checked in the source.
   test('the mic test renders its processed take through the gate as set', () {
-    final src = File('lib/src/ui/settings/audio_section.dart')
+    final src = File('lib/src/ui/settings/voice_mic_test.dart')
         .readAsStringSync()
         .replaceAll('\r\n', '\n');
     final at = src.indexOf('webrtc.Helper.renderVoiceWav(');

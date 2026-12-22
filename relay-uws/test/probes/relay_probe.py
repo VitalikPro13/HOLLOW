@@ -84,7 +84,7 @@ async def connect_v2(ident, domain=DOMAIN):
     nonce = ch["nonce"]
     ts = int(time.time())
     msg = f"hollow-ws-auth2\n{domain}\n{nonce}\n{ident.peer}\n{ts}\nfull\n"
-    await ws.send(json.dumps({"type": "auth", "v": 2, "peer_id": ident.peer, "public_key": ident.pub_b64,
+    await ws.send(json.dumps({"type": "auth", "app": "0.16.0", "v": 2, "peer_id": ident.peer, "public_key": ident.pub_b64,
                               "timestamp": ts, "nonce": nonce, "domain": domain, "signature": ident.sign(msg)}))
     r = await recv_json(ws, {"auth_ok", "auth_failed"})
     return ws, r or {}
@@ -97,7 +97,7 @@ async def connect_v3(ident, domain=DOMAIN):
     nonce = ch["nonce"]
     ts = int(time.time())
     msg = f"hollow-ws-auth3\n{domain}\n{nonce}\n{ident.peer}\n{ts}\nfull\n\nnew\n0"
-    await ws.send(json.dumps({"type": "auth", "v": 3, "peer_id": ident.peer, "public_key": ident.pub_b64,
+    await ws.send(json.dumps({"type": "auth", "app": "0.16.0", "v": 3, "peer_id": ident.peer, "public_key": ident.pub_b64,
                               "timestamp": ts, "nonce": nonce, "domain": domain, "signature": ident.sign(msg),
                               "session": "new", "in_h": 0}))
     r = await recv_json(ws, {"auth_ok", "auth_failed"})

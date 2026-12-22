@@ -19,11 +19,22 @@ class HollowTooltip extends StatefulWidget {
   final Widget child;
   final bool preferBelow;
 
+  /// A new [message] updates an open tooltip in place instead of closing it,
+  /// for readouts whose text moves while someone reads them (a closed
+  /// tooltip only comes back when the pointer leaves and returns).
+  final bool live;
+
+  /// Drawn instead of [message], for a compact list of values (design
+  /// language 4.3a). [message] still decides when a [live] tooltip refreshes.
+  final Widget? content;
+
   const HollowTooltip({
     super.key,
     required this.message,
     required this.child,
     this.preferBelow = true,
+    this.live = false,
+    this.content,
   });
 
   @override
@@ -59,8 +70,13 @@ class _HollowTooltipState extends State<HollowTooltip>
   @override
   void didUpdateWidget(covariant HollowTooltip oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.message != widget.message) {
+    if (oldWidget.message == widget.message) return;
+    if (!widget.live) {
       _dismiss();
+    } else if (_entry != null) {
+      // Not now: the entry lives in the Overlay, outside this build's scope.
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _entry?.markNeedsBuild());
     }
   }
 
@@ -97,6 +113,17 @@ class _HollowTooltipState extends State<HollowTooltip>
     final renderBox = context.findRenderObject() as RenderBox;
     final size = renderBox.size;
     final position = overlayAnchorOf(context);
+    final target = position + Offset(size.width / 2, size.height / 2);
+    var verticalOffset = size.height / 2 + 6;
+    // Inside a bar the tooltip clears the bar, not just this control.
+    final outer = HollowTooltipAnchor._contextOf(context);
+    final outerBox = outer?.findRenderObject() as RenderBox?;
+    if (outer != null && outerBox != null && outerBox.hasSize) {
+      final top = overlayAnchorOf(outer).dy;
+      final bottom =
+          overlayAnchorOf(outer, localOffset: Offset(0, outerBox.size.height)).dy;
+      verticalOffset = math.max(target.dy - top, bottom - target.dy) + 6;
+    }
     // Safe rewind: no entry is mounted, so there is no listener to rebuild.
     _controller
       ..value = 0.0
@@ -115,8 +142,8 @@ class _HollowTooltipState extends State<HollowTooltip>
               delegate: _TooltipPositionDelegate(
                 // `positionDependentBox` flips to the other side when the real
                 // tooltip does not fit.
-                target: position + Offset(size.width / 2, size.height / 2),
-                verticalOffset: size.height / 2 + 6,
+                target: target,
+                verticalOffset: verticalOffset,
                 preferBelow: widget.preferBelow,
               ),
               child: FadeTransition(
@@ -136,12 +163,13 @@ class _HollowTooltipState extends State<HollowTooltip>
                             BorderRadius.circular(hollow.radiusMd),
                         border: Border.all(color: hollow.border),
                       ),
-                      child: Text(
-                        widget.message,
-                        style: HollowTypography.caption.copyWith(
-                          color: hollow.textPrimary,
-                        ),
-                      ),
+                      child: widget.content ??
+                          Text(
+                            widget.message,
+                            style: HollowTypography.caption.copyWith(
+                              color: hollow.textPrimary,
+                            ),
+                          ),
                     ),
                   ),
                 ),
@@ -177,6 +205,42 @@ class _HollowTooltipState extends State<HollowTooltip>
       child: widget.child,
     );
   }
+}
+
+/// Makes every [HollowTooltip] inside [child] open clear of [child]'s box
+/// rather than its own control: a badge in a floating bar then never covers
+/// the bar's edge.
+class HollowTooltipAnchor extends StatefulWidget {
+  final Widget child;
+
+  const HollowTooltipAnchor({super.key, required this.child});
+
+  static BuildContext? _contextOf(BuildContext context) => context
+      .getInheritedWidgetOfExactType<_AnchorScope>()
+      ?.box
+      .currentContext;
+
+  @override
+  State<HollowTooltipAnchor> createState() => _HollowTooltipAnchorState();
+}
+
+class _HollowTooltipAnchorState extends State<HollowTooltipAnchor> {
+  final _box = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) => _AnchorScope(
+        box: _box,
+        child: KeyedSubtree(key: _box, child: widget.child),
+      );
+}
+
+class _AnchorScope extends InheritedWidget {
+  final GlobalKey box;
+
+  const _AnchorScope({required this.box, required super.child});
+
+  @override
+  bool updateShouldNotify(_AnchorScope old) => old.box != box;
 }
 
 /// Places the tooltip against the overlay it actually renders in, using the

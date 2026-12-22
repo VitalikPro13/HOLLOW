@@ -6,6 +6,88 @@
 
 #import <WebRTC/WebRTC.h>
 
+static const NSUInteger kHollowMaxDataChannels = 16;
+
+@implementation HollowLockedDictionary {
+  NSMutableDictionary* _store;
+  NSLock* _lock;
+}
+
+- (instancetype)init {
+  return [self initWithCapacity:0];
+}
+
+- (instancetype)initWithCapacity:(NSUInteger)capacity {
+  if ((self = [super init])) {
+    _store = [[NSMutableDictionary alloc] initWithCapacity:capacity];
+    _lock = [NSLock new];
+  }
+  return self;
+}
+
+- (NSUInteger)count {
+  [_lock lock];
+  const NSUInteger count = _store.count;
+  [_lock unlock];
+  return count;
+}
+
+- (id)objectForKey:(id)key {
+  [_lock lock];
+  id object = _store[key];
+  [_lock unlock];
+  return object;
+}
+
+- (NSDictionary*)snapshot {
+  [_lock lock];
+  NSDictionary* snapshot = [_store copy];
+  [_lock unlock];
+  return snapshot;
+}
+
+- (NSEnumerator*)keyEnumerator {
+  return self.snapshot.allKeys.objectEnumerator;
+}
+
+// NSDictionary's own versions collect unretained objects one by one.
+- (NSArray*)allKeys {
+  return self.snapshot.allKeys;
+}
+
+- (NSArray*)allValues {
+  return self.snapshot.allValues;
+}
+
+- (NSArray*)allKeysForObject:(id)object {
+  return [self.snapshot allKeysForObject:object];
+}
+
+// The replaced object is let go outside the lock: a WebRTC object's dealloc
+// waits for the signaling thread, which may be waiting for this lock.
+- (void)setObject:(id)object forKey:(id<NSCopying>)key {
+  [_lock lock];
+  __attribute__((objc_precise_lifetime)) id replaced = _store[key];
+  _store[key] = object;
+  [_lock unlock];
+}
+
+- (void)removeObjectForKey:(id)key {
+  [_lock lock];
+  __attribute__((objc_precise_lifetime)) id removed = _store[key];
+  [_store removeObjectForKey:key];
+  [_lock unlock];
+}
+
+- (void)removeAllObjects {
+  [_lock lock];
+  __attribute__((objc_precise_lifetime)) NSMutableDictionary* removed = _store;
+  _store = [NSMutableDictionary new];
+  [_lock unlock];
+}
+
+@end
+
 @implementation RTCPeerConnection (Flutter)
 
 @dynamic eventSink;
@@ -24,8 +106,8 @@
 }
 
 - (void)setEventSink:(FlutterEventSink)eventSink {
-  objc_setAssociatedObject(self, @selector(eventSink), eventSink,
-                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  // Atomic: WebRTC's threads read it while the main thread clears it.
+  objc_setAssociatedObject(self, @selector(eventSink), eventSink, OBJC_ASSOCIATION_RETAIN);
 }
 
 - (FlutterEventChannel*)eventChannel {
@@ -43,6 +125,15 @@
 
 - (void)setDataChannels:(NSMutableDictionary<NSString*, RTCDataChannel*>*)dataChannels {
   objc_setAssociatedObject(self, @selector(dataChannels), dataChannels,
+                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+- (NSArray<RTCDataChannel*>*)closingDataChannels {
+  return objc_getAssociatedObject(self, _cmd);
+}
+
+- (void)setClosingDataChannels:(NSArray<RTCDataChannel*>*)closingDataChannels {
+  objc_setAssociatedObject(self, @selector(closingDataChannels), closingDataChannels,
                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
@@ -181,13 +272,11 @@
   [peerConnection.remoteTracks removeAllObjects];
 
   // Clean up peerConnection's dataChannels.
-  NSMutableDictionary<NSString*, RTCDataChannel*>* dataChannels = peerConnection.dataChannels;
-  for (NSString* dataChannelId in dataChannels) {
-    dataChannels[dataChannelId].delegate = nil;
-    // There is no need to close the RTCDataChannel because it is owned by the
-    // RTCPeerConnection and the latter will close the former.
-  }
-  [dataChannels removeAllObjects];
+  // There is no need to close them: the RTCPeerConnection owns and closes them.
+  // Only after [close]: it runs on the signaling thread and ends every channel
+  // callback for good, so no callback can be left holding one.
+  [peerConnection.dataChannels removeAllObjects];
+  peerConnection.closingDataChannels = nil;
 }
 
 - (void)peerConnectionGetStatsForTrackId:(nonnull NSString*)trackID
@@ -576,6 +665,12 @@
 - (void)peerConnection:(RTCPeerConnection*)peerConnection
     didOpenDataChannel:(RTCDataChannel*)dataChannel {
   if (-1 == dataChannel.channelId) {
+    return;
+  }
+  // Hollow fork: each is kept until the connection closes, and a peer can open
+  // and close them for as long as that takes. Hollow uses one.
+  if (peerConnection.dataChannels.count >= kHollowMaxDataChannels) {
+    [dataChannel close];
     return;
   }
 

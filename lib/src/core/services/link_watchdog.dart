@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../providers/link_health_provider.dart';
+import 'call_delay.dart';
 import 'call_load_report.dart';
 import 'ice_route_probe.dart';
 import 'link_resilience.dart';
@@ -28,6 +29,7 @@ class LinkWatchdog {
     required this.onRecoverLink,
     required this.onGiveUp,
     this.onRoute,
+    this.onDelay,
     this.onApplyRung,
     this.onTransportRebuilt,
     this.canSignal,
@@ -52,6 +54,10 @@ class LinkWatchdog {
   /// Publish the route class for the call UI. Called only when it changes;
   /// null once the watchdog stops.
   final void Function(MediaRoute? route)? onRoute;
+
+  /// Publish the network half of the call delay meter. Called only when it
+  /// changes; null once the watchdog stops.
+  final void Function(NetworkDelay? delay)? onDelay;
 
   /// Recover the link. The lane decides what that means.
   ///
@@ -99,6 +105,7 @@ class LinkWatchdog {
 
   LinkHealthSnapshot _published = const LinkHealthSnapshot();
   MediaRoute? _publishedRoute;
+  NetworkDelay? _publishedDelay;
 
   LinkHealth get health => _resilience.health;
   bool get isLapsing => _resilience.isLapsing;
@@ -128,6 +135,7 @@ class LinkWatchdog {
     _restartsThisLapse = 0;
     _publish(const LinkHealthSnapshot());
     _publishRoute(null);
+    _publishDelay(null);
   }
 
   /// Feed a raw transport state from the lane's `onConnectionState`.
@@ -214,6 +222,8 @@ class LinkWatchdog {
     // health flair already says the link is in trouble.
     final route = sample.route;
     if (route != null) _publishRoute(route.mediaRoute);
+    final delay = sample.delay;
+    if (delay != null) _publishDelay(delay);
 
     // The video ladder only has an opinion while a camera is sending and the
     // transport is up: during a lapse the sender is collapsed on purpose, and
@@ -293,6 +303,12 @@ class LinkWatchdog {
     if (route == _publishedRoute) return;
     _publishedRoute = route;
     onRoute?.call(route);
+  }
+
+  void _publishDelay(NetworkDelay? delay) {
+    if (delay == _publishedDelay) return;
+    _publishedDelay = delay;
+    onDelay?.call(delay);
   }
 
   void _log(String line) => log?.call('[HOLLOW-$label] $line');

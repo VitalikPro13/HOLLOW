@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io' show File;
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -15,11 +16,15 @@ import 'package:hollow/src/core/reduce_motion.dart';
 import 'package:hollow/src/core/services/window_fullscreen.dart';
 import 'package:hollow/src/theme/hollow_colors.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
+import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/ui/chat/chat_input_shortcuts.dart';
 import 'package:hollow/src/ui/chat/emoji_picker.dart';
 import 'package:hollow/src/ui/components/attachment_image.dart';
 import 'package:hollow/src/ui/components/hollow_dialog.dart';
+import 'package:hollow/src/ui/components/hollow_divider.dart';
+import 'package:hollow/src/ui/components/hollow_list_row.dart';
 import 'package:hollow/src/ui/components/hollow_menu.dart';
+import 'package:hollow/src/ui/components/hollow_sheet.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/overlay_anchor.dart';
 import 'package:hollow/src/ui/components/overlay_hosts.dart';
@@ -43,6 +48,9 @@ const int _kPrefetchMargin = 3;
 
 /// Drag distance past which a swipe down dismisses the viewer.
 const double _kDismissDrag = 120;
+
+/// How long the controls stay up after the last use before they fade.
+const Duration kMediaChromeHideDelay = Duration(seconds: 2);
 
 /// Crisp pixels past twice actual size. A viewing preference rather than a
 /// setting, so it lives for the process and never reaches the disk.
@@ -146,6 +154,10 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
 
   bool _controlsVisible = true;
   Timer? _hideTimer;
+
+  /// Control groups held right now (a resting mouse on a desktop, a press
+  /// anywhere): while any is, nothing hides the controls (#193).
+  int _chromeHeld = 0;
   bool _infoOpen = false;
   bool _saving = false;
   bool _deleting = false;
@@ -158,6 +170,14 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
   int? _dragPointer;
   Offset _dragStart = Offset.zero;
   VideoPlayerController? _video;
+
+  /// The item [_video] plays. A page reports its player a frame after it
+  /// becomes current, and the page left behind (walked past or deleted) may
+  /// have disposed its own already, so the player counts only for its item.
+  String? _videoFileId;
+
+  VideoPlayerController? get _currentVideo =>
+      _videoFileId == _current.fileId ? _video : null;
   late final DateTime _openedAt;
 
   MediaItem get _current => _items[_index];
@@ -466,6 +486,7 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     // page we are already on; acting on it would throw away the zoom that
     // caused it.
     if (index == _index) return;
+    _showControls();
     setState(() {
       _index = index;
       _rotation = 0;
@@ -487,8 +508,8 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
 
   void _scheduleHide() {
     _hideTimer?.cancel();
-    if (_reduced || _infoOpen) return;
-    _hideTimer = Timer(const Duration(seconds: 2), () {
+    if (_reduced || _infoOpen || _chromeHeld > 0) return;
+    _hideTimer = Timer(kMediaChromeHideDelay, () {
       if (mounted) setState(() => _controlsVisible = false);
     });
   }
@@ -497,6 +518,25 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     if (!_controlsVisible) setState(() => _controlsVisible = true);
     _scheduleHide();
   }
+
+  void _chromeHold(bool held) {
+    _chromeHeld += held ? 1 : -1;
+    if (_chromeHeld < 0) _chromeHeld = 0;
+    if (held) {
+      _showControls();
+    } else {
+      _scheduleHide();
+    }
+  }
+
+  /// Wraps one control group so using it keeps the controls up: see
+  /// [_ChromeHold].
+  Widget _holdsChrome(Widget child) => _ChromeHold(
+        hoverHolds: !isMobileMediaPlatform,
+        onHold: _chromeHold,
+        onUse: _showControls,
+        child: child,
+      );
 
   void _toggleControls() {
     setState(() => _controlsVisible = !_controlsVisible);
@@ -545,6 +585,13 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
   // --- keyboard -----------------------------------------------------------
 
   bool _onKey(KeyEvent event) {
+    final handled = _handleKey(event);
+    // A shortcut is use, like a mouse move; Escape may have closed us.
+    if (handled && mounted && !_dismissed) _showControls();
+    return handled;
+  }
+
+  bool _handleKey(KeyEvent event) {
     if (event is! KeyDownEvent) return false;
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return false;
     if (ref.read(keybindCaptureActiveProvider)) return false;
@@ -617,7 +664,7 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
       return true;
     }
 
-    final video = _video;
+    final video = _currentVideo;
     if (video == null) return false;
     if (match(AppShortcut.mediaPlayPause)) {
       video.value.isPlaying ? video.pause() : video.play();
@@ -642,6 +689,10 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
   }
 
   void _toggleInfo() {
+    if (isMobileMediaPlatform) {
+      unawaited(_openPhoneDetails());
+      return;
+    }
     setState(() => _infoOpen = !_infoOpen);
     _showControls();
   }
@@ -708,22 +759,51 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     final messageId = _current.messageId;
     final react = widget.actions.onReact;
     if (messageId == null || react == null) return;
+    void send(String emoji) {
+      unawaited(react(messageId, emoji).catchError((Object _) {
+        if (mounted) {
+          HollowToast.show(context, 'Could not add the reaction',
+              type: HollowToastType.error);
+        }
+      }));
+    }
+
+    _showControls();
+    if (isMobileMediaPlatform) {
+      // A sheet, as a message's own reactions on a phone: a popover anchored
+      // to the top bar (or to More) covered the bar and left the safe area.
+      unawaited(showHollowSheet<void>(
+        context: context,
+        scrollControlled: true,
+        builder: (sheetContext) => Padding(
+          padding: _sheetClearance(sheetContext),
+          child: SafeArea(
+            top: false,
+            left: false,
+            right: false,
+            child: SizedBox(
+              height: MediaQuery.sizeOf(sheetContext).height * 0.5,
+              child: EmojiPickerBody(
+                serverId: null,
+                onSelect: (emoji) {
+                  Navigator.pop(sheetContext);
+                  send(emoji);
+                },
+              ),
+            ),
+          ),
+        ),
+      ));
+      return;
+    }
     final anchorContext = _reactAnchor.currentContext;
     showEmojiPicker(
       context: context,
       anchorPosition: anchorContext == null
           ? overlayPositionOf(context, Offset.zero)
           : overlayAnchorOf(anchorContext),
-      onSelect: (emoji) {
-        unawaited(react(messageId, emoji).catchError((Object _) {
-          if (mounted) {
-            HollowToast.show(context, 'Could not add the reaction',
-                type: HollowToastType.error);
-          }
-        }));
-      },
+      onSelect: send,
     );
-    _showControls();
   }
 
   Future<void> _delete() async {
@@ -732,6 +812,8 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     if (messageId == null || delete == null || _deleting) return;
     // None of the three panes confirm a delete of their own, so the viewer is
     // the only place this question gets asked.
+    // The dialog runs the delete and stays open, loading, until it lands; a
+    // failure shows inside it.
     final confirmed = await showHollowConfirm(
       context: context,
       title: 'Delete this message?',
@@ -739,24 +821,16 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
           'The message and its file go away for everyone in this conversation.',
       confirmLabel: 'Delete',
       destructive: true,
+      onConfirm: () async {
+        if (mounted) setState(() => _deleting = true);
+        try {
+          await delete(messageId);
+        } finally {
+          if (mounted) setState(() => _deleting = false);
+        }
+      },
     );
     if (!confirmed || !mounted) return;
-    setState(() => _deleting = true);
-    try {
-      await delete(messageId);
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(
-            context,
-            friendlyError(e,
-                fallback: "Couldn't delete the message. Try again."),
-            type: HollowToastType.error);
-      }
-      if (mounted) setState(() => _deleting = false);
-      return;
-    }
-    if (!mounted) return;
-    setState(() => _deleting = false);
     if (_items.length <= 1) {
       _dismiss();
       return;
@@ -813,6 +887,7 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
           icon: LucideIcons.rotateCw,
           label: 'Rotate',
           onTap: _rotate,
+          secondary: true,
         ),
       MediaControlSpec(
         icon: LucideIcons.info,
@@ -832,6 +907,7 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
           icon: LucideIcons.copy,
           label: 'Copy image',
           onTap: () => unawaited(_copyImage()),
+          secondary: true,
         ),
       if (widget.actions.onReply != null && item.messageId != null)
         MediaControlSpec(
@@ -852,6 +928,7 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
           danger: true,
           busy: _deleting,
           onTap: _delete,
+          secondary: true,
         ),
     ];
   }
@@ -904,8 +981,7 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
                     ),
                     _buildTopBar(specs, fade),
                     if (_walkable) ..._buildChevrons(fade),
-                    _buildBottom(specs, fade),
-                    if (_infoOpen && isMobileMediaPlatform) _buildInfo(),
+                    _buildBottom(fade),
                   ],
                 ),
               ),
@@ -942,13 +1018,36 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
             isCurrent: isCurrent,
             isFullscreen: isFullscreen,
             onFullscreen: _videoFullscreenAction(),
+            // On a phone a tap shows or hides the controls, as on an image,
+            // and play is the transport's button; a desktop click plays.
+            tapPlays: !isMobileMediaPlatform,
+            onTap: isMobileMediaPlatform ? _toggleControls : _showControls,
+            holdsChrome: _holdsChrome,
             onController: (controller) {
-              if (!isCurrent || _video == controller) return;
+              // A page that let its player go says so even off screen: coming
+              // back to the same item must not find the closed player here.
+              if (controller == null && _videoFileId == item.fileId) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted && _videoFileId == item.fileId) {
+                    setState(() {
+                      _video = null;
+                      _videoFileId = null;
+                    });
+                  }
+                });
+                return;
+              }
+              if (!isCurrent) return;
+              if (_video == controller && _videoFileId == item.fileId) return;
               // Reported from the page's own build phase, so the rebuild this
               // needs waits for the frame to finish.
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted && _video != controller) {
-                  setState(() => _video = controller);
+                if (mounted &&
+                    (_video != controller || _videoFileId != item.fileId)) {
+                  setState(() {
+                    _video = controller;
+                    _videoFileId = item.fileId;
+                  });
                 }
               });
             },
@@ -987,79 +1086,265 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     }
   }
 
+  /// The side inset every control keeps: the wider of the two, so a phone
+  /// notch on either long edge leaves both margins even.
+  static double _sideInset(EdgeInsets safe) => math.max(safe.left, safe.right);
+
+  /// Where the top bar starts: below whatever covers the top (the floating
+  /// window controls in the Dock layout, a phone's notch), the whole row moved
+  /// down so its gaps stay even on every side; a tighter gap there, since the
+  /// band above already reads as space.
+  double _topBarTop() {
+    final topInset =
+        math.max(windowChromeTop(ref), MediaQuery.paddingOf(context).top);
+    return topInset > 0 ? topInset + HollowSpacing.sm : HollowSpacing.lg;
+  }
+
+  /// A phone top bar's height: one touch control in a [MediaControlBar].
+  static const double _phoneBarHeight =
+      kMediaTouchTarget + HollowSpacing.xxs * 2 + 2;
+
   Widget _buildTopBar(List<MediaControlSpec> specs, double fade) {
     final mobile = isMobileMediaPlatform;
     final visible = fade > 0;
-    // Below the floating window controls in the Dock layout: the whole row
-    // moves down, so its gaps stay even on every side; a tighter gap there,
-    // since the band above already reads as space.
-    final chromeTop = windowChromeTop(ref);
+    final side = _sideInset(MediaQuery.paddingOf(context));
+    final close = MediaControlButton(
+      touch: mobile,
+      spec: MediaControlSpec(
+        icon: LucideIcons.x,
+        label: 'Close',
+        onTap: _dismiss,
+      ),
+    );
     return Positioned(
-      top: chromeTop > 0 ? chromeTop + HollowSpacing.sm : HollowSpacing.lg,
-      left: HollowSpacing.lg,
-      right: HollowSpacing.lg,
+      top: _topBarTop(),
+      left: side + HollowSpacing.lg,
+      right: side + HollowSpacing.lg,
       child: AnimatedOpacity(
         opacity: fade,
         duration: const Duration(milliseconds: 200),
         child: IgnorePointer(
           ignoring: !visible,
-          child: Row(
-            children: [
-              MediaControlBar(children: [
-                MediaControlButton(
-                  spec: MediaControlSpec(
-                    icon: LucideIcons.x,
-                    label: 'Close',
-                    onTap: _dismiss,
-                  ),
+          child: mobile
+              ? LayoutBuilder(builder: (context, box) {
+                  // The toolbar keeps room for More and the landscape toggle;
+                  // past that the counter gives way first, never the toolbar.
+                  const floor =
+                      kMediaControlBarChrome + kMediaTouchControlSlot * 2;
+                  return Row(
+                    children: [
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: math.max(0.0,
+                              box.maxWidth - floor - HollowSpacing.sm),
+                        ),
+                        child: _holdsChrome(MediaControlBar(children: [
+                          close,
+                          Flexible(
+                            child: MediaCounterLabel(
+                                index: _index, total: _items.length),
+                          ),
+                        ])),
+                      ),
+                      const SizedBox(width: HollowSpacing.sm),
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: LayoutBuilder(
+                            builder: (context, box) =>
+                                _holdsChrome(_phoneToolbar(box.maxWidth)),
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                })
+              : Row(
+                  children: [
+                    _holdsChrome(MediaControlBar(children: [
+                      close,
+                      MediaCounterLabel(index: _index, total: _items.length),
+                    ])),
+                    const Spacer(),
+                    if (_current.kind != MediaKind.video) ...[
+                      _holdsChrome(MediaControlBar(children: [
+                        MediaZoomReadout(
+                          transform: _transform,
+                          actualScale: _actualScale,
+                        ),
+                      ])),
+                      const SizedBox(width: HollowSpacing.sm),
+                    ],
+                    _holdsChrome(MediaControlBar(children: [
+                      for (final spec in specs) _barButton(spec),
+                    ])),
+                  ],
                 ),
-                MediaCounterLabel(index: _index, total: _items.length),
-              ]),
-              const Spacer(),
-              if (!mobile && _current.kind != MediaKind.video) ...[
-                MediaControlBar(children: [
-                  MediaZoomReadout(
-                    transform: _transform,
-                    actualScale: _actualScale,
-                  ),
-                ]),
-                const SizedBox(width: HollowSpacing.sm),
-              ],
-              if (mobile)
-                MediaControlBar(children: [
-                  MediaControlButton(
-                    spec: MediaControlSpec(
-                      icon: LucideIcons.info,
-                      label: 'Details',
-                      active: _infoOpen,
-                      onTap: _toggleInfo,
-                    ),
-                  ),
-                  MediaRotateButton(
-                    landscape: forcedLandscape,
-                    onTap: toggleForcedLandscape,
-                  ),
-                ])
-              else
-                MediaControlBar(children: [
-                  for (final spec in specs)
-                    Padding(
-                      key: spec.label == 'React' ? _reactAnchor : null,
-                      padding: const EdgeInsets.symmetric(horizontal: HollowSpacing.xxs),
-                      child: MediaControlButton(spec: spec),
-                    ),
-                ]),
-            ],
-          ),
         ),
       ),
     );
   }
 
+  Widget _barButton(MediaControlSpec spec, {bool touch = false}) => Padding(
+        key: spec.label == 'React' ? _reactAnchor : null,
+        padding: const EdgeInsets.symmetric(horizontal: HollowSpacing.xxs),
+        child: MediaControlButton(spec: spec, touch: touch),
+      );
+
+  /// A phone's one toolbar, [width] wide at most: the item's actions, More
+  /// for what did not fit or is rarely needed, and the landscape toggle last.
+  /// One place on purpose: a second bar floated over the middle of the
+  /// picture, and over a landscape video.
+  Widget _phoneToolbar(double width) {
+    final specs = _actionSpecs(includeNavigation: false);
+    var inline = specs.where((s) => !s.secondary).toList();
+    var tucked = specs.where((s) => s.secondary).toList();
+    final slots =
+        ((width - kMediaControlBarChrome) / kMediaTouchControlSlot).floor();
+    // The landscape toggle always shows, and More whenever anything waits.
+    if (inline.length > slots - 1 - (tucked.isEmpty ? 0 : 1)) {
+      final keep = (slots - 2).clamp(0, inline.length);
+      tucked = [...inline.sublist(keep), ...tucked];
+      inline = inline.sublist(0, keep);
+    }
+    return MediaControlBar(children: [
+      for (final spec in inline) _barButton(spec, touch: true),
+      if (tucked.isNotEmpty)
+        _barButton(
+          MediaControlSpec(
+            icon: LucideIcons.ellipsis,
+            label: 'More actions',
+            // An action behind More that is still running shows here.
+            busy: tucked.any((s) => s.busy),
+            onTap: () => _openPhoneMore(tucked),
+          ),
+          touch: true,
+        ),
+      // The label carries the state, as on the full-screen share's button.
+      _barButton(
+        MediaControlSpec(
+          icon: LucideIcons.rotateCw,
+          label: forcedLandscape ? 'Back to portrait' : 'Rotate to landscape',
+          onTap: toggleForcedLandscape,
+        ),
+        touch: true,
+      ),
+    ]);
+  }
+
+  /// What a phone sheet's content keeps clear of on each side: the share of
+  /// the side inset the centred sheet still overlaps. A full SafeArea would
+  /// pad again a sheet the width cap already moved clear of the notch.
+  EdgeInsets _sheetClearance(BuildContext sheetContext) {
+    final width = MediaQuery.sizeOf(sheetContext).width;
+    final edge = (width - math.min(width, kMediaSheetMaxWidth)) / 2;
+    final side = math.max(
+        0.0, _sideInset(MediaQuery.paddingOf(sheetContext)) - edge);
+    return EdgeInsets.symmetric(horizontal: side);
+  }
+
+  /// The tallest a phone sheet may be: a tall sheet, ending below the top bar.
+  double _sheetHeightFactor() {
+    final height = MediaQuery.sizeOf(context).height;
+    final below = _topBarTop() + _phoneBarHeight + HollowSpacing.sm;
+    if (height <= below) return kSheetTallHeightFactor;
+    return math.min(kSheetTallHeightFactor, (height - below) / height);
+  }
+
+  void _openPhoneMore(List<MediaControlSpec> specs) {
+    _showControls();
+    Widget row(BuildContext sheetContext, MediaControlSpec spec) {
+      final hollow = HollowTheme.of(sheetContext);
+      final onTap = spec.onTap;
+      return HollowListRow(
+        touch: true,
+        title: spec.label,
+        leading: Icon(spec.icon, size: 20, color: hollow.textSecondary),
+        onTap: onTap == null || spec.busy
+            ? null
+            : () {
+                Navigator.pop(sheetContext);
+                onTap();
+              },
+      );
+    }
+
+    unawaited(showHollowSheet<void>(
+      context: context,
+      // Everything can spill here on a small phone, and a landscape phone is
+      // short: the rows scroll under the top bar's floor.
+      scrollControlled: true,
+      maxHeightFactor: _sheetHeightFactor(),
+      builder: (sheetContext) => Padding(
+        padding: _sheetClearance(sheetContext),
+        child: SafeArea(
+          top: false,
+          left: false,
+          right: false,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final spec in specs.where((s) => !s.danger))
+                  row(sheetContext, spec),
+                // The destructive action stands apart, last, as in the other
+                // phone action sheets.
+                if (specs.any((s) => s.danger)) ...[
+                  if (specs.any((s) => !s.danger)) const HollowDivider(),
+                  for (final spec in specs.where((s) => s.danger))
+                    row(sheetContext, spec),
+                ],
+                const SizedBox(height: HollowSpacing.sm),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ));
+  }
+
+  /// Details on a phone: the one sheet idiom, with its handle and pull.
+  Future<void> _openPhoneDetails() async {
+    if (_infoOpen) return;
+    final item = _current;
+    setState(() => _infoOpen = true);
+    await showHollowSheet<void>(
+      context: context,
+      scrollControlled: true,
+      maxHeightFactor: _sheetHeightFactor(),
+      builder: (sheetContext) => Padding(
+        padding: _sheetClearance(sheetContext),
+        child: MediaInfoPanel(
+          item: item,
+          isSidePanel: false,
+          bottomInset: MediaQuery.paddingOf(sheetContext).bottom,
+          onClose: () => Navigator.pop(sheetContext),
+          onJumpToMessage: widget.actions.onJumpTo == null ||
+                  item.messageId == null
+              ? null
+              : () {
+                  Navigator.pop(sheetContext);
+                  _jumpToMessage();
+                },
+        ),
+      ),
+    );
+    if (!mounted) return;
+    setState(() => _infoOpen = false);
+    _showControls();
+  }
+
   List<Widget> _buildChevrons(double fade) {
-    Widget side({required bool forward}) => Positioned(
-          left: forward ? null : HollowSpacing.md,
-          right: forward ? HollowSpacing.md : null,
+    Widget side({required bool forward}) {
+      final onTap = forward
+          ? (_index < _items.length - 1 ? () => _go(1) : null)
+          : (_index > 0 ? () => _go(-1) : null);
+      final chevron = MediaChevron(
+          forward: forward, onTap: onTap, touch: isMobileMediaPlatform);
+      final inset = _sideInset(MediaQuery.paddingOf(context));
+      return Positioned(
+          left: forward ? null : inset + HollowSpacing.md,
+          right: forward ? inset + HollowSpacing.md : null,
           top: 0,
           bottom: 0,
           child: Center(
@@ -1068,26 +1353,26 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
               duration: const Duration(milliseconds: 200),
               child: IgnorePointer(
                 ignoring: fade == 0,
-                child: MediaChevron(
-                  forward: forward,
-                  onTap: forward
-                      ? (_index < _items.length - 1 ? () => _go(1) : null)
-                      : (_index > 0 ? () => _go(-1) : null),
-                ),
+                // An end with nowhere to go is an empty slot, which holds
+                // nothing up.
+                child: onTap == null ? chevron : _holdsChrome(chevron),
               ),
             ),
           ),
         );
+    }
+
     return [side(forward: false), side(forward: true)];
   }
 
-  Widget _buildBottom(List<MediaControlSpec> specs, double fade) {
-    final mobile = isMobileMediaPlatform;
-    final video = _current.isVideo ? _video : null;
+  Widget _buildBottom(double fade) {
+    final video = _current.isVideo ? _currentVideo : null;
+    final safe = MediaQuery.paddingOf(context);
+    final side = _sideInset(safe);
     return Positioned(
-      left: 0,
-      right: 0,
-      bottom: 0,
+      left: side,
+      right: side,
+      bottom: safe.bottom,
       child: AnimatedOpacity(
         opacity: fade,
         duration: const Duration(milliseconds: 200),
@@ -1096,30 +1381,18 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (mobile)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: HollowSpacing.sm),
-                  child: MediaControlBar(children: [
-                    for (final spec in specs)
-                      Padding(
-                        key: spec.label == 'React' ? _reactAnchor : null,
-                        padding: const EdgeInsets.symmetric(horizontal: HollowSpacing.xxs),
-                        child: MediaControlButton(spec: spec),
-                      ),
-                  ]),
-                ),
               if (video != null)
-                MediaVideoControls(
+                _holdsChrome(MediaVideoControls(
                   controller: video,
                   isFullscreen: ref.watch(fullscreenProvider),
                   onFullscreen: _videoFullscreenAction(),
-                ),
+                )),
               if (_walkable)
-                MediaStrip(
+                _holdsChrome(MediaStrip(
                   items: _items,
                   index: _index,
                   onSelect: (i) => _go(i - _index),
-                ),
+                )),
             ],
           ),
         ),
@@ -1127,21 +1400,15 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     );
   }
 
-  Widget _buildInfo() {
-    final panel = MediaInfoPanel(
-      item: _current,
-      onClose: _toggleInfo,
-      onJumpToMessage: widget.actions.onJumpTo == null ||
-              _current.messageId == null
-          ? null
-          : _jumpToMessage,
-      isSidePanel: !isMobileMediaPlatform,
-    );
-    if (isMobileMediaPlatform) {
-      return Positioned(left: 0, right: 0, bottom: 0, child: panel);
-    }
-    return panel;
-  }
+  /// The desktop side panel; a phone opens [_openPhoneDetails] instead.
+  Widget _buildInfo() => MediaInfoPanel(
+        item: _current,
+        onClose: _toggleInfo,
+        onJumpToMessage: widget.actions.onJumpTo == null ||
+                _current.messageId == null
+            ? null
+            : _jumpToMessage,
+      );
 
   // --- swipe down to dismiss (mobile) -------------------------------------
 
@@ -1172,4 +1439,87 @@ class _MediaViewerViewState extends ConsumerState<MediaViewerView>
     _dragPointer = null;
     if (_dragDy != 0 && mounted) setState(() => _dragDy = 0);
   }
+}
+
+/// One control group's use, reported to the viewer.
+///
+/// A press holds the controls up until its pointer lifts, wherever the pointer
+/// has wandered by then (a Listener still gets the up). A resting mouse holds
+/// them on a desktop only: Android drops hover exits (a lifted S Pen, a DeX
+/// mouse), so there hover is use, never a hold. Keyboard focus arriving is use.
+/// A group removed while held never gets its exit from Flutter, so it releases
+/// its own hold, or the count would keep the controls up for good.
+class _ChromeHold extends StatefulWidget {
+  final bool hoverHolds;
+  final ValueChanged<bool> onHold;
+  final VoidCallback onUse;
+  final Widget child;
+
+  const _ChromeHold({
+    required this.hoverHolds,
+    required this.onHold,
+    required this.onUse,
+    required this.child,
+  });
+
+  @override
+  State<_ChromeHold> createState() => _ChromeHoldState();
+}
+
+class _ChromeHoldState extends State<_ChromeHold> {
+  bool _hovered = false;
+  final Set<int> _pressed = {};
+  bool _held = false;
+
+  void _update() {
+    final held = _hovered || _pressed.isNotEmpty;
+    if (held == _held) return;
+    _held = held;
+    widget.onHold(held);
+  }
+
+  void _hover(bool inside) {
+    if (!widget.hoverHolds) {
+      if (inside) widget.onUse();
+      return;
+    }
+    _hovered = inside;
+    _update();
+  }
+
+  void _release(int pointer) {
+    _pressed.remove(pointer);
+    _update();
+  }
+
+  @override
+  void dispose() {
+    if (_held) {
+      _held = false;
+      widget.onHold(false);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onFocusChange: (focused) {
+          if (focused) widget.onUse();
+        },
+        child: MouseRegion(
+          onEnter: (_) => _hover(true),
+          onExit: (_) => _hover(false),
+          child: Listener(
+            onPointerDown: (e) {
+              _pressed.add(e.pointer);
+              _update();
+            },
+            onPointerUp: (e) => _release(e.pointer),
+            onPointerCancel: (e) => _release(e.pointer),
+            child: widget.child,
+          ),
+        ),
+      );
 }

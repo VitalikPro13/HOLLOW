@@ -803,6 +803,8 @@ async fn run_event_loop(
     let _store_pool = crate::storage::store_pool::enable(&db_path, &db_passphrase);
     // Refusals counted by an earlier node in this process were judged against its store.
     social::forget_waiting_for_room();
+    // A restart may dial another relay: its floor is unknown until its login says it.
+    super::blob_send::note_relay_floor(&device_peer_id, None);
     // Storage-node partials nobody resumes go at boot and daily (S6). Harness nodes share a
     // process and a files/ folder, so tests run the sweep themselves.
     #[cfg(not(test))]
@@ -943,6 +945,10 @@ async fn run_event_loop(
             hollow_log!("[HOLLOW-ATREST] key ring unavailable: {e}");
         }
         crate::node::at_rest::wipe_temp_dir();
+        // Harness nodes share the machine's temp folder with other test runs.
+        if !cfg!(test) {
+            crate::archive::loader::sweep_legacy_unpacks_in(&std::env::temp_dir());
+        }
         // Directories the app fills with content, plus the one loose content file
         // at the data root. The root itself is NEVER swept: identity.key, the
         // database, the logs and profiles.json live there.
@@ -1442,6 +1448,7 @@ async fn run_event_loop(
     node_offer_timer.tick().await;
     // Offers the push fetch kept while the app was closed are answered now (B9, F1).
     super::node_offer_wire::answer_after_fetch(&cmd_tx, &db_path, &db_passphrase);
+    super::node_offer_wire::announce_owed_health(&event_tx);
 
     let mut rebootstrap_timer = tokio::time::interval(Duration::from_secs(30));
     rebootstrap_timer.tick().await; // consume immediate first tick
@@ -1458,6 +1465,9 @@ async fn run_event_loop(
     let mut rebalance_debounce = tokio::time::interval(Duration::from_secs(10));
     rebalance_debounce.tick().await; // consume immediate first tick
     let mut rebalance_pending: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Shards this run already sent to a new holder (content id, index, its master), so a
+    // rebalance on every presence change does not send them again.
+    let mut shards_migrated: std::collections::HashSet<(String, u16, String)> = std::collections::HashSet::new();
 
     // Stream transfer progress poll timer (500ms) — emits FileProgress events
     // to Dart based on bytes received by the FileStreamCodec.
@@ -2966,7 +2976,8 @@ async fn run_event_loop(
                     | NodeCommand::NodeOfferResend { .. }
                     | NodeCommand::NodeConnect { .. }
                     | NodeCommand::NodeTest { .. }
-                    | NodeCommand::NodeHealth(..)) => {
+                    | NodeCommand::NodeHealth(..)
+                    | NodeCommand::NodeHealthMissed { .. }) => {
                         super::node_offer_wire::command_step(
                             cmd, &mut olm, &crypto_store, &event_tx, &ws_cmd_tx, &cmd_tx, &ws_room_peers,
                             &mut pending_messages, &mut key_request_in_flight, &local_peer_str, &device_keypair,
@@ -3114,6 +3125,12 @@ async fn run_event_loop(
 
                     // -- Vault shard distribution --
                     NodeCommand::VaultDownloadFile { server_id, content_id } => {
+                        // A video poster we hold whose manifest never came goes by the one it
+                        // was handed, or asks for it.
+                        vault_ops::poster_pressed(
+                            &mut vault_shard_asks, &mut channel_asks, &ws_cmd_tx, &ws_room_peers, &server_states,
+                            &local_peer_str, &content_id, &db_path, &db_passphrase,
+                        );
                         vault_ops::handle_vault_download_file(
                             &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
                             &mut olm, &crypto_store, &mut mls,
@@ -3237,6 +3254,15 @@ async fn run_event_loop(
                         );
                     }
 
+                    NodeCommand::VaultCardPressed { file_id, reply } => {
+                        Box::pin(vault_ops::handle_card_pressed(
+                            &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks, &mut channel_asks,
+                            &mut olm, &crypto_store, &mut mls,
+                            &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair, &device_peer_id, &local_peer_str,
+                            file_id, reply, &db_path, &db_passphrase,
+                        )).await;
+                    }
+
                     NodeCommand::RequestFile { file_id, peer_id: peer_id_str, chunks }
                     | NodeCommand::RequestFileTapped { file_id, peer_id: peer_id_str, chunks } => {
                         // Bytes the media budget took come back only on a tap: a sweep's pull
@@ -3338,14 +3364,19 @@ async fn run_event_loop(
                                 file_id,
                                 error: "auto_download_off".to_string(),
                             }).await;
-                        } else if let Some(repull) = file_handler::handle_webrtc_transfer_complete(
-                            transfer_id, temp_path, sender_peer_id, kind, shard_index, &device_peer_id,
-                            &mut pending_file_streams, &mut pending_shard_streams,
-                            &mut pending_vault_downloads, &mut early_file_streams,
-                            &bundle_keypair, &event_tx,
-                            &ws_cmd_tx, &ws_room_peers,
-                            &db_path, &db_passphrase,
-                        ).await {
+                        } else if let Some(repull) = {
+                            let repull = file_handler::handle_webrtc_transfer_complete(
+                                transfer_id, temp_path, sender_peer_id, kind, shard_index, &device_peer_id,
+                                &mut pending_file_streams, &mut pending_shard_streams,
+                                &mut pending_vault_downloads, &mut early_file_streams,
+                                &bundle_keypair, &event_tx,
+                                &ws_cmd_tx, &ws_room_peers,
+                                &db_path, &db_passphrase,
+                            ).await;
+                            // A landed or refused stream no longer holds its shard.
+                            vault_ops::settle_streams(&mut vault_shard_asks, &pending_shard_streams);
+                            repull
+                        } {
                             Box::pin(vault_ops::handle_vault_repull(
                                 &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
                                 &mut olm, &crypto_store, &mut mls,
@@ -3955,6 +3986,7 @@ async fn run_event_loop(
                         snap.denied_rooms = denials.rooms();
                         snap.unsent_marks = server_states.keys().filter(|s| crdt_resync.unsent.marked(s)).cloned().collect();
                         snap.channel_catch_ups = channel_asks.catch_ups();
+                        snap.catch_ups_collecting = sync_coordinator.pending.iter().filter(|(_, p)| !p.dispatched && !p.available_peers.is_empty() && !p.channels.is_empty()).map(|(sid, _)| sid.clone()).collect();
                         if let Ok(store) = crate::storage::MessageStore::lease(&db_path, &db_passphrase) {
                             snap.device_links = store.get_all_device_links().unwrap_or_default();
                         }
@@ -4209,6 +4241,7 @@ async fn run_event_loop(
                         turn_book.on_session();
                         super::roster_reach::on_session_down(&device_peer_id, true);
                         super::roster_book::on_session_lost(&device_peer_id);
+                        super::blob_send::note_relay_floor(&device_peer_id, None);
                         pending_nickname_resolve = None;
                         nick_hold.on_disconnected();
                         let _ = event_tx.send(NetworkEvent::RelayDisconnected).await;
@@ -4316,6 +4349,7 @@ async fn run_event_loop(
                         // A friend that never answered our storage node offer gets it again (B4),
                         // at most daily per friend; outside `is_new` on purpose.
                         super::node_offer_wire::friend_device_joined(&cmd_tx, &local_peer_str, &peer_id, &room);
+                        super::node_offer_wire::health_for_arrivals(&cmd_tx, &local_peer_str, &device_peer_id, std::iter::once(&peer_id), &room);
                         carry_unseen_ops(&mut crdt_resync, &server_states, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &room);
                         hand_unsent_ops(
                             &mut crdt_resync.unsent, &server_states, &denials, &mut frame_budget, &ws_cmd_tx, &ws_room_peers,
@@ -4390,6 +4424,7 @@ async fn run_event_loop(
                                                 room_code: room.clone(),
                                                 target_peer: peer_id.clone(),
                                                 data: bytes,
+                                                quiet: false,
                                             });
                                         }
                                     }
@@ -4943,6 +4978,7 @@ async fn run_event_loop(
                             }
                         }
                         ws_room_peers.insert(room.clone(), room_set);
+                        super::node_offer_wire::health_for_arrivals(&cmd_tx, &local_peer_str, &device_peer_id, arrived.iter(), &room);
                         // Our voice seats, against this fresh list only: the whole room after our
                         // own resume (it dropped our seat), and each device new to the list (it is
                         // behind on us, a fresh session of ours included). A hidden session keeps
@@ -5460,20 +5496,25 @@ async fn run_event_loop(
                                     file_id,
                                     error: "auto_download_off".to_string(),
                                 }).await;
-                            } else if let Some(repull) = file_handler::handle_completed_stream(
-                                completed,
-                                &from,
-                                &device_peer_id,
-                                &mut pending_file_streams,
-                                &mut pending_shard_streams,
-                                &mut pending_vault_downloads,
-                                &mut early_file_streams,
-                                &mut pending_link_snapshots,
-                                &bundle_keypair,
-                                &event_tx,
-                                &ws_cmd_tx, &ws_room_peers,
-                                &db_path, &db_passphrase,
-                            ).await {
+                            } else if let Some(repull) = {
+                                let repull = file_handler::handle_completed_stream(
+                                    completed,
+                                    &from,
+                                    &device_peer_id,
+                                    &mut pending_file_streams,
+                                    &mut pending_shard_streams,
+                                    &mut pending_vault_downloads,
+                                    &mut early_file_streams,
+                                    &mut pending_link_snapshots,
+                                    &bundle_keypair,
+                                    &event_tx,
+                                    &ws_cmd_tx, &ws_room_peers,
+                                    &db_path, &db_passphrase,
+                                ).await;
+                                // A landed or refused stream no longer holds its shard.
+                                vault_ops::settle_streams(&mut vault_shard_asks, &pending_shard_streams);
+                                repull
+                            } {
                                 Box::pin(vault_ops::handle_vault_repull(
                                     &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
                                     &mut olm, &crypto_store, &mut mls,
@@ -5502,6 +5543,9 @@ async fn run_event_loop(
                     }
                     WsEvent::TopicCatchupDone { room, channel } => {
                         join_hold.ring_ended(&room, &channel);
+                    }
+                    WsEvent::RelayFloor { floor } => {
+                        super::blob_send::note_relay_floor(&device_peer_id, super::blob_send::told_floor(floor));
                     }
                     WsEvent::RelayRosterCheck { answers } => {
                         super::roster_check::set_relay(answers, &local_peer_str);
@@ -5989,6 +6033,7 @@ async fn run_event_loop(
                                                                     room_code: pool.room_code(),
                                                                     target_peer: from.clone(),
                                                                     data: bytes,
+                                                                    quiet: false,
                                                                 });
                                                             }
                                                         }
@@ -6388,6 +6433,7 @@ async fn run_event_loop(
                         .collect(),
                 );
                 let due_ops = lock_keeper.tick(&server_states, keys, &ws_room_peers, &ws_cmd_tx, &leaves);
+                lock_keeper.read_in_question(&server_states, crdt_resync.settled.asking(), &local_peer_str, &ws_cmd_tx);
                 for (server_id, payload) in due_ops {
                     sync_handler::author_join_lock_op(
                         &mut server_states, &mut mls, &ws_cmd_tx, &ws_room_peers, &mut gossip_overlays,
@@ -6567,12 +6613,23 @@ async fn run_event_loop(
                         let (server_id, channel_id) = crate::crypto::split_group_key(&group_key);
                         let Some(state) = server_states.get(&server_id) else { continue };
                         let re_added: Vec<String> = queued_adds.iter().map(|(p, _)| p.clone()).collect();
-                        if !super::conference::is_conference_sid(&server_id)
-                            && !crate::node::crypto_handler::we_commit_for_our_identity(
+                        let lower = (!super::conference::is_conference_sid(&server_id))
+                            .then(|| crate::node::crypto_handler::lower_committing_sibling(
                                 mls_mgr, &group_key, &local_peer_str, &device_peer_id, &ws_room_peers, &re_added,
-                            )
-                        {
+                            ))
+                            .flatten();
+                        if let Some(lower) = lower {
                             hollow_log!("[HOLLOW-MLS] Leaving {group_key}'s commit to a lower device of ours");
+                            // The adds we took (and may have answered "commit" to) go to it: the
+                            // KeyPackage may have reached it before it held the group, and the
+                            // joiner waits on the answer it already has.
+                            for (peer_id, kp_bytes) in &queued_adds {
+                                let key_package = base64::engine::general_purpose::STANDARD.encode(kp_bytes);
+                                let msg = HavenMessage::MlsKeyPackageForward { server_id: server_id.clone(), key_package, channel_id: channel_id.clone() };
+                                if crate::node::crypto_handler::carry_key_package(&ws_cmd_tx, &ws_room_peers, &lower, &msg) {
+                                    hollow_log!("[HOLLOW-MLS] Handed {peer_id}'s KeyPackage for {group_key} to {lower}, which commits for us");
+                                }
+                            }
                             continue;
                         }
                         let rules = super::mls_authority::GroupRules::Server {
@@ -7003,6 +7060,8 @@ async fn run_event_loop(
             // and are ready to dispatch channel sync probes across peers.
             _ = sync_dispatch_timer.tick() => {
                 arm_started = Some(("timer", "sync_dispatch", std::time::Instant::now()));
+                // DM history below a tail, top-down (0.15.1).
+                Box::pin(super::dm_history::tick(&event_tx, &ws_cmd_tx, &ws_room_peers, &local_peer_str, &device_peer_id, &db_path, &db_passphrase)).await;
                 let now = std::time::Instant::now();
                 // HOL-SEC-286: notices, asks, answers and kept leaves.
                 let settled_tick = {
@@ -7232,6 +7291,29 @@ async fn run_event_loop(
             // -- Stream transfer progress poll (every 500ms) --
             _ = stream_progress_timer.tick() => {
                 arm_started = Some(("timer", "stream_progress", std::time::Instant::now()));
+                // A press whose card an ask's answer handed a manifest pulls by it now.
+                for (file_id, reply) in vault_ops::due_presses(&mut vault_shard_asks, &db_path, &db_passphrase) {
+                    Box::pin(vault_ops::handle_card_pressed(
+                        &mut server_states, &mut pending_vault_downloads, &mut vault_shard_asks, &mut channel_asks,
+                        &mut olm, &crypto_store, &mut mls,
+                        &event_tx, &ws_cmd_tx, &ws_room_peers, &bundle_keypair, &device_peer_id, &local_peer_str,
+                        file_id, Some(reply), &db_path, &db_passphrase,
+                    )).await;
+                }
+                // A vault holder that stays silent or lacks its shard costs one short wait.
+                if !pending_vault_downloads.is_empty() {
+                    vault_ops::settle_streams(&mut vault_shard_asks, &pending_shard_streams);
+                    for (server_id, content_id) in vault_ops::quiet_pulls(&mut vault_shard_asks, &pending_vault_downloads) {
+                        Box::pin(vault_ops::walk_on_pending_download(
+                            &server_states, &mut pending_vault_downloads, &mut vault_shard_asks,
+                            &mut olm, &crypto_store,
+                            &event_tx, &ws_cmd_tx, &ws_room_peers,
+                            &device_peer_id,
+                            server_id, content_id,
+                            &db_path, &db_passphrase,
+                        )).await;
+                    }
+                }
                 // Snapshot progress under lock, then emit events outside lock.
                 let snapshot: Vec<(String, Option<String>, u64, u64)> = {
                     let Ok(map) = super::ws_stream_transfer::stream_progress().lock() else { continue };
@@ -7323,6 +7405,9 @@ async fn run_event_loop(
                             }
                         }
                     }
+
+                    // 2b'. Handed manifests go with their card, server and retention.
+                    vault_ops::sweep_heard_manifests(&cs, &server_states, now_ts);
 
                     // 2c. Message retention (absent = PERMANENT) and this device's history
                     // window, off the event loop: never a row held at first sight on 0.15.
@@ -7529,24 +7614,36 @@ async fn run_event_loop(
                                     &manifest.content_id, old_placements, &new_placements,
                                 );
                                 for migration in &migrations {
-                                    if !online_peers.contains(&migration.from_peer) { continue; }
-                                    // Migrate shards we hold locally to new targets.
-                                    if migration.from_peer == local_peer_str {
-                                        if let Ok(shard_data) = cs.read_shard_unchecked(server_id, &migration.shard_key) {
-                                            let data_b64 = base64::engine::general_purpose::STANDARD.encode(&shard_data);
-                                            let envelope = MessageEnvelope::ShardMigrate {
-                                                sid: server_id.clone(),
-                                                cid: manifest.content_id.clone(),
-                                                si: migration.shard_index,
-                                                sk: migration.shard_key.clone(),
-                                                data: data_b64,
-                                                target: None,
-                                            };
-                                            let env_json = serde_json::to_string(&envelope).unwrap_or_default();
-                                            send_encrypted_message(&mut olm, &crypto_store, &migration.to_peer, &env_json, &event_tx, &ws_cmd_tx, &ws_room_peers).await;
-                                            total_requested += 1;
-                                            hollow_log!("[HOLLOW-VAULT] Migrating shard {} of {} from local → {}", migration.shard_index, manifest.content_id, migration.to_peer);
+                                    // Only shards we hold move from here. Placements name a MASTER:
+                                    // ours is never in `online_peers`, and the shard goes to ONE
+                                    // online device of the new holder.
+                                    if migration.from_peer != local_peer_str { continue; }
+                                    let sent = (manifest.content_id.clone(), migration.shard_index, migration.to_peer.clone());
+                                    if shards_migrated.contains(&sent) { continue; }
+                                    let Some(dev) = crate::node::crypto_handler::preferred_online_device(&ws_room_peers, &migration.to_peer) else { continue };
+                                    if let Some(reason) = vault_ops::shard_serve_refused(&server_states, &cs, &dev, server_id, &manifest.content_id) {
+                                        hollow_log!("[HOLLOW-VAULT] Shard {} of {} not migrated to {dev}: {reason}", migration.shard_index, manifest.content_id);
+                                        continue;
+                                    }
+                                    if let Ok(shard_data) = cs.read_shard_unchecked(server_id, &migration.shard_key) {
+                                        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&shard_data);
+                                        let envelope = MessageEnvelope::ShardMigrate {
+                                            sid: server_id.clone(),
+                                            cid: manifest.content_id.clone(),
+                                            si: migration.shard_index,
+                                            sk: migration.shard_key.clone(),
+                                            data: data_b64,
+                                            target: None,
+                                        };
+                                        let env_json = serde_json::to_string(&envelope).unwrap_or_default();
+                                        if send_encrypted_message(&mut olm, &crypto_store, &dev, &env_json, &event_tx, &ws_cmd_tx, &ws_room_peers).await {
+                                            if shards_migrated.len() >= 4096 {
+                                                shards_migrated.clear();
+                                            }
+                                            shards_migrated.insert(sent);
                                         }
+                                        total_requested += 1;
+                                        hollow_log!("[HOLLOW-VAULT] Migrating shard {} of {} from local → {} (device {dev})", migration.shard_index, manifest.content_id, migration.to_peer);
                                     }
                                 }
                             }
@@ -11287,6 +11384,13 @@ async fn handle_incoming_request_inner(
                                 peer_str, master_peer_str,
                                 ws_cmd_tx, ws_room_peers, db_path, db_passphrase,
                             )).await;
+                            // What waited for a confirmed session (a return drains only then)
+                            // goes now, not at the peer's next return.
+                            resend_on_new_session(
+                                olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers, pending_messages, frame_budget,
+                                master_peer_str, peer_str,
+                            )
+                            .await;
                         }
                         opened.plaintext
                     }
@@ -11410,6 +11514,10 @@ async fn handle_incoming_request_inner(
                     ) else {
                         return;
                     };
+                    drop(store);
+                    vault_ops::hear_handed_manifests_off_loop(
+                        server_states.get(&sid), &sid, &cid, local_peer_str, peer_str, landed.handed, db_path, db_passphrase,
+                    ).await;
                     // After the commit: Dart re-reads the rows these name.
                     for ev in landed.events {
                         let _ = event_tx.send(ev).await;
@@ -11621,17 +11729,17 @@ async fn handle_incoming_request_inner(
                         })
                         .await;
                 }
-                Ok(MessageEnvelope::DmSyncBatch { messages, has_more, changes_seen, gap_seen, ask }) => {
+                Ok(MessageEnvelope::DmSyncBatch { messages, has_more, changes_seen, gap_seen, ask, newest_first, held_from, total }) => {
                     Box::pin(super::dm_sync::receive_friend_batch(
                         event_tx, ws_cmd_tx, channel_sync_sent, db_path, db_passphrase, peer_str, local_peer_str,
-                        messages, has_more, (gap_seen, changes_seen), ask,
+                        messages, has_more, (gap_seen, changes_seen), ask, super::dm_sync::PageMeta { newest_first, held_from, total },
                     ))
                     .await;
                 }
-                Ok(MessageEnvelope::DmSiblingSyncBatch { convo, messages, has_more, changes_seen, gap_seen, ask }) => {
+                Ok(MessageEnvelope::DmSiblingSyncBatch { convo, messages, has_more, changes_seen, gap_seen, ask, newest_first, held_from, total }) => {
                     Box::pin(super::dm_sync::receive_sibling_batch(
                         event_tx, ws_cmd_tx, channel_sync_sent, db_path, db_passphrase, peer_str, local_peer_str,
-                        convo, messages, has_more, (gap_seen, changes_seen), ask,
+                        convo, messages, has_more, (gap_seen, changes_seen), ask, super::dm_sync::PageMeta { newest_first, held_from, total },
                     ))
                     .await;
                 }
@@ -12224,7 +12332,7 @@ async fn handle_incoming_request_inner(
                     };
                     let incoming = (shard_bytes.len() as u64).max(1);
                     let refusal = vault_ops::shard_write_refused(
-                        server_states, &content_store, peer_str, &sid, &cid, si, local_peer_str, incoming,
+                        server_states, &content_store, peer_str, &sid, &cid, si, local_peer_str, incoming, false,
                     );
                     let result = match refusal {
                         Some("that shard is already held") => Ok(()),
@@ -12371,6 +12479,7 @@ async fn handle_incoming_request_inner(
                         return;
                     }
                     if !found {
+                        vault_ops::holder_lacks_shard(vault_shard_asks, &cid, peer_str);
                         let _ = event_tx.send(NetworkEvent::ShardRequestFailed {
                             server_id: sid, content_id: cid, shard_index: si,
                             error: "Shard not found on peer".into(),
@@ -12381,8 +12490,11 @@ async fn handle_incoming_request_inner(
                     let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
                     let Ok(shard_bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else { return };
                     let incoming = (shard_bytes.len() as u64).max(1);
+                    // The copy held there may be one an unproven pin contradicts: the
+                    // answer we asked for then waits beside it for a rebuild to decide.
+                    let staged = vault_ops::slot_contested(&cs, &cid, si);
                     if let Some(reason) = vault_ops::shard_write_refused(
-                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, incoming,
+                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, incoming, staged,
                     ) {
                         hollow_log!("[HOLLOW-VAULT] Shard response {si} of {cid} from {peer_str} not taken: {reason}");
                         return;
@@ -12401,13 +12513,18 @@ async fn handle_incoming_request_inner(
                             asked: true,
                             recovery: false,
                         });
+                        vault_ops::note_shard_streaming(vault_shard_asks, &cid, si, peer_str);
                         hollow_log!("[HOLLOW-VAULT] Registered pending shard stream for response: {key}");
                     } else if let Some(reason) = vault_ops::shard_bytes_refused(&cs, &cid, si, &shard_bytes, false) {
                         hollow_log!("[HOLLOW-SECURITY] REJECTED shard answer {si} of {cid} from {peer_str}: {reason}");
                         vault_ops::refute_holder(vault_shard_asks, &cid, peer_str);
                     } else {
                         let tier = crate::vault::content_store::StorageTier::Standard;
-                        let _ = cs.store_shard(&sid, &cid, si, 0, 0, 0, tier, &shard_bytes);
+                        let _ = if staged {
+                            cs.stage_shard(&cid, si, &shard_bytes)
+                        } else {
+                            cs.store_shard(&sid, &cid, si, 0, 0, 0, tier, &shard_bytes).map(|_| ())
+                        };
                         let _ = event_tx.send(NetworkEvent::ShardReceived {
                             server_id: sid, content_id: cid, shard_index: si,
                             from_peer: peer_str.to_string(),
@@ -12418,7 +12535,7 @@ async fn handle_incoming_request_inner(
                 Ok(MessageEnvelope::VaultManifestBroadcast { sid, cid, chid, manifest }) => {
                     hollow_log!("[HOLLOW-VAULT] VaultManifest received: cid={cid} in {sid}/{chid} from {peer_str}");
                     vault_ops::ingest_vault_manifest(
-                        server_states, peer_str, &sid, &chid, &manifest, db_path, db_passphrase,
+                        server_states, local_peer_str, peer_str, &sid, &chid, &manifest, db_path, db_passphrase,
                     );
                 }
 
@@ -12428,7 +12545,7 @@ async fn handle_incoming_request_inner(
                     let Ok(cs) = crate::vault::content_store::ContentStore::open(db_path, db_passphrase, &vault_dir) else { return };
                     let Ok(shard_bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else { return };
                     match vault_ops::shard_write_refused(
-                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, shard_bytes.len() as u64,
+                        server_states, &cs, peer_str, &sid, &cid, si, local_peer_str, shard_bytes.len() as u64, false,
                     )
                     .or_else(|| vault_ops::shard_bytes_refused(
                         &cs, &cid, si, &shard_bytes, vault_ops::pull_waiting(vault_shard_asks, &cid),
@@ -12558,11 +12675,11 @@ async fn handle_incoming_request_inner(
                         origin, &local_peer_str,
                     ).await;
                 }
-                Ok(MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, .. }) => {
+                Ok(MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused, .. }) => {
                     voice_handler::handle_envelope_voice_channel_screen_watch(
                         voice_channel_participants, event_tx,
                         peer_str.to_string(), sid, cid, want,
-                        viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed,
+                        viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused,
                     ).await;
                 }
                 Ok(MessageEnvelope::VoiceChannelScreenAssign { sid, cid, origin, forwarder, feed_target, .. }) => {
@@ -13116,7 +13233,14 @@ async fn handle_incoming_request_inner(
                 // the ring applies exactly what a member who was online received.
                 let mut admitted_op_json: Option<String> = None;
 
-                if !already_member {
+                // HOL-SEC-234's hold, a newcomer's side: the owner's restoring device seats a
+                // newcomer a kept member admitted on its own ask (`owner_reseats`).
+                let owner_seats = already_member
+                    && !is_sibling
+                    && crdt_resync.witness.is_restoring(&server_id)
+                    && super::join_verdict::owner_reseats(state, &member_master, ask.as_ref(), old_link, local_peer_str);
+
+                if !already_member || owner_seats { 'admit: {
                     // Add the new member via CRDT op, keyed by the MASTER identity.
                     // The short display label is derived from the master id.
                     let display_name = super::join_verdict::admission_name(&member_master);
@@ -13149,6 +13273,9 @@ async fn handle_incoming_request_inner(
                         ask,
                     }) else {
                         state.hlc = clock_before;
+                        if owner_seats {
+                            break 'admit;
+                        }
                         hollow_log!("[HOLLOW-CRDT] Not admitting {member_master} to {server_id}: the admission rules refuse it here");
                         return;
                     };
@@ -13199,6 +13326,10 @@ async fn handle_incoming_request_inner(
                         );
                     }
 
+                    if owner_seats {
+                        hollow_log!("[HOLLOW-CRDT] Seated {member_master} in {server_id} on its own ask: a newcomer places no member until our restore settles");
+                        break 'admit;
+                    }
                     let _ = event_tx.send(NetworkEvent::MemberJoined {
                         server_id: server_id.clone(),
                         peer_id: member_master.clone(),
@@ -13215,7 +13346,7 @@ async fn handle_incoming_request_inner(
                             },
                         }).await;
                     }
-                }
+                } }
 
                 // RUNG 2: a PARKED request carries the joiner's KeyPackage, so the
                 // leaf goes in the same batch as the membership and the joiner comes
@@ -13516,8 +13647,10 @@ async fn handle_incoming_request_inner(
             {
                 // Per-sender sync when watermarks were sent, legacy single-timestamp
                 // fallback otherwise — shared with the MLS/Olm responders.
+                let hand_manifests = vault_ops::hands_manifests_in(server_states.get(&server_id), &channel_id);
                 if let Some((envelope, count)) = Box::pin(super::sync_handler::build_channel_sync_batch_off_loop(
                     db_path, db_passphrase, server_id.clone(), channel_id.clone(), since_timestamp, sender_timestamps, gap, partial_ok, until, shape,
+                    hand_manifests,
                 )).await {
                     hollow_log!("[HOLLOW-SYNC] Sending {count} sync messages for {channel_id}");
                     // Over Olm, never MLS: a peer that asked before its Welcome cannot
@@ -13537,14 +13670,22 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask } => {
+        HavenMessage::DmSyncRequest { since_timestamp, both_directions, gap, changes, changes_after, gap_after, ask, newest_first, limit, until, until_mid } => {
+            #[cfg(test)]
+            let (newest_first, limit, until) = if super::dm_history::acts_old(device_peer_id) { (false, None, None) } else { (newest_first, limit, until) };
             hollow_log!("[HOLLOW-SYNC] DmSyncRequest from {peer_str} since {since_timestamp} (both_directions={both_directions}, gap={}, changes={})", gap.is_some(), changes.is_some());
             let ask_key = (since_timestamp, both_directions, gap.clone());
             let req = super::dm_sync::FriendAsk {
                 since: since_timestamp, both: both_directions, gap,
                 changes: changes.map(|c| *c), changes_after: changes_after.map(|c| *c), gap_after: gap_after.map(|c| *c), ask,
+                newest_first, limit, until: until.map(|ts| (ts, until_mid.unwrap_or_default())),
             };
-            let answer = Box::pin(super::dm_sync::answer_friend_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            #[allow(unused_mut)]
+            let mut answer = Box::pin(super::dm_sync::answer_friend_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            #[cfg(test)]
+            if super::dm_history::acts_old(device_peer_id) {
+                answer.pages.iter_mut().for_each(super::dm_history::as_old_page);
+            }
             for page in &answer.pages {
                 send_dm_sync_reply(
                     olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
@@ -13572,11 +13713,18 @@ async fn handle_incoming_request_inner(
             }
         }
 
-        HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, changes_after, gap_after, ask } => {
+        HavenMessage::DmSiblingSyncRequest { per_convo_since, gaps, changes, changes_after, gap_after, ask, tails, limit, desc } => {
             // Multi-device: a sibling device asks for our FULL DM history across ALL
             // conversations, both directions. Honoured ONLY for our own other device.
-            let req = super::dm_sync::SiblingAsk { per_convo_since, gaps, changes, changes_after, gap_after, ask };
-            let pages = Box::pin(super::dm_sync::answer_sibling_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            #[cfg(test)]
+            let (tails, limit, desc) = if super::dm_history::acts_old(device_peer_id) { (false, None, HashMap::new()) } else { (tails, limit, desc) };
+            let req = super::dm_sync::SiblingAsk { per_convo_since, gaps, changes, changes_after, gap_after, ask, tails, limit, desc };
+            #[allow(unused_mut)]
+            let mut pages = Box::pin(super::dm_sync::answer_sibling_off_loop(db_path, db_passphrase, peer_str, local_peer_str, req)).await;
+            #[cfg(test)]
+            if super::dm_history::acts_old(device_peer_id) {
+                pages.iter_mut().for_each(super::dm_history::as_old_page);
+            }
             for page in &pages {
                 send_dm_sync_reply(
                     olm, crypto_store, event_tx, ws_cmd_tx, ws_room_peers,
@@ -13823,12 +13971,17 @@ async fn handle_incoming_request_inner(
                                     hollow_log!("[HOLLOW-SECURITY] REJECTED MLS ChannelMessage for unknown server {sid}");
                                     return;
                                 };
+                                let read = mid.clone();
                                 message_ops::handle_envelope_channel_message(
                                     event_tx, bundle_keypair, Some(state), slow_mode_clock, &local_peer,
                                     sender_master.clone(), sid, cid, text, ts,
                                     sig, pk, mid, reply_to, file_id, link_preview, order_us, album, dev, (blob_pin, msg_ext),
                                     db_path, db_passphrase,
                                 ).await;
+                                // Only a phone is woken for the relay's copy of it later.
+                                if cfg!(test) || super::call_book::own_device_kind() == "phone" {
+                                    super::fetch::note_post_read(db_path, db_passphrase, read.as_deref(), &ciphertext);
+                                }
                             }
                             MessageEnvelope::EditMessage { mid, text: new_text, ts, sig, pk, sid, cid, dev } => {
                                 let Some(state) = message_ops::mls_change_state(server_states, sid.as_deref(), "edit") else { return };
@@ -13985,7 +14138,7 @@ async fn handle_incoming_request_inner(
                             MessageEnvelope::ChannelHint { sid, cid, mid, has_everyone, mentioned_names, reply_to_sender } => {
                                 message_ops::deliver_channel_hint(
                                     event_tx, server_states, local_peer_str, &sender_peer_id,
-                                    sid, cid, mid, has_everyone, mentioned_names, reply_to_sender,
+                                    sid, cid, mid, has_everyone, mentioned_names, reply_to_sender, db_path, db_passphrase,
                                 ).await;
                             }
 
@@ -14064,7 +14217,7 @@ async fn handle_incoming_request_inner(
 
                             MessageEnvelope::VaultManifestBroadcast { sid, chid, manifest, .. } => {
                                 vault_ops::ingest_vault_manifest(
-                                    server_states, &sender_peer_id, &sid, &chid, &manifest,
+                                    server_states, local_peer_str, &sender_peer_id, &sid, &chid, &manifest,
                                     db_path, db_passphrase,
                                 );
                             }
@@ -14177,11 +14330,11 @@ async fn handle_incoming_request_inner(
                                     peer_str.to_string(), sid, cid, enabled, quality,
                                 ).await;
                             }
-                            MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, .. } => {
+                            MessageEnvelope::VoiceChannelScreenWatch { sid, cid, want, viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused, .. } => {
                                 voice_handler::handle_envelope_voice_channel_screen_watch(
                                     voice_channel_participants, event_tx,
                                     peer_str.to_string(), sid, cid, want,
-                                    viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed,
+                                    viewer_width, viewer_height, route, fwd_capable, relay_private, fwd_simulcast, fwd_feed, refused,
                                 ).await;
                             }
 
@@ -14941,6 +15094,7 @@ async fn handle_incoming_request_inner(
                         live_at_receipt: crypto_handler::ws_room_for_peer(
                             ws_room_peers, peer_str,
                         ).is_some(),
+                        sealed_ms: frame_ts_ms,
                     };
                     // Key by the roster's master, not the resolver: the roster is the
                     // authenticated statement of who this device speaks for.
@@ -14966,49 +15120,69 @@ async fn handle_incoming_request_inner(
             // AFTER the carried-bundle store, since a half-formed friendship may want
             // its bundle refreshed, and BEFORE `is_mutual`, which must still fire.
             {
-                let existing = crate::storage::MessageStore::lease(db_path, db_passphrase)
-                    .ok()
-                    .and_then(|s| s.get_friend_row(&req_master_early).ok().flatten());
-                match existing.as_ref().map(|(s, d, r)| (s.as_str(), d.as_str(), *r)) {
+                // One lease for the row and its answered marks: a settled arm never stays
+                // silent because a second lease failed.
+                let lease = crate::storage::MessageStore::lease(db_path, db_passphrase).ok();
+                let existing = lease.as_ref().and_then(|s| s.get_friend_row(&req_master_early).ok().flatten());
+                let store = lease.as_deref();
+                match existing.as_ref().map(|(s, d, r)| (s.as_str(), d.as_str(), *r)).zip(store) {
                     // Already friends: a re-delivered replay of a friendship we already
-                    // hold. Never saved (no downgrade) or emitted, but answered again, once
-                    // per connection: our accept may have gone to a socket that was already
-                    // dead, or answered an older request than this one, and the requester
-                    // shows "Sent" until one lands. Into the DM room, where the relay parks
-                    // it while the requester is away.
-                    Some(("accepted", _, stored_req)) => {
-                        hollow_log!("[HOLLOW-FRIENDS] Re-delivered request from {peer_str} — already accepted, answering again");
-                        if answer_resent.take(&req_master_early, peer_str) {
+                    // hold. Never saved (no downgrade) or emitted, but a request frame we have
+                    // not answered yet is answered, once per connection: our accept may have
+                    // gone to a socket that was already dead, or answered an older request than
+                    // this one, and the requester shows "Sent" until one lands. Into the DM
+                    // room, where the relay parks it and wakes the requester's phone, so never
+                    // a frame already answered. A frame is marked only once an answer covering
+                    // it went out (the stamp it carried is the frame's or newer).
+                    Some((("accepted", _, stored_req), store)) => {
+                        if social::settled_request_answered(store, &req_master_early, peer_str, frame_ts_ms) {
+                            hollow_log!("[HOLLOW-FRIENDS] Re-delivered request from {peer_str} — already accepted and answered");
+                            return;
+                        }
+                        let answer_at = stored_req.max(requested_at);
+                        if answer_resent.take(&req_master_early, peer_str, answer_at) {
+                            hollow_log!("[HOLLOW-FRIENDS] Re-delivered request from {peer_str} — already accepted, answering again");
                             social::send_friend_accept(
                                 ws_cmd_tx, local_peer_str, master_keypair, &req_master_early,
-                                peer_str, stored_req.max(requested_at), db_path, db_passphrase,
+                                peer_str, answer_at, db_path, db_passphrase,
                             );
+                        }
+                        if answer_resent.covers(&req_master_early, peer_str, answer_at) {
+                            social::mark_settled_request_answered(store, &req_master_early, peer_str, frame_ts_ms);
                         }
                         return;
                     }
                     // The user already refused this person and the TTL-only mailbox is
                     // merely replaying the SAME or an older request, so do not resurrect
                     // it. A strictly NEWER requested_at is a genuine re-add and falls through.
-                    Some(("declined", _, stored_req)) if requested_at <= stored_req => {
+                    Some((("declined", _, stored_req), store)) if requested_at <= stored_req => {
                         hollow_log!("[HOLLOW-FRIENDS] Re-delivered request from {peer_str} (requested_at {requested_at} <= stored {stored_req}) — already declined, ignoring");
                         // RE-ARM THE ANSWER. Swallowing silently is exactly how a decline
                         // failed to converge: our reject sits in the requester's TTL-only
                         // mailbox, and when that copy expires before the requester next boots
                         // it re-deposits this very request and nobody answers again. So every
-                        // swallow re-sends the decline, ONCE per requester per process.
-                        if answer_resent.take(&req_master_early, peer_str) {
+                        // swallow re-sends the decline, ONCE per requester per process, for a
+                        // request frame not answered yet (a re-deposit is a new frame).
+                        // Every frame here is covered by the one reject (it carries `stored_req`).
+                        if social::settled_request_answered(store, &req_master_early, peer_str, frame_ts_ms) {
+                            return;
+                        }
+                        if answer_resent.take(&req_master_early, peer_str, stored_req) {
                             social::send_friend_reject(
                                 ws_cmd_tx, ws_room_peers, peer_str,
                                 &req_master_early, stored_req,
                                 super::roster_book::own_roster(&master_keypair.peer_id(), db_path, db_passphrase),
                             );
                         }
+                        if answer_resent.covers(&req_master_early, peer_str, stored_req) {
+                            social::mark_settled_request_answered(store, &req_master_early, peer_str, frame_ts_ms);
+                        }
                         return;
                     }
                     // A duplicate delivery of a request we already SHOW; re-emitting would
                     // spam the notification for a row already on screen. Only a strictly
                     // NEWER `requested_at` is a genuine re-request and refreshes it.
-                    Some(("pending", "incoming", stored_req)) if requested_at <= stored_req => {
+                    Some((("pending", "incoming", stored_req), _)) if requested_at <= stored_req => {
                         hollow_log!("[HOLLOW-FRIENDS] Duplicate incoming request from {peer_str} (requested_at {requested_at} <= stored {stored_req}) — already shown, ignoring");
                         return;
                     }
@@ -15465,12 +15639,9 @@ async fn handle_incoming_request_inner(
                     .unwrap_or_default()
             };
             for (master, blocked) in &blocks_changed {
-                if *blocked {
-                    super::blocklist::block(master);
-                } else {
-                    super::blocklist::unblock(master);
-                }
-                social::handle_block_changed(ws_cmd_tx, pending_messages, local_peer_str, master, *blocked, db_path, db_passphrase).await;
+                // Stored before the await above, so a newer local block or unblock may stand.
+                let blocked = social::settle_block(master, *blocked, db_path, db_passphrase);
+                social::handle_block_changed(ws_cmd_tx, pending_messages, local_peer_str, master, blocked, db_path, db_passphrase).await;
             }
             if !blocks_changed.is_empty() {
                 let _ = event_tx.send(NetworkEvent::BlockListChanged).await;
@@ -15518,6 +15689,9 @@ async fn handle_incoming_request_inner(
                         inserted += 1;
                         if let Some(at) = accepted {
                             social::note_sibling_accept(&store, &fmaster, at);
+                        }
+                        if held.is_some() {
+                            social::note_settled_by_sibling(&store, &fmaster);
                         }
                     }
                     backfilled.push((entry.peer_id.clone(), fmaster));
@@ -15792,7 +15966,7 @@ async fn handle_incoming_request_inner(
         HavenMessage::ChannelNotificationHint { server_id, channel_id, message_id, has_everyone, mentioned_names, is_reply: _, reply_to_sender } => {
             message_ops::deliver_channel_hint(
                 event_tx, server_states, local_peer_str, peer_str,
-                server_id, channel_id, message_id, has_everyone, mentioned_names, reply_to_sender,
+                server_id, channel_id, message_id, has_everyone, mentioned_names, reply_to_sender, db_path, db_passphrase,
             ).await;
         }
 

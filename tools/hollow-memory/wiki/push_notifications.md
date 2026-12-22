@@ -41,8 +41,9 @@ fetching the ciphertext from OUR relay (E2EE) and decrypting locally.
   `api::push::open_push_wake(fields, tap)` (`openFirebaseWake` in
   push_notification_service.dart: the background handler, and the tap router
   `_deliverFromRemote` with `tap: true`), iOS C-ABI `hollow_push_open_wake` (NSE
-  `openWake`; a refused wake keeps the generic "Hollow / New message", the NSE
-  cannot drop).
+  `openWake`, via `judge_wake`: status `WAKE_REFUSED` shows nothing in production,
+  `WAKE_UNREADABLE` (key file or replay record will not read, e.g. before the first
+  unlock, or ours but outside the time window) keeps the generic "Hollow / New message"; Hollow Dev keeps it for both).
 - **iOS grouping lives on the phone:** a sealed APNs wake has NO
   `apns-collapse-id` (Apple links nothing). The NSE sets `threadIdentifier` =
   the person (hints `master`, written by `PushHintsCache`, else the sender
@@ -105,8 +106,12 @@ ONLY — E2EE preserved).
 - `handle_join`: on DM-room join (full node OR fetch peer), **replay + drain** the
   buffer back-to-back. This is why one fetch usually returns the whole unread
   burst as an array.
-- `try_push_notify` → `notify_push_sidecar`: fires the push (debounced
-  `PUSH_DEBOUNCE_SECS`). Only has peer IDs — **does NOT include ciphertext** (that
+- `try_push_notify` → `g_push_queue` (`push_queue.h`): fires the push, paced per device
+  (`wake_pace.h`: 10 s gaps for the first 30 wakes an hour, then 2 min; a wake
+  asked for inside a gap waits for its end, one per waiting sender). A 410 from the sidecar
+  (FCM or the UnifiedPush endpoint no longer knows the token) takes the token off the loop's
+  next 1 s tick, if it is still the stored one (`drop_gone_tokens`); a UnifiedPush endpoint
+  only at a second one 1 to 24 h later (`push_gone.h`, its server 404s while it restarts). Only has peer IDs — **does NOT include ciphertext** (that
   would leak metadata; see iOS section). `push_tokens: peer_id -> {token,platform}`.
 - The buffer is **latency glue, not durability** — DM-sync owns durability.
 
@@ -125,7 +130,8 @@ ONLY — E2EE preserved).
   `apns-collapse-id: iosCollapseId(sender)` for a BARE token only (a keyed token
   gets none, see "Sealed wakes"). Payload aps: generic
   `alert:{title:'Hollow', body:'New message'}`, `sound:'default'`,
-  `mutable-content:1` (triggers the NSE), `content-available:1`.
+  `mutable-content:1` (triggers the NSE). NO `content-available` (dropped Dec 11): it made
+  iOS launch a dead app behind the screen for every push (see the iOS crux below).
 - `iosCollapseId(peerId)`: deterministic FNV-1a 31-bit hash → used as the APNs
   notification identifier of a plain (0.12.1-style) wake so a new push REPLACES the peer's banner. **Must match
   the Dart `_iosCollapseId` byte-for-byte** (push_notification_service.dart).
@@ -203,7 +209,18 @@ db_passphrase) -> Vec<FetchedDm>`.
   of the stored state (read ONCE per wake, `Wake::server_state`). Never: a device any
   roster removed (`is_revoked`, checked before any decrypt; its `RosterNotice` is still
   heard, never kept), a blocked identity, a refused PreKey, live-only envelopes (stale
-  by replay time), oversized frames. A read frame that cannot be kept is LOGGED (its
+  by replay time), oversized frames. **Trap (fixed Dec 16, lg-push35):** the block list
+  is a process-global mirror, and a push process (the iOS extension above all) serves
+  many wakes in ONE process and never hears the app's unblock; `warm_from_store` used to
+  only ADD, so a wake that came while a friend was blocked kept that friend blocked in
+  the extension until iOS ended it, and every later DM wake of theirs read as `[]`
+  (production shows nothing). Each warm now also removes what the store's liftings
+  (`block_lifted:` settings) name, and reads the store UNDER the list's lock
+  (`blocklist::warm(read)`): a reading taken outside it could be older than a block just
+  made and lift it. The log says "DM wake from someone who is blocked" vs "not a friend".
+  Removed devices had the same trap (a friend's recovery brings one back):
+  `push_enrich` alone calls `resolver::take_revoked_from`, which makes the marks exactly
+  the store's. Never move that into `warm_from_store`: harness nodes share the map. A read frame that cannot be kept is LOGGED (its
   key is spent; sync is what brings it back).
 - **Bounds** (`storage/messages/fetch_kept.rs`): DM rooms 384 rows / 6 MiB, server rooms
   128 rows / 2 MiB, separate budgets so no server member ever evicts what a friend sent;
@@ -240,10 +257,37 @@ db_passphrase) -> Vec<FetchedDm>`.
   2 MiB debug worker stack (measured Nov 21: event loop poll frame ~1.05 MiB, the
   handler ~755 KiB, the restore ~200 KiB); harness
   `sec244_a_resumed_app_takes_its_fetchs_copy_before_it_reads_the_ring`.
-- `IDLE_AFTER_FIRST = 1200ms`: after the first message, wait only this between
-  frames to drain the replayed burst, then return PROMPTLY (the banner can't
-  render until this returns). `outstanding_image` holds to the full deadline when
-  a referenced image's bytes haven't arrived yet.
+- **Only a first copy banners (Dec 11, a17-pushpres).** A DM or channel post whose
+  row this device held before that copy (`Persisted::Held`, `ChannelInsert::Duplicate`)
+  is marked `FetchedDm.held` and `merge_fetched_messages` drops it: the app read it
+  live, or an earlier wake showed it (a session's unacked ring moves to the offline
+  buffer when its grace ends, `hand_off`, and the next wake replays it). Two copies
+  inside ONE fetch (an image header and its caption) merge first and banner once.
+  The row work is unchanged (a caption still completes its sentinel). Edits still
+  banner as before. An Olm frame that fails at or before the sender's read mark
+  (`OlmManager::read_past`, or a ciphertext already decrypted) is a replay, nothing new.
+  **A channel post already read never opens again** (its MLS key is spent), so no row
+  check can tell: the phone remembers the SHA-256 of each channel post's ciphertext it
+  stored (`channel_posts_read`, newest 1024, written by `fetch::note_post_read` from the live
+  MLS arm on phones and from the fetch), and the fetch drops an exact repeat before it
+  decrypts (0.15.2; in 0.15.1 that copy read as unread, the loud banner). **Trap:**
+  `Decrypted::Replay` (OpenMLS `SecretReuseError`) is NOT that proof: OpenMLS takes the key
+  out before it checks the content or the signature, so a damaged copy, or a member forging
+  frames for keys the author has not used yet, makes a post nobody read look like a replay.
+  It stays unread. Tests `lgpush2_*`.
+  Everything the fetch could not read is `FetchedDm.unread` (see the NSE step 4), and
+  `fetch::banner_answer` turns "unread and nothing readable" into an error for BOTH
+  push processes: `start_fetch_node` errs (so does a missing identity or Olm account),
+  and Android's DM wake then posts the name-only fallback; an empty `Ok` means nothing
+  new and Android posts nothing. Residual: `held` means "the row existed", not "the
+  person was told" (an app frozen between Rust's insert and Dart's banner). The Android
+  live-node path still posts its fallback after 10 s with no new row. Tests `a17_*`,
+  `rev_a17_*` in `node/fetch.rs`.
+- `IDLE_AFTER_FIRST = 1200ms`: once the relay answered the join (the Pong behind it,
+  which follows the whole replayed burst), wait only this between frames for a sender
+  still online, then return PROMPTLY (the banner can't render until this returns).
+  Until the answer the wait runs to the deadline. `outstanding_image` holds to the
+  full deadline when a referenced image's bytes haven't arrived yet.
 - **Persists the advanced Olm session + inserts message rows after each decrypt**
   (`persist_olm_session` / `persist_crypto_state`). On Android the bg isolate, and
   on iOS the NSE when force-killed, are the SOLE DB writer — single-writer-safe.
@@ -331,7 +375,8 @@ db_passphrase) -> Vec<FetchedDm>`.
   `getNotificationAvatar`.
 - `get_push_channel_meta(server_id, channel_id) -> PushChannelMeta` — server +
   channel names and the effective LOCAL notification level, straight from
-  SQLCipher (no node). Used by the Android channel-wake handler.
+  SQLCipher (no node). Used by the Android channel-wake handler. The channel name is
+  empty for a channel we may not see now, so the fallback names the server alone.
 - `start_fetch_node(sender, timeout_secs, server_room) -> Vec<FetchedMessage>` —
   the Dart-facing Tier 2 fetch. `server_room = null` → DM wake (Olm);
   `server_room = server_id` → channel wake (MLS, joins the server room).
@@ -372,6 +417,45 @@ the app is **force-killed** (Apple won't relaunch a user-terminated app). Only t
 **NSE** (a separate process iOS always spawns for `mutable-content:1`) runs. So all
 iOS content resolution happens in the NSE.
 
+**The app adds nothing to an iOS push (Dec 11, build 0.15.0 (67) fix).** The sidecar's
+alert carried `content-available` too (dropped in the same fix; a relay whose sidecar
+predates it still sends it), so iOS also woke a suspended app and LAUNCHED a dead (not
+user-closed) one BEHIND THE SCREEN. That launch used to run all of `main()`:
+App Lock keys, `=== Node starting ===`, a relay session RelayTriggers took for on screen
+(a background launch reports `inactive` from `viewWillAppear`, never `paused`), topic
+and channel catch-up, WebRTC with the sender, and the live `notifyDm` posted a SECOND,
+neutral "Hollow / New message" (lifecycle `inactive` = background, protection state not
+loaded yet = hidden). Firebase then completed, iOS froze the app mid-sync holding the
+shared database's lock, and RunningBoard ended it (`0xdead10cc`, 2.3 s after launch),
+so the next push launched it again: two banners and a kill per push. Now:
+- `main()` first awaits `IosLaunchGate.waitUntilOnScreen()` (`ios_launch_gate.dart`,
+  AppDelegate channel `hollow/launch` `behindScreen` = `applicationState == .background`):
+  nothing (data dir, Rust, Firebase, `runApp`) runs until the app is shown; a lifecycle
+  change or a 500 ms poll releases it, a channel failure boots as before. Logged after
+  Rust starts: `[HOLLOW-LAUNCH] launched behind the screen, waited N s`.
+- `firebaseWake` on iOS only checks the identity is still here (else forgets the push
+  registration) and returns: no wake open, no profile read, no fetch, no banner. Every
+  logged iOS wake had ended in "Full node is running" anyway; the iOS replace paths in
+  `handlePushWake` stay only as guarded defence (`_wakeOnIos`, no generic post on iOS).
+- A wake never re-resolves a data root its isolate already has (`hollowDataDirResolved`):
+  on iOS it ran in the app's isolate and reset `hollowDataDir` to the private
+  `Documents/hollow` (log: "The data folder was set already, so ... was not used"),
+  which moved the NSE heartbeat and push log out of the App Group.
+- Banner taps: firebase_messaging hands a tap to Dart through a ONE-SLOT channel buffer,
+  so a foreground push that lands while the app is held or booting (push init runs after
+  unlock and node start) displaces it, and it never reports a tap on the push that
+  launched the process (`_initialNotificationID`). `ForegroundBannerPresenter` (firebase
+  forwards every response to it) keeps each remote tap (no `NotificationId`, default
+  action, last 8); Dart takes them over `hollow/launch` `takeTaps` at push init and on
+  every `resumed` (`deliverHeldIosTaps`) and routes them through `_deliverTap` with
+  firebase's own taps: `openFirebaseWake(tap: true)`, each FCM message id once.
+  `onMessageOpenedApp` is still listened BEFORE `onBackgroundMessage` registers.
+- If `hollow/launch` does not answer (the channel is registered only when the root view
+  is a FlutterViewController) the gate boots ungated and logs
+  `[HOLLOW-LAUNCH] gate channel missing, booting`.
+Guards: `test/ios_launch_gate_test.dart`, `test/ios_push_wake_banner_test.dart`,
+`test/ios_held_tap_test.dart`, sidecar `test/fcm_message.test.js`.
+
 ### Files
 - `ios/NotificationService/NotificationService.swift` — the NSE.
 - `ios/NotificationService/HollowPushBridge.h` — bridging header exposing the C-ABI.
@@ -405,12 +489,158 @@ iOS content resolution happens in the NSE.
    the app's first pass, so the old hints still name the old `.img`. A wipe
    (`forget`) drops the queued list, waits for the pass under way, which writes
    nothing more, then deletes; guard `test/nse_hint_picture_guard_test.dart`.
-3. **App-active heartbeat check:** if `<AppGroup>/push_diag/app_active.txt` is
-   fresh (<12s), the live node already has the message → skip fetch, deliver Tier A.
+3. **App-active heartbeat check, FIRST (before App Lock and the hints):** if
+   `<AppGroup>/push_diag/app_active.txt` is younger than 10 s the app is resumed on
+   screen and its live node has the message: no fetch (it would race the live node),
+   nothing at all (`showNothing`, below; a quiet entry without the entitlement), App
+   Lock on or not. App Lock on and off screen: the generic banner, loud, nothing
+   fetched (a stranger's sealed wake too: nothing is opened then).
+   Hints: name, avatar and "Sent you a message" when the sender is hinted; a sender the
+   hints do not name (our own devices, a friend device not hinted yet) keeps "Hollow /
+   New message" and is STILL fetched (Rust joins only our own room or a friend's).
 4. **Tier B (force-killed):** call
    `hollow_push_fetch_and_decrypt(data_dir, relay, sender, license, timeout)`
    pointing at `<AppGroup>/hollow_data`. Returns JSON
-   `[{text,message_id,timestamp,has_image}]`.
+   `[{text,message_id,timestamp,has_image}]`, or NULL. `"[]"` is the ONE answer for
+   "nothing new" (`fetch::banner_answer`): the join was answered, the socket then went
+   quiet, and every frame was a held copy, a replay at or before the read mark, or no
+   message. **No relay version sends a fetch socket `members`** (it learns nothing about
+   the room, pinned by live `test_fetch`), so the fetch sends a WebSocket Ping right
+   behind its join and the matching Pong is the answer (`JoinAnswer`): uWS handles the
+   join, its replay (offline buffer and grace ring) written, before it reads the Ping,
+   so the Pong comes after every replayed frame (live `fetch: the pong to a ping behind
+   the join ...`, also run against the 0.15.0 relay). A `room_denied` for our room or an
+   `error` frame is no answer. Once answered the fetch waits only the 1.2 s idle window
+   for a sender still online, so a nothing-new fetch ends in about a second, not 18 s.
+   Anything the fetch could not read (no session opens it, a stale or missing MLS group,
+   a DM or post this build opens but cannot parse, a header-only file, a storage-node
+   header, a broken socket, a refused login, no identity or Olm account) is
+   `FetchedDm.unread`; with nothing readable beside it the answer is NULL, and NULL
+   keeps the loud Tier A / generic banner.
+
+**Nothing shown (Dec 16, 0.15.2).** Apple granted the filtering entitlement to the
+PRODUCTION extension id only (`NotificationService.entitlements`; Hollow Dev signs
+with `NotificationServiceDev.entitlements`). `HOLLOW_NSE_FILTERING` (Variant-prod
+YES, Variant-dev NO) reaches Swift as Info.plist `HollowNseFiltering`
+(`NotificationService.mayFilter`); `showNothing` delivers `UNNotificationContent()`
+(drops the push) only then, else its fallback. RULE: nothing is shown only for a
+wake KNOWN to hold nothing; anything merely UNREAD keeps today's banner. It drops: a
+wake Rust REFUSES (`hollow_push_open_wake` status `WAKE_REFUSED`: unsealed once
+keyed, altered, replayed), the app on screen
+(heartbeat age 0 to 10 s; a future stamp is not fresh), a fetch answering `"[]"` (DM
+and channel; strangers and blocked senders read as `[]`), a server Rust KNOWS this
+phone hides (`hollow_push_server_hidden` = 1, a server not held counts). It NEVER
+drops: no App Group container or no identity in it (container resolved FIRST, then
+the identity; both loud: a group missing from the profile after the Dec 9 team
+transfer, or `ios_data_dir_migration` leaving the data in the app's own folder, would
+otherwise silence every push), an install wiped mid-fetch (the push as APNs sent it),
+App Lock wakes, a NULL fetch, `WAKE_UNREADABLE` (a key file or replay record that
+will not read, or a wake of ours outside the time window; an iPhone after a restart
+and before its first unlock cannot read its data-protected files, and every wake must
+still alert; generic banner), `SERVER_UNKNOWN` (-1, the gate will not read: neutral banner,
+no thread or tap data), the `!shown` age-restricted fallback. Rust keeps `[]` honest:
+the fetch errors (NULL) when the server state, the age gate or the friend list will
+not read (`stored_server_state`, `wake_age_hidden`, `dm_wake_room` return `Err`), and
+a notification level that will not read is "all" (`channel_notification_level`).
+Accepted residual (Vitalii, Dec 16): a friend's brand-new device this phone has not
+learned yet resolves to itself and reads as a stranger (`[]`), so its first wake
+shows nothing in production; the message arrives when the app opens, and opening the
+chat teaches the phone the device.
+Guard `test/nse_quiet_entry_guard_test.dart` pins every site (and a count as a
+tripwire).
+The CI release flow signs with stored profiles: its NotificationService profile
+must carry the capability.
+
+**Quiet entries (Dec 11, a17-pushpres; now the no-entitlement fallback).** Without
+Apple's filtering entitlement the extension must deliver every push, and empty
+content shows the original alert. What it can do:
+`deliverQuiet` = `quiet` (`interruptionLevel = .passive`, no sound: into the list, no
+screen light; no entitlement needed) + the neutral "Hollow / New message", through the
+PLAIN handler (never `replacingOlder`, so it never removes an unread banner), after
+removing the conversation's earlier quiet entries (`olderQuiet`: passive AND same
+thread; nothing else Hollow posts is passive), so they never stack. Used for the app
+resumed on screen and for `"[]"` (DM and channel). App Lock on and the app off screen:
+the extension cannot look inside, so every wake there is a loud neutral banner. Guard
+`test/nse_quiet_entry_guard_test.dart`. The relay wakes a device for ANY direct frame
+it deposits while the device is offline or its session in grace (`try_push_notify`),
+whatever the frame is, so wakes with nothing new behind them are normal. So a client
+sends no direct a sleeping phone does not need: a settled friend request's mailbox
+replay is answered once per request frame (`social::settled_request_answered`, x2-wakes
+Dec 18; it used to re-answer on every connect for a day, a loud banner each under App
+Lock; a DM from the requester proves nothing, a pending requester may write). A live-only
+frame that has to be sent to a device that may be away goes as a QUIET direct (0x0B, only
+to a relay whose `auth_ok`/`resumed` says `quiet_direct`, else 0x04): the relay delivers
+it to a device that is up (in the room, in grace, or logged in and not joined yet) but
+never parks it for one that is away, never wakes for it, and never hands it from a ring
+to the mailbox. A copy kept for an app that was up (`BufferedMsg::quiet`) never keeps a
+held wake alive either: not as unread at `go_offline`, not when a push fetch takes it, not
+from a ring it was replayed into, and no snapshot keeps it. Today that is a storage node's health note (`NodeHealth`, `NoSession::DropQuiet`), and
+the restore hold's ask (`settled_out`, HOL-SEC-286, through
+the pinned server room, `NoSession::Reach`) and its key request: the member often cannot
+see the owner's devices (the locked room hides them), and the owner drops a late ask
+unread, so a parked copy only woke the phone (about 10 wakes in 8.5 h, then 4 a day).
+A storage node OFFER and its answer (`NodeOffer`, `NodeChoice`) are ordinary directs on purpose
+(Dec 22): each waits at the relay for a friend who is away, which wakes that phone once. The fetch
+keeps them and shows nothing; with App Lock on the extension fetches nothing, so the wake shows
+as the neutral "New message". Our own node settings (`NodeBookSync`) go only to our own devices,
+whose phones list our device ids in `~dm`. Harness
+`e16cu_offers_and_answers_wake_a_phone_health_and_own_statements_do_not`.
+Traps: decide quiet where the message is typed (`olm_lane::deliver`, `OlmFrame::direct_as`),
+the relay cannot read inside Olm; never make a call signal or anything the phone must act
+on quiet (an away phone hears of a call only through the deposited `CallSignal`'s wake); a quiet
+frame to a relay rolled back to one without 0x0B under a resumed session is dropped
+(unknown opcode). Own siblings' directs wake nothing while the phone's `~dm`
+prefs list them (below). A device whose app logged in but has not joined the room yet
+has the wake held (`judge_held`): it goes only if that app dies first. The relay
+paces them and never goes silent (`wake_pace.h`, Dec 16 2026): a device's gap is 10 s
+for its first 30 wakes of an hour, then 2 min. A wake asked for inside the gap WAITS,
+once per (device, sender), and at the gap's end (`send_held_wakes`, 1 s timer) every
+waiting sender gets a wake of its own, at most 3 a gap, address shares in turn
+(`turns.h`), the rest at the next gap (a wake names ONE sender and its fetch joins only
+that conversation's room, so each waiting conversation needs its own; the cap keeps a
+flood of fresh identities from multiplying wakes). Worst case for a friend while N other
+addresses wait on the phone: ceil((N + 1) / 3) gaps, so two minutes against one or two
+addresses. A wait ends when the device lost its token or was online for
+`ONLINE_SETTLED` (60 s, time to join its rooms and read); a login that dies sooner leaves
+every wait whose DM is still unread (offline queue, or session ring not acked), and
+nothing is sent while a socket is up. It also ends when a fetch READ its messages (below).
+A muted or denied sender is skipped. Waiting senders
+are charged to the depositor's address share (16 MiB of real heap, 32 per device,
+heaviest share shed first). RAM only: a stopping relay hands every waiting wake to the push
+workers, DMs before channel pushes, and stays up to 5 s for them (`drain_pushes`); what is
+not posted by then gets no wake, its message is in the snapshot. Residual: a stranger's
+wake is still a wake (its fetch reads as nothing new), and 31 or more other addresses
+waiting at once can shed a friend's single wait.
+   **A fetch ends the wakes it answered** (`unread.h`, `begin_fetch_read`, `end_fetch_reads`,
+   Dec 17 2026). One fetch drains the whole room, so a second message sent inside the gap is
+   usually read by the first wake's fetch; its own wake then found nothing, and released
+   Android replaced the readable banner with "X sent a message". Each wait and held push now
+   remembers the stamps (`OfflineIndex` seqs) of the copies behind it, in `offline_buffer` or
+   the ring of a session in grace. Written is not read, so it ends only on proof: the relay
+   sends a WebSocket ping behind the copies, the pong comes back once the app's library read
+   past them (tungstenite answers by itself, so every released client does), AND the socket
+   then closes with a close frame (`run_fetch` ends with one; a killed process does not).
+   While the fetch runs (30 s at most, `FETCH_READ_WAIT`) the wake waits for it. Never ended:
+   a fetch that died, hung up early or joined another room; a message with no copy here
+   (a 0x09 without payload, a copy evicted or moved out of the ring at the end of grace). The pace stays: a fetch is not the app opening.
+   **A message that meets only the fetch's socket** (w2-push, Dec 17 2026; until then it went
+   to that socket alone, with no copy and no wake, so a fetch that had stopped reading lost
+   it to silence until the app opened). `fetch_slot` finds that the room slot is held by a
+   fetch: the message is written to it (a JSON `direct` in its 0x06 form, the only one
+   `run_fetch` reads), a copy is kept (`offline_buffer`, or the ring of a session in grace),
+   a ping goes behind it, and the deposit ASKS for a wake like any other, marked as being
+   read (`Pace::reading`) BEFORE `due()` runs, so a message during a fetch never posts a
+   second wake at once. Read (that ping or a later one answered, then a close in order): the
+   wait ends and the copy leaves the queue (`drop_read_copies`). Not read: the wake goes when
+   the socket is gone, or 30 s after the oldest message the fetch owes an answer for, and the
+   next fetch is replayed the copy. That join takes the copy off the queue unproved, so the
+   wait is marked (`Pace::taken`): an app that opens and dies beside a dead fetch used to drop
+   it. What a grace ring cannot keep is buffered, and a direct to a device whose fetch sits in
+   an `inbox:` room is buffered and wakes it, never handed to the fetch. `FetchProof` (`unread.h`) holds what one fetch was
+   written: 64 unanswered batches, 8192 stamps; past either a message proves nothing and
+   wakes the phone. A server room the fetch cannot SEE (a locked server, whose door a fetch
+   never proves) hands it nothing live, as before: the post is buffered and pushed as for a
+   phone with no fetch. No app change: every released fetch answers pings and closes in order.
 5. `bannerContent`: render the LAST 3 messages as a multi-line body + "N new
    messages" subtitle. Image/sentinel texts → "📷 Image".
 6. Sample `task_vm_info.phys_footprint`, log to `<AppGroup>/push_diag/nse_metrics.log`
@@ -440,8 +670,16 @@ persistent `-shm` lock in a shared container makes RunningBoard kill the suspend
 app with `EXC_CRASH 0xdead10cc`. `busy_timeout=4000` lets app+NSE coexist. Set in
 `storage/messages.rs` behind `#[cfg(target_os="ios")]`.
 
-Heartbeat: `hollow_shell.dart` lifecycle touches `app_active.txt` on resume /
-clears on pause so the NSE knows whether the live node is handling messages.
+Heartbeat: `IosPushHeartbeat` (`ios_push_heartbeat.dart`, driven by
+`hollow_shell.dart`'s lifecycle and started at bootstrap) rewrites `app_active.txt`
+every 5 s ONLY while the app is `resumed` and clears it on any other state; writes and
+clears run in order on one queue, and a write still queued after the app left does
+nothing. The NSE trusts it for 10 s (two beats). `inactive` does not beat: the app
+switcher is inactive, and a swipe-kill from there leaves no later turn to clear it.
+Trap (fixed Dec 11): it used to be written ONCE per resume, so 12 s into a chat a
+push the app already showed was fetched by the NSE (racing the live node) and
+delivered up to 18 s later, after the person had closed the app, as "Sent you a
+message". Guard `test/ios_push_heartbeat_test.dart`.
 
 ### Build wiring (no manual Build Phases)
 The Rust lib ships as `hollow_core.framework` via CocoaPods. The NSE links it via a
@@ -461,12 +699,18 @@ HOLLOW_PLAN 1976) — the NSE still writes `push_diag/nse_metrics.log` (now
 content-free, lengths only) and the Dart side writes `push_debug.log`. Settings >
 About > Diagnostics > "Debug logs" exports them in one redacted file, with the debug
 and crash log tails (iOS, and Android since 2026-10-07, where the NSE parts are
-skipped).
+skipped), plus the screen share extension's `push_diag/broadcast.log` on iOS. Both
+extensions append with the THROWING FileHandle calls (`seekToEnd`,
+`write(contentsOf:)`) and drop a line that fails: the legacy calls raise an exception
+Swift cannot catch, so a full disk aborted the extension (Dec 11, a17-share2).
 
 ### Other iOS facts
-- Classic non-UIScene AppDelegate (`register(with: self)`); firebase pinned below
-  the iOS-SDK-v12 break (`firebase_core ^3.15.2`, `firebase_messaging ^15.2.10`)
-  to keep the iOS 13 floor.
+- UIScene lifecycle since Dec 11 (Xcode 27 needs it), with plugins still registered in
+  didFinishLaunching on the engine AppDelegate owns: firebase_messaging 15 does its
+  APNs setup on `UIApplicationDidFinishLaunchingNotification`, which a
+  `FlutterImplicitEngineDelegate` registration misses. firebase stays pinned below the
+  iOS-SDK-v12 break (`firebase_core ^3.15.2`, `firebase_messaging ^15.2.10`); a bump
+  moves Android, macOS and the Windows C++ SDK too. Wiki `rules_mobile_push`.
 - `aps-environment=production` for TestFlight (release-signed).
 - **Vitalik builds iOS via Xcode Archive himself — NEVER run `flutter build ios`.**
 
@@ -492,14 +736,51 @@ mention is computed once per master and applied to all its device frames).
 Payload = the SAME wire bytes the room broadcast carried — MLS group ciphertext
 is decryptable by every member, so one encryption serves both paths
 (`send_mls_broadcast_topic` now returns the serialized `MlsChannelMessage` bytes).
-The legacy Olm fan-out
-path sends an EMPTY payload (push trigger only — pairwise Olm can't pre-encrypt
-for offline peers without burning ratchet slots).
+A sender with no group to
+encrypt with (its Welcome still on the way, an MLS failure) fans the post out over Olm to
+who is online; pairwise Olm can't pre-encrypt for offline peers without burning ratchet
+slots, so their 0x09 carries an `MlsChannelMessage` with an EMPTY `body`, which every
+fetch (0.15.1's too) reads as a post it cannot open: the generic banner. Until 0.15.2 the
+payload itself was empty, so the relay buffered nothing and the phone found an empty
+room, which reads as nothing new (silent on iOS since the filtering entitlement). Residual: such a
+post from an older sender shows nothing on a 0.15.2 phone (it arrives when the app opens).
 
-Per-target mention flag computed by the sender (only it has plaintext):
-`@everyone` | `@display_name` | `@server_nickname` (case-insensitive vs
-`server.members[].display_name` + `server.nicknames[].read()`) | reply-to-author
-(`get_channel_message_sender(reply_to_mid)`).
+Who a post mentions is ONE rule, `node/mentions.rs` (`PostMentions::read` once per post,
+`include(member)` per member), read by the sender (the 0x09 flag and the hint), a live post
+(`ChannelMessageReceived.mentions_me`), a received hint (`hint_names_member`), the woken
+device (`fetch::fetched_post_mentions`), and since 0.15.2 the unread recount
+(`count_unread_channels_with_mentions`) and the highlight (`posts_mention_me`), both through
+`StoredPostJudge`, which reads the server's names from the store once per call and only for a
+post with an `@`. Dart only follows the verdict: never search a post's text for a name there.
+The one exception is the coloured "@name" tag, drawn for every member's name by
+`lib/src/core/mention_names.dart`, held to this rule by the shared `test/mention_vectors.json`.
+Both calls take our master from Dart (the first recount runs before the node starts). A meeting
+has no stored server, so there only our own names are known. A mention is
+`@everyone`, a reply to that member's post (`get_channel_message_sender(reply_to_mid)`), or
+`@name` for any of the member's names: PROFILE name (`profile_display_names()`, one query,
+only for a post with an `@` and no `@everyone`), server nickname, the server state's name,
+and the short id Dart writes for someone with no known name (`short_label` =
+`shortPeerLabel`). `@name` matches the name as written (spaces included), any case, not
+inside a longer word on either side: "@Vitalik Pro," counts, "@Vitalik Professional" does
+not count for "Vitalik Pro". **The longest member name at an `@` wins**, so "@Alex Smith"
+does not mention Alex. A phone knows only the co-member names it stores; a longer name it
+never learned outranks nothing, so it shows a banner too many, never one too few.
+**Trap (fixed Dec 16, lg-push35):** the server state's `members[].display_name` is not
+reliably a person's name: persisted it is `short_name(owner)` ("12D3KooWabcd...") or
+`admission_name` ("abcd...wxyz"), and only a live profile arrival writes the profile name
+there, in memory. The old rule compared whitespace-split tokens to it and the nickname, so
+an `@name` rarely flagged a push or kept a banner in a mentions-only channel (`@everyone`
+and replies worked; unit fixtures had named members "Alice"). Both ends need the fix: an
+older SENDER still sends `mention=0`, and the relay never wakes a mentions-only channel.
+**Limit, a rename:** each end judges with the names it holds. Until the phone holds the new
+name (rename on the desktop, phone app not opened since), "@NewName" wakes it and shows
+nothing; a sender still holding the old name writes "@OldName", with the same end.
+
+**The hint** (`ch_hint` / `notif_hint`) keeps its wire fields. `mentioned_names` lists a
+member's WHOLE name as the sender holds it where one stands after the `@`, else the bare
+word as before 0.15.2, so an older app (which looks its own name up in the list as it is)
+now counts names with spaces or a comma behind them too. From an older sender a name with a
+space still arrives as its first word and does not count; the live post does.
 
 ### Relay (`handle_binary_channel_direct`, ws_handler.cpp)
 Only acts when the target is FULLY offline (online members got the broadcast):
@@ -516,11 +797,23 @@ replayed as 0x06 on room join exactly like DMs) and calls
    `notification_provider._syncPushPrefsToRelay()` on loadAll/setServerLevel/
    setChannelOverride — **MOBILE-ONLY** (desktop sync would overwrite the
    phone's filters); swarm.rs caches + re-sends on every reconnect like the token.
-2. **Anti-spam throttles** (state.h): non-mention = 120s per (peer,server) +
-   max 3 pushes while continuously offline (`channel_push_state`, reset when the
-   full non-fetch app rejoins that server room in `handle_join`; deliberately NOT
-   cleared on disconnect); mention = 10s per (peer,server); 5s per-peer floor
-   across all servers (`last_channel_push_any`). Mentions bypass the long window.
+2. **Pacing, never silence** (`chan_pace.h`, Dec 16 2026): a post that is no
+   mention pushes once per 2 min per (device, server) for the first 3, then once
+   per 10 min, until the full non-fetch app rejoins that server room
+   (`handle_join`, or a resumed session; deliberately NOT reset on disconnect); a
+   mention once per 10 s, spending none of the three; any two pushes to one
+   device 5 s apart. A post inside a gap is HELD, the latest standing in (a held
+   mention gives way only to another mention), and pushed when the gap ends, so
+   the last post of a burst always notifies (until Dec 16 it was dropped, and a
+   server went silent after three). When several are ready, address shares take
+   turns, a mention counted as ready 30 s earlier: against N other addresses a
+   post goes 30 s + 5 s x (N + 1) after its own gap at the latest (40 s against
+   one), a mention 5 s x (N + 1), for N up to 32. Held entries are charged to the lightest of
+   their writers' address shares (64 MiB of real heap, 256 servers per device,
+   heaviest share shed first). A push fetch that proved it read every post
+   behind a hold ends it and leaves the pace (see "A fetch ends the wakes it
+   answered"). A login that dies before it joined the server leaves the hold; a stopping relay sends held pushes after the DM wakes, best
+   effort within the same 5 s.
 
 Sidecar: `channel_wake` data type (FCM data values must be STRINGS — mention is
 '1'/'0'); for a bare token iOS `apns-collapse-id = iosCollapseId("server:channel")`
@@ -530,8 +823,10 @@ phone (thread `server:channel`); same generic alert body.
 ### Fetch + MLS decrypt (fetch.rs)
 `run_fetch` gained `server_room: Option<&str>` + `mls: &mut Option<MlsManager>`.
 Channel wake joins the SERVER room (fetch=true, invisible), parses 0x06 replays
-+ live 0x05/0x08 frames, decrypts `MlsChannelMessage` via
-`MlsManager::from_persisted(signer, cred, storage, &[server_id])`, inserts
++ live 0x05/0x08 frames, decrypts `MlsChannelMessage` with the state
+`fetch::channel_wake_mls` loads (the server's group plus, within a byte budget, the own
+group of each channel the stored state restricts and lets us see; Android's fetch and the
+iOS extension both call it, and it holds no other server's rows), inserts
 channel rows (dedup `channel_message_exists`). **It saves the reads of stored posts
 ONLY (HOL-SEC-249, 0.14.2):** the copy that decrypted every frame (to learn what it
 was) is dropped unsaved; `save_posts_read` reloads the group from disk, decrypts again
@@ -556,22 +851,138 @@ channel sync + MLS recovery on next open. `FetchedDm`/`FetchedMessage` carry
 Local re-check via `get_push_channel_meta(server_id, channel_id)` (new FFI: opens
 its own SQLCipher like get_push_profile, returns server/channel names + the
 effective LOCAL level resolved from `notif:` keys — catches stale relay prefs).
-Fetch → group the replay burst by channel (it spans the whole server room; the
-push's mention flag only applies to its channel, other channels need level
-"all") → per-channel banner "ServerName • #channel" / "Name: text", InboxStyle,
+Fetch → group the replay burst by channel (it spans the whole server room; Rust
+filtered each post by its own channel's level and judged mentions itself) →
+per-channel banner "ServerName • #channel" / "Name: text", InboxStyle,
 own group `hollow_channel_group` + silent summary (id 0x40000002), notif id =
-`_iosCollapseId('$server:$channel')` (shared FNV impl). Tap payload
+`_iosCollapseId('$server:$channel')` (shared FNV impl). The generic fallback banner
+(`channelWakeShowsFallback`) is for a fetch that did not answer only: `_fetchChannelWakeMessages`
+is null when it failed (Rust errs for anything unread, `banner_answer`), and an empty map is
+nothing new, no banner. Until 0.15.2 both came back as an empty map, so in a server set to
+every message a wake with nothing behind it said "X sent a message" for a post already shown.
+Since Dec 17 2026 the relay's held pushes meet that case: two quick posts, the first push's
+fetch takes both, and the held second push fires two minutes later to an empty room. Tap payload
 `channel:<sid>:<cid>` → `registerOpenChannelHandler` (MobileShell, cold-start
 buffered). `dismissChannelNotification(server, channel)` wired in
-MobileChatRoute's channel branch.
+MobileChatRoute's channel branch. A wake whose OWN channel is muted here still fetches
+(w2-push): one push stands in for every post the relay held in the server, and returning
+early left the other channels' posts stored by nobody and announced never.
 
 ### iOS NSE (`handleChannelWake`)
 `hollow_push_fetch_and_decrypt` gained a **6th param `server_room`** ("" = DM
 mode) — bridging header + BOTH call sites updated. Channel entries additionally
 carry `server_name/channel_name/sender_name` resolved in Rust
 (`push_enrich.rs`: parses `load_server_state` JSON + `load_profile_light`) — NOT
-via PushHintsCache. `threadIdentifier = server`; renders "Server • #channel" +
+via PushHintsCache. `threadIdentifier = "server:channel"`; renders "Server • #channel" +
 last-3 "Name: text" lines; app-active heartbeat skips the fetch as with DMs.
+
+**One banner for several channels (`ChannelBanner`, w2-push, Dec 17 2026).** The fetch takes
+every post waiting in the server and the relay pushes no second time for what it read, but
+the extension may show one banner per push. It used to show only the wake's channel, so a
+post or a mention elsewhere was stored and never announced. Now a mention leads whichever
+channel it is in (the wake's own first, then the newest), else the wake's channel, else the
+newest post's. Its three lines: the newest mention first, then the mentions before it, then
+the last posts since. The subtitle names the rest ("3 new messages, more in #random and
+#dev", "Also mentioned in #dev"), two by name, a nameless one counted and never shown by its
+id. `mentions_me` in the JSON is Rust's own reading of the decrypted post, and only posts of
+the wake's server count (the one the age gate judged). A banner led by another channel sits
+in THAT channel's thread and carries `banner_channel` in userInfo for the tap
+(`_bannerChannel`, iOS only).
+
+**What the next banner may take away (`BannerThread`).** A banner replaces the older ones of
+its thread, and that was the only word of a mention elsewhere: "Also mentioned in #random",
+led by #a, was gone with the next post in #a. So each banner carries `banner_told` in
+userInfo, one "weight:channel" per thing it tells besides new posts in its own channel (bit 1
+= by name, bit 2 = a mention; a mention in its own channel counts; "0:" = posts it could not
+read). An older banner goes once everything it tells is told at least as plainly by newer
+ones in the thread. Each one kept says something no newer one does, which bounds a thread by
+the server's channels however long the night. Under App Lock the neutral banner takes them
+all away (one from before the lock still quotes a post). Opening the channel clears its thread
+(`dismissChannelNotification` -> `removeIosThreadBanners`; before, nothing in the app did).
+
+**Our own userInfo keys** (`banner_channel`, `banner_told`) are stripped in `didReceive`
+before anything can deliver (`ChannelBanner.withoutOwnKeys`), and the push "as APNs sent it"
+for a wiped install is that stripped copy: whoever writes the push outside the sealed block
+(relay, Google, Apple) could write them too. A push without `mutable-content` never meets the
+extension, so `_openChannelFromPush` also opens only a channel `meCanSee`, else the server's
+page. A new key joins the list in `withoutOwnKeys`.
+
+**Posts the phone cannot place or read.** Nothing is shown only for a wake KNOWN to hold
+nothing new, so an uncertain post is told and never named:
+- a restricted channel the STORED state hides from us (a grant renewed or a role regained
+  while the phone slept, or access really lost): its group is not loaded (x2-push), so the post
+  is unread and not stored, and the wake ends in the nameless banner;
+- opened by our leaf in a channel the stored state hides only by the time the post is judged
+  (it changed between the load and the judging, a narrow window): the row is stored as the
+  live node stores it, and `unplaced_post` hands back an unread entry with no channel;
+- opened in the server's group while the stored state gives the channel a group of its own (it
+  was opened to everyone meanwhile): the same entry, and the row is NOT stored, since the post's
+  group does not fit its channel. Sync brings it once the state does;
+- both are judged first for what we do know: already held, blocked author, the channel's level
+  on the text we read (and a muted author in the second case) = nothing new;
+- unread posts beside readable ones: `banner_answer` ends the list with ONE entry that has a
+  server and no channel (JSON `{"server_id","unread":true}`; on Android a `FetchedMessage`
+  with no `channelId`). iOS adds "more waiting in Hollow" to the subtitle; Android posts a
+  banner "Crew / New channel messages", silent when others sounded, which any channel of that
+  server opened in the app clears. Nothing readable at all is still an error and the generic
+  banner.
+- Restricted channels (per-channel subgroups): both push processes load their groups through
+  ONE helper, `fetch::channel_wake_mls` (x2-push, Dec 18). Until then the iPhone extension loaded
+  only the server's group, so every restricted-channel post was unread there ("more waiting",
+  or the generic banner), mentions included, while Android read them. A post opened in a
+  subgroup goes through the same gates as any other (`mls_envelope_fits_group`, signature,
+  `fetch_post_refused`, then `can_see_channel` -> `unplaced_post`), so a channel the stored
+  state hides is still told and never named (HOL-SEC-295). A channel restricted while the phone
+  slept is not in the stored list: its group is not loaded and its posts are unread.
+- What a channel wake loads (x2-push round 2, memory): only the groups it can show. A channel
+  the stored state hides is not loaded (its post is unread: the same nameless banner as
+  `unplaced_post`). The rest load smallest first while the stored bytes fit `WAKE_MLS_BYTES`
+  (iOS 4 MiB, elsewhere 24 MiB), the server's group counted first; past that, unread. A server
+  group over `WAKE_SERVER_MLS_BYTES` (iOS 5 MiB, about 1.5k members; elsewhere 64 MiB) loads
+  nothing: unread, never a killed extension. Measured (round 3): a 1.5k-member group (4.4 MiB
+  stored) costs +10.7 MB, +15.6 MB while a late frame opens one of its past epochs (a past
+  epoch unpacks the group's rows again), beside the real extension's ~3 MB. `MlsManager::load_groups` reads of the live store only those groups' rows
+  and the rows of no group (KeyPackages, key pairs: `mls_storage::live_row_group` tells them by
+  key), through a 256 KB page cache (`load_mls_rows_lean`). Until then every push fetch held
+  EVERY group's live rows (`load_from`, `scope_wanted`) and SQLite's 8 MB page cache filled with
+  them: measured on a Mac with the extension's metric (phys_footprint, `x2push_footprint_probe`),
+  a phone in three 1k-member servers took +18 MB for a wake of a 200-member one (0.15.2), +20 MB
+  with round 1's channel groups; now +5 MB for the same wake with 40 channel groups. Traps: a
+  scan that NAMES `v` pages in every value even when the row is skipped (`load_mls_rows_where`
+  reads keys first, then each kept value in one savepoint snapshot); a partial copy refuses a
+  whole save (`MlsManager.partial`), which would erase every group it did not load, so a failed
+  save ENDS its saving (every later save errs and the store keeps the snapshot it loaded; a
+  later delta would mix two generations of a group) and it never encrypts (an unsaved ratchet
+  step must not leave): drop it after one save. A RELEASE of the read's savepoint that fails
+  rolls back to it and releases it, else a pooled connection stays in that transaction. A
+  pre-0.13 blob still loads whole. `save_posts_read` reloads the same groups the same way.
+- The extension's page cache (round 3): `hollow_push_fetch_and_decrypt`, the extension's only
+  fetch entry and a process of its own, calls `messages::use_lean_page_cache` first, so every
+  connection that process opens (`MessageStore::open`, and so the lease pool) gets a 256 KB
+  cache instead of 8 MB, which SQLite fills and malloc keeps after the close. Never in
+  Android's `start_fetch_node` or the shared fetch code: that can run inside the app's process
+  (guard `x2push_only_the_extension_entry_makes_its_process_connections_lean`). Measured: the
+  0.15.2 full read of a 1k-member server fell from +23 MB to +13 MB; the scoped load gains
+  nothing (it already read lean, and the size scan reads no value pages).
+- Android, a mentions-only channel and a fetch that read nothing: still no banner
+  (`channelWakeShowsFallback`), since the push's mention flag is the sender's word. iOS shows
+  its generic one. Changed by x2-push: a mention in a restricted channel the stored state
+  hides used to alert on Android through `unplaced_post`; that group is no longer loaded, so
+  the post is unread and a mentions-only server stays silent. Accepted: that stored state
+  means access was lost (or regained while the phone slept, and the app shows it on open).
+
+**Peer text in a banner (`BannerText.line`).** Every line break (U+2028/2029 too) and run of
+spaces becomes one space, so a post cannot fake a second sender's line, and the direction
+overrides and isolates go. U+200E/200F/061C stay (ordinary in Hebrew and Arabic), as do ZWJ
+and ZWNJ. Used for DM and channel text, the hint's name, sender, server and channel names;
+names in the subtitle are cut at 30 characters. A channel name is free text, so in the
+subtitle it is ONE word (`BannerText.word`: every gap and blank-drawing character a hyphen,
+`#` and `,` gone, with their wide, small and lookalike forms such as `‚` `،` `♯`): "dev, also mentioned in #legal" shows as
+`#dev-also-mentioned-in-legal`, and only a real mention reads as one. The title keeps the
+lead channel's name as written.
+
+Tests: `scripts/nse_channel_banner_test.sh` (the marked part of the file, compiled alone),
+`test/nse_channel_banner_test.dart`, `test/ios_held_tap_test.dart`, Rust `w2push_*`.
 
 Scope: TEXT channel messages only in v1 — channel files/images and
 edits/deletes/reactions don't push (reconciled by channel sync).

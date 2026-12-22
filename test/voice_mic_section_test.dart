@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:hollow/src/core/services/sdp_sections.dart';
 import 'package:hollow/src/core/services/voice_service.dart';
+import 'package:hollow/src/core/voice/voice_chain_settings.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
 import 'helpers/fake_jsep.dart';
@@ -70,7 +71,7 @@ void main() {
     final (a, b) = await call();
     for (var i = 0; i < 10; i++) {
       final (who, peer) = i.isEven ? (a, b) : (b, a);
-      expect(await who.svc.updateNoiseSuppressAi(i % 4 < 2), isTrue);
+      expect(await who.svc.updateNoiseSuppression(i % 4 >= 2), isTrue);
       await renegotiate(who, peer);
       expect(a.pc.deliversTo(b.pc, micOf(a.pc)), isTrue, reason: 'a, step $i');
       expect(b.pc.deliversTo(a.pc, micOf(b.pc)), isTrue, reason: 'b, step $i');
@@ -81,15 +82,30 @@ void main() {
         reason: 'nothing to heal when re-captures take turns');
   });
 
+  test('only a noise suppression flip asks for a re-capture and a reneg',
+      () async {
+    final (a, _) = await call();
+    final limiter = a.svc.voiceChain.edit(
+        (s) => s.copyWith(limiter: s.limiter.copyWith(ceilingDb: -2.0)));
+    expect(await a.svc.updateVoiceChain(limiter), isFalse,
+        reason: 'a limiter edit is live: no re-capture, no reneg');
+    expect(await a.svc.updateNoiseSuppression(false), isTrue,
+        reason: 'WebRTC NS flips with it: re-capture + reneg');
+    expect(await a.svc.updateNoiseSuppression(false), isFalse);
+    expect(a.svc.voiceChain.limiter.ceilingDb, -2.0,
+        reason: 'the shorthand keeps the rest of the chain');
+    expect(a.svc.voiceChain.preset, isNot(VoicePreset.defaults));
+  });
+
   test('a mic the peer stopped goes back on a fresh section', () async {
     final (a, b) = await call();
-    await a.svc.updateNoiseSuppressAi(false);
+    await a.svc.updateNoiseSuppression(false);
     await renegotiate(a, b);
     // b's re-capture rides a's retired section's mirror; a stops that section
     // before b's offer lands, and b (losing the crossing) applies a's offer.
-    await b.svc.updateNoiseSuppressAi(false);
+    await b.svc.updateNoiseSuppression(false);
     await b.svc.createRenegotiationOffer();
-    await a.svc.updateNoiseSuppressAi(true);
+    await a.svc.updateNoiseSuppression(true);
     final offer = await a.svc.createRenegotiationOffer();
     await b.pc.setLocalDescription(RTCSessionDescription(null, 'rollback'));
     final answer = await b.svc.handleRenegotiationOffer(offer!);
@@ -106,11 +122,11 @@ void main() {
     VoiceService.peerVoiceHealWait = const Duration(milliseconds: 60);
     for (final healsItself in [false, true]) {
       final (a, b) = await call();
-      await a.svc.updateNoiseSuppressAi(false);
+      await a.svc.updateNoiseSuppression(false);
       await renegotiate(a, b);
-      await b.svc.updateNoiseSuppressAi(false);
+      await b.svc.updateNoiseSuppression(false);
       final bOffer = await b.svc.createRenegotiationOffer();
-      await a.svc.updateNoiseSuppressAi(true);
+      await a.svc.updateNoiseSuppression(true);
       await a.svc.createRenegotiationOffer();
       // a loses the crossing: it applies b's offer, which still sends on the
       // section a has stopped.

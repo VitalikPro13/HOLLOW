@@ -1,6 +1,5 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -40,8 +39,12 @@ class AccentHueNotifier extends Notifier<double> {
     }
   }
 
+  /// Changes the hue on screen only, for each step of a drag; its end saves
+  /// it through [setHue].
+  void show(double hue) => state = hue % 360;
+
   Future<void> setHue(double hue) async {
-    state = hue % 360;
+    show(hue);
     try {
       await storage_api.saveSetting(key: _hueKey, value: state.toString());
     } catch (e) {

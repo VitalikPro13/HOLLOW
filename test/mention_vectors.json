@@ -1,0 +1,33 @@
+{
+  "_comment": "Who a post names, judged by node/mentions.rs and drawn by lib/src/core/mention_names.dart. Both tests read this file. `people` is id to the names they go by; `named` the ids the post mentions; `tags` what is drawn as a tag, as written. `everyone` = the post mentions all members.",
+  "cases": [
+    {"people": {"m": ["Vitalik Pro"]}, "text": "hey @Vitalik Pro, look", "named": ["m"], "tags": ["@Vitalik Pro"]},
+    {"people": {"m": ["vitalik pro"]}, "text": "@VITALIK PRO", "named": ["m"], "tags": ["@VITALIK PRO"]},
+    {"people": {"m": ["zoë"]}, "text": "@Zoë!", "named": ["m"], "tags": ["@Zoë"]},
+    {"people": {"m": ["Vitalik Pro"]}, "text": "@Vitalik @Vitalik Pro", "named": ["m"], "tags": ["@Vitalik Pro"]},
+    {"people": {"m": ["ann"]}, "text": "İİİ @Ann", "named": ["m"], "tags": ["@Ann"]},
+    {"people": {"m": ["İpek"]}, "text": "@İPEK @İpek, @ipek", "named": ["m"], "tags": ["@İPEK", "@İpek"]},
+    {"people": {"m": ["Νίκος"]}, "text": "@ΝΊΚΟΣ, @Νίκος", "named": ["m"], "tags": ["@ΝΊΚΟΣ", "@Νίκος"]},
+    {"people": {"m": ["𐐀nn 🎈"]}, "text": "@𐐨NN 🎈🎈 @𐐀nn", "named": ["m"], "tags": ["@𐐨NN 🎈"]},
+    {"people": {"m": ["Vitalik Pro"]}, "text": "@Vitalik Professional", "named": [], "tags": []},
+    {"people": {"m": ["Vitalik"]}, "text": "@Vitalik_Pro", "named": [], "tags": []},
+    {"people": {"m": ["Vitalik"]}, "text": "x@Vitalik 1@Vitalik _@Vitalik é@Vitalik 𐐀@Vitalik", "named": [], "tags": []},
+    {"people": {"m": ["Vitalik"]}, "text": "(@Vitalik) @@Vitalik 🎈@Vitalik", "named": ["m"], "tags": ["@Vitalik", "@Vitalik", "@Vitalik"]},
+    {"people": {"m": ["Vitalik"]}, "text": "@Vitalikа @Vitalik² @Vitalik𐐀", "named": [], "tags": []},
+    {"people": {"m": ["Vitalik Pro"]}, "text": "Vitalik Pro", "named": [], "tags": []},
+    {"people": {"m": [" "]}, "text": "@ ", "named": [], "tags": []},
+    {"people": {"m": [" Ann "]}, "text": "@Ann hi", "named": ["m"], "tags": ["@Ann"]},
+    {"people": {"g": ["probe-g"], "x": ["probe-gx"]}, "text": "@probe-gx and @probe-g", "named": ["g", "x"], "tags": ["@probe-gx", "@probe-g"]},
+    {"people": {"g": ["probe-g"]}, "text": "@probe-gx", "named": [], "tags": []},
+    {"people": {"a": ["Alex"], "s": ["Alex Smith"], "t": ["Alex Smithson"], "twin": ["alex"]}, "text": "@Alex Smith hi", "named": ["s"], "tags": ["@Alex Smith"]},
+    {"people": {"a": ["Alex"], "s": ["Alex Smith"], "t": ["Alex Smithson"], "twin": ["alex"]}, "text": "@alex smithson", "named": ["t"], "tags": ["@alex smithson"]},
+    {"people": {"a": ["Alex"], "s": ["Alex Smith"], "t": ["Alex Smithson"], "twin": ["alex"]}, "text": "@Alex, hi", "named": ["a", "twin"], "tags": ["@Alex"]},
+    {"people": {"a": ["Alex"], "s": ["Alex Smith"], "t": ["Alex Smithson"], "twin": ["alex"]}, "text": "@Alex Smithers", "named": ["a", "twin"], "tags": ["@Alex"]},
+    {"people": {"a": ["Alex"], "s": ["Alex Smith"], "t": ["Alex Smithson"], "twin": ["alex"]}, "text": "@Alex Smith and @Alex", "named": ["a", "s", "twin"], "tags": ["@Alex Smith", "@Alex"]},
+    {"people": {"a": ["Alex"]}, "text": "@Alex Smith hi", "named": ["a"], "tags": ["@Alex"]},
+    {"people": {"a": ["Alex", "Alex the Great"], "twin": ["alex"]}, "text": "@Alex the Great", "named": ["a"], "tags": ["@Alex the Great"]},
+    {"people": {"a": ["a"], "ab": ["a b c"], "ac": ["a c"]}, "text": "@a b cd @a c", "named": ["a", "ac"], "tags": ["@a", "@a c"]},
+    {"people": {"a": ["Alex"]}, "text": "see @everyone", "everyone": true, "named": ["a"], "tags": ["@everyone"]},
+    {"people": {"a": ["Alex"]}, "text": "@Everyone", "named": [], "tags": []}
+  ]
+}

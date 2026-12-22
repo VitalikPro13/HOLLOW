@@ -57,6 +57,24 @@ pub struct PlacementRecord {
     pub confirmed: bool,
 }
 
+/// A heard manifest `h` stands only while its card is held, unexpired, and its post not
+/// deleted (the card shares the message store's database).
+const HEARD_CARD_LIVE: &str = "EXISTS (SELECT 1 FROM files f WHERE f.file_id = h.file_id
+     AND f.expired_at IS NULL AND f.hidden_at IS NULL
+     AND NOT EXISTS (SELECT 1 FROM channel_messages p WHERE p.message_id = f.message_id AND p.hidden_at IS NOT NULL)
+     AND NOT EXISTS (SELECT 1 FROM message_deletions d WHERE d.message_id = f.message_id))";
+
+/// Candidate manifests one card keeps at once.
+pub const MAX_CARD_CANDIDATES: i64 = 4;
+
+/// A candidate manifest of a card: who gave it and where it lives.
+pub struct HeardManifest {
+    pub source: String,
+    pub server_id: String,
+    pub channel_id: String,
+    pub manifest: super::pipeline::VaultManifest,
+}
+
 // ── Pure functions ───────────────────────────────────────────
 
 /// Compute the content ID for a block of data.
@@ -86,6 +104,10 @@ fn sanitize_path_component(s: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect()
 }
+
+/// Where answers wait beside a held copy a pin no rebuild proved contradicts. The dot
+/// keeps it apart from every server's directory (`sanitize_path_component` drops it).
+const STAGED_DIR: &str = ".staged";
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -180,6 +202,24 @@ impl ContentStore {
             ("manifests created index",
              "CREATE INDEX IF NOT EXISTS idx_vault_manifests_server_created
               ON vault_manifests (server_id, created_at)"),
+            // Manifests a card was handed (channel sync) or its author sent beside another
+            // creator's for the same content: candidates, one per giving identity and a few
+            // per card, read only by that card's own downloads, never served, repaired or
+            // judged by, until a rebuild the card accepts proves one.
+            ("vault_heard_manifests table",
+             "CREATE TABLE IF NOT EXISTS vault_heard_manifests (
+                file_id       TEXT    NOT NULL,
+                source        TEXT    NOT NULL,
+                content_id    TEXT    NOT NULL,
+                server_id     TEXT    NOT NULL,
+                channel_id    TEXT    NOT NULL,
+                manifest_json TEXT    NOT NULL,
+                heard_at      INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (file_id, source)
+            )"),
+            ("heard manifests content index",
+             "CREATE INDEX IF NOT EXISTS idx_vault_heard_by_content
+              ON vault_heard_manifests (content_id)"),
             ("vault_member_status table",
              "CREATE TABLE IF NOT EXISTS vault_member_status (
                 peer_id     TEXT    NOT NULL,
@@ -188,12 +228,30 @@ impl ContentStore {
                 PRIMARY KEY (peer_id, server_id)
             )"),
         ];
+        // A pre-release build kept one heard manifest per content, without a source: those
+        // rows are unproven and asked for again, so the table goes.
+        let unsourced = conn
+            .prepare("SELECT 1 FROM pragma_table_info('vault_heard_manifests') WHERE name = 'source'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map(|has| !has)
+            .unwrap_or(false);
+        if unsourced {
+            crate::storage::messages::ddl(&conn, "old heard manifests", "DROP TABLE IF EXISTS vault_heard_manifests")?;
+        }
         for (what, sql) in VAULT_SCHEMA {
             crate::storage::messages::ddl(&conn, what, sql)?;
         }
 
         std::fs::create_dir_all(base_dir)
             .map_err(|e| format!("Failed to create vault base dir: {e}"))?;
+        // Staged answers live only as long as the download that asked for them.
+        static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+        if let Ok(mut swept) = SWEPT.lock()
+            && !swept.iter().any(|dir| dir == base_dir)
+        {
+            swept.push(base_dir.to_path_buf());
+            let _ = std::fs::remove_dir_all(base_dir.join(STAGED_DIR));
+        }
 
         Ok(ContentStore {
             conn,
@@ -318,6 +376,37 @@ impl ContentStore {
             .map_err(|e| format!("Failed to delete shard record: {e}"))?;
 
         Ok(())
+    }
+
+    fn staged_path(&self, cid: &str, si: u16) -> PathBuf {
+        self.base_dir.join(STAGED_DIR).join(format!("{}.shard", shard_key(cid, si)))
+    }
+
+    /// Keep an answer we asked for beside the held copy of shard `si`, which a pin no
+    /// rebuild proved contradicts: nothing but a rebuild of `cid` reads it, never a holder
+    /// asking us, and it never counts as held.
+    pub fn stage_shard(&self, cid: &str, si: u16, data: &[u8]) -> Result<(), String> {
+        let path = self.staged_path(cid, si);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create the staging dir: {e}"))?;
+        }
+        std::fs::write(&path, data).map_err(|e| format!("Failed to stage shard: {e}"))
+    }
+
+    /// The answer staged for shard `si` of `cid`, if one waits.
+    pub fn staged_shard(&self, cid: &str, si: u16) -> Option<Vec<u8>> {
+        std::fs::read(self.staged_path(cid, si)).ok()
+    }
+
+    pub fn has_staged(&self, cid: &str, si: u16) -> bool {
+        self.staged_path(cid, si).exists()
+    }
+
+    /// Drop the answers staged for the first `n` shards of `cid`.
+    pub fn drop_staged(&self, cid: &str, n: usize) {
+        for si in 0..n.min(u16::MAX as usize) {
+            let _ = std::fs::remove_file(self.staged_path(cid, si as u16));
+        }
     }
 
     /// Delete all shards for a content item. Returns count deleted.
@@ -694,6 +783,177 @@ impl ContentStore {
                 ],
             )
             .map_err(|e| format!("Failed to save manifest: {e}"))
+    }
+
+    /// Keep `manifest` as a candidate of card `file_id`, given by identity `source` (a
+    /// member that handed it over, or its creator beside another creator's manifest for
+    /// that content). Each source's newest stands; a card keeps [`MAX_CARD_CANDIDATES`],
+    /// a newcomer past them only when it is the card's `author`'s (in place of another's).
+    /// A claim on another card never touches this one's. True when kept.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hear_manifest(
+        &self,
+        file_id: &str,
+        source: &str,
+        author: &str,
+        server_id: &str,
+        channel_id: &str,
+        manifest: &super::pipeline::VaultManifest,
+        heard_at: i64,
+    ) -> Result<bool, String> {
+        let json = serde_json::to_string(manifest)
+            .map_err(|e| format!("Failed to serialize manifest: {e}"))?;
+        // A savepoint: it nests inside a page's batch (`batch`) and stands alone too.
+        self.conn.execute_batch("SAVEPOINT hear").map_err(|e| format!("Failed to keep a handed manifest: {e}"))?;
+        let kept = self.hear_manifest_in(file_id, source, author, server_id, channel_id, &manifest.content_id, &json, heard_at);
+        let end = if kept.is_ok() { "RELEASE hear" } else { "ROLLBACK TO hear; RELEASE hear" };
+        let _ = self.conn.execute_batch(end);
+        kept
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hear_manifest_in(
+        &self,
+        file_id: &str,
+        source: &str,
+        author: &str,
+        server_id: &str,
+        channel_id: &str,
+        content_id: &str,
+        json: &str,
+        heard_at: i64,
+    ) -> Result<bool, String> {
+        let tx = &self.conn;
+        let (held, mine): (i64, i64) = tx
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(source = ?2), 0) FROM vault_heard_manifests WHERE file_id = ?1",
+                params![file_id, source],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| format!("Failed to count a card's handed manifests: {e}"))?;
+        if mine == 0 && held >= MAX_CARD_CANDIDATES {
+            if source != author {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM vault_heard_manifests WHERE rowid = (SELECT rowid FROM vault_heard_manifests
+                 WHERE file_id = ?1 AND source != ?2 ORDER BY heard_at DESC, source DESC LIMIT 1)",
+                params![file_id, author],
+            )
+            .map_err(|e| format!("Failed to make room for the author's manifest: {e}"))?;
+        }
+        tx.execute(
+            "INSERT INTO vault_heard_manifests (file_id, source, content_id, server_id, channel_id, manifest_json, heard_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(file_id, source) DO UPDATE SET content_id = excluded.content_id,
+                server_id = excluded.server_id, channel_id = excluded.channel_id,
+                manifest_json = excluded.manifest_json, heard_at = excluded.heard_at",
+            params![file_id, source, content_id, server_id, channel_id, json, heard_at],
+        )
+        .map_err(|e| format!("Failed to keep a handed manifest: {e}"))?;
+        Ok(true)
+    }
+
+    /// Run `f` in one transaction (a page's handed manifests land together).
+    pub fn batch<T>(&self, f: impl FnOnce(&Self) -> T) -> T {
+        let begun = self.conn.execute_batch("BEGIN IMMEDIATE").is_ok();
+        let out = f(self);
+        if begun && self.conn.execute_batch("COMMIT").is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        out
+    }
+
+    /// The candidate card `fid` tries first, while the card is live: its `author`'s,
+    /// else the one heard first.
+    pub fn card_candidate(&self, fid: &str, author: &str) -> Result<Option<HeardManifest>, String> {
+        self.heard_rows(
+            &format!("h.file_id = ?1 AND {HEARD_CARD_LIVE} ORDER BY h.source != ?2, h.heard_at, h.source LIMIT 1"),
+            params![fid, author],
+        )
+        .map(|mut rows| rows.pop())
+    }
+
+    /// Candidate `source` of card `fid` while it names `cid` and the card is live.
+    pub fn candidate_of(&self, fid: &str, source: &str, cid: &str) -> Result<Option<HeardManifest>, String> {
+        self.heard_rows(
+            &format!("h.file_id = ?1 AND h.source = ?2 AND h.content_id = ?3 AND {HEARD_CARD_LIVE}"),
+            params![fid, source, cid],
+        )
+        .map(|mut rows| rows.pop())
+    }
+
+    /// Every live candidate of card `fid`.
+    pub fn card_candidates(&self, fid: &str) -> Result<Vec<HeardManifest>, String> {
+        self.heard_rows(&format!("h.file_id = ?1 AND {HEARD_CARD_LIVE} ORDER BY h.heard_at, h.source"), params![fid])
+    }
+
+    fn heard_rows(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<HeardManifest>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT h.source, h.server_id, h.channel_id, h.manifest_json FROM vault_heard_manifests h WHERE {filter}"
+            ))
+            .map_err(|e| format!("Failed to prepare a handed manifest query: {e}"))?;
+        let rows = stmt
+            .query_map(args, |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get::<_, String>(3)?)))
+            .map_err(|e| format!("Failed to read a handed manifest: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (source, server_id, channel_id, json) = row.map_err(|e| format!("Failed to read a handed manifest: {e}"))?;
+            let manifest = serde_json::from_str(&json).map_err(|e| format!("Failed to deserialize a handed manifest: {e}"))?;
+            out.push(HeardManifest { source, server_id, channel_id, manifest });
+        }
+        Ok(out)
+    }
+
+    /// The content card `fid`'s first live candidate names.
+    pub fn heard_content_of_card(&self, fid: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                &format!("SELECT h.content_id FROM vault_heard_manifests h WHERE h.file_id = ?1 AND {HEARD_CARD_LIVE}
+                          ORDER BY h.heard_at, h.source LIMIT 1"),
+                params![fid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to read a handed manifest: {e}"))
+    }
+
+    /// Drop candidate `source` of card `fid`: a rebuild proved it wrong, or no member
+    /// holds a shard of what it names.
+    pub fn forget_candidate(&self, fid: &str, source: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM vault_heard_manifests WHERE file_id = ?1 AND source = ?2", params![fid, source])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to drop a handed manifest: {e}"))
+    }
+
+    /// Drop every candidate of card `fid`: it is linked, or gone.
+    pub fn forget_heard_card(&self, fid: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM vault_heard_manifests WHERE file_id = ?1", params![fid])
+            .map(|_| ())
+            .map_err(|e| format!("Failed to drop a handed manifest: {e}"))
+    }
+
+    /// Every card with a candidate as (card file id, server, the card's post time in
+    /// seconds when the card is live), for the retention sweep.
+    pub fn heard_cards(&self) -> Result<Vec<(String, String, Option<i64>)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT h.file_id, MIN(h.server_id),
+                        MIN(CASE WHEN {HEARD_CARD_LIVE} THEN (SELECT CASE WHEN f.created_at > 100000000000
+                             THEN f.created_at / 1000 ELSE f.created_at END FROM files f WHERE f.file_id = h.file_id) END)
+                 FROM vault_heard_manifests h GROUP BY h.file_id"
+            ))
+            .map_err(|e| format!("Failed to prepare handed manifests query: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| format!("Failed to query handed manifests: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read a handed manifest: {e}"))
     }
 
     /// Where a manifest lives: `(server_id, channel_id, creator_peer_id)`.

@@ -290,6 +290,18 @@ pub(crate) struct StoredFile {
     pub evicted_at: Option<i64>,
 }
 
+/// One own GIF: a rail blob of kind `gif` this device keeps for sending.
+#[derive(Clone, Debug)]
+pub(crate) struct PersonalGifRow {
+    pub hash: String,
+    /// A private label; no message carries it.
+    pub name: String,
+    pub w: u32,
+    pub h: u32,
+    /// `"upload"` | `"saved"`.
+    pub source: String,
+}
+
 /// One sticker of the user's personal vault. `pack` is a free-form group name (`""`
 /// = ungrouped) and `(pack, hash)` is the row identity, not the name.
 #[derive(Clone, Debug)]
@@ -311,18 +323,22 @@ mod fetch_kept;
 mod media_budget;
 pub(crate) use media_budget::{file_completions, BudgetRow};
 pub(crate) use fetch_kept::{KeptFrame, KeptPool};
+mod posts_read;
 mod change_keys;
 mod dm_change_keys;
 pub(crate) use dm_change_keys::{DM_GAP_PAGE_ROWS, DM_UNREACTS_PER_PARTY};
+mod dm_holes;
+pub(crate) use dm_holes::DmHole;
+mod dm_pane_page;
 mod keep_window;
 mod placements;
 pub(crate) use placements::{NewPlacement, PlacementRow, PlacementSet};
-pub(crate) use keep_window::{window_bound, KEEP_GRACE_MS};
+pub(crate) use keep_window::{peer_now, window_bound, KEEP_GRACE_MS};
 mod mid_sweep;
 #[cfg(test)]
 pub(crate) use mid_sweep::{no_reask_for_test, Swept, REASK_IDS_MAX};
 #[cfg(test)]
-pub(crate) use keep_window::{clock_trusted, peer_now, retention_arm, trust_clock_for_test};
+pub(crate) use keep_window::{clock_trusted, retention_arm, trust_clock_for_test};
 pub(crate) use change_keys::{differing as differing_change_days, CHANGE_PAGE_ROWS, CHANGE_SCAN_MAX, REFRESH_BATCH};
 
 /// Encrypted SQLite message store.
@@ -677,8 +693,8 @@ pub struct HistoryCoverage {
 /// Ids one by-id read names at most.
 pub const BY_ID_MAX: usize = 64;
 
-/// Rows one history-clear transaction deletes, so the node's writers never wait on
-/// the whole clear.
+/// Rows one history-clear or prune transaction deletes at most, so the node's writers
+/// never wait on the whole clear; a slow batch halves the next ([`LockTurns`]).
 const CLEAR_BATCH_ROWS: i64 = 2000;
 
 /// Cleared ids a channel remembers within `CLEAR_SKEW_MS` of its floor; past it the
@@ -793,13 +809,122 @@ pub(crate) fn release_free_pages_in_steps(conn: &Connection) {
 /// The next step's page count: doubled after a quick step, halved after one that held
 /// the lock past [`FREE_STEP_HOLD`], so a step holds it about that long on any device.
 pub(crate) fn next_free_step(pages: u32, took: std::time::Duration) -> u32 {
+    scaled_step(pages.into(), took, 16, 16_384) as u32
+}
+
+/// `n` doubled after a step quicker than a quarter of [`FREE_STEP_HOLD`], halved after
+/// one past it, within `min..=max`.
+fn scaled_step(n: i64, took: std::time::Duration, min: i64, max: i64) -> i64 {
     if took < FREE_STEP_HOLD / 4 {
-        pages.saturating_mul(2).min(16_384)
+        n.saturating_mul(2).min(max)
     } else if took > FREE_STEP_HOLD {
-        (pages / 2).max(16)
+        (n / 2).max(min)
     } else {
-        pages
+        n
     }
+}
+
+/// The rows of the batch after one of `rows` that held the lock `took`.
+pub(crate) fn clear_batch_after(rows: i64, took: std::time::Duration) -> i64 {
+    scaled_step(rows, took, 128, CLEAR_BATCH_ROWS)
+}
+
+/// The write lock shared by the batches of a clear or prune and every other connection:
+/// batches run back to back until together they held it [`FREE_STEP_HOLD`], then a
+/// [`WRITER_GAP`] pause lets a waiting writer in. Back to back, a writer sleeping in its
+/// busy handler misses every gap between two batches and waits for the whole clear, past
+/// `busy_timeout` on a slow device ("database is locked").
+pub(crate) struct LockTurns {
+    rows: i64,
+    held: std::time::Duration,
+}
+
+impl LockTurns {
+    pub(crate) fn new() -> Self {
+        Self { rows: CLEAR_BATCH_ROWS, held: std::time::Duration::ZERO }
+    }
+
+    /// One batch transaction; `body` gets the rows it may take. A batch that held the
+    /// lock past [`FREE_STEP_HOLD`] halves the next, a quick one doubles it, never past
+    /// [`CLEAR_BATCH_ROWS`].
+    fn batch<T>(&mut self, conn: &Connection, body: impl FnOnce(&Connection, i64) -> Result<T, String>) -> Result<T, String> {
+        let rows = self.rows;
+        let (out, took) = in_write_tx_timed(conn, |c| body(c, rows));
+        self.held += took;
+        self.rows = clear_batch_after(rows, took);
+        out
+    }
+
+    /// Count `took` of other work under the write lock into this turn.
+    pub(crate) fn charge(&mut self, took: std::time::Duration) {
+        self.held += took;
+    }
+
+    /// Whether the writers' pause is due before the next batch (it then starts a new turn).
+    pub(crate) fn pause_due(&mut self) -> bool {
+        let due = self.held >= FREE_STEP_HOLD;
+        if due {
+            self.held = std::time::Duration::ZERO;
+        }
+        due
+    }
+}
+
+/// [`LockTurns`] with the writers' pause they take when one is due, shared by every
+/// prune of one keep pass (each server's retention, then the window) and their page
+/// releases: a turn per prune let many small ones run back to back with no gap.
+pub(crate) struct PacedTurns<'a> {
+    turns: LockTurns,
+    pause: &'a mut dyn FnMut(std::time::Duration),
+}
+
+impl<'a> PacedTurns<'a> {
+    pub(crate) fn new(pause: &'a mut dyn FnMut(std::time::Duration)) -> Self {
+        Self { turns: LockTurns::new(), pause }
+    }
+
+    /// The writers' pause, when one is due.
+    pub(crate) fn before_batch(&mut self) {
+        if self.turns.pause_due() {
+            (self.pause)(WRITER_GAP);
+        }
+    }
+
+    /// One batch transaction after the pause due, as [`LockTurns`] runs it.
+    pub(crate) fn batch<T>(&mut self, conn: &Connection, body: impl FnOnce(&Connection, i64) -> Result<T, String>) -> Result<T, String> {
+        self.before_batch();
+        self.turns.batch(conn, body)
+    }
+
+    /// Count `took` of other work under the write lock into this turn.
+    pub(crate) fn charge(&mut self, took: std::time::Duration) {
+        self.turns.charge(took);
+    }
+
+    /// Every free page back in [`FreePages`] steps, the writers' pause after each but the
+    /// last as [`release_free_pages_in_steps`] takes it (a step is sized to hold the lock
+    /// about a turn); the last step's hold stays in the turn for what follows.
+    pub(crate) fn release_free_pages(&mut self, conn: &Connection) {
+        let mut release = FreePages::new();
+        self.before_batch();
+        loop {
+            let started = std::time::Instant::now();
+            let more = release.step(conn);
+            self.charge(started.elapsed());
+            if !more {
+                break;
+            }
+            self.turns.held = std::time::Duration::ZERO;
+            (self.pause)(WRITER_GAP);
+        }
+    }
+}
+
+/// A clear's finish driven a batch at a time, so a caller can let go of its own lock
+/// between two batches ([`MessageStore::clear_finish_step`]).
+pub(crate) struct ClearFinish {
+    pub(crate) turns: LockTurns,
+    messages: u64,
 }
 
 /// [`release_free_pages_in_steps`], each pause through `pause` (a test seam).
@@ -1027,12 +1152,21 @@ fn erase_held_blob_ref(conn: &Connection, fid: &str) -> Result<(), String> {
 /// Run `body` in one `BEGIN IMMEDIATE` transaction: committed whole, or rolled back
 /// whole on any error.
 fn in_write_tx<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
-    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| format!("begin: {e}"))?;
+    in_write_tx_timed(conn, body).0
+}
+
+/// [`in_write_tx`], with how long it held the write lock: from the lock taken (a wait for
+/// it is not this transaction's hold) through the commit, whose WAL writes hold it too.
+fn in_write_tx_timed<T>(conn: &Connection, body: impl FnOnce(&Connection) -> Result<T, String>) -> (Result<T, String>, std::time::Duration) {
+    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE") {
+        return (Err(format!("begin: {e}")), std::time::Duration::ZERO);
+    }
+    let started = std::time::Instant::now();
     let done = body(conn).and_then(|out| conn.execute_batch("COMMIT").map(|_| out).map_err(|e| format!("commit: {e}")));
     if done.is_err() {
         let _ = conn.execute_batch("ROLLBACK");
     }
-    done
+    (done, started.elapsed())
 }
 
 /// Remember the ids a clear takes within `CLEAR_SKEW_MS` of a channel's floor (the
@@ -1723,6 +1857,33 @@ pub(crate) fn dm_mid_refused(mid: &str, local_master: &str, peer_id: &str, is_mi
     crate::node::mid_commit::refused(mid, author, context)
 }
 
+/// The page cache of a connection opened here, in KiB.
+const PAGE_CACHE_KIB: i64 = 8000;
+
+/// The page cache of every connection this process opens once [`use_lean_page_cache`]
+/// ran, in KiB: SQLite fills the 8 MB one and malloc keeps it after the close.
+pub(crate) const LEAN_PAGE_CACHE_KIB: i64 = 256;
+
+static LEAN_PAGE_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Every connection this process opens from now on gets the small page cache. Only the
+/// iPhone notification extension's entry sets it: a process of its own that iOS kills
+/// at about 24 MB. Never Android's fetch node, which can run inside the app.
+pub(crate) fn use_lean_page_cache() {
+    LEAN_PAGE_CACHE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The page cache a connection opened now gets, in KiB.
+pub(crate) fn page_cache_kib() -> i64 {
+    if LEAN_PAGE_CACHE.load(std::sync::atomic::Ordering::Relaxed) { LEAN_PAGE_CACHE_KIB } else { PAGE_CACHE_KIB }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The next MLS row read's RELEASE fails, as SQLite's own could.
+    pub(crate) static FAIL_MLS_READ_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// Opens made on this thread, so a test can prove an event-loop handler left the
@@ -1779,9 +1940,10 @@ impl MessageStore {
         conn.execute_batch(&format!(
             "{journal_pragma}
              PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = -8000;
+             PRAGMA cache_size = -{};
              PRAGMA temp_store = MEMORY;
-             PRAGMA busy_timeout = 4000;"
+             PRAGMA busy_timeout = 4000;",
+            page_cache_kib()
         )).map_err(|e| format!("Failed to set performance PRAGMAs: {e}"))?;
 
         // The schema DDL used to replay on EVERY open, costing real milliseconds on the
@@ -2122,6 +2284,19 @@ impl MessageStore {
                 added_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (pack, hash)
             )"),
+            // Own GIFs (uploads and GIFs saved from a chat), local only like the sticker
+            // vault. Bytes live in emote_blobs under kind='gif'; `name` is a private label
+            // no message carries.
+            ("personal_gifs table",
+             "CREATE TABLE IF NOT EXISTS personal_gifs (
+                hash     TEXT PRIMARY KEY,
+                name     TEXT NOT NULL DEFAULT '',
+                w        INTEGER NOT NULL DEFAULT 0,
+                h        INTEGER NOT NULL DEFAULT 0,
+                source   TEXT NOT NULL DEFAULT '',
+                added_at INTEGER NOT NULL DEFAULT 0,
+                position INTEGER NOT NULL DEFAULT 0
+            )"),
             // MLS identity (singleton row, id=1).
             ("mls_identity table",
              "CREATE TABLE IF NOT EXISTS mls_identity (
@@ -2451,6 +2626,9 @@ impl MessageStore {
         // Asset rail: emote_blobs generalizes to every content-addressed kind. The kind
         // is LOCAL bookkeeping for caps and eviction and never rides the wire.
         migrate(conn, "ALTER TABLE emote_blobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'emote';");
+        // A sticker's place in its pack. Rows from before it all read 0 and keep their
+        // upload order through `added_at`.
+        migrate(conn, "ALTER TABLE personal_stickers ADD COLUMN position INTEGER NOT NULL DEFAULT 0;");
 
         // Stream overlay images (#97) live apart from the asset rail, so an overlay
         // write never claims a hash the rail serves and the rail never sees one.
@@ -2859,6 +3037,7 @@ impl MessageStore {
                 pk           TEXT NOT NULL
             )")?;
         fetch_kept::create(conn)?;
+        posts_read::create(conn)?;
         change_keys::create(conn)?;
         if let Err(e) = change_keys::upgrade_if_empty(conn) {
             crate::hollow_log!("[HOLLOW] channel change keys wait for the startup window: {e}");
@@ -2872,6 +3051,7 @@ impl MessageStore {
         // Storage node offers and own node settings (storage nodes phase 1, S3).
         node_store::create_tables(conn)?;
         mid_sweep::create(conn)?;
+        dm_holes::create(conn)?;
 
         Ok(())
     }
@@ -4089,7 +4269,12 @@ impl MessageStore {
             self.get_latest_dm_timestamp(peer_id)
         };
         let since = (latest.unwrap_or(None).unwrap_or(0) - SYNC_LOOKBACK_MS).max(0);
-        (since, gap_window(since).and_then(|(from, until)| self.dm_gap_digest(peer_id, from, until).ok()))
+        // A return's hole above every row we hold: catch up from its top, never walk it.
+        let since = self.dm_hole(peer_id).filter(|h| h.returned).map_or(since, |h| since.max(h.below.saturating_sub(SYNC_LOOKBACK_MS)));
+        // A hole's lack is the filler's to fetch, never shown as missing days.
+        let held = self.dm_held_from(peer_id).unwrap_or(i64::MIN);
+        let window = gap_window(since).map(|(from, until)| (from.max(held), until)).filter(|(from, until)| from < until);
+        (since, window.and_then(|(from, until)| self.dm_gap_digest(peer_id, from, until).ok()))
     }
 
     /// Digest of what we hold in one channel behind our newest message minus the
@@ -5036,6 +5221,14 @@ impl MessageStore {
     /// (`release_cleared_pages`, or a step at a time outside its own lock). Nothing is
     /// sent: other members keep theirs.
     pub fn clear_history_in(&self, server_id: Option<&str>, channels: &[(String, String)], now_ms: i64) -> Result<ClearedHistory, String> {
+        self.mark_cleared_history(server_id, channels, now_ms)?;
+        self.finish_cleared_history()
+    }
+
+    /// The first half of [`Self::clear_history_in`]: the floors, remembered ids and
+    /// dropped holes, in one transaction committed before any row goes, so a clear cut
+    /// short anywhere after it finishes at the next start.
+    pub(crate) fn mark_cleared_history(&self, server_id: Option<&str>, channels: &[(String, String)], now_ms: i64) -> Result<(), String> {
         in_write_tx(&self.conn, |conn| {
             let err = |what: &'static str| move |e: rusqlite::Error| format!("{what}: {e}");
             conn.execute(
@@ -5081,20 +5274,37 @@ impl MessageStore {
             }
             Ok(())
         })
-        .map_err(|e| format!("Failed to mark the cleared history: {e}"))?;
-        self.finish_cleared_history()
+        .map_err(|e| format!("Failed to mark the cleared history: {e}"))
     }
 
     /// Delete every row the floors refuse, with its edits, deletions, reactions and file
-    /// rows, a batch per transaction; the pages go back after (`release_cleared_pages`).
-    /// The second half of a clear, and at start the rest of one a crash or kill cut short.
+    /// rows, a batch per transaction with the writers' pauses between ([`LockTurns`]);
+    /// the pages go back after (`release_cleared_pages`). The second half of a clear, and
+    /// at start the rest of one a crash or kill cut short.
     pub fn finish_cleared_history(&self) -> Result<ClearedHistory, String> {
+        self.finish_cleared_history_paced(&mut std::thread::sleep)
+    }
+
+    /// [`Self::finish_cleared_history`], each writers' pause through `pause` (a test seam,
+    /// or nothing where no other connection writes meanwhile).
+    pub(crate) fn finish_cleared_history_paced(&self, pause: &mut dyn FnMut(std::time::Duration)) -> Result<ClearedHistory, String> {
+        let Some(mut clear) = self.start_clear_finish()? else { return Ok(ClearedHistory::default()) };
+        while self.clear_finish_step(&mut clear)? {
+            if clear.turns.pause_due() {
+                pause(WRITER_GAP);
+            }
+        }
+        self.end_clear_finish(clear)
+    }
+
+    /// Ready [`Self::finish_cleared_history`]'s batches; `None` when no clear is pending.
+    pub(crate) fn start_clear_finish(&self) -> Result<Option<ClearFinish>, String> {
         let pending: bool = self
             .conn
             .query_row("SELECT EXISTS (SELECT 1 FROM channel_floors) OR EXISTS (SELECT 1 FROM channel_cleared_files)", [], |r| r.get(0))
             .map_err(|e| format!("Failed to read the floors: {e}"))?;
         if !pending {
-            return Ok(ClearedHistory::default());
+            return Ok(None);
         }
         self.conn
             .execute_batch(
@@ -5104,14 +5314,17 @@ impl MessageStore {
             )
             .map_err(|e| format!("Failed to prepare the clear: {e}"))?;
         self.mark_cleared_near_floors().map_err(|e| format!("Failed to find the cleared rows: {e}"))?;
-        let mut cleared = ClearedHistory::default();
-        loop {
-            let batch = in_write_tx(&self.conn, |conn| {
+        Ok(Some(ClearFinish { turns: LockTurns::new(), messages: 0 }))
+    }
+
+    /// One batch of a clear's finish; whether it deleted rows (another batch follows).
+    pub(crate) fn clear_finish_step(&self, clear: &mut ClearFinish) -> Result<bool, String> {
+        let batch = clear
+            .turns
+            .batch(&self.conn, |conn, limit| {
                 let run = |sql: &str| conn.execute_batch(sql).map_err(|e| e.to_string());
                 run("DELETE FROM temp.clear_batch")?;
-                let rows = conn
-                    .execute(CLEAR_BATCH_SELECT, [CLEAR_BATCH_ROWS])
-                    .map_err(|e| e.to_string())?;
+                let rows = conn.execute(CLEAR_BATCH_SELECT, [limit]).map_err(|e| e.to_string())?;
                 if rows > 0 {
                     count_cleared_batch(conn).map_err(|e| e.to_string())?;
                     run(CLEAR_BATCH_DELETE)?;
@@ -5119,11 +5332,13 @@ impl MessageStore {
                 Ok(rows)
             })
             .map_err(|e| format!("Failed to clear messages: {e}"))?;
-            if batch == 0 {
-                break;
-            }
-            cleared.messages += batch as u64;
-        }
+        clear.messages += batch as u64;
+        Ok(batch > 0)
+    }
+
+    /// What a finished clear took: its rows, and every cleared file still to unlink.
+    pub(crate) fn end_clear_finish(&self, clear: ClearFinish) -> Result<ClearedHistory, String> {
+        let mut cleared = ClearedHistory { messages: clear.messages, ..ClearedHistory::default() };
         let mut stmt = self
             .conn
             .prepare("SELECT file_id, file_ext FROM channel_cleared_files")
@@ -6291,74 +6506,61 @@ impl MessageStore {
             .unwrap_or(0) as u32
     }
 
-    /// Count unread and mention-containing messages for a channel. A message counts as
-    /// a mention if it contains any pattern in `mention_patterns` or has a reply_to.
-    pub fn count_unread_channel_with_mentions(
+    /// Count a channel's unread posts and those `mentions_me` says mention us. It is
+    /// handed the text (empty unless it holds an `@`) and the replied-to post's author, and
+    /// asked only about a post that has either.
+    pub(crate) fn count_unread_channel_with_mentions(
         &self,
         server_id: &str,
         channel_id: &str,
         last_seen_message_id: Option<&str>,
-        mention_patterns: &[String],
-    ) -> (u32, u32) {
-        let mut mention_clauses = Vec::new();
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        param_values.push(Box::new(server_id.to_string()));
-        param_values.push(Box::new(channel_id.to_string()));
-
-        param_values.push(Box::new(format!("seen_ts:ch:{server_id}:{channel_id}")));
-        let mut param_idx = 4;
+        mut mentions_me: impl FnMut(&str, Option<String>) -> bool,
+    ) -> Result<(u32, u32), String> {
         // The same three-mark floor as `count_unread_channel`; with no pointer the
         // sibling mark and our own newest post still floor, else everything counts.
-        let seen_filter = if let Some(mid) = last_seen_message_id {
-            param_values.push(Box::new(mid.to_string()));
-            let f = format!(
-                "AND timestamp > (SELECT MAX(v) FROM (
-                     SELECT s.timestamp AS v FROM channel_messages s
-                       WHERE s.server_id = ?1 AND s.channel_id = ?2 AND s.message_id = ?{param_idx}
-                     UNION ALL SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = ?3
-                     UNION ALL SELECT MAX(o.timestamp) FROM channel_messages o
-                       WHERE o.server_id = ?1 AND o.channel_id = ?2 AND o.is_mine = 1
-                     UNION ALL SELECT COALESCE(c.exact_from, c.floor_ts) FROM channel_floors c
-                       WHERE c.server_id = ?1 AND c.channel_id = ?2))"
-            );
-            param_idx += 1;
-            f
+        let seen_filter = if last_seen_message_id.is_some() {
+            "AND m.timestamp > (SELECT MAX(v) FROM (
+                 SELECT s.timestamp AS v FROM channel_messages s
+                   WHERE s.server_id = ?1 AND s.channel_id = ?2 AND s.message_id = ?4
+                 UNION ALL SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = ?3
+                 UNION ALL SELECT MAX(o.timestamp) FROM channel_messages o
+                   WHERE o.server_id = ?1 AND o.channel_id = ?2 AND o.is_mine = 1
+                 UNION ALL SELECT COALESCE(c.exact_from, c.floor_ts) FROM channel_floors c
+                   WHERE c.server_id = ?1 AND c.channel_id = ?2))"
         } else {
-            "AND timestamp > COALESCE((SELECT MAX(v) FROM (
+            "AND m.timestamp > COALESCE((SELECT MAX(v) FROM (
                  SELECT CAST(value AS INTEGER) AS v FROM app_settings WHERE key = ?3
                  UNION ALL SELECT MAX(o.timestamp) FROM channel_messages o
                    WHERE o.server_id = ?1 AND o.channel_id = ?2 AND o.is_mine = 1
                  UNION ALL SELECT COALESCE(c.exact_from, c.floor_ts) FROM channel_floors c
                    WHERE c.server_id = ?1 AND c.channel_id = ?2)), -1)"
-                .to_string()
         };
-
-        for pattern in mention_patterns {
-            mention_clauses.push(format!("text LIKE ?{param_idx}"));
-            param_values.push(Box::new(format!("%{pattern}%")));
-            param_idx += 1;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT CASE WHEN instr(m.text, '@') > 0 THEN m.text ELSE '' END,
+                        (SELECT r.sender_id FROM channel_messages r WHERE r.message_id = m.reply_to_mid)
+                 FROM channel_messages m
+                 WHERE m.server_id = ?1 AND m.channel_id = ?2 {seen_filter}
+                   AND m.hidden_at IS NULL AND m.is_mine = 0"
+            ))
+            .map_err(|e| format!("Failed to prepare unread count: {e}"))?;
+        let seen_key = format!("seen_ts:ch:{server_id}:{channel_id}");
+        let mut args: Vec<&dyn rusqlite::types::ToSql> = vec![&server_id, &channel_id, &seen_key];
+        if let Some(mid) = &last_seen_message_id {
+            args.push(mid);
         }
-        // Any reply counts as a mention, matching the live path.
-        mention_clauses.push("reply_to_mid IS NOT NULL".to_string());
-
-        let mention_expr = mention_clauses.join(" OR ");
-        let sql = format!(
-            "SELECT COUNT(*), COUNT(CASE WHEN ({mention_expr}) THEN 1 END)
-             FROM channel_messages
-             WHERE server_id = ?1 AND channel_id = ?2 {seen_filter}
-               AND hidden_at IS NULL AND is_mine = 0"
-        );
-
-        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
-        self.conn
-            .query_row(&sql, params_refs.as_slice(), |row| {
-                Ok((
-                    row.get::<_, i64>(0).unwrap_or(0) as u32,
-                    row.get::<_, i64>(1).unwrap_or(0) as u32,
-                ))
-            })
-            .unwrap_or((0, 0))
+        let mut rows = stmt.query(args.as_slice()).map_err(|e| format!("Failed to count unread posts: {e}"))?;
+        let (mut total, mut mentions) = (0, 0);
+        while let Some(row) = rows.next().map_err(|e| format!("Failed to read an unread post: {e}"))? {
+            total += 1;
+            let text = row.get_ref(0).ok().and_then(|t| t.as_str().ok()).unwrap_or_default();
+            let reply_author: Option<String> = row.get(1).unwrap_or(None);
+            if (!text.is_empty() || reply_author.is_some()) && mentions_me(text, reply_author) {
+                mentions += 1;
+            }
+        }
+        Ok((total, mentions))
     }
 
     /// Get all distinct peer IDs that have DM messages.
@@ -6658,22 +6860,85 @@ impl MessageStore {
         &self,
         wanted: impl Fn(&str) -> bool,
     ) -> Result<(Vec<MlsRow>, Vec<String>), String> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT scope, k, v FROM mls_storage")
-            .map_err(|e| format!("Failed to prepare mls_storage query: {e}"))?;
-        let mut rows = stmt.query([]).map_err(|e| format!("Failed to query mls_storage: {e}"))?;
-        let (mut kept, mut others) = (Vec::new(), std::collections::BTreeSet::new());
+        self.load_mls_rows_where(|scope, _| wanted(scope))
+    }
+
+    /// The stored MLS rows `wanted` keeps by scope and key, and the scopes none of whose
+    /// rows it kept. A value left out is never read, not even by SQLite: a scan that
+    /// names `v` pages in every value (a push fetch's memory, x2-push).
+    pub fn load_mls_rows_where(
+        &self,
+        wanted: impl Fn(&str, &[u8]) -> bool,
+    ) -> Result<(Vec<MlsRow>, Vec<String>), String> {
         let fail = |e: rusqlite::Error| format!("Failed to read mls_storage row: {e}");
-        while let Some(row) = rows.next().map_err(fail)? {
-            let scope: String = row.get(0).map_err(fail)?;
-            if wanted(&scope) {
-                kept.push((scope, row.get(1).map_err(fail)?, zeroize::Zeroizing::new(row.get(2).map_err(fail)?)));
-            } else {
-                others.insert(scope);
+        // One snapshot for both reads: rows of one group from two saves do not make a
+        // group. A savepoint, since a caller may already hold a transaction here.
+        self.conn.execute_batch("SAVEPOINT mls_rows_read").map_err(fail)?;
+        let read = || -> Result<(Vec<MlsRow>, Vec<String>), rusqlite::Error> {
+            let (mut kept, mut others) = (Vec::new(), std::collections::BTreeSet::new());
+            let mut keys = self.conn.prepare_cached("SELECT scope, k FROM mls_storage")?;
+            let mut rows = keys.query([])?;
+            while let Some(row) = rows.next()? {
+                let scope: String = row.get(0)?;
+                let key: Vec<u8> = row.get(1)?;
+                if wanted(&scope, &key) {
+                    kept.push((scope, key));
+                } else {
+                    others.insert(scope);
+                }
             }
+            let mut value = self.conn.prepare_cached("SELECT v FROM mls_storage WHERE scope = ?1 AND k = ?2")?;
+            let mut out = Vec::with_capacity(kept.len());
+            for (scope, key) in kept {
+                let v: Vec<u8> = value.query_row(params![scope, key], |row| row.get(0))?;
+                others.remove(&scope);
+                out.push((scope, key, zeroize::Zeroizing::new(v)));
+            }
+            Ok((out, others.into_iter().collect()))
+        };
+        let rows = read();
+        #[cfg(test)]
+        let release = if FAIL_MLS_READ_RELEASE.with(|f| f.replace(false)) { "RELEASE no_such_savepoint" } else { "RELEASE mls_rows_read" };
+        #[cfg(not(test))]
+        let release = "RELEASE mls_rows_read";
+        if let Err(e) = self.conn.execute_batch(release) {
+            // Else a pooled connection stays inside the transaction the savepoint opened:
+            // an old snapshot, and no later write on it ever commits.
+            let _ = self.conn.execute_batch("ROLLBACK TO mls_rows_read; RELEASE mls_rows_read");
+            return Err(fail(e));
         }
-        Ok((kept, others.into_iter().collect()))
+        rows.map_err(fail)
+    }
+
+    /// [`Self::load_mls_rows_where`] through a page cache of 256 KB: each value is read
+    /// once, and the connection's own 8 MB cache filled with them stayed in a push
+    /// process's memory after it closed (x2-push measurement).
+    pub fn load_mls_rows_lean(
+        &self,
+        wanted: impl Fn(&str, &[u8]) -> bool,
+    ) -> Result<(Vec<MlsRow>, Vec<String>), String> {
+        let fail = |e: rusqlite::Error| format!("Failed to set the MLS read's page cache: {e}");
+        let cache: i64 = self.conn.query_row("PRAGMA cache_size", [], |row| row.get(0)).map_err(fail)?;
+        self.conn.pragma_update(None, "cache_size", -LEAN_PAGE_CACHE_KIB).map_err(fail)?;
+        let rows = self.load_mls_rows_where(wanted);
+        self.conn.pragma_update(None, "cache_size", cache).map_err(fail)?;
+        rows
+    }
+
+    /// Every stored MLS row's scope, key and value size, no value read.
+    pub fn mls_row_sizes(&self) -> Result<Vec<(String, Vec<u8>, usize)>, String> {
+        let fail = |e: rusqlite::Error| format!("Failed to read mls_storage sizes: {e}");
+        let mut stmt = self.conn.prepare_cached("SELECT scope, k, length(v) FROM mls_storage").map_err(fail)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.max(0) as usize)))
+            .map_err(fail)?;
+        rows.collect::<Result<_, _>>().map_err(fail)
+    }
+
+    /// TEST-ONLY: one integer this connection's `sql` answers.
+    #[cfg(test)]
+    pub(crate) fn query_i64_for_test(&self, sql: &str) -> i64 {
+        self.conn.query_row(sql, [], |row| row.get(0)).unwrap()
     }
 
     /// TEST-ONLY: run raw SQL on this connection.
@@ -6769,6 +7034,7 @@ impl MessageStore {
                  DELETE FROM live_frame_nonces;
                  DELETE FROM mls_identity;
                  DELETE FROM mls_storage;
+                 DELETE FROM channel_posts_read;
                  DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
                  DELETE FROM app_settings WHERE key IN ('media_budget_mb', 'media_budget_migrated');
                  UPDATE files SET viewed_at = NULL, evicted_at = NULL WHERE viewed_at IS NOT NULL OR evicted_at IS NOT NULL;
@@ -6791,7 +7057,8 @@ impl MessageStore {
                  DELETE FROM channel_cleared_days;
                  DELETE FROM channel_cleared_files;
                  DELETE FROM channel_window_marks;
-                 DELETE FROM app_settings WHERE key = 'history_window_days';",
+                 DELETE FROM app_settings WHERE key = 'history_window_days';
+                 DELETE FROM app_settings WHERE key IN ('voice_chain', 'noise_suppress_ai', 'noise_suppress_engine', 'voice_enhance', 'voice_enhance_dynamic', 'voice_enhance_strength', 'mic_gain_v2');",
             )
             .map_err(|e| format!("Failed to scrub device secrets: {e}"))?;
         self.conn
@@ -6815,6 +7082,7 @@ impl MessageStore {
                  DELETE FROM live_frame_nonces;
                  DELETE FROM mls_identity;
                  DELETE FROM mls_storage;
+                 DELETE FROM channel_posts_read;
                  DELETE FROM app_settings WHERE key = 'recovery_mnemonic';
                  DELETE FROM app_settings WHERE key >= 'retire_held:' AND key < 'retire_held;';
                  DELETE FROM app_settings WHERE key >= 'settle_owed:' AND key < 'settle_owed;';
@@ -7887,6 +8155,18 @@ impl MessageStore {
             .query_map([], profile_light_from_row)
             .map_err(|e| format!("Failed to query light profiles: {e}"))?;
         collect_rows(rows, "profile")
+    }
+
+    /// Every stored profile's display name that is not empty, by peer id.
+    pub fn profile_display_names(&self) -> Result<HashMap<String, String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer_id, display_name FROM user_profiles WHERE display_name != ''")
+            .map_err(|e| format!("Failed to prepare profile names query: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| format!("Failed to query profile names: {e}"))?;
+        Ok(collect_rows(rows, "profile name")?.into_iter().collect())
     }
 
     /// Load a single profile WITHOUT avatar/banner blobs (light load).
@@ -10090,8 +10370,10 @@ impl MessageStore {
         self.conn
             .execute(
                 "INSERT INTO personal_stickers
-                     (pack, hash, name, animated, w, h, source, added_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     (pack, hash, name, animated, w, h, source, added_at, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                     (SELECT COALESCE(MAX(position), -1) + 1
+                        FROM personal_stickers WHERE pack = ?1))
                  ON CONFLICT(pack, hash) DO UPDATE SET
                      name = excluded.name, animated = excluded.animated,
                      w = excluded.w, h = excluded.h, source = excluded.source",
@@ -10133,15 +10415,96 @@ impl MessageStore {
     }
 
     /// Move every sticker of `from` into `to`. Rows already in `to` with the same hash
-    /// win, so a rename onto an existing pack merges instead of failing.
+    /// win, so a rename onto an existing pack merges instead of failing; the moved rows
+    /// keep their order after the ones `to` already held.
     pub fn rename_personal_sticker_pack(&self, from: &str, to: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE OR REPLACE personal_stickers SET pack = ?2 WHERE pack = ?1",
-                params![from, to],
+        let failed = |e: rusqlite::Error| format!("Failed to rename sticker pack: {e}");
+        let tx = self.conn.unchecked_transaction().map_err(failed)?;
+        tx.execute(
+            "DELETE FROM personal_stickers WHERE pack = ?1
+               AND hash IN (SELECT hash FROM personal_stickers WHERE pack = ?2)",
+            params![from, to],
+        )
+        .map_err(failed)?;
+        let offset: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM personal_stickers WHERE pack = ?1",
+                params![to],
+                |row| row.get(0),
             )
-            .map_err(|e| format!("Failed to rename sticker pack: {e}"))?;
-        Ok(())
+            .map_err(failed)?;
+        tx.execute(
+            "UPDATE personal_stickers SET pack = ?2, position = position + ?3 WHERE pack = ?1",
+            params![from, to, offset],
+        )
+        .map_err(failed)?;
+        tx.commit().map_err(failed)
+    }
+
+    /// Takes `hashes` out of `pack` in one transaction. A sticker no other pack holds
+    /// moves to the end of Ungrouped (`""`) when `pack` is named, and is deleted when
+    /// `pack` IS Ungrouped. Refused whole, nothing written, when the moves would put
+    /// Ungrouped past `ungrouped_cap`. Answers how many moved.
+    pub fn remove_from_personal_sticker_pack(
+        &self,
+        pack: &str,
+        hashes: &[String],
+        ungrouped_cap: usize,
+    ) -> Result<u32, String> {
+        let failed = |e: rusqlite::Error| format!("Failed to remove stickers: {e}");
+        let tx = self.conn.unchecked_transaction().map_err(failed)?;
+        let mut drop = Vec::new();
+        let mut keep = Vec::new();
+        for hash in hashes {
+            if drop.contains(hash) || keep.contains(hash) {
+                continue;
+            }
+            let (here, elsewhere): (i64, i64) = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(pack = ?1), 0), COALESCE(SUM(pack != ?1), 0)
+                       FROM personal_stickers WHERE hash = ?2",
+                    params![pack, hash],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(failed)?;
+            if here == 0 {
+                continue;
+            }
+            if elsewhere > 0 || pack.is_empty() {
+                drop.push(hash.clone());
+            } else {
+                keep.push(hash.clone());
+            }
+        }
+        if !keep.is_empty() {
+            let ungrouped: i64 = tx
+                .query_row("SELECT COUNT(*) FROM personal_stickers WHERE pack = ''", [], |row| row.get(0))
+                .map_err(failed)?;
+            if ungrouped.max(0) as usize + keep.len() > ungrouped_cap {
+                return Err(format!(
+                    "Ungrouped is full ({ungrouped_cap} stickers). Move some of them into a pack first."
+                ));
+            }
+        }
+        for hash in &drop {
+            tx.execute(
+                "DELETE FROM personal_stickers WHERE pack = ?1 AND hash = ?2",
+                params![pack, hash],
+            )
+            .map_err(failed)?;
+        }
+        for hash in &keep {
+            tx.execute(
+                "UPDATE personal_stickers SET pack = '',
+                     position = (SELECT COALESCE(MAX(position), -1) + 1
+                                   FROM personal_stickers WHERE pack = '')
+                   WHERE pack = ?1 AND hash = ?2",
+                params![pack, hash],
+            )
+            .map_err(failed)?;
+        }
+        tx.commit().map_err(failed)?;
+        Ok(keep.len() as u32)
     }
 
     /// The whole vault, pack-major and oldest-first inside each pack: upload order IS
@@ -10151,7 +10514,7 @@ impl MessageStore {
             .conn
             .prepare(
                 "SELECT pack, hash, name, animated, w, h, source, added_at
-                 FROM personal_stickers ORDER BY pack ASC, added_at ASC",
+                 FROM personal_stickers ORDER BY pack ASC, position ASC, added_at ASC",
             )
             .map_err(|e| format!("Failed to prepare sticker query: {e}"))?;
         let rows = stmt
@@ -10171,6 +10534,40 @@ impl MessageStore {
         collect_rows(rows, "sticker")
     }
 
+    /// Puts `hashes` first in `pack`, in that order; rows it does not name keep their
+    /// order after them. One transaction, so a crash never leaves half an order.
+    pub fn reorder_personal_sticker_pack(&self, pack: &str, hashes: &[String]) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("Failed to start reorder: {e}"))?;
+        let rest: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT hash FROM personal_stickers WHERE pack = ?1
+                     ORDER BY position ASC, added_at ASC",
+                )
+                .map_err(|e| format!("Failed to read pack order: {e}"))?;
+            let rows = stmt
+                .query_map(params![pack], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("Failed to read pack order: {e}"))?;
+            collect_rows(rows, "sticker")?
+        };
+        let named: std::collections::HashSet<&String> = hashes.iter().collect();
+        let order = hashes
+            .iter()
+            .filter(|h| rest.contains(h))
+            .chain(rest.iter().filter(|h| !named.contains(h)));
+        for (i, hash) in order.enumerate() {
+            tx.execute(
+                "UPDATE personal_stickers SET position = ?3 WHERE pack = ?1 AND hash = ?2",
+                params![pack, hash, i as i64],
+            )
+            .map_err(|e| format!("Failed to reorder stickers: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("Failed to save sticker order: {e}"))
+    }
+
     /// Row count, for the authoring-side vault cap.
     pub fn personal_sticker_count(&self) -> Result<u32, String> {
         self.conn
@@ -10178,6 +10575,96 @@ impl MessageStore {
                 Ok(row.get::<_, i64>(0)?.max(0) as u32)
             })
             .map_err(|e| format!("Failed to count stickers: {e}"))
+    }
+
+    // ── Own GIFs ──────────────────────────────────────────────────
+
+    /// Adds an own GIF first in the list, or renames it when it is already there.
+    pub fn add_personal_gif(&self, row: &PersonalGifRow) -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.conn
+            .execute(
+                "INSERT INTO personal_gifs (hash, name, w, h, source, added_at, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                     (SELECT COALESCE(MIN(position), 1) - 1 FROM personal_gifs))
+                 ON CONFLICT(hash) DO NOTHING",
+                params![row.hash, row.name, row.w as i64, row.h as i64, row.source, now],
+            )
+            .map_err(|e| format!("Failed to add GIF: {e}"))?;
+        Ok(())
+    }
+
+    pub fn rename_personal_gif(&self, hash: &str, name: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE personal_gifs SET name = ?2 WHERE hash = ?1",
+                params![hash, name],
+            )
+            .map_err(|e| format!("Failed to rename GIF: {e}"))?;
+        Ok(())
+    }
+
+    pub fn remove_personal_gif(&self, hash: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM personal_gifs WHERE hash = ?1", params![hash])
+            .map_err(|e| format!("Failed to remove GIF: {e}"))?;
+        Ok(())
+    }
+
+    /// Own GIFs in the order the person set, newest upload first by default.
+    pub fn list_personal_gifs(&self) -> Result<Vec<PersonalGifRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT hash, name, w, h, source FROM personal_gifs
+                 ORDER BY position ASC, added_at DESC",
+            )
+            .map_err(|e| format!("Failed to prepare GIF query: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PersonalGifRow {
+                    hash: row.get::<_, String>(0)?,
+                    name: row.get::<_, String>(1)?,
+                    w: row.get::<_, i64>(2)?.max(0) as u32,
+                    h: row.get::<_, i64>(3)?.max(0) as u32,
+                    source: row.get::<_, String>(4)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query GIFs: {e}"))?;
+        collect_rows(rows, "GIF")
+    }
+
+    pub fn personal_gif_count(&self) -> Result<u32, String> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM personal_gifs", [], |row| {
+                Ok(row.get::<_, i64>(0)?.max(0) as u32)
+            })
+            .map_err(|e| format!("Failed to count GIFs: {e}"))
+    }
+
+    /// Puts `hashes` first, in that order; GIFs it does not name keep their order after.
+    pub fn reorder_personal_gifs(&self, hashes: &[String]) -> Result<(), String> {
+        let current: Vec<String> = self.list_personal_gifs()?.into_iter().map(|r| r.hash).collect();
+        let named: std::collections::HashSet<&String> = hashes.iter().collect();
+        let order = hashes
+            .iter()
+            .filter(|h| current.contains(h))
+            .chain(current.iter().filter(|h| !named.contains(h)));
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("Failed to start reorder: {e}"))?;
+        for (i, hash) in order.enumerate() {
+            tx.execute(
+                "UPDATE personal_gifs SET position = ?2 WHERE hash = ?1",
+                params![hash, i as i64],
+            )
+            .map_err(|e| format!("Failed to reorder GIFs: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("Failed to save GIF order: {e}"))
     }
 
     // ── App Settings ──────────────────────────────────────────────
@@ -11783,6 +12270,40 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Link the one card `file_id` to vault content `content_id` (a handed manifest its
+    /// rebuild proved for that card alone).
+    pub fn link_file_content(&self, file_id: &str, content_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE files SET content_id = ?1 WHERE file_id = ?2", params![content_id, file_id])
+            .map_err(|e| format!("Failed to link a file to its content: {e}"))?;
+        Ok(())
+    }
+
+    /// Unlink card `file_id` from vault content `content_id`: its bytes are not that
+    /// content's.
+    pub fn unlink_file_content(&self, file_id: &str, content_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE files SET content_id = NULL WHERE file_id = ?1 AND content_id = ?2", params![file_id, content_id])
+            .map_err(|e| format!("Failed to unlink a file from its content: {e}"))?;
+        Ok(())
+    }
+
+    /// Every video poster card whose video is vault content `content_id`.
+    pub fn posters_of_content(&self, content_id: &str) -> Result<Vec<StoredFile>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {FILE_COLS} FROM files WHERE video_thumb_json IS NOT NULL
+                 AND json_extract(video_thumb_json, '$.cid') = ?1"
+            ))
+            .map_err(|e| format!("Failed to prepare poster query: {e}"))?;
+        let rows = stmt
+            .query_map(params![content_id], stored_file_from_row)
+            .map_err(|e| format!("Failed to query posters: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read a poster: {e}"))
+    }
+
     /// Every file card linked to a vault content id.
     pub fn files_with_content_id(&self, content_id: &str) -> Result<Vec<StoredFile>, String> {
         let mut stmt = self
@@ -12065,6 +12586,24 @@ mod tests {
         for key in keys {
             assert_eq!(store.load_setting(key).unwrap(), None, "a copy carried {key}");
         }
+    }
+
+    /// Voice processing is tuned to this device's microphone (call audio v2, decision 4):
+    /// a link snapshot or backup lands without it, and without the pre-v2 keys the app
+    /// would migrate it from, so the new device starts from the defaults.
+    #[test]
+    fn a_staged_database_loses_its_voice_settings() {
+        let store = mem_store();
+        let keys = ["voice_chain", "noise_suppress_ai", "noise_suppress_engine", "voice_enhance", "voice_enhance_dynamic", "voice_enhance_strength", "mic_gain_v2"];
+        for key in keys {
+            store.save_setting(key, "x").unwrap();
+        }
+        store.save_setting("voice_chainx", "kept").unwrap();
+        store.scrub_device_secrets().unwrap();
+        for key in keys {
+            assert_eq!(store.load_setting(key).unwrap(), None, "a copy carried {key}");
+        }
+        assert_eq!(store.load_setting("voice_chainx").unwrap().as_deref(), Some("kept"));
     }
 
     /// A removal this device held for its retire round is this device's own work: a
@@ -12703,7 +13242,7 @@ mod tests {
             None, None, Some("ch4"), None, None, None, None, crate::storage::messages::RowV4::NONE).unwrap();
         assert_eq!(store.count_unread_channel(sid, cid, "ch-seen"), 1);
         assert_eq!(store.count_unread_channel(sid, cid, "gone"), 0);
-        let (total, _) = store.count_unread_channel_with_mentions(sid, cid, Some("ch-seen"), &[]);
+        let (total, _) = store.count_unread_channel_with_mentions(sid, cid, Some("ch-seen"), |_, _| false).unwrap();
         assert_eq!(total, 1);
     }
 
@@ -12732,9 +13271,9 @@ mod tests {
         assert_eq!(store.count_unread_channel(sid, cid, "c1"), 1);
         assert_eq!(store.count_all_unread_channel(sid, cid), 1);
         let (total, mentions) = store.count_unread_channel_with_mentions(
-            sid, cid, Some("c1"), &["@everyone".to_string()]);
+            sid, cid, Some("c1"), |text, _| text.contains("@everyone")).unwrap();
         assert_eq!((total, mentions), (1, 1));
-        let (total, _) = store.count_unread_channel_with_mentions(sid, cid, None, &[]);
+        let (total, _) = store.count_unread_channel_with_mentions(sid, cid, None, |_, _| false).unwrap();
         assert_eq!(total, 1);
     }
 
@@ -14421,7 +14960,9 @@ mod w2c_review_cases {
         post(&store, "alice", 20_000, "new after the clear", "m2");
         post(&store, "bob", 21_000, "@me look", "m3");
         assert_eq!(store.count_unread_channel("srv", "ch", "m1"), 2, "posts after a clear stopped counting as unread");
-        let (total, mentions) = store.count_unread_channel_with_mentions("srv", "ch", Some("m1"), &["@me".to_string()]);
+        let (total, mentions) = store
+            .count_unread_channel_with_mentions("srv", "ch", Some("m1"), |text, _| text.contains("@me"))
+            .unwrap();
         assert_eq!((total, mentions), (2, 1), "posts and mentions after a clear stopped counting");
     }
 
@@ -14527,6 +15068,38 @@ mod w2c_review_cases {
         for table in ["message_edits", "message_deletions", "message_reactions", "reaction_removals"] {
             assert_eq!(count(&format!("SELECT COUNT(*) FROM {table} WHERE message_id = 'shared'")), 1, "the clear erased a DM's {table}");
         }
+    }
+
+    /// e16-catchup: no batch of a paced channel clear touches a DM file's storage-node rows,
+    /// its ref, its placement or a deletion's tombstone, even where a DM shares a cleared
+    /// post's id: only a deletion for everyone deletes from the node (R-SN-32). The prunes
+    /// delete through the same batch statements (`CLEAR_BATCH_DELETE`).
+    #[test]
+    fn e16cu_a_batched_channel_clear_leaves_dm_placements_and_refs() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let store = file_store(tmp.path(), "messages.db");
+        store.conn.execute_batch("BEGIN").unwrap();
+        for i in 0..(2 * CLEAR_BATCH_ROWS + 1) {
+            post(&store, "alice", 1_000 + i, "channel post", &format!("m{i}"));
+        }
+        store.conn.execute_batch("COMMIT").unwrap();
+        for (fid, mid, kind) in [("placed", "m0", "place"), ("deleted", "m1", "delete")] {
+            store.conn.execute("INSERT INTO messages (peer_id, text, is_mine, timestamp, message_id, file_id) VALUES ('friend', '[file:x]', 1, 1000, ?1, ?2)", params![mid, fid]).unwrap();
+            store.insert_file_metadata(fid, "a.bin", "bin", "x", 5, 0, false, None, None, Some(mid), "dm", "friend", "me", true, 1, None, None, None).unwrap();
+            store.conn.execute("UPDATE files SET blob_json = '{}' WHERE file_id = ?1", [fid]).unwrap();
+            store
+                .conn
+                .execute("INSERT INTO blob_placements (file_id, node_id, idx, state, device, kind) VALUES (?1, 'n', x'00', 'queued', 'dev', ?2)", params![fid, kind])
+                .unwrap();
+        }
+        store.mark_cleared_history(None, &[], 1_000_000).unwrap();
+        let cleared = store.finish_cleared_history_paced(&mut |_| {}).unwrap();
+        assert!(cleared.messages > CLEAR_BATCH_ROWS as u64, "premise: more than one batch");
+        let count = |sql: &str| -> i64 { store.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM channel_messages"), 0, "premise: the posts went");
+        assert_eq!(count("SELECT COUNT(*) FROM blob_placements WHERE kind = 'place'"), 1, "a channel clear dropped a DM's placement");
+        assert_eq!(count("SELECT COUNT(*) FROM blob_placements WHERE kind = 'delete'"), 1, "a channel clear dropped a deletion's tombstone");
+        assert_eq!(count("SELECT COUNT(*) FROM files WHERE blob_json IS NOT NULL AND blob_dead IS NULL"), 2, "a channel clear unbound a DM's ref");
     }
 }
 
@@ -16242,5 +16815,94 @@ mod tests_w2m {
         assert_eq!(store.held_blob_refs().len(), 1, "the held ref waits for its judgment");
         let f = store.get_file_metadata("big1").unwrap().expect("the card still loads");
         assert_eq!((f.file_name.as_str(), f.size_bytes), ("film.mkv", 40_000_000));
+    }
+}
+
+#[cfg(test)]
+mod rr2_probe {
+    use super::*;
+
+    fn store() -> (crate::test_tmp::TestDir, String, MessageStore) {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("rr2.db").to_string_lossy().into_owned();
+        let s = MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        s.conn_execute_for_test("INSERT INTO mls_storage(scope, k, v) VALUES ('', x'01', x'AA'), ('', x'02', x'BB'), ('p', x'03', x'CC');");
+        (tmp, path, s)
+    }
+
+    /// rr2: a write from another connection between the key scan and the value reads
+    /// never shows up half way: one snapshot.
+    #[test]
+    fn rr2_a_write_between_key_scan_and_value_read_is_not_seen() {
+        let (_tmp, path, s) = store();
+        let wrote = std::cell::Cell::new(false);
+        let (rows, unread) = s
+            .load_mls_rows_where(|_, _| {
+                if !wrote.replace(true) {
+                    let other = MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+                    other.conn_execute_for_test("DELETE FROM mls_storage WHERE k = x'02'; UPDATE mls_storage SET v = x'DD' WHERE k = x'01';");
+                }
+                true
+            })
+            .expect("a concurrent write broke the load");
+        let got: Vec<(String, Vec<u8>, Vec<u8>)> = rows.into_iter().map(|(a, b, c)| (a, b, c.to_vec())).collect();
+        assert_eq!(
+            got,
+            vec![("".into(), vec![1], vec![0xAA]), ("".into(), vec![2], vec![0xBB]), ("p".into(), vec![3], vec![0xCC])]
+        );
+        assert!(unread.is_empty());
+        assert!(s.conn.is_autocommit(), "the read left a transaction open");
+        let after = s.load_mls_rows().unwrap();
+        assert_eq!(after.len(), 2, "the other connection's write was lost");
+    }
+
+    /// rr2: a read that fails half way leaves no transaction open and the page cache as
+    /// it was, also inside a caller's transaction.
+    #[test]
+    fn rr2_a_failed_read_restores_the_connection() {
+        let (_tmp, _path, s) = store();
+        s.conn_execute_for_test("INSERT INTO mls_storage(scope, k, v) VALUES ('', 'text-key', x'00');");
+        let before: i64 = s.conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert!(s.load_mls_rows_lean(|_, _| true).is_err(), "a text key read as a blob");
+        let after: i64 = s.conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, after, "the page cache stayed lean after an error");
+        assert!(s.conn.is_autocommit(), "a failed read left a transaction open");
+        s.conn_execute_for_test("BEGIN;");
+        assert!(s.load_mls_rows_lean(|_, _| true).is_err());
+        assert!(!s.conn.is_autocommit(), "a failed read ended the caller's transaction");
+        s.conn_execute_for_test("INSERT INTO mls_storage(scope, k, v) VALUES ('q', x'09', x'09'); COMMIT;");
+        assert!(s.conn.is_autocommit());
+        let kept: i64 = s.conn.query_row("SELECT count(*) FROM mls_storage WHERE scope = 'q'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the caller's write was lost");
+    }
+
+    /// x2-push R2-1: a RELEASE that fails still ends the read's savepoint, so a pooled
+    /// connection never stays inside the transaction it opened (an old snapshot, and every
+    /// later write on it never committed); inside a caller's transaction, that one stays.
+    #[test]
+    fn x2push_a_failed_release_leaves_no_transaction_open() {
+        let (_tmp, _path, s) = store();
+        FAIL_MLS_READ_RELEASE.with(|f| f.set(true));
+        assert!(s.load_mls_rows_lean(|_, _| true).is_err(), "the injected RELEASE failure was not seen");
+        assert!(s.conn.is_autocommit(), "a failed RELEASE left the read's transaction open");
+        assert_eq!(s.load_mls_rows().unwrap().len(), 3);
+
+        s.conn_execute_for_test("BEGIN;");
+        FAIL_MLS_READ_RELEASE.with(|f| f.set(true));
+        assert!(s.load_mls_rows_where(|_, _| true).is_err());
+        assert!(!s.conn.is_autocommit(), "a failed RELEASE ended the caller's transaction");
+        s.conn_execute_for_test("INSERT INTO mls_storage(scope, k, v) VALUES ('q', x'09', x'09'); COMMIT;");
+        assert!(s.conn.is_autocommit());
+        let kept: i64 = s.conn.query_row("SELECT count(*) FROM mls_storage WHERE scope = 'q'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the caller's write was lost");
+    }
+
+    /// x2-push: only the iPhone extension's entry makes this process's connections lean;
+    /// a plain open keeps SQLite's 8 MB page cache (the app's speed).
+    #[test]
+    fn x2push_a_plain_open_keeps_the_8_mb_page_cache() {
+        let (_tmp, _path, s) = store();
+        let cache: i64 = s.conn.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(cache, -8000);
     }
 }

@@ -6,7 +6,7 @@
 import '../frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ask_node`, `fingerprint_of`, `host_of`, `local_device`, `local_master`, `own_node_ok`, `route_ffi`, `set_own`, `with_store`
+// These functions are ignored because they are not marked as `pub`: `ask_node`, `fingerprint_of`, `host_of`, `link_of`, `local_device`, `local_master`, `own_node_ok`, `route_ffi`, `set_own`, `with_store`
 
 OwnNodeFfi? storageNodeOwn() =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeOwn();
@@ -56,7 +56,8 @@ Future<void> storageNodeRemoveOwn() =>
 NodeGrantsFfi storageNodeGrants() =>
     RustLib.instance.api.crateApiStorageNodeStorageNodeGrants();
 
-/// `picks` count under "picked", `left_out` under "all"; the other list is ignored.
+/// Both lists are kept whatever the mode: `picks` counts under "picked", `left_out`
+/// under "all", and a switch back finds its list as it was.
 Future<void> storageNodeSetGrants({
   required String mode,
   required List<String> picks,
@@ -211,10 +212,11 @@ class NodeGrantsFfi {
   /// "none" | "all" | "picked".
   final String mode;
 
-  /// "picked": the friends offered.
+  /// The picked friends: offered under "picked", kept under the other modes.
   final List<String> picks;
 
-  /// "all": the friends left out; everyone else, later friends too, gets an offer.
+  /// The friends left out: under "all" everyone else, later friends too, gets an
+  /// offer; kept under the other modes.
   final List<String> leftOut;
 
   const NodeGrantsFfi({
@@ -262,6 +264,10 @@ class NodeLinkFfi {
   /// one. Never probed for this: no contact with a friend's node but a download.
   final bool? weReachTheirs;
 
+  /// That download found their node's name resolving into a home network, which a
+  /// friend's app never dials.
+  final bool theirNodeHome;
+
   /// Hosts only, for display.
   final String ourHost;
   final String theirHost;
@@ -275,6 +281,7 @@ class NodeLinkFfi {
     this.theirFriendOk,
     this.ourNodeOk,
     this.weReachTheirs,
+    required this.theirNodeHome,
     required this.ourHost,
     required this.theirHost,
   });
@@ -289,6 +296,7 @@ class NodeLinkFfi {
       theirFriendOk.hashCode ^
       ourNodeOk.hashCode ^
       weReachTheirs.hashCode ^
+      theirNodeHome.hashCode ^
       ourHost.hashCode ^
       theirHost.hashCode;
 
@@ -305,6 +313,7 @@ class NodeLinkFfi {
           theirFriendOk == other.theirFriendOk &&
           ourNodeOk == other.ourNodeOk &&
           weReachTheirs == other.weReachTheirs &&
+          theirNodeHome == other.theirNodeHome &&
           ourHost == other.ourHost &&
           theirHost == other.theirHost;
 }
@@ -387,6 +396,10 @@ class OwnNodeHealthFfi {
   final bool? holds;
   final bool reachable;
   final bool keyChanged;
+
+  /// Friends cannot reach the node's address: an address on a home network, or a name
+  /// this device last resolved to one (it may resolve publicly elsewhere).
+  final bool homeNetwork;
   final PlatformInt64 atMs;
   final int queued;
   final int uploading;
@@ -404,6 +417,7 @@ class OwnNodeHealthFfi {
     this.holds,
     required this.reachable,
     required this.keyChanged,
+    required this.homeNetwork,
     required this.atMs,
     required this.queued,
     required this.uploading,
@@ -421,6 +435,7 @@ class OwnNodeHealthFfi {
       holds.hashCode ^
       reachable.hashCode ^
       keyChanged.hashCode ^
+      homeNetwork.hashCode ^
       atMs.hashCode ^
       queued.hashCode ^
       uploading.hashCode ^
@@ -440,6 +455,7 @@ class OwnNodeHealthFfi {
           holds == other.holds &&
           reachable == other.reachable &&
           keyChanged == other.keyChanged &&
+          homeNetwork == other.homeNetwork &&
           atMs == other.atMs &&
           queued == other.queued &&
           uploading == other.uploading &&

@@ -160,7 +160,8 @@ void postEvent(FlutterEventSink _Nullable sink, id _Nullable event) {
 // on macOS, or from the ReplayKit broadcast extension's app-audio messages
 // on iOS (relayed via hollowForwardScreenShareAudioPcm:).
 @interface HollowScreenAudioStreamHandler : NSObject <FlutterStreamHandler>
-@property(nonatomic, copy, nullable) FlutterEventSink sink;
+// Atomic: the capture thread reads it while the main thread clears it.
+@property(atomic, copy, nullable) FlutterEventSink sink;
 @end
 
 @implementation HollowScreenAudioStreamHandler
@@ -246,8 +247,8 @@ static NSString* HollowStringArg(id value) {
 
   RTC_OBJC_TYPE(RTCCallbackLogger) * loggerCallback;
 
-  // Hollow fork: post-APM capture makeup gain + limiter, driven by
-  // setCaptureGain. Registered on the shared capture-post-processing adapter.
+  // Hollow fork: post-APM voice chain glue, driven by setVoiceChain.
+  // Registered on the shared capture-post-processing adapter.
   CaptureGainProcessor* _captureGainProcessor;
 
   // Hollow fork: media-path PCM player for received screen-share audio, driven
@@ -263,6 +264,11 @@ static NSString* HollowStringArg(id value) {
   // Hollow fork (#154): the CallKit-mode safety net's once-a-second check.
   BOOL _hollowNetArmed;
   CFAbsoluteTime _hollowNetSince;
+
+  // Hollow fork: the event channels of each connection closed and not yet
+  // disposed (Dart cancels in between), by connection id. Main thread only.
+  // A registered handler holds its connection or channel for good.
+  NSMutableDictionary<NSString*, NSArray<FlutterEventChannel*>*>* _closedChannels;
 }
 
 static FlutterWebRTCPlugin *sharedSingleton;
@@ -351,10 +357,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     [_screenAudioEventChannel setStreamHandler:_screenAudioStreamHandler];
     _audioManager = AudioManager.sharedInstance;
 
-    // Hollow fork: install the post-APM makeup gain + limiter so calls aren't
-    // left at WebRTC's conservative AGC target. The capturePostProcessingAdapter
-    // is process-global, so this covers DM calls and voice channels alike.
-    // Gain is driven live via setCaptureGain.
+    // Hollow fork: install the post-APM voice chain glue (hollow_core's Rust
+    // chain). The capturePostProcessingAdapter is process-global, so this
+    // covers DM calls and voice channels alike. Driven via setVoiceChain.
     _captureGainProcessor = [[CaptureGainProcessor alloc] init];
     [_audioManager.capturePostProcessingAdapter addProcessing:_captureGainProcessor];
 
@@ -387,7 +392,8 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 
   self.peerConnections = [NSMutableDictionary new];
   self.localStreams = [NSMutableDictionary new];
-  self.localTracks = [NSMutableDictionary new];
+  // Locked: ensureAudioSession reads it on WebRTC's signaling thread.
+  self.localTracks = [HollowLockedDictionary new];
   self.renders = [NSMutableDictionary new];
   self.frameCryptors = [NSMutableDictionary new];
   self.dataCryptors = [NSMutableDictionary new];
@@ -412,26 +418,26 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 
 - (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar {
   for (RTCPeerConnection* peerConnection in _peerConnections.allValues) {
-    for (RTCDataChannel* dataChannel in peerConnection.dataChannels) {
+    for (RTCDataChannel* dataChannel in peerConnection.dataChannels.allValues) {
       dataChannel.eventSink = nil;
     }
     peerConnection.eventSink = nil;
   }
-  _eventSink = nil;
+  self.eventSink = nil;
 }
 
 #pragma mark - FlutterStreamHandler methods
 
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
 - (FlutterError* _Nullable)onCancelWithArguments:(id _Nullable)arguments {
-  _eventSink = nil;
+  self.eventSink = nil;
   return nil;
 }
 
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
 - (FlutterError* _Nullable)onListenWithArguments:(id _Nullable)arguments
                                        eventSink:(nonnull FlutterEventSink)sink {
-  _eventSink = sink;
+  self.eventSink = sink;
   return nil;
 }
 
@@ -593,17 +599,33 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 #endif
 
 -(void) initLoggerCallback:(RTCLoggingSeverity)severity {
-  if(loggerCallback == nil) {
+  // Hollow fork: RTCCallbackLogger registers its sink at the severity it holds
+  // when start: runs and ignores later changes, so the stock order (start, then
+  // severity) forwarded every INFO line (ICE passwords, SFrame key derivations)
+  // whatever Dart asked for. Severity goes first; a change restarts the sink.
+  // Pinned by run_native_tests.sh log-sink-severity-darwin.
+  if (loggerCallback != nil) {
+    if (loggerCallback.severity == severity) return;
+    [loggerCallback stop];
+  } else {
     loggerCallback = [RTC_OBJC_TYPE(RTCCallbackLogger) new];
-    [loggerCallback start:^(NSString *logMessage) {
-      postEvent(self.eventSink, @{
-        @"event" : @"onLogData",
-        @"data" : logMessage
-      });
-    }];
   }
-
   loggerCallback.severity = severity;
+  [loggerCallback start:^(NSString *logMessage) {
+    postEvent(self.eventSink, @{
+      @"event" : @"onLogData",
+      @"data" : logMessage
+    });
+  }];
+}
+
+// Hollow fork: every Dart call runs initialize first with the listener's
+// severity, "none" unless someone set a logger; "none" there must not stop
+// the sink setLogSeverity started, or no native line reaches the log after
+// the first call (as common/cpp does). Pinned by log-sink-severity-darwin.
+-(void) initializeLogSeverity:(NSString*)severityStr {
+  if (severityStr.length == 0 || [@"none" isEqualToString:severityStr]) return;
+  [self initLoggerCallback:[self str2LogSeverity:severityStr]];
 }
 
 -(RTCLoggingSeverity)str2LogSeverity:(NSString*)str {
@@ -623,10 +645,7 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
 }
 
 - (void)initialize:(NSArray*)networkIgnoreMask
-    bypassVoiceProcessing:(BOOL)bypassVoiceProcessing
-                 severity:(RTCLoggingSeverity)severity {
-    // RTCSetMinDebugLogLevel(severity);
-    [self initLoggerCallback:severity];
+    bypassVoiceProcessing:(BOOL)bypassVoiceProcessing {
 
     if (!_peerConnectionFactory) {
         VideoDecoderFactory* decoderFactory = [[VideoDecoderFactory alloc] init];
@@ -731,14 +750,10 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     if (options[@"networkIgnoreMask"] != nil) {
       networkIgnoreMask = ((NSArray*)options[@"networkIgnoreMask"]);
     }
-    RTCLoggingSeverity severity = RTCLoggingSeverityNone;
-    if (options[@"logSeverity"] != nil) {
-      NSString* severityStr = ((NSString*)options[@"logSeverity"]);
-      severity = [self str2LogSeverity:severityStr];
-    }
+    id severityStr = options[@"logSeverity"];
+    [self initializeLogSeverity:[severityStr isKindOfClass:[NSString class]] ? severityStr : nil];
 
-    [self initialize:networkIgnoreMask bypassVoiceProcessing:enableBypassVoiceProcessing
-                     severity:severity];
+    [self initialize:networkIgnoreMask bypassVoiceProcessing:enableBypassVoiceProcessing];
     result(@"");
   } else if ([@"createPeerConnection" isEqualToString:call.method]) {
     NSDictionary* argsMap = call.arguments;
@@ -750,9 +765,9 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
                             constraints:[self parseMediaConstraints:constraints]
                                delegate:self];
 
-    peerConnection.remoteStreams = [NSMutableDictionary new];
-    peerConnection.remoteTracks = [NSMutableDictionary new];
-    peerConnection.dataChannels = [NSMutableDictionary new];
+    peerConnection.remoteStreams = [HollowLockedDictionary new];
+    peerConnection.remoteTracks = [HollowLockedDictionary new];
+    peerConnection.dataChannels = [HollowLockedDictionary new];
 
     NSString* peerConnectionId = [[NSUUID UUID] UUIDString];
     peerConnection.flutterId = peerConnectionId;
@@ -1543,13 +1558,24 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
       [peerConnection.remoteTracks removeAllObjects];
 
       // Clean up peerConnection's dataChannels.
-      NSMutableDictionary<NSString*, RTCDataChannel*>* dataChannels = peerConnection.dataChannels;
-      for (NSString* dataChannelId in dataChannels) {
-        dataChannels[dataChannelId].delegate = nil;
-        // There is no need to close the RTCDataChannel because it is owned by the
-        // RTCPeerConnection and the latter will close the former.
+      // There is no need to close them: the RTCPeerConnection owns and closes them.
+      // Only after [close], as in peerConnectionClose:.
+      NSMutableArray<FlutterEventChannel*>* channels = [NSMutableArray array];
+      if (peerConnection.eventChannel) [channels addObject:peerConnection.eventChannel];
+      for (RTCDataChannel* dataChannel in peerConnection.dataChannels.allValues) {
+        if (dataChannel.eventChannel) [channels addObject:dataChannel.eventChannel];
       }
-      [dataChannels removeAllObjects];
+      [peerConnection.dataChannels removeAllObjects];
+      peerConnection.closingDataChannels = nil;
+      if (!_closedChannels) _closedChannels = [NSMutableDictionary new];
+      _closedChannels[peerConnectionId] = channels;
+    }
+    if ([@"peerConnectionDispose" isEqualToString:call.method]) {
+      // Dart cancelled its subscription before disposing, so the handlers can go.
+      for (FlutterEventChannel* channel in _closedChannels[peerConnectionId]) {
+        [channel setStreamHandler:nil];
+      }
+      [_closedChannels removeObjectForKey:peerConnectionId];
     }
     [self deactiveRtcAudioSession];
     result(nil);
@@ -1808,14 +1834,23 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     } else {
       result([FlutterError errorWithCode:@"setVolume" message:@"receiver not found" details:nil]);
     }
-  } else if ([@"setCaptureGain" isEqualToString:call.method]) {
-    // Hollow fork: live makeup gain for the post-APM capture processor.
+  } else if ([@"setVoiceChain" isEqualToString:call.method]) {
+    // Hollow fork: the whole voice chain's settings (one versioned JSON) for
+    // the capture post-processor; sent at every capture start and on every
+    // change. Answers NO when Rust could not parse it (chain unchanged).
     NSDictionary* argsMap = call.arguments;
-    NSNumber* gain = argsMap[@"gain"];
-    if (gain != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor setGain:[gain floatValue]];
+    NSString* json = argsMap[@"json"];
+    if (![json isKindOfClass:[NSString class]] || json.length == 0) {
+      result([FlutterError errorWithCode:@"Bad Arguments"
+                                 message:@"setVoiceChain() No json provided"
+                                 details:nil]);
+      return;
     }
-    result(nil);
+    BOOL ok = NO;
+    if (_captureGainProcessor != nil) {
+      ok = [_captureGainProcessor setVoiceChain:json];
+    }
+    result(@(ok));
   } else if ([@"setInputGate" isEqualToString:call.method]) {
     // Hollow fork (#160): the manual input threshold in the capture
     // processor. Off leaves the audio untouched.
@@ -1828,26 +1863,38 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
            thresholdDb:thresholdDb != nil ? [thresholdDb floatValue] : -50.0f];
     }
     result(nil);
-  } else if ([@"setVoiceEnhance" isEqualToString:call.method]) {
-    // Hollow fork: toggles the EQ+compressor+limiter voice chain in the
-    // post-APM capture processor (OFF = legacy flat gain + limiter).
+  } else if ([@"hollowRenderVoiceWav" isEqualToString:call.method]) {
+    // Hollow fork (issue #40): the mic test's offline render through the
+    // chain calls run. Same arguments, errors and result as the C++ plugin.
     NSDictionary* argsMap = call.arguments;
-    NSNumber* enabled = argsMap[@"enabled"];
-    NSNumber* makeupDb = argsMap[@"makeupDb"];
-    NSNumber* dynamic = argsMap[@"dynamic"];
-    if (enabled != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor setEnhance:[enabled boolValue]];
+    NSString* inPath = HollowStringArg(argsMap[@"inPath"]);
+    NSString* outPath = HollowStringArg(argsMap[@"outPath"]);
+    if (inPath.length == 0 || outPath.length == 0) {
+      result([FlutterError errorWithCode:@"Bad Arguments"
+                                 message:@"hollowRenderVoiceWav() paths missing"
+                                 details:nil]);
+      return;
     }
-    if (makeupDb != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor setEnhanceMakeup:[makeupDb floatValue]];
-    }
-    if (dynamic != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor setEnhanceDynamic:[dynamic boolValue]];
-    }
-    result(nil);
+    NSString* json = HollowStringArg(argsMap[@"json"]);
+    NSNumber* inputGate = argsMap[@"inputGate"];
+    NSNumber* inputGateDb = argsMap[@"inputGateDb"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSString* why = [CaptureGainProcessor
+          renderVoiceWav:inPath
+                      to:outPath
+                settings:json
+               inputGate:[inputGate boolValue]
+             thresholdDb:inputGateDb != nil ? [inputGateDb floatValue] : -50.0f];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(why == nil ? @YES
+                          : [FlutterError errorWithCode:@"RENDER_FAILED"
+                                                message:why
+                                                details:nil]);
+      });
+    });
   } else if ([@"setCaptureMuted" isEqualToString:call.method]) {
-    // Hollow fork: mic mute state for the capture processor — freezes the
-    // dynamic servo so it can't adapt to non-call audio while muted.
+    // Hollow fork: mic mute state for the capture processor: the chain's
+    // leveler must not adapt to non-call audio while muted.
     NSDictionary* argsMap = call.arguments;
     NSNumber* muted = argsMap[@"muted"];
     if (muted != nil && _captureGainProcessor != nil) {
@@ -1855,42 +1902,19 @@ static __weak id<RTCAudioDeviceModuleDelegate> gAudioDeviceModuleObserver = nil;
     }
     result(nil);
   } else if ([@"setCaptureServoHold" isEqualToString:call.method]) {
-    // Hollow fork: share audio active (sending or playing) — freeze the
-    // dynamic servo so continuous music bleed can't re-calibrate it.
+    // Hollow fork: share audio active (sending or playing): the chain's
+    // adaptation holds so continuous music bleed can't re-calibrate it.
     NSDictionary* argsMap = call.arguments;
     NSNumber* hold = argsMap[@"hold"];
     if (hold != nil && _captureGainProcessor != nil) {
       [_captureGainProcessor setServoHold:[hold boolValue]];
     }
     result(nil);
-  } else if ([@"setNoiseSuppressAi" isEqualToString:call.method]) {
-    // Hollow fork: AI noise suppression (RNNoise default / DFN3 via
-    // `engine`) at the head of the capture chain (hollow_core C ABI via
-    // dlsym; background engine create).
-    NSDictionary* argsMap = call.arguments;
-    NSNumber* enabled = argsMap[@"enabled"];
-    NSNumber* engine = argsMap[@"engine"];
-    NSNumber* attenLim = argsMap[@"attenLimDb"];
-    NSNumber* pfBeta = argsMap[@"postFilterBeta"];
-    if (enabled != nil && _captureGainProcessor != nil) {
-      [_captureGainProcessor
-          setNoiseSuppressAi:[enabled boolValue]
-                      engine:engine != nil ? [engine intValue] : 0
-                  attenLimDb:attenLim != nil ? [attenLim floatValue] : 100.0f
-              postFilterBeta:pfBeta != nil ? [pfBeta floatValue] : 0.0f];
-    }
-    result(nil);
   } else if ([@"getCaptureLevel" isEqualToString:call.method]) {
-    // Hollow fork: live mic loudness for the speaking indicator (issue #37).
+    // Hollow fork: live mic readouts (speaking indicator, threshold bar,
+    // delay meter) and the voice chain's state and stats.
     if (_captureGainProcessor != nil) {
       result([_captureGainProcessor captureLevel]);
-    } else {
-      result(@{});
-    }
-  } else if ([@"getNoiseSuppressAiActive" isEqualToString:call.method]) {
-    // Hollow fork: DFN status snapshot for the Dart WebRTC-NS fallback.
-    if (_captureGainProcessor != nil) {
-      result([_captureGainProcessor noiseSuppressAiStatus]);
     } else {
       result(@{});
     }

@@ -56,6 +56,7 @@ pub(crate) mod ice_privacy;
 pub(crate) mod image_check;
 pub(crate) mod image_convert;
 pub(crate) mod image_gate;
+pub(crate) mod upload_gate;
 pub(crate) mod join_hold;
 pub(crate) mod join_lane;
 pub(crate) mod join_stash;
@@ -72,6 +73,7 @@ pub(crate) mod media_budget;
 pub(crate) mod media_strip;
 pub(crate) mod strip_stream;
 pub(crate) mod member_cap;
+pub(crate) mod mentions;
 pub(crate) mod message_ops;
 pub(crate) mod node_addr;
 pub(crate) mod node_connect;
@@ -162,9 +164,15 @@ mod e15_release_steps_tests;
 #[cfg(test)]
 mod rev_t9t4_tests;
 pub(crate) mod dm_change_asks;
+pub(crate) mod dm_fill_progress;
+pub(crate) mod dm_history;
 pub(crate) mod dm_sync;
 #[cfg(test)]
 mod e15_sec247_tests;
+#[cfg(test)]
+mod dmh_tests;
+#[cfg(test)]
+mod rev_dmh_tests;
 #[cfg(test)]
 mod e15_sec300_tests;
 #[cfg(test)]
@@ -179,6 +187,6 @@ mod rr_mfix_tests;
 mod e15_t5b_tests;
 
 pub(crate) use crdt_store::CrdtStore;
-pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, SignedDeviceList, VaultUploadFilePayload, VideoThumbRef};
+pub(crate) use types::{new_channel_id, CallPresence, DestroyDelegation, DestroyIdentity, LinkPreviewRef, NetworkEvent, NodeCommand, PersonalEmoteEntry, RichCard, SendFilePayload, SignedDeviceList, VaultCardPress, VaultUploadFilePayload, VideoThumbRef};
 pub(crate) use crypto_handler::verify_message_signature;
 pub(crate) use swarm::spawn_node;

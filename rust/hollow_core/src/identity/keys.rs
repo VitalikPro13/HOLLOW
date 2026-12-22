@@ -73,8 +73,27 @@ pub(crate) fn device_keypair_path() -> Result<PathBuf, String> {
     Ok(data_dir()?.join("identity.device"))
 }
 
+static IDENTITY_LANDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held from the first look at the root's key until a new identity, a phrase restore
+/// or a load is done with the folder: two at once would mix one landing's master with
+/// the other's device, and a restore failing under a later landing would put its old
+/// key back over the new one. Lock order: the node lock (`start_node` loads under it) and
+/// the store singleton before this one, [`super::encryption::key_file_lock`] after it;
+/// nothing under it takes the node lock or the store singleton, or loads, mints or
+/// restores again (a `std` mutex: any of these hangs).
+pub(crate) fn identity_landing_lock() -> std::sync::MutexGuard<'static, ()> {
+    IDENTITY_LANDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Generate a brand new identity from a fresh BIP-39 mnemonic.
 pub(crate) fn generate_new_identity() -> Result<IdentityData, String> {
+    let _whole = identity_landing_lock();
+    generate_new_identity_held()
+}
+
+/// [`generate_new_identity`] under the caller's [`identity_landing_lock`].
+fn generate_new_identity_held() -> Result<IdentityData, String> {
     // The entropy IS the identity, so the buffer is wiped on return rather than left
     // in freed stack memory.
     let mut entropy = zeroize::Zeroizing::new([0u8; 32]);
@@ -194,6 +213,8 @@ fn land_identity_key(
 /// ([`Landing::undo`]).
 pub(crate) struct Landing {
     locked: Vec<(&'static str, &'static str)>,
+    /// The key file this landing put in place.
+    placed: zeroize::Zeroizing<Vec<u8>>,
     /// The database the new identity cannot open, kept aside under this name.
     kept: Option<String>,
     /// The new identity's own kept database, put back from this name.
@@ -208,32 +229,39 @@ impl Landing {
     /// Puts back what the landing changed: the key file as it was, the locked keys
     /// under their names, the databases where they were. A database made after the
     /// landing holds only what the failed restore wrote, and goes, so typing the phrase
-    /// again signs for one device, never beside one nobody holds a key for.
+    /// again signs for one device, never beside one nobody holds a key for. A key
+    /// written since owns the folder: its landing judged the databases for its own
+    /// identity, so nothing here moves. Mine means the same bytes: a re-wrap of the same
+    /// key counts as another key, and skipping costs only a retyped phrase, never a key,
+    /// so only a holder of [`identity_landing_lock`] may rewrite `identity.key` mid-restore.
     fn undo(self, root: &std::path::Path) {
         crate::log::init();
         let path = root.join("identity.key");
+        let _landing = super::encryption::key_file_lock();
+        if fs::read(&path).ok().as_deref() != Some(&self.placed[..]) {
+            hollow_log!("[HOLLOW-ID] A failed restore leaves the folder as it is: another key was written after its own");
+            return;
+        }
         match &self.replaced {
             Some(bytes) => {
-                if let Err(e) = super::encryption::write_key_file(&path, bytes) {
+                let staged = super::encryption::staging_path(&path);
+                if let Err(e) = stage_key_file(&staged, bytes).and_then(|()| place_staged_key(&staged, &path)) {
+                    crate::api::wipe::zero_and_remove(&staged);
                     hollow_log!("[HOLLOW-ID] The key file a failed restore replaced could not be put back: {e}");
                 }
             }
             None => {
-                let _landing = super::encryption::key_file_lock();
                 crate::api::wipe::zero_and_remove(&path);
                 if path.exists() {
                     hollow_log!("[HOLLOW-ID] The key a failed restore landed could not be taken back out");
                 }
             }
         }
-        {
-            let _landing = super::encryption::key_file_lock();
-            for (name, aside) in &self.locked {
-                if !root.join(name).exists()
-                    && let Err(e) = fs::rename(root.join(aside), root.join(name))
-                {
-                    hollow_log!("[HOLLOW-ID] A locked key file could not go back after a failed restore: {e}");
-                }
+        for (name, aside) in &self.locked {
+            if !root.join(name).exists()
+                && let Err(e) = fs::rename(root.join(aside), root.join(name))
+            {
+                hollow_log!("[HOLLOW-ID] A locked key file could not go back after a failed restore: {e}");
             }
         }
         let databases = (|| {
@@ -264,7 +292,7 @@ fn land_staged_key(
     let staged = super::encryption::staging_path(&path);
     let discard = || crate::api::wipe::zero_and_remove(&staged);
     discard();
-    let bytes = encode_key_file(mirror, keypair)?;
+    let bytes = zeroize::Zeroizing::new(encode_key_file(mirror, keypair)?);
     if let Err(e) = stage_key_file(&staged, &bytes) {
         discard();
         return Err(e);
@@ -300,7 +328,7 @@ fn land_staged_key(
     let replaced = fs::read(&path).ok().map(zeroize::Zeroizing::new);
     let Err(e) = place_staged_key(&staged, &path) else {
         let no_database = !root.join("messages.db").exists();
-        return Ok(Landing { locked, kept, reclaimed, replaced, no_database });
+        return Ok(Landing { locked, placed: bytes, kept, reclaimed, replaced, no_database });
     };
     discard();
     for (name, aside) in locked {
@@ -500,6 +528,7 @@ pub(crate) fn restore_identity_from_mnemonic(phrase: &str) -> Result<IdentityDat
 /// drops a gone identity's duress slot first and leaves the mark the Home card reads.
 pub(crate) fn restore_with_phrase(mnemonic: &Mnemonic, how: PhraseRestore, welcome: bool) -> Result<Restored, String> {
     let keypair = NativeKeypair::from_mnemonic(mnemonic)?;
+    let _whole = identity_landing_lock();
     crate::api::storage::refuse_while_not_ready()?;
     let root = data_dir()?;
     if welcome && !root.join("identity.key").exists() {
@@ -509,6 +538,8 @@ pub(crate) fn restore_with_phrase(mnemonic: &Mnemonic, how: PhraseRestore, welco
     // An encrypted key it replaces is kept aside under its locked name, so the new one
     // mirrors no protection.
     let landing = land_identity_key(&root, &keypair, None, true)?;
+    #[cfg(test)]
+    landing_hooks::after_landing();
     // A restore that fails past here leaves the folder as it was, so no launch runs
     // the new master key beside the old device.
     restore_landed(&root, mnemonic, keypair, how, welcome).inspect_err(|_| landing.undo(&root))
@@ -606,6 +637,9 @@ fn device_kept_here(
 /// the session wrapping key from `unlock_identity()`.
 pub(crate) fn load_or_create_identity() -> Result<IdentityData, String> {
     let path = keypair_path()?;
+    // The look waits for a landing in flight: one seeing no key mid-restore would
+    // mint a second identity.
+    let _whole = identity_landing_lock();
 
     if path.exists() {
         let bytes = fs::read(&path).map_err(|e| format!("Failed to read identity file: {e}"))?;
@@ -636,7 +670,7 @@ pub(crate) fn load_or_create_identity() -> Result<IdentityData, String> {
             mnemonic: None,
         })
     } else {
-        generate_new_identity()
+        generate_new_identity_held()
     }
 }
 
@@ -721,6 +755,27 @@ fn encode_key_file(existing: Option<&[u8]>, keypair: &NativeKeypair) -> Result<V
         plaintext
     };
     Ok(bytes_to_write)
+}
+
+#[cfg(test)]
+pub(crate) mod landing_hooks {
+    //! A step run by a phrase restore on this thread once its key has landed.
+
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AFTER: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn after_landing_run(step: impl FnOnce() + 'static) {
+        AFTER.with(|a| *a.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn after_landing() {
+        if let Some(step) = AFTER.with(|a| a.borrow_mut().take()) {
+            step();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1157,5 +1212,132 @@ mod phrase_restore_tests {
         assert!(out.is_err(), "precondition: the restore failed");
         assert_eq!(fs::read(r.path().join("identity.key")).unwrap(), locked, "the locked key is not back");
         assert!(!r.path().join("identity.key.locked").exists());
+    }
+
+    // y1-landing
+
+    fn key_in(root: &std::path::Path) -> Option<String> {
+        let bytes = fs::read(root.join("identity.key")).ok()?;
+        NativeKeypair::from_protobuf_encoding(&bytes).ok().map(|k| k.peer_id())
+    }
+
+    fn device_in(root: &std::path::Path) -> Option<String> {
+        let bytes = fs::read(root.join("identity.device")).ok()?;
+        NativeKeypair::from_protobuf_encoding(&bytes).ok().map(|k| k.peer_id())
+    }
+
+    /// A restore failing after a later landing put its own key in place leaves that key
+    /// and the database beside it alone: the later landing owns the folder.
+    #[test]
+    fn a_failed_restore_never_takes_back_a_key_landed_after_it() {
+        let r = root();
+        let old = NativeKeypair::from_secret_bytes(&[0x41; 32]);
+        fs::write(r.path().join("identity.key"), old.to_protobuf_encoding().unwrap()).unwrap();
+        r.store(&old).save_setting("who", "old").unwrap();
+        let first = NativeKeypair::from_secret_bytes(&[0x42; 32]);
+        let landing = land_identity_key(&r.path(), &first, None, true).unwrap();
+        let later = NativeKeypair::from_secret_bytes(&[0x43; 32]);
+        land_identity_key(&r.path(), &later, None, true).unwrap();
+        r.store(&later).save_setting("who", "later").unwrap();
+
+        landing.undo(&r.path());
+
+        assert_eq!(key_in(&r.path()), Some(later.peer_id()), "the failed restore put a key back over the later one");
+        let db = MessageStore::open(&r.db(), &crate::api::storage::db_key_of(&later).unwrap())
+            .expect("the later identity's database is gone");
+        assert_eq!(db.load_setting("who").unwrap().as_deref(), Some("later"));
+    }
+
+    /// A new identity asked for while a phrase restore is between its key and its
+    /// device waits for it, so neither lands its master beside the other's device and
+    /// a failing restore never undoes over the new key.
+    #[test]
+    fn a_new_identity_waits_for_a_phrase_restore_in_flight() {
+        let r = root();
+        let during = std::rc::Rc::new(std::cell::Cell::new(false));
+        let minting = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let (during, minting) = (during.clone(), minting.clone());
+            landing_hooks::after_landing_run(move || {
+                let (done, finished) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let made = generate_new_identity().map(|id| (id.peer_id, id.device_peer_id));
+                    let _ = done.send(());
+                    made
+                });
+                during.set(finished.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+                *minting.borrow_mut() = Some(handle);
+            });
+        }
+        let phrase = Mnemonic::from_entropy(&[0x44; 32]).unwrap().to_string();
+        let restored = restore_with_phrase(&parse_phrase(&phrase).unwrap(), PhraseRestore::Admit, false);
+        let made = minting.borrow_mut().take().expect("the hook ran").join().unwrap();
+
+        assert!(!during.get(), "a new identity landed while the restore was between its key and its device");
+        assert!(restored.is_ok(), "the restore failed: {:?}", restored.err());
+        let (master, device) = made.expect("the new identity was made once the restore finished");
+        assert_eq!(key_in(&r.path()), Some(master));
+        assert_eq!(device_in(&r.path()), Some(device), "the key and the device in place are not one identity's");
+    }
+
+    /// Two loads on a root with no key (Welcome's Create and a stray load) make one
+    /// identity: both answer it, and it is the one on disk.
+    #[test]
+    fn two_loads_at_once_on_a_fresh_root_make_one_identity() {
+        let r = root();
+        for round in 0..10 {
+            let dir = r.path().join(format!("round{round}"));
+            fs::create_dir_all(&dir).unwrap();
+            // SAFETY: serialized by the guards `root` holds.
+            unsafe { std::env::set_var("HOLLOW_DATA_DIR", &dir) };
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let load = || {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    load_or_create_identity().map(|id| (id.peer_id, id.device_peer_id))
+                })
+            };
+            let (a, b) = (load(), load());
+            let (a, b) = (a.join().unwrap().unwrap(), b.join().unwrap().unwrap());
+            assert_eq!(a, b, "round {round}: two loads made two identities");
+            assert_eq!(key_in(&dir), Some(a.0), "round {round}");
+            assert_eq!(device_in(&dir), Some(a.1), "round {round}");
+        }
+    }
+
+    /// A node start holds the node lock while it loads, and the load waits for a restore
+    /// in flight: the restore must never ask for the node lock under the landing lock,
+    /// or the two wait on each other forever.
+    #[test]
+    fn a_node_start_during_a_phrase_restore_never_hangs_either() {
+        let _r = root();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let phrase = Mnemonic::from_entropy(&[0x45; 32]).unwrap().to_string();
+        let restoring = std::thread::spawn(move || {
+            let starting = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let slot = starting.clone();
+            landing_hooks::after_landing_run(move || {
+                // What `start_node` does: the node lock first, then the load under it.
+                *slot.borrow_mut() = Some(std::thread::spawn(move || {
+                    let node = crate::api::network::get_node().lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = held_tx.send(());
+                    let loaded = load_or_create_identity().map(|id| id.peer_id);
+                    drop(node);
+                    loaded
+                }));
+                held_rx.recv().unwrap();
+            });
+            let restored = restore_with_phrase(&parse_phrase(&phrase).unwrap(), PhraseRestore::Admit, false).map(|r| r.data.peer_id);
+            let loaded = starting.borrow_mut().take().expect("the hook ran").join().unwrap();
+            let _ = done_tx.send((restored, loaded));
+        });
+        let (restored, loaded) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the restore and the node start wait on each other");
+        restoring.join().unwrap();
+        let restored = restored.expect("the restore");
+        assert_eq!(loaded.as_deref(), Ok(restored.as_str()), "the node start loaded another identity");
     }
 }

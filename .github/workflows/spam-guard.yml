@@ -1,0 +1,109 @@
+name: Spam guard
+
+# Removes "paste this into PowerShell" malware lures from issues and comments
+# within seconds of posting, warns the thread once, and blocks the poster when
+# the optional SPAM_BLOCK_TOKEN secret is set.
+#
+# Untrusted text is read only inside github-script from the event payload,
+# never interpolated into a shell or an expression.
+
+on:
+  issue_comment:
+    types: [created, edited]
+  issues:
+    types: [opened, edited]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: spam-guard-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    if: >-
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+        github.event.comment.author_association || github.event.issue.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SPAM_BLOCK_TOKEN: ${{ secrets.SPAM_BLOCK_TOKEN }}
+        with:
+          script: |
+            const { judge, TRUSTED } = require('./.github/scripts/spam_guard.js');
+            const { owner, repo } = context.repo;
+            const p = context.payload;
+            const issue = p.issue;
+            const isComment = context.eventName === 'issue_comment';
+            const item = isComment ? p.comment : issue;
+            const login = item.user.login;
+            if (TRUSTED.has(item.author_association) || item.user.type === 'Bot') return;
+
+            const text = isComment ? item.body : `${issue.title}\n${issue.body || ''}`;
+            // A lure GitHub already removed, or a second run on the same post, is not an error.
+            const gone = e => { if (e.status !== 404) throw e; };
+            const verdict = judge(text);
+            if (!verdict.spam) return;
+            const done = [`${login}: ${verdict.reasons.join(', ')}`];
+
+            if (isComment) {
+              await github.rest.issues.deleteComment({ owner, repo, comment_id: item.id }).catch(gone);
+              done.push(`deleted comment ${item.id} on #${issue.number}`);
+            } else {
+              await github.rest.issues.update({
+                owner, repo, issue_number: issue.number,
+                title: 'Removed: malicious command',
+                body: 'This issue was removed because it told people to run a malicious command.',
+                state: 'closed', state_reason: 'not_planned',
+              });
+              await github.rest.issues.lock({ owner, repo, issue_number: issue.number, lock_reason: 'spam' });
+              done.push(`closed and locked #${issue.number}`);
+            }
+
+            // The same account usually seeds several threads at once.
+            const since = new Date(Date.now() - 14 * 864e5).toISOString();
+            const recent = await github.paginate(github.rest.issues.listCommentsForRepo,
+              { owner, repo, since, per_page: 100 });
+            for (const c of recent) {
+              if (c.id === item.id || c.user.login !== login || TRUSTED.has(c.author_association)) continue;
+              if (!judge(c.body).spam) continue;
+              await github.rest.issues.deleteComment({ owner, repo, comment_id: c.id }).catch(gone);
+              done.push(`deleted comment ${c.id} (${c.html_url})`);
+            }
+
+            // Subscribers already got the lure by email: one plain warning per thread follows it.
+            const marker = '<!-- hollow-spam-guard -->';
+            if (isComment) {
+              const thread = await github.paginate(github.rest.issues.listComments,
+                { owner, repo, issue_number: issue.number, per_page: 100 });
+              if (!thread.some(c => (c.body || '').includes(marker))) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: issue.number,
+                  body: `${marker}\nA comment in this thread asked people to paste a command into PowerShell. That command downloads a program from a stranger's server and runs it, so the comment was removed. If you ran it, disconnect from the internet, scan your computer, and change your passwords from another device. Hollow never asks you to run commands from an issue.`,
+                });
+                done.push(`warned #${issue.number}`);
+              }
+            }
+
+            // Only fairly new accounts are blocked: an older one may be a real user quoting a lure.
+            const user = await github.rest.users.getByUsername({ username: login }).catch(gone);
+            const ageDays = user ? (Date.now() - Date.parse(user.data.created_at)) / 864e5 : 0;
+            const token = process.env.SPAM_BLOCK_TOKEN;
+            if (token && ageDays < 180) {
+              await getOctokit(token).request('PUT /user/blocks/{username}', { username: login });
+              done.push(`blocked ${login} (account ${Math.floor(ageDays)} days old)`);
+            } else {
+              done.push(`NOT blocked ${login} (account ${Math.floor(ageDays)} days old${token ? '' : ', no SPAM_BLOCK_TOKEN'}): block by hand`);
+            }
+
+            core.warning(done.join('\n'));
+            await core.summary.addHeading('Spam guard').addList(done).write();

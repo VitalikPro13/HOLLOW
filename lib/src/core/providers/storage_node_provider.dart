@@ -1,9 +1,14 @@
+import 'dart:math' show max;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/models/call_record.dart';
 import 'package:hollow/src/core/models/storage_node_view.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/call_records_provider.dart';
+import 'package:hollow/src/core/providers/friends_provider.dart';
+import 'package:hollow/src/core/providers/saved_messages_provider.dart';
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 
 /// Bumped by every storage node event and action, so each read below runs
@@ -84,10 +89,66 @@ final nodeForeignOfferProvider = Provider.family<bool, String>((ref, master) {
       false;
 });
 
+/// The most a phone's photo picker copies out for a DM with [master] (or Saved
+/// messages): the send limit, or what our storage node takes where it carries
+/// larger files. Only a bound on the copy: Rust still routes the staged file.
+final dmPickMaxBytesProvider = Provider.family<int, String>((ref, master) {
+  final own = ref.watch(ownNodeViewProvider);
+  if (own == null) return kMaxFileSendBytes;
+  if (ref.watch(savedMessagesPeerIdProvider) != master) {
+    if (ref.watch(peerBlockedProvider(master))) return kMaxFileSendBytes;
+    final link = ref.watch(nodeLinkViewProvider(master));
+    if (link == null || !link.weOffer || link.theyAccepted == false) {
+      return kMaxFileSendBytes;
+    }
+  }
+  return max(own.maxFileBytes ?? _kNodeFileMaxUnknown, kMaxFileSendBytes);
+});
+
+/// Stands in until the node has told its limit: the route refuses by the real
+/// one once the file is staged.
+const _kNodeFileMaxUnknown = 4 * 1024 * 1024 * 1024;
+
+/// Whether the choice of who may use our node keeps [master] out, so an Offer
+/// would let them in: left out under "All friends", not picked under "Picked
+/// friends". Never under "Nobody": offering one friend there would bring back
+/// every friend that choice keeps picked ([nodeForNobodyProvider]).
+bool nodeCanOfferTo(NodeSharingView sharing, String master) =>
+    switch (sharing.mode) {
+      'all' => sharing.leftOut.contains(master),
+      'picked' => !sharing.picks.contains(master),
+      _ => false,
+    };
+
+/// Our choice of who may use our node, when we have one and the friend (MASTER
+/// id) is an accepted, unblocked friend we do not offer it to; null otherwise.
+final _notOfferedUnderProvider =
+    Provider.family<NodeSharingView?, String>((ref, master) {
+  if (ref.watch(ownNodeViewProvider) == null) return null;
+  if (ref.watch(friendsProvider)[master]?.status != 'accepted') return null;
+  if (ref.watch(peerBlockedProvider(master))) return null;
+  if (ref.watch(nodeLinkViewProvider(master))?.weOffer ?? true) return null;
+  return ref.watch(nodeSharingProvider);
+});
+
+/// The choice keeps this friend out and an Offer would let them in
+/// ([nodeCanOfferTo]): their profile and a refused large file offer it.
+final nodeOfferableProvider = Provider.family<bool, String>((ref, master) {
+  final sharing = ref.watch(_notOfferedUnderProvider(master));
+  return sharing != null && nodeCanOfferTo(sharing, master);
+});
+
+/// This friend is kept out because nobody may use our node: a refused large
+/// file points to the setting. Their profile says nothing about it, since the
+/// choice is not about them.
+final nodeForNobodyProvider = Provider.family<bool, String>((ref, master) =>
+    ref.watch(_notOfferedUnderProvider(master))?.mode == 'none');
+
 /// Whether the DM with a friend (MASTER id) shows its node link: a section in
 /// the profile panel (phone: the profile sheet).
-final nodeLinkShownProvider = Provider.family<bool, String>(
-    (ref, master) => !(ref.watch(nodeLinkViewProvider(master))?.isEmpty ?? true));
+final nodeLinkShownProvider = Provider.family<bool, String>((ref, master) =>
+    !(ref.watch(nodeLinkViewProvider(master))?.isEmpty ?? true) ||
+    ref.watch(nodeOfferableProvider(master)));
 
 /// What the DM with a friend places between its messages by time: the calls,
 /// and that friend's node offer as a Hollow note.
@@ -133,11 +194,29 @@ class NodeActions {
 
   Future<void> removeOwn() => _then(node_api.storageNodeRemoveOwn());
 
-  /// [picks] count under "picked", [leftOut] under "all".
+  /// [picks] count under "picked", [leftOut] under "all"; both are always
+  /// sent, so each choice keeps its own list across a switch.
   Future<void> setGrants(String mode,
-          {List<String> picks = const [], List<String> leftOut = const []}) =>
+          {required List<String> picks, required List<String> leftOut}) =>
       _then(node_api.storageNodeSetGrants(
           mode: mode, picks: picks, leftOut: leftOut));
+
+  /// Our node goes to [master] too, every other friend's place kept: off the
+  /// left-out list under "All friends", onto the picks under "Picked friends".
+  /// Changes nothing and answers false once [sharing] no longer keeps just
+  /// them out ([nodeCanOfferTo]): an Offer can stay on screen past a change of
+  /// the choice, here or on another device.
+  Future<bool> offerTo(NodeSharingView sharing, String master) async {
+    if (!nodeCanOfferTo(sharing, master)) return false;
+    await (sharing.mode == 'all'
+        ? setGrants('all',
+            picks: sharing.picks,
+            leftOut: [...sharing.leftOut]..remove(master))
+        : setGrants('picked',
+            picks: {...sharing.picks, master}.toList()..sort(),
+            leftOut: sharing.leftOut));
+    return true;
+  }
 
   Future<void> setOfferDefault(String value) =>
       _then(node_api.storageNodeSetOfferDefault(value: value));

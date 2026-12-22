@@ -1833,9 +1833,15 @@ void main() {
         greaterThan(0),
         reason: 'relay_private is Always relay alone: friends forward',
       );
+      // Option A (Dec 20): the list of members we keep relayed never leaves
+      // the device (it would show the sharer our blocks); a refusal names
+      // only the one forwarder the sharer picked.
+      expect(vc, isNot(contains("'relay_with'")));
+      expect(vc, isNot(contains('relayWith')));
       expect(
-        vc.substring(watch, watch + 300),
-        contains("'relay_with': _relayWithHint(sharerPeer),"),
+        "'refused': forwarder,".allMatches(vc).length,
+        1,
+        reason: 'one refusal site, naming only that forwarder',
       );
       expect(
         vc,

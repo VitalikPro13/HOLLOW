@@ -1,6 +1,6 @@
+import 'dart:async';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/services/app_lock_service.dart';
@@ -16,6 +16,7 @@ import 'package:hollow/src/ui/dialogs/protection_prompt.dart'
     show kProtectionOfferDueKey;
 import 'package:hollow/src/ui/settings/settings_shared.dart';
 import 'package:hollow/src/ui/shell/identity_unlock_dialogs.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// True when unlock failed because a keychain-protected identity's key is not
 /// in this computer's keystore. Rust touched nothing, so the same files open
@@ -284,20 +285,21 @@ class _BackupRestoreDialogState extends State<_BackupRestoreDialog>
 
   @override
   void dispose() {
+    unawaited(PickedCopies.forget([_path]));
     _pass.dispose();
     super.dispose();
   }
 
   Future<void> _pick() async {
-    final result = await FilePicker.platform.pickFiles(
-      dialogTitle: 'Choose a backup',
-      type: FileType.custom,
-      allowedExtensions: const ['hollow'],
-    );
-    final picked = result?.files.single;
-    if (picked?.path == null || !mounted) return;
+    final pick = await PickedCopies.pickImport(ImportKind.backup,
+        dialogTitle: 'Choose a backup');
+    if (pick == null) return;
+    if (!mounted) return unawaited(PickedCopies.forget([pick.path]));
+    final picked = pick.file!;
+    if (picked.path == null) return;
+    if (picked.path != _path) unawaited(PickedCopies.forget([_path]));
     setState(() {
-      _path = picked!.path;
+      _path = picked.path;
       _name = picked.name;
       actionError = null;
     });

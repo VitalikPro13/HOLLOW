@@ -211,7 +211,7 @@ class _DownloadManagerOverlayState
                         const HollowEmptyState(
                           title: 'No downloads yet',
                           description:
-                              'Downloaded files and shard activity show up here.',
+                              'Saved files and shard activity show up here.',
                         )
                       else
                         Flexible(

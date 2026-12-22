@@ -21,6 +21,10 @@ extern NSString* const kRTCScreenSharingExtension;
 // broadcast extension sends alongside the video frames. Set BEFORE
 // startCapture. Called on the socket's network thread.
 @property(nonatomic, copy, nullable) void (^onAudioData)(NSData* pcm);
+// Hollow fork: the extension closed the video socket (the broadcast was
+// stopped outside Hollow, or the extension died). Set BEFORE startCapture.
+// Called on the socket's network thread.
+@property(nonatomic, copy, nullable) void (^onEnded)(void);
 
 - (void)startCapture;
 - (void)stopCapture;

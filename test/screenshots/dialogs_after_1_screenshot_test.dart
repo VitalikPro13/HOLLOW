@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -63,7 +62,7 @@ class _Api implements RustLibApi {
     required String messageId,
   }) async {
     if (proofError != null) throw proofError!;
-    return network_api.MessageProofV2(
+    return const network_api.MessageProofV2(
       hasSignature: true,
       valid: true,
       sigVersion: 2,

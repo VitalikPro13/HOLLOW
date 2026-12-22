@@ -225,7 +225,7 @@ is one.
 | `DISTRIBUTION_P12_BASE64` | secret | an "Apple Distribution" certificate (Xcode > Settings > Accounts > the team > Manage Certificates > "+" > Apple Distribution, or developer.apple.com > Certificates), exported from Keychain Access WITH its private key as a .p12 holding only that identity, base64 as above |
 | `DISTRIBUTION_P12_PASSWORD` | secret | the password typed at that export |
 | `IOS_PROFILE_APP_BASE64` | secret | developer.apple.com > Profiles > "+" > Distribution: **App Store Connect**, App ID `com.anonlisten.hollow`, that Apple Distribution certificate; download the `.mobileprovision`, base64 it |
-| `IOS_PROFILE_NOTIFICATION_SERVICE_BASE64` | secret | the same for `com.anonlisten.hollow.NotificationService` |
+| `IOS_PROFILE_NOTIFICATION_SERVICE_BASE64` | secret | the same for `com.anonlisten.hollow.NotificationService`; that App ID carries Apple's Notification Service Extension filtering capability (granted Dec 16 2026, `NotificationService.entitlements`), so a profile made before it was enabled fails the export's entitlement check: remake it |
 | `IOS_PROFILE_BROADCAST_EXTENSION_BASE64` | secret | the same for `com.anonlisten.hollow.BroadcastExtension` |
 | `GOOGLE_SERVICE_INFO_PLIST_BASE64` | secret | the production `ios/GoogleService-Info.plist` (Firebase project `hollow-push`, app `com.anonlisten.hollow`), base64 |
 | `ASC_UPLOAD_KEY_ID` | secret | a second Team Key, name "Hollow upload", Access **Developer**: its Key ID. Apple's role table gives Developer "Upload builds" (developer.apple.com/support/roles); App Manager would add submitting for review, prices and TestFlight groups, which this job never does. If the first real upload is refused for the role, make the key App Manager and note it here |

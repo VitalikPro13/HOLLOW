@@ -26,6 +26,10 @@ import 'package:hollow/src/core/providers/call_records_provider.dart';
 import 'package:hollow/src/core/models/chat_message.dart';
 import 'package:hollow/src/core/providers/app_shortcuts_provider.dart';
 import 'package:hollow/src/core/providers/chat_provider.dart';
+import 'package:hollow/src/core/providers/dm_older_progress_provider.dart';
+import 'package:hollow/src/ui/chat/channel_paging.dart' show frozenLenAfterBy;
+import 'package:hollow/src/ui/chat/dm_paging.dart';
+import 'package:hollow/src/ui/chat/older_history_line.dart';
 import 'package:hollow/src/core/providers/composer_focus_provider.dart';
 import 'package:hollow/src/core/providers/composer_insert_provider.dart';
 import 'package:hollow/src/core/providers/event_provider.dart';
@@ -45,7 +49,6 @@ import 'package:hollow/src/core/providers/call_provider.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:hollow/src/core/providers/local_nickname_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
@@ -87,10 +90,12 @@ import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/call/dm_call_row.dart';
 import 'package:hollow/src/ui/chat/chat_pane_shared.dart';
 import 'package:hollow/src/ui/chat/dm_profile_panel.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/expression_picker.dart';
 import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 // The twins' shared building blocks live in chat_pane_shared.dart, re-exported
 // here for the existing consumers (mobile routes, archive viewers).
@@ -208,13 +213,24 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) ref.read(chatSearchOpenProvider.notifier).state = false;
     });
+    _pager = DmPager(
+      peerId: widget.peerId,
+      notifier: () => ref.read(chatProvider.notifier),
+      raw: () => ref.read(chatProvider)[widget.peerId] ?? const [],
+      positions: _itemPositionsListener,
+      alive: () => mounted,
+    );
     _loadHistory();
     _itemPositionsListener.itemPositions.addListener(_onScrollPositionChanged);
   }
 
+  /// Scroll-up paging from this device's rows.
+  late final DmPager _pager;
+
   bool _wasNearBottom = false;
 
   void _onScrollPositionChanged() {
+    _pager.onPositions();
     final nearBottom = _isNearBottom;
     if (_showScrollPill == nearBottom) {
       setState(() => _showScrollPill = !nearBottom);
@@ -269,10 +285,12 @@ class _ChatPaneState extends ConsumerState<ChatPane>
 
   @override
   void dispose() {
+    unawaited(forgetPickedCopies(_staged));
     _urlDebounce?.cancel();
     _latePreview.disarm();
     _emoteAutocomplete.dismiss();
     _itemPositionsListener.itemPositions.removeListener(_onScrollPositionChanged);
+    _pager.dispose();
     _controller.dispose();
     _focusNode.dispose();
     _searchController.dispose();
@@ -563,9 +581,13 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         current: _staged,
         incoming: incoming,
         dmPeerId: widget.peerId,
-        friendName: displayNameFor(ref.read(profileProvider), widget.peerId));
+        friendName: displayNameFor(ref.read(profileProvider), widget.peerId),
+        offerNode: offerNodeFrom(ref, widget.peerId),
+        openNodeSetting: openNodeSettingFrom(ref, widget.peerId, phone: false));
+    final staged = mounted ? appendStaged(_staged, accepted) : _staged;
+    unawaited(forgetPickedCopies(incoming, kept: staged));
     if (!mounted || accepted.isEmpty) return;
-    setState(() => _staged = appendStaged(_staged, accepted));
+    setState(() => _staged = staged);
     _focusNode.requestFocus();
   }
 
@@ -573,12 +595,13 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     if (_isPicking) return;
     _isPicking = true;
     try {
-      final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+      final result = await PickedCopies.pickFiles(allowMultiple: true);
       if (result == null || result.files.isEmpty) return;
       await _stageFiles([
         for (final f in result.files)
           if (f.path != null)
-            StagedAttachment(path: f.path!, name: f.name, sizeBytes: f.size),
+            StagedAttachment(
+                path: f.path!, name: f.name, sizeBytes: f.size, picked: true),
       ]);
       // Defer the re-focus until the OS has returned window focus from the
       // native file dialog: a synchronous requestFocus() marks the node focused
@@ -650,6 +673,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         _jumpToBottom();
       },
       send: (item, messageId, text, albumId) async {
+        if (item.viaNode && item.picked) {
+          PickedCopies.noteLargeSend(messageId, item.path);
+        }
         final read = await ref.read(fileTransferProvider.notifier).sendFile(
               peerId: widget.peerId,
               filePath: item.path,
@@ -666,6 +692,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
+        if (read) unawaited(forgetPickedCopies([item]));
       },
     );
     if (outcome.failed > 0 && mounted) {
@@ -681,9 +708,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     try {
       final isImage = attachment.isImage;
       final savePath = await pickSavePathFor(
-        _saveDialogFileName(attachment),
-        allowedExtensions:
-            isImage ? ['png', 'jpg', 'jpeg', 'webp', 'gif'] : [attachment.fileExt],
+        ProviderScope.containerOf(context, listen: false),
+        saveAsDefaultName(attachment),
+        allowedExtensions: saveAsExtensions(attachment),
       );
       if (savePath == null || attachment.diskPath == null) return;
 
@@ -706,18 +733,6 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     } finally {
       _isPicking = false;
     }
-  }
-
-  /// Default filename for the save dialog: images normalise to .png, gifs stay
-  /// .gif, everything else keeps its original name.
-  String _saveDialogFileName(FileAttachment attachment) {
-    if (!attachment.isImage) return attachment.fileName;
-    final baseName = attachment.fileName.contains('.')
-        ? attachment.fileName.substring(0, attachment.fileName.lastIndexOf('.'))
-        : attachment.fileName;
-    return attachment.fileExt.toLowerCase() == 'gif'
-        ? '$baseName.gif'
-        : '$baseName.png';
   }
 
   /// Writes the attachment to [savePath], converting a stored WebP image when
@@ -921,17 +936,37 @@ class _ChatPaneState extends ConsumerState<ChatPane>
 
   void _onMessageListGrowth(Map<String, List<ChatMessage>>? prev,
       Map<String, List<ChatMessage>> next) {
-    final prevLen = (prev?[widget.peerId] ?? const []).length;
-    final nextLen = (next[widget.peerId] ?? const []).length;
-    if (nextLen <= prevLen) return;
-    if (_frozenLen != null) return;
+    final before = prev?[widget.peerId] ?? const <ChatMessage>[];
+    final after = next[widget.peerId] ?? const <ChatMessage>[];
+    if (identical(before, after)) return;
+    // A reader at the top may read again: rows can land below the oldest one.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _pager.onPositions();
+    });
+    if (_frozenLen != null) {
+      // Older rows on top, the far ones let go, or a row deleted: the freeze
+      // keeps ending at the same row.
+      _frozenLen = frozenLenAfterBy(before, after, _frozenLen, _idOf);
+      return;
+    }
+    if (after.length <= before.length) return;
     if (!_isNearBottom) {
-      // Scroll-away raced the freeze, so freeze at the pre-growth length and
-      // hold this arrival back too.
-      _frozenLen = prevLen;
+      // Scroll-away raced the freeze, so freeze at the newest row shown before
+      // the growth and hold this arrival back too.
+      _frozenLen = frozenLenAfterBy(before, after, before.length, _idOf);
       return;
     }
     _jumpToBottom();
+  }
+
+  static String? _idOf(ChatMessage m) => m.messageId;
+
+  /// The header's line while this conversation's older history arrives.
+  Widget? _olderLine() {
+    final all = ref.watch(dmOlderProgressProvider);
+    final p = all[widget.peerId] ??
+        all[ref.watch(deviceLinkProvider).identityOf(widget.peerId)];
+    return p == null ? null : OlderHistoryLine(progress: p);
   }
 
   void _onWindowFocusChanged(bool? prev, bool focused) {
@@ -956,7 +991,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         ref.watch(profileProvider.select((p) => p[widget.peerId]));
     final localNick =
         ref.watch(localNicknameProvider.select((m) => m[widget.peerId]));
-    final realName = displayNameForPeer(profile, widget.peerId);
+    final realName = publicNameForPeer(profile, widget.peerId);
     final hasNick = localNick != null && localNick.isNotEmpty;
     final status = profile?.status ?? '';
     final nodeProblem = !isSavedMessages &&
@@ -993,7 +1028,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         if (stageShown) const _InCallMark(),
       ],
       // Our own link, or a dead link reads as the friend being offline.
-      status: ownLinkOfflineStatus(ref),
+      status: ownLinkOfflineStatus(ref) ?? _olderLine(),
       actions: [
         // Hidden for Saved messages (you cannot call yourself), for someone
         // we blocked, and during a call with this person, which has its own
@@ -1217,6 +1252,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     // Frozen while reading history, so `allMessages` keeps the true list for
     // mark-seen.
     final messages = _displayMessages(allMessages);
+    _pager.shown = messages;
     return [
       Expanded(
         child: Stack(
@@ -1245,8 +1281,11 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           if (_staged.isNotEmpty)
             StagedAttachmentStrip(
               items: _staged,
-              onRemove: (i) =>
-                  setState(() => _staged = [..._staged]..removeAt(i)),
+              onRemove: (i) {
+                final gone = _staged[i];
+                setState(() => _staged = [..._staged]..removeAt(i));
+                unawaited(forgetPickedCopies([gone], kept: _staged));
+              },
               onReorder: (from, to) =>
                   setState(() => _staged = reorderStaged(_staged, from, to)),
             ),
@@ -1371,6 +1410,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       mediaContext:
           MediaContext(contextType: 'dm', contextId: widget.peerId),
       actions: _mediaActions(),
+      child: NotificationListener<ScrollNotification>(
+      onNotification: _pager.onScrollNotification,
       child: reversedChatList(
       context: context,
       listKey: ValueKey('dm-list-${widget.peerId}'),
@@ -1396,6 +1437,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         calls,
       ),
       ),
+      ),
     );
   }
 
@@ -1414,7 +1456,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           final msg = _messageById(messageId);
           if (msg != null) await _toggleReaction(msg, emoji);
         },
-        onSaveAs: _saveFile,
+        onSaveAs: (a) => saveFromViewer(context, ref, a),
       );
 
   ChatMessage? _messageById(String messageId) {
@@ -1456,7 +1498,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       isNewest: index == messages.length - 1,
       historyComplete:
           (ref.read(chatProvider)[widget.peerId]?.length ?? 0) <
-              kCallRecordWindow,
+                  kCallRecordWindow ||
+              ref.read(chatProvider.notifier).olderDone(widget.peerId),
     );
     // A call line between two messages breaks the run, like a new sender.
     final showHeader = index == 0 ||

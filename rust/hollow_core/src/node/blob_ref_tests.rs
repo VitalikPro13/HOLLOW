@@ -498,7 +498,7 @@ fn sized_ref(size: u64) -> BlobRef {
 
 fn synced(fid: &str, author: &str, size: u64, r: &BlobRef) -> SyncFileMetaItem {
     SyncFileMetaItem {
-        dev: None, blob: Some(Box::new(r.clone())), fid: fid.into(), name: "big.bin".into(), ext: "bin".into(), mime: "x".into(),
+        dev: None, vm: None, blob: Some(Box::new(r.clone())), fid: fid.into(), name: "big.bin".into(), ext: "bin".into(), mime: "x".into(),
         size, img: false, w: None, h: None, mid: None, ts: 1, sender: author.into(), vthumb: None, thumb: None, sha256: None,
     }
 }
@@ -552,7 +552,7 @@ fn s5_serve_for_hands_a_ref_only_to_the_rows_own_partner() {
     let w = identity_world(&[&p1, &p2]);
     let (s, me) = (&w.store, w.me.master());
     let t = crate::node::node_offer::tests::now();
-    ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![] }, t), t);
+    ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: None }, t), t);
     let granted = crate::node::node_offer::grantees(s, &me);
     assert!(granted.contains(&p1.master()) && granted.contains(&p2.master()), "premise: both partners are granted");
     // R-SN-27: the partner gets the ref only where the live send would (our node offered).
@@ -906,6 +906,9 @@ fn s5_a_gap_page_carries_the_ref_for_the_device_that_asked() {
         changes_after: std::collections::HashMap::new(),
         gap_after: std::collections::HashMap::from([(p1.master(), RowCursor { ts: i64::MIN, mid: String::new() })]),
         ask: None,
+        tails: false,
+        limit: None,
+        desc: std::collections::HashMap::new(),
     };
     let pages = crate::node::dm_sync::answer_sibling(s, &mut DmChangeAsks::default(), &w.me.dev(1), &me, &ask, std::time::Instant::now());
     let card = pages.iter().find_map(|p| match p {
@@ -915,6 +918,69 @@ fn s5_a_gap_page_carries_the_ref_for_the_device_that_asked() {
     let card = card.expect("premise: the gap page serves the row");
     assert_eq!(card.fid, fid);
     assert_eq!(card.blob.as_deref(), Some(&r), "a gap page packed for no device");
+}
+
+
+/// The newest-first pages of 0.15.1 (a sibling's tail and fill, a friend's tail) carry a
+/// card's ref for the device that asked: a new device takes its whole DM history through
+/// them, and an over-limit card without its ref never lands.
+#[test]
+fn e16cu_a_newest_first_page_carries_the_ref_for_the_device_that_asked() {
+    use crate::node::dm_change_asks::DmChangeAsks;
+    use crate::node::dm_sync::{answer_friend, answer_sibling, FriendAsk, SiblingAsk};
+    use crate::node::types::{DescCursor, MessageEnvelope};
+    use std::collections::HashMap;
+    const HOUR: i64 = 3_600_000;
+    let _g = crate::node::node_offer::tests::guard();
+    let p1 = crate::node::node_offer::tests::Ident::new(10, 1);
+    let w = identity_world(&[&p1]);
+    let (s, me) = (&w.store, w.me.master());
+    let t = crate::node::node_offer::tests::now();
+    crate::node::resolver::update(&p1.dev(0), &p1.master());
+    let mid = "e6".repeat(16);
+    let (r, _) = sealed_ref(mid.as_bytes());
+    let fid = format!("{mid}{mid}");
+    s.insert_file_metadata(&fid, "a.bin", "bin", "x", r.size, 0, false, None, None, Some(&mid), "dm", &p1.master(), &me, true, 1, None, None, None)
+        .unwrap();
+    assert!(s.set_own_file_blob(&fid, &serde_json::to_string(&r).unwrap(), "aa", b"idx").unwrap());
+    s.insert(&p1.master(), "[file:x]", true, t - HOUR, Some("sig"), Some("pk"), Some(&mid), None, Some(&fid), Some((t - HOUR) * 1000), None, RowV4::new(Some(&r.pin().unwrap()), None))
+        .unwrap();
+    let card_of = |pages: Vec<MessageEnvelope>| {
+        pages
+            .iter()
+            .find_map(|p| match p {
+                MessageEnvelope::DmSiblingSyncBatch { messages, newest_first: true, .. }
+                | MessageEnvelope::DmSyncBatch { messages, newest_first: true, .. } => messages.iter().find_map(|m| m.file_meta.clone()),
+                _ => None,
+            })
+            .expect("premise: the newest-first page serves the row")
+    };
+    let sibling = |tails: bool, desc: HashMap<String, DescCursor>| {
+        let ask = SiblingAsk {
+            per_convo_since: Vec::new(), gaps: HashMap::new(), changes: HashMap::new(), changes_after: HashMap::new(),
+            gap_after: HashMap::new(), ask: Some(7), tails, limit: None, desc,
+        };
+        card_of(answer_sibling(s, &mut DmChangeAsks::default(), &w.me.dev(1), &me, &ask, std::time::Instant::now()))
+    };
+    assert_eq!(sibling(true, HashMap::new()).blob.as_deref(), Some(&r), "a sibling's tail page packed for no device");
+    let below = HashMap::from([(p1.master(), DescCursor { since: -1, until: None })]);
+    assert_eq!(sibling(false, below).blob.as_deref(), Some(&r), "a sibling's fill page packed for no device");
+
+    let friend = || {
+        let ask = FriendAsk {
+            since: -1, both: true, gap: None, changes: None, changes_after: None, gap_after: None, ask: Some(8),
+            newest_first: true, limit: None, until: None,
+        };
+        card_of(answer_friend(s, &mut DmChangeAsks::default(), &p1.dev(0), &me, &ask, std::time::Instant::now()).pages)
+    };
+    assert!(friend().blob.is_none(), "a friend with no offer of our node gets no ref by a newest-first page (R-SN-27)");
+    crate::node::node_offer::ingest_own(
+        s, &me, &w.me.dev(0),
+        &crate::node::node_offer::sign_own(&w.me.d[0], &me, crate::node::node_offer::OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: None }, t),
+        t,
+    );
+    live_offer(s, &w, &p1.master());
+    assert_eq!(friend().blob.as_deref(), Some(&r), "an offered friend's newest-first page packed for no device");
 }
 
 
@@ -930,7 +996,7 @@ fn s7_rev_sync_serves_the_partner_a_ref_only_when_the_route_does() {
     let w = identity_world(&[&p1]);
     let (s, me) = (&w.store, w.me.master());
     let t = crate::node::node_offer::tests::now();
-    ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![] }, t), t);
+    ingest_own(s, &me, &w.me.dev(0), &sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: None }, t), t);
     crate::node::resolver::update(&p1.dev(0), &p1.master());
     let mid = "ab".repeat(16);
     let (r, _) = sealed_ref(mid.as_bytes());

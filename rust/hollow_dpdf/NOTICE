@@ -1,0 +1,24 @@
+hollow_dpdf
+Copyright 2026 the Hollow authors
+
+This crate implements inference for DPDFNet, a speech enhancement model by
+Ceva, Inc. (Daniel Rika, Nino Sapir, Ido Gus; "DPDFNet: Boosting
+DeepFilterNet2 via Dual-Path RNN", arXiv:2512.16420).
+
+The network structure, the streaming state layout, the STFT framing and the
+model weights (converted from dpdfnet2_48khz_hr.onnx, Hugging Face
+Ceva-IP/DPDFNet) come from https://github.com/ceva-ip/DPDFNet and the
+`dpdfnet` Python package, both licensed under the Apache License, Version 2.0:
+
+    Copyright Ceva, Inc.
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+        http://www.apache.org/licenses/LICENSE-2.0
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+The Rust code in this crate is an independent implementation written from
+the published model definition and the ONNX graph. The weight files are a
+converted (re-laid-out, optionally f16-rounded) form of Ceva's weights.

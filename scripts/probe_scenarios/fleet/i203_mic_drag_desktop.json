@@ -1,0 +1,72 @@
+{
+ "_": [
+  "#203 desktop: Settings > Audio & video with a microphone-test take held. Dragging Gain (and a",
+  "Customize stage slider) re-renders the take; the page around it must not change (before 0.15.2 the",
+  "review row turned into an 'Applying voice processing' line for the render and everything below jumped).",
+  "Single peer, throwaway identity. Each drag step waits ~470 ms so the shot lands just after the re-render starts.",
+  "run (Mac mini): FLEET_BACKEND=macos pwsh -NoProfile -File scripts/fleet.ps1 -Scenario i203_mic_drag_desktop -Peers a=d"
+ ],
+ "peers": [
+  "a"
+ ],
+ "steps": [
+  { "peer": "a", "op": "wait", "ms": 3000 },
+  { "peer": "a", "op": "tap", "target": "semantics:Settings", "index": 0 },
+  { "peer": "a", "op": "wait", "ms": 1500 },
+  { "peer": "a", "op": "tap", "target": "text:Audio & video", "index": 0 },
+  { "peer": "a", "op": "wait", "ms": 2000 },
+  { "peer": "a", "op": "tap", "target": "semantics:Automatic level", "index": 0 },
+  { "peer": "a", "op": "wait_for", "target": "text:Gain", "timeout_ms": 5000 },
+  { "peer": "a", "op": "shot", "name": "i203-00-page" },
+  { "peer": "a", "op": "tap", "target": "text:Test microphone", "index": 0 },
+  { "peer": "a", "op": "wait", "ms": 3000 },
+  { "peer": "a", "op": "tap", "target": "text:Stop and review", "index": 0 },
+  { "peer": "a", "op": "wait_for", "target": "text:Play processed", "timeout_ms": 30000 },
+  { "peer": "a", "op": "wait", "ms": 1500 },
+  { "peer": "a", "op": "shot", "name": "i203-01-review" },
+  {
+   "peer": "a",
+   "op": "drag_shots",
+   "of": "type:HollowSlider",
+   "index": 0,
+   "align": "center",
+   "move_dx": -10,
+   "steps": 8,
+   "frames": 28,
+   "shot": "i203-02-gain"
+  },
+  { "peer": "a", "op": "wait", "ms": 2000 },
+  {
+   "peer": "a",
+   "op": "drag_shots",
+   "of": "type:HollowSlider",
+   "index": 0,
+   "align": "center",
+   "move_dx": 12,
+   "steps": 8,
+   "frames": 34,
+   "shot": "i203-03-gain"
+  },
+  { "peer": "a", "op": "wait", "ms": 2000 },
+  { "peer": "a", "op": "tap", "target": "semantics:Show advanced settings", "index": 0, "soft": true },
+  { "peer": "a", "op": "wait", "ms": 800 },
+  { "peer": "a", "op": "tap", "target": "text:Customize", "index": 0 },
+  { "peer": "a", "op": "wait", "ms": 1500 },
+  { "peer": "a", "op": "shot", "name": "i203-04-customize" },
+  {
+   "peer": "a",
+   "op": "drag_shots",
+   "of": "type:VoiceProcessingEditor > type:HollowSlider",
+   "index": 0,
+   "align": "center",
+   "move_dx": -10,
+   "steps": 8,
+   "frames": 28,
+   "shot": "i203-05-custom"
+  },
+  { "peer": "a", "op": "wait", "ms": 2000 },
+  { "peer": "a", "op": "tap", "target": "text:Discard", "index": 0, "soft": true },
+  { "peer": "a", "op": "wait", "ms": 800 },
+  { "peer": "a", "op": "shot", "name": "i203-06-end" }
+ ]
+}

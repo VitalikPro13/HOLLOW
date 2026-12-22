@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -5,7 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
-import 'package:hollow/src/core/providers/accent_color_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/avatar_frame_provider.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
@@ -18,6 +19,7 @@ import 'package:hollow/src/ui/components/hollow_focus_ring.dart';
 import 'package:hollow/src/ui/components/hollow_pressable.dart';
 import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// A frame picked but not yet committed. [bytes] is set only for a fresh
 /// upload, so the preview renders before the profile save lands.
@@ -83,17 +85,22 @@ class _AvatarFramePickerDialogState
   String? _uploadError;
 
   Future<void> _upload() async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.image);
+    final result = await PickedCopies.pickFiles(type: FileType.image);
     if (result == null || result.files.isEmpty) return;
     final path = result.files.single.path;
-    if (path == null || !mounted) return;
+    if (path == null || !mounted) {
+      unawaited(PickedCopies.forgetPick(result));
+      return;
+    }
 
     setState(() {
       _busy = true;
       _uploadError = null;
     });
     try {
-      final raw = await File(path).readAsBytes();
+      final raw = await File(path)
+          .readAsBytes()
+          .whenComplete(() => unawaited(PickedCopies.forgetPick(result)));
       final processed = await network_api.processAndStoreAvatarFrame(
         rawBytes: raw,
       );
@@ -122,7 +129,9 @@ class _AvatarFramePickerDialogState
 
   @override
   Widget build(BuildContext context) {
-    final accentHue = ref.watch(accentHueProvider).round() % 360;
+    // A frame is a hue, so a grey accent has none to offer.
+    final inUse = ref.watch(accentHueInUseProvider);
+    final accentHue = inUse == null ? null : inUse.round() % 360;
 
     final upload = HollowButton.ghost(
       onPressed: _busy ? null : _upload,
@@ -186,7 +195,8 @@ class _AvatarFramePickerDialogState
                 ),
               // Your own accent first when it is not already a built-in, so
               // the frame can match the app you are looking at.
-              if (!kBuiltinFrames.any((f) => f.hue == accentHue))
+              if (accentHue != null &&
+                  !kBuiltinFrames.any((f) => f.hue == accentHue))
                 _FrameChoice(
                   id: 'b:$accentHue',
                   peerId: widget.peerId,

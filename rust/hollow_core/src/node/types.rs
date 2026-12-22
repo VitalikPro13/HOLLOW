@@ -336,9 +336,9 @@ pub(crate) enum NetworkEvent {
         duplicate: bool },
     ChannelMessageReceived { server_id: String, channel_id: String, from_peer: String, text: String, timestamp: i64, message_id: String, reply_to_mid: String, link_preview: Option<LinkPreviewRef>, signature: Option<String>, public_key: Option<String>,
         album_id: Option<BoxedAlbumId>,
-        /// True when `reply_to_mid` points at a message WE authored; Dart's
-        /// mentions-only notification gate reads this.
-        reply_to_own: bool,
+        /// The post mentions us (`node/mentions.rs`: @everyone, one of our names, a
+        /// reply to our post); Dart's mentions-only gates read this, never the text.
+        mentions_me: bool,
         /// Same contract as [`NetworkEvent::MessageReceived::duplicate`].
         duplicate: bool,
         /// Authored by ANY of our own devices (a sibling echo or catch-up of our
@@ -387,6 +387,10 @@ pub(crate) enum NetworkEvent {
     MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
+    /// A conversation's newest-first fill (`dm_fill_progress`): `loaded` = rows its fill
+    /// pages took in so far, `reached` = how far down its span (0..1, `None` = unknown),
+    /// `done` = it ended.
+    DmHistoryProgress { peer_id: String, loaded: u32, reached: Option<f64>, done: bool },
     // -- Profile events --
     ProfileUpdated { peer_id: String },
     /// A device list was ingested for `master_peer_id`; Dart invalidates its
@@ -486,10 +490,9 @@ pub(crate) enum NetworkEvent {
     ChannelNotificationHint {
         server_id: String, channel_id: String, from_peer: String,
         message_id: String,
-        has_everyone: bool, mentioned_names: Vec<String>,
-        /// True only when the message replies to one of OUR messages. Pre-0.9.1
-        /// senders cannot tell us the reply author, so this stays false for them.
-        is_reply_to_own: bool,
+        /// Same contract as [`NetworkEvent::ChannelMessageReceived::mentions_me`], judged
+        /// on the names the sender listed.
+        mentions_me: bool,
     },
     // -- Typing indicator events --
     TypingStarted { peer_id: String, server_id: String, channel_id: String },
@@ -1179,6 +1182,18 @@ pub(crate) fn new_channel_id(server_id: &str) -> String {
     format!("{}-{}", &server_id[..8.min(server_id.len())], hex::encode(buf))
 }
 
+/// What a press on a channel file card's Download does (`NodeCommand::VaultCardPressed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VaultCardPress {
+    /// The card names its vault content: Dart downloads it.
+    Linked(String),
+    /// The node pulls this content by a manifest a member handed the card: the
+    /// download's events land once a rebuild proved it and linked the card.
+    Pulling(String),
+    /// The vault has nothing to pull it by: Download asks the file's holder.
+    NotVaulted,
+}
+
 /// Commands the FFI layer can send into the swarm event loop.
 pub(crate) enum NodeCommand {
     SendMessage { peer_id: String, text: String, message_id: String, reply_to_mid: Option<String>, link_preview: Option<LinkPreviewRef> },
@@ -1416,6 +1431,9 @@ pub(crate) enum NodeCommand {
     ReadvertiseAutoDlPref,
     // -- Vault shard distribution --
     VaultDownloadFile { server_id: String, content_id: String },
+    /// Internal: a person pressed Download (or Save from the vault) on channel card
+    /// `file_id` (`api::storage::press_vault_card`); `reply` hears what the press does.
+    VaultCardPressed { file_id: String, reply: Option<tokio::sync::oneshot::Sender<VaultCardPress>> },
     VaultUploadFile(Box<VaultUploadFilePayload>),
     /// Internal: erasure coding finished off-loop; resume the upload.
     VaultUploadPrepared(Box<VaultUploadPreparedPayload>),
@@ -1701,6 +1719,8 @@ pub(crate) enum NodeCommand {
     /// The leading device's verdict on our node, to send to every granted friend who
     /// accepted it; built off the loop, never crosses FFI.
     NodeHealth(Box<super::blob_place::HealthSend>),
+    /// A device of `friend` came on screen: it hears the kept verdicts it missed.
+    NodeHealthMissed { friend: String },
 }
 
 impl NodeCommand {
@@ -1811,6 +1831,7 @@ impl NodeCommand {
             Self::CancelFileRequest { .. } => "CancelFileRequest",
             Self::ReadvertiseAutoDlPref => "ReadvertiseAutoDlPref",
             Self::VaultDownloadFile { .. } => "VaultDownloadFile",
+            Self::VaultCardPressed { .. } => "VaultCardPressed",
             Self::VaultUploadFile(..) => "VaultUploadFile",
             Self::VaultUploadPrepared(..) => "VaultUploadPrepared",
             Self::DeleteVaultContent { .. } => "DeleteVaultContent",
@@ -1902,6 +1923,7 @@ impl NodeCommand {
             Self::MediaBudgetChanged => "MediaBudgetChanged",
             Self::MediaBudgetPassed { .. } => "MediaBudgetPassed",
             Self::NodeHealth(..) => "NodeHealth",
+            Self::NodeHealthMissed { .. } => "NodeHealthMissed",
         }
     }
 }
@@ -1975,6 +1997,9 @@ pub(crate) struct DebugSnapshotReply {
     pub device_links: Vec<(String, String)>,
     /// "server/channel" of every channel catch-up not yet ended (`ChannelAsks`).
     pub channel_catch_ups: Vec<String>,
+    /// Servers whose catch-up still collects peers and will dispatch (`SyncCoordinator`):
+    /// its asks, built then, are not in `channel_catch_ups` yet.
+    pub catch_ups_collecting: Vec<String>,
 }
 
 // -- Wire protocol types (v2: encrypted) --
@@ -2369,6 +2394,20 @@ pub(crate) enum HavenMessage {
         /// The asker's nonce, echoed on the gap and change pages answering it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// 0.15.1 (`DM_HISTORY_PLAN.md`): one page of the conversation's newest rows after
+        /// `since_timestamp` and strictly below the cursor, sent oldest first; no gap,
+        /// change or ask-back part. A 0.15.0 app answers it ascending from `since`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        /// Rows of a newest-first page, clamped to 20..=200.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+        /// With `until_mid`, the newest-first cursor: rows strictly below it in
+        /// (timestamp, message id) order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_mid: Option<String>,
     },
 
     /// Multi-device sibling DM backfill: a sibling device asks for the FULL DM
@@ -2398,6 +2437,17 @@ pub(crate) enum HavenMessage {
         /// The asker's nonce, echoed on every gap and change page.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// 0.15.1: a conversation `per_convo_since` leaves out gets only its newest page,
+        /// newest first, instead of its whole history from the start.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tails: bool,
+        /// Rows of each newest-first page, clamped to 20..=200.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+        /// 0.15.1, a FILL ask: only these conversations, each one newest-first page below
+        /// its cursor; `per_convo_since` is then read by 0.15.0 apps only.
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        desc: HashMap<String, DescCursor>,
     },
 
     /// Multi-device: the creator of a NEW server tells its OWN siblings that the
@@ -3828,6 +3878,17 @@ pub(crate) enum MessageEnvelope {
         /// Echo of the ask's nonce (`DmSyncRequest::ask`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// 0.15.1: this page answers a newest-first ask. With it, `has_more` = rows below
+        /// the page inside the stretch, `held_from` = the responder has nothing below X.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        /// The responder lacks part of the conversation and vouches only from this row's
+        /// time (AR-39 for DMs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_from: Option<i64>,
+        /// The first ascending page of a catch-up: rows its since names (A2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
     },
     /// Multi-device sibling DM backfill batch: one conversation's missed DMs, BOTH
     /// directions (each item carries `mine`). `convo` is the OTHER party's master
@@ -3849,6 +3910,15 @@ pub(crate) enum MessageEnvelope {
         /// See `DmSyncBatch::ask`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<u64>,
+        /// See `DmSyncBatch::newest_first`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        /// See `DmSyncBatch::held_from`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held_from: Option<i64>,
+        /// See `DmSyncBatch::total`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
     },
     /// Edit an existing message (channel or DM).
     #[serde(rename = "edit")]
@@ -4368,6 +4438,12 @@ pub(crate) enum MessageEnvelope {
         /// to a branch head that advertised this. Absent (old client) = false.
         #[serde(default)]
         fwd_feed: bool,
+        /// The ONE peer forwarder of an assignment this viewer refuses (HOL-SEC-237),
+        /// sent with `route` "direct_failed" so an older sharer still walks its
+        /// ladder. It names no reason and no other member: the viewer's list of
+        /// members it keeps relayed never leaves its device. Empty = no refusal.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        refused: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
     },
@@ -5209,6 +5285,23 @@ impl MessageEnvelope {
         }
     }
 
+    /// An answer to the receiver's own ask (a sync page, a shard, a file header, a sync
+    /// reply): one that cannot go now is never kept for later, since the asker asks
+    /// again on its return and a page can be megabytes.
+    pub(crate) fn answers_an_ask(&self) -> bool {
+        match self {
+            Self::Carried { msg, .. } => {
+                matches!(**msg, HavenMessage::SyncResponse { .. } | HavenMessage::ServerStateSnapshot { .. })
+            }
+            Self::ChannelSyncBatch { .. }
+            | Self::DmSyncBatch { .. }
+            | Self::DmSiblingSyncBatch { .. }
+            | Self::ShardResponse { .. }
+            | Self::FileHeader { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Message content, which a restricted channel carries only in its own subgroup.
     /// Presence, typing, voice and vault traffic ride the server-wide group by design.
     pub(crate) fn is_channel_content(&self) -> bool {
@@ -5456,6 +5549,12 @@ pub(crate) struct SyncFileMetaItem {
     /// The storage-node blob ref, attached only by `blob_ref::serve_for` (DM sync).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::blob_ref::lenient")]
     pub blob: Option<Box<super::blob_ref::BlobRef>>,
+    /// A channel answer's vault manifest of this card (JSON), handed over by a member
+    /// holding the one its creator sent: kept only as heard (`vault_ops::hear_handed_manifests`).
+    /// Boxed: one pointer on every card that carries none.
+    #[allow(clippy::box_collection)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<Box<String>>,
 }
 
 impl SyncFileMetaItem {
@@ -5478,6 +5577,7 @@ impl SyncFileMetaItem {
             sha256: f.sha256.clone(),
             dev: None,
             blob: None,
+            vm: None,
         }
     }
 }
@@ -5639,6 +5739,16 @@ pub(crate) struct GapDigest {
     /// to them heals too. Absent = from `from_row`; a gap or DM digest never sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows_from: Option<i64>,
+}
+
+/// One conversation of a sibling FILL ask (`DmSiblingSyncRequest::desc`): its rows
+/// strictly after `since` and strictly below `until` (none = its newest).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DescCursor {
+    #[serde(default)]
+    pub since: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<RowCursor>,
 }
 
 /// A position in (timestamp, message id) order: "strictly after" it. `mid` "" sorts
@@ -6122,7 +6232,7 @@ mod screen_assign_route_tests {
             sid: "s".into(), cid: "c".into(), want: true,
             viewer_width: 2560, viewer_height: 1440,
             route: "relay".into(), fwd_capable: false, relay_private: false,
-            fwd_simulcast: false, fwd_feed: false,
+            fwd_simulcast: false, fwd_feed: false, refused: String::new(),
             target: None,
         };
         let json = serde_json::to_string(&env).unwrap();
@@ -6143,7 +6253,7 @@ mod screen_assign_route_tests {
             sid: "s".into(), cid: "c".into(), want: true,
             viewer_width: 1920, viewer_height: 1080,
             route: "direct".into(), fwd_capable: true, relay_private: true,
-            fwd_simulcast: true, fwd_feed: true,
+            fwd_simulcast: true, fwd_feed: true, refused: String::new(),
             target: None,
         };
         let json = serde_json::to_string(&env).unwrap();
@@ -6171,6 +6281,29 @@ mod screen_assign_route_tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    /// HOL-SEC-237 (Option A, Dec 20): a watch never carries a viewer's list of
+    /// relayed members. Viewers 0.14.4 to 0.15.2 put one in their Dart payload as
+    /// `relay_with`; the envelope has no such field, so a frame naming it parses
+    /// and travels on without it. The one refused forwarder round-trips, and no
+    /// refusal leaves no key.
+    #[test]
+    fn screen_watch_drops_any_relay_list_and_carries_one_refusal() {
+        let wire = r#"{"t":"vc_screen_watch","sid":"s","cid":"c","want":true,"route":"direct_failed","relay_with":["12D3KooWAlice"],"blocked":["x"],"refused":"12D3KooWFwd"}"#;
+        let env = serde_json::from_str::<MessageEnvelope>(wire).unwrap();
+        let again = serde_json::to_value(&env).unwrap();
+        assert!(again.get("relay_with").is_none(), "{again}");
+        assert!(again.get("blocked").is_none(), "{again}");
+        assert_eq!(again["refused"], "12D3KooWFwd");
+
+        let none = r#"{"t":"vc_screen_watch","sid":"s","cid":"c","want":true}"#;
+        let env = serde_json::from_str::<MessageEnvelope>(none).unwrap();
+        match &env {
+            MessageEnvelope::VoiceChannelScreenWatch { refused, .. } => assert!(refused.is_empty()),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        assert!(serde_json::to_value(&env).unwrap().get("refused").is_none());
     }
 
     #[test]

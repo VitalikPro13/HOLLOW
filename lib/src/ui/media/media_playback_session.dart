@@ -41,6 +41,8 @@ class MediaPlaybackSession extends ChangeNotifier {
   /// Opens a controller on an at-rest file. Throws when the source cannot be
   /// opened, leaving no controller behind.
   static Future<MediaPlaybackSession> open(String diskPath) async {
+    final debug = debugOpen;
+    if (debug != null) return debug(diskPath);
     // Loopback URL, not a file: an attachment on disk is ciphertext and no
     // player can open it directly.
     final controller = VideoPlayerController.networkUrl(
@@ -69,6 +71,10 @@ class MediaPlaybackSession extends ChangeNotifier {
     await controller.setLooping(false);
     return MediaPlaybackSession._(controller, key);
   }
+
+  /// Stands in for [open] in widget tests, which have no player to open.
+  @visibleForTesting
+  static Future<MediaPlaybackSession> Function(String diskPath)? debugOpen;
 
   /// Wraps a controller a test made itself, since [open] needs the at-rest
   /// loopback and a widget test has no FFI.

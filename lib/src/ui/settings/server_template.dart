@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/friendly_error.dart';
@@ -21,6 +20,8 @@ import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/attachment_export.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 class ServerTemplate {
   final int version;
@@ -142,6 +143,7 @@ Future<void> exportServerTemplate(
   BuildContext context,
   ServerInfo server,
 ) async {
+  final container = ProviderScope.containerOf(context, listen: false);
   try {
     final channelsFfi =
         await crdt_api.getServerChannels(serverId: server.serverId);
@@ -215,17 +217,14 @@ Future<void> exportServerTemplate(
 
     final jsonBytes = utf8.encode(json);
 
-    final savePath = await FilePicker.platform.saveFile(
-      dialogTitle: 'Export server template',
-      fileName: defaultName,
-      type: FileType.custom,
-      allowedExtensions: ['json'],
-      bytes: (Platform.isAndroid || Platform.isIOS)
-          ? Uint8List.fromList(jsonBytes)
-          : null,
-    );
+    final phone = Platform.isAndroid || Platform.isIOS;
+    final savePath = phone
+        ? await saveBytesFromPhone(
+            container, defaultName, Uint8List.fromList(jsonBytes))
+        : await pickSavePathFor(container, defaultName,
+            dialogTitle: 'Export server template', allowedExtensions: ['json']);
     if (savePath == null) return;
-    if (!Platform.isAndroid && !Platform.isIOS) {
+    if (!phone) {
       final path = savePath.endsWith('.json') ? savePath : '$savePath.json';
       await File(path).writeAsString(json);
     }
@@ -251,16 +250,25 @@ Future<void> importServerTemplate(
   ServerInfo server,
 ) async {
   try {
-    final result = await FilePicker.platform.pickFiles(
-      dialogTitle: 'Import server template',
-      type: FileType.custom,
-      allowedExtensions: ['json'],
-    );
-    if (result == null || result.files.isEmpty) return;
-    final path = result.files.single.path;
+    final pick = await PickedCopies.pickImport(ImportKind.serverTemplate,
+        dialogTitle: 'Import server template');
+    if (pick == null) return;
+    if (pick.wrongKind) {
+      if (context.mounted) {
+        HollowToast.show(context, ImportKind.serverTemplate.wrongFile,
+            type: HollowToastType.error);
+      }
+      return;
+    }
+    final path = pick.path;
     if (path == null) return;
 
-    final contents = await File(path).readAsString();
+    final String contents;
+    try {
+      contents = await File(path).readAsString();
+    } finally {
+      unawaited(PickedCopies.forget([path]));
+    }
     final Map<String, dynamic> json;
     try {
       json = jsonDecode(contents) as Map<String, dynamic>;

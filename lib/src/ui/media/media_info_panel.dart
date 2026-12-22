@@ -15,6 +15,10 @@ import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 import 'package:hollow/src/ui/media/media_item.dart';
 
+/// The widest a phone sheet gets: the cap every `showHollowSheet` takes from
+/// Material 3, so a landscape phone shows a sheet, not a band.
+const double kMediaSheetMaxWidth = 640;
+
 /// Everything the app knows about one item, including the content hash that
 /// makes it citable.
 class MediaInfoPanel extends ConsumerWidget {
@@ -22,9 +26,12 @@ class MediaInfoPanel extends ConsumerWidget {
   final VoidCallback? onJumpToMessage;
   final VoidCallback onClose;
 
-  /// Desktop hangs this off the side at a fixed width; mobile puts it at the
-  /// bottom over the full width.
+  /// Desktop hangs this off the side at a fixed width; a phone shows it inside
+  /// a `showHollowSheet`, which paints the surface.
   final bool isSidePanel;
+
+  /// Room the sheet's content leaves under itself for the home indicator.
+  final double bottomInset;
 
   const MediaInfoPanel({
     super.key,
@@ -32,6 +39,7 @@ class MediaInfoPanel extends ConsumerWidget {
     required this.onClose,
     this.onJumpToMessage,
     this.isSidePanel = true,
+    this.bottomInset = 0,
   });
 
   @override
@@ -49,17 +57,17 @@ class MediaInfoPanel extends ConsumerWidget {
 
     return Container(
       width: isSidePanel ? 300 : double.infinity,
-      decoration: BoxDecoration(
-        color: hollow.surface,
-        border: Border(
-          left: isSidePanel
-              ? BorderSide(color: hollow.border)
-              : BorderSide.none,
-          top: isSidePanel ? BorderSide.none : BorderSide(color: hollow.border),
-        ),
-      ),
+      decoration: isSidePanel
+          ? BoxDecoration(
+              color: hollow.surface,
+              border: Border(left: BorderSide(color: hollow.border)),
+            )
+          : null,
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(HollowSpacing.lg),
+        // Under a sheet's handle, which brings its own gap.
+        padding: EdgeInsets.fromLTRB(HollowSpacing.lg,
+            isSidePanel ? HollowSpacing.lg : 0, HollowSpacing.lg,
+            HollowSpacing.lg + bottomInset),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,

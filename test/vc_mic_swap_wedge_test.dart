@@ -122,7 +122,7 @@ void main() {
     test('a re-offer that never answers fails instead of hanging the re-capture',
         () async {
       legOf('a').createOfferHangs = true;
-      await a.updateNoiseSuppressAi(false).timeout(const Duration(seconds: 3),
+      await a.updateNoiseSuppression(false).timeout(const Duration(seconds: 3),
           onTimeout: () => fail('the re-capture waited on the re-offer forever'));
     });
 
@@ -131,10 +131,10 @@ void main() {
       final leg = legOf('a');
       final mic = micOn(leg);
       beforeCapture = () => Completer<void>().future; // the OS never answers
-      unawaited(a.updateNoiseSuppressAi(false));
+      unawaited(a.updateNoiseSuppression(false));
       await Future<void>.delayed(const Duration(milliseconds: 50));
       beforeCapture = null;
-      await a.updateNoiseSuppressAi(true).timeout(const Duration(seconds: 3),
+      await a.updateNoiseSuppression(true).timeout(const Duration(seconds: 3),
           onTimeout: () => fail('the second re-capture waited on the first'));
       expect(micOn(leg), isNot(mic), reason: 'the second re-capture ran');
     });
@@ -143,7 +143,7 @@ void main() {
       final leg = legOf('a');
       leg.listThrowsWhileStopping = true;
       for (final on in [false, true, false, true]) {
-        await a.updateNoiseSuppressAi(on).timeout(const Duration(seconds: 3));
+        await a.updateNoiseSuppression(on).timeout(const Duration(seconds: 3));
         await pump(wire, members);
       }
       final pb = legOf('b');
@@ -167,22 +167,22 @@ void main() {
     await pc.addTrack(stream.getAudioTracks().first, stream);
     svc.debugAdoptPeerConnection(pc, callId: 'c', localStream: stream);
     pc.createOfferHangs = true;
-    await svc.updateNoiseSuppressAi(false);
+    await svc.updateNoiseSuppression(false);
     await expectLater(svc.createRenegotiationOffer(), throwsA(anything));
     pc.createOfferHangs = false;
     expect(
         await svc
-            .updateNoiseSuppressAi(true)
+            .updateNoiseSuppression(true)
             .timeout(const Duration(seconds: 3), onTimeout: () => false),
         isTrue);
     // A capture the OS never answers holds the next re-capture only so long.
     beforeCapture = () => Completer<void>().future;
-    unawaited(svc.updateNoiseSuppressAi(false));
+    unawaited(svc.updateNoiseSuppression(false));
     await Future<void>.delayed(const Duration(milliseconds: 50));
     beforeCapture = null;
     expect(
         await svc
-            .updateNoiseSuppressAi(true)
+            .updateNoiseSuppression(true)
             .timeout(const Duration(seconds: 3), onTimeout: () => false),
         isTrue,
         reason: 'the second re-capture waited on the first');

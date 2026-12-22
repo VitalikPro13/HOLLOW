@@ -14,13 +14,13 @@ import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/call/call_actions.dart';
 import 'package:hollow/src/ui/call/call_link_marks.dart';
+import 'package:hollow/src/ui/call/call_delay_readout.dart';
 import 'package:hollow/src/ui/call/call_route.dart';
 import 'package:hollow/src/ui/call/call_person_tile.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/call/call_theme.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
-import 'package:hollow/src/ui/components/drop_when_tight.dart';
 import 'package:hollow/src/ui/components/hollow_avatar.dart';
 import 'package:hollow/src/ui/components/peer_id_text.dart';
 import 'package:hollow/src/ui/mobile/mobile_call_chrome.dart';
@@ -141,6 +141,10 @@ class _MobileCallScreenState extends ConsumerState<MobileCallScreen> {
                 subtitle: _subtitle(call, peer.name),
                 onMinimise: () => Navigator.of(context).maybePop(),
                 onOpenChat: () => openMobileCallChat(context, peer: master),
+                onOpenDetails: call.status == CallStatus.active
+                    ? () => showCallDetailsSheet(
+                        context, DmCallRoute(peer.name))
+                    : null,
               ),
               // A call is when a relay maintenance notice matters most.
               const SystemStatusBanner(),
@@ -214,11 +218,8 @@ class _MobileCallScreenState extends ConsumerState<MobileCallScreen> {
   Widget _subtitle(CallState call, String peerName) {
     final startedAt = call.startedAt;
     if (call.status == CallStatus.active && startedAt != null) {
-      return DropWhenTight(
-        gap: HollowSpacing.sm,
-        lead: CallDurationText(startedAt: startedAt),
-        extra: CallRouteIndicator(DmCallRoute(peerName)),
-      );
+      return CallRouteIndicator(DmCallRoute(peerName),
+          lead: CallDurationText(startedAt: startedAt));
     }
     return Text(switch (call.status) {
       CallStatus.ringing => call.direction == CallDirection.outgoing

@@ -122,8 +122,10 @@ pub enum WsCommand {
     LeaveRoom { room_code: String },
     /// Broadcast an encrypted message to all peers in a room.
     SendToRoom { room_code: String, data: Vec<u8> },
-    /// Send directly to a specific peer in a room (for shard transfers).
-    SendDirect { room_code: String, target_peer: String, data: Vec<u8> },
+    /// Send directly to a specific peer in a room (for shard transfers). `quiet`: a
+    /// live-only frame whose parked copy would be dropped unread, so it goes as 0x0B on a
+    /// relay that takes it (never parked for an away device, never a push wake).
+    SendDirect { room_code: String, target_peer: String, data: Vec<u8>, quiet: bool },
     /// Send directly to a peer, flagged as carrying an inlined image. Identical
     /// to SendDirect except for a 0x08 frame, so the relay applies the image cap
     /// (3 per peer) to its offline buffer instead of the text cap.
@@ -356,6 +358,9 @@ pub enum WsEvent {
     LockChain { server: String, links: Vec<super::join_lock::LockLink>, put: Option<bool> },
     /// Whether this relay answers `RosterCheck`: said on every login and resume.
     RelayRosterCheck { answers: bool },
+    /// The relay's client floor (`relay_session::version_rank`), told on every login and resume
+    /// after any `SessionLost` and before its `Connected` or `Resumed`; `None` = unknown.
+    RelayFloor { floor: Option<u64> },
     /// The relay's answer to a `RosterCheck`: its held statements, unverified, or none.
     RosterChecked { room: String, master: String, device: String, n: String, roster: Option<serde_json::Value> },
 }
@@ -402,6 +407,7 @@ impl WsEvent {
             Self::KillSignal { .. } => "KillSignal",
             Self::LockChain { .. } => "LockChain",
             Self::RelayRosterCheck { .. } => "RelayRosterCheck",
+            Self::RelayFloor { .. } => "RelayFloor",
             Self::RosterChecked { .. } => "RosterChecked",
         }
     }
@@ -436,6 +442,12 @@ enum ClientMsg {
         session: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         in_h: Option<u64>,
+        /// The app's version (`APP_VERSION`), which a relay since 0.16 holds against its
+        /// client floor; older relays ignore it. Outside the signed bytes: the nonce is one-use
+        /// and TLS carries the frame, so only this app names it, and a false claim moves
+        /// nothing but its own admission.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
     },
     Join {
         room: String,
@@ -1046,6 +1058,8 @@ struct Client {
     /// The relay refused a socket of this outage: the full backoff, whatever the grace,
     /// a call or a nudge.
     refused: bool,
+    /// This socket's relay takes quiet directs (0x0B).
+    quiet_directs: bool,
     /// A network change already bought one immediate retry since the refusal.
     refusal_retried: bool,
     background: bool,
@@ -1122,6 +1136,7 @@ impl Client {
             backoff: Backoff::default(),
             suspended_at: None,
             refused: false,
+            quiet_directs: false,
             refusal_retried: false,
             background,
             suspended: false,
@@ -1220,6 +1235,17 @@ impl Client {
             consider(self.rooms.audit.next_due());
         }
         at
+    }
+
+    /// A socket's session events, the relay's floor told after any `SessionLost` (which the node
+    /// reads as the floor's end) and before the `Connected` or `Resumed` it acts on.
+    fn notify_up(&self, notes: Vec<Note>, floor: Option<u64>) {
+        for note in notes {
+            if matches!(note, Note::Connected | Note::Resumed { .. }) {
+                let _ = self.event_tx.send(WsEvent::RelayFloor { floor });
+            }
+            self.notify(vec![note]);
+        }
     }
 
     fn notify(&self, notes: Vec<Note>) {
@@ -1596,6 +1622,10 @@ impl Client {
                 Some((Frame::text(text), true))
             }
             WsCommand::Subscribe { .. } | WsCommand::SetOfflineBuffer { .. } => command_frame(cmd).map(|f| (f, true)),
+            // An older relay drops an opcode it does not know: it gets 0x04, parked as before.
+            WsCommand::SendDirect { room_code, target_peer, data, quiet: true } if self.quiet_directs => {
+                Some((binary_frame(0x0B, &[room_code, target_peer], data), false))
+            }
             _ => command_frame(cmd).map(|f| (f, false)),
         }
     }
@@ -2208,6 +2238,8 @@ impl Client {
         };
         let held = self.sid.is_some();
         let checks = result.as_ref().is_ok_and(|opened| opened.reply.answers_roster_check());
+        let floor = result.as_ref().ok().and_then(|opened| opened.reply.client_floor());
+        let quiet_directs = result.as_ref().is_ok_and(|opened| opened.reply.takes_quiet_directs());
         let judged = result.and_then(|opened| {
             relay_session::judge(&opened.ask, held, opened.reply)
                 .map(|established| (opened.stream, opened.door, established, opened.path))
@@ -2283,13 +2315,17 @@ impl Client {
         // Before the session's own events, so nothing the node does on them asks a relay
         // that no longer answers.
         let _ = self.event_tx.send(WsEvent::RelayRosterCheck { answers: checks });
-        self.establish_on(stream, door, established, path).await;
+        self.quiet_directs = quiet_directs;
+        self.establish_on(stream, door, established, path, floor).await;
     }
 
     /// The relay's operator refuses our login or our network: say so once, then wait for
     /// the quiet retry or the person. Nothing is deleted; a session it held is gone.
     fn on_login_denied(&mut self, kind: RelayDenial, held: bool) {
         hollow_log!("[HOLLOW-WS] The relay does not accept this {}: not retrying for now", kind.noun());
+        if let RelayDenial::Outdated { floor } = kind {
+            hollow_log!("[HOLLOW-WS] The relay admits builds from rank {floor:?} on; this is {}", crate::api::updater::APP_VERSION);
+        }
         if self.login_denied.is_none() {
             let _ = self.event_tx.send(WsEvent::RelayDenied { kind });
         }
@@ -2315,7 +2351,7 @@ impl Client {
 
     #[cfg(test)]
     async fn establish(&mut self, stream: WsStream, door: RelaySession, established: Established) {
-        self.establish_on(stream, door, established, None).await;
+        self.establish_on(stream, door, established, None, None).await;
     }
 
     async fn establish_on(
@@ -2324,6 +2360,7 @@ impl Client {
         door: RelaySession,
         established: Established,
         path: Option<(SocketAddr, SocketAddr)>,
+        floor: Option<u64>,
     ) {
         let now = Instant::now();
         let (write, read) = stream.split();
@@ -2332,7 +2369,7 @@ impl Client {
                 if lost {
                     self.lose_session();
                 }
-                self.notify(relay_session::on_established(&Established::Fresh { sid: sid.clone(), lost, credit, enforced }));
+                self.notify_up(relay_session::on_established(&Established::Fresh { sid: sid.clone(), lost, credit, enforced }), floor);
                 // A relay with a breaker says where it started this session; mirror from
                 // there, and wait only if it enforces.
                 self.pace = credit.map(|c| relay_pace::Pacer::fresh(c, enforced, now));
@@ -2362,7 +2399,7 @@ impl Client {
                     self.reconnect_at = Some(now);
                     return;
                 };
-                self.notify(relay_session::on_established(&Established::Resumed { h, gap, reprove, enforced }));
+                self.notify_up(relay_session::on_established(&Established::Resumed { h, gap, reprove, enforced }), floor);
                 if reprove {
                     self.session_door = Some(door.clone());
                 }
@@ -2624,7 +2661,7 @@ fn binary_payload(frame: &[u8]) -> Option<&[u8]> {
     let (&op, mut rest) = frame.split_first()?;
     let fields = match op {
         0x03 => 1,
-        0x02 | 0x04 | 0x07 | 0x08 => 2,
+        0x02 | 0x04 | 0x07 | 0x08 | 0x0B => 2,
         0x09 => 3,
         _ => return None,
     };
@@ -2656,7 +2693,7 @@ fn command_frame(cmd: &WsCommand) -> Option<Frame> {
     match cmd {
         WsCommand::SendBinaryDirect { room_code, target_peer, data, .. } => Some(binary_frame(0x02, &[room_code, target_peer], data)),
         WsCommand::SendToRoom { room_code, data } => Some(binary_frame(0x03, &[room_code], data)),
-        WsCommand::SendDirect { room_code, target_peer, data } => Some(binary_frame(0x04, &[room_code, target_peer], data)),
+        WsCommand::SendDirect { room_code, target_peer, data, .. } => Some(binary_frame(0x04, &[room_code, target_peer], data)),
         // Same layout as 0x04, but 0x08 tells the relay this direct carries an inlined
         // image, so the image cap applies to its offline buffer.
         WsCommand::SendDirectImage { room_code, target_peer, data } => Some(binary_frame(0x08, &[room_code, target_peer], data)),
@@ -2819,6 +2856,9 @@ pub(crate) enum ConnectError {
 pub enum RelayDenial {
     Account,
     Network,
+    /// The relay admits only builds from `floor` on (`relay_session::version_rank`), and
+    /// this build is older.
+    Outdated { floor: Option<u64> },
 }
 
 impl RelayDenial {
@@ -2826,6 +2866,7 @@ impl RelayDenial {
         match code {
             "account_denied" => Some(Self::Account),
             "network_denied" => Some(Self::Network),
+            "client_outdated" => Some(Self::Outdated { floor: None }),
             _ => None,
         }
     }
@@ -2835,6 +2876,7 @@ impl RelayDenial {
         match self {
             Self::Account => "account_denied",
             Self::Network => "network_denied",
+            Self::Outdated { .. } => "client_outdated",
         }
     }
 
@@ -2842,6 +2884,7 @@ impl RelayDenial {
         match self {
             Self::Account => "account",
             Self::Network => "network",
+            Self::Outdated { .. } => "app version",
         }
     }
 }
@@ -3255,6 +3298,7 @@ async fn sign_in(
         fetch: dial.fetch,
         in_h: session.as_ref().map(|(_, in_h)| *in_h),
         session: session.map(|(field, _)| field),
+        app: Some(crate::api::updater::APP_VERSION.to_string()),
     };
     let auth_json = serde_json::to_string(&auth).map_err(|e| format!("JSON error: {e}"))?;
     bounded_send(&mut write, Message::Text(auth_json.into()))
@@ -3265,7 +3309,10 @@ async fn sign_in(
         (reply @ AuthReply::AuthFailed { .. }, _) if relay_session::cooldown(&reply).is_some() => {
             Err(ConnectError::Cooldown(relay_session::cooldown(&reply).unwrap_or_default()))
         }
-        (AuthReply::AuthFailed { error, .. }, _) => Err(match (RelayDenial::from_code(&error), LicenseRefusal::from_code(&error)) {
+        (AuthReply::AuthFailed { error, client_floor, .. }, _) => Err(match (RelayDenial::from_code(&error), LicenseRefusal::from_code(&error)) {
+            (Some(RelayDenial::Outdated { .. }), _) => ConnectError::Denied(RelayDenial::Outdated {
+                floor: client_floor.as_ref().and_then(|v| v.as_str()).and_then(relay_session::version_rank),
+            }),
             (Some(denial), _) => ConnectError::Denied(denial),
             (None, Some(refusal)) => ConnectError::License(refusal),
             (None, None) => ConnectError::Refused(log_word(&error)),
@@ -4376,6 +4423,24 @@ mod tests {
 
     const TEST_CA: &str = "-----BEGIN CERTIFICATE-----\nMIIC3jCCAcagAwIBAgIJAKri/RG2wNyJMA0GCSqGSIb3DQEBCwUAMBwxGjAYBgNV\nBAMMEUhvbGxvdyBHMiB0ZXN0IENBMB4XDTI2MTAyMzA2MTQzMFoXDTI2MTEyMjA2\nMTQzMFowHDEaMBgGA1UEAwwRSG9sbG93IEcyIHRlc3QgQ0EwggEiMA0GCSqGSIb3\nDQEBAQUAA4IBDwAwggEKAoIBAQC9z7ytH8jJ9f9HxP3rPkK/dyXXAY823wDLM+jA\nQ1VmpoAmmIeTm2fhMf2zeHFWHIS3AUus5vMOGa+vrs2RcXtioPic7p1aiV5cDmik\nvvwtUT10mo0TQ9se2+duyME1NLoh5HhASx9XasgKsZacM3mlHSKQPilml6cn7o9h\nSyur447AYyZfjwi//QBWDADY9lNGioUdIXvFK/gVc+G7GqBJE53Jk0ONxW4sQQXO\nR8wuXIKGtlLwNG0LcIQWio3GoeQ3Y+x2c8+KEDylov4Y5yOiNV8MWxV+ENGchdFK\n/fl86hmoxkjT66Q4WDw3ybyLQNFuD6dhGp87Ve7SftYDTHSHAgMBAAGjIzAhMA8G\nA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4IB\nAQC5jKbLWzcHy91ybTEixul+rGHCT8W39PRnSaHjGgk+6GcCN9OaHIeaNdh9znHB\nFn5+8WqERu/mAwfZOq11jXQIXyRAkgR38PMJHM6gzWq5m+EmmpQzjmgSJQJublV7\n2qRoK6hxKkKV7w/bj8uYyeTGD55TxjAJUg4eIhnX9mibMyMSXAY2H8QlNX47SmDc\nrHkNQy81QTTE5lZf8AMDXySAPP1VczSaQZeE4DAQ1R/pNqa9i2mVWNkszgheBJz2\nOMPIaH9deFohKlgto8ks2yqg57y378hrGiUvusgU6wrnprF1WIkXzFByeW8chc4g\nmHIYC0j8hO4nKC48GjfuclrR\n-----END CERTIFICATE-----\n";
 
+    /// A 0.16 relay reads the `app` mark as `<major>.<minor>.<patch>` in plain digits (no
+    /// leading zeros, major 1-2 digits, minor and patch 1-3) and turns away a build below its
+    /// floor of 0.15, so a release that names itself otherwise cannot connect.
+    #[test]
+    fn the_app_version_mark_reads_as_the_relay_reads_it() {
+        let version = crate::api::updater::APP_VERSION;
+        let parts: Vec<&str> = version.split('.').collect();
+        let plain = |s: &str, max: usize| {
+            !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit()) && !(s.len() > 1 && s.starts_with('0'))
+        };
+        assert!(
+            parts.len() == 3 && plain(parts[0], 2) && plain(parts[1], 3) && plain(parts[2], 3),
+            "APP_VERSION {version:?} is not <major>.<minor>.<patch>"
+        );
+        let rank = parts[0].parse::<u64>().unwrap() * 1000 + parts[1].parse::<u64>().unwrap();
+        assert!(rank >= 15, "APP_VERSION {version:?} is below the 0.16 relay's default floor of 0.15");
+    }
+
     #[test]
     fn test_auth_message_format() {
         let hello = serde_json::to_string(&ClientMsg::AuthHello).unwrap();
@@ -4393,6 +4458,7 @@ mod tests {
             fetch: false,
             session: None,
             in_h: None,
+            app: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"auth\""));
@@ -4402,6 +4468,7 @@ mod tests {
         assert!(json.contains("\"domain\":\"relay.example.com\""));
         assert!(!json.contains("\"fetch\""));
         assert!(!json.contains("license_key"));
+        assert!(!json.contains("\"app\""));
 
         let msg_fetch = ClientMsg::Auth {
             v: 2,
@@ -4415,9 +4482,11 @@ mod tests {
             fetch: true,
             session: None,
             in_h: None,
+            app: Some("0.15.1".into()),
         };
         let json_fetch = serde_json::to_string(&msg_fetch).unwrap();
         assert!(json_fetch.contains("\"fetch\":true"));
+        assert!(json_fetch.contains("\"app\":\"0.15.1\""));
         assert!(json_fetch.contains("\"license_key\":\"L\""));
     }
 
@@ -4685,6 +4754,7 @@ mod tests {
                 fetch: false,
                 session: session.map(str::to_string),
                 in_h,
+                app: None,
             })
             .unwrap()
         };
@@ -4708,7 +4778,7 @@ mod tests {
             other => panic!("not text: {other:?}"),
         };
         assert_eq!(bin(WsCommand::SendToRoom { room_code: "r".into(), data: vec![1, 2] }), b"\x03r\x00\x01\x02");
-        assert_eq!(bin(WsCommand::SendDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1] }), b"\x04r\x00p\x00\x01");
+        assert_eq!(bin(WsCommand::SendDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1], quiet: false }), b"\x04r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendDirectImage { room_code: "r".into(), target_peer: "p".into(), data: vec![1] }), b"\x08r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendBinaryDirect { room_code: "r".into(), target_peer: "p".into(), data: vec![1], credit: Default::default() }), b"\x02r\x00p\x00\x01");
         assert_eq!(bin(WsCommand::SendToRoomTopic { room_code: "r".into(), topic: "t".into(), data: vec![1] }), b"\x07r\x00t\x00\x01");
@@ -4768,7 +4838,7 @@ mod tests {
         assert_eq!(sealed_class(b"{\"plain\":true}"), Class::Ordinary);
         assert_eq!(sealed_class(&live[..20]), Class::Ordinary);
 
-        let direct = WsCommand::SendDirect { room_code: "r".into(), target_peer: "12D3KooWTarget".into(), data: live.clone() };
+        let direct = WsCommand::SendDirect { room_code: "r".into(), target_peer: "12D3KooWTarget".into(), data: live.clone(), quiet: false };
         assert_eq!(direct.class(), Class::LiveOnly { sealed_ms: at });
         let wire = command_frame(&direct).unwrap();
         assert_eq!(WsCommand::frame_class(&wire), Class::LiveOnly { sealed_ms: at }, "a written frame keeps its rank");

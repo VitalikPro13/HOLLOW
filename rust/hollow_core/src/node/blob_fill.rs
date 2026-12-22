@@ -80,6 +80,9 @@ pub(crate) enum Outcome {
     Changed,
     /// The node did not serve it right: retried on backoff.
     Unreachable,
+    /// A friend's node whose name resolves into a home network: never dialled, so neither
+    /// retried by itself nor marked down; a tap or a new offer tries again.
+    HomeNetwork,
     /// Our own side (a disk write, a gate refusing bytes that hash right); never a strip.
     Local,
     NoSpace,
@@ -96,6 +99,8 @@ pub(crate) fn verdict(f: &ReadFailure) -> Outcome {
         Outcome::Changed
     } else if f.gone_everywhere() {
         Outcome::Gone
+    } else if f.tried.contains(&HbpError::Refused(super::hbp_client::HOME)) {
+        Outcome::HomeNetwork
     } else if let Some(HbpError::Local(why)) = f.tried.last() {
         if why == NO_SPACE { Outcome::NoSpace } else { Outcome::Local }
     } else {
@@ -729,6 +734,7 @@ fn outcome_name(o: &Outcome) -> &'static str {
         Outcome::Gone => "gone",
         Outcome::Changed => "key changed",
         Outcome::Unreachable => "unreachable",
+        Outcome::HomeNetwork => "home network",
         Outcome::Local => "local",
         Outcome::NoSpace => "no space",
         Outcome::Stopped => "stopped",
@@ -937,9 +943,20 @@ async fn failed(ctx: &FillCtx, p: &Plan, fail: ReadFailure) -> Outcome {
             blocking(move || strip(&c, &fid, &part, "the node's index or chunk failed the ref")).await;
         }
         Outcome::Unreachable | Outcome::Changed => mark_down(&p.target, &p.author, BACKOFF[0]),
+        Outcome::HomeNetwork => tell_owner(ctx, p, false),
         _ => {}
     }
     o
+}
+
+/// What a real download from a friend's node found goes back to its owner (R-SN-31: never
+/// a probe), so their link shows whether this friend can reach it.
+fn tell_owner(ctx: &FillCtx, p: &Plan, ok: bool) {
+    if p.target.own {
+        return;
+    }
+    let send = super::blob_place::HealthSend { addr: p.target.addr.clone(), ok, owner: Some(p.author.clone()) };
+    let _ = ctx.cmd_tx.try_send(NodeCommand::NodeHealth(Box::new(send)));
 }
 
 fn strip(ctx: &FillCtx, fid: &str, partial: &Path, why: &str) {
@@ -986,6 +1003,7 @@ async fn complete(ctx: &FillCtx, p: Arc<Plan>, stream: Option<Arc<super::blob_st
                 .event_tx
                 .send(NetworkEvent::FileCompleted { file_id: p.fid.clone(), disk_path: final_path.to_string_lossy().to_string() })
                 .await;
+            tell_owner(ctx, &p, true);
             Outcome::Complete
         }
         Err(o) => o,

@@ -257,6 +257,8 @@ fn s6_verdicts_map_every_read_failure() {
         (vec![HbpError::Denied { status: 403, code: "x".into() }], Outcome::Unreachable),
         (vec![HbpError::BadStatus], Outcome::Unreachable),
         (vec![HbpError::Refused("redirect")], Outcome::Unreachable),
+        (vec![HbpError::Refused("address")], Outcome::Unreachable),
+        (vec![HbpError::Refused(crate::node::hbp_client::HOME)], Outcome::HomeNetwork),
         (vec![HbpError::BadAnswer("x")], Outcome::Unreachable),
         (vec![], Outcome::Unreachable),
         (vec![HbpError::Local("disk".into())], Outcome::Local),
@@ -1424,4 +1426,49 @@ async fn s7_pending_retries_to_one_node_are_coalesced() {
     t.retries(&f).await;
     assert_eq!(t.pending.values().filter(|a| a.node.leg != NodeLeg::Pending).count(), 1, "no second probe while one runs");
     file_asks::forget_pending_for_test();
+}
+
+// e16-s9fix: BUG B, a friend's node whose name resolves into a home network.
+
+/// A fill refused because the author's node name resolves into a home network ends with
+/// its own honest state at once: no backoff, no automatic retry, peers still asked for an
+/// ordinary card; a tap or a new offer tries again (the owner may fix the name).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s9_a_home_network_node_says_so_and_is_not_retried_by_itself() {
+    let mut f = Fix::new(Opts::default()).await;
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    t.ask(&f, NodeLeg::Ready, true);
+    t.fill_ended(&f, Outcome::HomeNetwork).await;
+    assert!(matches!(t.leg(&f), NodeLeg::Home { .. }), "{:?}", t.leg(&f));
+    assert_eq!(t.pending[&f.fid].dead_end_for_test().0, "node_home");
+    assert!(author_down(&f.author).is_none(), "nothing was contacted: no breaker");
+    t.retries(&f).await;
+    assert!(!is_running(&f.ctx.device, &f.fid), "nothing retries it by itself");
+    assert!(matches!(t.leg(&f), NodeLeg::Home { .. }));
+    t.upsert(&f, false).await;
+    assert!(matches!(t.leg(&f), NodeLeg::Home { .. }), "a sweep leaves it");
+    t.upsert(&f, true).await;
+    assert!(is_running(&f.ctx.device, &f.fid), "a tap tries again");
+    cancel(&f.ctx.device, &f.fid);
+    let _ = f.ended().await;
+
+    let mut t = Table::new(&f);
+    t.peers.clear();
+    t.ask(&f, NodeLeg::Ready, true);
+    t.fill_ended(&f, Outcome::HomeNetwork).await;
+    note_node_changed(&f.author);
+    t.upsert(&f, false).await;
+    assert!(!matches!(t.leg(&f), NodeLeg::Home { .. }), "a new offer re-arms the leg");
+    cancel(&f.ctx.device, &f.fid);
+}
+
+/// An ordinary card whose author's node is on a home network still asks the peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s9_a_home_network_node_leaves_an_ordinary_card_to_the_peers() {
+    let f = Fix::new(Opts::default()).await;
+    let mut t = Table::new(&f);
+    t.ask(&f, NodeLeg::Home { generation: node_gen(&f.author) }, false);
+    t.upsert(&f, false).await;
+    assert!(t.peer_asked(&f), "the online friend is asked");
 }

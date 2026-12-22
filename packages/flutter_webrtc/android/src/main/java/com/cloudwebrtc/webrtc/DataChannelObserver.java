@@ -1,5 +1,8 @@
 package com.cloudwebrtc.webrtc;
 
+import android.os.Handler;
+import android.os.Looper;
+
 import com.cloudwebrtc.webrtc.utils.AnyThreadSink;
 import com.cloudwebrtc.webrtc.utils.ConstraintsMap;
 
@@ -8,6 +11,7 @@ import org.webrtc.DataChannel;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.concurrent.Executor;
 
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.EventChannel;
@@ -18,13 +22,25 @@ class DataChannelObserver implements DataChannel.Observer, EventChannel.StreamHa
     private final DataChannel dataChannel;
 
     private final EventChannel eventChannel;
+    /** WebRTC calls this observer on its signaling thread, Dart's listen and cancel come on
+     *  the main thread: the sink, the queue and `detached` are touched on the main thread
+     *  only, every event hops there first (sendEvent). */
+    private final Executor mainThread;
     private EventChannel.EventSink eventSink;
     private final ArrayList eventQueue = new ArrayList();
+    /** Dart's handler is gone: late events are dropped, never queued for nobody. */
+    private boolean detached;
 
     DataChannelObserver(BinaryMessenger messenger, String peerConnectionId, String flutterId,
                         DataChannel dataChannel) {
+        this(messenger, peerConnectionId, flutterId, dataChannel, MAIN_THREAD);
+    }
+
+    DataChannelObserver(BinaryMessenger messenger, String peerConnectionId, String flutterId,
+                        DataChannel dataChannel, Executor mainThread) {
         this.flutterId = flutterId;
         this.dataChannel = dataChannel;
+        this.mainThread = mainThread;
         eventChannel =
                 new EventChannel(messenger, "FlutterWebRTC/dataChannelEvent" + peerConnectionId + flutterId);
         eventChannel.setStreamHandler(this);
@@ -56,6 +72,23 @@ class DataChannelObserver implements DataChannel.Observer, EventChannel.StreamHa
     @Override
     public void onCancel(Object o) {
         eventSink = null;
+    }
+
+    /** Main thread: removes Dart's handler; WebRTC may still call the observer. */
+    void detach() {
+        detached = true;
+        eventSink = null;
+        eventQueue.clear();
+        eventChannel.setStreamHandler(null);
+    }
+
+    /** Main thread, only once the connection is closed (no callback can be running): lets go
+     *  of the handler, the native observer and the channel, unregistering BEFORE the last
+     *  reference goes. */
+    void release() {
+        detach();
+        dataChannel.unregisterObserver();
+        dataChannel.dispose();
     }
     
     @Override
@@ -103,10 +136,29 @@ class DataChannelObserver implements DataChannel.Observer, EventChannel.StreamHa
     }
 
     private void sendEvent(ConstraintsMap params) {
-        if (eventSink != null) {
-            eventSink.success(params.toMap());
-        } else {
-            eventQueue.add(params.toMap());
-        }
+        final Object event = params.toMap();
+        mainThread.execute(() -> {
+            if (detached) {
+                return;
+            }
+            if (eventSink != null) {
+                eventSink.success(event);
+            } else {
+                eventQueue.add(event);
+            }
+        });
     }
+
+    private static final Executor MAIN_THREAD = new Executor() {
+        private final Handler handler = new Handler(Looper.getMainLooper());
+
+        @Override
+        public void execute(Runnable r) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                r.run();
+            } else {
+                handler.post(r);
+            }
+        }
+    };
 }

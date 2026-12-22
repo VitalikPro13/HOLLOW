@@ -2,7 +2,7 @@
 
 Primary chat view for server text channels. Located at `lib/src/ui/chat/channel_chat_pane.dart` (~3100 lines). Handles message display, input, file attachments, voice messages, @mention autocomplete, in-channel search, pinned messages, link previews, reply threading, reactions, permission-gated posting, sync/connection status, vault file downloads, and unread tracking.
 
-**Decomposed structure (2026-07-14 Sonar refactor, behavior unchanged):** `build()` is a slim skeleton; each Column section is a private builder on the State: `_buildHeader` (+ `_buildPinnedHeaderButton`/`_buildSearchToggleButton`/`_buildSplitToggleButton`), `_buildSearchBar` (+ `_buildSearchResultTile`/`_jumpToSearchResult`), `_buildMessageArea` → `_buildMessageListLayer` → `_buildMessageList` → per-row `_buildMessageRow` → `_buildBubble`, `_buildUnreadPillOverlay`, `_buildTypingBar`, `_buildReplyPreviewBar`, `_buildStagedFilePreview`, `_buildInputBar` → `_buildComposerRow` (+ `_buildSlowModePill`). The four `ref.listen` blocks live in `_registerBuildListeners()` — invoked from `build()` every frame (Riverpod requires build-time registration) — with bodies in `_onMessageListGrowth`/`_onWindowFocusChanged`/`_onSearchOpenChanged`. Row action callbacks are nullable factory methods (`_editStartFor`, `_deleteFor`, `_replyFor`, `_pinFor`, `_downloadFor`, `_copyFor`, `_copyImageFor`, `_infoFor`) — null hides the affordance; gate order preserved (`_pinFor` short-circuits on conference/messageId BEFORE the `myPermissionsProvider` watch). Shared small helpers: `_toggleReaction` (wrapper onReaction + bubble onToggleReaction), `_messagePreviewText`, `_hhmm`, `_saveAttachmentAs`, `_vaultFetchToCache`. `chat_pane.dart` and `mobile_chat_route.dart` were decomposed with this same shape (both done 2026-07-15).
+**Decomposed structure (2026-07-14 Sonar refactor, behavior unchanged):** `build()` is a slim skeleton; each Column section is a private builder on the State: `_buildHeader` (+ `_buildPinnedHeaderButton`/`_buildSearchToggleButton`/`_buildSplitToggleButton`), `_buildSearchBar` (+ `_buildSearchResultTile`/`_jumpToSearchResult`), `_buildMessageArea` → `_buildMessageListLayer` → `_buildMessageList` → per-row `_buildMessageRow` → `_buildBubble`, `_buildUnreadPillOverlay`, `_buildTypingBar`, `_buildReplyPreviewBar`, `_buildStagedFilePreview`, `_buildInputBar` → `_buildComposerRow` (+ `_buildSlowModePill`). The four `ref.listen` blocks live in `_registerBuildListeners()` — invoked from `build()` every frame (Riverpod requires build-time registration) — with bodies in `_onMessageListGrowth`/`_onWindowFocusChanged`/`_onSearchOpenChanged`. Row action callbacks are nullable factory methods (`_editStartFor`, `_deleteFor`, `_replyFor`, `_pinFor`, `_downloadFor`, `_copyFor`, `_copyImageFor`, `_infoFor`) — null hides the affordance; gate order preserved (`_pinFor` short-circuits on conference/messageId BEFORE the `myPermissionsProvider` watch). Shared small helpers: `_toggleReaction` (wrapper onReaction + bubble onToggleReaction), `_messagePreviewText`, `_hhmm`. `chat_pane.dart` and `mobile_chat_route.dart` were decomposed with this same shape (both done 2026-07-15).
 
 **Shared-module adoption (2026-07-15, wiki ui_chat_pane_shared):** the twin pieces now come from `chat_pane_shared.dart` — `_buildMessageList` calls `reversedChatList()`, `_buildMessageRow` returns through `dateSeparatedChatRow()`, `_buildReplyPreviewBar`/`_buildStagedFilePreview` are thin wrappers over `ChatReplyPreviewBar`/`StagedAttachmentStrip` (with `_cancelReply` and the strip's remove/reorder callbacks), the staged link block is `StagedLinkArea` (+ `_dismissStagedHollowLink`/`_dismissStagedPreview`), `_buildInputBar` uses `chatInputBarShell`, `_buildComposerRow` uses `chatComposerField` + `composerEmojiButton`, the unread pill is the shared `UnreadJumpPill`, and `_gifAwareImage` became the shared `gifAwareImage()`. Keep the wrapper-vs-inline call-shape asymmetry vs chat_pane.dart (CPD divergence).
 
@@ -15,7 +15,7 @@ Primary chat view for server text channels. Located at `lib/src/ui/chat/channel_
 - `_SpinningRefreshIcon` -- `StatefulWidget`, continuously rotating `LucideIcons.refreshCw` for sync-in-progress.
 - `_VaultHealthIndicator` -- `ConsumerWidget`, vault upload/download activity icon (only for 6+ member servers).
 - `_UnreadPill` -- `StatelessWidget`, floating "N new messages" pill at bottom when scrolled up.
-- `_MentionCandidate` -- data class holding `peerId`, `displayName`, `subtitle`, `avatarBytes` for autocomplete entries.
+- `_MentionCandidate` -- data class holding `peerId`, `displayName` (shown), `sentName` (written, `publicNameForPeer`), `subtitle` for autocomplete entries.
 
 ## How ChannelChatPane Differs from ChatPane (DM)
 
@@ -25,7 +25,7 @@ ChatPane (`lib/src/ui/chat/chat_pane.dart`) handles 1:1 DMs with Olm encryption.
 - **Provider**: ChannelChatPane uses `channelChatProvider` (keyed by `serverId:channelId`); ChatPane uses `chatProvider` (keyed by peer ID).
 - **Nicknames**: ChannelChatPane resolves display names via `serverNicknamesProvider(serverId)` + `serverDisplayNameFor()` which prefers server nicknames over profile display names. ChatPane uses `displayNameFor()` directly.
 - **@mention autocomplete**: Only in ChannelChatPane. Scans server members, supports `@everyone`, shows overlay with avatars and names.
-- **@mention highlighting**: ChannelChatPane checks if message text contains `@everyone`, `@localName`, or `@localNick` and passes `isMentioned` to `ChannelMessageBubble` for highlight styling. ChatPane has no mention highlighting.
+- **@mention highlighting**: ChannelChatPane passes Rust's verdict (`postMentionsProvider`) as `isMentioned` to `ChannelMessageBubble` for highlight styling. The phone's chat route does the same for its channel rows; ChatPane (DMs) has no mention highlighting.
 - **Permission gating**: ChannelChatPane checks `canPostInChannelProvider` and `myPermissionsProvider` to hide input or show "no permission" message. ChatPane has no permission checks.
 - **Pinned messages**: ChannelChatPane has a pin icon in the header showing count, opening a pinned messages dialog. ChatPane has no pins.
 - **In-channel search**: ChannelChatPane has a search bar (Ctrl+K toggle) that queries `storage_api.searchChannelMessages()`, or for a meeting (never stored) `searchLoadedChannelMessages` over the messages in memory. ChatPane has its own DM search (`searchDmMessages`).
@@ -177,7 +177,7 @@ Triggered by typing `@` preceded by a space, newline, or at position 0 in the in
 - Escape: dismisses overlay via `_dismissMentionOverlay()`.
 - Other keys: fall through to `handleChatInputKey()`.
 
-**`_acceptMention(candidate)`**: Replaces text from `_mentionAtPosition` to current cursor with `@displayName ` (with trailing space). Updates `TextEditingValue` with correct selection offset. Dismisses overlay.
+**`_acceptMention(candidate)`**: Replaces text from `_mentionAtPosition` to current cursor with `@sentName ` (with trailing space), never the local nickname the row may show. Updates `TextEditingValue` with correct selection offset. Dismisses overlay.
 
 **`_dismissMentionOverlay()`**: Removes overlay entry, clears candidates list, resets selected index and at-position.
 
@@ -204,7 +204,7 @@ Wrapped in `ChatDropZone` (for drag-and-drop file attach). Main structure is a `
 
 Each message item: checks `shouldGroup()` for grouping consecutive messages from same sender within time window. If not grouped, `showHeader = true`. Wraps each message in a `MessageHoverWrapper` which provides the action bar (edit, delete, reply, react, pin, download, copy, copy image, info).
 
-**Multi-device device→master collapse:** every per-sender DISPLAY site in the pane resolves the sender device→master via `ref.watch(deviceLinkProvider)` / `links.identityOf(senderId)` (cold/single-device → no-op) so a multi-device sender shows as one person, not a raw device id: the grouping key (`curSender = links.identityOf(msg.senderId)`), the reply-preview author (`replySender`), the pinned-messages dialog name, the search-results name, and the `onInfo` message-proof `senderPeerId`. The proof MUST use the master because the signature is computed over the master-id payload (`hollow-msg2:ch:…:{master}:…`); a device id reads as "unverified". The one site deliberately left RAW is the file-request peer (`_requestFileFromPeer(att, msg.senderId)`) — the Rust `handle_request_file` resolves master→one online device internally, so it needs the master (or any id that resolves to it), not a render-collapsed value. This mirrors `ChannelMessageBubble`'s own collapse and the member panel. The mobile twin (`mobile_chat_route.dart`) collapses the same set of sites.
+**Multi-device device→master collapse:** every per-sender DISPLAY site in the pane resolves the sender device→master via `ref.watch(deviceLinkProvider)` / `links.identityOf(senderId)` (cold/single-device → no-op) so a multi-device sender shows as one person, not a raw device id: the grouping key (`curSender = links.identityOf(msg.senderId)`), the reply-preview author (`replySender`), the pinned-messages dialog name, the search-results name, and the `onInfo` message-proof `senderPeerId`. The proof MUST use the master because the signature is computed over the master-id payload (`hollow-msg2:ch:…:{master}:…`); a device id reads as "unverified". The one site deliberately left RAW is the file-request peer (`startManualAttachmentDownload`, from the file row's own sender) — the Rust `handle_request_file` resolves master→one online device internally, so it needs the master (or any id that resolves to it), not a render-collapsed value. This mirrors `ChannelMessageBubble`'s own collapse and the member panel. The mobile twin (`mobile_chat_route.dart`) collapses the same set of sites.
 
 **`MessageHoverWrapper` callbacks**:
 - `onEditStart`: only for own messages without file attachment. Captures the item's current `itemLeadingEdge` from `_itemPositionsListener`, sets `_editingMessageId`, then in a post-frame callback uses `_itemScrollController.jumpTo()` at the same alignment to preserve scroll position (prevents the edit view's height change from shifting the message behind the input bar).
@@ -228,7 +228,7 @@ Each message item: checks `shouldGroup()` for grouping consecutive messages from
 
 ## Mention Highlighting in Messages
 
-For each message in the list, the code checks: `msg.text.contains('@everyone')` OR `msg.text.contains('@localName')` OR (localNick exists AND `msg.text.contains('@localNick')`). If any match, `isMentioned: true` is passed to `ChannelMessageBubble`, which applies a highlight background to the bubble.
+`postMentionsProvider(serverId)` (`post_mentions_provider.dart`) holds Rust's verdict per post, judged by the rule the notifications follow (`posts_mention_me`, wiki `push_notifications`), and `isMentioned` hands it to `ChannelMessageBubble`, which applies a highlight background. The pane and the phone's `_buildChannelMessages` call `judge(messages)` on every list build; it asks Rust in one batch and only about posts not asked about yet, so a rebuild makes no store call. The key is the post's text and what it answers, so an edit is judged again. A changed nickname or profile name judges everything again, the old marks staying up until the answer. Our own posts are never highlighted, a reply to one of ours is. A post shows for a frame or two before its highlight. The coloured "@name" tag INSIDE the text is drawn by Dart (`mention_names.dart`, wiki `ui_message_bubbles`), by the same rule but for every member's name, not only ours.
 
 ## Typing Indicator
 
@@ -291,15 +291,17 @@ The `Focus` widget wrapping the text field has an `onKeyEvent` handler with two 
 
 ## File Download Logic
 
-The `onDownload` callback in `MessageHoverWrapper` handles three scenarios:
+The `onDownload` callback in `MessageHoverWrapper` (and the phone's message sheet) is `saveOrDownloadAttachment`:
 
-1. **Video thumbnail (vault)**: If `fileAttachment.videoThumb != null`, calls `_vaultDownloadAndSaveVideo()` which triggers vault reconstruction via `crdt_api.vaultDownloadFile()`, polls `fileTransferProvider` for completion (up to 60s), then opens Save As dialog.
-2. **File already on disk**: If `fileAttachment.diskPath != null`, calls `_saveFile()` which opens Save As dialog with appropriate extensions and optional WebP conversion for images.
-3. **File not on disk**: Checks member count. For 6+ members, calls `_vaultDownloadAndSave()` (vault shard reconstruction). For <6 members, calls `_requestFileFromPeer()` (P2P stream request via `network_api.requestFileFromPeer()`).
+1. **On disk, or a vaulted video** (`videoThumb != null`, its preview picture here or not): `saveAttachment`.
+2. **File not on disk**: `startManualAttachmentDownload(..., fromVault: true)`: the vault when the file has a content id, else its sender (wiki `ui_message_bubbles`, Manual Download). The content id decides, never the member count: a restricted channel's file on a big server is in no vault.
+   A DM row that only claims a vaulted video, its picture not here, ends up here too (`saveAttachment` returns false: nothing to save).
 
-**`_saveAttachmentAs(sourcePath, attachment)`** (shared by `_saveFile` — which passes `attachment.diskPath` — and the vault flow): Opens `FilePicker.platform.saveFile()`. If saving WebP image as non-WebP, converts via `network_api.convertImageFormat()`. Records save in `downloadManagerStateProvider`. Shows toast on success/failure.
+`ui/chat/attachment_actions.dart` holds the two shared halves:
 
-**`_vaultDownloadAndSave(attachment)`**: Looks up content ID via `storage_api.getContentIdForFile()`, then `_vaultFetchToCache(contentId)` (shared with the video flow) triggers vault download — immediate path on cache hit, else polls `fileTransferProvider` every 500ms for up to 60 seconds waiting for `VaultDownloadComplete` — then `_saveAttachmentAs()` from the cache path.
+**`saveAttachment(context, ref, attachment, {sourcePath, serverId})`**: for a vaulted video's poster row it first fetches the video (`videoThumb.cid`, under `videoThumb.name`) from `serverId` or the server the stored row names; a DM has no vault, so there the row's own file is saved. Then the Save dialog (the phone's save sheet on Android and iOS, `saveFromPhone`), a WebP picture converted when the chosen name asks for another format, the Downloads list entry, and the toast. One dialog at a time. It outlives the row it was pressed on. Overtaken by the app lock it ends without a word; what it fetched stays cached, so the next press is instant.
+
+**`fetchVaultFile(context, ref, serverId:, contentId:, fileId:)`** (the vault video flow too): the cached path at once, else polls `fileTransferProvider` every 500ms for up to 60 seconds for `VaultDownloadComplete`. A new `VaultDownloadFailed` (`vaultStatusProvider`, an earlier try's failure does not count) ends the wait at once; it and the timeout show one toast. Without a `fileId` there is no card to show the request, so a toast says the video is on its way.
 
 ## File Dropping and Clipboard Paste
 

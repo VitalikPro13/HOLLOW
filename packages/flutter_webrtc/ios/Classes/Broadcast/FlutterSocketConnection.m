@@ -5,6 +5,7 @@
 //  Created by Alex-Dan Bumbu on 08/01/2021.
 //
 
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -19,13 +20,20 @@
 
 @property(nonatomic, strong) NSInputStream* inputStream;
 @property(nonatomic, strong) NSOutputStream* outputStream;
+@property(nonatomic, assign) int receiveBufferBytes;
 
 @end
 
 @implementation FlutterSocketConnection
 
 - (instancetype)initWithFilePath:(nonnull NSString*)filePath {
+  return [self initWithFilePath:filePath receiveBufferBytes:0];
+}
+
+- (instancetype)initWithFilePath:(nonnull NSString*)filePath
+              receiveBufferBytes:(int)receiveBufferBytes {
   self = [super init];
+  self.receiveBufferBytes = receiveBufferBytes;
 
   [self setupNetworkThread];
 
@@ -57,6 +65,11 @@
     if (clientSocket < 0) {
       NSLog(@"failure accepting connection");
       return;
+    }
+    int receiveBuffer = self.receiveBufferBytes;
+    if (receiveBuffer > 0 && setsockopt(clientSocket, SOL_SOCKET, SO_RCVBUF, &receiveBuffer,
+                                        sizeof(receiveBuffer)) != 0) {
+      NSLog(@"broadcast socket: SO_RCVBUF not raised (%d)", errno);
     }
 
     CFReadStreamRef readStream;

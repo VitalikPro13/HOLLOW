@@ -531,6 +531,12 @@ impl Desk {
         due
     }
 
+    /// The servers whose asks run now ([`Self::asks_due`]): a hold leaves us uncounted
+    /// and no notice applies.
+    pub(crate) fn asking(&self) -> impl Iterator<Item = &String> {
+        self.asks.keys()
+    }
+
     /// The relay's chain for `server` was read, its newest lock `tip`; `held` = the newest
     /// door our state holds. A lock past both (the owner moved it: a settling, a kick, an
     /// invite reset) brings our next ask soon, once per lock. Only a server we ask about
@@ -814,6 +820,8 @@ pub(crate) fn tick(desk: &mut Desk, cx: &TickCtx<'_>, now: Instant) -> Tick {
         };
         let targets = ask_targets(auth.counted.iter().cloned(), &cx.device.peer_id());
         hollow_log!("[HOLLOW-CRDT] Asking {} owner device(s) whether the restore of {sid} kept us", targets.len());
+        #[cfg(test)]
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((cx.us.to_string(), sid.clone()));
         for t in targets {
             super::olm_lane::carry(cx.ws_cmd_tx, &t, Some(&sid), &ask, super::olm_lane::NoSession::Reach);
         }
@@ -853,6 +861,15 @@ pub(crate) static NO_ASKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new
 pub(crate) static NO_TELLING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static NO_ANSWERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// TEST-ONLY: every ask round sent, as (our master, server), so a case can tell that an
+/// ask it expects silence to has really left.
+#[cfg(test)]
+pub(crate) static ASKED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn asked(master: &str, server: &str) -> usize {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(m, s)| m == master && s == server).count()
+}
 
 fn quiet_for_test(_list: u8, _master: &str) -> bool {
     #[cfg(test)]
@@ -1384,5 +1401,34 @@ mod tests {
         assert!(d.asks_due(&states, &us, later + Duration::from_millis(2500)).is_empty(), "the same lock read again moves nothing");
         d.note_lock(&sid, None, Some(4), later);
         assert!(d.asks_due(&states, &us, later + Duration::from_secs(1)).is_empty(), "no chain read, no move");
+    }
+
+    /// x2-hs286: the lock keeper reads (never writes) the chain of each server we ask
+    /// about, at most once per gap, and of no server our fold counts us in: the lock move
+    /// is how such a member hears of the owner's settling.
+    #[test]
+    fn a_server_we_ask_about_has_its_chain_read() {
+        let (k, _, us) = case();
+        let sid = k.server_id.clone();
+        let w = world();
+        let counted = member_of(&w, MEMBER, MEMBER_PHONE, false);
+        let states: HashMap<String, ServerState> = [(sid.clone(), k.clone()), ("counted".to_string(), counted)].into_iter().collect();
+        let mut d = Desk::default();
+        d.asks_due(&states, &us, Instant::now());
+        let asking: Vec<String> = d.asking().cloned().collect();
+        assert_eq!(asking, vec![sid.clone()], "precondition: we ask about the server in question alone");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut keeper = super::super::lock_keeper::LockKeeper::default();
+        let counted_too = [sid.clone(), "counted".to_string()];
+        keeper.read_in_question(&states, counted_too.iter(), &us, &tx);
+        keeper.read_in_question(&states, counted_too.iter(), &us, &tx);
+        let mut reads = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                super::super::ws_client::WsCommand::LockGet { locks } => reads.extend(locks),
+                other => panic!("the keeper wrote {other:?}"),
+            }
+        }
+        assert_eq!(reads, vec![(sid, k.anchor_owner().expect("anchored"))], "one read, of the server in question only");
     }
 }

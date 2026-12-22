@@ -16,6 +16,8 @@ import 'mac_sck_screen_audio_capturer.dart';
 import 'mobile_screen_audio_capturer.dart';
 import 'macos_version.dart';
 import 'setup_failure_grace.dart';
+import 'share_blind_leg.dart';
+import 'share_recv_stats.dart';
 
 /// Method channel exposed by the forked `flutter_webrtc` for the macOS-only
 /// system audio Process Tap (see `MacScreenShareAudioTap.m`).
@@ -33,6 +35,15 @@ void _log(String msg) {
 /// AV1/VP9 and defaults to 15 fps. [motion] (gameplay, video) keeps
 /// FRAMERATE instead, prefers VP9 and defaults to 60 fps.
 enum ScreenContentProfile { text, motion }
+
+/// A leg's build lost to a [ScreenShareService.close] that ran while it waited
+/// on the native side; whatever it had made is closed again.
+class ShareLegClosed implements Exception {
+  const ShareLegClosed();
+
+  @override
+  String toString() => 'ShareLegClosed: the leg was closed while it was built';
+}
 
 /// Manages a dedicated RTCPeerConnection for ONE direction of screen sharing.
 ///
@@ -80,6 +91,11 @@ class ScreenShareService {
   String? _publishedRoute;
   void Function()? onRemoteTrackReady;
   void Function()? onScreenShareEnded; // Track ended (window closed)
+
+  /// An incoming leg is connected and fed yet shows nothing ([ShareBlindLeg]);
+  /// once per peer connection, with the reason. The PC stays open: the owner
+  /// asks for the share again (#202).
+  void Function(String why)? onBlind;
 
   /// How long a `failed` before this link's first connect is held, waiting
   /// for a late candidate, before it counts as a setup failure.
@@ -133,6 +149,13 @@ class ScreenShareService {
   ShareAudioCaptureStarter? debugAudioStarter;
   ShareAudioCapture? _debugAudio;
 
+  /// Test seams: stand in for the native peer connection and self-preview a
+  /// leg builds from a shared capture.
+  @visibleForTesting
+  Future<RTCPeerConnection> Function(Map<String, dynamic> config)?
+      debugPeerConnectionFactory;
+  @visibleForTesting
+  RTCVideoRenderer Function()? debugRendererFactory;
 
   ScreenShareService({
     required this.localPeerId,
@@ -293,7 +316,7 @@ class ScreenShareService {
                 captureWidth > 0 &&
                 captureHeight > 0)
             ? (captureWidth, captureHeight)
-            : _captureSizeOf(sender.track!);
+            : _captureSizeOf(sender.track!, maxWidth, maxHeight);
         for (final encoding in params.encodings!) {
           // Simulcast ingest legs: the 'q' layer tracks the cap at half per
           // axis; everything else (incl. the 'f' layer) gets the full cap.
@@ -315,19 +338,43 @@ class ScreenShareService {
   /// Capture dimensions from track.getSettings(), defaulting to 1920x1080
   /// when the platform reports nothing. Logged loudly, because a wrong
   /// assumption here computes a wrong scale factor.
-  (int, int) _captureSizeOf(MediaStreamTrack track) {
+  (int, int) _captureSizeOf(
+      MediaStreamTrack track, int capWidth, int capHeight) {
     Map<dynamic, dynamic> settings = const {};
     try {
       settings = track.getSettings();
     } catch (_) {}
-    final w = settings['width'] as int?;
-    final h = settings['height'] as int?;
-    if (w == null || h == null || w <= 0 || h <= 0) {
+    final size = captureSizeFrom(settings, capWidth, capHeight);
+    final w = settings['width'], h = settings['height'];
+    if (w is! int || h is! int || w <= 0 || h <= 0) {
       _log('[HOLLOW-SCREEN] track.getSettings() has no capture size '
-          '($settings) — assuming 1920x1080');
-      return (1920, 1080);
+          '($settings) — assuming ${size.$1}x${size.$2}');
     }
-    return (w, h);
+    return size;
+  }
+
+  /// The capture size the cap math works from: the track's reported size,
+  /// else an assumed 1920x1080 turned to the cap's orientation.
+  ///
+  /// Phones share with a portrait cap and the iPhone broadcast track reports
+  /// no size, so a landscape guess scaled iPhone shares by 1.78, for good
+  /// when the post-connect re-apply came before the broadcast's first frame.
+  @visibleForTesting
+  static (int, int) captureSizeFrom(
+      Map<dynamic, dynamic> settings, int capWidth, int capHeight) {
+    final w = settings['width'], h = settings['height'];
+    if (w is int && h is int && w > 0 && h > 0) return (w, h);
+    return capHeight > capWidth ? (1080, 1920) : (1920, 1080);
+  }
+
+  /// `scaleResolutionDownBy` that fits a capture inside the cap box.
+  @visibleForTesting
+  static double scaleDownFor(
+      int captureWidth, int captureHeight, int maxWidth, int maxHeight) {
+    if (captureWidth <= maxWidth && captureHeight <= maxHeight) return 1.0;
+    final scaleW = captureWidth / maxWidth;
+    final scaleH = captureHeight / maxHeight;
+    return scaleW > scaleH ? scaleW : scaleH;
   }
 
   /// Builds the send encoding handed to addTransceiver. Encodings supplied
@@ -343,7 +390,7 @@ class ScreenShareService {
       // temporal layer; null lets libwebrtc pick per-codec.
       ..numTemporalLayers = null
       ..rid = rid;
-    final (capW, capH) = _captureSizeOf(track);
+    final (capW, capH) = _captureSizeOf(track, maxWidth, maxHeight);
     _configureVideoEncoding(encoding, capW, capH, maxWidth, maxHeight, fps);
     return encoding;
   }
@@ -373,15 +420,12 @@ class ScreenShareService {
     int maxHeight,
     int fps,
   ) {
-    if (captureWidth > maxWidth || captureHeight > maxHeight) {
-      final scaleW = captureWidth / maxWidth;
-      final scaleH = captureHeight / maxHeight;
-      final scale = scaleW > scaleH ? scaleW : scaleH;
-      encoding.scaleResolutionDownBy = scale;
+    final scale =
+        scaleDownFor(captureWidth, captureHeight, maxWidth, maxHeight);
+    encoding.scaleResolutionDownBy = scale;
+    if (scale != 1.0) {
       _log('[HOLLOW-SCREEN] Set scaleResolutionDownBy=$scale '
           '(${captureWidth}x$captureHeight -> ${maxWidth}x$maxHeight)');
-    } else {
-      encoding.scaleResolutionDownBy = 1.0;
     }
 
     encoding.maxFramerate = fps;
@@ -727,23 +771,39 @@ class ScreenShareService {
     _ownsScreenStream = false;
     _screenStream = stream;
 
+    // A close() while this waits on the native side wins: whatever the build
+    // made after it would hold the capture's track with nothing to close it.
+    final epoch = _closeEpoch;
+    void ensureOpen() {
+      if (epoch != _closeEpoch) throw const ShareLegClosed();
+    }
+
+    RTCVideoRenderer? renderer;
+    RTCPeerConnection? pc;
+    var published = false;
     try {
-      final screenTrack = _screenStream!.getVideoTracks().first;
+      final screenTrack = stream.getVideoTracks().first;
       _log('[HOLLOW-SCREEN] Using shared screen track: ${screenTrack.id}');
 
-      _localRenderer = RTCVideoRenderer();
-      await _localRenderer!.initialize();
-      _localRenderer!.srcObject = _screenStream;
+      renderer = debugRendererFactory?.call() ?? RTCVideoRenderer();
+      _localRenderer = renderer;
+      await renderer.initialize();
+      ensureOpen();
+      renderer.srcObject = stream;
 
-      _pc = await createPeerConnection(iceServers);
+      pc = await (debugPeerConnectionFactory ?? createPeerConnection)(
+          iceServers);
+      ensureOpen();
+      _pc = pc;
+      published = true;
       _setupCallbacks();
 
       // The cap rides the transceiver init encodings (see createOffer).
-      await _pc!.addTransceiver(
+      await pc.addTransceiver(
         track: screenTrack,
         init: RTCRtpTransceiverInit(
           direction: TransceiverDirection.SendRecv,
-          streams: [_screenStream!],
+          streams: [stream],
           sendEncodings: simulcast
               ? _buildSimulcastSendEncodings(
                   screenTrack, maxWidth, maxHeight, fps)
@@ -753,6 +813,7 @@ class ScreenShareService {
                 ],
         ),
       );
+      ensureOpen();
       _log('[HOLLOW-SCREEN] Added screen video transceiver '
           '(init cap ${maxWidth}x$maxHeight@${fps}fps'
           '${simulcast ? ' + q layer' : ''})');
@@ -763,30 +824,74 @@ class ScreenShareService {
 
       // Second layer: setParameters, degradationPreference and cap re-assert.
       await _applyResolutionCap(maxWidth, maxHeight, fps, profile);
+      ensureOpen();
 
       // macOS Process Tap audio arrives as tracks.
-      final audioTracks = _screenStream!.getAudioTracks();
+      final audioTracks = stream.getAudioTracks();
       if (audioTracks.isNotEmpty) {
         for (final track in audioTracks) {
-          await _pc!.addTrack(track, _screenStream!);
+          await pc.addTrack(track, stream);
+          ensureOpen();
         }
         _log('[HOLLOW-SCREEN] Added ${audioTracks.length} audio track(s)');
       }
 
-      final offer = await _pc!.createOffer();
-      await _pc!.setLocalDescription(offer);
+      final offer = await pc.createOffer();
+      ensureOpen();
+      await pc.setLocalDescription(offer);
+      ensureOpen();
 
       _log('[HOLLOW-SCREEN] Offer created, SDP length=${offer.sdp?.length}');
 
       // No track poller: the caller manages one for the shared stream.
       return sdpForLeg(offer.sdp!, iceServers);
     } catch (e) {
+      if (epoch != _closeEpoch) {
+        _log('[HOLLOW-SCREEN] Leg closed while it was built; releasing what '
+            'the build made');
+        await _releaseLostBuild(pc, renderer, published: published);
+        if (e is ShareLegClosed) rethrow;
+        throw const ShareLegClosed();
+      }
       // Dispose the partially-built PC and renderer, but not the shared
       // stream, before propagating.
       _log('[HOLLOW-SCREEN] createOfferFromStream failed, tearing down: $e');
       await close();
       rethrow;
     }
+  }
+
+  /// Bumped by every [close], before its first await.
+  int _closeEpoch = 0;
+
+  /// Closes what a build lost to [close] made. A connection it [published]
+  /// that is no longer [_pc] was taken by that close, which frees it.
+  Future<void> _releaseLostBuild(
+      RTCPeerConnection? pc, RTCVideoRenderer? renderer,
+      {required bool published}) async {
+    if (renderer != null) {
+      if (identical(_localRenderer, renderer)) _localRenderer = null;
+      // Idempotent: a close that disposed it first leaves nothing to free.
+      try {
+        await renderer.dispose();
+      } catch (e) {
+        _log('[HOLLOW-SCREEN] lost build renderer dispose failed: $e');
+      }
+    }
+    if (pc == null) return;
+    if (identical(_pc, pc)) {
+      _pc = null;
+    } else if (published) {
+      return;
+    }
+    pc.onConnectionState = null;
+    pc.onIceCandidate = null;
+    try {
+      await pc.close();
+    } catch (_) {}
+    try {
+      await pc.dispose();
+    } catch (_) {}
   }
 
   /// Handles the remote peer's SDP answer on our outgoing PC.
@@ -843,6 +948,14 @@ class ScreenShareService {
     _capFps = fps;
     _everConnected = connected;
   }
+
+  /// Test seam: an incoming leg already built on [pc].
+  @visibleForTesting
+  void debugAdoptIncomingPc(RTCPeerConnection pc) => _pc = pc;
+
+  /// Test seam: the liveness watchdog's clock.
+  @visibleForTesting
+  static DateTime Function() debugNow = DateTime.now;
 
   /// Ends this leg's share audio capture, so a share that changed source can
   /// start the capture for the new one.
@@ -1070,6 +1183,7 @@ class ScreenShareService {
 
   /// Close the PC, stop tracks, dispose renderers. Safe to call multiple times.
   Future<void> close() async {
+    _closeEpoch++;
     _log('[HOLLOW-SCREEN] Closing screen share service');
 
     // Stop the watchdog FIRST: a planned teardown is not a suspected crash.
@@ -1132,8 +1246,14 @@ class ScreenShareService {
   Future<void> _disposeRendererSafely(
       RTCVideoRenderer? renderer, String label) async {
     if (renderer == null) return;
+    // Apart: a renderer still initializing refuses a srcObject, and must
+    // still be disposed.
     try {
       renderer.srcObject = null;
+    } catch (e) {
+      _log('[HOLLOW-SCREEN] $label detach failed (ignored): $e');
+    }
+    try {
       await renderer.dispose();
     } catch (e) {
       _log('[HOLLOW-SCREEN] $label dispose failed (ignored): $e');
@@ -1280,12 +1400,12 @@ class ScreenShareService {
 
   Timer? _livenessTimer;
 
-  /// Fingerprint of the nominated pair's inbound counters, and OUR clock
-  /// reading when it last CHANGED. Never a comparison against a timestamp
-  /// the stats report: this fork reports them in MICROseconds, and an earlier
-  /// version compared one against `millisecondsSinceEpoch`, went permanently
-  /// negative and read as "always fresh" without ever firing.
-  String? _livenessFingerprint;
+  /// The highest inbound counters seen on each candidate pair, and OUR clock
+  /// reading when any of them last ROSE. Never a comparison against a
+  /// timestamp the stats report: this fork reports them in MICROseconds, and
+  /// an earlier version compared one against `millisecondsSinceEpoch`, went
+  /// permanently negative and read as "always fresh" without ever firing.
+  final Map<String, Map<String, num>> _livenessSeen = {};
   DateTime? _livenessLastMovement;
 
   /// Timer.periodic does not await, so a slow `getStats()` could otherwise
@@ -1302,8 +1422,8 @@ class ScreenShareService {
   /// libwebrtc's own 5 to 7 second consent expiry.
   static const _kConsentStaleAfter = Duration(seconds: 3);
 
-  /// Inbound counters, most decisive first; whichever exist are combined
-  /// into the fingerprint. Deliberately not media-only counters: a static
+  /// Inbound counters, most decisive first; a rise in any of them on any
+  /// pair is a sign of life. Deliberately not media-only counters: a static
   /// screen share is legitimately silent, so ICE consent is the primary
   /// signal.
   static const _kLivenessMembers = <String>[
@@ -1339,7 +1459,7 @@ class ScreenShareService {
       if (!stale) return;
       t.cancel();
       _livenessTimer = null;
-      _log('[HOLLOW-SCREEN] suspect-fast: no inbound activity on the nominated '
+      _log('[HOLLOW-SCREEN] suspect-fast: no inbound activity on any candidate '
           'pair for ${_kConsentStaleAfter.inSeconds}s — declaring the leg dead '
           'ahead of libwebrtc');
       // Deliberately does NOT close the PC: the callback owner decides what
@@ -1351,39 +1471,53 @@ class ScreenShareService {
   void _stopLivenessWatchdog() {
     _livenessTimer?.cancel();
     _livenessTimer = null;
-    _livenessFingerprint = null;
+    _livenessSeen.clear();
     _livenessLastMovement = null;
     _livenessPollInFlight = false;
     _livenessMembersLogged = false;
   }
 
-  /// True when NOTHING has arrived on the nominated candidate pair for
+  /// True when NOTHING has arrived on any of the leg's candidate pairs for
   /// [_kConsentStaleAfter], measured on OUR clock.
   ///
-  /// Deliberately unit-agnostic: it asks only "did these counters change
-  /// since the last poll?". The primary signal is ICE consent, which keeps
-  /// ticking regardless of media, since a static screen share sends almost
-  /// nothing and media counters alone would call a healthy leg dead.
+  /// Every pair, never one picked: a peer with several adapters holds several
+  /// succeeded (and nominated) relay pairs, and one that carries nothing sat
+  /// still and called every healthy relayed Windows leg dead 3 s after it
+  /// connected. A dead peer sends nothing on any pair. Only a counter that
+  /// ROSE counts: a pair dropping out of the reading is no sign of life.
   Future<bool> _consentLooksStale(RTCPeerConnection pc) async {
     try {
       final stats = await pc.getStats();
-      if (pc == _pc) _noteRouteIn(stats);
-      StatsReport? pair;
-      for (final r in stats) {
-        if (r.type != 'candidate-pair') continue;
-        if (r.values['state'] != 'succeeded') continue;
-        pair = r;
-        if (r.values['nominated'] == true) break;
+      if (pc == _pc) {
+        _noteRouteIn(stats);
+        _noteSendStatsIn(stats);
+        _noteRecvStatsIn(stats);
+        _noteBlindIn(stats);
       }
-      if (pair == null) return false; // nothing to judge yet
+      final pairs = [
+        for (final r in stats)
+          if (r.type == 'candidate-pair') r,
+      ];
+      if (pairs.isEmpty) return false; // nothing to judge yet
 
-      final parts = <String>[];
-      for (final name in _kLivenessMembers) {
-        final v = pair.values[name];
-        if (v is num) parts.add('$name=$v');
+      final now = debugNow();
+      var counters = 0;
+      var rose = false;
+      for (final pair in pairs) {
+        final seen = _livenessSeen.putIfAbsent(pair.id, () => {});
+        for (final name in _kLivenessMembers) {
+          final v = pair.values[name];
+          if (v is! num) continue;
+          counters++;
+          final before = seen[name];
+          if (before == null ? v > 0 : v > before) rose = true;
+          // The LAST value, not the highest: a connection re-made for the
+          // same candidates keeps its pair id and restarts its counters.
+          seen[name] = v;
+        }
       }
 
-      if (parts.isEmpty) {
+      if (counters == 0) {
         // This build exposes none of the counters we can reason about. Say
         // so ONCE and stand down: a watchdog that silently never fires is
         // worse than none, because it looks like it is working.
@@ -1391,7 +1525,7 @@ class ScreenShareService {
           _livenessMembersLogged = true;
           _log('[HOLLOW-SCREEN] liveness watchdog DISABLED — candidate-pair '
               'exposes none of $_kLivenessMembers (available: '
-              '${pair.values.keys.toList()})');
+              '${pairs.first.values.keys.toList()})');
           _stopLivenessWatchdog();
         }
         return false;
@@ -1399,19 +1533,12 @@ class ScreenShareService {
 
       if (!_livenessMembersLogged) {
         _livenessMembersLogged = true;
-        _log('[HOLLOW-SCREEN] liveness watchdog armed on ${parts.length} '
-            'counter(s): ${parts.join(' ')}');
+        _log('[HOLLOW-SCREEN] liveness watchdog armed on ${pairs.length} '
+            'candidate pair(s), $counters counter(s)');
       }
 
-      final now = DateTime.now();
-      final fingerprint = parts.join('|');
-      if (fingerprint != _livenessFingerprint) {
-        _livenessFingerprint = fingerprint;
-        _livenessLastMovement = now;
-        return false;
-      }
       final since = _livenessLastMovement;
-      if (since == null) {
+      if (rose || since == null) {
         _livenessLastMovement = now;
         return false;
       }
@@ -1573,6 +1700,99 @@ class ScreenShareService {
 
   @visibleForTesting
   void debugStatsReading(List<StatsReport> stats) => _noteRouteIn(stats);
+
+  DateTime? _sendStatsLoggedAt;
+
+  /// A watched leg's received video, every 5 s from the liveness reading;
+  /// fresh per peer connection.
+  ShareRecvStats? _recvStats;
+  RTCPeerConnection? _recvStatsPc;
+
+  void _noteRecvStatsIn(List<StatsReport> stats) {
+    if (_capFps != null) return; // Outgoing leg.
+    final pc = _pc;
+    if (!identical(pc, _recvStatsPc)) {
+      _recvStatsPc = pc;
+      _recvStats = ShareRecvStats();
+    }
+    final line = _recvStats?.note(stats, debugNow());
+    if (line != null) _log('[HOLLOW-SCREEN] Recv stats: $line');
+  }
+
+  ShareBlindLeg? _blind;
+  RTCPeerConnection? _blindPc;
+
+  void _noteBlindIn(List<StatsReport> stats) {
+    if (_capFps != null) return; // Outgoing leg.
+    final pc = _pc;
+    if (!identical(pc, _blindPc)) {
+      _blindPc = pc;
+      _blind = ShareBlindLeg();
+    }
+    final why = _blind?.note(stats, debugNow());
+    if (why == null) return;
+    _log('[HOLLOW-SCREEN] Blind leg: $why');
+    onBlind?.call(why);
+  }
+
+  /// How often an outgoing leg logs what it sends, from the stats reading the
+  /// liveness watchdog already takes (never a poll of its own).
+  static const _kSendStatsEvery = Duration(seconds: 10);
+
+  void _noteSendStatsIn(List<StatsReport> stats) {
+    if (_capFps == null) return; // Incoming leg.
+    final now = DateTime.now();
+    final last = _sendStatsLoggedAt;
+    if (last != null && now.difference(last) < _kSendStatsEvery) return;
+    _sendStatsLoggedAt = now;
+    final line = shareSendStatsLine(stats);
+    if (line != null) _log('[HOLLOW-SCREEN] Send stats: $line');
+  }
+
+  /// One line naming what reaches the share's video source and what each
+  /// encoded layer sends, so one log tells where frames are lost: before the
+  /// source (capture), at the encoder (`limit`, `encMs`) or on the wire.
+  @visibleForTesting
+  static String? shareSendStatsLine(Iterable<StatsReport> stats) {
+    String fmt(Object? v) => v is num
+        ? (v == v.roundToDouble() ? '${v.toInt()}' : v.toStringAsFixed(1))
+        : '?';
+    final codecs = <String, String>{};
+    for (final r in stats) {
+      if (r.type == 'codec') {
+        final mime = r.values['mimeType'];
+        if (mime is String) codecs[r.id] = mime;
+      }
+    }
+    String? source;
+    final layers = <String>[];
+    for (final r in stats) {
+      final v = r.values;
+      final kind = v['kind'] ?? v['mediaType'];
+      if (kind != 'video') continue;
+      if (r.type == 'media-source') {
+        source = 'source ${fmt(v['width'])}x${fmt(v['height'])}'
+            '@${fmt(v['framesPerSecond'])}fps frames=${fmt(v['frames'])}';
+      } else if (r.type == 'outbound-rtp') {
+        final encoded = v['framesEncoded'];
+        final encTime = v['totalEncodeTime'];
+        final encMs = encoded is num && encoded > 0 && encTime is num
+            ? (encTime * 1000 / encoded).toStringAsFixed(1)
+            : '?';
+        final target = v['targetBitrate'];
+        layers.add('${v['rid'] ?? '-'}:${fmt(v['frameWidth'])}x'
+            '${fmt(v['frameHeight'])}@${fmt(v['framesPerSecond'])}fps '
+            'enc=${v['encoderImplementation'] ?? '?'} '
+            'codec=${codecs[v['codecId']] ?? '?'} '
+            'limit=${v['qualityLimitationReason'] ?? '?'} '
+            'encoded=${fmt(encoded)} sent=${fmt(v['framesSent'])} '
+            'encMs=$encMs '
+            'target=${target is num ? '${(target / 1000).round()}kbps' : '?'}');
+      }
+    }
+    if (source == null && layers.isEmpty) return null;
+    return [source ?? 'source ?', ...layers].join(' | ');
+  }
 
   Future<void> _handleRemoteVideoTrack(RTCTrackEvent event) async {
     // Dispose any previously-synthesized remote stream before replacing it;

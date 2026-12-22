@@ -91,11 +91,11 @@ class MediaBudgetRow extends ConsumerWidget {
     final label = budget == null ? '' : mediaBudgetLabel(current);
     return SettingsRow(
       title: 'Server media limit',
-      subtitle: 'Photos, videos and files from your servers that this device '
-          'keeps. Past the limit, Hollow first removes the ones you haven\'t '
-          'opened for the longest time, and you can download them again from '
-          'the chat. Files in direct messages, Saved messages and your own '
-          'posts always stay.',
+      subtitle: "Past it, this device removes the server files you haven't "
+          'opened for longest.',
+      info: 'The limit covers photos, videos and files from your servers. You '
+          'can download a removed one again from the chat. Files in direct '
+          'messages, Saved messages and your own posts always stay.',
       trailing: Builder(
         builder: (chipContext) => HollowChip(
           label: label,

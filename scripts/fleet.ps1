@@ -422,6 +422,12 @@ if ($ScenarioFile -or $Scenario) {
         if ($parsed.cleanup) { $scenarioCleanup = @($parsed.cleanup) }
         if ($parsed.peers) { $scenarioPeers = @($parsed.peers) }
     }
+    # ifPresent turns "nothing to tap" into a pass: only a cleanup may say so,
+    # a test step that finds nothing has failed.
+    $quiet = @($scenarioSteps | Where-Object { $_.ifPresent })
+    if ($quiet.Count -gt 0) {
+        throw "scenario $path uses ifPresent in steps ($($quiet[0].op) $($quiet[0].target)); it belongs in cleanup only"
+    }
     Write-Step "scenario $path ($($scenarioSteps.Count) steps, $($scenarioCleanup.Count) cleanup)"
 }
 

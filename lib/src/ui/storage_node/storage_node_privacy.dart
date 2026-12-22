@@ -4,6 +4,7 @@ import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/core/providers/profile_provider.dart';
+import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
@@ -16,6 +17,7 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/components/hollow_toggle.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
+import 'package:hollow/src/ui/settings/settings_target.dart';
 import 'package:hollow/src/ui/storage_node/storage_node_copy.dart';
 
 /// Settings > Security > Privacy: who our node is offered to (never anyone
@@ -45,22 +47,25 @@ class StorageNodePrivacyRows extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        SettingsChoiceRow<String>(
-          title: kNodeWhoTitle,
-          subtitle: hasNode
-              ? nodeWhoSubtitle(sharing.mode,
-                  leftOut: sharing.mode == 'all' ? sharing.leftOut.length : 0)
-              : kNodeWhoNoNode,
-          value: sharing.mode,
-          options: kNodeWhoOptions,
-          // Each list belongs to its own choice: switching back finds it.
-          onChanged: hasNode
-              ? (mode) => _run(
-                  context,
-                  () => actions.setGrants(mode,
-                      picks: mode == 'picked' ? sharing.picks : const [],
-                      leftOut: mode == 'all' ? sharing.leftOut : const []))
-              : null,
+        SettingsTargetRow(
+          target: SettingsTarget.whoMayUseMyNode,
+          child: SettingsChoiceRow<String>(
+            title: kNodeWhoTitle,
+            subtitle: hasNode
+                ? nodeWhoSubtitle(sharing.mode,
+                    leftOut: sharing.mode == 'all' ? sharing.leftOut.length : 0)
+                : kNodeWhoNoNode,
+            info: hasNode ? kNodeWhoInfo : null,
+            value: sharing.mode,
+            options: kNodeWhoOptions,
+            // Each list belongs to its own choice: switching back finds it.
+            onChanged: hasNode
+                ? (mode) => _run(
+                    context,
+                    () => actions.setGrants(mode,
+                        picks: sharing.picks, leftOut: sharing.leftOut))
+                : null,
+          ),
         ),
         if (hasNode && sharing.mode == 'all')
           SettingsRow(
@@ -91,6 +96,7 @@ class StorageNodePrivacyRows extends ConsumerWidget {
         SettingsChoiceRow<String>(
           title: kNodeOffersTitle,
           subtitle: nodeOffersSubtitle(sharing.offerDefault),
+          info: kNodeOffersInfo,
           value: sharing.offerDefault,
           options: kNodeOffersOptions,
           onChanged: (v) => _run(context, () => actions.setOfferDefault(v)),
@@ -147,10 +153,12 @@ class _PickDialogState extends ConsumerState<_PickDialog>
 
   Future<void> _save() async {
     final actions = ref.read(nodeActionsProvider);
+    final sharing = ref.read(nodeSharingProvider);
     final list = _list.toList()..sort();
     if (await runDialogAction(() => _all
-            ? actions.setGrants('all', leftOut: list)
-            : actions.setGrants('picked', picks: list)) &&
+            ? actions.setGrants('all', picks: sharing.picks, leftOut: list)
+            : actions.setGrants('picked',
+                picks: list, leftOut: sharing.leftOut)) &&
         mounted) {
       Navigator.of(context).pop();
     }

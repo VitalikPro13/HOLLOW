@@ -14,6 +14,28 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   call DOCKS in each page's own column (shell, server page, chat), never floats over rows,
   NEVER the `app.dart` builder; selection providers are cleared in `.then()`, NOT
   `dispose()`. `feedback_mobile_ui_patterns`.
+- A full-bleed phone route that rotates (the media viewer, the fullscreen share) keeps every
+  control inside `MediaQuery.paddingOf`, on all four sides: in landscape the notch sits on a
+  LONG edge and the home indicator on the bottom; the picture may run under them, a control
+  never does. Facing margins stay even (take the wider side inset for both). Its sheets are
+  `showHollowSheet`s at the 640 cap, centred, their content clear of what the sheet still overlaps,
+  and its controls 44 pt targets (Dec 11, iPhone 13 mini; wiki `ui_media_viewer` "Phone layout").
+- Phone keyboard (Dec 18, `ui/mobile/phone_keyboard.dart`): the keyboard is up only while the
+  person types in a field of the page ON TOP. `phoneKeyboardObserver` (root navigator, `app.dart`;
+  `pumpHollowMobile` adds it too) runs before every pushed route takes focus: a focused field
+  under it is unfocused with the SCOPE disposition, which also clears that page's focus history.
+  Without it Flutter restores the field when the route above closes, so the keyboard came back
+  after a long-press sheet and rose on the Chats page when a chat opened from the Chats search was
+  left. The observer also installs a FocusManager guard: a field that takes focus while its page
+  is covered or gone gives it back, and the chat's own fields (`OnTopFocusNode`) refuse such a
+  request before the keyboard is ever asked for (the attach picker answering after a sheet
+  opened put the keyboard over the sheet). An action that goes on typing (Reply, Edit, an emoji
+  picked, the expression sheet closed with no pick) asks for focus itself after the pop. Leaving a
+  page needs nothing: Flutter moves focus down on a pop, and a swipe back makes the leaving page
+  unfocusable as it starts. `MobileShell` wraps each hidden tab in `ExcludeFocus`: the tab being
+  left takes its keyboard with it, and a late request on a hidden tab is refused. Desktops keep
+  Flutter's restore (`phoneKeyboardRulesOn` is iOS and Android only). Tests
+  `test/widget/mobile_keyboard_test.dart`.
 - A drag that brings a page in (`HollowSwipeIn`) lands nothing once its page is no longer
   current: a route pushed mid-drag (the lock cover, a call, a dialog) cancels the finger
   as a RELEASE, and must stay on top. Its preview is a raw entry: `OverlayHosts`.
@@ -38,6 +60,15 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   push wake) closes again 10 s later; a session going live while away nudges `call`. No
   battery-exemption prompt, no `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, no Wi-Fi lock (guard:
   `test/relay_triggers_native_test.dart`).
+- Anything that must act while the phone is AWAY listens to SOURCE providers (Notifier
+  state, a `ValueNotifier`), never a derived `Provider` that watches others: under the
+  app's `ProviderScope` a derived provider recomputes only on a frame, and a phone behind
+  the screen draws none. `relayRealtimeProvider` is a `Notifier` that listens to its
+  inputs for that reason (a call ended behind the screen never told the relay the phone
+  was away, so it stayed online until it came back, Dec 11); the link keep-alive listens
+  to `deviceLinkSyncProvider` itself. Prove such wiring under `UncontrolledProviderScope`
+  with the lifecycle paused (`relay_triggers_test.dart` "behind the screen, with no
+  frames"): a bare `ProviderContainer` flushes on a timer and hides the bug.
 - A relay switch never ends an iOS app (no sanctioned quit: `SystemNavigator.pop` does nothing
   there, `exit` reads as a crash): `switchRelay` saves the relay for the next launch
   (`relay_domain_next`, `pendingRelayProvider`), this process stays on its relay, calls stay
@@ -164,7 +195,13 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
 - iOS banners of a sealed wake group and replace ON THE PHONE (no
   `apns-collapse-id`): NSE thread = person (hints `master`) or `server:channel`,
   matching Dart's `iosDmThreads`/`iosChannelThread`; a new thread key must change
-  both sides and the AppDelegate `removeDeliveredInThreads` call.
+  both sides and the AppDelegate `removeDeliveredInThreads` call. A new banner leaves an older
+  one of its thread that tells something no newer one does (`BannerThread`, `banner_told`).
+- A userInfo key the extension writes and the app or the next banner trusts goes into
+  `ChannelBanner.withoutOwnKeys`, which runs before ANY delivery: a push's userInfo is
+  whatever its writer chose. Peer text and names enter a banner only through `BannerText.line`;
+  a channel name inside the subtitle's sentence only through `BannerText.word` (one word, no
+  `#` or `,`), or a name can read as a mention.
 - Push tap -> chat: all 3 entry points (onMessageOpenedApp / getInitialMessage /
   local-notif payload + launch); `plugin.show()` MUST set `payload: sender`; cold-start
   taps are buffered. `feedback_push_tap_navigation`.
@@ -178,11 +215,48 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   controller heals itself (start, resume `_recheck`, `RelayTriggers.networkChanges`, backoff)
   and shows a Home Needs Attention item after 20 s; `UnregisterPushToken` also clears the
   node's held token, else a fresh session re-sends it.
+- A wake with nothing new behind it never alerts, and anything new or unreadable still
+  does: the push fetch drops a message the phone already holds (`FetchedDm.held`) and
+  marks what it could not read (`FetchedDm.unread`); only an empty answer means nothing
+  new (`fetch::banner_answer`). A channel post it read before is known by its exact
+  ciphertext (`channel_posts_read`), never by MLS saying the key is used up
+  (`Decrypted::Replay`: a damaged or forged frame uses keys up too). Android then posts
+  nothing, DM and channel alike (a null fetch result is a failure, an empty one is not); so does the iOS NSE in
+  production (filtering entitlement, `showNothing`; also for a wake Rust REFUSES or
+  a server Rust KNOWS is hidden), never for what it could not READ (no App Group or
+  no identity in it, `WAKE_UNREADABLE` incl. a stale wake of ours, `SERVER_UNKNOWN`, a
+  NULL fetch: an iPhone before its first unlock
+  reads nothing and must still alert; a store read error is an `Err`, never `[]`),
+  while a build without it (Hollow Dev) files one QUIET
+  (passive, silent) neutral entry per conversation, as it does while the app is resumed on screen
+  (heartbeat every 5 s only while resumed, trusted 10 s, `IosPushHeartbeat`). A quiet
+  entry goes through the plain handler and replaces only an earlier quiet entry. The
+  relay holds a wake asked for inside the debounce to its end (`wake_pace.h`). Wiki
+  `push_notifications` "Quiet entries".
+- Every direct the relay parks wakes a phone (under App Lock a loud banner), so send none a
+  sleeping phone does not need. A live-only frame that must reach a device that may be away
+  goes QUIET (`SendDirect { quiet: true }`, 0x0B only to a relay that says `quiet_direct`):
+  delivered if the device is up, never parked, never a wake. Decide it where the message is
+  typed (`olm_lane::deliver` for `NoSession::Reach` carries); never for anything the phone
+  must act on (call signals, messages). Wiki `push_notifications`, gate row "A quiet direct".
+- A fetch socket is told NOTHING about the room it joins: no relay version sends it
+  `members`. Never wait for a join answer by JSON; the push fetch's answer is the Pong to
+  the Ping it sends right behind the join (`fetch::JoinAnswer`), which the relay writes
+  after everything the join replayed. A test that feeds a fetch a `members` frame tests a
+  relay that does not exist (review R2-1).
 - App Lock on: every notification (desktop toast, phone banner live or push, iOS NSE) is
   ONE neutral "Hollow / New message" with no avatar and no reply action; replies are
   refused while locked, earlier toasts withdrawn when the lock rises; the iOS hints hold
   only the `~locked` marker. Protection state unknown counts as on. HOL-SEC-155.
 - A `hollow://` link arriving while locked is buffered and replayed after unlock.
+- System sheets sit above the cover too. A phone locks as it comes BACK on screen, after
+  anything that ended in the background, so code that waited asks for the lock only once the app
+  is `resumed` (`_coveredByLock`, attachment_export.dart). Android's picker answers before that
+  `resumed`: the writing then waits for the unlock (`untilUnlocked`), because choosing a folder
+  easily outlasts the 15 s relock span. iOS closes an open Save sheet when the lock rises; the
+  Photos access prompt cannot be closed, so a Save asks it before decrypting anything and asks
+  the lock again after its answer, after a picture's conversion and after a Photos refusal. A
+  desktop's native dialog cannot be closed: it stays up, and its answer waits for the unlock.
 - A banner's avatar (large icon, push or live) is ONLY `getPushProfile`'s (the iOS push
   hints: `getNotificationAvatar`): a PNG Rust drew from the checked still. A name-only read
   or a hidden banner passes `withAvatar: false` (no decode). "Not drawn yet"
@@ -211,6 +285,58 @@ device, device targeting, channel push fan-out, the NSE) stay in CLAUDE.md; wiki
   release APKs unless `res/raw/keep.xml` lists it; a missing notification icon fails EVERY
   local banner with `invalid_icon` (#96). Guard: `test/android_resource_keep_test.dart`;
   proof: `aapt2 dump resources <apk>`.
-- iOS foreground presentation = `ForegroundBannerPresenter` (AppDelegate), set before launch
-  finishes so firebase_messaging adopts it as its forward target: pushes stay silent, banners
+- An iOS push never boots the app: a launch behind the screen waits in `main()` at
+  `IosLaunchGate.waitUntilOnScreen()` until the app is shown (no Rust, no database, no
+  node), and the Firebase wake on iOS reads and posts nothing; the NSE shows and stores
+  every push. A boot there joined the relay as an on-screen session, posted a second
+  banner and was frozen holding the App Group database lock (0xdead10cc). Nothing new
+  may run before that gate; guards `test/ios_launch_gate_test.dart`,
+  `test/ios_push_wake_banner_test.dart`, wiki `push_notifications`. The sidecar sends no
+  `content-available`, so iOS has no reason to launch or wake the app for a push.
+- iOS banner taps are kept natively (`ForegroundBannerPresenter`) and taken over
+  `hollow/launch` `takeTaps` at push init, every resume, and whenever the app says
+  `tapsWaiting` (with scenes iOS reports a tap AFTER the scene is active, past the
+  resume ask); routed with firebase's own once per FCM message id: firebase's one-slot
+  buffer loses a tap a foreground push displaces while the app is held or booting, and
+  the launching push's tap entirely. A banner the app posted itself (the live node's
+  banner while away, which replaces the extension's) reaches nobody else, since nothing
+  forwards a response to flutter_local_notifications: its tap is kept as `local` + its
+  payload and routed by that payload (before Dec 11 such taps opened nothing). "Own banner"
+  is the request's trigger (not a `UNPushNotificationTrigger`) plus NotificationId, NEVER
+  userInfo alone: a push writes any userInfo keys it likes, so a push's own `local`/`payload`
+  keys are dropped natively and Dart routes by payload only a tap of exactly those two keys. The
+  `onTap` closure holds the launch channel STRONGLY (a weak capture is nil once setup
+  returns). Guard `test/ios_held_tap_test.dart`.
+- iOS runs on the UIScene lifecycle (Dec 11; an app built with the iOS 27 SDK and no
+  scene manifest ends at launch, memory `project_ios_uiscene_migration`). AppDelegate
+  OWNS the one `FlutterEngine` (`flutterEngine`, headless allowed): didFinishLaunching
+  sets `ForegroundBannerPresenter` as the notification center delegate, runs the engine,
+  registers the plugins on it, then every app channel (`registerChannels`), all in one
+  turn, so `hollow/launch` answers main()'s first ask. `SceneDelegate` (a
+  `FlutterSceneDelegate`, no storyboard) puts AppDelegate's ONE `flutterController` into each
+  scene's window before `super` connects, and on disconnect only takes it out of the window
+  (`rootViewController = nil`): a scene iOS reconnects never starts a second engine or main(),
+  and Dart keeps its orientation and overlay settings and never sees the `detached` a
+  dealloc sends (the framework turns it into an off-screen `resumed` that spends App Lock's
+  relock; `test/ios_scene_reconnect_lifecycle_test.dart`). AppDelegate's plugin lookups
+  (`registrar(forPlugin:)`, `hasPlugin`, `valuePublished`) go to the engine: Flutter's own
+  answer starts a hidden launch engine, a second ungated main(), so never
+  `register(with: self)`. Three traps: `AppDelegate.window` is nil
+  (anything native that needs a window takes the scene's); plugins must NOT move to
+  `FlutterImplicitEngineDelegate` (it registers at scene connect, after
+  `UIApplicationDidFinishLaunchingNotification`, where firebase_messaging 15 swizzles
+  and registers for APNs: no token, no push); hollow:// links arrive through the scene
+  (app_links 7.2.2's scene delegate), not `application:openURL`, and
+  `FlutterDeepLinkingEnabled` is false (else the scene pushes each link as a route).
+  AppDelegate sets `AppLinks.shared.defaultUrlHandling = .availability` before plugins
+  register: an unclaimed scene link also goes through Flutter's fallback to app_links'
+  app-delegate openURL and reached Dart twice (two join dialogs). DeepLinkService also
+  drops the same OS link repeated within 1 s (`_osRepeat`; replays pass `replay: true`). The switcher cover
+  rises in `sceneWillResignActive` and again in `sceneDidEnterBackground` (a scene a
+  permission sheet held inactive from launch never resigns); a disconnect takes it down, and
+  a cover in another window counts as none. A missing channel boots ungated and logs
+  `[HOLLOW-LAUNCH] gate channel missing, booting`: treat that line as a bug. Guard
+  `test/ios_uiscene_guard_test.dart`.
+- iOS foreground presentation = `ForegroundBannerPresenter` (AppDelegate), set before the
+  engine runs in didFinishLaunching so firebase_messaging adopts it as its forward target: pushes stay silent, banners
   Hollow posts itself show by their flags. With no delegate, firebase shows nothing (#96).

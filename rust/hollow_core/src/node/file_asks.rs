@@ -117,6 +117,9 @@ pub(crate) enum NodeLeg {
     Pending,
     /// The node answers with another key; `generation` is the author's offer generation then.
     Changed { generation: u64 },
+    /// The author's node name resolves into a home network here (S9 BUG B): never dialled;
+    /// a tap or a new offer (`generation` moves) tries again.
+    Home { generation: u64 },
     /// The ref was stripped for good.
     Dead,
 }
@@ -262,7 +265,7 @@ fn node_step(pending: &mut HashMap<String, PendingFileAsk>, file_id: &str, now: 
     let Some(ask) = pending.get_mut(file_id) else { return NodeStep::Hold };
     let sender = ask.sender.clone();
     let n = &mut ask.node;
-    if let NodeLeg::Changed { generation } = n.leg
+    if let NodeLeg::Changed { generation } | NodeLeg::Home { generation } = n.leg
         && super::blob_fill::node_gen(&sender) != generation
     {
         n.leg = NodeLeg::Ready;
@@ -347,6 +350,8 @@ impl PendingFileAsk {
             }
             NodeLeg::Failed { .. } => pick("own_node_waiting", "node_waiting"),
             NodeLeg::Changed { .. } => pick("own_node_changed", "node_changed"),
+            // Our own node is dialled wherever it resolves, so only a friend's reads so.
+            NodeLeg::Home { .. } => pick("own_node_unreachable", "node_home"),
             NodeLeg::Dead => Some("broken"),
         }
     }
@@ -748,7 +753,9 @@ fn refresh_node(n: &mut NodeAsk, pull: &NodePull) {
     }
     let restart = match n.leg {
         NodeLeg::Off => true,
-        NodeLeg::Failed { .. } | NodeLeg::Gone | NodeLeg::Pending | NodeLeg::NoPlan(_) | NodeLeg::Changed { .. } => pull.explicit,
+        NodeLeg::Failed { .. } | NodeLeg::Gone | NodeLeg::Pending | NodeLeg::NoPlan(_) | NodeLeg::Changed { .. } | NodeLeg::Home { .. } => {
+            pull.explicit
+        }
         NodeLeg::Ready | NodeLeg::Queued | NodeLeg::Running | NodeLeg::Dead => false,
     };
     if restart {
@@ -1198,6 +1205,7 @@ pub(crate) async fn node_fill_ended(
             Outcome::Changed | Outcome::NoPlan(NoPlan::Changed) => {
                 n.leg = NodeLeg::Changed { generation: super::blob_fill::node_gen(&ask.sender) };
             }
+            Outcome::HomeNetwork => n.leg = NodeLeg::Home { generation: super::blob_fill::node_gen(&ask.sender) },
             Outcome::NoSpace => {
                 n.leg = NodeLeg::Failed { tries: tries + 1, due: backoff(tries + 1), no_space: true };
             }

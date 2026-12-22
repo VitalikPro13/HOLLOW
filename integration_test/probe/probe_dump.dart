@@ -456,6 +456,8 @@ class ProbeDump {
       out['callStatus'] = call.status.name;
       // Hands-free (#154): the speaker, or a headset that beat it.
       out['callSpeakerOn'] = call.isSpeakerOn;
+      // What each live share leg sealed or opened (R-ME-01).
+      out['dmShareSeal'] = container.read(callProvider.notifier).shareSealProbe;
     }
     // The call as the OS was told it (#154): CallKit or Telecom, or the
     // fallback that runs without them.

@@ -5,13 +5,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/models/call_record.dart';
 import 'package:hollow/src/core/models/storage_node_view.dart';
+import 'package:hollow/src/core/providers/blocked_users_provider.dart';
 import 'package:hollow/src/core/providers/friends_provider.dart';
+import 'package:hollow/src/core/file_send_limit.dart';
 import 'package:hollow/src/core/providers/settings_place_provider.dart';
 import 'package:hollow/src/core/providers/storage_node_provider.dart';
 import 'package:hollow/src/rust/api/storage_node.dart' as node_api;
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/components/hollow_button.dart';
 import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_place.dart';
 import 'package:hollow/src/ui/storage_node/node_link_status.dart';
 import 'package:hollow/src/ui/storage_node/node_offer_card.dart';
@@ -50,7 +53,7 @@ class _Calls extends NodeActions {
 
   @override
   Future<void> setGrants(String mode,
-          {List<String> picks = const [], List<String> leftOut = const []}) async =>
+          {required List<String> picks, required List<String> leftOut}) async =>
       calls.add('grants $mode picks=$picks leftOut=$leftOut');
 
   @override
@@ -84,6 +87,7 @@ node_api.OwnNodeHealthFfi _health({
       holds: holds,
       reachable: answers,
       keyChanged: keyChanged,
+      homeNetwork: false,
       atMs: atMs,
       queued: 0,
       uploading: 0,
@@ -195,6 +199,7 @@ void main() {
           accepting: true,
           reachable: true,
           keyChanged: false,
+          homeNetwork: false,
           atMs: 5000,
           queued: 0,
           uploading: 0,
@@ -245,10 +250,12 @@ void main() {
       kNodeFingerprintNew, kNodeKeyReading, kNodeOfferAccepted,
       kNodeOfferDeclined, kNodeLinkProblemLabel, kNodePickFilter,
       kNodePhoneNone, kNodePhoneManage, kNodeRemoveTitle, kNodeRemoveSubtitle,
-      kNodeLimitsNote, kNodeTrustTitle, kNodeTrustBody, kNodeTrustConfirm,
+      kNodeSetupLine, kNodeSetupInfo, kNodeLimitsNote, kNodeHomeWarning,
+      kNodeHomeInfo, kNodeWhoInfo, kNodeOffersInfo, kNodeTrustTitle, kNodeTrustBody, kNodeTrustConfirm,
       kNodeKeyChangedTitle, kNodeKeyChangedBody, kNodeKeyChangedConfirm,
       kNodeWhoTitle, kNodeWhoNoNode, kNodePickTitle, kNodePickBody,
       kNodeOffersTitle, kNodeOfferNotificationBody,
+      kNodeOpenSettings, kNodeOpenSettingsLabel, nodeOfferActionLabel('Maya'),
       for (final (_, l) in kNodeWhoOptions) l,
       for (final (_, l) in kNodeOffersOptions) l,
       for (final m in ['none', 'all', 'picked']) nodeWhoSubtitle(m),
@@ -271,6 +278,42 @@ void main() {
       expect(s.contains('—'), isFalse, reason: s);
       expect(s.contains('–'), isFalse, reason: s);
       expect(RegExp(r':\s').hasMatch(s), isFalse, reason: s);
+    }
+  });
+
+  // The settings pattern of Dec 19: one short line, privacy costs in it.
+  test('every storage node setting line is short and carries its privacy cost',
+      () {
+    for (final s in [
+      kNodeSetupLine, kNodeReadFailedNote, kNodeRemoveSubtitle, kNodeWhoNoNode,
+      kNodeHomeWarning,
+      for (final m in ['none', 'all', 'picked']) nodeWhoSubtitle(m),
+      nodeWhoSubtitle('all', leftOut: 2),
+      for (final v in ['ask', 'always', 'never']) nodeOffersSubtitle(v),
+    ]) {
+      expect(s.length, lessThanOrEqualTo(120), reason: s);
+    }
+    expect(nodeOffersSubtitle('always'), contains('sees your IP address'));
+    for (final shared in [
+      nodeWhoSubtitle('all'),
+      nodeWhoSubtitle('all', leftOut: 1),
+      nodeWhoSubtitle('picked'),
+    ]) {
+      expect(shared, contains("shows them your node's address"));
+    }
+    expect(nodeWhoSubtitle('none'), isNot(contains('address')));
+  });
+
+  test('words behind a storage node "i" still find their row', () {
+    const cases = {
+      'ip address': 'Storage node offers from friends',
+      'big files': 'Who may use my storage node',
+      'home network': 'Test connection',
+      'photos videos': 'Server media limit',
+    };
+    for (final MapEntry(key: q, value: label) in cases.entries) {
+      expect(settingsSearchHits(q, AgeGateMode.desktop).map((h) => h.label),
+          contains(label), reason: q);
     }
   });
 
@@ -585,6 +628,411 @@ void main() {
       handle.dispose();
     });
   });
+
+  // S9 BUG F: each choice keeps its own list. A switch that sent only the new
+  // mode's list wiped the friends left out, so they got the node after a switch
+  // back to All friends.
+  group('S9 grants keep both lists', () {
+    const both = NodeSharingView(
+        mode: 'all', picks: ['maya'], leftOut: ['jonas']);
+
+    Future<_Calls> pumpPrivacy(WidgetTester tester, NodeSharingView v) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(
+          const SingleChildScrollView(child: StorageNodePrivacyRows()), [
+        ownNodeViewProvider.overrideWithValue(_trusted),
+        nodeActionsProvider.overrideWithValue(actions),
+        nodeSharingProvider.overrideWithValue(v),
+      ]));
+      return actions;
+    }
+
+    testWidgets('All friends to Picked friends keeps who was left out',
+        (tester) async {
+      final actions = await pumpPrivacy(tester, both);
+      await tester.tap(find.text('Picked friends'));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants picked picks=[maya] leftOut=[jonas]']);
+    });
+
+    testWidgets('Nobody to All friends brings the left-out list back',
+        (tester) async {
+      final actions = await pumpPrivacy(tester,
+          const NodeSharingView(mode: 'none', picks: ['maya'], leftOut: ['jonas']));
+      await tester.tap(find.text('All friends'));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants all picks=[maya] leftOut=[jonas]']);
+    });
+
+    testWidgets('the pick dialog saves its list and keeps the other',
+        (tester) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(
+          Builder(
+              builder: (c) => TextButton(
+                  onPressed: () => showNodePickDialog(c),
+                  child: const Text('open'))),
+          [
+            nodeActionsProvider.overrideWithValue(actions),
+            nodeSharingProvider.overrideWithValue(both),
+          ]));
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(kNodePickSave));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants all picks=[maya] leftOut=[jonas]']);
+    });
+
+    testWidgets('Stop offering under Picked friends keeps who was left out',
+        (tester) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(const NodeLinkSummary(peerId: 'maya'), [
+        nodeActionsProvider.overrideWithValue(actions),
+        nodeLinkViewProvider.overrideWith(
+            (_, _) => const NodeLinkView(weOffer: true, theyAccepted: true)),
+        nodeSharingProvider.overrideWithValue(const NodeSharingView(
+            mode: 'picked', picks: ['jonas', 'maya'], leftOut: ['ola'])),
+      ]));
+      await tester.tap(find.text(kNodeStopOffering));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants picked picks=[jonas] leftOut=[ola]']);
+    });
+  });
+
+  // S9 BUG B: a node whose address leads into the owner's home network.
+  group('S9 home network node', () {
+    test("the friend's line says why they can't reach it", () {
+      const v = NodeLinkView(
+          theyOffer: true, weAccepted: true, weReachTheirs: false, theirNodeHome: true);
+      final line = nodeFriendLine(v, 'Maya');
+      expect(line.text, nodeFriendHomeLine('Maya'));
+      expect(line.tone, NodeTone.problem);
+      expect(nodeLinkHasProblem(v), isTrue);
+      expect(
+          nodeFriendLine(const NodeLinkView(
+                  theyOffer: true, weAccepted: true, weReachTheirs: false),
+              'Maya').text,
+          "You can't reach it from this device.",
+          reason: 'any other failure keeps its words');
+    });
+
+    test('the health read carries the home network warning', () {
+      const h = node_api.OwnNodeHealthFfi(
+        answers: true,
+        accepting: true,
+        reachable: true,
+        keyChanged: false,
+        homeNetwork: true,
+        atMs: 1000,
+        queued: 0,
+        uploading: 0,
+        waiting: 0,
+        failed: 0,
+      );
+      const own = node_api.OwnNodeFfi(
+          endpoint: 'https://node.example.org/', nodeId: 'ab', fingerprint: 'ab');
+      expect(ownNodeViewFrom(own, h, const []).homeNetwork, isTrue);
+      expect(ownNodeViewFrom(own, null, const []).homeNetwork, isFalse);
+    });
+
+    // Only friends cannot reach it: a node nobody else may use has nothing to
+    // warn about.
+    for (final (home, mode, warns) in [
+      (true, 'all', true),
+      (true, 'picked', true),
+      (true, 'none', false),
+      (false, 'all', false),
+    ]) {
+      testWidgets('Settings warns about a home network address: $home $mode',
+          (tester) async {
+        await tester.pumpWidget(_host(
+            const SingleChildScrollView(child: StorageNodeSettingsPage()), [
+          ownNodeViewProvider.overrideWithValue(OwnNodeView(
+              endpoint: 'https://node.example.org/',
+              nodeId: 'ab',
+              fingerprint: 'ab',
+              health: OwnNodeHealth.ok,
+              homeNetwork: home)),
+          ownNodeReadFailedProvider.overrideWithValue(false),
+          nodeSharingProvider.overrideWithValue(NodeSharingView(mode: mode)),
+        ]));
+        expect(find.text(kNodeHomeWarning), warns ? findsOneWidget : findsNothing);
+      });
+    }
+
+    testWidgets('on a phone the warning is the size of the Status line',
+        (tester) async {
+      await tester.pumpWidget(_host(
+          const SettingsDensity(
+              touch: true,
+              child: SingleChildScrollView(child: StorageNodeSettingsPage())),
+          [
+            ownNodeViewProvider.overrideWithValue(OwnNodeView(
+                endpoint: 'https://node.example.org/',
+                nodeId: 'ab',
+                fingerprint: 'ab',
+                health: OwnNodeHealth.ok,
+                checkedAt: DateTime.now(),
+                homeNetwork: true)),
+            ownNodeReadFailedProvider.overrideWithValue(false),
+            nodeSharingProvider
+                .overrideWithValue(const NodeSharingView(mode: 'all')),
+          ]));
+      double? size(Finder f) => tester.widget<Text>(f).style?.fontSize;
+      expect(size(find.text(kNodeHomeWarning)),
+          size(find.textContaining('Working.')));
+    });
+  });
+
+  // S9 FINDING C: a friend we have a node for but do not offer it to gets an
+  // Offer in their profile (desktop panel, phone sheet).
+  group('S9 offer a friend the node', () {
+    Future<_Calls> pumpLink(WidgetTester tester, NodeSharingView sharing,
+        {NodeLinkView link = const NodeLinkView(),
+        OwnNodeView? own = _trusted,
+        bool friend = true,
+        bool blocked = false,
+        Widget child = const NodeLinkSummary(peerId: 'maya')}) async {
+      final actions = _Calls();
+      await tester.pumpWidget(_host(child, [
+        peerBlockedProvider.overrideWith((_, _) => blocked),
+        nodeActionsProvider.overrideWithValue(actions),
+        nodeLinkViewProvider.overrideWith((_, _) => link),
+        nodeSharingProvider.overrideWithValue(sharing),
+        ownNodeViewProvider.overrideWithValue(own),
+        friendsProvider.overrideWith(
+            friend ? _MayaFriend.new : _NoFriends.new),
+      ]));
+      return actions;
+    }
+
+    testWidgets('a friend All friends leaves out gets Offer, which lets them in',
+        (tester) async {
+      final actions = await pumpLink(tester,
+          const NodeSharingView(mode: 'all', picks: ['ola'], leftOut: ['jonas', 'maya']));
+      expect(find.text(kNodeYourNode), findsOneWidget);
+      expect(find.text(nodeNotOfferedLine('maya')), findsOneWidget);
+      await tester.tap(find.text(kNodeOffer));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants all picks=[ola] leftOut=[jonas]']);
+    });
+
+    testWidgets('a friend Picked friends leaves out gets Offer, which picks them',
+        (tester) async {
+      final actions = await pumpLink(tester,
+          const NodeSharingView(mode: 'picked', picks: ['ola'], leftOut: ['jonas']));
+      await tester.tap(find.text(kNodeOffer));
+      await tester.pumpAndSettle();
+      expect(actions.calls, ['grants picked picks=[maya, ola] leftOut=[jonas]']);
+    });
+
+    for (final (why, sharing, link, own, friend) in [
+      ('Nobody is the choice', const NodeSharingView(mode: 'none'),
+          const NodeLinkView(), _trusted, true),
+      ('no node', const NodeSharingView(mode: 'all', leftOut: ['maya']),
+          const NodeLinkView(), null, true),
+      ('not a friend', const NodeSharingView(mode: 'all', leftOut: ['maya']),
+          const NodeLinkView(), _trusted, false),
+      ('already offered', const NodeSharingView(mode: 'all'),
+          const NodeLinkView(weOffer: true), _trusted, true),
+      ('still offered while its withdraw is on its way',
+          const NodeSharingView(mode: 'all', leftOut: ['maya']),
+          const NodeLinkView(weOffer: true), _trusted, true),
+      ('granted, the offer on its way', const NodeSharingView(mode: 'all'),
+          const NodeLinkView(), _trusted, true),
+    ]) {
+      testWidgets('no Offer when $why', (tester) async {
+        await pumpLink(tester, sharing, link: link, own: own, friend: friend);
+        expect(find.text(kNodeOffer), findsNothing);
+      });
+    }
+
+    // Vitalik, Dec 21: under Nobody a profile shows nothing about our node,
+    // whatever lists the other choices keep.
+    for (final touch in [false, true]) {
+      for (final sharing in const [
+        NodeSharingView(mode: 'none'),
+        NodeSharingView(mode: 'none', picks: ['ola'], leftOut: ['maya']),
+      ]) {
+        testWidgets(
+            'under Nobody the profile has no row for our node: '
+            'touch $touch ${sharing.leftOut}', (tester) async {
+          await pumpLink(tester, sharing,
+              child: NodeLinkSummary(peerId: 'maya', touch: touch));
+          expect(find.text(kNodeYourNode), findsNothing);
+          expect(find.byType(HollowButton), findsNothing);
+          final ref = ProviderScope.containerOf(
+              tester.element(find.byType(NodeLinkSummary)));
+          expect(ref.read(nodeLinkShownProvider('maya')), isFalse,
+              reason: 'an empty section would be left behind');
+        });
+
+        testWidgets(
+            "under Nobody the friend's own offer still shows: "
+            'touch $touch ${sharing.leftOut}', (tester) async {
+          await pumpLink(tester, sharing,
+              link: const NodeLinkView(theyOffer: true, weAccepted: true),
+              child: NodeLinkSummary(peerId: 'maya', touch: touch));
+          expect(find.text(nodeTheirNode('maya')), findsOneWidget);
+          expect(find.text(kNodeYourNode), findsNothing);
+          final ref = ProviderScope.containerOf(
+              tester.element(find.byType(NodeLinkSummary)));
+          expect(ref.read(nodeLinkShownProvider('maya')), isTrue);
+        });
+      }
+    }
+
+    for (final (why, link, own, friend, blocked) in [
+      ('we have no node', const NodeLinkView(), null, true, false),
+      ('they are not a friend', const NodeLinkView(), _trusted, false, false),
+      ('they are blocked', const NodeLinkView(), _trusted, true, true),
+      ('our offer is still live', const NodeLinkView(weOffer: true), _trusted,
+          true, false),
+    ]) {
+      testWidgets('under Nobody the refusal opens no setting when $why',
+          (tester) async {
+        await pumpLink(tester, const NodeSharingView(mode: 'none'),
+            link: link, own: own, friend: friend, blocked: blocked);
+        final ref = ProviderScope.containerOf(
+            tester.element(find.byType(NodeLinkSummary)));
+        expect(ref.read(nodeForNobodyProvider('maya')), isFalse);
+      });
+    }
+
+    testWidgets('under Nobody an offer still being withdrawn is one row',
+        (tester) async {
+      await pumpLink(tester, const NodeSharingView(mode: 'none'),
+          link: const NodeLinkView(weOffer: true));
+      expect(find.text(kNodeYourNode), findsOneWidget);
+    });
+
+    for (final (mode, nobody) in [
+      ('none', true),
+      ('all', false),
+      ('picked', false),
+    ]) {
+      testWidgets('the composer hears that nobody may use it only then: $mode',
+          (tester) async {
+        VoidCallback? heard;
+        await pumpLink(tester, NodeSharingView(mode: mode, leftOut: const ['maya']),
+            child: Consumer(builder: (_, ref, _) {
+          heard = openNodeSettingFrom(ref, 'maya', phone: false);
+          return const SizedBox();
+        }));
+        expect(heard != null, nobody);
+      });
+    }
+
+    for (final (sharing, link, offers) in [
+      (const NodeSharingView(mode: 'all', leftOut: ['maya']),
+          const NodeLinkView(), true),
+      (const NodeSharingView(mode: 'all'), const NodeLinkView(), false),
+      // Our offer is still live (its withdraw on its way): nothing to offer.
+      (const NodeSharingView(mode: 'all', leftOut: ['maya']),
+          const NodeLinkView(weOffer: true), false),
+    ]) {
+      testWidgets(
+          'the composer gets an Offer only when one applies: '
+          '${sharing.leftOut} ${link.weOffer} $offers', (tester) async {
+        final actions = _Calls();
+        Future<void> Function()? offer;
+        await tester.pumpWidget(_host(Consumer(builder: (_, ref, _) {
+          offer = offerNodeFrom(ref, 'maya');
+          return const SizedBox();
+        }), [
+          nodeActionsProvider.overrideWithValue(actions),
+          nodeLinkViewProvider.overrideWith((_, _) => link),
+          nodeSharingProvider.overrideWithValue(sharing),
+          ownNodeViewProvider.overrideWithValue(_trusted),
+          friendsProvider.overrideWith(_MayaFriend.new),
+        ]));
+        expect(offer != null, offers);
+        await offer?.call();
+        expect(actions.calls, offers ? ['grants all picks=[] leftOut=[]'] : isEmpty);
+      });
+    }
+
+    // The toast's Offer outlives the choice it was shown under.
+    for (final (why, sharing) in [
+      ('Nobody', const NodeSharingView(
+          mode: 'none', picks: ['ola'], leftOut: ['maya'])),
+      ('All friends, let in meanwhile', const NodeSharingView(mode: 'all')),
+      ('Picked friends, picked meanwhile',
+          const NodeSharingView(mode: 'picked', picks: ['maya'])),
+    ]) {
+      testWidgets('an Offer pressed after the choice became $why changes nothing',
+          (tester) async {
+        final actions = _Calls();
+        final choice = StateProvider<NodeSharingView>(
+            (_) => const NodeSharingView(mode: 'picked', picks: ['ola']));
+        Future<bool> Function()? offer;
+        await tester.pumpWidget(_host(Consumer(builder: (_, ref, _) {
+          offer ??= offerNodeFrom(ref, 'maya');
+          return const SizedBox();
+        }), [
+          nodeActionsProvider.overrideWithValue(actions),
+          nodeLinkViewProvider.overrideWith((_, _) => const NodeLinkView()),
+          nodeSharingProvider.overrideWith((ref) => ref.watch(choice)),
+          ownNodeViewProvider.overrideWithValue(_trusted),
+          friendsProvider.overrideWith(_MayaFriend.new),
+        ]));
+        ProviderScope.containerOf(tester.element(find.byType(Consumer)))
+            .read(choice.notifier)
+            .state = sharing;
+        await tester.pump();
+        expect(await offer!(), isFalse);
+        expect(actions.calls, isEmpty);
+      });
+    }
+
+    testWidgets('the composer Offer works after its chat is gone',
+        (tester) async {
+      final actions = _Calls();
+      final open = StateProvider<bool>((_) => true);
+      Future<bool> Function()? offer;
+      await tester.pumpWidget(_host(Consumer(builder: (_, ref, _) {
+        if (!ref.watch(open)) return const SizedBox();
+        return Consumer(builder: (_, ref, _) {
+          offer ??= offerNodeFrom(ref, 'maya');
+          return const Text('chat');
+        });
+      }), [
+        nodeActionsProvider.overrideWithValue(actions),
+        nodeLinkViewProvider.overrideWith((_, _) => const NodeLinkView()),
+        nodeSharingProvider.overrideWithValue(
+            const NodeSharingView(mode: 'picked', picks: ['ola'])),
+        ownNodeViewProvider.overrideWithValue(_trusted),
+        friendsProvider.overrideWith(_MayaFriend.new),
+      ]));
+      ProviderScope.containerOf(tester.element(find.text('chat')))
+          .read(open.notifier)
+          .state = false;
+      await tester.pump();
+      expect(find.text('chat'), findsNothing);
+      expect(await offer!(), isTrue);
+      expect(actions.calls, ['grants picked picks=[maya, ola] leftOut=[]']);
+    });
+
+    testWidgets('a screen reader hears who the profile Offer is for',
+        (tester) async {
+      final semantics = tester.ensureSemantics();
+      await pumpLink(tester,
+          const NodeSharingView(mode: 'all', leftOut: ['maya']));
+      expect(
+          tester.getSemantics(find.text(kNodeOffer)),
+          isSemantics(
+              label: 'Offer your storage node to maya', isButton: true));
+      semantics.dispose();
+    });
+
+    test('offerability is the one rule both surfaces read', () {
+      expect(nodeCanOfferTo(const NodeSharingView(mode: 'all', leftOut: ['m']), 'm'), isTrue);
+      expect(nodeCanOfferTo(const NodeSharingView(mode: 'all'), 'm'), isFalse);
+      expect(nodeCanOfferTo(const NodeSharingView(mode: 'picked'), 'm'), isTrue);
+      expect(nodeCanOfferTo(const NodeSharingView(mode: 'picked', picks: ['m']), 'm'), isFalse);
+      expect(nodeCanOfferTo(const NodeSharingView(mode: 'none'), 'm'), isFalse);
+    });
+  });
 }
 
 /// A node that never answers its probe.
@@ -592,6 +1040,18 @@ class _Failing extends _Calls {
   @override
   Future<NodeProbeView> probe(String endpoint) async =>
       throw Exception('unreachable');
+}
+
+class _MayaFriend extends FriendsNotifier {
+  @override
+  Map<String, FriendInfo> build() => const {
+        'maya': FriendInfo(
+            peerId: 'maya',
+            status: 'accepted',
+            direction: '',
+            requestedAt: 1,
+            updatedAt: 1),
+      };
 }
 
 class _NoFriends extends FriendsNotifier {

@@ -53,13 +53,24 @@ One row for every page, desktop and phone:
   ones keep xl.
 - `SettingsSection(title, subtitle, action, children)`, `SettingsRow(title, subtitle |
   subtitleWidget, leading, trailing, wideTrailing, stackWhenNarrow, stackLeadShare,
-  trailingTop, enabled, titleTrailing, titleWidget, monoTitle)`,
+  trailingTop, enabled, titleTrailing, titleWidget, monoTitle, info)`,
   `SettingsSwitchRow`, `SettingsChoiceRow<T>` (chips; its subtitle describes the SELECTED
   option), `SettingsSliderRow` (slider 200 + mono readout), `SettingsExpandRow` (reveals a
   list), `SettingsAdvanced` (the one fold per page, open when something inside is
   non-default), `SettingsNote`.
 - `SettingsDensity(touch: true)`: rows 56, wide controls stack under the title, the page
   title hides (the phone's route bar names the page).
+- ONE short line under a setting (Vitalik, Dec 13; built Dec 19): what it does or costs, and
+  EVERY privacy consequence ("can see your IP address"); the rest is `info:`, a
+  `HollowInfoButton` ("i"). On a computer it follows the name (`HollowTitleWithInfo`: the name
+  stays one plain `Text`, the "i" after its last word, 28 px) and a click opens a popover
+  (`showHollowMenu` surface, 320 px, no title) UNDER the whole row (`HollowInfoAnchor`), so the
+  visible line stays readable; on a phone it sits just before the control (48 px target, no
+  row growth) and a tap opens a bottom sheet titled with the setting. Never a tooltip, never a
+  long press. A subtitle over 120 characters fails `design_language_guard_test` ("a settings
+  description is one short line"); a destructive row's cost stays visible. Copy audit:
+  the y1-infomock AUDIT (23 rows behind an "i"). Search keywords carry the words that moved
+  (`settings_catalog.dart`, `settings_search_info_words_test`).
 - No cards and no row icons. `leading` only for the thing the row IS (avatar, server,
   device tile). `SettingsCard` survives for Server settings until its own pass.
 
@@ -90,6 +101,18 @@ One row for every page, desktop and phone:
   tile and buttons sit on the title's line. "Link another device" below it stacks the
   same way with a touch-sized button. `devices_waiting_row_layout_test` (320 x 1.0/1.3/2.0,
   375 and 430 x 1.0/1.3, desktop 900).
+- **Appearance > Theme** (#156, `settings/themes/`): tiles instead of the Dark and Light chips
+  (`ThemeTiles`: Dark, Light, the eight built-ins, then your own), five across on the page, three on a
+  phone, two at large text. A press puts a theme in use at once. Your own carry "···" and a right click
+  or long press (Edit, Share, Duplicate, Delete). The accent bar shows for Dark and Light only. New theme
+  starts from the colours in use. The editor (`theme_editor.dart`) is a dialog with the controls on the
+  left and the sample on the right, or a phone page with the sample on top and each colour in a sheet
+  that does not dim the page (`showHollowSheet(dimBehind: false)`). Only the sample changes until Save;
+  Cancel, back, a swipe, Escape and a press outside all ask before a changed theme is dropped. The
+  dialog keeps ONE height whatever its notes say, or the colour field would move under the drag.
+  `ThemeSample` is drawn by real widgets under a `Theme` override and takes no text scaling (it is a
+  picture). Tests `test/widget/custom_themes_test.dart`, shots `custom_themes_screenshot_test.dart`,
+  fleet `custom_themes_desktop.json`, `custom_themes_restart.json`, `custom_themes_mobile.json`.
 - **Appearance** (desktop): Theme, Layout, then **Places** (#141, 0.14.1,
   `SidebarItemsSection`): the subtitle says Home always shows (no switch), then one `SettingsSwitchRow` per available
   place (no Shop row on store builds) writing `hiddenSidebarItemsProvider` (setting key

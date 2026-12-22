@@ -12,8 +12,11 @@ import 'package:hollow/src/ui/components/overlay_hosts.dart';
 import 'package:hollow/src/ui/components/popup_animator.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
-/// Longest side of a sticker or GIF in the preview.
+/// Longest side of a GIF in the preview, and the least a sticker gets.
 const double kExpressionPreviewMedia = 200;
+
+/// Longest side a sticker grows to in the preview when the screen has room.
+const double kExpressionPreviewMediaMax = 360;
 
 /// An emoji or emote in the preview.
 const double kExpressionPreviewGlyph = 112;
@@ -27,17 +30,45 @@ bool get _touch => debugExpressionPreviewTouch ?? isTouchForm;
 /// Width of the preview card.
 const double _kCardWidth = kExpressionPreviewMedia + 2 * HollowSpacing.lg;
 
+/// The box a sticker of [pixels] takes in the preview: its own size, never
+/// under [kExpressionPreviewMedia] nor over [kExpressionPreviewMediaMax] on its
+/// longest side, and never more than the screen leaves around the card.
+Size expressionPreviewBox(BuildContext context, Size pixels) {
+  if (pixels.isEmpty) return const Size.square(kExpressionPreviewMedia);
+  final screen = MediaQuery.sizeOf(context);
+  final aspect = pixels.width / pixels.height;
+  final longest = pixels.longestSide
+      .clamp(kExpressionPreviewMedia, kExpressionPreviewMediaMax)
+      .toDouble();
+  // The card's margins and padding beside it; the label and actions below it.
+  final maxW = screen.width - 2 * (HollowSpacing.sm + HollowSpacing.lg);
+  final maxH = screen.height * 0.55;
+  var w = aspect >= 1 ? longest : longest * aspect;
+  var h = aspect >= 1 ? longest / aspect : longest;
+  final shrink = [1.0, maxW / w, maxH / h].reduce((a, b) => a < b ? a : b);
+  if (shrink > 0) {
+    w *= shrink;
+    h *= shrink;
+  }
+  return Size(w, h);
+}
+
 /// What one picker cell shows when it is previewed (#159).
 class ExpressionPreviewData {
-  /// The magnified sticker, GIF, emote or emoji, at most
-  /// [kExpressionPreviewMedia] on its longest side. Built in the preview's own
-  /// context, so it reads the cell's bytes as they are now.
+  /// The magnified sticker, GIF, emote or emoji: at most
+  /// [kExpressionPreviewMedia] on its longest side, or [expressionPreviewBox]
+  /// when [pixels] is set. Built in the preview's own context, so it reads the
+  /// cell's bytes as they are now.
   final WidgetBuilder media;
 
   /// The name under it ("Sticker" when it has none).
   final String label;
 
-  const ExpressionPreviewData({required this.media, required this.label});
+  /// A sticker's own pixel size: the card grows to fit it.
+  final Size? pixels;
+
+  const ExpressionPreviewData(
+      {required this.media, required this.label, this.pixels});
 }
 
 /// The picker panel a preview centres over. A held preview slides from cell to
@@ -83,6 +114,9 @@ class _ExpressionPreviewAreaState extends State<ExpressionPreviewArea> {
 /// and on release it stays with "Send" and the cell's actions under it. A
 /// released hold never sends: the long press wins the gesture arena, so the
 /// cell's own tap is cancelled.
+///
+/// [ExpressionPreviewTarget.onTap] is for a page nothing is sent from, where a
+/// hold already moves the item: a tap opens the preview to stay.
 class ExpressionPreviewTarget extends StatefulWidget {
   final ExpressionPreviewData data;
 
@@ -96,6 +130,8 @@ class ExpressionPreviewTarget extends StatefulWidget {
   /// The cell's own actions; [globalPosition] anchors any submenu.
   final List<GifMenuItem> Function(Offset globalPosition)? actions;
 
+  final bool _opensOnTap;
+
   final Widget child;
 
   const ExpressionPreviewTarget({
@@ -105,7 +141,16 @@ class ExpressionPreviewTarget extends StatefulWidget {
     required this.child,
     this.sendLabel = 'Send',
     this.actions,
-  });
+  }) : _opensOnTap = false;
+
+  const ExpressionPreviewTarget.onTap({
+    super.key,
+    required this.data,
+    required this.child,
+  })  : onSend = null,
+        sendLabel = '',
+        actions = null,
+        _opensOnTap = true;
 
   @override
   State<ExpressionPreviewTarget> createState() =>
@@ -225,6 +270,16 @@ class _ExpressionPreviewTargetState extends State<ExpressionPreviewTarget> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget._opensOnTap) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _keep(Offset.zero),
+          child: widget.child,
+        ),
+      );
+    }
     return GestureDetector(
       onSecondaryTapUp: (d) => _menu(d.globalPosition),
       onLongPressStart: (_) => _peek(),
@@ -505,6 +560,11 @@ class _PreviewCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hollow = HollowTheme.of(context);
+    final pixels = data.pixels;
+    final box = pixels == null
+        ? const Size.square(kExpressionPreviewMedia)
+        : expressionPreviewBox(context, pixels);
+    final cardWidth = box.width + 2 * HollowSpacing.lg;
     // The entry sits outside every Material, so the text style is set here.
     return DefaultTextStyle(
       style: HollowTypography.body.copyWith(color: hollow.textPrimary),
@@ -512,62 +572,67 @@ class _PreviewCard extends StatelessWidget {
       container: true,
       label: 'Preview of ${data.label}',
       child: Container(
-        width: _kCardWidth,
+        width: cardWidth < _kCardWidth ? _kCardWidth : cardWidth,
         decoration: BoxDecoration(
           color: hollow.overlay,
           borderRadius: BorderRadius.circular(hollow.radiusLg),
           border: Border.all(color: hollow.border),
           boxShadow: HollowShadows.float,
         ),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(HollowSpacing.lg,
-                    HollowSpacing.lg, HollowSpacing.lg, HollowSpacing.sm),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints.loose(const Size.square(
-                        kExpressionPreviewMedia)),
-                    child: Builder(builder: data.media),
-                  ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(
-                    left: HollowSpacing.lg,
-                    right: HollowSpacing.lg,
-                    bottom: HollowSpacing.md),
-                child: Text(
-                  data.label,
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: HollowTypography.bodySmall
-                      .copyWith(color: hollow.textSecondary),
-                ),
-              ),
-              if (items.isNotEmpty) ...[
-                const HollowDivider(),
+        // It scrolls only on a very short window, and a reserved scrollbar
+        // gutter would push the picture off the card's centre.
+        child: ScrollConfiguration(
+          behavior:
+              ScrollConfiguration.of(context).copyWith(scrollbars: false),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
                 Padding(
-                  padding: const EdgeInsets.all(HollowSpacing.xs),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      for (final item in items)
-                        GifMenuRow(
-                          item: item,
-                          touch: _touch,
-                          onTap: () => onAction(item),
-                        ),
-                    ],
+                  padding: const EdgeInsets.fromLTRB(HollowSpacing.lg,
+                      HollowSpacing.lg, HollowSpacing.lg, HollowSpacing.sm),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints.loose(box),
+                      child: Builder(builder: data.media),
+                    ),
                   ),
                 ),
+                Padding(
+                  padding: const EdgeInsets.only(
+                      left: HollowSpacing.lg,
+                      right: HollowSpacing.lg,
+                      bottom: HollowSpacing.md),
+                  child: Text(
+                    data.label,
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: HollowTypography.bodySmall
+                        .copyWith(color: hollow.textSecondary),
+                  ),
+                ),
+                if (items.isNotEmpty) ...[
+                  const HollowDivider(),
+                  Padding(
+                    padding: const EdgeInsets.all(HollowSpacing.xs),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final item in items)
+                          GifMenuRow(
+                            item: item,
+                            touch: _touch,
+                            onTap: () => onAction(item),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),

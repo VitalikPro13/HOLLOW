@@ -310,7 +310,7 @@ void main() {
     final (_, _, level, adult) = kChannelWakeUnknownMeta;
     expect(
         channelWakeShowsFallback(
-            posted: false, ageRestricted: adult, notifLevel: level),
+            fetched: false, posted: false, ageRestricted: adult, notifLevel: level),
         isFalse,
         reason: 'an unread wake may name a hidden 18+ server');
   });

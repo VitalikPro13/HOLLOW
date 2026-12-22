@@ -85,9 +85,12 @@ class EmotesPage extends ConsumerWidget {
     );
   }
 
+  /// Lands even when the page closes while the file converts: the container
+  /// is taken before the first await, only the toast needs the page.
   Future<void> _addSticker(BuildContext context, WidgetRef ref) async {
+    final container = ProviderScope.containerOf(context, listen: false);
     final processed = await pickAndProcessSticker(context);
-    if (processed == null || !context.mounted) return;
+    if (processed == null) return;
     final sticker = stickers_api.ServerSticker(
       hash: processed.hash,
       name: '',
@@ -96,7 +99,7 @@ class EmotesPage extends ConsumerWidget {
       w: processed.w,
       h: processed.h,
     );
-    final undo = ref
+    final undo = container
         .read(serverStickerWritesProvider(serverId).notifier)
         .write(sticker.hash, sticker);
     try {

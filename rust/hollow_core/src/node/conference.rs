@@ -259,6 +259,7 @@ fn send_sealed_to(ws_cmd_tx: &mpsc::UnboundedSender<WsCommand>, seal: &MeetingSe
             room_code: conf_server_id(conf_id),
             target_peer: peer.to_string(),
             data,
+            quiet: false,
         });
     }
 }

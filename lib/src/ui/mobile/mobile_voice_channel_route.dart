@@ -12,12 +12,12 @@ import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/call/call_actions.dart';
+import 'package:hollow/src/ui/call/call_delay_readout.dart';
 import 'package:hollow/src/ui/call/call_route.dart';
 import 'package:hollow/src/ui/call/call_stage_data.dart';
 import 'package:hollow/src/ui/call/call_stage_sources.dart';
 import 'package:hollow/src/ui/call/no_turn_notice.dart';
 import 'package:hollow/src/ui/components/call_duration_text.dart';
-import 'package:hollow/src/ui/components/drop_when_tight.dart';
 import 'package:hollow/src/ui/components/hollow_empty_state.dart';
 import 'package:hollow/src/ui/components/hollow_spinner.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
@@ -202,9 +202,8 @@ class _MobileVoiceChannelRouteState
             children: [
               MobileCallTopBar(
                 title: widget.channelName,
-                subtitle: DropWhenTight(
-                  gap: HollowSpacing.sm,
-                  lead: Row(
+                subtitle: _subtitleLine(
+                  Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (serverName != null && serverName.isNotEmpty)
@@ -213,11 +212,12 @@ class _MobileVoiceChannelRouteState
                         CallDurationText(startedAt: joinedAt),
                     ],
                   ),
-                  extra: joinedAt != null
-                      ? CallRouteIndicator(roomRouteOf(data))
-                      : const SizedBox.shrink(),
+                  joinedAt != null ? roomRouteOf(data) : null,
                 ),
                 onMinimise: () => Navigator.of(context).maybePop(),
+                onOpenDetails: joinedAt != null
+                    ? () => showCallDetailsSheet(context, roomRouteOf(data))
+                    : null,
                 // A meeting's chat lives with the meeting, not in a channel;
                 // a voice room's can be turned off (#107).
                 onOpenChat: conference ||
@@ -246,6 +246,11 @@ class _MobileVoiceChannelRouteState
 
   /// Closes with its server leaving the list (an age gate closing on it); a
   /// meeting is no listed server.
+  /// The room's line under its title: server and timer, then the route and
+  /// delay once joined, shed delay first.
+  Widget _subtitleLine(Widget lead, RoomCallRoute? route) =>
+      route == null ? lead : CallRouteIndicator(route, lead: lead);
+
   Widget _withServer(Widget page) => LeaveWithServer(
       serverId: _source.isConference ? null : widget.serverId, child: page);
 

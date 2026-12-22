@@ -29,7 +29,6 @@ import 'package:hollow/src/core/providers/device_link_provider.dart';
 import 'package:hollow/src/ui/dialogs/report_user_dialog.dart';
 import 'package:hollow/src/core/providers/composer_focus_provider.dart';
 import 'package:hollow/src/core/providers/composer_insert_provider.dart';
-import 'package:hollow/src/core/providers/download_manager_provider.dart';
 import 'package:hollow/src/core/providers/file_transfer_provider.dart';
 import 'package:hollow/src/core/providers/identity_provider.dart';
 import 'package:hollow/src/core/providers/layout_provider.dart';
@@ -45,6 +44,7 @@ import 'package:hollow/src/core/providers/settings_provider.dart';
 import 'package:hollow/src/core/providers/sync_progress_provider.dart';
 import 'package:hollow/src/core/providers/typing_provider.dart';
 import 'package:hollow/src/core/providers/pinned_provider.dart';
+import 'package:hollow/src/core/providers/post_mentions_provider.dart';
 import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_shadows.dart';
@@ -54,6 +54,8 @@ import 'package:hollow/src/theme/hollow_typography.dart';
 import 'package:hollow/src/ui/chat/channel_message_bubble.dart';
 import 'package:hollow/src/core/album_grouping.dart';
 import 'package:hollow/src/ui/chat/album_bubble.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
+import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
 import 'package:hollow/src/ui/chat/chat_drop_zone.dart';
 import 'package:hollow/src/ui/chat/staged_attachments.dart';
 import 'package:hollow/src/ui/chat/chat_input_shortcuts.dart';
@@ -88,12 +90,12 @@ import 'package:hollow/src/ui/components/hollow_tooltip.dart';
 import 'package:hollow/src/ui/components/status_dot.dart';
 import 'package:hollow/src/rust/api/network.dart' as network_api;
 import 'package:hollow/src/rust/api/storage.dart' as storage_api;
-import 'package:hollow/src/core/services/attachment_export.dart';
 import 'package:hollow/src/ui/chat/server_recovery_notices.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 class ChannelChatPane extends ConsumerStatefulWidget {
   final String serverId;
@@ -373,6 +375,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
 
   @override
   void dispose() {
+    unawaited(forgetPickedCopies(_staged));
     _dismissMentionOverlay();
     _emoteAutocomplete.dismiss();
     _urlDebounce?.cancel();
@@ -626,6 +629,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       candidates.insert(0, const _MentionCandidate(
         peerId: '',
         displayName: 'everyone',
+        sentName: 'everyone',
         subtitle: 'Notify all members',
       ));
     }
@@ -659,6 +663,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     return _MentionCandidate(
       peerId: m.peerId,
       displayName: displayName,
+      sentName: publicNameForPeer(profiles[m.peerId], m.peerId,
+          nickname: serverNick),
       subtitle: subtitle,
     );
   }
@@ -682,7 +688,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   void _acceptMention(_MentionCandidate candidate) {
     final text = _controller.text;
     final cursor = _controller.selection.baseOffset;
-    final replacement = '@${candidate.displayName} ';
+    final replacement = '@${candidate.sentName} ';
     final newText = text.replaceRange(_mentionAtPosition, cursor, replacement);
     _controller.value = TextEditingValue(
       text: newText,
@@ -1055,8 +1061,10 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     if (!mounted || incoming.isEmpty) return;
     final accepted = await admitStagedAttachments(context,
         current: _staged, incoming: incoming, mediaOnly: _channelMediaOnly);
+    final staged = mounted ? appendStaged(_staged, accepted) : _staged;
+    unawaited(forgetPickedCopies(incoming, kept: staged));
     if (!mounted || accepted.isEmpty) return;
-    setState(() => _staged = appendStaged(_staged, accepted));
+    setState(() => _staged = staged);
     _focusNode.requestFocus();
   }
 
@@ -1067,17 +1075,18 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       // Restrict the native picker to what a media-only channel accepts, rather
       // than failing after the selection.
       final result = _channelMediaOnly
-          ? await FilePicker.platform.pickFiles(
+          ? await PickedCopies.pickFiles(
               type: FileType.custom,
               allowedExtensions: _mediaExtensions.toList(),
               allowMultiple: true,
             )
-          : await FilePicker.platform.pickFiles(allowMultiple: true);
+          : await PickedCopies.pickFiles(allowMultiple: true);
       if (result == null || result.files.isEmpty) return;
       await _stageFiles([
         for (final f in result.files)
           if (f.path != null)
-            StagedAttachment(path: f.path!, name: f.name, sizeBytes: f.size),
+            StagedAttachment(
+                path: f.path!, name: f.name, sizeBytes: f.size, picked: true),
       ]);
       // Defer the re-focus until the OS has returned window focus from the
       // native file dialog: a synchronous requestFocus() marks the node focused
@@ -1177,6 +1186,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         if (read && item.name.endsWith('.ogg') && item.path.contains('temp')) {
           try { await File(item.path).delete(); } catch (_) {}
         }
+        if (read) unawaited(forgetPickedCopies([item]));
       },
     );
     _recomputeSlowMode();
@@ -1187,209 +1197,9 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     }
   }
 
-  Future<void> _saveFile(FileAttachment attachment) async {
-    if (attachment.diskPath == null) return;
-    await _saveAttachmentAs(attachment.diskPath!, attachment);
-  }
+  Future<void> _saveFile(FileAttachment attachment) =>
+      saveAttachment(context, ref, attachment);
 
-  /// Requests a file from its original sender over a P2P stream.
-  Future<void> _requestFileFromPeer(FileAttachment attachment, String senderId) async {
-    if (senderId.isEmpty) {
-      if (mounted) {
-        HollowToast.show(context, 'Cannot download: unknown sender', type: HollowToastType.error);
-      }
-      return;
-    }
-    // Manual pull: lift the auto-download-gate pin so real progress renders.
-    ref.read(fileTransferProvider.notifier).clearDeclined(attachment.fileId);
-    try {
-      // No toast: the card itself answers the tap, saying "Requesting..." and
-      // then what came back. Failures still toast.
-      await network_api.requestFileFromPeer(
-        fileId: attachment.fileId,
-        peerId: senderId,
-        chunks: [],
-        explicit: true,
-      );
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't request the file. Try again."), type: HollowToastType.error);
-      }
-    }
-  }
-
-  /// Downloads the vault video behind a thumbnail message and saves it under
-  /// the original video's name, both of which ride [attachment.videoThumb].
-  Future<void> _vaultDownloadAndSaveVideo(FileAttachment attachment) async {
-    final vthumb = attachment.videoThumb;
-    if (vthumb == null) return;
-    if (_isPicking) return;
-    try {
-      if (mounted) {
-        HollowToast.show(context, 'Reconstructing video from shards...',
-            type: HollowToastType.info);
-      }
-      final cachePath = await _vaultFetchToCache(vthumb.cid);
-      if (cachePath == null || !mounted) return;
-      await _saveCacheFileWithName(
-        cachePath: cachePath,
-        saveFileName: vthumb.name,
-        fileExt: vthumb.ext,
-      );
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),
-            type: HollowToastType.error);
-      }
-    }
-  }
-
-  /// Reconstructs vault content into the local cache and returns its path,
-  /// polling the async shard reconstruction for up to 60 seconds. Null means it
-  /// timed out, which is toasted here, or the widget is gone.
-  Future<String?> _vaultFetchToCache(String contentId) async {
-    final cachedPath = await crdt_api.vaultDownloadFile(
-      serverId: widget.serverId,
-      contentId: contentId,
-    );
-    if (cachedPath.isNotEmpty) return cachedPath;
-
-    for (int i = 0; i < 120; i++) {
-      await Future.delayed(const Duration(milliseconds: 500));
-      if (!mounted) return null;
-      final transfers = ref.read(fileTransferProvider);
-      final match = transfers.values.where(
-        (t) =>
-            t.contentId == contentId &&
-            t.diskPath != null &&
-            t.diskPath!.isNotEmpty,
-      );
-      if (match.isNotEmpty) return match.first.diskPath!;
-    }
-    if (mounted) {
-      HollowToast.show(context, 'Download timed out: not enough peers online',
-          type: HollowToastType.error);
-    }
-    return null;
-  }
-
-  /// Saves [cachePath] under a supplied default name, for the vault video flow
-  /// where the thumbnail's name and extension are not the video's.
-  Future<void> _saveCacheFileWithName({
-    required String cachePath,
-    required String saveFileName,
-    required String fileExt,
-  }) async {
-    if (_isPicking) return;
-    _isPicking = true;
-    try {
-      final savePath = await pickSavePathFor(saveFileName,
-          dialogTitle: 'Save video', allowedExtensions: [fileExt]);
-      if (savePath == null) return;
-      await exportAttachmentTo(cachePath, savePath);
-
-      ref.read(downloadManagerStateProvider.notifier).recordSavedFile(
-            savedPath: savePath,
-            isVideo: true,
-          );
-
-      if (mounted) {
-        HollowToast.show(context, exportedCopyMessage(savePath),
-            type: HollowToastType.success);
-      }
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
-      }
-    } finally {
-      _isPicking = false;
-    }
-  }
-
-  /// Reconstructs a vault file from its shards, then offers Save As.
-  Future<void> _vaultDownloadAndSave(FileAttachment attachment) async {
-    if (_isPicking) return;
-    try {
-      final contentId =
-          await storage_api.getContentIdForFile(fileId: attachment.fileId);
-      if (contentId == null || contentId.isEmpty) {
-        if (mounted) {
-          HollowToast.show(context, 'File not available for vault download',
-              type: HollowToastType.error);
-        }
-        return;
-      }
-
-      if (mounted) {
-        HollowToast.show(context, 'Reconstructing file from shards...',
-            type: HollowToastType.info);
-      }
-
-      final cachePath = await _vaultFetchToCache(contentId);
-      if (cachePath == null || !mounted) return;
-      await _saveAttachmentAs(cachePath, attachment);
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't download the file. Try again."),
-            type: HollowToastType.error);
-      }
-    }
-  }
-
-  /// Offers Save As for [attachment], copying or format-converting from
-  /// [sourcePath], which is its own disk path or a vault cache path.
-  Future<void> _saveAttachmentAs(
-      String sourcePath, FileAttachment attachment) async {
-    if (_isPicking) return;
-    _isPicking = true;
-    try {
-      final isImage = attachment.isImage;
-      final isGif = attachment.fileExt.toLowerCase() == 'gif';
-      final allowedExtensions = isImage
-          ? ['png', 'jpg', 'jpeg', 'webp', 'gif']
-          : [attachment.fileExt];
-
-      final baseName = attachment.fileName.contains('.')
-          ? attachment.fileName.substring(0, attachment.fileName.lastIndexOf('.'))
-          : attachment.fileName;
-
-      final savePath = await pickSavePathFor(
-        isImage ? (isGif ? '$baseName.gif' : '$baseName.png') : attachment.fileName,
-        allowedExtensions: allowedExtensions,
-      );
-      if (savePath == null) return;
-
-      final targetExt = savePath.contains('.')
-          ? savePath.split('.').last.toLowerCase()
-          : attachment.fileExt;
-
-      if (isImage && targetExt != 'webp' && attachment.fileExt == 'webp') {
-        final converted = await network_api.convertImageFormat(
-          sourcePath: sourcePath,
-          targetFormat: targetExt,
-        );
-        await File(savePath).writeAsBytes(converted);
-      } else {
-        await exportAttachmentTo(sourcePath, savePath);
-      }
-
-      ref.read(downloadManagerStateProvider.notifier).recordSavedFile(
-            savedPath: savePath,
-            isImage: isImage,
-            isVideo: attachment.videoThumb != null,
-          );
-
-      if (mounted) {
-        HollowToast.show(context, 'File saved', type: HollowToastType.success);
-      }
-    } catch (e) {
-      if (mounted) {
-        HollowToast.show(context, friendlyError(e, fallback: "Couldn't save the file. Try again."), type: HollowToastType.error);
-      }
-    } finally {
-      _isPicking = false;
-    }
-  }
   /// Opens the GIF picker anchored to the composer button. The pick arrives as
   /// an `[a:g:hash:w:h]` token and stages like an emote.
   /// Opens the sticker picker anchored to the composer button. A pick SENDS
@@ -1893,10 +1703,12 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   /// The reversed message list plus the per-build row precomputes.
   Widget _buildMessageList(
       HollowTheme hollow, List<ChannelChatMessage> messages) {
+    ref
+        .read(postMentionsProvider(widget.serverId).notifier)
+        .judge(messages);
+    final mentions = ref.watch(postMentionsProvider(widget.serverId));
     // Once per build rather than per ROW per rebuild: an O(n) scan for the
-    // reply target, and a provider read for the mention needles.
-    final profiles = ref.watch(profileProvider);
-    final nicknames = ref.watch(serverNicknamesProvider(widget.serverId));
+    // reply target.
     final replyIndexById = <String, int>{
       for (var i = 0; i < messages.length; i++)
         if (messages[i].messageId != null) messages[i].messageId!: i,
@@ -1906,14 +1718,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       final anchorIndex = replyIndexById[e.value];
       if (anchorIndex != null) replyIndexById.putIfAbsent(e.key, () => anchorIndex);
     }
-    final localPeerIdForMentions = ref.read(identityProvider).peerId ?? '';
-    final localMentionName =
-        '@${displayNameFor(profiles, localPeerIdForMentions)}';
-    final localNickRaw = nicknames[localPeerIdForMentions];
-    final String? localMentionNick =
-        (localNickRaw != null && localNickRaw.isNotEmpty)
-            ? '@$localNickRaw'
-            : null;
     // One computation per build feeds both the rail's mark and the row that
     // carries the line (issue #54).
     final visit = ref.watch(unreadMarkerProvider)[
@@ -1954,8 +1758,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         revIndex,
         messages,
         replyIndexById,
-        localMentionName,
-        localMentionNick,
+        mentions,
         unreadIndex,
       ),
       ),
@@ -2016,8 +1819,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     int revIndex,
     List<ChannelChatMessage> messages,
     Map<String, int> replyIndexById,
-    String localMentionName,
-    String? localMentionNick,
+    Map<PostWords, bool> mentions,
     int? unreadIndex,
   ) {
     // Map the reversed builder index back to chronological order; all row logic
@@ -2041,8 +1843,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
           previousSenderId: links.identityOf(messages[index - 1].senderId),
         );
     final bubble = _buildBubble(msg, index, showHeader, messages, replyIndexById,
-        localMentionName, localMentionNick,
-        _tilingAt(messages, index, showHeader, links), peeked: peeked);
+        mentions, _tilingAt(messages, index, showHeader, links), peeked: peeked);
     // A peeked row is read-only: copy its text, nothing else.
     final wrapper = peeked
         ? MessageHoverWrapper(
@@ -2147,8 +1948,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     bool showHeader,
     List<ChannelChatMessage> messages,
     Map<String, int> replyIndexById,
-    String localMentionName,
-    String? localMentionNick,
+    Map<PostWords, bool> mentions,
     ({bool prev, bool next}) tiling, {
     bool peeked = false,
   }) {
@@ -2180,9 +1980,6 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
         }
       }
     }
-    final msgMentioned = msg.text.contains('@everyone') ||
-        msg.text.contains(localMentionName) ||
-        (localMentionNick != null && msg.text.contains(localMentionNick));
     final albumMessages = _albums.itemsFor(msg.messageId);
     return ChannelMessageBubble(
       message: msg,
@@ -2197,7 +1994,7 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
       replyToText: replyText,
       replyToImagePath: replyImagePath,
       isHighlighted: _highlightIndex == index,
-      isMentioned: msgMentioned,
+      isMentioned: !msg.isMe && (mentions[postWords(msg)] ?? false),
       onReplyTap:
           replyIndex != null ? () => _scrollToMessage(replyIndex!) : null,
       onToggleReaction: !peeked && msg.messageId != null
@@ -2439,35 +2236,8 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
     if (attachment == null || !attachmentDownloadable(attachment)) {
       return null;
     }
-    return () {
-      final transfer = ref.read(fileTransferProvider)[attachment.fileId];
-      if (transfer != null && transfer.isDownloading) {
-        HollowToast.show(context, 'File is already downloading...',
-            type: HollowToastType.info);
-        return;
-      }
-
-      // A vault video thumbnail saves the underlying VIDEO, not the .webp; the
-      // link rides `videoThumb.cid`.
-      if (attachment.videoThumb != null) {
-        _vaultDownloadAndSaveVideo(attachment);
-      } else if (attachment.diskPath != null) {
-        _saveFile(attachment);
-      } else {
-        // Under 6 members the server replicates fully, so the sender still has
-        // the bytes; above that they come from the vault.
-        final memberCount = ref
-                .read(serverMembersProvider(widget.serverId))
-                .valueOrNull
-                ?.length ??
-            0;
-        if (memberCount >= 6) {
-          _vaultDownloadAndSave(attachment);
-        } else {
-          _requestFileFromPeer(attachment, msg.senderId);
-        }
-      }
-    };
+    return () => saveOrDownloadAttachment(this.context, ref, attachment,
+        fromVault: true);
   }
 
   VoidCallback? _copyFor(BuildContext context, ChannelChatMessage msg) {
@@ -2621,7 +2391,11 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
   Widget _buildStagedFilePreview() {
     return StagedAttachmentStrip(
       items: _staged,
-      onRemove: (i) => setState(() => _staged = [..._staged]..removeAt(i)),
+      onRemove: (i) {
+        final gone = _staged[i];
+        setState(() => _staged = [..._staged]..removeAt(i));
+        unawaited(forgetPickedCopies([gone], kept: _staged));
+      },
       onReorder: (from, to) =>
           setState(() => _staged = reorderStaged(_staged, from, to)),
     );
@@ -2987,11 +2761,15 @@ class _VaultHealthIndicator extends ConsumerWidget {
 class _MentionCandidate {
   final String peerId;
   final String displayName;
+
+  /// What picking it writes: [displayName] may be our private nickname.
+  final String sentName;
   final String? subtitle;
 
   const _MentionCandidate({
     required this.peerId,
     required this.displayName,
+    required this.sentName,
     this.subtitle,
   });
 }

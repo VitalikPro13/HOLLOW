@@ -316,8 +316,8 @@ fn a_friend_node_name_must_resolve_only_to_public_addresses() {
     let public: IpAddr = "93.184.216.34".parse().unwrap();
     for private in ["127.0.0.1", "10.0.0.7", "100.64.1.1", "192.168.1.2", "169.254.169.254", "::1", "fd00::1", "::ffff:10.0.0.1"] {
         let ip: IpAddr = private.parse().unwrap();
-        assert_eq!(judge_addrs(vec![public, ip], true), Err(HbpError::Refused("address")), "{private} mixed in");
-        assert_eq!(judge_addrs(vec![ip], true), Err(HbpError::Refused("address")), "{private}");
+        assert_eq!(judge_addrs(vec![public, ip], true), Err(HbpError::Refused(HOME)), "{private} mixed in");
+        assert_eq!(judge_addrs(vec![ip], true), Err(HbpError::Refused(HOME)), "{private}");
         assert_eq!(judge_addrs(vec![ip], false), Ok(vec![ip]), "{private} for our own node");
     }
     assert_eq!(judge_addrs(vec![public], true), Ok(vec![public]));
@@ -327,7 +327,7 @@ fn a_friend_node_name_must_resolve_only_to_public_addresses() {
     // Every answer is judged before the cap: a private one past it still refuses the name.
     let mut sixteen: Vec<IpAddr> = (1..=MAX_ADDRS as u8).map(|n| IpAddr::from([93, 184, 216, n])).collect();
     sixteen.push("10.0.0.7".parse().unwrap());
-    assert_eq!(judge_addrs(sixteen.clone(), true), Err(HbpError::Refused("address")), "a private 17th answer");
+    assert_eq!(judge_addrs(sixteen.clone(), true), Err(HbpError::Refused(HOME)), "a private 17th answer");
     assert_eq!(judge_addrs(sixteen, false).unwrap().len(), MAX_ADDRS, "our own node keeps the first 16");
     // A repeated answer anywhere is kept once.
     let repeated = vec![public, "93.184.216.35".parse().unwrap(), public];

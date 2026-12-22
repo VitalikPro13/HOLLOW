@@ -62,7 +62,7 @@ void main() {
       () async {
     for (var i = 0; i < 12; i++) {
       final who = i.isEven ? a : b;
-      await who.updateNoiseSuppressAi(i % 4 < 2);
+      await who.updateNoiseSuppression(i % 4 >= 2);
       await pump(wire, members);
       expectBothHear('after re-capture $i');
     }
@@ -75,12 +75,12 @@ void main() {
   test('both ends re-capturing within one round trip keep both voices',
       () async {
     // a moves to a section b answered recvonly: on b, its mirror never sent.
-    await a.updateNoiseSuppressAi(false);
+    await a.updateNoiseSuppression(false);
     await pump(wire, members);
     // b re-captures (its addTrack reuses that mirror) and a re-captures before
     // b's offer lands, so a judges its retired section still send-only.
-    await b.updateNoiseSuppressAi(false);
-    await a.updateNoiseSuppressAi(true);
+    await b.updateNoiseSuppression(false);
+    await a.updateNoiseSuppression(true);
     await pump(wire, members);
     expectBothHear('after crossing re-captures');
     expect(legOf('a').live.length, lessThanOrEqualTo(4));
@@ -89,12 +89,12 @@ void main() {
 
   test('a peer that never heals itself (0.14.x) gets a rebuilt leg', () async {
     VoiceChannelService.peerVoiceHealWait = const Duration(milliseconds: 80);
-    await a.updateNoiseSuppressAi(false);
+    await a.updateNoiseSuppression(false);
     await pump(wire, members);
     // b's offer reusing the mirror crosses a's stop; b's own heal is held
     // back to play a client without one.
-    await b.updateNoiseSuppressAi(false);
-    await a.updateNoiseSuppressAi(true);
+    await b.updateNoiseSuppression(false);
+    await a.updateNoiseSuppression(true);
     var bOffers = 0;
     await pump(wire, members,
         drop: (m) => m.from == 'b' && m.type == 'reneg_offer' && ++bOffers > 1);

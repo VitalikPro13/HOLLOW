@@ -52,14 +52,15 @@ void main() {
   late WidgetRef hostRef;
   late List<bool> saved;
 
-  Future<Future<bool>> ask(WidgetTester tester, {required bool askFirst}) async {
+  Future<Future<bool>> ask(WidgetTester tester,
+      {required bool askFirst, VoiceChannelState room = busyRoom}) async {
     saved = [];
     tester.view.physicalSize = const Size(1200, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(ProviderScope(
       overrides: hollowTestOverrides(extra: [
-        voiceChannelProvider.overrideWith(() => _Voice(busyRoom)),
+        voiceChannelProvider.overrideWith(() => _Voice(room)),
         localDevicePeerIdProvider.overrideWith((ref) async => self),
         askBeforeVoiceSwitchProvider.overrideWith(() => _Ask(askFirst, saved)),
       ]),
@@ -114,6 +115,49 @@ void main() {
     await tester.pumpAndSettle();
     expect(await answer, isFalse);
     expect(saved, isEmpty);
+  });
+
+  testWidgets('from a voice room we are alone in, another one switches '
+      'straight away', (tester) async {
+    final answer = await ask(tester,
+        askFirst: true,
+        room: const VoiceChannelState(
+          participants: {
+            's1': {
+              'lobby': {self},
+            },
+          },
+          currentServerId: 's1',
+          currentChannelId: 'lobby',
+          currentChannelName: 'lobby',
+        ));
+    expect(find.byType(HollowDialog), findsNothing);
+    expect(await answer, isTrue);
+  });
+
+  // #192, the other way: a meeting call we sit in alone is still left.
+  testWidgets('from a meeting call we are alone in, a voice room asks first',
+      (tester) async {
+    final answer = await ask(tester,
+        askFirst: true,
+        room: const VoiceChannelState(
+          participants: {
+            'conf:5e78ccb07e4a5a19c856a513fd358674615650e8': {
+              'main': {self},
+            },
+          },
+          currentServerId: 'conf:5e78ccb07e4a5a19c856a513fd358674615650e8',
+          currentChannelId: 'main',
+          currentChannelName: 'main',
+        ));
+    expect(find.text('Step out of the meeting?'), findsOneWidget);
+    expect(
+        find.text("You'll step out of the meeting and join #stage. "
+            'You can rejoin it later.'),
+        findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(await answer, isFalse, reason: 'Cancel keeps the meeting call');
   });
 
   testWidgets('with the question off, a busy room switches straight away',

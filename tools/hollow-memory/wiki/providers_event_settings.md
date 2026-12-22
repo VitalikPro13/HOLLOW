@@ -105,16 +105,16 @@ The entire body is wrapped in `try-catch` to prevent unhandled exceptions from k
 
 #### Channel Message Events
 
-**`NetworkEvent_ChannelMessageReceived`** (serverId, channelId, fromPeer, text, timestamp, messageId, replyToMid, linkPreview, signature, publicKey, albumId, replyToOwn, duplicate, isOwn)
+**`NetworkEvent_ChannelMessageReceived`** (serverId, channelId, fromPeer, text, timestamp, messageId, replyToMid, linkPreview, signature, publicKey, albumId, mentionsMe, duplicate, isOwn)
 - `channelChatProvider.notifier.receiveMessage(...)` with all fields.
 - `typingProvider.notifier.clearTyping('$serverId:$channelId', fromPeer)`
-- Unread tracking: Checks `windowVisibleProvider`, `selectedServerProvider`, `selectedChannelProvider`, and `chatAtBottomProvider`. Gets effective channel notification level. If level is `mentions`, checks if message actually mentions local user via `@everyone`, `@displayName`, `@nickname`, or is a reply. If not muted and not mention-filtered, calls `unreadProvider.notifier.onChannelMessage(serverId, channelId, messageId, isViewingChannel, isMention: isMentioned)`. Always adds channel to `_recentLiveChannels` dedup set (even if mention-filtered) so notification hints are properly deduped. A post whose hint already counted it (`_processedChannelMessageIds`) never counts again; it still NOTIFIES when it lands within `hintLiveWindow` (15 s) of the hint, because live the hint usually wins the race (it skips the store) and the hint never notifies; a post repaired later stays silent (0.14.1, `test/channel_notify_default_test.dart`). Trade-off, accepted: a mention whose post lands MORE than 15 s after its hint (a slow decrypt, an MLS catch-up, a gap repair) is counted by the hint but never notifies and shows no Home preview, since the hint carries no text; widening the window would let a ring replay or a repair toast old posts. A live post inside the window records its Home mention preview (`mentionPreviewProvider`) even when the hint counted it.
+- Unread tracking: Checks `windowVisibleProvider`, `selectedServerProvider`, `selectedChannelProvider`, and `chatAtBottomProvider`. Gets effective channel notification level. If level is `mentions`, keeps only a post with `mentionsMe`, the verdict Rust reads off the post by the rule push uses (`node/mentions.rs`, wiki `push_notifications`); Dart never re-reads the text. If not muted and not mention-filtered, calls `unreadProvider.notifier.onChannelMessage(serverId, channelId, messageId, isViewingChannel, isMention: mentionsMe)`. Always adds channel to `_recentLiveChannels` dedup set (even if mention-filtered) so notification hints are properly deduped. A post whose hint already counted it (`_processedChannelMessageIds`) never counts again; it still NOTIFIES when it lands within `hintLiveWindow` (15 s) of the hint, because live the hint usually wins the race (it skips the store) and the hint never notifies; a post repaired later stays silent (0.14.1, `test/channel_notify_default_test.dart`). Trade-off, accepted: a mention whose post lands MORE than 15 s after its hint (a slow decrypt, an MLS catch-up, a gap repair) is counted by the hint but never notifies and shows no Home preview, since the hint carries no text; widening the window would let a ring replay or a repair toast old posts. A live post inside the window records its Home mention preview (`mentionPreviewProvider`) even when the hint counted it.
 - System notification: If not viewing and not filtered, calls `_notifyChannelWithName(serverId, channelId, fromPeer, text, replyToMid)` through the same `AlbumNotificationGate` (one notification per album).
 
-**`NetworkEvent_ChannelNotificationHint`** (serverId, channelId, fromPeer, hasEveryone, mentionedNames, isReply)
+**`NetworkEvent_ChannelNotificationHint`** (serverId, channelId, fromPeer, messageId, mentionsMe)
 - Lightweight hint broadcast by the message sender (MLS to the room, an Olm copy to leafless devices). Since 0.14.1 rooms are never topic-filtered, so both arrive live; the hint often wins (it skips the store), and the two are deduped by message id; the hint still counts unread for a device whose copy of the message has not arrived (no leaf yet, a failed decrypt).
 - Skips if: own hint, blocked sender, viewing channel, the message id already counted by `ChannelMessageReceived` (`_processedChannelMessageIds`), or muted.
-- For "mentions" mode: checks `hasEveryone`, `mentionedNames.contains(localName/localNick)`, `isReply`. Skips non-mentions.
+- For "mentions" mode: skips a hint without `mentionsMe` (Rust judges the sender's list of names in `deliver_channel_hint`).
 - Increments unread via `onChannelMessage()` with synthetic message ID (`hint-{timestamp}`).
 
 **`NetworkEvent_ChannelMessageSent`** (serverId, channelId, messageId, timestamp, signature, publicKey)
@@ -442,12 +442,42 @@ The event provider triggers cascading invalidations for several key providers:
 
 ---
 
-## Theme Provider
+## Themes: the one in use, Dark and Light, custom ones (#156)
 
-File: `lib/src/core/providers/theme_provider.dart`
-Provider: `themeModeProvider` -- `StateProvider<ThemeMode>`, default `ThemeMode.dark`
+- `themeInUseProvider` (`custom_themes_provider.dart`) -> `ThemeInUse` (key, `dark`, `data`, `hollow`,
+  `isFixed`) is THE theme on screen; `app.dart` draws `data`. Anything outside a widget that wants the
+  app's accent or brightness reads it, `accentHueInUseProvider` (null for a grey accent) or
+  `mediaThemeProvider` (Dark's surfaces with the accent in use, a custom theme's lifted to 3:1 on them:
+  the crop screen, the stream overlay).
+  Never `themeModeProvider` or `accentHueProvider`: those two describe Dark and Light only.
+- `themeModeProvider` (`theme_provider.dart`, setting `theme_mode`) is Dark or Light. Under a custom
+  theme it holds the side that theme is on, saved with it, so an older build opening the same data and
+  this one once the theme is gone both land on a sane theme.
+- `customThemesProvider` holds the person's own themes (`custom_themes`, a JSON list of
+  `{id, name, c: RRGGBB-RRGGBB-RRGGBB-RRGGBB}`) and the key in use (`active_theme`: '' = Dark or Light,
+  `b:<key>` a built-in, `u:<id>` their own). Local to the device, at most `kMaxSavedThemes` (24). A
+  damaged entry is skipped alone, and one this build cannot read (a newer Hollow's) is written back
+  untouched; a list that could not be read is never written over; a failed save puts the old theme back
+  on screen and in the store and throws (the tiles toast it). Writes go list, key, mode: a save cut
+  short by a crash then never opens on the other of Dark and Light. All three load in `HollowShell._bootstrap`.
+- `AccentHueNotifier.show` moves the hue on screen while the bar is dragged; only `setHue` (the drag's
+  end) writes.
 
-Simple state provider. Controls whether the app uses dark or light mode. No persistence yet (TODO comment: persist in Phase 3 via SQLCipher). The actual theme data comes from `HollowTheme.dark()` / `HollowTheme.light()` plus hue variants.
+### From four picks to a theme (`lib/src/theme/custom_theme.dart`)
+
+`deriveTheme(ThemePicks)` is the ONLY way colours become a custom theme: background, panels, text,
+accent in; a full `HollowTheme` plus notes ("Darkened so text stays readable") out. It moves lightness
+in OKLab (`oklab.dart`) and keeps hue. A background under luminance 0.22 makes a dark theme; all five
+surfaces then sit on one side of mid grey, body text clears 7:1, the other text tiers, `accentText`
+(on accent-muted fills too), error, success and warning 4.5:1, ink on the accent and its hover 4.5:1,
+the focus ring and series colours 3:1. `test/custom_theme_test.dart` holds this over thousands of
+seeded picks and pins the eight built-ins to the approved mock-up; `test/theme_pin_test.dart` pins
+every colour of Dark and Light to the bit (`HOLLOW_THEME_PIN=write` rewrites it on purpose). Traps the
+tests found: stepping an already rounded colour by 0.01 never leaves black, and
+`Contrast.ensureContrast` picked white for a grey between 0.18 and 0.5, where only black reads.
+
+A theme shared as text (`lib/src/core/theme_code.dart`) is one line, `Name HT1-RRGGBB-RRGGBB-RRGGBB-RRGGBB`.
+It comes from another person: wiki `security_write_gates` "Text a person pastes".
 
 ---
 
@@ -562,24 +592,8 @@ Provider: `audioQualityProvider` -- `AsyncNotifierProvider<AudioQualityNotifier,
 
 Controls Opus bitrate and stereo settings via SDP munging in voice calls.
 
-### Microphone Gain
-Provider: `micGainProvider` -- `AsyncNotifierProvider<MicGainNotifier, double>`
-- Key: `'mic_gain_v2'` (fresh key 2026-07-02 — the old `'mic_gain'` predates the trim-semantics rescale and pinned users at its old floor)
-- Default: `1.0` = displays "50%". Range 0.68–4.0 (`kMicGainMin`/`kMicGainMax`), display % = `gain / kMicGainDisplayUnit(2.0) * 100` → 34%–200%.
-- Semantics: with Voice Enhancement ON this is the chain's input TRIM (2.0 = unity); with it OFF, the legacy flat makeup gain. IGNORED (slider shows "Auto") while Dynamic mode is on.
-- `setGain(double gain)` -- Persists with 2 decimal places. Applied natively via `Helper.setCaptureGain` (post-APM capture processor), live mid-call.
-
-### Voice Enhancement (3 providers, 2026-07-02)
-**voiceEnhanceProvider** -- `AsyncNotifierProvider<VoiceEnhanceNotifier, bool>`
-- Key: `'voice_enhance'`, default `true`. The native EQ+compressor+limiter capture chain (Audition curve: HP 100 Hz 24 dB/oct, shelf 110/+6, peaks 291/−3, 3k/+2, 7k/+3.5, 12k/+1.5 → comp −18 dBFS 3:1 10/100 ms → −1 dBFS limiter). OFF = legacy flat gain + −3 dBFS limiter. Live mid-call A/B.
-
-**voiceEnhanceStrengthProvider** -- `AsyncNotifierProvider<VoiceEnhanceStrengthNotifier, double>`
-- Key: `'voice_enhance_strength'`, percent 0–150, default `30`. Maps to the chain's compressor makeup gain via `enhanceStrengthToMakeupDb` (100% = +12 dB, 30% = +3.6 dB). Locked ("Auto") while Dynamic mode is on.
-
-**voiceEnhanceDynamicProvider** -- `AsyncNotifierProvider<VoiceEnhanceDynamicNotifier, bool>`
-- Key: `'voice_enhance_dynamic'`, default `true`. The auto-level servo: a slow speech-gated RMS meter in the native processor servos the input trim so ANY mic converges to the calibrated golden level (speech ≈ −28 dBFS RMS at the compressor input, makeup fixed at +3.6 dB). Locks the gain + strength sliders while active.
-
-All three are seeded into `VoiceService`/`VoiceChannelService` at service creation and `ref.listen`ed for live mid-call updates (`updateVoiceEnhance` / `updateVoiceEnhanceStrength` / `updateVoiceEnhanceDynamic` → one method channel `setVoiceEnhance{enabled, makeupDb, dynamic}`; the Dart param is `dynamicMode` because `dynamic` shadows the built-in type).
+### Voice chain settings (chain v2, Dec 2026)
+Provider: `voiceChainSettingsProvider` -- `AsyncNotifier<VoiceChainSettings>` (model `lib/src/core/voice/voice_chain_settings.dart`), stored as ONE versioned JSON under `app_settings` key `voice_chain`, per device. It replaced `micGainProvider` and the three voice enhancement providers (and `setCaptureGain` / `setVoiceEnhance`); the old keys are migrated once and never written again. Manual gain is `gain_db` (sent as 0 while the automatic leveler is on). Both call services are seeded from it at creation and `ref.listen` it: every change goes to the native chain live as `setVoiceChain {json}`, and only a noise suppression flip re-captures the mic. Details and presets: `providers_voice_files.md` "Voice chain settings"; the native side: "Voice chain glue" there.
 
 ### Ringtone Settings (5 providers)
 
@@ -661,7 +675,7 @@ Provider: `notificationSettingsProvider` -- `NotifierProvider<NotificationSettin
 
 ### NotificationLevel Enum
 - `all` -- Notify on all messages.
-- `mentions` -- Only notify on @you/@everyone mentions and replies to YOUR OWN messages (`reply_to_own`, Rust-computed at ingest — never gate on `replyToMid`, a non-nullable `''`-when-absent String whose `!= null` check was the #42 tautology; see `feedback_mentions_only_reply_to_own`).
+- `mentions` -- Only notify on @you/@everyone mentions and replies to YOUR OWN messages (`mentionsMe`, Rust-computed at ingest; never gate on `replyToMid`, a non-nullable `''`-when-absent String whose `!= null` check was the #42 tautology; see `feedback_mentions_only_reply_to_own`).
 - `nothing` -- Muted.
 
 ### ChannelNotificationLevel Enum

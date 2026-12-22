@@ -11,7 +11,7 @@ import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 int _probeMounts = 0;
 
 class _Probe extends StatefulWidget {
-  const _Probe({super.key, required this.id});
+  const _Probe({required this.id});
   final String id;
   @override
   State<_Probe> createState() => _ProbeState();

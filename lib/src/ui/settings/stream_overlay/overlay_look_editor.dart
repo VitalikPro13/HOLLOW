@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/overlay_look.dart';
-import 'package:hollow/src/core/providers/accent_color_provider.dart';
+import 'package:hollow/src/core/providers/custom_themes_provider.dart';
 import 'package:hollow/src/core/providers/avatar_provider.dart';
 import 'package:hollow/src/core/providers/overlay_settings_provider.dart';
 import 'package:hollow/src/core/providers/profile_anim_provider.dart';
@@ -32,6 +32,7 @@ import 'package:hollow/src/ui/settings/stream_overlay/overlay_preview_engine.dar
 import 'package:hollow/src/ui/settings/stream_overlay/overlay_stage.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:hollow/src/core/services/picked_copies.dart';
 
 /// An overlay image's bytes by hash, for thumbnails and the preview.
 final overlayImageBytesProvider = FutureProvider.autoDispose
@@ -54,7 +55,7 @@ Future<OverlayLook> reprocessSwept(OverlayLook look, OverlayLookDraft draft,
 
 /// Asks for an image file; swappable in tests. Null when the person cancels.
 Future<String?> Function() overlayPickImagePath = () async {
-  final result = await FilePicker.platform.pickFiles(type: FileType.image);
+  final result = await PickedCopies.pickFiles(type: FileType.image);
   return result?.files.firstOrNull?.path;
 };
 
@@ -219,7 +220,7 @@ class _OverlayLookEditorState extends ConsumerState<OverlayLookEditor> {
     final name = displayNameForPeer(profile, widget.master);
     // The colour OBS gets: the publisher reads the DARK theme at our accent,
     // whatever theme this window shows.
-    final obsTheme = HollowTheme.darkWithHue(ref.watch(accentHueProvider));
+    final obsTheme = ref.watch(mediaThemeProvider);
     final field = ref.watch(shownNameColorProvider(widget.master));
     final colour = _local
         ? namePaintFor(widget.master, obsTheme, field: field).color

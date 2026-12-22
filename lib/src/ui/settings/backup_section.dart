@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/hollow_data_dir.dart';
@@ -13,6 +12,8 @@ import 'package:hollow/src/ui/components/hollow_text_field.dart';
 import 'package:hollow/src/ui/components/hollow_toast.dart';
 import 'package:hollow/src/ui/settings/settings_kit.dart';
 import 'package:hollow/src/ui/settings/settings_shared.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/services/attachment_export.dart';
 
 /// Kept for the legacy settings dialog, which still names it.
 typedef BackupCategoryView = BackupFileRow;
@@ -43,14 +44,13 @@ class _BackupFileRowState extends State<BackupFileRow> {
       builder: (ctx) => const _ExportBackupDialog(),
     );
     if (options == null || !mounted) return;
-    if (Platform.isAndroid || Platform.isIOS) return _exportOnPhone(options);
+    final container = ProviderScope.containerOf(context, listen: false);
+    if (Platform.isAndroid || Platform.isIOS) {
+      return _exportOnPhone(container, options);
+    }
 
-    final result = await FilePicker.platform.saveFile(
-      dialogTitle: 'Export backup',
-      fileName: 'hollow-backup.hollow',
-      type: FileType.custom,
-      allowedExtensions: ['hollow'],
-    );
+    final result = await pickSavePathFor(container, 'hollow-backup.hollow',
+        dialogTitle: 'Export backup', allowedExtensions: ['hollow']);
     if (result == null || !mounted) return;
 
     setState(() => _exporting = true);
@@ -77,28 +77,26 @@ class _BackupFileRowState extends State<BackupFileRow> {
     }
   }
 
-  /// Rust writes to a path it owns and a phone's save sheet takes bytes, so the
-  /// backup is staged in the data root and handed over from there.
-  Future<void> _exportOnPhone(_BackupOptions options) async {
+  /// Rust writes to a path it owns, so the backup is staged in the data root
+  /// and handed to the phone's save sheet from there, a piece at a time.
+  /// Nothing is written or opened while the app lock covers the app.
+  Future<void> _exportOnPhone(
+      ProviderContainer container, _BackupOptions options) async {
+    if (await coveredByLock(container) || !mounted) return;
     setState(() => _exporting = true);
     final tmpPath = '$hollowDataDir/hollow-backup-export.hollow';
     try {
-      await storage_api.exportBackup(
+      final written = await storage_api.exportBackup(
         outputPath: tmpPath,
         includeVault: options.includeVault,
         includeFiles: options.includeFiles,
         passphrase: options.passphrase,
       );
-      // Read back through AtRest whether or not the writer encrypted it.
-      final bytes = await AtRest.read(tmpPath);
-      final savePath = await FilePicker.platform.saveFile(
-        dialogTitle: 'Save backup',
-        fileName: 'hollow-backup.hollow',
-        bytes: bytes,
-      );
+      final savePath =
+          await saveFileFromPhone(container, 'hollow-backup.hollow', tmpPath);
       await _removeStaged(tmpPath);
       if (!mounted || savePath == null) return;
-      final mb = (bytes.length / (1024 * 1024)).toStringAsFixed(1);
+      final mb = (written.toDouble() / (1024 * 1024)).toStringAsFixed(1);
       HollowToast.show(context, 'Backup exported ($mb MB)',
           type: HollowToastType.success);
     } catch (e) {

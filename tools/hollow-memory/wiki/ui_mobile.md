@@ -185,7 +185,7 @@ Scaffold
 │           └── MobileKeyboardSpacer (the keyboard's inset, else the home indicator strip, painted `surface` so the composer bar runs to the screen's bottom edge)
 ```
 
-**Keyboard:** a tap anywhere on the message area unfocuses the composer, the inline edit field and the search field (`_dismissKeyboard`); rows that take taps win first. The area is `SizedBox.expand` so an empty or loading conversation counts too (the history skeleton is zero-width for its first second).
+**Keyboard** (one app-wide rule, `phone_keyboard.dart`, Dec 18; the rule itself is in `rules_mobile_push` "Phone keyboard"): a tap anywhere on the message area unfocuses the composer, the inline edit field and the search field (`_dismissKeyboard`); a control in a row that takes the tap does its own job instead (a reaction, a link), and one that opens something takes the keyboard through the route rule. The area is `SizedBox.expand` so an empty or loading conversation counts too (the history skeleton is zero-width for its first second). A finger dragging the list back through older messages puts the keyboard away (`_dismissOnDragToOlder`, the iOS onDrag; a chat too short to scroll takes no drag, so the message area's own `onVerticalDragUpdate` does the same, and it never wins against a list that scrolls); toward the newest it stays (heading back to type, and at the bottom that drag is only the overscroll). Sending keeps it up. The three fields are `OnTopFocusNode`s: a late refocus (the attach picker answering after a sheet opened, the edit field's post-frame focus) is refused while anything covers the chat. Tests `test/widget/mobile_keyboard_test.dart`.
 
 **Read while away:** `_markSeen` does nothing while `appLifecycleProvider.isBackground`; `_onLifecycleChanged` marks seen on the return when at the bottom and not frozen. Same as desktop's unfocused window: arrivals in the background stay unread until the person is back.
 
@@ -207,10 +207,9 @@ Wraps each message bubble. Provides:
 - Triggers `showMobileMessageActions()` on long-press complete
 
 ### File Actions
-- `_saveFile(FileAttachment)` — reads bytes, passes to `FilePicker.platform.saveFile(bytes:)`. Android requires `bytes:` param (crashes without it). Converts WebP→PNG if needed via `network_api.convertImageFormat()`.
-- `_requestFileFromPeer(FileAttachment, senderId)` — requests file via P2P when not on disk.
+- `_saveFile(FileAttachment)` (the media viewer's Save as) is the shared `saveAttachment`; the message sheet's file row is `saveOrDownloadAttachment` (wiki `ui_chat_channel`, File Download Logic). On a phone both end in `saveFromPhone`, our own `hollow/save_sheet` channel: a stored WebP is read whole (PNG for a still), everything else goes a piece at a time. On an iPhone a picture (only as our own PNG/JPEG/GIF re-encode, "Preparing the picture..." past 1 s), and a video iOS says Photos can play, goes to Photos (add-only access, toast "Saved to Photos"); anything else, a picture that will not convert, and everything while Photos access is off (a toast says where to turn it on) or restricted, goes to the Files sheet (wiki `rules_files_assets`). Picked files: the picker's plain copies are deleted once sent, unstaged, refused or left, and every launch sweeps what is left (`PickedCopies`, R-AR-18).
 - `_handleSend()` — slow-mode + media-only gates (`_blockedBySlowMode`/`_passesMediaOnlyGate`), clears composer state (`_clearComposerState`), then `_sendFiles(staged, caption: text, ...)` if files are staged (shared `sendStagedAttachments`: every optimistic insert first, then sequential `fileTransferProvider.sendFile(album:)`, caption on item 0) else the text `sendMessage`. An album row's action sheet drops the single-file actions and its delete asks `confirmDeleteAlbum` then deletes every item (`_deleteActionFor`).
-- `_pickFile({bool imagesOnly = false})` — `FilePicker.platform.pickFiles(allowMultiple: true)` (media-only channels restrict extensions), STAGES the files above the input bar through `admitStagedAttachments` + `appendStaged` (media-only filter, 10-item cap, one large-file Share question for the batch; caption-friendly, desktop parity). One [+] attach button opens `_showAttachSheet` (Photo / File rows).
+- `_pickFile({bool photosAndVideos = false})` — `PickedCopies.pickFiles(allowMultiple: true)` (never the plugin directly: on iOS it moves each Files pick into a folder of its own) filtered by `phonePickFilter` (`staged_attachments.dart`): "Photo or video" = iOS's photo library picker with pictures AND videos (`FileType.media`, current representation, no transcode; `FileType.image` hid every video until Dec 18), Android the SYSTEM PHOTO PICKER through our own `hollow/media_pick` channel (`MediaPick.kt`, its own `MediaStore.ACTION_PICK_IMAGES` intent with no type so videos show, documents browser filtered to image/* video/* where there is no system picker; copies streamed into `<cache>/file_picker/<ms>/` counting bytes, so a pick past the send limit is cut, deleted and refused by size whatever the provider's SIZE said; it asks for at most the album's room (10 minus what is staged; a full album toasts without opening), a copy that fails comes back `failed` and the composer toasts `pickFailedNotice`; `busy` (a picker already open) is ignored, `no_picker` falls back to the plugin; the plugin offered only the documents browser, whose MIME list falls back to every file when one extension has no type, or pictures alone); File = anything, or a media-only channel's formats; STAGES the files above the input bar through `admitStagedAttachments` + `appendStaged` (media-only filter, 10-item cap, one large-file Share question for the batch; caption-friendly, desktop parity). One [+] attach button opens `_showAttachSheet` (Photo / File rows).
 
 ### Pin Messages (Channel Only)
 - `pinnedProvider` loaded after channel history loads in `initState` `.then()` callback
@@ -236,7 +235,9 @@ The smiley inside the composer (`_openExpressions`) opens the shared `Expression
 
 - Like the desktop popover: an emoji goes into the text, closes the sheet and raises the keyboard; a GIF or sticker sends (issue #36) and closes; sharing a pack closes first. Closed with no pick, the keyboard returns only if it was up before.
 - The sheet pads by the keyboard inset, so the panel's own search keeps its results above the keyboard.
-- The route's `Scaffold` keeps `resizeToAvoidBottomInset: false` + `SafeArea(bottom: false)`; `MobileKeyboardSpacer` makes room for the keyboard.
+- The route's `Scaffold` keeps `resizeToAvoidBottomInset: false`, and `_UnderStatusBar` is its `SafeArea(bottom: false)`
+  with the status-bar strip painted in the header's `surface` (#156: in the canvas's colour it was a band above the
+  header in any theme whose panels differ). Over a wallpaper the strip stays clear. The page and its swipe preview share it; `MobileKeyboardSpacer` makes room for the keyboard.
 - Tests: `test/widget/mobile_chat_route_touch_test.dart` (tall sheet, keyboard away, DM search, bottom strip colour), `test/widget/mobile_keyboard_panel_test.dart` (the spacer).
 
 ---
@@ -259,7 +260,7 @@ Since the Settings rebuild (2026-09-24) the tab is a ROOT LIST whose rows push t
 - Device Protection: enable/disable OS keychain (Windows/macOS only)
 - Recovery Phrase button (loads from identity or storage API)
 - **Check a message proof**: the shared `VerifyProofSection` (Security, Advanced) on both platforms.
-- **Backup file** (`BackupFileRow`, `settings/backup_section.dart`): "Export a backup" dialog with its options inside ("Include downloaded files", "Include files you keep for your servers"). Rust `exportBackup` writes to a path it owns, so a phone exports to a temp file under `hollowDataDir`, reads the bytes, hands them to `FilePicker.saveFile(bytes:)` (required on Android/iOS), then deletes the temp file. IMPORT is NOT here: it lives in the first-launch welcome dialog (`welcome_dialog.dart`), since `importBackup` overwrites the data dir and must run before the node starts; that picker uses `FileType.any` on mobile (`.hollow` isn't a recognized iOS/Android UTI, so `FileType.custom` hides it).
+- **Backup file** (`BackupFileRow`, `settings/backup_section.dart`): "Export a backup" dialog with its options inside ("Include downloaded files", "Include files you keep for your servers"). Rust `exportBackup` writes to a path it owns, so a phone exports to a temp file under `hollowDataDir`, reads the bytes, hands them to `FilePicker.saveFile(bytes:)` (required on Android/iOS), then deletes the temp file. IMPORT is NOT here: it lives in the first-launch welcome dialog (`welcome_dialog.dart`), since `importBackup` overwrites the data dir and must run before the node starts; that picker is `PickedCopies.pickImport(ImportKind.backup)` like every Hollow import (`rules_files_assets`, "Import pickers").
 - Unlock-at-launch flow lives in `hollow_shell.dart _showPasswordUnlockDialog`: biometric prompt FIRST, then `UnlockDialog` (`shell/identity_unlock_dialogs.dart`: PIN or password, a biometric retry, "Forgot PIN?" / "Forgot password?"; a wrong secret reopens it with the error ON THE FIELD, never a toast, since the lock cover silences toasts) and `RecoveryPhraseDialog` (24 words checked by count, recovery runs inside the dialog, the phrase kept on failure).
 - **Unlocking… spinner** (`_UnlockingOverlay`, flag-driven `Stack` over the shell — NOT a dialog, so nothing races it dismissed): the post-unlock Argon2id derivation (~1.5-3s) + the local DB load can't begin until unlock finishes (the SQLCipher passphrase is derived from the just-unlocked identity — local-first render can't help). `_unlocking` is set the instant a secret is in hand (both `tryBiometric` and the password-entry path) and cleared after `profileProvider`/`friendsProvider` load in `_bootstrap` (conversation list renderable). Only shows when an App Lock is active; wrong-secret + identity-error paths clear it. See `feedback_app_lock_unlock_ux` memory.
 
@@ -488,7 +489,7 @@ Renders `ArchiveDmMessageList` / `ArchiveChannelMessageList` from `lib/src/ui/ar
 `showDatePicker()` → `archiveJumpToDateProvider` → the shared core's `ref.listen` (in build) does the binary-search scroll.
 
 ### File Save
-Same pattern as `mobile_chat_route.dart:_saveFile()` — WebP→PNG conversion, `FilePicker.platform.saveFile(bytes:)`.
+The shared `saveAttachment()` (an imported archive passes its `serverId`).
 
 ### Provider Cleanup
 Resets `archiveFilterSenderProvider`, search/jump providers in `dispose()` via `addPostFrameCallback`.
@@ -545,7 +546,7 @@ None of its own: the rows render in place and the sheet's own slide (`showHollow
 - **Emote tokens:** message lines render via `Text.rich` + `emotePreviewSpans` inside an `EmoteScope(serverId, peerHint)` (see wiki `emotes` > Notification Previews) — never raw text.
 
 ### Mobile @mention autocomplete (channels)
-`mobile_chat_route.dart`: `_updateMentionAutocomplete` (from `_onTextChanged`, channels only) scans back from the cursor for an `@` at word-start, builds candidates from `serverMembersProvider` + `@everyone` (`serverDisplayNameFor`/`serverNicknamesProvider`), and renders `_buildMentionPanel` ABOVE the input bar (a Column child after `_TypingBar`, NOT an OverlayEntry). `_acceptMention` replaces `@query` with `@DisplayName `. Cleared on send. Class `_MobileMentionCandidate`.
+`mobile_chat_route.dart`: `_updateMentionAutocomplete` (from `_onTextChanged`, channels only) scans back from the cursor for an `@` at word-start, builds candidates from `serverMembersProvider` + `@everyone` (`serverDisplayNameFor`/`serverNicknamesProvider`), and renders `_buildMentionPanel` ABOVE the input bar (a Column child after `_TypingBar`, NOT an OverlayEntry). `_acceptMention` replaces `@query` with `@sentName ` (`publicNameForPeer`, never the local nickname the row may show). Cleared on send. Class `_MobileMentionCandidate`.
 
 ## DM Long-Press Context Menu
 

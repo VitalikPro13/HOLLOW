@@ -94,7 +94,7 @@ ios/Runner.xcworkspace/xcuserdata/
 
 # Rust
 rust/hollow_core/target/
-rust/hollow_dfn/target/
+rust/hollow_voice/target/
 rust/hollow_art/target/
 rust/hollow_manifest/target/
 rust/hollow_blobd/target/
@@ -177,6 +177,10 @@ packages/flutter_webrtc/third_party/**
 !packages/flutter_webrtc/third_party/libwebrtc/capture_probe/**
 !packages/flutter_webrtc/third_party/libwebrtc/vector_probe/
 !packages/flutter_webrtc/third_party/libwebrtc/vector_probe/**
+!packages/flutter_webrtc/third_party/libwebrtc/capture_channels_probe/
+!packages/flutter_webrtc/third_party/libwebrtc/capture_channels_probe/**
+!packages/flutter_webrtc/third_party/libwebrtc/pace_probe/
+!packages/flutter_webrtc/third_party/libwebrtc/pace_probe/**
 !packages/flutter_webrtc/third_party/libwebrtc/hollow-wayland-desktop-capture.patch
 !packages/flutter_webrtc/third_party/libwebrtc/include/
 !packages/flutter_webrtc/third_party/libwebrtc/include/**
@@ -215,4 +219,4 @@ reports/planned/business/
 # personal and some other stuff
 tmp*
 scripts/cloud*
-scripts/hol_sec.sh
+scripts/hol_sec*.sh

@@ -22,9 +22,12 @@ HOLLOW_DEV_TEAM = XMTJT2AV6F
 HOLLOW_DEV_CAPABILITIES = full
 HOLLOW_RUNNER_ENTITLEMENTS_full = Runner/Runner.entitlements
 HOLLOW_RUNNER_ENTITLEMENTS_personal = Runner/RunnerPersonalTeam.entitlements
-HOLLOW_NSE_ENTITLEMENTS_full = NotificationService/NotificationService.entitlements
+HOLLOW_NSE_ENTITLEMENTS_full = NotificationService/NotificationServiceDev.entitlements
 HOLLOW_NSE_ENTITLEMENTS_personal =
 HOLLOW_BROADCAST_ENTITLEMENTS_full = BroadcastExtension/BroadcastExtension.entitlements
 HOLLOW_BROADCAST_ENTITLEMENTS_personal =
+// Apple's notification filtering entitlement belongs to the production
+// extension id only: the dev extension must show every push.
+HOLLOW_NSE_FILTERING = NO
 
 #include? "LocalSigning.xcconfig"

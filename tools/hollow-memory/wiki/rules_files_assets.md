@@ -42,7 +42,7 @@ stay in CLAUDE.md. Wiki `rust_file_handler`, `emotes`, `hollowpack`.
 
 ## Storage nodes, client side (0.16, tracks S3, S4)
 
-Gates and tests: `security_write_gates.md` section 99 (the node itself: section 98; the HTTP client: section 100). Traps:
+Gates and tests: `security_write_gates.md` section 102 (the node itself: section 101; the HTTP client: section 103). Traps:
 - Anything naming a node endpoint (an offer, a NodeBook page, an own node setting) goes only to devices `Roster::authority()` counts (`node_offer::endpoint_audience`), never by the DM fan-out's or `devices_for`'s list alone: those hold devices that only waited seven days.
 - The node's clock comes only from a `/status` signed over OUR challenge (`storage_nodes::fresh_status`); `Hbp-Time` and pass times are node time, so a skewed phone still writes. Passes live in RAM, one per device and node, minted again under 7 days left.
 - Request bytes are signed in ONE place, `storage_nodes::signed_headers`, over `hbp_auth::req_bytes` (S2's file, copied unchanged; never edit it here).
@@ -58,7 +58,7 @@ Gates and tests: `security_write_gates.md` section 99 (the node itself: section 
 
 ## Storage node blobs (0.16, track S5)
 
-Gates and tests: `security_write_gates.md` section 101. Traps:
+Gates and tests: `security_write_gates.md` section 104. Traps:
 - A blob ref is a claim: it is used only through `blob_ref::bound_blob` (pin recomputed against the author's own v4 row at every read). Never read `files.blob_json` anywhere else and never add it to FILE_COLS or StoredFile (source guard).
 - A bad ref is STRIPPED (`blob_ref::lenient`, `ingest_*`), never a refusal of its header, card or item; any new carrier of a `blob` slot uses `deserialize_with = "blob_ref::lenient"`.
 - The supply rule and the serve rule are the same rule: a holder serves a ref only to devices that would accept it from that holder (`serve_for`); keep them in step.
@@ -66,11 +66,11 @@ Gates and tests: `security_write_gates.md` section 101. Traps:
 - v4 only behind `blob_send::sends_allowed(device)` (the relay's stated floor on THIS session); a seal and the file id come from ONE pass (`seal_for_send`).
 - A node-only card (`blob_ref::node_only`) takes bytes only from a node: every new peer-bytes path asks it. Node-only is a RECORDED mark (`files.node_only`, set where a ref landed the card), never "over the limit": a card over the limit that came without a ref stays pullable from its holder. Only an UNASKED header takes the node exemption; an asked holder's answer is held to the send limit (MR-1).
 - Our own post's placement job goes to the placer only after its DM row is written; the placer re-checks `bound_blob` first.
-- The relay floor (`blob_send::note_relay_floor`) is written only by the main node's session: the push fetch logs in as the same device.
+- The relay floor (`blob_send::note_relay_floor`) is written only by the main node's loop, from `WsEvent::RelayFloor` (the relay's `client_floor` at login and resume, e16-a9): the push fetch logs in as the same device. `SessionLost` and the loop's start clear it; never read a floor through `ws_client::relay_domain()` (a node-loop task-local the staging FFI cannot see).
 
 ## Storage node fills (0.16, track S6)
 
-Gates and tests: `security_write_gates.md` section 102. Traps:
+Gates and tests: `security_write_gates.md` section 105. Traps:
 - A fill reads its ref only through `bound_blob` (source guard `s6_only_bound_blob_feeds_a_fill`) and re-judges ref, node and block before every window and at completion.
 - A node can never strip a ref: only a Ref fault or bytes whose hash differs from the committed one do. A gate refusal of bytes that hash right is OUR slip (`Local`).
 - The partial's name is bound to (file id, blob key); never reopen a partial for another ref (GCM nonce reuse). The path route refuses only partials and transfer temps by their exact prefixes (`at_rest_server::in_flight_name`); a dot-named user file plays, so never refuse dot-files wholesale (HOL-SEC-254). Only the `~fill/` stream serves a partial.
@@ -83,10 +83,12 @@ Gates and tests: `security_write_gates.md` section 102. Traps:
 - Every hide reaches the partial through `drop_blobs_after_hide` -> `blob_fill::forget_partials` (no store access there: it runs inside the hide). The wipe calls `blob_fill::stop_for_wipe`, which only SIGNALS (flags, `STOPPED`, revoke): it never waits on a fill, a node read, a lease or a lock, and no book lock (`blob_fill::with`, the `blob_stream` book) is held across an await, a network call or disk I/O (`a_wipe_returns_at_once_while_a_fill_is_mid_chunk`).
 - Play hands the player the loopback URL only once the first and last chunks are here (`node_stream_url`, `READY_WAIT`); the loopback's waits (`FILL_HEAD_WAIT`, `FILL_CHUNK_WAIT`, 19 s, then a CUT, never a 503) come from the player measurements (Nov 23: AVPlayer, ExoPlayer, and fvp on macOS and Windows all hold 20 s and reconnect after a cut, mid-body and after a seek; only AVPlayer fails a 503 on its first request).
 - Under `cfg(test)` a device with no `blob_fill::set_client` gets no node leg, so harness nodes never reach a node.
+- A friend's node whose name resolves into a home network (S9 BUG B) is refused as `HbpError::Refused(hbp_client::HOME)`, never the generic "address", and reads `Outcome::HomeNetwork` -> `NodeLeg::Home { generation }` -> card state `node_home` ("...is on their home network, so you can't reach it from here", Try again). Nothing was dialled, so no breaker (`mark_down`) and no backoff retry: only a tap or a new offer (`note_node_changed` moves the generation) tries again; an ordinary card still goes to the peers. Read as Unreachable, it promised "will try again" forever and the owner kept reading "uses it".
+- A real download from a friend's node (completed, or refused for a home address) leaves a verdict (`blob_fill::tell_owner`), kept in RAM (`blob_place::keep_health`) and told to each of the owner's counted devices once it is on screen (`node_offer_wire::send_health`, a quiet direct that never parks or wakes a phone: when found, on arrival, on the five minute pass), only while we use that node at that very address, again on a change or after six hours per device. The note names the address by digest, so a moved node starts with no verdict, and carries its age, so an old one told late never replaces a newer find. Never a probe (R-SN-31). Because that stamp is spent once sent, the receiver must never drop a note that changes the answer: `node_offer::take_health` takes every change and paces only the `NodeLinkChanged` notices, the last of which always fires (`security_write_gates` §102 "Health bits"). A limiter on the notes themselves left "can't reach it" up for six hours after a download worked.
 
 ## Storage node placement (0.16, track S7)
 
-Gates and tests: `security_write_gates.md` section 104 (the streaming strip it calls: section 105). Traps:
+Gates and tests: `security_write_gates.md` section 107 (the streaming strip it calls: section 108). Traps:
 - ONE uploader: only `blob_place` uploads to or aborts on our node (`s7_only_the_placer_uploads_or_aborts`), and only the device that sent the post (rows are device-scoped; a row with no device is dropped, never adopted).
 - Never a key from the placement row: every start reads key and nonce prefix through `bound_blob`; the row holds the index only, and the source checks it against the ref's id (`ResealSource`).
 - Over 34 MB a file goes ONLY through our node (Hollow Share is gone): a DM or Saved messages file whose route is not Node (`FriendPath::Refused(RefuseWhy)`) is NOT sent, at staging (one toast naming why; no route answer = every large file left out), at the send site (`file_over_limit` from the at-rest header, then the large branch only with a node of ours, `has_own_node`, else 0.14.4's refusal: MR-2) and at the last judge. Never add a fallback lane: a refusal is a `FileFailed`/toast. Our own large post is served to no peer, our siblings included (`file_unservable` = `too_large`, MR-4): they fill from the node.
@@ -108,13 +110,17 @@ Gates and tests: `security_write_gates.md` section 104 (the streaming strip it c
 
 ## Storage node screens (0.16, track S8)
 
-Gates and tests: `security_write_gates.md` section 100 (connect, health reads), section 99 (the foreign offer alert). Traps:
+Gates and tests: `security_write_gates.md` section 103 (connect, health reads), section 102 (the foreign offer alert). Traps:
+- Every line of the node settings and the privacy rows follows the settings rule: ONE short line that carries the privacy cost, details in the row's `info:` (the "i"), a search entry where the words moved there.
 - A node key becomes ours ONLY through `NodeConnectDialog` -> `storage_node_probe` -> the compare step -> `storage_node_connect(endpoint, node_id, token)`, with the node id the probe returned and the dialog showed. Never pass an id from anywhere else (the health book, a typed value), never call connect without the compare step on screen, and never follow a changed key on its own: the key-changed status opens the same dialog, which shows both fingerprints. Rust refuses any other id (`node_connect::compared`) and no FFI sets a node directly (only removal; a source guard pins `spawn_connect` as the one setter), so a Dart slip fails closed, but the Dart tests (`storage_node_ui_test` "first trust") pin the UI half too. The setup token stays on the device: Rust sends only a proof of it.
+- After a connect lands, `spawn_connect` calls `HbpClient::trust_again` (clears the changed mark, then reads a judged status), so Settings reads the node's own answer at once. `forget_key_changed` DROPS the health entry; never write a health entry with nothing seen (`note_health` stamps `at_ms` now, and `answers` defaults false): that read as "Not answering. Checked just now." right after a successful connect (S9 ISSUE A). Every failed `/status` logs its `HbpError::kind()` only (`status_failed`).
 - The fingerprint is Rust's (`OwnNodeFfi.fingerprint`, `NodeProbeFfi.fingerprint`, `hbp_auth::node_fingerprint`), never re-spelled in Dart.
 - Views come only from `storage_node_provider.dart` (sync FFI reads, null on failure); a failed read of our own node is `ownNodeReadFailedProvider`, which Settings shows as a retry row, never as "No node connected" with Connect; events and actions bump `storageNodeRevisionProvider` and every view re-reads. The settings page re-reads every 30 s while open (a `Timer`, never a ticker).
-- "Can this device reach a friend's node" is what the last real download left in `hbp_client`'s health book. Never add a probe of a friend's node for the UI (R-SN-31: no background contact, no IP exposure).
+- "Can this device reach a friend's node" is what the last real download left in `hbp_client`'s health book; `NodeLinkFfi.their_node_home` adds why (`hbp_client::resolves_home`, the RAM note of this device's last lookup of a name: any address no friend may dial). Settings warns under Address when our own node's address is a home network literal or this device last resolved its name to one (`OwnNodeHealthFfi.home_network`, `kNodeHomeWarning`), only while friends may use the node (mode not `none`); it never blocks (split-horizon DNS, own devices on the LAN). Never add a probe of a friend's node for the UI (R-SN-31: no background contact, no IP exposure).
 - A friend's offer is a `DmTimelineMark` (`NodeOfferView`) placed by `dmTimelineMarksProvider` beside the call lines, drawn by `dmTimelineMarkRow` as a `HollowNoteRow` (Hollow mark, the name Hollow, no profile). A new kind of timeline note implements `DmTimelineMark` and joins that switch; never a floating card or a fake message row. A blocked person's offer is not shown and never notifies.
-- Grants: under "All friends" the list is who is LEFT OUT (`NodeSharingView.leftOut`, `setGrants('all', leftOut:)`), so "Stop offering" for one friend never turns the choice into "Picked friends" and later friends still get offers; each choice keeps its own list. Rust stores both in `OwnBody::Grants.picks`, read by mode (`grantees`).
+- Grants: under "All friends" the list is who is LEFT OUT (`NodeSharingView.leftOut`), so "Stop offering" for one friend never turns the choice into "Picked friends" and later friends still get offers. Each choice keeps its own list (S9 BUG F): every `setGrants` call sends BOTH lists (`picks:` and `leftOut:` are required), and Rust signs both (`OwnBody::Grants { picks, left_out: Some(..) }`, `node_offer::grants_body`; `grants()` returns `GrantLists`). A switch that sent only the new mode's list wiped the left-out friends, who then got the node after a switch back. A statement with `left_out: None` predates this: its one list `picks` belongs to its mode (`GrantLists::of`), and its signed bytes are unchanged.
+- Offer (S9 FINDING C, Dec 4 decision): a friend our choice keeps out (left out under All friends, not picked under Picked friends; never under Nobody, below) gets a "Your node / Not offered to X." row with Offer in their profile (panel and phone sheet), and a DM file refused as `not_offered` gets Offer on its toast (`HollowToast.show(actionLabel:, onAction:)`) only then. Both read ONE rule, `nodeOfferableProvider` (own node, accepted unblocked friend, no live offer, `nodeCanOfferTo`), and act through `NodeActions.offerTo`, which keeps both lists. The file itself is not sent; the toast after Offer says to send it again once they accept. Under Nobody there is NO Offer anywhere (Vitalik, Dec 11: one Offer would bring back every kept pick); `nodeForNobodyProvider` (the same conditions, mode `none`) gives the refusal's toast "Open settings" instead (`openNodeSettingFrom`), and a friend's profile shows nothing about our node (Vitalik, Dec 21: the choice is not about that friend). The toast outlives its chat and the choice it was shown under: its actions keep the app's container, navigator and overlay, never the chat's `ref` or `context`, and `offerTo` checks `nodeCanOfferTo` again at the press and answers false when it changed nothing (then no "You offered" toast).
+- Opening Settings ON one setting: `openSettings(target:)` / `openMobileSettingsPage(target:)` with a `SettingsTarget`, and the setting wrapped in `SettingsTargetRow` (`settings/settings_target.dart`). It holds the row in view while late rows above it (App lock) land, until the first press or scroll; a one-time `ensureVisible` lands on the wrong place. Test `settings_target_test`.
 - An unanswered offer notifies ONCE (Rust `defaults_due` marks the offer it notified about, `node_offer_asked:{owner}`); only a new offer statement notifies again. The note and the profile row (Not now / Use it, the note's own calls) stay until answered, so an offer whose note scrolled out of the loaded chat is still answerable.
 - Every node action button shows `loading:` while its call runs and the row's other actions wait (no double send).
 - Phone screenshots must draw the phone form: `debugTouchFormOverride` (message_text_parser) drives `isTouchForm`, which `TargetPlatformVariant` alone cannot reach.
@@ -164,7 +170,10 @@ Gates and tests: `security_write_gates.md` section 100 (connect, health reads), 
 - FFI `send_file` answers whether the node has READ the file (`send_file_after_read`, the
   waiter rides `SendFilePayload.read`; a dropped command or 15 s = `false`). A caller
   deletes a temp it sent ONLY on `true` (the three composers' voice recording, the vault
-  video's poster): a queued send that lost that race failed silently (#181).
+  video's poster): a queued send that lost that race failed silently (#181) A large
+  send through our node (0.16) answers `false` at once and reads its source until
+  `LargePass { done: true }`; the upload, its retries and its resume after a restart read the
+  at-rest copy the pass wrote (`files.disk_path`), never the source.
 - Vault-only is decided ONCE (`finish_send_file`, passed to `send_channel_file`); the
   sender keeps whole every file the vault will not hold (`store_full_file =
   !use_vault_only || voice note`). A restricted channel's file and a genuine voice note
@@ -176,10 +185,10 @@ Gates and tests: `security_write_gates.md` section 100 (connect, health reads), 
   `feedback_stream_send_temp_cleanup`.
 - Storage Manager: `enforce_storage_caps` on `FileCompleted` enforces the emotes and GIFs cap
   only; server media has the media budget (below). `project_storage_manager`.
-- **Media budget (0.16, track S10, `node/media_budget.rs`, wiki `security_write_gates` §103):** the
+- **Media budget (0.16, track S10, `node/media_budget.rs`, wiki `security_write_gates` §106):** the
   ONLY evictor of server media (files/, vault_cache/; audio_cache trimmed by age and size).
   Traps: stamp a view only at DISPLAY entry points (`read_at_rest_image`, `at_rest_media_url`,
-  `export_at_rest`, `convert_image_format`, cached `vault_download_file`, each at-rest server
+  `export_at_rest`, `export_at_rest_converted`, `convert_image_format`, cached `vault_download_file`, each at-rest server
   request), never in `node/at_rest.rs` (sends and peer requests read too). Mark the row
   (compare-and-set) THEN remove via `at_rest::remove_if_uid` with the uid read before the mark,
   never `fs::remove_file`. The exempt set (streams, asks, sends) is built ON the
@@ -197,6 +206,203 @@ Gates and tests: `security_write_gates.md` section 100 (connect, health reads), 
   nodes: write a holder's copy back by hand after a pass.
 - `get_missing_file_ids()` checks DISK, not just the DB: files can exist without
   `completed_at`.
+- A file only the vault holds (a content id, not a picture) is never ASKED of a person: from
+  six members on its sender keeps no whole copy either, so every ask ends as "gone". Manual
+  downloads go through `startManualAttachmentDownload`, which picks vault or holder; the
+  viewport sweep skips such files (`sweepTakes(vaulted:)`). A landed plain file offers Save on
+  its own card: it is ciphertext under its file id, so nobody can find it on disk (#206).
+  Wiki `ui_message_bubbles`. The content id reaches a member only with the vault manifest,
+  which rides the channel's relay ring beside the card (0.15.2); a member who missed it there
+  (catch-up off, ring expired or evicted, the MLS epoch moved, a push-fetched later post) gets
+  it from channel sync, which hands the creator's manifest over with each card it serves
+  (0.15.3, `vault_ops::attach_handed_manifests`, never for a restricted channel, inside the
+  page budget). The receiver keeps it only as a CANDIDATE of the card it came with
+  (`vault_heard_manifests`, one per giving member, 4 per card), judged against the card WE
+  STORED (`handed_manifest_refused`), with the card's name and type; it writes NOTHING to
+  `files`, and `press_vault_card` names LINKED content only. ONE press on such a card (that
+  FFI, the only one Dart calls on Download) downloads by its candidate (author's first), or
+  asks a member and waits up to 10 s for the answer to hand one; Dart only waits for the
+  node's download (`Pulling`) with the card on "Requesting...", and asks the holder only when
+  the vault has nothing (`NotVaulted`); a candidate is read only by that card's downloads, with no erasure pins,
+  never handed on, deletes only copies its own download pulled, and becomes ours (linking THAT
+  card alone, replacing another creator's first-come manifest) only after a rebuild that card
+  accepts (`rebuild_checked` -> `promote_heard`). Another linked card that refuses the bytes is
+  unlinked, never a veto; that try completes nothing. A cache hit is judged again (the cache is
+  keyed by content alone). A press on a card with no candidate asks the next member for its
+  post (`ask_card_manifests`; author first, then by standing; vault servers only, never a voice
+  note, never an auto-pull). Wiki `rust_vault`.
+- A manifest's erasure pins never DELETE a held shard copy until a rebuild proves the
+  manifest: a contradicted copy is set aside and the asked answer staged beside it
+  (`vault/.staged/`); `settle_proven` then replaces copies that are not the content's shards.
+  Never delete stored data on a peer's unverified word (round-4 pins finding). Wiki `rust_vault`.
+- A vault download asks ONE holder per shard at a time (a shard whose bytes stream counts as
+  asked until the stream lands or is refused: `settle_streams` after EVERY shard completion on
+  both lanes, before any repull); a holder silent for `SHARD_SILENT_AFTER` (8 s), answering
+  `found: false`, or whose stream never lands within `SHARD_STREAM_WAIT` (120 s) is passed
+  over for the next one at the next 500 ms sweep (`vault_ops::quiet_pulls`), its late answer
+  refused by the ask book. The sweep only asks again: never a rebuild on the event loop.
+  The person's next press asks everyone again. Never fan out a shard ask: two answers for one
+  slot race the one-copy rule.
+- A vault upload asks `channel_uses_subgroup` twice: when it starts and in
+  `handle_vault_upload_prepared`, because the encode runs off the loop. Refused there, nothing
+  leaves and the local shards go; the sender reads "Members can't open ..." when no whole copy
+  is left here for members to pull (`UPLOAD_LOST`, matched by Dart's `kVaultUploadLost`).
+- Every Save goes through `saveAttachment` (channels, phones, archives; only the desktop DM pane
+  keeps its own), the media viewer's in a DM through `saveFromViewer`, which wraps it and says
+  "still downloading" while a storage node fills the video (`saveAttachment` answers false). A
+  Save on a file with no bytes here (node-only, or removed by the media budget) asks for the file
+  as a tap and opens nothing. A photo over 34 MB is stored in its own format, so its Save keeps
+  its own ending. A vaulted video's row holds just its preview picture, and
+  each surface with a Save of its own saved that picture as if it were the video (0.15.2):
+  `saveAttachment` fetches the video behind `videoThumb` first, and never falls back to the
+  picture. A new surface calls it, with `serverId:` where this device has no row for the file
+  (an imported archive). Guard `test/attachment_download_test.dart`.
+- A phone Save goes through our own sheet (`hollow/save_sheet`), never the file picker plugin,
+  which takes a whole video as bytes. Android (`SaveSheet.kt`): the system makes the document
+  first and Dart writes into it 1 MB at a time, so no decrypted copy ever sits in the app's
+  folders, where a kill would leave it and a wipe run by the push fetch would not find it. A
+  document whose Save never finished is deleted (on a failure, when its answer finds a new
+  process, at the next start through the persisted grant). iOS (`SaveSheet.swift`): the sheet
+  needs a real file, so a decrypted stage sits in the app's temp folder while it is open and a
+  launch sweeps what a kill left. Size limit: none of its own. A file a peer sends is bounded
+  by the 34 MB send limit, but a DM file from a storage node (0.16) can be far larger, and the
+  iOS stage needs that much free space again.
+- On an iPhone a picture or a video goes to Photos through the same channel (`photosAccess`,
+  then `photos`: `PHAssetCreationRequest` by file URL, add-only access, no read of the library);
+  Vitalik Dec 18: ONE Save, pictures and videos to Photos, every other file to Files, no "Save to
+  Files" row. Access is asked BEFORE anything is decrypted (the first ask is a system prompt,
+  judged like a sheet: `_coveredByLock` after its answer too). A picture (`isImage`) reaches
+  Photos ONLY as our own re-encode through the image gate (`export_at_rest_converted` =
+  `image_gate::save_as` written by Rust straight into the stage, so a 128 MiB GIF never crosses to
+  Dart): GIF when its head says it moves, JPEG when it was sent as one, else PNG; a stored picture
+  that is not WebP is converted too. The gate refusing it or any failure sends it to the Files
+  sheet as before (a moving WebP as itself, a still as PNG or WebP), never raw bytes to Photos:
+  Photos decodes at once and again on every device of the iCloud library, where Files decoded
+  only when browsed (BLASTPASS class). A conversion past 1 s shows "Preparing the picture...".
+  A video goes as itself (in-app playback already parses it in our process, no Rust video gate),
+  only for `mp4`/`m4v`/`mov`/`3gp`/`3g2` and only when `UIVideoAtPathIsCompatibleWithSavedPhotosAlbum`
+  agrees (asked off the main thread); what Photos refuses, and everything while access is off or
+  restricted, goes to the Files sheet, with a toast naming Settings > Privacy & Security > Photos
+  for off and none for restricted (Screen Time or a management profile: no setting to change).
+  Android keeps the Files sheet. No gallery plugin (guard `save_name_guard_test.dart`): they skip
+  the lock and stage rules.
+- The file picker copies every phone pick in plain outside the at-rest store and never deletes
+  it (file_picker 10.3.10): iOS `Documents/picked_images` for library picks (device backups
+  included), `tmp/<name>` for Files picks (the next pick of that name REPLACES it), Android
+  `<cache>/file_picker/<ms>/`. Every pick goes through `PickedCopies.pickFiles` (guard in
+  `picked_copies_test.dart`: never `FilePicker.platform.pickFiles` elsewhere, and every file
+  that picks forgets or keeps), which on iOS moves each Files pick into `tmp/pick_<us>_<n>/`, so
+  two open chats never share one copy. `PickedCopies.forget` deletes a copy once its use is over:
+  the composers (phone route AND desktop panes) mark picks `StagedAttachment.picked` and
+  `forgetPickedCopies` runs on a refusal at admit, an unstage, a send the node has READ, and the
+  route's dispose; every other pick site right after its read, or when its dialog closes (backup
+  restore). A pick used AFTER a relaunch (the ringtone, an imported archive's list entry) is
+  `PickedCopies.keep`-SEALED into `<data root>/kept/<us>_<n>/`, a ringtone into
+  `kept/ringtone/<us>_<n>/` (`keepRingtone`, which refuses a pick over 50 MiB and forgets its
+  copy), by Rust `seal_into_at_rest`: it streams the plain copy into an HFE1 file with its own key
+  row, lands ONLY below `kept/` and refuses a source inside the root or a link (a root file sealed
+  where the loopback plays would go out decrypted, rr4 F4), and the picker's copy is deleted.
+  Readers go through the ring: Rust `load_archive`/`verify_archive` via `at_rest::read_all` (a
+  computer's own plain archive passes through), the trim dialog's waveform via `decode_peaks` on
+  `at_rest::Reader::open` (one chunk in memory; an hour of WAV whole got the app killed, rr4 F6),
+  and every ringtone player via `setRingtoneSource`/`playRingtoneFile` (`call_ringtone.dart`: the
+  loopback URL, since iOS's audioplayers takes no bytes, else `AtRest.read`, never past the cap;
+  `kept/ringtone` is the one kept `at_rest_server` content folder, a kept archive is never served).
+  Living in the root it is out of backups, every wipe takes it (the iPhone extension's and the
+  Android push fetch's remote kill too) and it moves with the identity on relink/set-aside;
+  replacing it or taking it off the list removes it WITH its key (`AtRest.remove`), and
+  `settleStoredPicks` deletes at every launch what no setting names (a relink, link landing or
+  backup restore left it), sparing what this run kept (`_keptThisRun`: an import mid-settle is
+  not named yet). `sweep` empties the picker's own folders,
+  on iOS the WHOLE temp folder (nothing of Hollow's lives there across launches: the archive
+  viewer seals into the data root's temp since 0.15.3, the push extension has its own
+  container), awaited at launch before `RustLib.init` (`sweepAtLaunch`), in every app wipe
+  (`_emptyAppTempDirs`) and when a launch finds no identity (awaited before Welcome). Through
+  0.15.2 the ringtone and imported archives were stored by the PICKER's path, inside those
+  folders: until `stored_picks_kept` (a marker in the app support folder, outside every swept
+  folder) exists, the launch sweeps only Save stages, and so does a Save's own `_newStage`
+  sweep. `_bootstrap` runs `settleStoredPicks` right after the identity load (database open)
+  and BEFORE the shell opens on it, on EVERY launch (also `_afterRepair`): an existing
+  identity's shell once opened before the unlock, so an update's first launch had Settings and
+  Imported live while it sealed (rr4 F1); the guard in `picked_copies_test.dart` allows an
+  earlier `_openShell()` only right before `return`/`rethrow`, and before the unlock only the
+  bare canvas (and `_UnlockingOverlay`) shows. `keepPicksStoredBeforeThisVersion` seals each
+  stored pick lying in a swept folder to `kept/from_<sha256 of the stored path>/` (the ringtone
+  under `kept/ringtone/`; a crash between the seal and the setting rewrite finds it there again)
+  and rewrites each ENTRY read-modify-write through `editSetting` (`setting_edits.dart`: one edit
+  per key at a time, on the value stored then), so a ringtone picked or an archive imported
+  meanwhile stays; ONLY when every one was kept does it write the marker and run the held-back
+  sweep, which spares every pick this run already handed out (`PickedCopies.notePicked`, fed by
+  `pickFiles` and Android's photo picker); one failure = no marker, no sweep, the next launch
+  retries (review rr3 F1), at most `kStoredPickTries` (3) launches, counted in
+  `stored_picks_kept_failed_launches` beside the marker: then the failed entries go (the
+  ringtone rings as the default, the archive leaves Imported), the person is told once
+  (`takeStoredPicksNotice`, a toast once unlocked) and the marker and sweep run, so the plain
+  copy never stays outside the root (rr4 F3). The ringtone and archive-list providers filter
+  what they read and NEVER save it (one built mid-migration saved its filtered list over the
+  migrated one, rr3 F4); `addPath`/`removePath`/`setPath` edit the STORED setting through
+  `editSetting`, never the list or path they hold (rr4 F1).
+  A launch that finds no identity writes the marker too. A new setting that stores a picked path
+  joins `keepPicksStoredBeforeThisVersion` AND `_namedPicks`. iOS can move the app's container on
+  an update, so a stored absolute path is read through `PickedCopies.resolveStored` (same file
+  under this container's `tmp`/`Documents`/`Library`, never outside it). "Is this a picker copy"
+  compares paths the OS resolved (`PickedCopies.resolved`/`resolvedFolder`): the picker and Dart
+  may name one iPhone folder `/var/...` and `/private/var/...` (rr3 F6). The Android push
+  fetch's Rust wipe removes `<cache>/file_picker` (`Outside::picker_copies`); `AppDelegate` keeps
+  `picked_images` out of
+  backups. `forget`/`keep` only touch paths inside those folders (a desktop pick is the person's
+  own file); a test on a computer never treats its own temp folder as iOS's (`debugIosTemp`).
+  Android's photo picker (`MediaPick.kt`) counts copied bytes against the send limit
+  (`copyAtMost`; a provider's SIZE can be missing or wrong), which in a DM our storage node
+  carries is that node's file limit (`dmPickMaxBytesProvider`: our node set, the friend offered it
+  and not declined, or Saved messages; else 34 MB; Rust still routes the staged file). A pick over
+  the limit comes back with a size and NO path and is never routed to the node. The picker's plain
+  copy behind a large send stays marked (`PickedCopies.noteLargeSend`, by message id) and goes once
+  the post is stored and the chat shows the stored copy (the send's first node-only
+  `FilePlacement`), or when that send's `FileFailed` comes, never at `LargePass` done: the bubble
+  still points at the pick then. Android's picker also asks for at most the album's room,
+  and answers a failed copy as `failed` for the composer to name. A new pick site uses
+  `PickedCopies.pickFiles` and forgets or keeps the copy. R-AR-18.
+- Import pickers (Dec 19, y1-imports): every Hollow file a person imports (backup, archive,
+  shards, `.hollowpack`, sticker pack, server template, message proof, ringtone) is asked for
+  through `PickedCopies.pickImport(ImportKind.x)` (`import_kinds.dart`): `FileType.custom` with the
+  kind's endings on EVERY platform. A kind whose import checks the bytes (backup, archive, shards,
+  `.hollowpack`, sticker pack) is NEVER refused by name: on Android a valid file arrives renamed
+  (`x.hollow.zip`, a provider's `unamed`) and the import decides (the `.hollowpack` pick skips
+  `looksLikeHollowpack`, drops keep it). The others (template, proof, ringtone) are checked by name
+  again (`ImportKind.refusesByName`, `accepts`, any case): another name is forgotten and answered
+  `ImportPick.wrong`, shown as `ImportKind.wrongFile`. Never `FileType.any` "for phones": iOS needs a type per ending, so
+  `ios/Runner/Info.plist` EXPORTS one (`UTExportedTypeDeclarations`, `$(HOLLOW_BUNDLE_ID).*`,
+  so each variant names its own, as every iOS id) for each Hollow ending; file_picker drops an ending iOS resolves only to a
+  `dyn.` type, and with none left greys every file out (the .hollow-archive Vitalik could not
+  pick, Dec 18). The types conform to `public.data` only: the Files app expands a
+  `public.zip-archive` type on a tap. Android filters by MIME, which it knows only for common
+  endings (json, zip, audio); for Hollow's own it shows every file. The name check is no security
+  gate: each import still validates the bytes. A new Hollow ending adds an
+  `ImportKind` AND an exported type (guard `test/import_kinds_test.dart`).
+- No Save sheet or dialog opens, and nothing is decrypted, while the app is locked:
+  `saveFromPhone`, `saveBytesFromPhone`, `saveFileFromPhone` and `pickSavePathFor` ask, on a
+  phone only once it is on screen again (`rules_mobile_push`, App Lock). A new Save calls one of
+  them, and an export that writes before its sheet (backup, archive, file pieces, sticker pack)
+  asks `coveredByLock` before the write; an export Rust writes for the sheet goes through
+  `saveExportFromPhone`, which writes it INSIDE a `.save_<n>` stage (a loose temp file beside the
+  stage outlived a kill until a wipe). The sweep spares stages this run still uses
+  (`_liveStages`): `_newStage` sweeps first, and a second Save once deleted the first one's open
+  copy. A Photos save every image check slot is busy for saves nothing and says `kSaveBusy`
+  (= Rust `SAVE_BUSY`) instead of going to the Files sheet. Only `attachment_export.dart` calls
+  `FilePicker.platform.saveFile` (guard `save_name_guard_test.dart`): on iOS the plugin's Save
+  writes `Documents/<name>` first and never deletes it, so every backup, archive export, debug-log
+  export, template and sticker pack through 0.15.2 left a copy there (device backups included,
+  missed by the wipe). `sweepStaleSaveStages` deletes every loose FILE directly in iOS Documents
+  (Hollow keeps only folders there; guard "Hollow keeps no loose file in iOS Documents") and
+  every loose `.hollow-archive`/`.hollow-shards`/`.hollow-pack` in the temp folder (what 0.15.2's
+  exports left), at launch, before each stage and in every wipe, ON A PHONE ONLY: a
+  computer's temp folder is shared with its other programs (the Linux tarball's is `/tmp`) and
+  holds another Hollow profile's live stages, so `sweepStaleSaveStages` does nothing there
+  (rr4 F2). A sticker pack shared into a chat is written into a stage of its own
+  (`withStagedFile`) that goes once the chat has read it: a phone's Save stage, a computer's
+  `.save_<n>` in the data root's `temp/` (every node start empties it, every wipe takes it)
+  (through round 4 it sat in `<cache>/pack_share/` until a wipe, rr3 F7).
 - File card wording = ONE helper `file_card_status.dart`, mirrored by the hover bar,
   menu and sheet via `fileBarAction` (stop = `cancel_file_request`).
   `project_file_card_honest_states`.
@@ -213,20 +419,29 @@ Gates and tests: `security_write_gates.md` section 100 (connect, health reads), 
   `strip_sound` (its own parity hook, so the sound strip also changes in BOTH); a photo or
   raw goes through `strip_for_send` itself in memory up to `WHOLE_MAX` (256 MiB,
   refused above with its OWN code `storage_node:too_big_to_clean`, at staging too: the route
-  reads the staged file, `staged_route`); wiki `security_write_gates` §105. The strip is chosen by the file's BYTES
+  reads the staged file, `staged_route`); wiki `security_write_gates` §108. The strip is chosen by the file's BYTES
   (`content_of`), never its name (HOL-SEC-283): `.heics`, `.jfif`, `.mpo`, `.qt`, no
   extension or a wrong one all clean. A signature alone claims NOTHING: each format also
   checks its header (a text starting "MMORPG", "GIF89a" or "8BPS" stays a text, swept with
   every signature in front of the repo's text files); a failed check falls back to the
   by-name answer. An ISO movie is SOUND when every track is `soun`/`text` (damaged: the
-  handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its tags and loses
-  only `©xyz`, `loci` and the `mdta` capture keys (`strip_sound`). A sound walk that FAILS
+  handler boxes left, else a sound brand, else `SOUND_EXTS`): it keeps its iTunes tags,
+  `ilst` `©day` (a song's year) included, and loses (`strip_sound`) `©xyz`, `loci`, the
+  `mdta` capture keys (location, make, model, and every date: `creation_time`, `date`, any
+  `...creationdate`), the date boxes in user data (`SOUND_DATES`: `©day`, `date`, 3GPP
+  `yrrc`), an XMP `uuid`, a top-level `prft` and its `mvhd`/`tkhd`/`mdhd` times (0.16).
+  TRAPS: `udta` `©day` and `ilst` `©day` are two boxes, one a recording date, one a year (KEPT, decided:
+  though an Apple app writing a QuickTime creation date into an M4A puts the whole time there; its
+  common creation date lands in `udta` `date`, which goes);
+  a song a converter tagged the QuickTime, 3GPP or key-list way (ffmpeg `-f mov`, `-f 3gp`,
+  `use_metadata_tags`) loses its year with the date; NEVER free every `uuid` in sound as
+  the video walk does (PIFF keeps the licence data in one). A sound walk that FAILS
   REFUSES (a key list or `meta` that parses to no handler too): the byte scan
   `names_a_place` (`©xyz`/`loci` headers, any location key) is a second guard, never what
   lets a file through; a `moov` past the end makes a CUT movie (`known_box`, as `mdat` did;
   the walk refuses it) and a sound name over unclaimed bytes refuses (not `.aac`); the only cut
-  read as whole is a last `mdat` past the end AFTER a walked `moov`, sent untouched only when
-  the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
+  read as whole is a last `mdat` past the end AFTER a walked `moov`, sent (its dates still
+  removed) only when the walk found no `©xyz`/`loci`/key list; top-level user data is walked too (HOL-SEC-287). A GIF is never cut
   (a broken block or junk past `;` refuses), a JPEG keeps an ALLOWLIST of blocks
   (`keeps_jpeg_segment`: SOFn, DHT, DAC, DQT, DRI, SOS, DNL, JFIF/AVI1 APP0, ICC APP2,
   Adobe APP14): tables and headers exactly as long as their fields say (`jpeg_segment_fits`,
@@ -291,7 +506,8 @@ Gates and tests: `security_write_gates.md` section 100 (connect, health reads), 
   a reason).
 - A received file reaches NO decoder before a tap (C-FILES-02): `VideoMessageBubble` cuts
   its own poster only for `isMine` or after the user opens it (the sender's header poster
-  stands in); a voice note's duration comes from its Ogg pages in Dart
+  stands in); a video in an archive view waits for the tap whatever `isMine` says (the archive's
+  claim, its exporter's bytes; review y1-archvideo P2); a voice note's duration comes from its Ogg pages in Dart
   (`AudioProbeService.oggDurationMs`), ffmpeg waits for play. `video_thumb_gate_test`,
   `audio_probe_gate_test`.
 - A video's poster is the first sampled frame that is lit and past any fade-in (one Dart rule,
@@ -308,6 +524,26 @@ Gates and tests: `security_write_gates.md` section 100 (connect, health reads), 
 - Avatar frames (#54): the profile carries an ID (`""` / `b:<hue>` / 64-hex), the art
   rides the ASSET RAIL (`AssetKind::Frame`), NEVER the push. Zero layout cost, none on
   voice/call surfaces, hover = the ROW (3 CI guards). `project_avatar_frames`.
+- The frame encoder's `FRAME_LADDER` sizes are fractions of the SOURCE's own square (capped
+  at 512), floored at `FRAME_MIN_SIDE` 128: ceilings on 512 never shrank a 224 px source, so
+  a busy animation only lost quality and was refused (#196). Every rung is tried: what a lower
+  quality saves depends on the art (fine noise lost three quarters from 80 to 50, coarse noise
+  a fifth), so no size over the cap rules out a later rung. The 1 MiB cap is the `AssetKind::Frame` receipt cap: NEVER
+  raise it (0.15.0 receivers enforce it). Refusal copy names the limit and the fix and avoids
+  "too large"/"too big"/"too long"/"exceeds", which `friendlyError` swaps for a generic line.
+- Save as of a stored picture goes through `image_gate::save_as` (FFI `convert_image_format`):
+  the check's verdict first (refused or died twice = never decoded), then
+  `image_convert::convert_for_save` as an image-slot job with its own death marks (`save1:` rows,
+  rule 2), keyed by DECODE ROUTE (still, or frame by frame), never by format: every format of a
+  still decodes alike, so deaths count once for all. One run per route; a run whose caller gave
+  up keeps its mark and key until its THREAD ends (never a second decode, a death meanwhile
+  still counts). Stopped between frames at 30 s, a still after its decode. Suggested Save names
+  keep their extension: the base is shortened under `safe_file_name`'s 200-byte cut. An
+  animation becomes an APNG or animated GIF, never frame 0 (#195), capped at 128 MiB. The Files
+  sheet on a phone never gets a moving WebP converted: it saves the stored bytes as `.webp`
+  (`phoneSaveCopy`), and a still that cannot become a PNG saves as WebP too; only an iPhone's
+  Photos save converts an animation (to GIF, see the phone Save bullet). Desktop defaults follow the sent name
+  (`saveAsDefaultName`: `.gif` stays GIF, `.webp` stays WebP, else PNG).
 - User avatar/banner ANIMATION rides the rail (`AssetKind::Profile`), only the STILL
   rides the push: hash absent = PRESERVE, `""` = clear; the hash is signed with every
   other profile field (`hollow-profile2`, 0.12); ceilings
@@ -325,6 +561,18 @@ Gates and tests: `security_write_gates.md` section 100 (connect, health reads), 
   ids are BARE. **ONE block asset per message**, gated at send (`exceedsAssetLimit`),
   never on receive. Pack import re-hashes, never re-encodes. `project_stickers_phase5`,
   `feedback_antialiased_seam_bleed`.
+- A file picked to become a sticker, an own GIF or an emote is stranger bytes (a18-packs):
+  handed to Rust by PATH (never `withData`, never decoded in Dart), refused over 25 MB before
+  it is read, header-checked, then decoded whole by the pure-Rust check under `Budget::UPLOAD`
+  (300 frames, 40 M pixels for the transcode, counted at the SOURCE size where the transcoder
+  holds whole frames: APNG, and GIF on the emote path) BEFORE any transcoder decoder
+  (`node/upload_gate.rs`). Avatars, banners and frames are not on this gate. Removing a
+  sticker from a named pack never deletes it (no other pack = Ungrouped); only Ungrouped,
+  Delete everywhere and Delete pack take artwork, each after a confirm with a count. Keeping one from a
+  message moves no bytes: only a blob already stored AS that kind. Own GIFs ride
+  `[a:g:hash:w:h]`, NEVER a new token or `AssetKind` (0.15.0 would show raw text). Pack
+  management lives on Settings > Stickers, GIFs & emotes; the picker keeps pick, upload, share
+  to this chat and Manage. Wiki `emotes` "Pack management and own GIFs", `security_write_gates` §98.
 - Shop UI ONLY behind `shopAvailableProvider` (the store verdict, always on elsewhere
   since 0.12). CLI for packs: `rust/hollow_art`. `project_shop_app_client`.
 - The item dialog mirrors the website's item sheet (same content, same order; change both).
@@ -365,6 +613,23 @@ Gates and tests: `security_write_gates.md` section 100 (connect, health reads), 
   (`.stream_send_{stream_id}.tmp`), bytes complete only the file whose pending header their
   own sender gave us (`file_of_stream`), early bytes wait under their stream id. Dart sends a
   file or shard only on that exact device's data channel, never a sibling's.
+- The archive viewer's attachments are content files: each load seals them into
+  `data_dir()/temp/archive_view_<random>/` (at_rest, never plain; nothing lands without the key
+  ring), the viewer reads them through `AtRest`/`AttachmentImage`, its videos and voice notes play
+  through the loopback (`atRestMediaUrl`; `at_rest_server` serves `temp/archive_view_<hex>/<file>`
+  ONLY while a load holds that folder, never the rest of temp/; it once served none of temp/,
+  and through 0.15.2 the plain OS temp copies lay outside the data root, so no archived video
+  played from v0.12.0 to Dec 19; voice notes fell back to the bytes), a video's poster is cached in that same
+  folder (`VideoThumbnailService.thumbCachePathFor`, never files/; `at_rest` refuses any write
+  into a view folder no load holds and never makes one, so a cut ending after close cannot bring
+  it back), and with no poster the card names the file. They go with their key
+  rows when `importedArchiveDataProvider` is disposed (`close_archive_view`, which refuses any
+  other folder), at a process's first node start (`wipe_temp_dir`; a node restart inside a
+  running app spares a folder an open viewer holds, `at_rest::hold_in_temp`, rr3 F8) and in
+  every wipe. An imported archive itself is a kept pick: sealed in `kept/` on a phone, read via
+  `at_rest::read_all`. Verifying an archive
+  writes nothing. Through 0.15.2 they sat in plain in the OS temp, never deleted (a node start
+  removes those). R-AR-19, wiki `rust_archive`.
 - Any zip we unpack names entries via `enclosed_name()` against an allowlist and a size
   budget (snapshot import, archive viewer, updater). HOL-SEC-129. The budget is a cap PER
   ENTRY plus one for the whole zip, counted in bytes actually inflated (`Read::take`,

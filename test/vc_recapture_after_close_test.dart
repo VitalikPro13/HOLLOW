@@ -10,6 +10,7 @@ import 'package:hollow/src/core/services/voice_channel_service.dart';
 import 'package:hollow/src/rust/frb_generated.dart';
 
 import 'helpers/fake_mic.dart';
+import 'helpers/vc_pair.dart' show kRunningVoiceChain;
 
 /// A mic re-capture (a noise suppression flip, a device switch) whose room is
 /// left while the new mic opens must let that mic go: nothing else would ever
@@ -125,9 +126,10 @@ void main() {
         case 'frameCryptorFactoryCreateKeyProvider':
           return {'keyProviderId': 'kp'};
         case 'getCaptureLevel':
-          return {'levelDb': -100.0};
-        case 'getNoiseSuppressAiActive':
-          return {'available': true, 'bailed': false, 'formatOk': true};
+          // The plugin always reports its chain; this one runs.
+          return {'levelDb': -100.0, 'voice': kRunningVoiceChain};
+        case 'setVoiceChain':
+          return true;
       }
       return null;
     });
@@ -142,7 +144,7 @@ void main() {
     await svc.startAudio('srv', 'vc');
     svc.debugAdoptPeer('peer', _FakePc());
 
-    final swap = svc.updateNoiseSuppressAi(false);
+    final swap = svc.updateNoiseSuppression(false);
     while (captures < 2) {
       await Future<void>.delayed(const Duration(milliseconds: 1));
     }

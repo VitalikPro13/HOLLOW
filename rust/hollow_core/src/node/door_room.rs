@@ -401,7 +401,7 @@ impl DoorRooms {
         self.answered.retain(|_, (_, t)| t.elapsed() < ASK_GAP);
         self.answered.insert(key, (n, Instant::now()));
         hollow_log!("[HOLLOW-WS] Handing door {n} of {room} to {asker}, a member's device the relay hides");
-        let _ = ws_cmd_tx.send(WsCommand::SendDirect { room_code: room.to_string(), target_peer: asker.to_string(), data });
+        let _ = ws_cmd_tx.send(WsCommand::SendDirect { room_code: room.to_string(), target_peer: asker.to_string(), data, quiet: false });
         true
     }
 

@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hollow/src/core/providers/device_proof_provider.dart';
 import 'package:hollow/src/core/providers/home_setup_provider.dart';
@@ -209,6 +210,12 @@ Future<void> _typeAndRestore(WidgetTester tester) async {
 void main() {
   setUpAll(() => RustLib.initMock(api: _api));
   setUp(() {
+    // A phone with no identity clears what a gone one left in its folders
+    // before Welcome; no folders here.
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+            const MethodChannel('plugins.flutter.io/path_provider'),
+            (_) async => null);
     _bootPastWelcome = false;
     _api
       ..setAside = false

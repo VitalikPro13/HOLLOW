@@ -84,6 +84,8 @@ String fileCardNodeUnreachableCaption(String name) =>
     "$name's storage node isn't answering";
 const String kFileCardOwnNodeUnreachableCaption =
     "Your storage node isn't answering";
+String fileCardNodeHomeCaption(String name) =>
+    "$name's storage node is on their home network, so you can't reach it from here.";
 String fileCardNodeChangedCaption(String name) =>
     "$name's storage node has a new key. Hollow stopped downloading from it.";
 const String kFileCardOwnNodeChangedCaption =
@@ -202,6 +204,11 @@ FileCardStatus fileCardStatus({
         return const FileCardStatus(
           control: FileCardControl.retry,
           caption: kFileCardOwnNodeUnreachableCaption,
+        );
+      case FileAvailabilityState.nodeHome:
+        return FileCardStatus(
+          control: FileCardControl.retry,
+          caption: fileCardNodeHomeCaption(nameOf(peer)),
         );
       case FileAvailabilityState.nodeChanged:
         return FileCardStatus(

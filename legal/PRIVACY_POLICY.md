@@ -1,6 +1,6 @@
 # Hollow: Privacy Policy
 
-**Last updated: November 28, 2026**
+**Last updated: December 17, 2026**
 
 Hollow is built on one principle: your conversations are yours. We cannot read your messages, listen to your calls, or identify you. This policy explains what data exists, where it exists, and what we can and cannot access.
 
@@ -19,7 +19,8 @@ Hollow is a fully distributed, encrypted communication platform. There is no cen
 - **Your identity** is a cryptographic keypair (Ed25519) generated on your device from a BIP-39 mnemonic phrase. We never see or store this keypair.
 - **Messages** are end-to-end encrypted using the Olm/Double Ratchet protocol (for direct messages) and OpenMLS (for group/server channels). Only the intended recipients can decrypt them.
 - **Voice and video calls** run over WebRTC, directly between devices or through a TURN server, and are encrypted between the participants (DTLS-SRTP), with an extra end-to-end layer (SFrame, AES-128-GCM) on voice, camera video and screen shares. Call content never passes through our infrastructure in a readable form.
-- **Files** are encrypted and transferred peer-to-peer. In smaller communities (under 6 members) and direct messages, files are fully replicated to all participants. In larger communities, files use an erasure-coded shard system where encrypted fragments are distributed across peers; no single peer (including us) holds a complete file.
+- **Files** are end-to-end encrypted and sent between devices, directly or through the relay. The sender and everyone who opens or downloads a file keep a complete copy on their devices. In servers with 6 or more members, files other than images are also backed up as encrypted fragments spread across members' devices; a device holding fragments sees only encrypted data. Files in restricted channels are never backed up this way.
+- **Where your history begins** can be seen by other members. When a device has cleared a server's messages, keeps only a limited window of history, or joined a server late, its answers to other members' catch-up requests say which message its copy of a channel starts from. Their devices can tell from this that your history on that device begins later, but not what any cleared messages said.
 - **All local data** is stored in an encrypted database (SQLCipher) on your device.
 
 ## What the relay server does
@@ -33,6 +34,7 @@ Hollow uses a WebSocket relay server for signaling and message routing. The rela
 - Room membership for active connections: which device IDs are in which rooms (held in memory only, lost on restart). Room identifiers are opaque, but this lets the relay tell which devices belong to one person and which devices share a conversation
 - Each identity's roster, the signed list of the devices that belong to it, so the relay knows which devices may collect that identity's offline messages (held in memory only, carried across relay updates like the buffers below)
 - Temporary display nicknames, if you claim one (held in memory only, released when you disconnect)
+- The version number of your Hollow app, which every login sends so the relay can turn away apps too old to work with it
 
 **Offline delivery (in-memory, encrypted).** To deliver messages sent while you are offline, the relay can hold end-to-end encrypted payloads in memory for a limited time, 3 days by default. You can adjust or disable this for your own messages in Settings, and server owners can disable it for their channels. These buffers contain only ciphertext the relay cannot read, are subject to small volume caps, and are deleted on delivery or expiry. They exist only in the relay's memory. When we update the relay software, the running process hands them to its replacement in memory, so an update does not lose them. They are never written to disk, and they are gone if the server reboots or loses power. The server runs without swap and without crash dumps, so its memory cannot spill onto its disk. The buffer is a convenience, not a requirement. If the relay never held a message, you still receive it directly from your peers when you are both online.
 
@@ -76,7 +78,7 @@ On Android and iOS, Hollow uses Firebase Cloud Messaging (Google) and the Apple 
 
 - Push payloads **never contain message content**. A wake tells your device who wrote and, for a server message, which server and channel and whether you were mentioned. All of that is encrypted to a key only your device holds. The actual message is fetched in encrypted form and decrypted on your device.
 - Google and Apple can see that your device received a push notification and when. They cannot see who it is from, which server or channel it is about, or whether you were mentioned. They also cannot tell which notifications belong to the same conversation, because your phone groups them and replaces older banners itself. With UnifiedPush on Android, the push service likewise sees only that a wake arrived.
-- If a push is not encrypted to your device, is a copy of one your device already received, or is more than a day old, Hollow ignores it. On iPhone such a push shows only a plain "New message" banner. On a device still running Hollow 0.12.1, wakes carry these IDs unencrypted until the app updates.
+- If a push is not encrypted to your device, is a copy of one your device already received, or is more than a day old, Hollow ignores it. On iPhone the first two kinds show nothing at all, and a push more than a day old shows only a plain "New message" banner. On a device still running Hollow 0.12.1, wakes carry these IDs unencrypted until the app updates.
 - The relay holds your device's push token in memory only; it is never written to disk.
 
 Desktop platforms do not use any push service. Notifications on desktop are generated entirely locally.

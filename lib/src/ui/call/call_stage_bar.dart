@@ -134,10 +134,13 @@ class CallStageBar extends ConsumerWidget {
         ),
         if (m.startedAt != null && m.route != null)
           // Matches the timer's inset on the far side, so the group sits even
-          // against the divider.
-          Padding(
-            padding: const EdgeInsets.only(right: HollowSpacing.xs),
-            child: CallRouteIndicator(m.route!),
+          // against the divider. Flexible, so a bar short of room sheds the
+          // delay badge before it overflows.
+          Flexible(
+            child: Padding(
+              padding: const EdgeInsets.only(right: HollowSpacing.xs),
+              child: CallRouteIndicator(m.route!),
+            ),
           ),
         if (rec.isMyRecording) ...[
           RecordingIndicator(startedAt: rec.myStartedAt),
@@ -234,7 +237,9 @@ class CallStageBar extends ConsumerWidget {
       child: Semantics(
         container: true,
         label: 'Call controls',
-        child: DecoratedBox(
+        // Every tooltip in the bar opens clear of the bar's edge.
+        child: HollowTooltipAnchor(
+          child: DecoratedBox(
           decoration: BoxDecoration(
             color: hollow.overlay,
             borderRadius: BorderRadius.circular(hollow.radiusLg),
@@ -245,6 +250,7 @@ class CallStageBar extends ConsumerWidget {
             padding: const EdgeInsets.all(HollowSpacing.xs),
             child: Row(mainAxisSize: MainAxisSize.min, children: row),
           ),
+        ),
         ),
       ),
     );

@@ -15,10 +15,19 @@ Both were rebuilt 2026-11-27 with items 5 and 6 of `hollow-screencast.patch`
 (issues #165, #166), then 2026-11-28 with items 7 and 8: `libwebrtc.dll`
 sha256 `9f162edd…fb2f` (its import library unchanged, `b9e7d1c9…4ac6`),
 `libwebrtc.so` sha256 `971369e7…1afa` (same 65 exports).
+The Windows DLL was rebuilt 2026-12-12 with `hollow-win-capture.patch`
+(below): `libwebrtc.dll` sha256 `56999751…4706`, import library unchanged
+(`b9e7d1c9…4ac6`). The Linux binary was not rebuilt: of that patch it would
+only compile the transport hunk and the header, which do nothing without the
+Windows device module.
+Both were rebuilt 2026-12-14 with items 9 (#205) and 10 (#201) of
+`hollow-screencast.patch` (item 10 after its review round): `libwebrtc.dll`
+sha256 `3331f0b2…cf13`, import
+library unchanged (`b9e7d1c9…4ac6`); `libwebrtc.so` sha256 `4bfd703f…3f0e` (same 65 exports).
 
 ## What the custom build changes
 
-Three patch files in this folder, ALL required:
+Four patch files in this folder, ALL required:
 
 **[`hollow-core-audio.patch`](hollow-core-audio.patch)** — small interface
 additions to the WebRTC core (`AudioTransport::UpdateAudioSenders` /
@@ -45,6 +54,62 @@ headless box needs one source: `pw-cli create-node adapter
 media.class=Audio/Source/Virtual object.linger=true }'`). Exit 0 = PASS. The
 plugin's anchor PeerConnection (`flutter_webrtc_base.cc`) stays as belt and
 braces. Upstream WebRTC main still carries the bug as of 2026-09-10.
+
+**[`hollow-win-capture.patch`](hollow-win-capture.patch)** (Windows capture:
+`modules/audio_device/win/audio_device_core_win.{cc,h}`,
+`audio/audio_transport_impl.{cc,h}`, new `api/audio/hollow_loopback_reverse.h`
+and `modules/audio_device/win/hollow_loopback_frames.h`; apply AFTER
+`hollow-core-audio.patch`, which also edits `audio_transport_impl.h`). The
+legacy Windows audio device module created Microsoft's Voice Capture DMO
+(`CLSID_CWMAudioAEC`) and reported it as a built-in echo canceller, and
+`WebRtcVoiceEngine::ApplyOptions` swaps AEC3 for any built-in AEC whenever
+`echoCancellation` is on ("Disabling EC since built-in EC will be used
+instead"). The DMO's output is fixed at 16 kHz mono, so every Windows mic
+reached the capture post-processor narrowband (rate 16000, nothing above
+8 kHz). The patch:
+
+1. Never creates the DMO: `BuiltInAECIsAvailable()` is false, AEC3 runs in
+   the APM and capture runs at the device's own rate (48 kHz, three bands on a
+   48 kHz mic; the APM's internal rate stays upstream's 32 kHz, so content
+   reaches 16 kHz instead of 8). A mic whose shared-mode rate is off
+   libwebrtc's ladder (192, 88.2, 24, 22.05 kHz), which only the DMO could
+   open, is opened at 48 kHz with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`.
+2. Gives AEC3 the render endpoint's WASAPI LOOPBACK as its reference, as the
+   DMO did: `HollowLoopbackReference` (in the device module) captures the
+   endpoint Hollow plays to while playout runs (started after `StartPlayout`,
+   stopped in `StopPlayout` and the destructor). `hollow::LoopbackFrames`
+   turns any endpoint rate into 10 ms frames at 48 kHz in the playout mix's
+   layout (FL/FR, `PushResampler`), so the reverse stream never changes format
+   when the reference moves; an endpoint rate without a whole 10 ms frame
+   (22.05 kHz) is never fed. The frames go through the process-wide hook in
+   `hollow_loopback_reverse.h` to `AudioTransportImpl`, which skips
+   `ProcessReverseStream` of its own mix only while the APM TAKES them: any
+   refusal (an APM error, no transport) or a loopback without packets for
+   120 ms makes its own mix the reference again at once. Without the loopback
+   AEC3 only heard Hollow's own mix and cancelled nothing another process
+   plays on the same speakers: other apps, the entire-screen share's voice
+   render child, received share audio.
+
+`loopback_probe/` proves the converter and the hook's contract (44.1 to
+192 kHz to 48 kHz frames at level and pitch, 22.05 kHz never fed, 5.1 takes
+FL/FR at full level, an APM error hands the reference back, the owner's
+`Detach` clears it): copy the folder to `src/hollow_loopback_probe/`, add
+`"hollow_loopback_probe:loopback_probe"` to the root `BUILD.gn` default
+group, `ninja -C out/Windows-x64 loopback_probe`, run `loopback_probe.exe`
+(exit 0 = PASS). Fleet proof on the PC: `v2h1_win_share_speaker` (real
+speakers: the laptop's HD Audio speakers and a C920 webcam mic, quiet room),
+echo ERLE energy / median in dB. Speakers at 48 kHz: plain call 45.2 / 45.3,
+another app playing 44.6 / 43.1, entire-screen share with audio 46.3 / 43.6
+(the DMO: 49.1 / 47.2, 42.6 / 40.8, 43.8 / 41.0). Speakers at 44.1 kHz:
+39.4 / 44.4, 18.5 / 43.1, 34.2 / 43.1 (a few leaks of up to 0.4 s pull the
+energy figure down), where the first loopback build, which fed 44.1 kHz frames
+the APM refused, cancelled nothing (0.3 / 0.3). AEC3 on its own mix alone
+gave 0.3 dB for another app and the share. `v2h1_win_duck` (#118) stays clean;
+5.1% of a core against the DMO's 11.4%. Known weakness, shared in kind with
+the DMO: on a zero-latency VIRTUAL output that loops digitally into the mic
+(the VB-Audio cable rig, `v2h1_win_capture`) the loopback arrives no earlier
+than the echo: echo ERLE energy 4.5 dB, the first gaps uncancelled before AEC3
+settles (the DMO with AEC3 on top: 17.8).
 
 **[`hollow-screencast.patch`](hollow-screencast.patch)** — the wrapper patch:
 
@@ -141,6 +206,42 @@ braces. Upstream WebRTC main still carries the bug as of 2026-09-10.
    (`OnChanged` already dropped the track). A remote stream's `OnChanged`
    still runs on the signaling thread while the plugin may read the lists
    on its own: that race predates this item and is not fixed here.
+9. **The voice chain's channel 0 reaches every capture channel**
+   (`src/rtc_audio_processing_impl.cc`, #205). The capture post-processor
+   (Hollow's voice chain) is handed `channels()[0]` only. A 48 kHz capture
+   runs it on the APM's fullband buffer, which keeps the stream's channel
+   count, so a stereo send (stereo Opus from the Music or Hi-Fi call
+   quality, with a device WebRTC opens in stereo: every Windows mic since
+   the DMO went in 0.15.1, a stereo Pulse source on Linux) carried the
+   processed voice on the left and the unprocessed capture on the right,
+   about 50 ms apart with DPDFNet: a doubled, "fake spatial" voice. The
+   capture adapter now copies channel 0 to every other channel after the
+   processor ran, so the voice stays mono end to end, as darwin's
+   `CaptureGainProcessor.m` does; the render pre-processor's adapter copies
+   nothing. Its `custom_processor_` also starts null (a processor-less
+   adapter read an uninitialized pointer).
+10. **The share's capture loop keeps its frame rate** (#201,
+   `src/rtc_desktop_capturer_impl.{h,cc}`, `src/internal/hollow_frame_pacer.h`).
+   The loop was "capture, then wait 1000/fps ms" on the capture thread, so
+   its rate was the capture time plus a wait rounded up to the process's
+   timer resolution: a 60 fps share ran about 32 fps at Windows' default
+   15.6 ms and jumped toward 55 fps whenever something in the process held
+   1 ms, so the rate swung with other software (a 30 fps share ran about
+   21 fps). Captures now sit on absolute slots (`NextPaceSlot`: slot k due at
+   start + k/fps; a slot more than half an interval past is skipped, never
+   bunched), read from `PaceNowUs` (steady_clock, QueryPerformanceCounter on
+   Windows). Never `webrtc::TimeMicros` there: on Windows it is
+   `timeGetTime`, which moves in whole ticks (15.6 ms on a quiet machine), so
+   slots would land up to a tick off. At every rate Windows waits on a
+   high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
+   Windows 10 1803+), which leaves the timer resolution alone; Stop and the
+   destructor wake that wait, so neither sits out an interval. Only where the
+   timer cannot be made, or fails mid-share, does pacing fall back to the
+   thread's delayed task, holding `timeBeginPeriod(1)` above 30 fps (30 and
+   below keep the coarse waits, right on average). Whatever is taken is
+   released in `EndPacing` on every end (Stop, the destructor, a failed
+   capture's next turn, a restart), one release per take. Linux paces on the
+   delayed task the same way (its waits are already fine-grained).
 
 The probe in [`capture_probe/`](capture_probe/) proves items 5 and 6 from the
 wrapper source itself (no display needed): copy the folder to
@@ -150,6 +251,43 @@ hollow_capture_probe:capture_probe`, then run `capture_probe canvas`,
 `capture_probe freeze 20` and `capture_probe inflight 20`. Exit 0 = PASS. On
 the pre-#165 wrapper `canvas` crashes (the area-only reuse) and `freeze`
 deadlocks; with item 5 alone `freeze` and `inflight` still deadlock.
+
+The probe in [`capture_channels_probe/`](capture_channels_probe/) proves
+item 9 with the wrapper's real adapter inside a real APM (AEC3 on, as in a
+call) and a marker processor: copy the folder to
+`src/hollow_capture_channels_probe/`, add
+`"hollow_capture_channels_probe:capture_channels_probe"` to the root
+`BUILD.gn` default group, `ninja -C out/Windows-x64 capture_channels_probe`,
+run `capture_channels_probe.exe` (exit 0 = PASS). On the item 8 wrapper both
+48 kHz stereo cases FAIL (channel 1 unprocessed); 16 kHz and 44.1 kHz stereo,
+48 kHz mono and a processor-less stereo stream pass either way.
+
+The probe in [`pace_probe/`](pace_probe/) proves item 10 with the real
+capture loop and a fake capturer that costs a set time per frame: copy the
+folder to `src/hollow_pace_probe/`, add `"hollow_pace_probe:pace_probe"` to
+the root `BUILD.gn` default group, `ninja -C out/Windows-x64 pace_probe`, run
+`pace_probe.exe` (exit 0 = PASS). It asks 60 and 30 fps at the default timer
+resolution and with 1 ms held elsewhere in the process, and checks the
+delivered rate, its steadiness, that a high-resolution wait is held while a
+share runs, that the timer resolution is left alone, and that every stop
+releases it. It also checks that the pacing clock moves in microseconds and
+the first slot is read from it (a `timeGetTime` reading falls on whole
+milliseconds), that Stop returns at once from a 1 fps share's wait, and that
+a timer failing mid-share falls back to bounded, coarse pacing holding 1 ms.
+`pace_probe_period` (Windows) is the same probe with the
+high-resolution timer unavailable, as before Windows 10 1803: the paired
+`timeBeginPeriod(1)` above 30 fps, nothing at 30. `pace_probe_coarse` is the
+RED for the clock: slots read from a clock stepping every 15.625 ms, as
+`timeGetTime` does on a quiet machine, give 60.0 fps with a gap sd of 6 to
+7 ms and gaps up to 31 ms (it fails the clock and steadiness checks; the
+machine's own tick does not matter, since a machine where anything holds 1 ms
+hides the fault). Built with `PACE_PROBE_OLD`
+against the item 9 wrapper it fails the rates: 60 fps asked gave 32.4 fps at
+the default resolution and 54.5 with 1 ms held elsewhere, 30 fps gave 21.4
+and 28.3. Item 10 gives 60.0 and 30.0 at both (gap sd under 1 ms, also with
+a 9 ms capture). On Linux, run it on real hardware or KVM: a VirtualBox
+guest's own sleeps jitter by 10 to 36 ms (sd) and fail the steadiness checks
+whatever the code (the build VM's binary passed on the OVH VM, Dec 14).
 
 The probe in [`vector_probe/`](vector_probe/) proves items 7 and 8 against
 a vendored binary, built the way the plugin is (system compiler, `include/`,
@@ -250,6 +388,7 @@ After the sync, apply the patches and wire the wrapper target:
 cd src
 git apply --ignore-whitespace /path/to/hollow-core-audio.patch
 git apply /path/to/hollow-pulse-reinit.patch     # Linux-only code, apply on both
+git apply /path/to/hollow-win-capture.patch      # after hollow-core-audio; apply on both
 # root BUILD.gn: add "libwebrtc" to the default group's deps —
 #   deps = [ ":webrtc", "libwebrtc" ]
 ```
@@ -258,7 +397,8 @@ git apply /path/to/hollow-pulse-reinit.patch     # Linux-only code, apply on bot
 
 ```bash
 git clone https://github.com/webrtc-sdk/libwebrtc.git wrapper
-cd wrapper && git checkout be9743f && git remote remove origin
+# be9743f sits on upstream pull request 138, not on a branch: fetch it first
+cd wrapper && git fetch origin pull/138/head && git checkout be9743f && git remote remove origin
 git apply /path/to/hollow-screencast.patch
 cd ..
 # copy the wrapper INTO the WebRTC tree (exclude .git)

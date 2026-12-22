@@ -32,6 +32,13 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   collapses device ids and is empty for a blocked master: never re-check a block per site.
   `NameLine` (one name or `.several`) shortens the names first, never spills, and reads as one
   sentence to a screen reader; the typing line and "is speaking" use it.
+- `HollowColorPicker` (#156) is the one free colour picker (saturation and brightness square, hue bar,
+  hex field; keyboard and screen-reader sliders). It takes the drag from the first touch, so it works in
+  a sheet or a scrolling page, but never a two-finger trackpad scroll: a recogniser that acts in `onDown`
+  leaves `PointerDeviceKind.trackpad` out of `supportedDevices`, or a scroll that starts on it already
+  changed something. Keyboard focus lands on the area, so the area carries its own label and value,
+  not only the sliders inside. `onChanged` runs on every step: keep the value in memory, save on the
+  person's Save. A hue alone stays `AccentHueSliderRow` (`onChangeEnd` saves).
 - `HollowCheckbox` (0.14, Vitalik 11-14: our own component, Material `Checkbox` stays
   guarded) is ONLY for an agreement that gates one action (the shop's right-to-cancel box
   before Buy); the whole sentence is the target, `footer` holds the explaining links. A
@@ -118,7 +125,12 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
 - The chat scrollbar (`ChatScrollRail`) is sized from MEASURED row heights, never from the
   count of visible rows, and a thumb drag scrolls by pixels (#158: a narrow voice-room chat's
   thumb resized and the list flicked under a still pointer). Wiki `ui_chat_pane_shared`.
-- No long-press tooltips on touch: a control must be understandable from its icon/label; tooltips are hover-only (Vitalik 11-18; `HollowTooltip` is hover-only, the theme's Material `TooltipThemeData` is `triggerMode: manual`; `ui_polish_0141_test` "no long-press tooltips on touch").
+- No long-press tooltips on touch: a control must be understandable from its icon/label; tooltips are hover-only (Vitalik 11-18; `HollowTooltip` is hover-only, the theme's Material `TooltipThemeData` is `triggerMode: manual`; `ui_polish_0141_test` "no long-press tooltips on touch"). A tooltip whose text moves while it is read (a live readout) takes `HollowTooltip(live: true)`: the default closes on a new message and stays closed until the pointer leaves and returns. A readout of several values passes `content:` (rows only, design language 4.3a, never prose); controls in a floating bar sit under `HollowTooltipAnchor` so their tooltips clear the bar's edge.
+- Work a control starts while it is held (a slider pausing mid-drag re-rendering the mic-test take)
+  never swaps a row for a busy line or changes a height above or beside the control: the row under
+  the pointer jumps and the page flickers on every pause (#203). Keep the row, show a slow job with
+  a `delayed` spinner, and rebuild only what reads the job (a `ListenableBuilder`, never a page
+  `setState`). `test/widget/mic_test_drag_steady_test.dart`.
 - Per-item opacity: `AnimatedOpacity` (GPU-composited), never the `Opacity` widget.
 - A card that returns `SizedBox.shrink()` once `!controller.isAnimating` must rebuild when its
   exit ends (a `dismissed` status listener): nothing else rebuilds it, so the faded card keeps
@@ -131,7 +143,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   AsyncNotifier-in-build, #58): Dock (default, `bottom_bar.dart`) / Classic (4-panel,
   never inherits Dock surfaces). Centre tabs = ONE via `setShellTab()` (CI-guarded);
   Settings = `openSettings()`, pages ONLY via `settings_kit.dart`; server settings ONLY
-  via `openServerSettings(read, id)`, never the bare flag.
+  via `openServerSettings(read, id)`, never the bare flag. A setting shows ONE short line
+  (privacy consequences always in it); longer details go in the row's `info:` (the "i",
+  `HollowInfoButton`), never a tooltip or a long press (guard: subtitles <= 120 chars;
+  wiki `ui_user_settings` "The kit").
   `feedback_shell_centre_tabs_exclusive`, `feedback_settings_sections_dividers_explanations`.
 - The optional places beside the servers (Archive, Conferences, Shop) come
   from ONE list, `sidebarItemsShown(hiddenSidebarItemsProvider, shopAvailable:, open:)`, in both the
@@ -181,6 +196,12 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
 - Theme: 5 surfaces: `surface` = chrome BELOW the canvas, NEVER a card; `background`
   canvas, `elevated` cards/inputs, `overlay` floating + opaque, `hover`. `accentText` =
   accent TEXT (`accent` fills), `textTertiary` faded; 4.5:1 everywhere (CI).
+- Any theme may be on screen (#156): a custom one is four picked colours through `deriveTheme`, light or
+  dark, with panels of another hue. So a colour is a token or is judged against one, never "white on
+  dark"; outside a widget read `themeInUseProvider` or `mediaThemeProvider`, never the mode or the hue;
+  a cache keyed on theme colours is bounded and keyed on every surface it was judged on (a colour drag
+  is a new theme per frame). Something drawn over a picture or video takes `hollow.overMedia`. Wiki
+  `providers_event_settings` "Themes".
 - A wallpaper wears ONE dim, painted by `WallpaperBackdrop` (`HollowHome` ABOVE the whole shell,
   plus the phone chat route); under it the canvas `background` is CLEAR (`overWallpaper`), so
   nested canvases never stack a darker dim (#144). A theme read ABOVE the backdrop is opaque: read

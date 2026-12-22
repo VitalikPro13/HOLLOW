@@ -260,7 +260,7 @@ fn s7_ref_targets_and_the_route_agree() {
     let route_says_node = |w: &off::World| friend_takes_node(&friend_facts(&w.store, &me, &fm), true);
 
     // Granted, but no offer held for them yet: no ref, and the route says no node.
-    let grants = no::sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![] }, off::now() + 1);
+    let grants = no::sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: None }, off::now() + 1);
     assert!(matches!(no::ingest_own(&w.store, &me, &w.me.dev(0), &grants, off::now()), no::Ingested::Stored { .. }));
     let got = ref_targets(&w.store, &me, &fm, &targets);
     assert!(!route_says_node(&w) && !got.contains(&friend.dev(0)), "a grant alone is no offer");
@@ -302,7 +302,7 @@ fn s7_a_declined_friend_marks_our_node_only_post() {
     let node = off::addr(1);
     let own = no::sign_own(&w.me.d[0], &me, OwnBody::Node { endpoint: node.endpoint.clone(), key: node.key.clone(), removed: false }, off::now());
     assert!(matches!(no::ingest_own(&w.store, &me, &w.me.dev(0), &own, off::now()), no::Ingested::Stored { .. }));
-    let grants = no::sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![] }, off::now() + 1);
+    let grants = no::sign_own(&w.me.d[0], &me, OwnBody::Grants { mode: "all".into(), picks: vec![], left_out: None }, off::now() + 1);
     assert!(matches!(no::ingest_own(&w.store, &me, &w.me.dev(0), &grants, off::now()), no::Ingested::Stored { .. }));
     let (fid, saved) = ("a".repeat(64), "b".repeat(64));
     let card = |fid: &str, ctx: &str| {

@@ -102,13 +102,13 @@
 #pragma mark - FlutterStreamHandler methods
 
 - (FlutterError* _Nullable)onCancelWithArguments:(id _Nullable)arguments {
-  _eventSink = nil;
+  self.eventSink = nil;
   return nil;
 }
 
 - (FlutterError* _Nullable)onListenWithArguments:(id _Nullable)arguments
                                        eventSink:(nonnull FlutterEventSink)sink {
-  _eventSink = sink;
+  self.eventSink = sink;
   return nil;
 }
 

@@ -183,7 +183,7 @@ pub enum NetworkEvent {
     RoomCleared,
     Listening { address: String },
     MessageReceived { from_peer: String, text: String, timestamp: i64, message_id: String, reply_to_mid: String, link_preview: Option<LinkPreviewRef>, signature: Option<String>, public_key: Option<String>, album_id: Option<String>, is_own: bool, duplicate: bool },
-    ChannelMessageReceived { server_id: String, channel_id: String, from_peer: String, text: String, timestamp: i64, message_id: String, reply_to_mid: String, link_preview: Option<LinkPreviewRef>, signature: Option<String>, public_key: Option<String>, album_id: Option<String>, reply_to_own: bool, duplicate: bool, is_own: bool },
+    ChannelMessageReceived { server_id: String, channel_id: String, from_peer: String, text: String, timestamp: i64, message_id: String, reply_to_mid: String, link_preview: Option<LinkPreviewRef>, signature: Option<String>, public_key: Option<String>, album_id: Option<String>, mentions_me: bool, duplicate: bool, is_own: bool },
     MessageSent { to_peer: String, message_id: String, timestamp: i64, signature: Option<String>, public_key: Option<String> },
     ChannelMessageSent { server_id: String, channel_id: String, message_id: String, timestamp: i64, signature: Option<String>, public_key: Option<String> },
     MessageSendFailed { to_peer: String, error: String },
@@ -234,6 +234,11 @@ pub enum NetworkEvent {
     MessageSyncProgress { server_id: String, channel_id: String, received_count: u32, total_count: u32, older: bool, reached: Option<f64>, done: bool },
     RoleChanged { server_id: String, peer_id: String, new_role: String },
     DmSyncCompleted { peer_id: String, new_message_count: u32 },
+    /// A conversation's older history arriving newest first, for the DM pane's "Loading
+    /// older messages" line: `loaded` = rows this device took in so far in that fill,
+    /// `reached` = how far back it has come (0 to 1; `None` = no lowest point known),
+    /// `done` = the fill ended. A stalled fill sends nothing more.
+    DmHistoryProgress { peer_id: String, loaded: u32, reached: Option<f64>, done: bool },
     // -- Profile events (Phase 3.5) --
     ProfileUpdated { peer_id: String },
     /// A device list was ingested for `master_peer_id` (multi-device, Phase 6).
@@ -314,10 +319,8 @@ pub enum NetworkEvent {
     ChannelNotificationHint {
         server_id: String, channel_id: String, from_peer: String,
         message_id: String,
-        has_everyone: bool, mentioned_names: Vec<String>,
-        /// True only when the message replies to one of OUR messages. Hints
-        /// from pre-0.9.1 senders carry no reply author, so this stays false.
-        is_reply_to_own: bool,
+        /// The post mentions us, as the sender's list of names reads here.
+        mentions_me: bool,
     },
     // -- Typing indicator events (Phase 3.5) --
     TypingStarted { peer_id: String, server_id: String, channel_id: String },
@@ -882,6 +885,9 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::DmSyncCompleted { peer_id, new_message_count } => {
             hollow_log!("[HOLLOW] DM sync completed for {peer_id}: {new_message_count} new messages");
         }
+        node::NetworkEvent::DmHistoryProgress { peer_id, loaded, done, .. } => {
+            hollow_log!("[HOLLOW] Older DM history of {peer_id}: {loaded} so far (done: {done})");
+        }
         node::NetworkEvent::ProfileUpdated { peer_id } => {
             hollow_log!("[HOLLOW] Profile updated for {peer_id}");
         }
@@ -1004,8 +1010,8 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::MessageReceived { from_peer, text, timestamp, message_id, reply_to_mid, link_preview, signature, public_key, album_id, is_own, duplicate } => {
             NetworkEvent::MessageReceived { from_peer, text, timestamp, message_id, reply_to_mid, link_preview: link_preview.map(Into::into), signature, public_key, album_id: album_id.map(|a| *a), is_own, duplicate }
         }
-        node::NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, text, timestamp, message_id, reply_to_mid, link_preview, signature, public_key, album_id, reply_to_own, duplicate, is_own } => {
-            NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, text, timestamp, message_id, reply_to_mid, link_preview: link_preview.map(Into::into), signature, public_key, album_id: album_id.map(|a| *a), reply_to_own, duplicate, is_own }
+        node::NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, text, timestamp, message_id, reply_to_mid, link_preview, signature, public_key, album_id, mentions_me, duplicate, is_own } => {
+            NetworkEvent::ChannelMessageReceived { server_id, channel_id, from_peer, text, timestamp, message_id, reply_to_mid, link_preview: link_preview.map(Into::into), signature, public_key, album_id: album_id.map(|a| *a), mentions_me, duplicate, is_own }
         }
         node::NetworkEvent::MessageSent { to_peer, message_id, timestamp, signature, public_key } => {
             NetworkEvent::MessageSent { to_peer, message_id, timestamp, signature, public_key }
@@ -1079,6 +1085,9 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         }
         node::NetworkEvent::RoleChanged { server_id, peer_id, new_role } => {
             NetworkEvent::RoleChanged { server_id, peer_id, new_role }
+        }
+        node::NetworkEvent::DmHistoryProgress { peer_id, loaded, reached, done } => {
+            NetworkEvent::DmHistoryProgress { peer_id, loaded, reached, done }
         }
         node::NetworkEvent::DmSyncCompleted { peer_id, new_message_count } => {
             NetworkEvent::DmSyncCompleted { peer_id, new_message_count }
@@ -1192,10 +1201,10 @@ fn to_ffi_event(event: node::NetworkEvent) -> NetworkEvent {
         node::NetworkEvent::RelaySuspended => NetworkEvent::RelaySuspended,
         node::NetworkEvent::RelayClockOffset { offset_secs } => NetworkEvent::RelayClockOffset { offset_secs },
         node::NetworkEvent::ChannelNotificationHint {
-            server_id, channel_id, from_peer, message_id, has_everyone, mentioned_names, is_reply_to_own,
+            server_id, channel_id, from_peer, message_id, mentions_me,
         } => {
             NetworkEvent::ChannelNotificationHint {
-                server_id, channel_id, from_peer, message_id, has_everyone, mentioned_names, is_reply_to_own,
+                server_id, channel_id, from_peer, message_id, mentions_me,
             }
         }
         node::NetworkEvent::TypingStarted { peer_id, server_id, channel_id } => {
@@ -2915,7 +2924,8 @@ pub fn nudge_live_dm_fetch(sender_peer_id: String) -> Result<bool, String> {
     if get_node().lock().map_err(|e| format!("Lock poisoned: {e}"))?.is_none() {
         return Ok(false);
     }
-    let Some(room) = node::fetch::dm_wake_room(&open_local_store()?, &local_master, &sender_peer_id) else {
+    // Unreadable or no friend: the fetch node answers, and judges it again.
+    let Ok(Some(room)) = node::fetch::dm_wake_room(&open_local_store()?, &local_master, &sender_peer_id) else {
         hollow_log!("[HOLLOW-PUSH] nudge_live_dm_fetch: the wake names no friend of ours, ignored");
         return Ok(false);
     };
@@ -3004,8 +3014,8 @@ pub fn start_fetch_node(
     let id = match identity::load_existing_identity()? {
         Some(id) => id,
         None => {
-            hollow_log!("[HOLLOW-FETCH] No identity file — cannot fetch, returning empty");
-            return Ok(vec![]);
+            hollow_log!("[HOLLOW-FETCH] No identity file — cannot fetch");
+            return Err("No identity to fetch with".to_string());
         }
     };
     // The DB passphrase is MASTER-derived and must NOT change: a device-derived one
@@ -3042,8 +3052,8 @@ pub fn start_fetch_node(
         match OlmManager::load(&store)? {
             Some(olm) => olm,
             None => {
-                hollow_log!("[HOLLOW-FETCH] No Olm account — cannot decrypt, returning empty");
-                return Ok(vec![]);
+                hollow_log!("[HOLLOW-FETCH] No Olm account — cannot decrypt");
+                return Err("No Olm account to decrypt with".to_string());
             }
         }
     };
@@ -3076,36 +3086,14 @@ pub fn start_fetch_node(
         // dials the relay this install saved.
         .unwrap_or_default();
 
-    // Channel wake: load the one server's MLS group so buffered group ciphertext
-    // decrypts. A missing identity degrades to a content-free banner.
+    // Channel wake: a missing identity or a failed restore degrades to a content-free banner.
     let mut mls: Option<crate::crypto::MlsManager> = match server_room {
         Some(ref room) => {
             let store = MessageStore::open(&db_path, &passphrase)?;
-            match store.load_mls_identity() {
-                Ok(Some(_)) => {
-                    // Restore the server-wide group PLUS every restricted-channel subgroup so a
-                    // buffered restricted-channel message decrypts. The fetch node has no live
-                    // ServerState, so read the persisted state JSON to enumerate them.
-                    let mut group_keys: Vec<String> = vec![room.clone()];
-                    if let Ok(Some(state_json)) = store.load_server_state(room) {
-                        if let Ok(state) = serde_json::from_str::<crate::crdt::server_state::ServerState>(&state_json) {
-                            for cid in state.subgroup_channel_ids() {
-                                group_keys.push(crate::crypto::subgroup_id(room, &cid));
-                            }
-                        }
-                    }
-                    let restored = crate::crypto::MlsManager::load_from(&store, &group_keys)
-                        .and_then(|mgr| mgr.ok_or_else(|| "the MLS identity vanished".to_string()));
-                    match restored {
-                        Ok(m) => Some(m),
-                        Err(e) => {
-                            hollow_log!("[HOLLOW-FETCH] MLS restore failed: {e} — content-free fallback");
-                            None
-                        }
-                    }
-                }
-                _ => None,
-            }
+            node::fetch::channel_wake_mls(&store, room, &local_master).unwrap_or_else(|e| {
+                hollow_log!("[HOLLOW-FETCH] MLS restore failed: {e} — content-free fallback");
+                None
+            })
         }
         None => None,
     };
@@ -3141,7 +3129,10 @@ pub fn start_fetch_node(
 
     hollow_log!("[HOLLOW-FETCH] Fetch complete, {} messages", results.len());
 
-    Ok(results
+    // An empty answer means nothing new; a fetch that read nothing but met something
+    // unread is an error, so the caller's fallback banner stays. Unread posts beside
+    // readable ones come last as one entry with a server and no channel.
+    Ok(node::fetch::banner_answer(results)?
         .into_iter()
         .map(|dm| FetchedMessage {
             from_peer: dm.from_peer,
@@ -3310,9 +3301,11 @@ pub(crate) fn push_channel_meta_in(
         return Ok(None);
     }
     let server_name = state.name.read().clone();
+    // Empty for one we may not see now: the caller's banner then names the server alone.
     let channel_name = state
         .channels
         .get(channel_id)
+        .filter(|_| state.can_see_channel(local_master, channel_id))
         .map(|c| c.name.clone())
         .unwrap_or_default();
     let notif_level = node::fetch::channel_notification_level(store, server_id, channel_id);
@@ -4130,7 +4123,8 @@ pub fn convert_image_format(
     let p = std::path::Path::new(&source_path);
     let data = crate::node::at_rest::read_all(p)?;
     crate::node::media_budget::note_view(p);
-    crate::node::image_convert::convert_from_webp(&data, &target_format)
+    // A peer's bytes: the image gate's verdict, slots and death marks, never a bare decode.
+    crate::node::image_gate::save_as(&data, &target_format)
 }
 
 /// Get the files directory path.
@@ -4892,6 +4886,29 @@ mod link_preview_ffi_tests {
 mod tests_w4_iospush {
     use super::*;
     use node::age_gate::Platform;
+
+    /// The wake handler's fallback takes its title from here, so a channel we may not see
+    /// now gives its name to no banner.
+    #[test]
+    fn w2push_a_push_names_no_channel_we_may_not_see() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let path = tmp.path().join("meta.db").to_string_lossy().into_owned();
+        let store = MessageStore::open(&path, &"ab".repeat(32)).unwrap();
+        let mut state = crate::crdt::server_state::ServerState::new("ef".repeat(16), "Crew".into(), "owner".into());
+        state.members.insert("me".into(), crate::crdt::server_state::MemberInfo { peer_id: "me".into(), display_name: "Me".into() });
+        let cid = state.channels.keys().next().unwrap().clone();
+        state.channels.get_mut(&cid).unwrap().name = "layoffs".into();
+        let sid = state.server_id.clone();
+        let mut named = |visibility| {
+            state.channels.get_mut(&cid).unwrap().visibility = visibility;
+            store.save_server_state(&sid, &serde_json::to_string(&state).unwrap()).unwrap();
+            push_channel_meta_in(&store, "me", &sid, &cid, Platform::Desktop).unwrap().unwrap()
+        };
+        use crate::crdt::server_state::ChannelVisibility;
+        assert_eq!(named(ChannelVisibility::Everyone).channel_name, "layoffs");
+        let hidden = named(ChannelVisibility::AdminPlus);
+        assert_eq!((hidden.server_name.as_str(), hidden.channel_name.as_str()), ("Crew", ""), "a hidden channel is named");
+    }
 
     /// A push names a server only where this device shows it: a phone that hides it as
     /// age-restricted holds no such server for a wake, and an allowed 18+ server is

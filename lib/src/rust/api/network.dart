@@ -1685,7 +1685,7 @@ sealed class NetworkEvent with _$NetworkEvent {
     String? signature,
     String? publicKey,
     String? albumId,
-    required bool replyToOwn,
+    required bool mentionsMe,
     required bool duplicate,
     required bool isOwn,
   }) = NetworkEvent_ChannelMessageReceived;
@@ -1832,6 +1832,17 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String peerId,
     required int newMessageCount,
   }) = NetworkEvent_DmSyncCompleted;
+
+  /// A conversation's older history arriving newest first, for the DM pane's "Loading
+  /// older messages" line: `loaded` = rows this device took in so far in that fill,
+  /// `reached` = how far back it has come (0 to 1; `None` = no lowest point known),
+  /// `done` = the fill ended. A stalled fill sends nothing more.
+  const factory NetworkEvent.dmHistoryProgress({
+    required String peerId,
+    required int loaded,
+    double? reached,
+    required bool done,
+  }) = NetworkEvent_DmHistoryProgress;
   const factory NetworkEvent.profileUpdated({required String peerId}) =
       NetworkEvent_ProfileUpdated;
 
@@ -2020,12 +2031,9 @@ sealed class NetworkEvent with _$NetworkEvent {
     required String channelId,
     required String fromPeer,
     required String messageId,
-    required bool hasEveryone,
-    required List<String> mentionedNames,
 
-    /// True only when the message replies to one of OUR messages. Hints
-    /// from pre-0.9.1 senders carry no reply author, so this stays false.
-    required bool isReplyToOwn,
+    /// The post mentions us, as the sender's list of names reads here.
+    required bool mentionsMe,
   }) = NetworkEvent_ChannelNotificationHint;
   const factory NetworkEvent.typingStarted({
     required String peerId,

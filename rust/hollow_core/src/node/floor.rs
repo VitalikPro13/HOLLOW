@@ -272,7 +272,7 @@ pub(crate) fn drive_grants(
                 super::olm_lane::carry(ws_cmd_tx, &device, Some(&room), &msg, super::olm_lane::NoSession::Queue);
             }
             crate::hollow_log!("[HOLLOW-CRDT] Handing our settling of {sid} and door {n} to {device}, a member it brought back");
-            let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendDirect { room_code: sid.clone(), target_peer: device.clone(), data });
+            let _ = ws_cmd_tx.send(super::ws_client::WsCommand::SendDirect { room_code: sid.clone(), target_peer: device.clone(), data, quiet: false });
             grant.sent.insert((device, n));
             handed += 1;
         }

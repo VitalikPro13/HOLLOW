@@ -10,7 +10,7 @@
 //! refused, never sent with whatever it carries; any other file keeps its bytes.
 //! A file is judged by its bytes: its name decides only what bytes no format
 //! claims, and which maker's clean a camera raw takes. A movie of sound keeps
-//! its tags and loses only where and on what it was recorded (HOL-SEC-283).
+//! its tags and loses only where, when and on what it was recorded (HOL-SEC-283).
 
 use std::ops::Range;
 use std::path::Path;
@@ -596,21 +596,31 @@ fn strip_isobmff_video(d: &mut [u8]) -> Result<(), String> {
 }
 
 /// Strips a movie of sound of where and when it was recorded and on what:
-/// `©xyz` and 3GPP `loci` user data, and in QuickTime's key list (`mdta`) the
-/// location, capture date, make and model keys. Its tags (title, artist,
-/// cover) stay as 0.14 sent them. A walk that fails refuses the file: past
-/// the failure it cannot tell what is left (HOL-SEC-287). A recording cut
-/// short in its `mdat` keeps its bytes only while it names no place.
+/// `©xyz` and 3GPP `loci` user data, in QuickTime's key list (`mdta`) the
+/// location, date, make and model keys, the date boxes of [`SOUND_DATES`], an
+/// XMP packet, a producer's wall clock (`prft`), and the times of its movie,
+/// track and media headers, as a video's walk zeroes them. Its iTunes tags
+/// (title, artist, cover, a song's year) stay as 0.14 sent them. A walk that
+/// fails refuses the file: past the failure it cannot tell what is left
+/// (HOL-SEC-287). A recording cut short in its `mdat` keeps its bytes but its
+/// dates only while it names no place.
 pub(crate) fn strip_sound(d: &mut [u8]) -> Result<(), String> {
     #[cfg(test)]
     super::strip_stream::parity::sound(d);
-    let (found, cut_short) = sound_places(d)?;
+    let (found, dated, cut_short) = sound_places(d)?;
     if cut_short && !found.is_empty() {
         return Err("a recording cut short names a place".into());
     }
     for b in found {
         if &b.kind == b"meta" {
             strip_capture_keys(d, &b)?;
+        } else {
+            to_free(d, &b);
+        }
+    }
+    for b in dated {
+        if time_header(&b.kind) {
+            zero_times(d, &b)?;
         } else {
             to_free(d, &b);
         }
@@ -624,11 +634,30 @@ pub(crate) fn strip_sound(d: &mut [u8]) -> Result<(), String> {
 /// The boxes a movie of sound names a place in.
 pub(crate) const SOUND_PLACES: &[&[u8; 4]] = &[b"\xA9xyz", b"loci"];
 
-/// The `©xyz` and `loci` boxes and the `mdta` key lists of a movie of sound,
-/// read before any is changed, and whether its last box is an `mdat` cut
-/// short (a recording stopped mid-write): the walk never reads a sound's
-/// samples, so it is still whole.
-fn sound_places(d: &[u8]) -> Result<(Vec<Bx>, bool), String> {
+/// The user data boxes a movie of sound names its recording date in:
+/// QuickTime's `©day` and `date`, 3GPP's `yrrc`. A song's year is another
+/// `©day`, inside its iTunes tags (`ilst`), and stays.
+pub(crate) const SOUND_DATES: &[&[u8; 4]] = &[b"\xA9day", b"date", b"yrrc"];
+
+/// Whether a box is a header that keeps its times beside fields a player needs.
+pub(crate) fn time_header(kind: &[u8; 4]) -> bool {
+    matches!(kind, b"mvhd" | b"tkhd" | b"mdhd")
+}
+
+/// Whether a box holds an XMP packet, which names dates and places. A sound's
+/// walk frees no other `uuid`: Smooth Streaming (PIFF) keeps the licence data
+/// a player needs for a protected file in one, in `moov`.
+fn xmp_box(d: &[u8], b: &Bx) -> bool {
+    &b.kind == b"uuid" && d.get(b.fields..b.body) == Some(&XMP_UUID[..])
+}
+
+/// The `©xyz` and `loci` boxes and the `mdta` key lists of a movie of sound;
+/// its `mvhd`, `tkhd` and `mdhd` headers where `strip_moov` zeroes a video's
+/// times and the boxes freed for the date they hold; all read before any is
+/// changed, and whether its last box is an `mdat` cut short (a recording
+/// stopped mid-write): the walk never reads a sound's samples, so it is still
+/// whole.
+fn sound_places(d: &[u8]) -> Result<(Vec<Bx>, Vec<Bx>, bool), String> {
     let (top, cut_short) = match boxes(d, 0..d.len(), true) {
         Ok(top) => (top, false),
         Err(e) => {
@@ -645,13 +674,20 @@ fn sound_places(d: &[u8]) -> Result<(Vec<Bx>, bool), String> {
         }
     };
     let mut found = Vec::new();
+    let mut dated: Vec<Bx> = top.iter().filter(|b| &b.kind == b"prft" || xmp_box(d, b)).collect();
     // User data at the top level too, which a video's walk frees.
     let mut holders: Vec<Bx> = top.iter().filter(|b| user_data(&b.kind)).collect();
     for moov in top.iter().filter(|b| &b.kind == b"moov") {
         let kids = boxes(d, moov.body..moov.end, false)?;
         holders.extend(kids.iter().filter(|b| user_data(&b.kind)));
+        dated.extend(kids.iter().filter(|b| &b.kind == b"mvhd" || xmp_box(d, b)));
         for trak in kids.iter().filter(|b| &b.kind == b"trak") {
-            holders.extend(boxes(d, trak.body..trak.end, false)?.iter().filter(|b| user_data(&b.kind)));
+            let tkids = boxes(d, trak.body..trak.end, false)?;
+            holders.extend(tkids.iter().filter(|b| user_data(&b.kind)));
+            dated.extend(tkids.iter().filter(|b| &b.kind == b"tkhd" || xmp_box(d, b)));
+            if let Some(mdia) = find(&tkids, b"mdia") {
+                dated.extend(find(&boxes(d, mdia.body..mdia.end, false)?, b"mdhd"));
+            }
         }
     }
     for h in holders {
@@ -665,12 +701,13 @@ fn sound_places(d: &[u8]) -> Result<(Vec<Bx>, bool), String> {
         for k in boxes(d, h.body..h.end, true)?.iter() {
             match &k.kind {
                 kind if SOUND_PLACES.contains(&kind) => found.push(k),
+                kind if SOUND_DATES.contains(&kind) => dated.push(k),
                 b"meta" if recorder_keys(d, &k)?.is_some() => found.push(k),
                 _ => {}
             }
         }
     }
-    Ok((found, cut_short))
+    Ok((found, dated, cut_short))
 }
 
 /// Whether the box at `at` is an `mdat` whose size runs past the file's end.
@@ -683,10 +720,20 @@ fn cut_mdat(d: &[u8], at: usize) -> bool {
     d.get(at + 4..at + 8) == Some(b"mdat") && size.is_ok_and(|s| s > (d.len() - at) as u64)
 }
 
-/// A key a recorder writes about the capture rather than the recording.
+/// The keys that name a date whole, in any letter case.
+pub(crate) const DATE_KEYS: &[&[u8]] = &[b"creation_time", b"date"];
+/// How every maker's creation date key ends, Apple's included.
+pub(crate) const DATE_KEY_ENDING: &[u8; 12] = b"creationdate";
+
+/// A key a recorder writes about the capture rather than the recording. ffmpeg
+/// can put a song's own tags in such a list, where its `date` reads the same
+/// and goes.
 fn capture_key(name: &[u8]) -> bool {
     let apple = name.strip_prefix(b"com.apple.quicktime.").unwrap_or(b"");
-    location_key(name) || [&b"creationdate"[..], b"make", b"model"].contains(&apple)
+    location_key(name)
+        || [&b"make"[..], b"model"].contains(&apple)
+        || DATE_KEYS.iter().any(|k| name.eq_ignore_ascii_case(k))
+        || name.last_chunk().is_some_and(|end: &[u8; 12]| end.eq_ignore_ascii_case(DATE_KEY_ENDING))
 }
 
 fn location_key(name: &[u8]) -> bool {
@@ -783,8 +830,9 @@ fn strip_movie(d: &mut [u8], budget: &mut Budget) -> Result<(), String> {
             // Samsung's `sefd` (SEF) holds the capture time, the network's
             // country code, a hash of the original path and embedded media;
             // only padding says nothing (HOL-SEC-309). A clip in a movie
-            // plays nowhere (HOL-SEC-310).
-            b"uuid" | b"gps " | b"sefd" | b"mpvd" => to_free(d, &b),
+            // plays nowhere (HOL-SEC-310). A live encoder's `prft` holds the
+            // wall clock of each fragment.
+            b"uuid" | b"gps " | b"sefd" | b"mpvd" | b"prft" => to_free(d, &b),
             k if user_data(k) => free_meta(d, &b, budget)?,
             _ => {}
         }
@@ -2819,9 +2867,10 @@ fn note_entries(t: Tiff, ifd: usize, base: usize, tags: &[u16], budget: &mut Bud
     (0..n).map(|k| t.entry(ifd, k)).filter(|e| e.as_ref().map_or(true, |e| tags.contains(&e.tag))).collect()
 }
 
-/// Canon's metadata box in a CR3's `moov`, and the XMP box at its top level.
+/// Canon's metadata box in a CR3's `moov`.
 const CR3_CANON: [u8; 16] = [0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0, 0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48];
-const CR3_XMP: [u8; 16] = [0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC];
+/// The `uuid` box holding an XMP packet, in a CR3 or a movie.
+pub(crate) const XMP_UUID: [u8; 16] = [0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC];
 
 /// Removes a CR3's location in place: its GPS box (CMT4) becomes an empty
 /// GPS IFD, its IFD0 and Exif boxes (CMT1, CMT2) take the TIFF raw clean and
@@ -2842,7 +2891,7 @@ fn strip_cr3(d: &mut [u8]) -> Result<(), String> {
                     strip_cr3_metadata(d, &c)?;
                 }
             }
-        } else if &b.kind == b"uuid" && d[b.fields..b.body] == CR3_XMP {
+        } else if &b.kind == b"uuid" && d[b.fields..b.body] == XMP_UUID {
             to_free(d, &b);
         }
     }
@@ -2993,7 +3042,86 @@ pub(crate) mod fixtures {
         bx(kind, &[&[version, 0, 0, 0][..], body].concat())
     }
 
-    const STAMP: [u8; 4] = [0xE1, 0x23, 0x45, 0x67];
+    /// The creation and modification time every fixture's movie headers carry.
+    pub(crate) const STAMP: [u8; 4] = [0xE1, 0x23, 0x45, 0x67];
+
+    /// The creation and modification time bytes of every `mvhd`, `tkhd` and
+    /// `mdhd` in `d`, found by their names (fixtures hold them nowhere else).
+    pub(crate) fn header_times(d: &[u8]) -> Vec<std::ops::Range<usize>> {
+        let mut out = Vec::new();
+        for kind in [b"mvhd", b"tkhd", b"mdhd"] {
+            for (i, _) in d.windows(4).enumerate().filter(|(_, w)| w == kind) {
+                let span = if d[i + 4] == 1 { 16 } else { 8 };
+                out.push(i + 8..i + 8 + span);
+            }
+        }
+        out
+    }
+
+    /// `d` with every header time zeroed: what the strip leaves of a movie
+    /// that holds nothing else to remove.
+    pub(crate) fn undated(d: &[u8]) -> Vec<u8> {
+        let mut out = d.to_vec();
+        for r in header_times(d) {
+            out[r].fill(0);
+        }
+        out
+    }
+
+    /// The day every dated sound fixture's text dates name.
+    pub(crate) const DAY: &[u8] = b"2026-06-01";
+
+    /// `extra` put at the end of the box `path` names (outermost first, each the
+    /// first of its kind directly inside the one before; none = the file's end),
+    /// every size on the way grown to hold it.
+    pub(crate) fn put_in(d: &[u8], path: &[&[u8; 4]], extra: &[u8]) -> Vec<u8> {
+        let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
+        for kind in path {
+            let mut at = spans.last().map_or(0, |s| s.start + 8);
+            while d[at + 4..at + 8] != **kind {
+                at += u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+            }
+            spans.push(at..at + u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) as usize);
+        }
+        let end = spans.last().map_or(d.len(), |s| s.end);
+        let mut out = [&d[..end], extra, &d[end..]].concat();
+        for r in spans {
+            out[r.start..r.start + 4].copy_from_slice(&((r.len() + extra.len()) as u32).to_be_bytes());
+        }
+        out
+    }
+
+    /// `b` as the strip frees it: `free` padding of the same size.
+    pub(crate) fn freed(b: &[u8]) -> Vec<u8> {
+        [&b[..4], b"free", &vec![0; b.len() - 8]].concat()
+    }
+
+    /// A box, its name in failures, and the paths ([`put_in`]) it is tried at.
+    pub(crate) type DateBox = (&'static str, Vec<u8>, Vec<Vec<&'static [u8; 4]>>);
+
+    /// Boxes that name when a recording was made, each with where a sound's
+    /// walk looks for it: QuickTime's `date` and `©day`, 3GPP's `yrrc`, an
+    /// XMP packet, a producer's wall clock.
+    pub(crate) fn date_boxes() -> Vec<DateBox> {
+        let user_data = || vec![vec![b"moov", b"udta"], vec![b"moov", b"trak", b"udta"], vec![b"udta"]];
+        let text = |kind: &[u8; 4]| bx(kind, &[&[0, 10, 0x55, 0xC4][..], DAY].concat());
+        let xmp = [&super::XMP_UUID[..], b"<xmp:CreateDate>", DAY].concat();
+        let prft = full(b"prft", 1, &[&[0, 0, 0, 1][..], &[0xEE; 8], &[0; 8]].concat());
+        vec![
+            ("date", text(b"date"), user_data()),
+            ("\u{A9}day", text(b"\xA9day"), user_data()),
+            ("yrrc", full(b"yrrc", 0, &2026u16.to_be_bytes()), user_data()),
+            ("xmp", bx(b"uuid", &xmp), vec![vec![], vec![b"moov"], vec![b"moov", b"trak"]]),
+            ("prft", prft, vec![vec![]]),
+        ]
+    }
+
+    /// A tagged sound with empty user data in its first track and at its end,
+    /// so every place [`date_boxes`] names is there.
+    pub(crate) fn sound_with_user_data() -> Vec<u8> {
+        let song = put_in(&sound_with_tags(b"M4A ", false), &[b"moov", b"trak"], &bx(b"udta", &[]));
+        [song, bx(b"udta", &[])].concat()
+    }
 
     fn track(id: u8, handler: &[u8; 4], sample_offset: u32, sample_len: u32) -> Vec<u8> {
         let tkhd = full(b"tkhd", 0, &[&STAMP[..], &STAMP, &[0, 0, 0, id], &[0; 68]].concat());
@@ -5108,8 +5236,9 @@ mod tests {
     }
 
     /// A file holding no photo or video keeps its bytes whatever it is named,
-    /// as before; under a photo's or video's name it is refused, as before,
-    /// and under a sound movie's name since 0.15 (HOL-SEC-287).
+    /// as before (a movie of sound all but its header times, since 0.16);
+    /// under a photo's or video's name it is refused, as before, and under a
+    /// sound movie's name since 0.15 (HOL-SEC-287).
     #[test]
     fn a_file_that_holds_no_photo_or_video_keeps_its_bytes() {
         let m4a = sound_with_tags(b"M4A ", false);
@@ -5126,8 +5255,9 @@ mod tests {
             &m4a,
         ];
         for d in files {
+            let kept = if d == m4a.as_slice() { super::fixtures::undated(d) } else { d.to_vec() };
             for name in ["", "bin", "txt", "heics", "heifs", "avifs", "mpo", "qt", "lrv", "insv", "360", "aac"] {
-                assert_eq!(strip_for_send(name, d.to_vec()).as_deref(), Ok(d), "{:?} named .{name}", &d[..8]);
+                assert_eq!(strip_for_send(name, d.to_vec()), Ok(kept.clone()), "{:?} named .{name}", &d[..8]);
             }
             let as_sound = strip_for_send("m4a", d.to_vec());
             assert_eq!(as_sound.is_ok(), d == m4a.as_slice(), "{:?} named .m4a", &d[..8]);
@@ -5287,7 +5417,7 @@ mod tests {
         for brand in [b"M4A ", b"isom", b"mp42", b"dash", b"qt  "] {
             let song = sound_with_tags(brand, false);
             for name in ["m4a", "aac", "", "bin", "m4b"] {
-                assert_eq!(strip_for_send(name, song.clone()).as_deref(), Ok(song.as_slice()), "{brand:?} .{name}");
+                assert_eq!(strip_for_send(name, song.clone()), Ok(super::fixtures::undated(&song)), "{brand:?} .{name}");
             }
             // Under a video's name it is cleaned as one, as before.
             assert!(!holds(&strip_for_send("mp4", song.clone()).unwrap(), SONG_TITLE), "{brand:?} .mp4");
@@ -5305,11 +5435,11 @@ mod tests {
                 assert!(!holds(&strip_for_send(name, video.clone()).expect("cleans"), LOCATION), "{brand:?} video .{name}");
             }
         }
-        // A sound movie that does not parse keeps its bytes, unless it names a
-        // place.
+        // A sound movie cut short in its samples keeps its bytes but its
+        // times, unless it names a place.
         let cut = |d: Vec<u8>| d[..d.len() - 5].to_vec();
         let song = cut(sound_with_tags(b"M4A ", false));
-        assert_eq!(strip_for_send("m4a", song.clone()), Ok(song));
+        assert_eq!(strip_for_send("m4a", song.clone()), Ok(super::fixtures::undated(&song)));
         assert!(strip_for_send("m4a", cut(sound_with_tags(b"M4A ", true))).is_err());
         // A movie whose track overruns still shows its sound handlers, and
         // is refused: its walk cannot see past the track (HOL-SEC-287).
@@ -7354,7 +7484,7 @@ mod offset_sums {
 mod hol287 {
     //! HOL-SEC-287: a movie of sound whose walk fails is refused unless the
     //! walk still proves it clean.
-    use super::fixtures::{bx, full, sound_with_tags, LOCATION, SONG_TITLE};
+    use super::fixtures::{bx, full, put_in, sound_with_tags, LOCATION, SONG_TITLE};
     use super::hol277::holds;
     use super::*;
 
@@ -7367,27 +7497,6 @@ mod hol287 {
     fn at(d: &[u8], kind: &[u8; 4], nth: usize) -> Range<usize> {
         let k = d.windows(4).enumerate().filter(|(_, w)| w == kind).nth(nth).expect("box").0 - 4;
         k..k + u32::from_be_bytes(d[k..k + 4].try_into().unwrap()) as usize
-    }
-
-    /// `extra` appended inside the box `path` names (outermost first, each
-    /// the first of its kind after the one before), every size on the way
-    /// grown to hold it.
-    fn put_in(d: &[u8], path: &[&[u8; 4]], extra: &[u8]) -> Vec<u8> {
-        let mut spans = Vec::new();
-        let mut from = 0;
-        for kind in path {
-            let r = at(&d[from..], kind, 0);
-            let r = from + r.start..from + r.end;
-            from = r.start + 8;
-            spans.push(r);
-        }
-        let end = spans.last().expect("path").end;
-        let mut out = [&d[..end], extra, &d[end..]].concat();
-        for r in spans {
-            let size = (r.len() + extra.len()) as u32;
-            out[r.start..r.start + 4].copy_from_slice(&size.to_be_bytes());
-        }
-        out
     }
 
     /// A healthy song with a `loci` in `moov`'s `udta`.
@@ -7591,12 +7700,12 @@ mod hol287 {
         }
     }
 
-    /// An honest recording cut short with no place keeps its bytes, and a
-    /// healthy one still loses only its place.
+    /// An honest recording cut short with no place keeps its bytes but its
+    /// header times, and a healthy one still loses only its place and times.
     #[test]
     fn a_clean_recording_cut_short_keeps_its_bytes() {
         let song = cut(&sound_with_tags(b"M4A ", false), 5);
-        assert_eq!(strip_for_send("m4a", song.clone()), Ok(song));
+        assert_eq!(strip_for_send("m4a", song.clone()), Ok(super::fixtures::undated(&song)));
         let d = located_song();
         let out = strip_for_send("m4a", d.clone()).expect("cleans");
         assert!(!holds(&out, LOCATION) && holds(&out, SONG_TITLE) && out.len() == d.len());
@@ -7668,7 +7777,7 @@ mod hol287 {
         assert!(strip_for_send("m4a", damaged).is_err());
         // Moov first and cut in its samples stays the one cut read as whole.
         let clean = cut(&song, 5);
-        assert_eq!(strip_for_send("m4a", clean.clone()), Ok(clean));
+        assert_eq!(strip_for_send("m4a", clean.clone()), Ok(super::fixtures::undated(&clean)));
     }
 
     /// User data at the top level is walked as a sound's own (review L6).
@@ -8051,5 +8160,233 @@ mod hol289 {
         let mut bad = tiff.clone();
         bad[icc] += 69;
         assert!(strip_for_send("tif", bad).is_err(), "a profile that does not add up");
+    }
+}
+
+#[cfg(test)]
+mod sound_dates {
+    //! A movie of sound loses the times in its movie, track and media headers
+    //! (`mvhd`, `tkhd`, `mdhd`) as a video does: a recorder writes the
+    //! recording's date there (S9 fleet, J9).
+    use super::fixtures::{
+        bx, date_boxes, freed, full, header_times, mp4_with_location, put_in, sound_with_tags, sound_with_user_data, undated, DAY, LOCATION,
+        SONG_TITLE, STAMP,
+    };
+    use super::hol277::holds;
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node/image_check_fixtures").join(name)).expect("fixture")
+    }
+
+    /// `d` with the first header of `kind` replaced by `with`, every box
+    /// holding it (`moov`, `trak`, `mdia`: the first of each) resized.
+    fn swap_first(d: &[u8], kind: &[u8; 4], with: &[u8]) -> Vec<u8> {
+        let size = |d: &[u8], at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+        let at = d.windows(4).position(|w| w == kind).expect("box") - 4;
+        let len = size(d, at);
+        let mut out = [&d[..at], with, &d[at + len..]].concat();
+        for holder in [b"moov", b"trak", b"mdia"] {
+            let h = d.windows(4).position(|w| w == holder).expect("holder") - 4;
+            if h < at && at < h + size(d, h) {
+                let grown = size(d, h) + with.len() - len;
+                out[h..h + 4].copy_from_slice(&(grown as u32).to_be_bytes());
+            }
+        }
+        out
+    }
+
+    /// A recording loses every header time, a version 1 header's 64-bit ones
+    /// too, and nothing else: its tags, cover and samples stay byte for byte.
+    #[test]
+    fn a_recording_loses_its_header_times_and_keeps_its_tags() {
+        for brand in [b"M4A ", b"M4B ", b"isom", b"mp42", b"qt  "] {
+            let song = sound_with_tags(brand, false);
+            assert!(holds(&song, &STAMP), "premise: dated");
+            for name in ["m4a", "m4b", "3ga", "aac", "bin", ""] {
+                assert_eq!(strip_for_send(name, song.clone()), Ok(undated(&song)), "{brand:?} .{name}");
+            }
+            let out = strip_for_send("m4a", sound_with_tags(brand, true)).expect("cleans");
+            assert!(!holds(&out, &STAMP) && !holds(&out, LOCATION), "{brand:?}: the date and the place go");
+            assert!(holds(&out, SONG_TITLE) && holds(&out, b"COVER") && holds(&out, b"AAC-FRAME-BYTES"), "{brand:?}");
+        }
+        // A version 1 movie header: 64-bit times, the timescale after them kept.
+        let v1 = full(b"mvhd", 1, &[&[0x11; 8][..], &[0x22; 8], &[0, 0, 0x03, 0xE8], &[0, 0, 0, 0, 0, 0, 0x03, 0xE8], &[0; 80]].concat());
+        let song = sound_with_tags(b"M4A ", false);
+        let old = song.windows(4).position(|w| w == b"mvhd").unwrap() - 4;
+        let moov = song.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let old_len = u32::from_be_bytes(song[old..old + 4].try_into().unwrap()) as usize;
+        let mut wide = [&song[..old], &v1, &song[old + old_len..]].concat();
+        let moov_len = u32::from_be_bytes(wide[moov..moov + 4].try_into().unwrap()) as usize + v1.len() - old_len;
+        wide[moov..moov + 4].copy_from_slice(&(moov_len as u32).to_be_bytes());
+        let out = strip_for_send("m4a", wide.clone()).expect("cleans");
+        assert!(!holds(&out, &[0x11; 8]) && !holds(&out, &[0x22; 8]), "both 64-bit times go");
+        assert_eq!(out, undated(&wide));
+        // A real ffmpeg recording dated 2026-06-01 12:00 UTC in all three headers.
+        let real = fixture("sound_dated.m4a");
+        let times = header_times(&real);
+        assert!(times.len() == 3 && times.iter().all(|r| real[r.clone()].iter().any(|b| *b != 0)), "premise: dated");
+        for name in ["m4a", "bin", "3ga"] {
+            let out = strip_for_send(name, real.clone()).expect("cleans");
+            assert_eq!(out, undated(&real), ".{name}");
+            assert!(holds(&out, SONG_TITLE), ".{name}: its title stays");
+        }
+    }
+
+    /// A recording cut short in its samples still leaves, without its times;
+    /// one naming a place is still refused.
+    #[test]
+    fn a_recording_cut_short_loses_its_times_and_still_leaves() {
+        let song = sound_with_tags(b"M4A ", false);
+        let cut = song[..song.len() - 5].to_vec();
+        assert_eq!(strip_for_send("m4a", cut.clone()), Ok(undated(&cut)));
+        let located = sound_with_tags(b"M4A ", true);
+        assert!(strip_for_send("m4a", located[..located.len() - 5].to_vec()).is_err());
+    }
+
+    /// A header too short to hold its times refuses a recording as it refuses
+    /// a video: the walk cannot say the date is gone.
+    #[test]
+    fn a_header_too_short_for_its_times_refuses_the_recording() {
+        let song = sound_with_tags(b"M4A ", false);
+        for kind in [b"mvhd", b"tkhd", b"mdhd"] {
+            for (version, held) in [(0u8, 7), (1, 15)] {
+                let bad = swap_first(&song, kind, &full(kind, version, &vec![0x33; held]));
+                for name in ["m4a", "bin", "mp4"] {
+                    assert!(strip_for_send(name, bad.clone()).is_err(), "{kind:?} v{version} .{name}");
+                }
+                // Long enough, it is cleaned.
+                let fits = swap_first(&song, kind, &full(kind, version, &vec![0x33; held + 1]));
+                assert!(strip_for_send("m4a", fits).is_ok_and(|b| !holds(&b, &[0x33; 8])), "{kind:?} v{version} fits");
+            }
+        }
+    }
+
+    /// `d` with the first box of `kind` freed and every header time zeroed.
+    fn without(d: &[u8], kind: &[u8; 4]) -> Vec<u8> {
+        let mut out = undated(d);
+        let at = d.windows(4).position(|w| w == kind).expect("box") - 4;
+        let end = at + u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+        out[at..end].copy_from_slice(&freed(&d[at..end]));
+        out
+    }
+
+    /// Real recordings: the `date` Apple's export writes for a creation date,
+    /// ffmpeg's QuickTime `©day` and 3GPP `yrrc` and the dates of a key list go
+    /// (review F1), and nothing else but the header times.
+    #[test]
+    fn a_real_recording_loses_the_dates_in_its_user_data() {
+        for (file, kind) in [("sound_apple_date.m4a", b"date"), ("sound_qt_day.m4a", b"\xA9day"), ("sound_3gpp_yrrc.3ga", b"yrrc")] {
+            let real = fixture(file);
+            for name in ["m4a", "3ga", "bin"] {
+                assert_eq!(strip_for_send(name, real.clone()), Ok(without(&real, kind)), "{file} .{name}");
+            }
+        }
+        let real = fixture("sound_mdta_dates.m4a");
+        let out = strip_for_send("m4a", real.clone()).expect("cleans");
+        assert_eq!(real.windows(DAY.len()).filter(|w| *w == DAY).count(), 3, "premise: three dated keys");
+        assert!(!holds(&out, DAY) && holds(&out, SONG_TITLE) && holds(&out, b"mdtatitle"));
+        for key in [&b"mdtadate"[..], b"creation_time", b"creationdate"] {
+            assert!(holds(&real, key) && !holds(&out, key), "{}", String::from_utf8_lossy(key));
+        }
+    }
+
+    /// Every date box goes at every level the walk reads, sizes kept, nothing
+    /// else touched; a recording cut short still leaves, without them.
+    #[test]
+    fn a_recording_loses_every_date_box_and_nothing_else() {
+        let song = sound_with_user_data();
+        for (what, date, places) in date_boxes() {
+            for path in places {
+                let dated = put_in(&song, &path, &date);
+                assert_eq!(strip_for_send("m4a", dated), Ok(undated(&put_in(&song, &path, &freed(&date)))), "{what} in {path:?}");
+            }
+        }
+        let song = sound_with_tags(b"M4A ", false);
+        for (what, date, places) in date_boxes() {
+            let Some(path) = places.iter().find(|p| p.first() == Some(&b"moov")) else { continue };
+            let cut = |b: &[u8]| {
+                let d = put_in(&song, path, b);
+                d[..d.len() - 5].to_vec()
+            };
+            assert_eq!(strip_for_send("m4a", cut(&date)), Ok(undated(&cut(&freed(&date)))), "{what}, cut short");
+        }
+    }
+
+    /// A `uuid` box that is no XMP packet stays with a sound: Smooth
+    /// Streaming's (PIFF) keeps the licence a player needs there.
+    #[test]
+    fn a_recording_keeps_a_uuid_box_that_is_no_xmp() {
+        let mut piff = vec![0xD0, 0x8A, 0x4F, 0x18, 0x10, 0xF3, 0x4A, 0x82, 0xB6, 0xC8, 0x32, 0xD8, 0xAB, 0xA1, 0x83, 0xD3];
+        piff.extend(b"\0\0\0\0LICENCE");
+        let song = sound_with_tags(b"M4A ", false);
+        for path in [&[][..], &[b"moov"], &[b"moov", b"trak"]] {
+            let d = put_in(&song, path, &bx(b"uuid", &piff));
+            assert_eq!(strip_for_send("m4a", d.clone()), Ok(undated(&d)), "{path:?}");
+        }
+    }
+
+    /// A key list loses the keys that name a date, in any letter case, and
+    /// keeps the ones that only look like one.
+    #[test]
+    fn a_key_list_loses_every_date_key() {
+        let hdlr = full(b"hdlr", 0, &[&[0u8; 4][..], b"mdta", &[0; 13]].concat());
+        let out = |name: &[u8]| {
+            let keys = full(b"keys", 0, &[&[0, 0, 0, 1][..], &bx(b"mdta", name)].concat());
+            let value = bx(&1u32.to_be_bytes(), &bx(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0][..], DAY].concat()));
+            let meta = full(b"meta", 0, &[hdlr.clone(), keys, bx(b"ilst", &value)].concat());
+            strip_for_send("m4a", put_in(&sound_with_tags(b"M4A ", false), &[b"moov"], &meta)).expect("cleans")
+        };
+        let gone = ["creation_time", "date", "DATE", "creationdate", "com.apple.quicktime.creationdate", "com.example.a.recorder.creationDate"];
+        for name in gone {
+            let out = out(name.as_bytes());
+            assert!(!holds(&out, DAY) && !holds(&out, name.as_bytes()), "{name}");
+        }
+        for name in ["update", "date_format", "creation_times", "com.apple.quicktime.year", "reationdate", "x"] {
+            let out = out(name.as_bytes());
+            assert!(holds(&out, DAY) && holds(&out, name.as_bytes()), "{name}");
+        }
+    }
+
+    /// A song's iTunes tags, its year (`©day` in `ilst`) included, are the
+    /// song's: a real ffmpeg M4A changes in its header times alone.
+    #[test]
+    fn a_songs_tags_and_year_stay_byte_for_byte() {
+        let song = fixture("sound_song_tags.m4a");
+        for tag in [SONG_TITLE, b"THE-ARTIST", b"THE-ALBUM", b"\xA9day", b"1994", b"\x89PNG"] {
+            assert!(holds(&song, tag), "premise: tagged");
+        }
+        for name in ["m4a", "m4b", "bin"] {
+            assert_eq!(strip_for_send(name, song.clone()), Ok(undated(&song)), ".{name}");
+        }
+    }
+
+    /// A producer's wall clock (`prft`) before each fragment goes from sound
+    /// and video alike, every byte keeping its place (review F2).
+    #[test]
+    fn a_fragmented_file_loses_its_wall_clock() {
+        let files = [("sound_prft.m4a", "m4a", 3), ("sound_prft.m4a", "bin", 3), ("sound_prft.m4a", "mp4", 3), ("video_prft.mp4", "mp4", 1), ("video_prft.mp4", "m4a", 1)];
+        for (file, name, left) in files {
+            let real = fixture(file);
+            let clocks: Vec<usize> = real.windows(4).enumerate().filter(|(_, w)| w == b"prft").map(|(i, _)| i - 4).collect();
+            assert_eq!(clocks.len(), left, "premise: {file}");
+            let out = strip_for_send(name, real.clone()).expect("cleans");
+            assert_eq!(out.len(), real.len());
+            for at in &clocks {
+                assert_eq!(out[*at..at + 32], freed(&real[*at..at + 32]), "{file} .{name}");
+            }
+            let first = clocks[0];
+            let mut want = real.clone();
+            for at in &clocks {
+                want[*at..at + 32].copy_from_slice(&freed(&real[*at..at + 32]));
+            }
+            assert_eq!(out[first..], want[first..], "{file} .{name}: the fragments stay");
+        }
+        // Cut short inside its first fragment's samples, it still leaves without the clock.
+        let real = fixture("sound_prft.m4a");
+        let second = real.windows(4).enumerate().filter(|(_, w)| *w == b"prft").nth(1).expect("prft").0 - 4;
+        assert!(strip_for_send("m4a", real[..second - 5].to_vec()).is_ok_and(|b| !holds(&b, b"prft") && holds(&b, SONG_TITLE)));
+        let video = [mp4_with_location(), date_boxes().pop().expect("prft").1].concat();
+        assert!(!holds(&strip_for_send("mp4", video).expect("cleans"), &[0xEE; 8]));
     }
 }
