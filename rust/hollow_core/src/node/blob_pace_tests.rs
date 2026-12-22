@@ -130,3 +130,40 @@ fn s7_rev_two_lanes_in_a_call_each_keep_the_nodes_body_floor() {
     let avg = 2.0 * body as f64 / now.saturating_duration_since(t0).as_secs_f64();
     assert!((avg - FLOOR_AVG).abs() / FLOOR_AVG < 0.05, "the device averages its cap ({avg:.0} B/s)");
 }
+
+/// A voice call's estimate stays at a few hundred kbit/s on any line, so taken as the
+/// uplink it held an upload at the floor for the whole call (S9 J8).
+#[test]
+fn s9_a_voice_calls_low_estimate_is_not_the_uplink() {
+    let t0 = Instant::now();
+    let cap_after = |loads: &[CallLoad]| {
+        let mut t = Throttle::default();
+        t.note_call(true);
+        loads.iter().for_each(|l| t.note_load(*l, t0));
+        t.cap(t0).unwrap()
+    };
+    let room = |c: f64, out_kbps: f64| c - out_kbps * KBIT - (c / 5.0).max(HEADROOM_MIN);
+    let voice = load(40, Some(300), Some(0.0), Some(30));
+    assert!((cap_after(&[voice]) - room(UNKNOWN_CAPACITY, 40.0)).abs() < 1.0, "voice: the guess, not 300 kbit/s");
+    // A call that fills most of its low estimate shows a thin line.
+    let thin = load(450, Some(800), Some(0.0), Some(30));
+    assert!((cap_after(&[thin]) - room(800.0 * KBIT, 450.0).max(FLOOR_AVG)).abs() < 1.0, "a thin line is believed");
+    // The estimate climbs as the camera starts, and the best one stands.
+    let video = load(1_000, Some(8_000), Some(0.0), Some(30));
+    assert!((cap_after(&[voice, video]) - room(8_000.0 * KBIT, 1_000.0)).abs() < 1.0, "a later, higher estimate counts");
+    let dipped = load(1_000, Some(7_000), Some(0.0), Some(30));
+    assert!((cap_after(&[video, dipped]) - room(8_000.0 * KBIT, 1_000.0)).abs() < 1.0, "a dip lowers nothing here");
+    // A measured line is never judged by the call's estimate.
+    let mut t = Throttle::default();
+    t.note_body(8 * 1024 * 1024, Duration::from_secs_f64(8.0 * 1024.0 * 1024.0 / (4_000.0 * KBIT)));
+    t.note_call(true);
+    t.note_load(load(1_000, Some(50_000), Some(0.0), Some(30)), t0);
+    assert!((t.cap(t0).unwrap() - room(4_000.0 * KBIT, 1_000.0)).abs() < 1.0, "what we measured stands");
+    // The next call starts from nothing.
+    t = Throttle::default();
+    t.note_call(true);
+    t.note_load(video, t0);
+    t.note_call(false);
+    t.note_call(true);
+    assert_eq!(t.cap(t0), Some(UNKNOWN_CAPACITY / 4.0), "an old call's estimate is gone");
+}
