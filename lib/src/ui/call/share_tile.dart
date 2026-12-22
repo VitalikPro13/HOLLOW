@@ -168,7 +168,7 @@ class ShareTile extends ConsumerWidget {
   Widget _live(BuildContext context, WidgetRef ref, HollowTheme hollow) {
     final media = callMediaTheme(hollow);
     final renderer = share.renderer;
-    final title = share.isMine ? 'Your screen' : "${share.name}'s screen";
+    final title = share.title;
     final titlePaint =
         callNamePaint(media,
             isSelf: share.isMine,

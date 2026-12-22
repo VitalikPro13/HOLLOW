@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -50,8 +51,17 @@ class CallBarModel {
   /// Null hides Full screen (a platform with no window to fill).
   final VoidCallback? onFullscreen;
 
-  /// Receiving a share, so More offers its audio volume.
-  final bool watching;
+  /// The shares of others we watch, the focused one first: Stop watching acts
+  /// on them, and More offers their audio volume.
+  final List<CallShare> watched;
+
+  /// [watched] read through an open menu's own ref, so its rows follow shares
+  /// that end. Null where one share is the most there can be (a DM call).
+  final List<CallShare> Function(BuildContext context, WidgetRef ref)?
+      followWatched;
+
+  /// Stops one watched share, by [CallShare.owner].
+  final FutureOr<void> Function(String owner)? onStopWatching;
   final String leaveLabel;
   final VoidCallback onLeave;
 
@@ -73,7 +83,9 @@ class CallBarModel {
     required this.onLayout,
     required this.fullscreen,
     required this.onFullscreen,
-    required this.watching,
+    this.watched = const [],
+    this.followWatched,
+    this.onStopWatching,
     required this.leaveLabel,
     required this.onLeave,
     this.route,
@@ -87,7 +99,19 @@ class CallBarModel {
 class CallStageBar extends ConsumerWidget {
   final CallBarModel model;
 
-  const CallStageBar({super.key, required this.model});
+  /// True while the bar has just slid under the pointer: every press but Mute
+  /// and Leave is dropped, or a double press lands on what slid there.
+  final bool Function()? pressesHeld;
+
+  /// A menu of the bar opened (true) or closed (false).
+  final ValueChanged<bool>? onMenu;
+
+  const CallStageBar({
+    super.key,
+    required this.model,
+    this.pressesHeld,
+    this.onMenu,
+  });
 
   static bool get recorderAvailable => Platform.isWindows || Platform.isMacOS;
 
@@ -112,7 +136,11 @@ class CallStageBar extends ConsumerWidget {
           on: on,
           alarm: alarm,
           color: color,
-          onPressed: onPressed,
+          onPressed: onPressed == null
+              ? null
+              : () {
+                  if (!(pressesHeld?.call() ?? false)) onPressed();
+                },
         );
 
     final layout = m.layout;
@@ -183,6 +211,17 @@ class CallStageBar extends ConsumerWidget {
             icon: LucideIcons.arrowLeftRight,
             label: 'Change what you share',
             onPressed: m.onChangeSource,
+          ),
+        if (m.watched.isNotEmpty && m.onStopWatching != null)
+          Builder(
+            builder: (buttonContext) => button(
+              icon: LucideIcons.eyeOff,
+              label: 'Stop watching',
+              on: true,
+              onPressed: () => m.watched.length == 1
+                  ? _stopWatching(m.watched)
+                  : _openStopWatching(buttonContext),
+            ),
           ),
       ],
       [
@@ -256,14 +295,61 @@ class CallStageBar extends ConsumerWidget {
     );
   }
 
-  void _openMore(BuildContext buttonContext, WidgetRef ref) {
+  /// None waits for another: a share that fails to close, or never finishes
+  /// closing, leaves the rest to stop.
+  void _stopWatching(List<CallShare> shares) {
+    for (final share in shares) {
+      unawaited(Future<void>.sync(() => model.onStopWatching!(share.owner))
+          .catchError((Object e) =>
+              debugPrint('[HOLLOW-CALL] Stop watching failed: $e')));
+    }
+  }
+
+  void _openStopWatching(BuildContext buttonContext) {
+    _openMenu(buttonContext, (menuContext, menuRef) {
+      final watched =
+          model.followWatched?.call(menuContext, menuRef) ?? model.watched;
+      if (watched.isEmpty) {
+        return const [HollowMenuCustom(_CloseMenu())];
+      }
+      return [
+        const HollowMenuSection('Stop watching'),
+        for (final share in watched)
+          HollowMenuItem(
+            icon: LucideIcons.monitor,
+            label: share.title,
+            semanticLabel: 'Stop watching ${share.title}',
+            onTap: () => _stopWatching([share]),
+          ),
+        if (watched.length > 1) ...[
+          const HollowMenuDivider(),
+          HollowMenuItem(
+            icon: LucideIcons.eyeOff,
+            label: 'Stop watching all',
+            onTap: () => _stopWatching(watched),
+          ),
+        ],
+      ];
+    });
+  }
+
+  void _openMenu(BuildContext buttonContext, HollowMenuBuilder builder) {
     final box = buttonContext.findRenderObject() as RenderBox?;
+    onMenu?.call(true);
     showHollowMenu(
       context: buttonContext,
       anchor: overlayAnchorOf(buttonContext,
           localOffset: Offset(box?.size.width ?? 0, 0)),
       alignEnd: true,
-      builder: (_, menuRef) {
+      above: true,
+      builder: builder,
+    ).whenComplete(() => onMenu?.call(false));
+  }
+
+  void _openMore(BuildContext buttonContext, WidgetRef ref) {
+    _openMenu(
+      buttonContext,
+      (_, menuRef) {
         final rec = menuRef.watch(recordingProvider);
         final blocked = MacOsScreenAudioSupport.recordBlockedByOldOs;
         return [
@@ -280,7 +366,7 @@ class CallStageBar extends ConsumerWidget {
                     : notifier.startRecording();
               },
             ),
-          if (model.watching) ...[
+          if (model.watched.isNotEmpty) ...[
             const HollowMenuDivider(),
             const HollowMenuCustom(ShareVolumePanel(), alignToRows: true),
             const HollowMenuDivider(),
@@ -295,6 +381,27 @@ class CallStageBar extends ConsumerWidget {
       },
     );
   }
+}
+
+/// Closes the menu it stands in: every share it listed has ended.
+class _CloseMenu extends StatefulWidget {
+  const _CloseMenu();
+
+  @override
+  State<_CloseMenu> createState() => _CloseMenuState();
+}
+
+class _CloseMenuState extends State<_CloseMenu> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) HollowMenuScope.dismiss(context);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }
 
 /// One call control: grey at rest, a grey fill while on (camera, sharing),
