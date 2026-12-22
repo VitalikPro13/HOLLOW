@@ -57,6 +57,7 @@ import 'package:hollow/src/core/providers/app_lifecycle_provider.dart';
 import 'package:hollow/src/core/providers/member_panel_provider.dart';
 import 'package:hollow/src/core/providers/unread_marker_provider.dart';
 import 'package:hollow/src/core/providers/unread_provider.dart';
+import 'package:hollow/src/core/providers/hidden_channels_provider.dart';
 import 'package:hollow/src/core/providers/mention_preview_provider.dart';
 import 'package:hollow/src/core/providers/vault_status_provider.dart';
 import 'package:hollow/src/core/providers/download_manager_provider.dart';
@@ -216,10 +217,9 @@ void _openJoinedServer(ProviderRead read, String serverId) {
     await read(channelLayoutProvider.notifier).loadForServer(serverId);
     final joinedChannels = read(channelListProvider);
     if (joinedChannels.isNotEmpty) {
-      final layout = read(channelLayoutProvider);
-      read(selectedChannelProvider.notifier).state =
-          firstTextChannelInLayout(joinedChannels, layout) ??
-              joinedChannels.keys.first;
+      read(selectedChannelProvider.notifier).state = channelToOpen(
+          shownChannels(read(ageGateProvider), joinedChannels),
+          read(channelLayoutProvider));
     }
   }).catchError((_) {});
 }
@@ -266,6 +266,7 @@ class EventStreamNotifier extends Notifier<bool> {
       }
       _syncTimeouts.clear();
     });
+    ref.listen(hiddenChannelsEffectsProvider, (_, _) {});
     return false; // streaming?
   }
 
@@ -412,7 +413,7 @@ class EventStreamNotifier extends Notifier<bool> {
     }
     if (openHere || inRoom) {
       showEventToast(
-          'This server is now age-restricted and hidden on this device.',
+          'This server was marked NSFW and is hidden on this device.',
           kind: 'age_hidden');
     }
   }
@@ -443,6 +444,8 @@ class EventStreamNotifier extends Notifier<bool> {
   /// up: the UI equivalent of pressing Disconnect. Belt-and-suspenders next to
   /// the Rust auto-leave, so the call genuinely ends whether or not that event
   /// lands. Re-checks on a ramp because role state lands via the CrdtStore.
+  /// A room marked NSFW while we sit in it is still ours to be in, unless this
+  /// phone may not show one ([hiddenChannelsEffectsProvider] leaves it first).
   void _evictVoiceIfInvisible(String serverId) {
     const delays = [Duration(milliseconds: 150), Duration(milliseconds: 600),
         Duration(milliseconds: 1400)];
@@ -458,9 +461,10 @@ class EventStreamNotifier extends Notifier<bool> {
         if (channels == null) return; // not loaded yet — a later tick re-checks
         final ch = channels[cid];
         // Channel gone (deleted / kicked) or the Rust-computed predicate now
-        // excludes us. This snapshot re-reads post-ramp, so meCanSee is fresh.
-        final canSee = ch?.meCanSee ?? false;
-        if (!canSee) {
+        // excludes us. This snapshot re-reads post-ramp, so access is fresh.
+        final canStay = ch != null &&
+            ref.read(ageGateProvider).showsChannel(ch, ownRoom: cid);
+        if (!canStay) {
           debugPrint('[HOLLOW-VC] Lost visibility to active voice channel $cid — hanging up');
           ref.read(voiceChannelProvider.notifier).leaveChannel();
         }
@@ -899,16 +903,16 @@ class EventStreamNotifier extends Notifier<bool> {
         if (_ageHidden(serverId)) break;
         // Recompute server unread counts for ALL servers (including selected) to
         // pick up messages that arrived while offline.
-        crdt_api.getServerChannels(serverId: serverId).then((channels) {
-          final channelIds = channels.map((c) => c.channelId).toList();
-          ref.read(unreadProvider.notifier).recomputeServerUnread(
-              serverId, channelIds);
-        }).catchError((_) {});
+        crdt_api
+            .getServerChannels(serverId: serverId)
+            .then((channels) => _recountUnread(serverId, channels))
+            .catchError((_) {});
 
       case NetworkEvent_ServerJoined(
             :final serverId, :final name, :final quiet, :final fromSibling):
         debugPrint('[HOLLOW] Server joined: $name ($serverId)'
             '${quiet ? ' quietly' : fromSibling ? ' by our other device' : ''}');
+        ref.read(ageGateProvider.notifier).loadChannels(serverId, true);
         applyServerJoined(ref.read,
             serverId: serverId, name: name, quiet: quiet, fromSibling: fromSibling);
         if (_offerPhonesAfterJoin == serverId && !quiet && !fromSibling) {
@@ -1003,10 +1007,8 @@ class EventStreamNotifier extends Notifier<bool> {
         if (newMessageCount > 0 && !_ageHidden(serverId)) {
           debugPrint('[HOLLOW] Triggering recomputeServerUnread for $serverId (newMsgCount=$newMessageCount)');
           crdt_api.getServerChannels(serverId: serverId).then((channels) {
-            final channelIds = channels.map((c) => c.channelId).toList();
-            debugPrint('[HOLLOW] recomputeServerUnread: ${channelIds.length} channels for $serverId');
-            ref.read(unreadProvider.notifier).recomputeServerUnread(
-                serverId, channelIds);
+            debugPrint('[HOLLOW] recomputeServerUnread: ${channels.length} channels for $serverId');
+            _recountUnread(serverId, channels);
           }).catchError((e) {
             debugPrint('[HOLLOW] recomputeServerUnread failed: $e');
           });
@@ -1671,14 +1673,14 @@ class EventStreamNotifier extends Notifier<bool> {
           if (!serverId.startsWith('conf:') &&
               ref.read(selectedChannelProvider) == channelId) {
             final cached = vcNotifier.preVcChannelId;
-            final channels = ref.read(channelListProvider);
-            if (cached != null && channels.containsKey(cached)) {
-              ref.read(selectedChannelProvider.notifier).state = cached;
-            } else {
-              final layout = ref.read(channelLayoutProvider);
-              ref.read(selectedChannelProvider.notifier).state =
-                  firstTextChannelInLayout(channels, layout);
-            }
+            // Without the room just left, which a mark may hide from here on.
+            final shown = shownChannels(
+                ref.read(ageGateProvider), ref.read(channelListProvider));
+            ref.read(selectedChannelProvider.notifier).state =
+                cached != null && shown.containsKey(cached)
+                    ? cached
+                    : firstTextChannelInLayout(
+                        shown, ref.read(channelLayoutProvider));
           }
           vcNotifier.preVcChannelId = null;
           vcNotifier.onLocalLeft();
@@ -2193,6 +2195,18 @@ class EventStreamNotifier extends Notifier<bool> {
         }
       }
     }
+  }
+
+  /// Recounts a server from the list Rust just gave. A channel that list marks
+  /// NSFW waits for the switch even when the hidden set has not heard of it yet.
+  void _recountUnread(String serverId, List<crdt_api.ChannelFfi> channels) {
+    final show = ref.read(ageGateProvider).showNsfwChannels;
+    ref.read(unreadProvider.notifier).recomputeServerUnread(
+        serverId, [for (final c in channels) c.channelId],
+        notCounted: {
+          for (final c in channels)
+            if (!show && c.nsfw) c.channelId,
+        });
   }
 
   Future<void> _notifyChannelWithName(String serverId, String channelId,

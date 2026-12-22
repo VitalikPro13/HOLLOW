@@ -8,7 +8,11 @@ import 'package:hollow/src/core/providers/channel_provider.dart';
 import 'package:hollow/src/core/providers/node_provider.dart';
 import 'package:hollow/src/core/providers/server_provider.dart';
 import 'package:hollow/src/core/providers/server_settings_provider.dart';
+import 'package:hollow/src/rust/api/age_gate.dart' show AgeGateFfi;
 import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
+import 'package:hollow/src/rust/api/identity.dart' show ProtectionStatus;
+import 'package:hollow/src/rust/api/storage.dart'
+    show ChannelSeen, SettingEntry, UnreadMentionCount;
 import 'package:hollow/src/rust/frb_generated.dart';
 import 'package:hollow/src/theme/hollow_theme_data.dart';
 import 'package:hollow/src/ui/mobile/mobile_server_settings_route.dart';
@@ -31,6 +35,9 @@ class OptinServer implements RustLibApi {
   /// Every write, as "assign games".
   final List<String> calls = [];
 
+  /// The app's log lines; every event toast writes one.
+  final List<String> logged = [];
+
   /// Fails the next writes, or refuses them: Rust says no only by an event, which
   /// reaches [onError].
   bool failWrites = false;
@@ -44,6 +51,29 @@ class OptinServer implements RustLibApi {
 
   /// The next write, or the next read of the members, waits for these.
   Completer<void>? holdWrite;
+
+  /// Channels marked NSFW, and what this device answers of them.
+  final Set<String> marked = {};
+  bool allowsNsfw = true;
+  bool showsNsfw = false;
+
+  /// Servers this device hides whole.
+  final Set<String> hiddenServers = {};
+
+  /// Reads that throw: the hidden set, the gate's status.
+  bool failHidden = false;
+  bool failStatus = false;
+
+  /// The 18+ gate closing takes the switch back with it, as Rust does.
+  void closeGate() {
+    allowsNsfw = false;
+    showsNsfw = false;
+  }
+  bool get _hides => !(allowsNsfw && showsNsfw);
+  String layout = '[]';
+
+  /// Posts since the person last read, per channel.
+  final Map<String, int> unread = {};
   Completer<void>? holdMembers;
 
   void landSlow() {
@@ -125,14 +155,124 @@ class OptinServer implements RustLibApi {
                   mediaOnly: c.mediaOnly,
                   visibilityLabels: c.visibilityLabels,
                   postingLabels: c.postingLabels,
-                  meCanSee: _passes(c.visibility, c.visibilityLabels),
-                  meCanPost: _passes(c.posting, c.postingLabels),
+                  meCanSee: _passes(c.visibility, c.visibilityLabels) &&
+                      !(marked.contains(c.channelId) && _hides),
+                  meCanPost: _passes(c.posting, c.postingLabels) &&
+                      !(marked.contains(c.channelId) && _hides),
                   chatOpen: c.chatOpen,
                   voiceChat: c.voiceChat,
-                  nsfw: c.nsfw,
-                  nsfwHidden: c.nsfwHidden,
+                  nsfw: marked.contains(c.channelId),
+                  nsfwHidden: _passes(c.visibility, c.visibilityLabels) &&
+                      marked.contains(c.channelId) &&
+                      _hides,
                 ),
             ];
+
+  @override
+  Future<void> crateApiCrdtSetChannelNsfw(
+      {required String serverId,
+      required String channelId,
+      required bool nsfw}) async {
+    if (failNsfw) throw 'Node is not running';
+    if (refuseNsfw || slowNsfw) return;
+    return _write('nsfw $channelId $nsfw',
+        () => nsfw ? marked.add(channelId) : marked.remove(channelId));
+  }
+
+  /// A mark that throws, that Rust refuses by an event alone, or that never lands.
+  bool failNsfw = false;
+  bool refuseNsfw = false;
+  bool slowNsfw = false;
+
+  int _made = 0;
+
+  @override
+  Future<String> crateApiCrdtCreateChannel(
+      {required String serverId,
+      required String name,
+      String? category,
+      required String channelType}) async {
+    final id = 'new${_made++}';
+    await _write('create $id', () => channel(id, name, type: channelType));
+    return id;
+  }
+
+  @override
+  Future<void> crateApiCrdtRemoveChannel(
+          {required String serverId, required String channelId}) =>
+      _write('remove $channelId', () => channels.remove(channelId));
+
+  @override
+  Future<List<String>> crateApiAgeGateNsfwHiddenChannels(
+          {String? serverId}) async =>
+      failHidden
+          ? throw 'Message store is not open'
+          : [if (_hides) for (final c in marked) '$kServerId1:$c'];
+
+  @override
+  Future<AgeGateFfi> crateApiAgeGateAgeGateStatus() async => failStatus
+      ? throw 'Message store is not open'
+      : AgeGateFfi(
+      platform: 'ios',
+      phonesAllow: allowsNsfw,
+      localAllow: false,
+      allowedHere: allowsNsfw,
+      asked: true,
+      showNsfwChannels: !_hides);
+
+  @override
+  Future<List<crdt_api.ServerFfi>> crateApiCrdtGetJoinedServers() async =>
+      failChannels
+          ? throw 'Message store is not open'
+          : const [
+              crdt_api.ServerFfi(
+                  serverId: kServerId1,
+                  name: 'Test Server',
+                  memberCount: 5,
+                  channelCount: 3,
+                  isNsfw: false,
+                  heldOut: false,
+                  restoring: false),
+            ];
+
+  @override
+  Future<List<String>> crateApiAgeGateAgeHiddenServers() async =>
+      hiddenServers.toList();
+
+  @override
+  Future<void> crateApiAgeGateSetShowNsfwChannels({required bool on_}) async {
+    calls.add('show nsfw $on_');
+    showsNsfw = on_;
+  }
+
+  @override
+  Future<String> crateApiCrdtGetChannelLayout({required String serverId}) async =>
+      layout;
+
+  @override
+  Future<void> crateApiCrdtUpdateChannelLayout(
+      {required String serverId, required String layoutJson}) async {
+    calls.add('layout');
+    layout = layoutJson;
+  }
+
+  @override
+  Future<List<SettingEntry>> crateApiStorageLoadSettingsWithPrefix(
+          {required String prefix}) async =>
+      const [];
+
+  @override
+  Future<List<UnreadMentionCount>>
+      crateApiStorageCountUnreadChannelsWithMentions(
+              {required String serverId,
+              required String localMaster,
+              required List<ChannelSeen> channels}) async =>
+          [
+            for (final c in channels)
+              UnreadMentionCount(
+                  total: unread[c.channelId] ?? 0,
+                  mentions: unread[c.channelId] ?? 0),
+          ];
 
   @override
   Future<List<crdt_api.LabelFfi>> crateApiCrdtGetServerLabels(
@@ -220,7 +360,8 @@ class OptinServer implements RustLibApi {
       _write('post $channelId labels=${labels.join(',')}', () {});
 
   @override
-  Future<void> crateApiNetworkLogFromDart({required String message}) async {}
+  Future<void> crateApiNetworkLogFromDart({required String message}) async =>
+      logged.add(message);
 
   /// Anything else never answers, so nothing fails or retries on a timer.
   @override
@@ -291,6 +432,77 @@ class OptinApi implements RustLibApi {
       server.crateApiCrdtDeleteLabel(serverId: serverId, labelId: labelId);
 
   @override
+  Future<void> crateApiCrdtSetChannelNsfw(
+          {required String serverId,
+          required String channelId,
+          required bool nsfw}) =>
+      server.crateApiCrdtSetChannelNsfw(
+          serverId: serverId, channelId: channelId, nsfw: nsfw);
+
+  @override
+  Future<String> crateApiCrdtCreateChannel(
+          {required String serverId,
+          required String name,
+          String? category,
+          required String channelType}) =>
+      server.crateApiCrdtCreateChannel(
+          serverId: serverId,
+          name: name,
+          category: category,
+          channelType: channelType);
+
+  @override
+  Future<void> crateApiCrdtRemoveChannel(
+          {required String serverId, required String channelId}) =>
+      server.crateApiCrdtRemoveChannel(serverId: serverId, channelId: channelId);
+
+  @override
+  Future<List<String>> crateApiAgeGateNsfwHiddenChannels({String? serverId}) =>
+      server.crateApiAgeGateNsfwHiddenChannels(serverId: serverId);
+
+  @override
+  Future<AgeGateFfi> crateApiAgeGateAgeGateStatus() =>
+      server.crateApiAgeGateAgeGateStatus();
+
+  @override
+  Future<List<crdt_api.ServerFfi>> crateApiCrdtGetJoinedServers() =>
+      server.crateApiCrdtGetJoinedServers();
+
+  @override
+  Future<List<String>> crateApiAgeGateAgeHiddenServers() =>
+      server.crateApiAgeGateAgeHiddenServers();
+
+  @override
+  Future<void> crateApiAgeGateSetShowNsfwChannels({required bool on_}) =>
+      server.crateApiAgeGateSetShowNsfwChannels(on_: on_);
+
+  @override
+  Future<String> crateApiCrdtGetChannelLayout({required String serverId}) =>
+      server.crateApiCrdtGetChannelLayout(serverId: serverId);
+
+  @override
+  Future<void> crateApiCrdtUpdateChannelLayout(
+          {required String serverId, required String layoutJson}) =>
+      server.crateApiCrdtUpdateChannelLayout(
+          serverId: serverId, layoutJson: layoutJson);
+
+  @override
+  Future<List<SettingEntry>> crateApiStorageLoadSettingsWithPrefix(
+          {required String prefix}) =>
+      server.crateApiStorageLoadSettingsWithPrefix(prefix: prefix);
+
+  @override
+  Future<List<UnreadMentionCount>>
+      crateApiStorageCountUnreadChannelsWithMentions(
+              {required String serverId,
+              required String localMaster,
+              required List<ChannelSeen> channels}) =>
+          server.crateApiStorageCountUnreadChannelsWithMentions(
+              serverId: serverId,
+              localMaster: localMaster,
+              channels: channels);
+
+  @override
   Future<void> crateApiCrdtSetChannelVisibility(
           {required String serverId,
           required String channelId,
@@ -323,7 +535,30 @@ class OptinApi implements RustLibApi {
           serverId: serverId, channelId: channelId, labels: labels);
 
   @override
-  Future<void> crateApiNetworkLogFromDart({required String message}) async {}
+  Future<void> crateApiNetworkLogFromDart({required String message}) =>
+      server.crateApiNetworkLogFromDart(message: message);
+
+  @override
+  Future<int> crateApiStorageCountChannelMessagesFfi(
+          {required String serverId, required String channelId}) async =>
+      1;
+
+  @override
+  Future<void> crateApiStorageSaveSetting(
+          {required String key, required String value}) async {}
+
+  // What a phone's banner asks before it posts.
+  @override
+  Future<bool> crateApiStorageHasIdentity() =>
+      server.crateApiStorageHasIdentity();
+
+  @override
+  Future<bool> crateApiStorageHasPendingWipe() =>
+      server.crateApiStorageHasPendingWipe();
+
+  @override
+  Future<ProtectionStatus> crateApiIdentityGetIdentityProtectionStatus() =>
+      server.crateApiIdentityGetIdentityProtectionStatus();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
@@ -383,6 +618,7 @@ Future<ProviderContainer> pumpOptinPage(
   ThemeData? theme,
   double textScale = 1,
   Key? boundary,
+  List<Override> extra = const [],
 }) async {
   OptinApi.use(server);
   tester.view.physicalSize =
@@ -390,7 +626,7 @@ Future<ProviderContainer> pumpOptinPage(
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  final container = ProviderContainer(overrides: optinOverrides(server));
+  final container = ProviderContainer(overrides: [...optinOverrides(server), ...extra]);
   addTearDown(container.dispose);
   // As the event provider stores a node error.
   server.onError = (message) => container.read(nodeProvider.notifier).state =

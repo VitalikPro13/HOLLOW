@@ -26,8 +26,9 @@ class NetworkSettingsPage extends ConsumerWidget {
         const RelaySettingsSection(),
         const OfflineDeliverySection(),
         // Left out, not empty: the page draws a divider between every child.
-        if (ref.watch(ageGateModeProvider) != AgeGateMode.phoneRemote)
-          const AgeRestrictedSection(),
+        if (NsfwSection.shows(
+            ref.watch(ageGateModeProvider), ref.watch(ageGateProvider)))
+          const NsfwSection(),
         const GifsAndPreviewsSection(),
         const NetworkAdvancedSettings(),
       ],

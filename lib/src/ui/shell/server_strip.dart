@@ -1,4 +1,5 @@
 ﻿import 'package:flutter/material.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/name_initials.dart';
 import 'package:hollow/src/core/providers/relay_denial_provider.dart';
 import 'package:hollow/src/ui/components/hollow_count_badge.dart';
@@ -633,13 +634,11 @@ class _ServerStripState extends ConsumerState<ServerStrip> {
     final lastChannels = ref.read(lastChannelPerServerProvider);
     final lastChannel = lastChannels[serverId];
 
-    String? channelToSelect;
-    if (lastChannel != null && channels.containsKey(lastChannel)) {
-      channelToSelect = lastChannel;
-    } else if (channels.isNotEmpty) {
-      channelToSelect = firstTextChannelInLayout(channels, layout)
-          ?? channels.keys.first;
-    }
+    final channelToSelect = channelToOpen(
+        shownChannels(ref.read(ageGateProvider), channels,
+            ownRoom: ref.read(ownVoiceRoomProvider(serverId))),
+        layout,
+        last: lastChannel);
 
     // Every provider write batches in ONE synchronous block, so the rebuild
     // sees consistent server, channel and selection state. Closing EVERY centre

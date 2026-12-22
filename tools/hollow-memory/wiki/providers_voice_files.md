@@ -238,7 +238,7 @@ Handles voice topology changes:
 
 **Leaving a room the server can no longer carry (0.14):**
 - Relay refusal: `event_provider.leaveRefusedVoice(ref, serverId)` runs when the relay starts refusing a server or meeting. A voice channel there is left through `leaveChannel()`; a meeting through `conferenceProvider.leaveRefusedMeeting(confId)` at any stage (seated, stepped out, waiting, joining; a host ends it), never a bare `leaveChannel`. A toast says why. A phone stays out of a refused server's voice room.
-- Age gate: `event_provider._onAgeGateChanged` leaves a voice room in a server the gate now hides on this phone (`leaveChannel()`, toast "This server is now age-restricted and hidden on this device."). Meetings are no listed server, so the gate never hides one.
+- Age gate: `event_provider._onAgeGateChanged` leaves a voice room in a server the gate now hides on this phone (`leaveChannel()`, toast "This server was marked NSFW and is hidden on this device."). Meetings are no listed server, so the gate never hides one.
 
 ### Signal Dispatch: handleSignal()
 

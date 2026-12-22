@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/providers/name_color_provider.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
@@ -32,7 +33,6 @@ import 'package:hollow/src/core/providers/unread_provider.dart';
 import 'package:hollow/src/core/providers/voice_channel_provider.dart';
 import 'package:hollow/src/core/providers/sidebar_items_provider.dart';
 import 'package:hollow/src/core/shop_availability.dart';
-import 'package:hollow/src/rust/api/crdt.dart' as crdt_api;
 import 'package:hollow/src/theme/hollow_spacing.dart';
 import 'package:hollow/src/theme/hollow_theme.dart';
 import 'package:hollow/src/theme/hollow_typography.dart';
@@ -281,21 +281,13 @@ Future<void> _selectServer(WidgetRef ref, String serverId) async {
     // not overwritten. A restricted channel the local user cannot see must
     // never be auto-selected.
     try {
-      final channels = (await crdt_api.getServerChannels(serverId: serverId))
-          .where((c) => c.meCanSee)
-          .toList();
-      final lastChannel = ref.read(lastChannelPerServerProvider)[serverId];
-      String? channelToSelect;
-      if (lastChannel != null &&
-          channels.any((c) => c.channelId == lastChannel)) {
-        channelToSelect = lastChannel;
-      } else if (channels.isNotEmpty) {
-        channelToSelect = channels
-                .where((c) => c.channelType == 'text')
-                .firstOrNull
-                ?.channelId ??
-            channels.first.channelId;
-      }
+      final channels = await ChannelListNotifier.fetchChannels(serverId);
+      final layout = await ChannelLayoutNotifier.fetchLayout(serverId);
+      final channelToSelect = channelToOpen(
+          shownChannels(ref.read(ageGateProvider), channels,
+              ownRoom: ref.read(ownVoiceRoomProvider(serverId))),
+          layout,
+          last: ref.read(lastChannelPerServerProvider)[serverId]);
       ref.read(splitViewProvider.notifier).navigateRightToServer(
             serverId,
             channelId: channelToSelect,
@@ -311,13 +303,11 @@ Future<void> _selectServer(WidgetRef ref, String serverId) async {
   final layout = await ChannelLayoutNotifier.fetchLayout(serverId);
 
   final lastChannel = ref.read(lastChannelPerServerProvider)[serverId];
-  String? channelToSelect;
-  if (lastChannel != null && channels.containsKey(lastChannel)) {
-    channelToSelect = lastChannel;
-  } else if (channels.isNotEmpty) {
-    channelToSelect =
-        firstTextChannelInLayout(channels, layout) ?? channels.keys.first;
-  }
+  final channelToSelect = channelToOpen(
+      shownChannels(ref.read(ageGateProvider), channels,
+          ownRoom: ref.read(ownVoiceRoomProvider(serverId))),
+      layout,
+      last: lastChannel);
 
   // Every provider write batches in ONE synchronous block, so the rebuild
   // sees consistent server, channel and selection state. Closing EVERY centre

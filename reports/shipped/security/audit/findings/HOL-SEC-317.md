@@ -17,7 +17,7 @@ Attacker:    none needed: any member of the server that was edited can read what
 Found:       2026-12-22 (UI review of the work on NSFW channels, #137)
 Affected:    desktop, 0.3.1 to 0.15.2. Category names from 0.10.1; before that only channel
              ids, through the settings of the server on the right
-Fix commit:  filled in when the fix is committed
+Fix commit:  347f8fbd (0.15.3)
 Disclosure:  published with 0.15.3
 ```
 

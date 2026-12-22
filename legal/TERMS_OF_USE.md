@@ -14,7 +14,7 @@ You must be at least 13 years old (or the applicable age of majority in your jur
 
 If you are using Hollow on behalf of an organization, you represent that you have authority to bind that organization to these Terms.
 
-A server's owner can mark it as age-restricted (18+). Only join or use such a server if you are 18 or older. On iPhone, and on Android when Hollow came from an app store, age-restricted servers stay hidden until you allow them from Hollow on a computer.
+A server's owner can mark it as NSFW (18+). Only join or use such a server if you are 18 or older. The people who manage a server can also mark single channels as NSFW. Current versions of Hollow hide those until you choose to see them, and ask you to do that only if you are 18 or older. On iPhone, and on Android when Hollow came from an app store, NSFW servers and channels stay hidden until you allow them from Hollow on a computer.
 
 ## 3. Your account
 

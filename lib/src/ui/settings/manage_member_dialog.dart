@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/moderation_format.dart';
@@ -367,8 +368,10 @@ class _ManageMemberDialogState extends ConsumerState<_ManageMemberDialog>
     // Only label-gated channels can need a grant; everything else follows the
     // tier ladder. A redundant grant is harmless, and computing per-member
     // visibility here would re-implement the Rust predicate.
+    final namesMarked = ref.watch(ageGateProvider.select((g) => g.namesMarked));
     final gated = channels.values
-        .where((c) => c.visibilityLabels.isNotEmpty)
+        .where((c) =>
+            c.visibilityLabels.isNotEmpty && (namesMarked || !c.nsfw))
         .toList()
       ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     return Column(

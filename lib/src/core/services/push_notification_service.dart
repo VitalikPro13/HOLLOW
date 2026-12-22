@@ -277,6 +277,11 @@ Future<void> showLocalDmNotification({
   );
 }
 
+/// Stands in for "this is a phone" where a test runs off one, so the live channel
+/// banner is judged up to the call that posts it.
+@visibleForTesting
+bool debugBannersOnPhone = false;
+
 /// Posts a local channel banner, keyed exactly like the push path so
 /// dismissal and grouping line up.
 Future<void> showLocalChannelNotification({
@@ -288,7 +293,16 @@ Future<void> showLocalChannelNotification({
   required String messageId,
   required String text,
 }) async {
-  if (!Platform.isAndroid && !Platform.isIOS) return;
+  if (!Platform.isAndroid && !Platform.isIOS && !debugBannersOnPhone) return;
+  final hidden = await channelNsfwHiddenNow(serverId, channelId);
+  if (hidden != false) {
+    // Never the channel's name where nothing can say it may show; never silence
+    // for that alone.
+    await _pushLog('live channel banner: '
+        '${hidden == null ? 'cannot judge, nameless' : 'hidden, dropped'}');
+    if (hidden == null) await _showGenericNotification();
+    return;
+  }
   final raw = _clipPreview(messagePreviewText(text));
   final texts = await _accumulateLines(
       _channelLineKey(serverId, channelId), [MapEntry(messageId, '$senderName: $raw')]);

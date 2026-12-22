@@ -354,11 +354,10 @@ List<HomeVoiceRoom> homeVoiceRooms(WidgetRef ref) {
     for (final MapEntry(key: channelId, value: devices) in channels.entries) {
       if (devices.isEmpty) continue;
       final people = {for (final d in devices) links.identityOf(d)}.toList();
-      final name = ref
-              .watch(serverChannelsProvider(serverId))
-              .valueOrNull?[channelId]
-              ?.name ??
-          '';
+      // A room with no name yet waits for its list, and a hidden one stays out.
+      final name =
+          ref.watch(shownServerChannelsProvider(serverId))?[channelId]?.name;
+      if (name == null) continue;
       rooms.add(HomeVoiceRoom(
         serverId: serverId,
         channelId: channelId,

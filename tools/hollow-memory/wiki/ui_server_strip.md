@@ -149,7 +149,7 @@ These are static async methods that read from SQLCipher. No provider writes happ
 
 ### Step 2: Determine channel to select
 
-Reads `lastChannelPerServerProvider[serverId]`. If that channel still exists, uses it. Otherwise picks `firstTextChannelInLayout(channels, layout)` or falls back to `channels.keys.first`.
+Reads `lastChannelPerServerProvider[serverId]`. If that channel still exists, uses it. Otherwise the first text channel, else any: `channelToOpen(shownChannels(...))`, so never one the person has no access to or that is hidden as NSFW.
 
 ### Step 3: Synchronous provider batch
 

@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/components/server_name_text.dart';
+import 'package:hollow/src/ui/server_settings/nsfw_channel.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/label_channels.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
@@ -102,6 +105,34 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
   List<LayoutItem> _shown() => _draft.shown(
       ref.read(channelListProvider), ref.read(channelLayoutProvider));
 
+  /// What the page lists. A manager sees every channel by name, hidden here or not,
+  /// or a mark could never be taken back; a phone that may not say a channel is
+  /// NSFW leaves it out. Edits still go by [_shown], since a channel missing from a
+  /// saved layout is dropped from it for everyone.
+  List<({int index, LayoutItem item})> _rows(
+      Map<String, ChannelInfo> channels, String saved, AgeGateState gate) {
+    final layout = _draft.shown(channels, saved);
+    return shownLayout(layout, channels, {
+      for (final e in channels.entries)
+        if (!e.value.nsfw || gate.namesMarked) e.key: e.value,
+    });
+  }
+
+  /// Moves a listed row. It lands right under the listed row above it, so it never
+  /// ends up among, or in the category of, channels the page leaves out.
+  void _move(List<({int index, LayoutItem item})> rows, int from, int to) =>
+      _stage((l) {
+        final item = l.removeAt(rows[from].index);
+        if (to == 0) {
+          l.insert(0, item);
+          return;
+        }
+        final above = [...rows]..removeAt(from);
+        var at = above[to - 1].index;
+        if (at > rows[from].index) at--;
+        l.insert(at + 1, item);
+      });
+
   void _stage(void Function(List<LayoutItem> layout) edit) {
     final layout = List<LayoutItem>.from(_shown());
     edit(layout);
@@ -178,7 +209,7 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
     final channels = ref.watch(channelListProvider);
     final saved = ref.watch(channelLayoutProvider);
     ref.watch(channelLayoutDraftProvider(_sid));
-    final layout = _draft.shown(channels, saved);
+    final layout = _rows(channels, saved, ref.watch(ageGateProvider));
     final labels =
         ref.watch(serverLabelsProvider(_sid)).valueOrNull ?? const [];
 
@@ -239,23 +270,21 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                   ),
                   child: child,
                 ),
-                onReorderItem: (from, to) => _stage((l) {
-                  final item = l.removeAt(from);
-                  l.insert(to, item);
-                }),
-                itemBuilder: (context, index) {
-                  final item = layout[index];
+                onReorderItem: (from, to) => _move(layout, from, to),
+                itemBuilder: (context, row) {
+                  // [index] is the place in the whole layout, which edits go by.
+                  final (:index, :item) = layout[row];
                   if (item is SeparatorItem) {
                     return _DividerRow(
                       key: ValueKey('sep-$index'),
-                      index: index,
+                      index: row,
                       onRemove: () => _stage((l) => l.removeAt(index)),
                     );
                   }
                   if (item is CategoryItem) {
                     return _CategoryRow(
                       key: ValueKey('cat-$index-${item.name}'),
-                      index: index,
+                      index: row,
                       name: item.name,
                       onBulkAccess: () => _bulkAccess(index, item.name),
                       onRename: () => _renameCategory(index, item.name),
@@ -265,16 +294,16 @@ class _ChannelsPageState extends ConsumerState<ChannelsPage> {
                   final id = (item as ChannelItem).channelId;
                   final info = channels[id];
                   var underCategory = false;
-                  for (var i = index - 1; i >= 0; i--) {
-                    if (layout[i] is SeparatorItem) break;
-                    if (layout[i] is CategoryItem) {
+                  for (var i = row - 1; i >= 0; i--) {
+                    if (layout[i].item is SeparatorItem) break;
+                    if (layout[i].item is CategoryItem) {
                       underCategory = true;
                       break;
                     }
                   }
                   return _ChannelEntry(
                     key: ValueKey('ch-$id'),
-                    index: index,
+                    index: row,
                     serverId: _sid,
                     channelId: id,
                     info: info,
@@ -380,6 +409,18 @@ class _CategoryRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // On a narrow phone with large text the button would leave the name no room,
+    // so it joins the menu.
+    return LayoutBuilder(
+        builder: (context, box) => _row(
+            context,
+            box.maxWidth <
+                MediaQuery.textScalerOf(context).scale(1) * _kBulkButtonFrom));
+  }
+
+  static const double _kBulkButtonFrom = 240;
+
+  Widget _row(BuildContext context, bool narrow) {
     final hollow = HollowTheme.of(context);
     return Padding(
       padding: const EdgeInsets.only(top: HollowSpacing.md),
@@ -403,13 +444,15 @@ class _CategoryRow extends StatelessWidget {
           actions: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              HollowButton.ghost(
-                compact: true,
-                semanticLabel: 'Set access for every channel in $name',
-                onPressed: onBulkAccess,
-                child: const Text('Set access for all'),
-              ),
-              const SizedBox(width: HollowSpacing.xs),
+              if (!narrow) ...[
+                HollowButton.ghost(
+                  compact: true,
+                  semanticLabel: 'Set access for every channel in $name',
+                  onPressed: onBulkAccess,
+                  child: const Text('Set access for all'),
+                ),
+                const SizedBox(width: HollowSpacing.xs),
+              ],
               Builder(
                 builder: (buttonContext) => HollowIconButton(
                   icon: LucideIcons.moreHorizontal,
@@ -421,6 +464,11 @@ class _CategoryRow extends StatelessWidget {
                         localOffset: Offset(buttonContext.size?.width ?? 0,
                             buttonContext.size?.height ?? 0)),
                     builder: (_, _) => [
+                      if (narrow)
+                        HollowMenuItem(
+                            icon: LucideIcons.eye,
+                            label: 'Set access for all',
+                            onTap: onBulkAccess),
                       HollowMenuItem(
                           icon: LucideIcons.pencil,
                           label: 'Rename',
@@ -527,7 +575,8 @@ class _ChannelEntry extends ConsumerWidget {
       onTap: onToggle,
       subtle: true,
       semanticButton: false,
-      semanticLabel: '${channel.name}${summary.isEmpty ? '' : ', $summary'}. '
+      semanticLabel: '${channel.name}${channel.nsfw ? ', NSFW' : ''}'
+          '${summary.isEmpty ? '' : ', $summary'}. '
           '${open ? 'Close its settings' : 'Open its settings'}',
       backgroundColor: open ? hollow.elevated : null,
       hoverColor: hollow.elevated,
@@ -547,12 +596,28 @@ class _ChannelEntry extends ConsumerWidget {
                   ? Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisSize: MainAxisSize.min,
-                      children: [name, if (summary.isNotEmpty) quiet],
+                      children: [
+                        Row(children: [
+                          Flexible(child: name),
+                          if (channel.nsfw) ...[
+                            const SizedBox(width: HollowSpacing.sm),
+                            const NsfwBadge(),
+                          ],
+                        ]),
+                        if (summary.isNotEmpty) quiet,
+                      ],
                     )
                   // One line: the summary follows the name and yields first.
                   : Text.rich(
                       TextSpan(children: [
                         TextSpan(text: channel.name, style: name.style),
+                        if (channel.nsfw) ...[
+                          const WidgetSpan(
+                              child: SizedBox(width: HollowSpacing.sm)),
+                          const WidgetSpan(
+                              alignment: PlaceholderAlignment.middle,
+                              child: NsfwBadge()),
+                        ],
                         if (summary.isNotEmpty)
                           TextSpan(
                               text: '   $summary', style: quiet.style),
@@ -779,6 +844,7 @@ class _ChannelPanel extends ConsumerWidget {
               ),
             ),
             SettingsRow(
+              stackWhenNarrow: true,
               title: 'Slow mode',
               subtitle: "The wait between one person's messages",
               trailing: SlowModePicker(
@@ -805,7 +871,27 @@ class _ChannelPanel extends ConsumerWidget {
               ),
             ),
           ],
+          SettingsSwitchRow(
+            title: kNsfwChannelTitle,
+            subtitle: kNsfwChannelSubtitle,
+            info: kNsfwChannelInfo,
+            value: channel.nsfw,
+            onChanged: (v) async {
+              if (v && !await confirmMarkNsfw(context, ref.read, channel.name)) {
+                return;
+              }
+              if (!context.mounted) return;
+              await _commit(
+                context,
+                ref,
+                (ch) => ch.copyWith(nsfw: v),
+                () => crdt_api.setChannelNsfw(
+                    serverId: serverId, channelId: _id, nsfw: v),
+              );
+            },
+          ),
           SettingsRow(
+            stackWhenNarrow: true,
             title: 'Temporary access',
             subtitle: grants == 0
                 ? 'Let one member in for a while, without a label'
@@ -825,7 +911,9 @@ class _ChannelPanel extends ConsumerWidget {
             ),
           ),
           const SizedBox(height: HollowSpacing.sm),
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            runSpacing: HollowSpacing.sm,
             children: [
               HollowButton.ghost(
                 compact: true,
@@ -833,7 +921,6 @@ class _ChannelPanel extends ConsumerWidget {
                 onPressed: () => _rename(context, ref),
                 child: const Text('Rename'),
               ),
-              const Spacer(),
               HollowButton.outline(
                 danger: true,
                 compact: true,

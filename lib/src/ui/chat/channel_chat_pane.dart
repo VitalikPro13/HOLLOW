@@ -1516,8 +1516,12 @@ class _ChannelChatPaneState extends ConsumerState<ChannelChatPane>
                   "Meeting chat isn't stored. It disappears when the meeting ends",
               child: HollowBadge('Ephemeral'),
             ),
-          if (ref.watch(serverIsNsfwProvider(widget.serverId)).valueOrNull ??
-              false)
+          if ((ref.watch(serverIsNsfwProvider(widget.serverId)).valueOrNull ??
+                  false) ||
+              ref.watch(channelInfoProvider((
+                serverId: widget.serverId,
+                channelId: widget.channelId
+              )).select((c) => c?.nsfw ?? false)))
             const NsfwBadge(),
         ],
         status: width >= 480

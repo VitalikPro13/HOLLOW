@@ -79,7 +79,7 @@ class _MobileServerRouteState extends ConsumerState<MobileServerRoute> {
       context,
       serverId: serverId,
       channelId: lastChannel,
-      channels: ref.watch(serverChannelsProvider(serverId)).valueOrNull,
+      channels: ref.watch(shownServerChannelsProvider(serverId)),
       preview: (name) => (_) => MobileChannelPagePreview(
           serverId: serverId, channelId: lastChannel!, channelName: name),
     );

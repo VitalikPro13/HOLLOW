@@ -9,6 +9,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/strip_item.dart';
 import 'package:hollow/src/core/providers/channel_chat_provider.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -194,16 +196,22 @@ List<HollowMenuEntry> _folderSubmenu(
 
 /// Marks every channel of [serverId] seen, open or not, each up to its newest
 /// message (`latestIdOf`, the same read channel selection uses, else the stored
-/// one). Never throws; a channel that could not be read keeps its badge.
+/// one). One hidden here as NSFW keeps its place: nobody read it. Never throws; a
+/// channel that could not be read keeps its badge.
 Future<void> markServerRead(WidgetRef ref, String serverId) async {
   // Read before the first await: the menu's ref may be gone after it.
   final chats = ref.read(channelChatProvider.notifier);
   final unread = ref.read(unreadProvider.notifier);
+  final gate = ref.read(ageGateProvider);
   final channelIds = unread.countedChannels(serverId);
+  var channels = const <String, ChannelInfo>{};
   try {
-    channelIds.addAll((await ChannelListNotifier.fetchChannels(serverId)).keys);
+    channels = await ChannelListNotifier.fetchChannels(serverId);
   } catch (_) {}
-  for (final channelId in channelIds) {
+  for (final channelId in {...channelIds, ...channels.keys}) {
+    // Its own mark, just read, and not the hidden set, which hears of one later.
+    final channel = channels[channelId];
+    if (channel != null && channel.nsfw && !gate.showsChannel(channel)) continue;
     try {
       await unread.markChannelSeenLatest(
           serverId, channelId, chats.latestIdOf(serverId, channelId));

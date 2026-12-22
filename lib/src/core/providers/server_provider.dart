@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hollow/src/core/age_gate.dart';
@@ -180,6 +182,11 @@ class ServerListNotifier extends Notifier<Map<String, ServerInfo>> {
           // the next AgeGateChanged. The hold is kept as it is.
           if (ref.read(ageGateModeProvider) != AgeGateMode.desktop) {
             await ref.read(ageGateProvider.notifier).load();
+          } else {
+            // A computer hides no server, only channels, which nothing here waits for.
+            for (final id in ids) {
+              unawaited(ref.read(ageGateProvider.notifier).loadChannels(id));
+            }
           }
           final servers = await crdt_api.getJoinedServers();
           _applyUpdates(ids, servers);

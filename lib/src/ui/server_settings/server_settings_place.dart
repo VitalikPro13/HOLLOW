@@ -241,6 +241,7 @@ class ForeignServerSettingsScope extends StatelessWidget {
         selectedServerProvider.overrideWith((_) => serverId),
         channelListProvider.overrideWith(ChannelListNotifier.new),
         channelLayoutProvider.overrideWith(ChannelLayoutNotifier.new),
+        visibleChannelsProvider.overrideWith(visibleChannels),
       ],
       child: _ForeignLoader(serverId: serverId, child: child),
     );
@@ -274,6 +275,8 @@ class _ForeignLoaderState extends ConsumerState<_ForeignLoader> {
     // copy. Every change to a server puts a new entry in the server list.
     ref.listen(serverListProvider.select((s) => s[widget.serverId]),
         (_, _) => _load());
+    // Access can also end with no word from the server (a lapsed grant).
+    ref.listen(serverChannelsProvider(widget.serverId), (_, _) => _load());
     return widget.child;
   }
 }

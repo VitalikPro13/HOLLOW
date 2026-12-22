@@ -103,6 +103,8 @@ The loop tracks `currentCategory` (nullable string) and switches on the sealed `
 - A channel appended below a trailing category was drawn under it but carried no category, so collapsing the category left it on screen.
 - A stored layout holding a dead channel id shifts every index after it once normalisation drops the reference. The category menu edits by INDEX and resolves that index against the normalised layout, so a sidebar handing out stored indices would have edited the neighbouring item. (Issue #61 shipped exactly such an id: `create_channel` returned the literal string `"pending"`.)
 
+**Channels left out of the list (#137).** The rows come from `shownLayout(base, all, shown)`, which gives each row its index in the layout over ALL channels: menus edit by that index, and an index counted over the shown rows renamed or deleted the wrong category. So `ChannelSidebar` takes `allChannels` beside `channels`. A category left empty by hiding NSFW channels goes too (its name would tell); one emptied by access keeps its header. Marked rows carry `NsfwBadge`, and `HiddenChannelsLine` ("2 NSFW channels hidden") closes the list and opens Settings, Network. The split view's right pane reads `shownServerChannelsProvider` and leaves a channel it no longer lists.
+
 `test/sidebar_effective_layout_guard_test.dart` fails the build if either channel list (this one or `mobile/tabs/mobile_chats_tab.dart`) hand-rolls a second normalisation again. `firstTextChannelInLayout` walks the same effective layout, so "the first channel in the sidebar" cannot drift from what the sidebar draws.
 
 ## Category Folding -- Collapsible Headers
@@ -358,12 +360,13 @@ When `dockMode` is `true`:
 
 ## Right-Pane Sidebar for Split View
 
-`file:_RightPaneSidebar` (in `hollow_shell.dart`) is a `ConsumerStatefulWidget` that creates a second `ChannelSidebar` instance for the right pane of the split view. Key differences from the primary sidebar:
+`file:_RightPaneSidebar` (in `hollow_shell.dart`) is a `ConsumerWidget` that creates a second `ChannelSidebar` instance for the right pane of the split view. Key differences from the primary sidebar:
 
 - **Width:** 200px (narrower than the primary 240px).
 - **dockMode:** `true`.
 - **showUserBar:** `false`.
-- **Channel loading:** it sits in a `ForeignServerSettingsScope` (`server_settings_place.dart`), which overrides `channelListProvider` and `channelLayoutProvider` with copies loaded for the right server and reloads both on every change to it. The sidebar AND its menus read those two, so an edit is always built on the right server's own list.
+- **Channel loading:** it sits in a `ForeignServerSettingsScope` (`server_settings_place.dart`), which overrides `channelListProvider`, `channelLayoutProvider` and `visibleChannelsProvider` with copies for the right server and reloads them on every change to it, and when `serverChannelsProvider` is read again (a lapsed grant sends no server event). The sidebar AND its menus read those, so an edit is always built on the right server's own list, and an optimistic edit shows at once. Do not draw this list from `shownServerChannelsProvider`: a created or renamed channel never invalidates it.
+- **Leaving a channel:** as the main pane does, once its channel leaves the list (hidden as NSFW, access lost, deleted). An empty list that was never read moves nothing.
 - **Channel selection:** Calls `splitViewProvider.notifier.setRightChannel(channelId)` instead of the global `selectedChannelProvider`.
 - **Settings:** `openServerSettings(ref.read, serverId)`, the settings place over both panes, in a scope of its own for that server (`ui_server_settings`).
 - **Home mode props:** All zeroed out (`peers: const {}`, `chatHistory: const {}`, etc.) since the right pane is server-only.

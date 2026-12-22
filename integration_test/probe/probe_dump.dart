@@ -447,6 +447,7 @@ class ProbeDump {
     if (ageGate != null) {
       out['ageGateHeld'] = ageGate.held;
       out['ageGateAllowed'] = ageGate.allowedHere;
+      out['showsNsfw'] = ageGate.showNsfwChannels;
     }
 
     // The call by state, not by widgets: a dismissed incoming card stays built

@@ -45,6 +45,9 @@ class ChannelInfo {
   final bool nsfw;
   final bool nsfwHidden;
 
+  /// Whether the person may see it at all, hidden on this device or not.
+  bool get hasAccess => meCanSee || nsfwHidden;
+
   /// Whether only some members may see it. Mirrors Rust `ChannelInfo::restricted`.
   bool get restricted =>
       visibility != 'everyone' || visibilityLabels.isNotEmpty;

@@ -7,13 +7,13 @@ import 'package:hollow/src/ui/components/hollow_dialog.dart';
 import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart'
     show openMobileSettingsPage;
 
-const kAgeRestrictedTitle = 'Age-restricted server';
+const kAgeRestrictedTitle = 'NSFW server';
 const kAgeRestrictedIosBody =
-    "This server is marked for adults, so it's hidden on this device. You can "
-    'allow age-restricted servers from Hollow on a computer, in its Settings.';
+    "This server is marked NSFW, so it's hidden on this device. You can allow "
+    'NSFW servers from Hollow on a computer, in its Settings.';
 const kAgeRestrictedAndroidBody =
-    'This server is marked for adults. Age-restricted servers are off on this '
-    'phone, and you can turn them on in Settings.';
+    'This server is marked NSFW. NSFW servers are off on this phone, and you '
+    'can turn them on in Settings.';
 
 /// A phone that hides age-restricted servers asked to join one, or tapped one it
 /// already holds: say why nothing opens. iPhone has no setting to point at.
@@ -48,10 +48,10 @@ Future<bool> confirmAllowOnPhones(BuildContext context,
         Future<void> Function() onConfirm) =>
     showHollowConfirm(
       context: context,
-      title: 'Allow on your phones?',
-      message: 'Servers marked for adults will show on every phone linked to '
-          'you, including phones you link later. Only turn this on if everyone '
-          'using them is 18 or older.',
+      title: 'Allow NSFW on your phones?',
+      message: 'NSFW servers will show on every phone linked to you, including '
+          'phones you link later. NSFW channels get a switch of their own there. '
+          'Only turn this on if everyone using them is 18 or older.',
       confirmLabel: 'Allow',
       onConfirm: onConfirm,
     );
@@ -61,10 +61,22 @@ Future<bool> confirmAllowOnThisPhone(BuildContext context,
         Future<void> Function() onConfirm) =>
     showHollowConfirm(
       context: context,
-      title: 'Allow age-restricted servers?',
-      message: 'Servers marked for adults will show on this phone. Only turn '
-          "this on if you're 18 or older.",
+      title: 'Allow NSFW on this phone?',
+      message: 'NSFW servers will show on this phone, and NSFW channels get a '
+          "switch of their own. Only turn this on if you're 18 or older.",
       confirmLabel: 'Allow',
+      onConfirm: onConfirm,
+    );
+
+/// The switch for channels marked NSFW turned on.
+Future<bool> confirmShowNsfwChannels(BuildContext context,
+        Future<void> Function() onConfirm) =>
+    showHollowConfirm(
+      context: context,
+      title: 'Show NSFW channels?',
+      message: 'They may hold adult or disturbing content. Only turn this on if '
+          "you're 18 or older.",
+      confirmLabel: 'Show them',
       onConfirm: onConfirm,
     );
 
@@ -79,8 +91,8 @@ Future<void> offerAgeGateForPhones(Ref ref) async {
   if (ctx == null || !ctx.mounted) return;
   await showHollowConfirm(
     context: ctx,
-    title: 'Show age-restricted servers on your phones?',
-    message: 'Phones hide servers marked for adults until you allow them from '
+    title: 'Allow NSFW on your phones?',
+    message: 'Phones hide NSFW servers and channels until you allow them from '
         'a computer. Only allow it if everyone using your phones, including '
         'phones you link later, is 18 or older. You can change this any time '
         'in Settings.',

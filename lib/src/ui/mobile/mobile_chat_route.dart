@@ -1,4 +1,6 @@
-﻿import 'package:hollow/src/ui/chat/attachment_actions.dart';
+﻿import 'package:hollow/src/core/providers/hidden_channels_provider.dart';
+import 'package:hollow/src/core/age_gate.dart';
+import 'package:hollow/src/ui/chat/attachment_actions.dart';
 import 'package:hollow/src/ui/chat/file_attachment_widget.dart';
 import 'package:hollow/src/ui/chat/save_asset_action.dart';
 import 'package:hollow/src/ui/chat/expression_manage.dart';
@@ -1836,6 +1838,12 @@ class _MobileChatRouteState extends ConsumerState<MobileChatRoute>
     // this route.
     if (ref.read(selectedServerProvider) != widget.serverId) return;
     if (next.containsKey(widget.channelId)) return;
+    final gate = ref.read(ageGateProvider);
+    final now = ref.read(channelListProvider)[widget.channelId];
+    // Off the lists only until the relay has told this phone what our computers
+    // said meanwhile: a page stays, as a server's does.
+    if (now != null && gate.withHeld(false).showsChannel(now)) return;
+    sayChannelHidden(ref.read, before: prev?[widget.channelId], now: now);
     WidgetsBinding.instance.addPostFrameCallback((_) => _closeHidden());
   }
 
@@ -3609,7 +3617,9 @@ class _MobileChatHeader extends ConsumerWidget {
     }
     final nsfw = !isDm &&
         serverId != null &&
-        (ref.watch(serverIsNsfwProvider(serverId!)).valueOrNull ?? false);
+        ((ref.watch(serverIsNsfwProvider(serverId!)).valueOrNull ?? false) ||
+            ref.watch(channelListProvider
+                .select((c) => c[channelId]?.nsfw ?? false)));
 
     final leading = isSaved
         ? const SavedMessagesAvatar(size: 32)

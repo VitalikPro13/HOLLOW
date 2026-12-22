@@ -25,27 +25,26 @@ import 'package:flutter_test/flutter_test.dart';
 ///    them against the normalised list.
 ///
 /// Rule: ONE normalisation, `effectiveLayoutFrom`, and a list renders the
-/// layout its indices will be resolved against. The desktop sidebar leaves channels
-/// out and hands its categories to an edit, so it goes through `shownLayout`, which
-/// normalises over ALL channels and gives each row its index there.
+/// layout its indices will be resolved against. A list that leaves channels out
+/// goes through `shownLayout`, which normalises over ALL channels and hands each
+/// row its index there (#137: indices over the shown rows named the wrong one).
 void main() {
   // Desktop and mobile both render a channel list from the layout, and the
   // hand-rolled version shipped on both.
-  const surfaces = {
-    'lib/src/ui/shell/channel_sidebar.dart': 'shownLayout(',
-    'lib/src/ui/mobile/server/mobile_server_channels.dart':
-        'effectiveLayoutFrom(',
-  };
+  const surfaces = [
+    'lib/src/ui/shell/channel_sidebar.dart',
+    'lib/src/ui/mobile/server/mobile_server_channels.dart',
+  ];
 
-  for (final MapEntry(key: path, value: normaliser) in surfaces.entries) {
-    test('$path builds its rows from $normaliser)', () {
+  for (final path in surfaces) {
+    test('$path builds its rows from shownLayout', () {
       final file = File(path);
       expect(file.existsSync(), isTrue,
           reason: 'expected to run from the project root');
       final source = file.readAsStringSync();
 
-      expect(source.contains(normaliser), isTrue,
-          reason: '$path must build its rows from $normaliser), the '
+      expect(source.contains('shownLayout('), isTrue,
+          reason: '$path must build its rows from shownLayout, over the '
               'same normalisation the context menus and the Channels settings '
               'editor resolve indices against');
 

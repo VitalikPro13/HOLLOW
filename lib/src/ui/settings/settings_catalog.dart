@@ -69,6 +69,18 @@ extension SettingsCategoryMeta on SettingsCategory {
       };
 }
 
+/// The rows of the NSFW section (`NsfwSection`), each on its own devices.
+enum NsfwRow {
+  /// This device's switch for channels: not on a phone with 18+ closed.
+  channels,
+
+  /// A computer's choice for the identity's phones.
+  phones,
+
+  /// A sideloaded Android phone's own.
+  thisPhone,
+}
+
 /// One findable setting: what the row is called, words people might type for
 /// it, and the page it lives on.
 class SettingsSearchEntry {
@@ -76,8 +88,8 @@ class SettingsSearchEntry {
   final String keywords;
   final SettingsCategory category;
 
-  /// The age-restricted setting, which an iPhone and a store Android do not have.
-  final bool ageGateSetting;
+  /// A row of the NSFW section, where this device has it.
+  final NsfwRow? nsfwRow;
 
   /// A row only a device with an earpiece shows (`hasEarpieceProvider`).
   final bool phoneOnly;
@@ -86,22 +98,22 @@ class SettingsSearchEntry {
   final bool fixedThemeOnly;
 
   const SettingsSearchEntry(this.label, this.category, [this.keywords = ''])
-      : ageGateSetting = false,
+      : nsfwRow = null,
         phoneOnly = false,
         fixedThemeOnly = false;
 
-  const SettingsSearchEntry.ageGate(this.label, this.category, [this.keywords = ''])
-      : ageGateSetting = true,
+  const SettingsSearchEntry.nsfw(NsfwRow row, this.label, this.category, [this.keywords = ''])
+      : nsfwRow = row,
         phoneOnly = false,
         fixedThemeOnly = false;
 
   const SettingsSearchEntry.phone(this.label, this.category, [this.keywords = ''])
-      : ageGateSetting = false,
+      : nsfwRow = null,
         phoneOnly = true,
         fixedThemeOnly = false;
 
   const SettingsSearchEntry.fixedTheme(this.label, this.category, [this.keywords = ''])
-      : ageGateSetting = false,
+      : nsfwRow = null,
         phoneOnly = false,
         fixedThemeOnly = true;
 
@@ -195,7 +207,9 @@ const List<SettingsSearchEntry> kSettingsSearchIndex = [
   SettingsSearchEntry('Relay health', SettingsCategory.network, 'load bandwidth ram status'),
   SettingsSearchEntry('Hold my messages', SettingsCategory.network, 'offline delivery inbox files sender relay encrypted'),
   SettingsSearchEntry('GIF rating', SettingsCategory.network, 'nsfw klipy content'),
-  SettingsSearchEntry.ageGate('Age-restricted servers', SettingsCategory.network, 'nsfw adult 18 phone'),
+  SettingsSearchEntry.nsfw(NsfwRow.channels, 'Show NSFW channels', SettingsCategory.network, 'nsfw adult 18 hidden age-restricted'),
+  SettingsSearchEntry.nsfw(NsfwRow.phones, 'Allow NSFW on my phones', SettingsCategory.network, 'nsfw adult 18 phone server age-restricted'),
+  SettingsSearchEntry.nsfw(NsfwRow.thisPhone, 'Allow NSFW on this phone', SettingsCategory.network, 'nsfw adult 18 server age-restricted'),
   SettingsSearchEntry('Play GIFs automatically', SettingsCategory.network, 'animate data'),
   SettingsSearchEntry('Show link previews', SettingsCategory.network, 'link preview embed card hide invite'),
   SettingsSearchEntry('Previews for links I send', SettingsCategory.network, 'link preview embed card ip address paste'),

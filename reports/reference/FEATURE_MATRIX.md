@@ -174,6 +174,7 @@
 | 99 | Ban/unban members | `members_tab.dart` | Done | Settings section | Collapsible banned section with unban |
 | 100 | Create/edit roles | `roles_tab.dart` | Done | Settings tab | MobileRolesRoute: 3 role cards, 6 permission toggles each |
 | 101 | Labels (cosmetic, access) and opt-in channels | `labels_page.dart`, `profile_page.dart` | Done | Server settings: Labels, Profile | Same pages at touch density: manage under Labels, pick your own and join opt-in channels under Profile |
+| 292 | NSFW channels (mark, hide, the setting) | `channels_page.dart`, `nsfw_channel.dart`, `network_section.dart`, `hidden_channels_line.dart` | Done | Server settings: Channels; channel menu; Settings: Network | Same pages, and the channel's long-press sheet. iPhone and store Android: no setting and no trace until a computer allows NSFW |
 | 102 | Server nickname | `overview_tab.dart` | Done | Text input, max 32 chars | Already in MobileServerSettingsRoute |
 
 ## 13. Invitations & Twitch

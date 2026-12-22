@@ -32,6 +32,7 @@ import 'package:hollow/src/ui/dialogs/export_archive_dialog.dart';
 import 'package:hollow/src/ui/dialogs/message_proof_dialog.dart';
 import 'package:hollow/src/ui/media/media_viewer_scope.dart';
 import 'package:hollow/src/ui/mobile/mobile_archive_message_actions.dart';
+import 'package:hollow/src/ui/components/leaves_with_channel.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 /// The time a message was sent, for the long-press sheet: `14:05` today, a
@@ -79,7 +80,12 @@ class _MobileArchiveViewerRouteState
     return Scaffold(
       backgroundColor: hollow.background,
       body: SafeArea(
-        child: widget.isDm ? _dmViewer() : _channelViewer(hollow),
+        child: widget.isDm
+            ? _dmViewer()
+            : LeavesWithChannel(
+                serverId: widget.serverId!,
+                channelId: widget.channelId!,
+                child: _channelViewer(hollow)),
       ),
     );
   }

@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/server_info.dart';
 import 'package:hollow/src/core/providers/channel_provider.dart';
@@ -424,7 +425,8 @@ void main() {
       'b': const ChannelInfo(channelId: 'b', name: 'beta', meCanSee: false),
       'c': const ChannelInfo(channelId: 'c', name: 'gamma'),
     }, '[{"type":"category","name":"Talk"},{"type":"channel","channel_id":"c"},'
-        '{"type":"channel","channel_id":"b"}]');
+        '{"type":"channel","channel_id":"b"}]',
+        gate: const AgeGateState(allowedHere: true));
     final names = [
       for (final e in entries)
         switch (e) {

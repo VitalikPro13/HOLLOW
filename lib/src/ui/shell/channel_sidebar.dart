@@ -1,5 +1,9 @@
 import 'dart:math' as math;
 
+import 'package:hollow/src/ui/components/server_name_text.dart';
+import 'package:hollow/src/ui/components/hidden_channels_line.dart';
+import 'package:hollow/src/core/providers/settings_place_provider.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/providers/owner_notice_provider.dart';
 import 'package:hollow/src/ui/components/name_text.dart';
 import 'package:hollow/src/core/color_utils.dart';
@@ -625,7 +629,7 @@ class _ServerContentState extends State<_ServerContent> {
           // target; a tile or category header wins its own right-click,
           // because the inner recognizer takes the arena.
           child: Consumer(
-            builder: (context, ref, child) => ContextMenuTarget(
+            builder: (context, ref, _) => ContextMenuTarget(
               behavior: HitTestBehavior.opaque,
               semanticLabel: 'Server actions',
               onOpen: (anchor) => showChannelSidebarMenu(
@@ -640,9 +644,28 @@ class _ServerContentState extends State<_ServerContent> {
                 },
                 anchor: anchor,
               ),
-              child: child!,
+              child: _list(items, _hiddenCount(ref),
+                  () => openSettings(ref.read,
+                      category: SettingsCategory.network)),
             ),
-            child: items.isEmpty
+          ),
+        ),
+      ],
+    );
+  }
+
+  int _hiddenCount(WidgetRef ref) => hiddenChannelCount(
+      ref.watch(ageGateProvider), widget.allChannels,
+      ownRoom: widget.allChannels.values.any((c) => c.nsfw)
+          ? ref.watch(ownVoiceRoomProvider(widget.serverId))
+          : null);
+
+  Widget _list(List<Widget> items, int hidden, VoidCallback openSetting) {
+    final w = widget;
+    final line = hidden == 0
+        ? null
+        : HiddenChannelsLine(count: hidden, compact: true, onTap: openSetting);
+    return items.isEmpty && line == null
                 ? HollowEmptyState(
                     title: 'No channels',
                     description:
@@ -659,13 +682,9 @@ class _ServerContentState extends State<_ServerContent> {
                 : ListView.builder(
                     padding:
                         const EdgeInsets.symmetric(vertical: HollowSpacing.xs),
-                    itemCount: items.length,
-                    itemBuilder: (_, i) => items[i],
-                  ),
-          ),
-        ),
-      ],
-    );
+                    itemCount: items.length + (line == null ? 0 : 1),
+                    itemBuilder: (_, i) => i < items.length ? items[i] : line,
+                  );
   }
 }
 
@@ -1272,6 +1291,12 @@ class _ChannelTile extends ConsumerWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            if (channel.nsfw) ...[
+              const SizedBox(width: HollowSpacing.sm),
+              const NsfwBadge(),
+            ],
+            if (channel.nsfw && (mentionCount > 0 || hasUnread))
+              const SizedBox(width: HollowSpacing.sm),
             if (mentionCount > 0)
               HollowCountBadge(count: mentionCount, mention: true)
             else if (hasUnread)
@@ -1416,6 +1441,12 @@ class _VoiceChannelTileState extends ConsumerState<_VoiceChannelTile> {
               ),
             ),
           ),
+          if (widget.channel.nsfw) ...[
+            const SizedBox(width: HollowSpacing.sm),
+            const NsfwBadge(),
+          ],
+          if (widget.channel.nsfw && isConnected)
+            const SizedBox(width: HollowSpacing.sm),
           if (isConnected && vcState.joinedAt != null)
             CallDurationText(
               startedAt: vcState.joinedAt!,

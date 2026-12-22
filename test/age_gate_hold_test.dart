@@ -41,6 +41,11 @@ class _Api implements RustLibApi {
   Future<List<String>> crateApiAgeGateAgeHiddenServers() async => const [];
 
   @override
+  Future<List<String>> crateApiAgeGateNsfwHiddenChannels(
+          {String? serverId}) async =>
+      const [];
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => Completer<Never>().future;
 }
 

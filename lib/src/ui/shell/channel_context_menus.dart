@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/server_settings/nsfw_channel.dart';
 import 'package:hollow/src/core/fold_text.dart';
 import 'package:hollow/src/core/friendly_error.dart';
 import 'package:hollow/src/core/label_channels.dart';
@@ -167,6 +168,16 @@ List<HollowMenuEntry> _channelTileEntries(
           channelId: channel.channelId,
           channelName: channel.name,
         ),
+      ),
+      HollowMenuItem(
+        icon: LucideIcons.eyeOff,
+        label: 'NSFW',
+        isChecked: channel.nsfw,
+        onTap: () => toggleChannelNsfw(
+            context,
+            ProviderScope.containerOf(context, listen: false).read,
+            serverId,
+            channel),
       ),
       const HollowMenuDivider(),
       HollowMenuItem(

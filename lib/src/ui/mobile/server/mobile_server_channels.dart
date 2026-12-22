@@ -1,5 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:hollow/src/ui/mobile/tabs/mobile_settings_tab.dart'
+    show openMobileSettingsPage;
+import 'package:hollow/src/ui/components/server_name_text.dart';
+import 'package:hollow/src/ui/components/hidden_channels_line.dart';
+import 'package:hollow/src/core/providers/settings_place_provider.dart';
+import 'package:hollow/src/core/age_gate.dart';
 import 'package:hollow/src/core/color_utils.dart';
 import 'package:hollow/src/core/models/channel_info.dart';
 import 'package:hollow/src/core/models/channel_layout.dart';
@@ -52,20 +58,18 @@ class MobileChannelRowEntry extends MobileChannelEntry {
 }
 
 /// The rows of a channel list: the EFFECTIVE layout over the channels this
-/// person may see. `meCanSee` is Rust's whole access predicate; never
-/// re-implement the ladder here.
+/// phone lists ([shownChannels]).
 List<MobileChannelEntry> mobileChannelEntries(
-    Map<String, ChannelInfo> allChannels, String layoutJson) {
-  final channels = <String, ChannelInfo>{
-    for (final e in allChannels.entries)
-      if (e.value.meCanSee) e.key: e.value,
-  };
+    Map<String, ChannelInfo> allChannels, String layoutJson,
+    {required AgeGateState gate, String? ownRoom}) {
+  final channels = shownChannels(gate, allChannels, ownRoom: ownRoom);
   // Channels missing from the stored layout come out of this one call, so a
   // channel under a trailing category folds with it (#61).
-  final layout = effectiveLayoutFrom(parseLayoutJson(layoutJson), channels);
+  final layout =
+      shownLayout(parseLayoutJson(layoutJson), allChannels, channels);
   final entries = <MobileChannelEntry>[];
   String? category;
-  for (final item in layout) {
+  for (final (index: _, :item) in layout) {
     switch (item) {
       case CategoryItem(:final name):
         category = name;
@@ -89,12 +93,15 @@ final mobileServerChannelsProvider = FutureProvider.autoDispose
   ref.watch(channelLayoutProvider);
   ref.watch(myPermissionsProvider(serverId).select((p) => p.valueOrNull));
   ref.watch(myRoleProvider(serverId).select((p) => p.valueOrNull));
+  final gate = ref.watch(ageGateProvider);
+  final ownRoom = ref.watch(ownVoiceRoomProvider(serverId));
   final results = await Future.wait([
     ref.watch(serverChannelsProvider(serverId).future),
     ChannelLayoutNotifier.fetchLayout(serverId),
   ]);
   return mobileChannelEntries(
-      results[0] as Map<String, ChannelInfo>, results[1] as String);
+      results[0] as Map<String, ChannelInfo>, results[1] as String,
+      gate: gate, ownRoom: ownRoom);
 });
 
 /// Row height of a channel: a comfortable touch target.
@@ -160,7 +167,11 @@ class _MobileServerChannelListState
       BuildContext context, List<MobileChannelEntry> entries, bool canManage) {
     final serverId = widget.serverId;
     final hasChannels = entries.any((e) => e is MobileChannelRowEntry);
-    if (!hasChannels && !canManage) {
+    final hidden = hiddenChannelCount(
+        ref.watch(ageGateProvider),
+        ref.watch(serverChannelsProvider(serverId)).valueOrNull ?? const {},
+        ownRoom: ref.watch(ownVoiceRoomProvider(serverId)));
+    if (!hasChannels && !canManage && hidden == 0) {
       return const SliverToBoxAdapter(
         child: Padding(
           padding: EdgeInsets.all(HollowSpacing.lg),
@@ -202,6 +213,12 @@ class _MobileServerChannelListState
             onChanged: _reload,
           ));
       }
+    }
+    if (hidden > 0) {
+      rows.add(HiddenChannelsLine(
+        count: hidden,
+        onTap: () => openMobileSettingsPage(context, SettingsCategory.network),
+      ));
     }
     if (canManage) {
       rows.add(_CreateChannelRow(
@@ -343,6 +360,7 @@ class _ChannelRow extends ConsumerWidget {
             : hollow.textSecondary;
 
     final trailing = <Widget>[
+      if (channel.nsfw) const NsfwBadge(),
       if (muted)
         Semantics(
           label: 'Muted',

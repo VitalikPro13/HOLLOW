@@ -82,6 +82,10 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   above any marked box it would overlap, once laid out, and stays put when nothing is in the way;
   a box under an opaque route (tickers off) does not count. Wrap any new floating control a toast
   could hide. Test `test/widget/toast_keep_clear_test.dart`.
+- A route that shows one channel's content on top of its page (a viewer, a pins list, an archive
+  page, an export) sits under `LeavesWithChannel(.over)`: the page leaves by its channel list when
+  the channel hides, and a route above it never hears of that (#137). It removes its own route by
+  identity and says nothing. `test/widget/nsfw_open_pages_test.dart`.
 - A raw `OverlayEntry` host (emoji/sticker/GIF pickers) sits ABOVE every pushed route, so
   its dialogs render BEHIND it (#76): the host steps aside (`EmojiPickerBody.onModalFlow`
   -> `Offstage`). `feedback_overlay_entry_dialog_behind_host`.
@@ -287,7 +291,8 @@ guard catches the breakage, this page says why. Mobile-only UI rules are in
   `feedback_one_mutation_path_per_state`.
 - `channelListProvider` / `channelLayoutProvider` are the server ON SCREEN's, never "this
   `serverId`'s". Code that is handed a `serverId` reads `serverChannelsProvider(id)` or
-  `channelInfoProvider`, or sits in `ForeignServerSettingsScope`; a write through them for
+  `channelInfoProvider`, or sits in `ForeignServerSettingsScope` (which carries `visibleChannelsProvider` too: a provider
+  derived from an overridden one needs an override of its own); a write through them for
   another server is refused (`mutate`). Split view once published one server's categories
   to another's members this way. Wiki `ui_channel_sidebar`, "Whose layout an edit writes".
 - CRDT property changes: optimistic UI update BEFORE the fire-and-forget FFI, and NEVER a
